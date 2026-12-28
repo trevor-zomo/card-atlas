@@ -25,6 +25,7 @@ from card_grading import (
     miscut,
     pricedb,
     prices,
+    protection,
     rescan_center,
     sets,
 )
@@ -138,6 +139,8 @@ class PipelineMixin:
             self._new_cards |= {row["card_id"]: batch for row in rows}
         self._go_on()
         summary = [f"{cards_of(len(rows))} added to {batch}"]
+        if count := sum(map(protection.held, rows)):
+            summary.append(f"{count} protected · originals saved, automatic grading paused")
         if fronts_only:
             summary.append(f"{fronts_only} front only")
         if to_review > fronts_only:
@@ -443,6 +446,8 @@ class PipelineMixin:
         return [f"{graded} AI graded"] if graded else []
 
     def scan(self, options: dict) -> dict:
+        if options.get("protected"):
+            raise ApiError("Use Photos or Import folder to add images of protected cards.")
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
         rescan = rescan_center.prepare(self.library, options | {"batch": batch})
@@ -551,6 +556,7 @@ class PipelineMixin:
     def import_folder(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
+        protected = capture_quality.protected_import(options)
         rescan = rescan_center.prepare(self.library, options | {"batch": batch})
         folder = Path(str(options.get("folder") or "")).expanduser()
         if not str(options.get("folder") or "").strip() or not folder.is_dir():
@@ -561,6 +567,7 @@ class PipelineMixin:
             job.say(f"Importing the scans in {folder} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
+                protected=protected,
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             return self._added(job, rows) if rows else capture.ALREADY_ADDED
@@ -815,6 +822,10 @@ class PipelineMixin:
             with self.lock:   # first of all: the rest is worked out from the fronts
                 columns, rows = read_catalogue(self.library)
                 scoped = [row for row in rows if batch is None or row["batch"] == batch]
+                protected = sum(map(protection.held, scoped))
+                scoped = [row for row in scoped if not protection.held(row)]
+                if protected and not scoped:
+                    return f"Skipped {cards_of(protected)}. {protection.PAUSED}"
                 fresh = [row for row in scoped if row.get("duplicate") != duplicates.RESCAN
                          and not any(row.get(k) for k in MEASURE_COLUMNS)]
                 unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
@@ -836,6 +847,8 @@ class PipelineMixin:
             if not review:
                 return "Stopped. No measurement changes saved."
             message = f"Centring measured on {measured} of {cards_of(review['total'])}"
+            if protected:
+                message += f". Skipped {cards_of(protected)} in sleeves or holders"
             if swapped:
                 message = (f"{cards_of(swapped)} had the back as the front and were put right; "
                            + message[0].lower() + message[1:])
@@ -870,6 +883,8 @@ class PipelineMixin:
                     and (redo or wanted_ids is not None or not (row.get("ai_grade") and row.get("ai_probs")))
                     and (self.library / row["front_file"]).is_file()]
             if not todo:
+                if any(protection.held(row) for row in scoped):
+                    return protection.PAUSED
                 if any(miscut.held(row) for row in scoped):
                     return "No cards are ready for AI grading. Standard grades are paused for possible miscuts."
                 if wanted_ids is not None:

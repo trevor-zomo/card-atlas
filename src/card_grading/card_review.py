@@ -6,7 +6,7 @@ separate, on-demand operation. An upper bound never stands in for a prediction.
 
 from __future__ import annotations
 
-from card_grading import duplicates, grading_plan, miscut, prices
+from card_grading import duplicates, grading_plan, miscut, prices, protection
 
 
 def _interval(prediction: int | None, probabilities: dict[int, float]) -> dict | None:
@@ -27,7 +27,7 @@ def _interval(prediction: int | None, probabilities: dict[int, float]) -> dict |
 
 def _comparison(card: dict, grade: int | None, fee: float) -> dict | None:
     """A single grade's proceeds and the sale price needed to match raw, before shipping."""
-    if (miscut.held(card) or not duplicates.original(card) or not card.get("card_code")
+    if (protection.held(card) or miscut.held(card) or not duplicates.original(card) or not card.get("card_code")
             or card.get("price_note") == prices.NOTE_BY_NUMBER):
         return None
     raw = grading_plan.quote(card, "price_ungraded")
@@ -67,6 +67,8 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Check identity", "Confirm the player, year, set and number before comparing prices."
     if card.get("price_note") == prices.NOTE_BY_NUMBER:
         return "Check identity", "The guide matched only the card number. Confirm the player and printing."
+    if protection.held(card):
+        return "Protected card", protection.ADVICE
     if own is not None and comparison and comparison["above_limit"]:
         return "Check the grade", (f"Your grade of {own} exceeds the scan limit of {review['ceiling']}. "
                                    "Inspect both sides before relying on that price.")

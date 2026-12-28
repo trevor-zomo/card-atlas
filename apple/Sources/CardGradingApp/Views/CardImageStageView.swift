@@ -48,52 +48,54 @@ struct CardImageStageView: View {
                     }
                 }
 
-                // Stage Overlay Mode Picker
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(StageOverlayMode.allCases) { mode in
-                            let isSelected = (stageMode == mode)
-                            let isDisabled = (mode == .centering && !hasMeasuredGeometry)
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    if mode == .centering { activeStageSide = "front" }
-                                    stageMode = mode
+                if !card.isProtected {
+                    // Stage Overlay Mode Picker
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(StageOverlayMode.allCases) { mode in
+                                let isSelected = (stageMode == mode)
+                                let isDisabled = (mode == .centering && !hasMeasuredGeometry)
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        if mode == .centering { activeStageSide = "front" }
+                                        stageMode = mode
+                                    }
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: mode.systemImage)
+                                            .font(.fine.weight(.semibold))
+                                        Text(mode.label)
+                                            .font(.note.weight(.semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    // (the chosen one is the stage turned round: light, with dark words)
+                                    .background(
+                                        isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
+                                        in: Capsule()
+                                    )
+                                    .foregroundStyle(
+                                        isSelected
+                                            ? AppColors.stageBackground
+                                            : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.74))
+                                    )
+                                    .contentShape(Capsule())
                                 }
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: mode.systemImage)
-                                        .font(.fine.weight(.semibold))
-                                    Text(mode.label)
-                                        .font(.note.weight(.semibold))
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                // (the chosen one is the stage turned round: light, with dark words)
-                                .background(
-                                    isSelected ? Color.white.opacity(0.92) : Color.white.opacity(0.09),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(
-                                    isSelected
-                                        ? AppColors.stageBackground
-                                        : (isDisabled ? Color.white.opacity(0.32) : Color.white.opacity(0.74))
-                                )
-                                .contentShape(Capsule())
+                                .buttonStyle(.plain)
+                                .disabled(isDisabled)
+                                .help(isDisabled ? "Centring border geometry not measured yet" : "Switch stage view to \(mode.label)")
+                            }
+                            Button(action: onFindings) {
+                                Label("Findings", systemImage: "scope")
+                                    .font(.note.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12).padding(.vertical, 6)
+                                    .background(Color.white.opacity(0.1), in: Capsule())
                             }
                             .buttonStyle(.plain)
-                            .disabled(isDisabled)
-                            .help(isDisabled ? "Centring border geometry not measured yet" : "Switch stage view to \(mode.label)")
+                            .disabled(card.frontFile.isEmpty && !hasBack)
                         }
-                        Button(action: onFindings) {
-                            Label("Findings", systemImage: "scope")
-                                .font(.note.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(Color.white.opacity(0.1), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(card.frontFile.isEmpty && !hasBack)
                     }
                 }
             }

@@ -7,6 +7,7 @@ CardAtlas works with handheld photos, folders of existing scans (such as Epson F
 ## Contents
 
 - [Duplex Feeder Scanning & Card Extraction](#duplex-feeder-scanning--card-extraction)
+- [Protected images](#protected-images)
 - [Scanner Calibration](#scanner-calibration)
   - [Running the A/B Calibration Procedure](#running-the-ab-calibration-procedure)
   - [Interpreting Calibration Results](#interpreting-calibration-results)
@@ -36,8 +37,8 @@ card-grading-split-scan --help
 ### Key Scanning Behaviors
 
 - Start with standard paper cards **vertical, short edge first**, at **300 dpi**. Set the guides so they just touch the stack. Keep the same face up across passes. CardAtlas estimates which side is the front from the images.
-- The centered `110 × 100 mm` window accommodates both orientations. Use `--resolution 600` for finer wear detail and `--full_area` for tall or sleeved cards. Higher resolution increases detail per millimeter but does not guarantee more room around the card.
-- CardAtlas straightens each feeder page and keeps up to **0.5 mm** of the actual backing at each edge, about 6 pixels at 300 dpi or 12 pixels at 600 dpi. It checks the tilted tips and excludes white filler at the end of Epson pages. Standard and vintage mini sizes are recorded in `card_size`. A separate extraction step handles bright reflections on sleeves.
+- The centered `110 × 100 mm` window accommodates both orientations. Use `--resolution 600` for finer wear detail and `--full_area` for tall paper cards. Choose **Photos** or **Folder** for cards in sleeves or holders. Higher resolution increases detail per millimeter but does not guarantee more room around the card.
+- CardAtlas straightens each feeder page and keeps up to **0.5 mm** of the actual backing at each edge, about 6 pixels at 300 dpi or 12 pixels at 600 dpi. It checks the tilted tips and excludes white filler at the end of Epson pages. Standard and vintage mini sizes are recorded in `card_size`.
 - A narrow corner can reach the first row even when the middle of the edge is clear. When either face reaches that row, corner checks exclude the leading edge of both faces. The saved JPEG records the feed edge so it follows rotations. Older scans still use an estimate.
 - For a [second look](grading-and-pricing.md#closer-look), turn the stack **180° flat on the table**. Keep the same face up and feed the other short edge first, or the other long edge if the first pass was sideways. Check that the faces match before combining scans.
 - A **possible miscut** is a separate review. A narrow band of extra print outside a paper gap on both faces can flag a copy when the trailing edge and its backing are visible. Inspect the physical cut. In the web card view, choose **Mark as miscut** or **Clear flag**. You can also use **Edit → Physical cut**. Identification and the saved images remain available. Standard grade estimates and guide prices pause while the flag is set. Your own grade, price and category are preserved. A scan cannot authenticate a factory cut or establish a premium.
@@ -46,6 +47,20 @@ card-grading-split-scan --help
   - If a jam or disk error interrupts a load, or the app is closed during it, the pages captured so far and their metadata (DPI, flip/duplex settings) stay in `<library>/failed_scans/` and can be retried from **Add cards** without re-feeding.
 - **Safe concurrency:** Catalogue writes use file and thread locking (`cards.csv.lock`) and atomic replacement so scanning, background analysis, and browser edits run safely together.
 - **Wi-Fi discovery:** Set `CARD_GRADING_SCANNER_IP` (comma-separated for multiple devices) if your network blocks mDNS/broadcast discovery.
+
+---
+
+## Protected images
+
+Use [the protected import option](user-guide.md#cards-in-sleeves-or-holders) with photos or existing scan files. It requires no scanner or driver adjustment. The command-line equivalent applies to the whole folder.
+
+```bash
+card-grading-scan --library ./my_cards --batch box01 --from_folder ./protected_images --protected
+```
+
+- **Automatic detection** looks for a separate outer rim around a standard-size card on a light backing at a known scale. When one face qualifies, both faces of that card are protected. The other cards in a mixed folder are checked independently. A tight sleeve, an obscured border or an image without reliable scale can escape this check. Select the option explicitly when you know plastic is present.
+- **Image storage** keeps the normal working JPEGs in `images/<box>/`. For a protected import, the library also keeps the supplied full pages in `originals/<box>/`. The originals may contain photo metadata and can be large. Include that directory in backups. The web preview shows the full page without camera metadata. A phone or photo picker may have already resized or converted the file before sending it.
+- **Review** records `protection` as `detected` or `manual` for that capture. Both mean automatic grading is paused. A crop can be suitable for identification while the edges remain unsuitable for measurement. A protected calibration page is reported as unknown and contributes no corner or margin evidence.
 
 ---
 

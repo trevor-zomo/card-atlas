@@ -208,3 +208,13 @@ def test_a_more_severe_reading_still_cannot_erase_known_wear(collection, monkeyp
     report = run_review(api, scope="card", card_id="0")
     assert report["protected"] == 1 and report["changes"][0]["new"] == 4
     assert "back bottom-left corner" in report["changes"][0]["reason"]
+
+
+def test_a_protection_change_invalidates_a_pending_measurement(collection):
+    api = collection
+    data = run_review(api, scope="stale")
+    api.update_card("0", {"protection": "manual"})
+    with pytest.raises(app.ApiError, match="changed"):
+        act(api, data, ["0"])
+    held, *_ = app.read_catalogue(api.library)[1]
+    assert held["protection"] == "manual" and not held["scan_grade"] and not held["corners_seen"]

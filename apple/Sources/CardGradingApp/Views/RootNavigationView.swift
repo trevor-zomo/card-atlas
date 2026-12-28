@@ -81,8 +81,8 @@ struct RootNavigationView: View {
                         cardIds: ids.contains(card.cardId) ? ids : [card.cardId]
                     )
                 },
-                onUploadNewCard: { front, back in
-                    await store.keepCardShowPhoto(front: front, back: back)
+                onUploadNewCard: { front, back, protected in
+                    await store.keepCardShowPhoto(front: front, back: back, protectedCards: protected)
                 }
             )
             .navigationTitle("Card Show Mode")

@@ -88,6 +88,13 @@
 .modebar .pill { white-space: normal; overflow-wrap: anywhere; }
 #intake #noscanner { margin: 8px 0 0; }
 #scan-flags { margin-top: 12px; }
+#intake #protected-choice {
+  margin: 0 0 16px; padding: 12px 14px; border-radius: var(--radius-sm);
+  background: var(--panel-2); font-weight: 600; align-items: flex-start;
+}
+#intake #protected-choice:has(:checked) { background: var(--accent-soft); }
+#protected-choice input { margin-top: 2px; }
+#protected-choice small { display: block; font-weight: 400; color: var(--muted); line-height: 1.4; margin-top: 3px; }
 #intake #scanhint { margin: 10px 0 0; color: var(--accent); }
 .after-add { border-top: 1px solid var(--line); padding-top: 14px; margin-top: 20px; }
 .after-add label.check:first-child { margin-top: 0; font-weight: 600; }

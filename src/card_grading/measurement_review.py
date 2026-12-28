@@ -11,8 +11,15 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import activity, capture, catalogue, condition, confidence, duplicates, prices, specimens
-from card_grading.app_cards import MEASURE_COLUMNS, cards_of, finest_scans, is_stale, measure_centering, same_card
+from card_grading import activity, capture, catalogue, condition, confidence, duplicates, prices, protection, specimens
+from card_grading.app_cards import (
+    MEASURE_COLUMNS,
+    cards_of,
+    finest_scans,
+    is_stale,
+    measure_centering,
+    measurement_groups,
+)
 from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogue
 
 REVISION = "measurement_revision"
@@ -46,9 +53,9 @@ def _signature(library: Path, scans: list[dict]) -> str:
 
 
 def _groups(rows: list[dict]) -> dict[str, list[dict]]:
-    together = same_card(rows)
+    together = measurement_groups(rows)
     return {r["card_id"]: [r, *(s for s in together.get(r["card_id"], []) if s is not r)] for r in rows
-            if r.get("duplicate") != duplicates.RESCAN}
+            if r.get("duplicate") != duplicates.RESCAN and not protection.held(r)}
 
 
 def initial_sources(library: Path, rows: list[dict], ids: set[str]) -> dict[str, tuple]:
@@ -172,7 +179,7 @@ def history(library: Path, run_id: str = "") -> dict:
 
 def active(row: dict, record: dict) -> bool:
     """Old requests follow only their original card, and disappear after better measurements."""
-    return bool(record.get("reason") and record.get("stamp") == row.get("scanned_at") and
+    return bool(not protection.held(row) and record.get("reason") and record.get("stamp") == row.get("scanned_at") and
                 record.get("revision", "") == (row.get("measurement_revision") or ""))
 
 
@@ -343,6 +350,10 @@ def preview(app, options: dict) -> dict:
         records = queue_records(app.library)
 
         def eligible(row):
+            if protection.held(row):
+                if scope == "card" and row["card_id"] == cid:
+                    raise ApiError(protection.PAUSED)
+                return False
             if scope == "card":
                 return row["card_id"] == cid
             if not duplicates.original(row):

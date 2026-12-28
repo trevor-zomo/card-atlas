@@ -694,3 +694,37 @@ def test_missing_back_name_with_correct_number_is_not_a_donor(library):
                                      version=identity_review.detail(api, A)["version"]))
     assert not repairs.detail(api, A)["suggestion"]["moves"]
     assert not repairs.detail(api, B)["suggestion"]["moves"]
+
+
+def test_exchanging_a_protected_face_transfers_its_source_and_holds_grading_until_review(library):
+    api = library
+    columns, current = app.read_catalogue(api.library)
+    original = f"originals/box/{A}_source_2.jpg"
+    path = api.library / original
+    path.parent.mkdir(exist_ok=True, parents=True)
+    path.write_bytes(quality.jpeg(card(79)))
+    current[0].update(protection="detected", back_original=original)
+    capture.write_catalogue(api.library / "cards.csv", columns, current)
+    before = rows(api)
+    result = repairs.apply(api, checked(api, options(api)))
+    after = rows(api)
+    assert not after[A].get("back_original") and after[B]["back_original"] == original
+    assert api.original_image(B, "back") and path.exists()
+    for key in (A, B):
+        assert after[key]["protection"] == "detected"
+        assert not after[key].get("ai_grade") and not after[key].get("corners_seen")
+    activity.undo(api, {"id": result["activity_id"]})
+    assert rows(api) == before and api.original_image(A, "back")
+
+
+def test_protected_replacement_keeps_the_original_photo_and_undo_removes_it(library):
+    api = library
+    api.update_card(A, {"protection": "manual"})
+    data = checked(api, options(api, other=None))
+    result = repairs.apply(api, data)
+    current = rows(api)[A]
+    path = api.library / current["back_original"]
+    assert current["protection"] == "manual" and not current.get("centering_worst")
+    assert path.read_bytes() == base64.b64decode(data["photo"]) and api.original_image(A, "back")
+    activity.undo(api, {"id": result["activity_id"]})
+    assert not path.exists() and not rows(api)[A].get("back_original")

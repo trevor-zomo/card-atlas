@@ -13,6 +13,7 @@ struct ScanView: View {
     @Binding var showWaitingCaptures: Bool
 
     @State private var optionsExpanded: Bool = false
+    @State private var protectedFolder = false
     @State private var collectionPage: CollectionPage?
     @StateObject private var reviewer = PhotoCheckController()
     #if os(macOS)
@@ -340,7 +341,7 @@ struct ScanView: View {
                         Text("This scan")
                             .font(.note.weight(.semibold))
                             .foregroundStyle(AppColors.muted)
-                        optionToggle("Full scan area", note: "For sleeved or oversized cards.", isOn: $store.scanFullArea)
+                        optionToggle("Full scan area", note: "For oversized paper cards. Use saved images for protected cards.", isOn: $store.scanFullArea)
                         optionToggle("Flip fronts", note: "When the fronts come out upside down.", isOn: $store.scanFlip)
                         optionToggle(
                             "Second look",
@@ -377,6 +378,7 @@ struct ScanView: View {
                             .font(.fine)
                             .foregroundStyle(AppColors.muted)
                             .fixedSize(horizontal: false, vertical: true)
+                        protectedFolderToggle
                         Button {
                             Task { await importFolder() }
                         } label: {
@@ -400,8 +402,18 @@ struct ScanView: View {
         }
     }
 
+    @ViewBuilder private var protectedFolderToggle: some View {
+        if !store.scanSecondLook && store.preparedTarget == nil {
+            optionToggle("All cards are in sleeves or holders",
+                         note: "Keep the full images for identification and prices. Automatic grading stays paused.",
+                         isOn: $protectedFolder)
+        }
+    }
+
     private func importFolder(_ path: String? = nil) async {
-        await store.startImportFolder(path) { cards, second, target in
+        let protected = protectedFolder && !store.scanSecondLook && store.preparedTarget == nil
+        protectedFolder = false
+        await store.startImportFolder(path, protectedCards: protected) { cards, second, target in
             await reviewer.review(cards, store: store, secondLook: second, target: target)
         }
     }
@@ -506,6 +518,7 @@ struct ScanView: View {
                 Text(dropError).font(.note).foregroundStyle(AppColors.alert)
             }
             if let folder = chosenFolder {
+                protectedFolderToggle
                 Picker("Files", selection: $store.scanSingleSided) {
                     Text("Front then back").tag(false)
                     Text("Fronts only").tag(true)

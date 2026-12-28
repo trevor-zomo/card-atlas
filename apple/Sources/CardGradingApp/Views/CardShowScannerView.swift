@@ -15,12 +15,13 @@ struct CardShowScannerView: View {
     var onSelectOwnedCard: ((Card) -> Void)? = nil
     /// Keeps the photographed card (its front and, when one was taken, its back) to add it to the
     /// library; returns whether it was kept.
-    var onUploadNewCard: ((Data, Data?) async -> Bool)? = nil
+    var onUploadNewCard: ((Data, Data?, Bool) async -> Bool)? = nil
 
     @State private var indexStats: OnDeviceIndexStats = .empty
     @State private var indexingProgress: (done: Int, total: Int)?
     @State private var isScanning: Bool = false
     @State private var isUploadingNewCard: Bool = false
+    @State private var protectedPhoto = false
     @StateObject private var reviewer = PhotoCheckController()
     @State private var lastScannedImageData: Data?
     @State private var scanResult: OnDeviceCardScanResult?
@@ -53,7 +54,7 @@ struct CardShowScannerView: View {
     init(
         engine: OnDeviceVisionEngine,
         onSelectOwnedCard: ((Card) -> Void)? = nil,
-        onUploadNewCard: ((Data, Data?) async -> Bool)? = nil
+        onUploadNewCard: ((Data, Data?, Bool) async -> Bool)? = nil
     ) {
         self.engine = engine
         self.onSelectOwnedCard = onSelectOwnedCard
@@ -804,6 +805,9 @@ struct CardShowScannerView: View {
                 }
                 .disabled(store.preparedTarget != nil)
                 BoxNameHelp(name: $store.scanBatch)
+                if store.preparedTarget == nil {
+                    Toggle("In a sleeve or holder · pause grading", isOn: $protectedPhoto).font(.note)
+                }
                 addPhotoButton(imageData, primary: primary, upload: onUploadNewCard)
                     .disabled(isWaitingForBack || CardLogic.boxNameError(store.scanBatch) != nil)
             }
@@ -858,7 +862,7 @@ struct CardShowScannerView: View {
         }
     }
 
-    private func addPhotoButton(_ imageData: Data, primary: Bool, upload: @escaping (Data, Data?) async -> Bool) -> some View {
+    private func addPhotoButton(_ imageData: Data, primary: Bool, upload: @escaping (Data, Data?, Bool) async -> Bool) -> some View {
         Button {
             Task {
                 isUploadingNewCard = true
@@ -870,7 +874,7 @@ struct CardShowScannerView: View {
                     errorMessage = "The destination or selected copy changed. Review the photos again."
                     return
                 }
-                if await upload(checked.front, checked.back) {
+                if await upload(checked.front, checked.back, protectedPhoto && target == nil) {
                     if let destination = store.captureDestination {
                         keptNote = "Saved for \(batch) in \(destination.label). Check uploads in Add cards."
                     } else {
@@ -898,6 +902,7 @@ struct CardShowScannerView: View {
     }
 
     private func clearResult() {
+        protectedPhoto = false
         lastScannedImageData = nil
         errorMessage = nil
         scanResult = nil

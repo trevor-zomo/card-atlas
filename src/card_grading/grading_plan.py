@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal
 
-from card_grading import prices
+from card_grading import prices, protection
 
 GROUPS = ("ready", "inspect", "rescan", "price", "raw", "hold", "recorded")
 CHECKS = ("corners", "edges", "surface", "scratches", "creases", "gloss")
@@ -20,7 +20,7 @@ def quote(card, field):
 
 
 def _outlook(card, fee, raw):
-    if raw is None:
+    if raw is None or protection.held(card):
         return None
     if own := prices.own_grade(card):
         price = quote(card, prices.GRADED_FIELDS[own]) if own in prices.GRADED_FIELDS else None
@@ -37,6 +37,8 @@ def _group(card, issue, check, gain, target, copies):
     recommendation, reason = advice["recommendation"], advice["reason"]
     if status := card.get("grading_status"):
         return "recorded", "Already at PSA." if status == "submitted" else "PSA grade recorded. See returns."
+    if protection.held(card):
+        return "hold", protection.PAUSED
     if issue and issue["kind"] in ("rescan", "missing", "quality"):
         return "rescan", issue["reason"]
     if issue or not card.get("card_code") or not all(card.get(k) for k in ("year", "brand", "card_number", "player")):

@@ -6,7 +6,7 @@ import json
 from itertools import product
 from math import prod
 
-from card_grading import centering, condition, grade_explanation, miscut, prices
+from card_grading import centering, condition, grade_explanation, miscut, prices, protection
 
 # A single duplex scan has at most four plausible feed edges per face. Avoid exponential
 # work for repeated scans. Never label an incomplete search stable.
@@ -84,6 +84,13 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     predicted = prices.ai_grade(row)
     ceiling = prices.scan_grade(row)
     front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
+    if protection.held(row):
+        return {"level": "unrated", "prediction": None, "ceiling": None, "within_one": None,
+                "limiter": protection.REASON, "warnings": [], "action": "inspect", "advice": protection.ADVICE,
+                "edge_status": "pending", "edge_ceilings": [], "conflict": False,
+                "front_corners": None, "back_corners": None, "dpi": dpi or None,
+                "explanation": {"basis": protection.REASON, "support": "Protected card", "factors": [],
+                                "outlook": protection.PAUSED}}
     if miscut.held(row):
         advice = "Inspect the physical edges and look for part of another design on both faces."
         basis, factors = grade_explanation.limits(row, front, back, ceiling, dpi)

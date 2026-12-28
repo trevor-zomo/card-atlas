@@ -7,6 +7,7 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 ## Contents
 
 - [Try One Card in a Browser](#try-one-card-in-a-browser)
+- [Cards in sleeves or holders](#cards-in-sleeves-or-holders)
 - [How the Two-Lane Pipeline Works](#how-the-two-lane-pipeline-works)
 - [Web App Views & Grading Desk](#web-app-views--grading-desk)
   - [Check a duplex batch](#check-a-duplex-batch)
@@ -38,6 +39,19 @@ This guide covers everyday collection workflows in the CardAtlas web app (and sh
 > - Photos stay in the browser until you choose to add them. The connected library validates the selection before saving; if a photo is flagged, replace that side or choose **Add anyway**.
 > - A single browser upload supports up to **40 cards** and **37 MB** of images.
 > - If the network drops mid-upload, retry the same selection in the same tab. The server tracks the upload ID to prevent duplicate cards. Closing or reloading the tab clears the pending selection.
+
+---
+
+## Cards in sleeves or holders
+
+1. Open **Add cards** and choose **Photos** or **Folder**. Use a photo of each face or files you already have. Leave space around the whole holder so you can check the crop.
+2. For a group of protected cards, select **All cards are in sleeves or holders**. This applies to every card in that import. Add loose cards separately. Choose this option for thin sleeves, photos and cropped scans, since plastic can be invisible to automatic detection.
+3. Check the paired faces and add the cards. In **Cards**, filter by **Protected cards**. Compare the working crop with **Original front** or **Original back**. If the matching set is uncertain, choose **Review identity** and check the printed maker and number before confirming. You can check prices and record your own grade.
+4. For an existing card, open **Details** and choose **Mark as protected**. This clears automatic measurements and AI estimates. A later edit cannot recover source pixels that were never imported. On Apple devices use **Edit protection** or **Edit details → Image protection**.
+
+A protected image can hide wear or reflect a light that looks like damage. The app leaves it out of automatic grading, measurement comparisons and calibration results. It also keeps it separate from second looks. If both saved faces really show a loose card and detection was mistaken, choose **Confirm loose card** (Apple apps use **Loose card**). Removing the holder after taking the photo does not change what the saved image shows.
+
+For storage, batch behavior and command-line imports, see [Protected images](scanning-and-hardware.md#protected-images).
 
 ---
 

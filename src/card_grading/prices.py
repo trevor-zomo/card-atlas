@@ -43,7 +43,7 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from card_grading import identity_drafts, miscut, pricedb
+from card_grading import identity_drafts, miscut, pricedb, protection
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
 
@@ -316,7 +316,7 @@ def best_grade(row: dict) -> tuple[int, float] | None:
 
 def centring_grade(row: dict) -> int | None:
     """The highest grade that the centring of a card's front allows; ``None`` when it was not measured."""
-    if miscut.held(row):
+    if miscut.held(row) or protection.held(row):
         return None
     try:
         worst = float(row.get("centering_worst") or "")
@@ -343,7 +343,7 @@ def condition_grade(row: dict) -> int | None:
 
     See ``condition.assess``. ``None`` when they were not looked at.
     """
-    if miscut.held(row):
+    if miscut.held(row) or protection.held(row):
         return None
     grade = str(row.get("condition_grade") or "").strip()
     return int(grade) if grade.isdecimal() and len(grade) <= 2 and 1 <= int(grade) <= 10 else None
@@ -376,7 +376,7 @@ def own_grade(row: dict) -> int | None:
 
 def ai_grade(row: dict) -> int | None:
     """The AI grader's most likely PSA grade (1 to 10); ``None`` when not graded."""
-    if miscut.held(row):
+    if miscut.held(row) or protection.held(row):
         return None
     text = str(row.get("ai_grade") or "").strip()
     if text.isdigit():
@@ -410,7 +410,7 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     set yet, falls back to the scan ceiling (PSA 9 at most, or 8 before 1980, capped by what was
     measured on its scans). Returns ``None`` when the guide has no price at or below that grade.
     """
-    if miscut.held(row):
+    if miscut.held(row) or protection.held(row):
         return None
     explicit = own_grade(row) or ai_grade(row)
     reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
@@ -427,7 +427,7 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     when priced. Without one, it is the lowest priced grade above ``max_judged_grade`` that the
     scan ceiling still allows. ``None`` when there is none.
     """
-    if miscut.held(row):
+    if miscut.held(row) or protection.held(row):
         return None
     explicit = own_grade(row) or ai_grade(row)
     if explicit is not None:
@@ -469,6 +469,8 @@ class GradingOutlook:
         row = self.row
         if miscut.held(row):
             return miscut.PRICE_NOTE
+        if protection.held(row):
+            return protection.PAUSED
         if self.judged is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
             return ""
         if best_grade(row) is None:

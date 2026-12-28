@@ -4,6 +4,76 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("Protected cards retain prices and an owner grade without offering automatic estimates")
+    func protectedCardReview() throws {
+        let json = """
+        {"card_id":"P","protection":"detected","front_original":"one.tif","back_original":"two.tif",
+         "front_file":"a.jpg","ai_grade":"10","scan_grade":"9","ai_expected":"9.5","price_ungraded":"3.50"}
+        """
+        var card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        #expect(card.isProtected && card.frontOriginal == "one.tif" && card.backOriginal == "two.tif")
+        #expect(!card.hasAIGrade && card.aiGradeNumber == nil && card.aiExpectedGrade == nil)
+        #expect(card.review.grade == nil && card.review.source == .none && card.review.comparison == nil)
+        #expect(card.priceUngraded == "3.50" && CardLogic.primaryGrade(of: card) == nil)
+        #expect(card.gradeAction(expanded: true) == nil && card.gradeAction(expanded: false) == nil)
+        let loose = Card(cardId: "L")
+        func matching(_ filter: CardFilter) -> [String] {
+            CardLogic.filterAndSort(cards: [card, loose], search: "", batch: "", filter: filter,
+                                    sort: .scan, activeSet: nil).map(\.cardId)
+        }
+        #expect(matching(.protected) == ["P"])
+        #expect(matching(.notAIGraded) == ["L"])
+        card.ownGrade = "6"
+        #expect(card.review.source == .owner && CardLogic.primaryGrade(of: card) == 6)
+        var edit = CardEditDraft(card)
+        #expect(edit.edits.isEmpty)
+        edit.values.protection = ""
+        #expect(edit.edits.map(\.id) == ["protection"] && edit.edits.first?.draft == "")
+    }
+
+    @Test("A protected capture survives splitting and restart and requires a capable server")
+    func protectedCardUpload() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let queue = UploadQueue(directory: folder)
+        let cards = Array(repeating: CapturedCard(front: Data([1, 2])), count: 41)
+        do {
+            try await queue.add(batch: "box", cards: cards, singleSided: true, secondLook: true, protectedCards: true)
+            Issue.record("A protected batch was queued as a second look")
+        } catch UploadQueueError.invalidTarget {}
+        try await queue.add(batch: "box", cards: cards, singleSided: true, secondLook: false,
+                            destination: .sample("http://library.test"), protectedCards: true)
+        let reopened = UploadQueue(directory: folder)
+        let captures = await reopened.captures()
+        #expect(captures.count == 2 && captures.allSatisfy { $0.protectedCards == true })
+        let capture = try #require(captures.first)
+        let items = try #require(await reopened.uploadItems(for: capture))
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        var ping = #"{"ok":true,"library":"/cards"}"#
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = url.path == "/api/ping" ? ping : #"{"number":42,"state":"running"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        do {
+            _ = try await api.upload(capture, items: items)
+            Issue.record("An older server received protected images")
+        } catch APIError.httpError(412, _) {}
+        #expect(seen.last(path: "/api/upload") == nil)
+        ping = #"{"ok":true,"library":"/cards","protected_cards":true}"#
+        _ = try await api.upload(capture, items: items)
+        _ = try await api.startImportFolder(batch: "box", folder: "/in", singleSided: true,
+                                            secondLook: false, protectedCards: true)
+        for path in ["/api/import", "/api/upload"] {
+            #expect(seen.last(path: path)?.json["protected"] as? Bool == true)
+        }
+    }
+
     @Test("Storage, reviews and copy decisions send their displayed versions and library")
     func organizationRequests() async throws {
         let seen = RequestLog()
@@ -374,6 +444,8 @@ struct CardGradingKitTests {
         let card = Card(cardId: "box01-0001", batch: "box01")
         store.scanResolution = 300
         store.scanSingleSided = true
+        store.prepareRescan(for: Card(cardId: "protected", batch: "box01", protection: "detected"))
+        #expect(store.preparedRescanID == nil && !store.scanSecondLook && store.scanSingleSided)
         store.prepareRescan(for: card)
         #expect(store.scanBatch == "box01" && store.selectedTab == .scan)
         #expect(store.scanSecondLook && !store.scanSingleSided && store.preparedRescanID == card.cardId)

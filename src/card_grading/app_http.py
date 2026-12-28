@@ -356,6 +356,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     side = query.get("side", ["front"])[0]
                     self._json(app.inspect_boundary(urllib.parse.unquote(boundary_match.group(1)), side,
                                                     with_defects=query.get("defects") == ["1"]))
+                elif (original := re.fullmatch(r"/image/original/([^/]+)/(front|back)", url.path)):
+                    body = app.original_image(urllib.parse.unquote(original[1]), original[2])
+                    self._send(body, "image/jpeg", headers={"Cache-Control": "private, no-store"})
                 elif (corner_match := re.fullmatch(r"/image/corner/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     body, tag = app.corner_image(
                         urllib.parse.unquote(corner_match.group(1)),

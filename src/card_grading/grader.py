@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import duplicates, miscut, prices, rgb
+from card_grading import duplicates, miscut, prices, protection, rgb
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
@@ -41,7 +41,8 @@ class ScanPreparationError(GraderError):
 
 def batch_eligible(row: dict) -> bool:
     """Keep miscuts, unresolved second looks and repeat scans out of standard grading batches."""
-    return bool(row.get("front_file")) and duplicates.original(row) and not miscut.held(row)
+    return (bool(row.get("front_file")) and duplicates.original(row)
+            and not miscut.held(row) and not protection.held(row))
 
 
 def _endpoint_url(base_url: str, suffix: str) -> str:

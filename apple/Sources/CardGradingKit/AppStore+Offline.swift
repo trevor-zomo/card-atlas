@@ -139,11 +139,12 @@ extension AppStore {
     }
 
     /// Card Show Mode can also be opened from a prepared physical copy in Add cards.
-    public func keepCardShowPhoto(front: Data, back: Data?) async -> Bool {
+    public func keepCardShowPhoto(front: Data, back: Data?, protectedCards: Bool = false) async -> Bool {
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
         return await keepCapture(batch: batch.isEmpty ? "card-show" : batch,
                                  cards: [CapturedCard(front: front, back: back)],
-                                 singleSided: back == nil, secondLook: preparedTarget != nil)
+                                 singleSided: back == nil, secondLook: preparedTarget != nil,
+                                 protectedCards: protectedCards)
     }
 
     /// Keeps a capture on the device and uploads it as soon as the server can take it: at once
@@ -154,6 +155,7 @@ extension AppStore {
         singleSided: Bool,
         secondLook: Bool,
         preserveSides: Bool = true,
+        protectedCards: Bool = false,
         sessionTarget: RescanTarget? = nil
     ) async -> Bool {
         let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -163,7 +165,7 @@ extension AppStore {
         do {
             try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided,
                                       secondLook: secondLook, rescanTarget: target, destination: destination,
-                                      preserveSides: preserveSides ? true : nil)
+                                      preserveSides: preserveSides ? true : nil, protectedCards: protectedCards)
         } catch {
             showToast(error.localizedDescription)
             return false
@@ -595,6 +597,9 @@ extension AppStore {
         }
         guard let card = card(withId: cardId) else { return false }
         guard !deviceReadingCardIds.contains(cardId) else { return false }
+        let protectedDraft = card.isProtected ? state.identityQueue?.items.first {
+            $0.id == cardId && $0.canRead && $0.status == .waiting
+        } : nil
         if card.readBy == "hand" {
             showToast("This card was edited by hand \u{2014} edit details to change it")
             return false
@@ -631,12 +636,20 @@ extension AppStore {
         }.value
 
         guard isCurrent(client), !Task.isCancelled else { return false }
-        guard reading.isIdentifiable else {
-            showToast("Could not read this card on \(deviceName)")
-            return false
-        }
-
         do {
+            guard reading.isIdentifiable else {
+                if let protectedDraft, !reading.suggestions.isEmpty {
+                    // Preserve alternatives such as different printings with
+                    // the same player and number. Confirm before pricing.
+                    _ = try await client.decideIdentity(protectedDraft, decision: .stage(reading))
+                    guard isCurrent(client) else { return false }
+                    await refresh()
+                    showToast("Choose Review identity to check the suggested matches.")
+                } else {
+                    showToast("Could not read this card on \(deviceName)")
+                }
+                return false
+            }
             let updated = try await client.submitDeviceRead(cardId, reading: reading)
             guard await invalidateRotatedImages(updated, reading, client) else { return false }
             replaceCard(updated)

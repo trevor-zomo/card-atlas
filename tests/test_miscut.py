@@ -45,7 +45,7 @@ def test_feed_review_preserves_art_and_does_not_block_identification(tmp_path, m
     faces = iter([printed(), printed(stock=True), printed(), printed(stripe=False)])
     # A missing first row is common to both pairs. Only one has adjacent ink on both sides.
     monkeypatch.setattr(capture, "CROP_WORKERS", 1)
-    monkeypatch.setattr(capture, "isolate_card", lambda *args, **kwargs: (next(faces), capture.NOTE_CUT_OFF))
+    monkeypatch.setattr(capture.PageAnalysis, "isolate", lambda *args, **kwargs: (next(faces), capture.NOTE_CUT_OFF))
     page = tmp_path / "page.tif"
     Image.new("RGB", (8, 8)).save(page)
     rows = capture.import_cards(capture.pair_scans([page] * 4), tmp_path, "box", dpi=300)

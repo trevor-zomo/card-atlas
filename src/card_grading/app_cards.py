@@ -20,6 +20,7 @@ from card_grading import (
     identify,
     miscut,
     prices,
+    protection,
     scans,
     sets,
     storage,
@@ -47,7 +48,7 @@ SUBMISSION_COLUMNS = [
 ]
 CODE_FIELDS = identify.CODE_FIELDS
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
-                   "category", "miscut", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN,
+                   "category", "miscut", "protection", KEPT_APART_COLUMN, TRIAGE_COLUMN, duplicates.DUPLICATE_COLUMN,
                    *prices.PRICE_FIELDS)
 
 
@@ -143,7 +144,7 @@ def card_dpi(row: dict, image: Image.Image, other: Image.Image | None = None) ->
 
 def finest_scans(rows: list[dict]) -> dict[str, float]:
     """For every card: the highest resolution (dpi) among its scans, those of a second look counted in."""
-    groups = same_card(rows)
+    groups = measurement_groups(rows)
     return {row["card_id"]: max(_dpi(scan) for scan in groups.get(row["card_id"], [row])) for row in rows}
 
 
@@ -152,7 +153,7 @@ def photo_groups(rows: list[dict]) -> set[str]:
     photos = {r["card_id"] for r in rows if r.get("capture_source") == "photo"}
     if not photos:
         return set()
-    groups = same_card(rows)
+    groups = measurement_groups(rows)
     return photos | {r["card_id"] for cid in photos for r in groups.get(cid, ())}
 
 
@@ -209,6 +210,10 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
+    if protection.held(row):
+        # Also guard imported catalogues that already contain stale estimates.
+        # A personal grade belongs to the collector and remains labelled as such.
+        view.update(dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), ""))
     if miscut.held(row):
         # Keep the measurements available if review clears the flag. A standard
         # centering ratio or learned grade is misleading on a split design.
@@ -216,9 +221,10 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                                    "corner_wear", "border_marks", *grader.AI_GRADE_COLUMNS), ""))
         prices.forget_prices(view)
         view["price_note"] = miscut.PRICE_NOTE
-    # New libraries acquire this column on the first image edit. Both clients
-    # should receive the same shape before and after that edit.
-    view["image_revision"] = row.get("image_revision") or ""
+    # Older catalogues acquire these columns on the first relevant import or edit.
+    # Give both clients the same shape even before that happens.
+    for column in ("image_revision", "protection", "front_original", "back_original"):
+        view[column] = row.get(column) or ""
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
@@ -301,6 +307,8 @@ def clean_field(field: str, value: object) -> str:
         return amount
     if field == "year" and not re.fullmatch(r"(18|19|20)\d\d", text):
         raise ApiError("year: four digits, such as 1981")
+    if field == "protection" and text != protection.MANUAL:
+        raise ApiError("Choose a loose card or an image taken through a sleeve or holder.")
     if field == "miscut" and text not in (miscut.REVIEW, miscut.MARKED):
         raise ApiError("Choose review, marked or a standard cut.")
     if field == "status" and text not in (capture.STATUS_OK, capture.STATUS_REVIEW):
@@ -332,6 +340,8 @@ MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, conf
 
 def is_stale(row: dict) -> bool:
     """Whether a previously measured card still needs the corner and feed-edge checks."""
+    if protection.held(row):
+        return False
     return (not row.get("corners_seen") or not row.get(confidence.EDGE_COLUMN)) and any(
         row.get(column) for column in MEASURE_COLUMNS)
 
@@ -404,10 +414,14 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     scans of the same card: they are measured with it, so that what one scan does not show is
     taken from another (see ``condition.assess_scans``), turned to lie as the card does in ``row``.
     """
+    if protection.held(row):
+        return {}
     opened: list[Image.Image] = []
     try:
         images, stated, first = [], [], {}
         for scan in (row, *rescans):
+            if protection.held(scan):
+                continue
             cut_off = capture.is_cut_off(scan)
             if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
                 if scan is row:
@@ -447,6 +461,11 @@ def same_card(rows: list[dict]) -> dict[str, list[dict]]:
     return {row["card_id"]: group for group in groups.values() if len(group) > 1 for row in group}
 
 
+def measurement_groups(rows: list[dict]) -> dict[str, list[dict]]:
+    """Keep physical links for inventory, but never pool plastic with loose-card evidence."""
+    return same_card([r for r in rows if not protection.held(r)])
+
+
 def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | None = None,
                       stop=None, on_progress=None) -> int:
     """Fill in the centring and the condition of the rows from their images. Returns how many could be centred.
@@ -454,7 +473,7 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
     With the ``catalogue`` that the rows are of, a card that was scanned more than once is
     measured on all its scans together (see ``same_card``).
     """
-    groups = same_card(catalogue) if catalogue else {}
+    groups = measurement_groups(catalogue) if catalogue else {}
     together: dict[tuple, dict] = {}   # what the scans of a card show together is the same for each of them
     measured = 0
     total = len(rows)
@@ -462,7 +481,7 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
         if stop is not None and stop():
             break
         row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
-        if row.get("front_file"):
+        if row.get("front_file") and not protection.held(row):
             others = tuple(other for other in groups.get(row["card_id"], []) if other["card_id"] != row["card_id"])
             fn = _app_attr("measured_row", measured_row)
             if others:

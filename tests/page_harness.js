@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -224,7 +224,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.reconnected = getElementById("connection-notice").hidden && !getElementById("import").disabled;
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
-  if (flags.some(f => ["--first-card","--rescan","--collection"].includes(f)) && !errors.length) {
+  if (flags.some(f => ["--first-card","--rescan","--collection","--protection"].includes(f)) && !errors.length) {
     page.crypto = require("crypto").webcrypto;
     page.URL = {createObjectURL: file => "blob:" + file.name, revokeObjectURL() {}};
     page.FileReader = class {
@@ -786,6 +786,41 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         $("loupe-grid").children.length, stageMode];
       return result;
     })()`, page);
+  }
+  if (flags.includes("--protection") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.protection = {posts: []};
+    page.document.querySelector = selector => selector === "main" ? getElementById("main") : null;
+    const ordinary = page.fetch;
+    page.fetch = async (url, options) => {
+      if (!["/api/import", "/api/upload"].includes(url)) return ordinary(url, options);
+      const body = JSON.parse(options.body);
+      result.posts.push({url, protected: body.protected, second: body.second_look});
+      return {ok: true, json: async () => ({already_added: true, upload_id: body.upload_id})};
+    };
+    getElementById("filter").selectedOptions = [{textContent: "Protected cards"}];
+    run('showCards("protected")');
+    result.tiles = getElementById("grid").children.length;
+    run('openDetail(state.cards[0].card_id)');
+    result.summary = words(getElementById("review-summary"));
+    result.paused = run('["grade-details","remeasure","ai-panel"].every(id => $(id).hidden) && $("rescan-card").disabled');
+    result.correction = getElementById("change-protection").textContent;
+    run('openDetail(state.cards[1].card_id)');
+    result.loose = run('!$("remeasure").hidden && !$("rescan-card").disabled');
+    run('showTab("scan"); chooseSource("photos"); $("batch").value = "box01"; $("protected-input").checked = true;' +
+        ' addFronts([{type:"image/jpeg", size:300, name:"front"}]); gateIntake();' +
+        ' state.reader = {reachable:true}; state.grader = {reachable:false}; $("auto").checked = true; renderProcessing()');
+    result.auto = getElementById("auto-label").textContent;
+    result.graderIgnored = getElementById("readerline").hidden;
+    result.held = getElementById("photo-second").disabled && !getElementById("protected-choice").hidden;
+    await run('addCards("photos")');
+    result.reset = !getElementById("protected-input").checked;
+    run('chooseSource("folder"); $("folder").value = "/mock"; $("protected-input").checked = true; gateIntake()');
+    await run('addCards("folder")');
+    run('chooseSource("feeder")');
+    result.hidden = getElementById("protected-choice").hidden && !run('protectedImport()');
+    result.regularAuto = getElementById("auto-label").textContent;
+    page.fetch = ordinary;
   }
   if (flags.includes("--review") && !errors.length) {
     const run = script => vm.runInContext(script, page);

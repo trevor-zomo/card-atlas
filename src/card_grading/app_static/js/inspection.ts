@@ -8,6 +8,7 @@ interface InspectionCard {
   front_file: string;
   back_file: string;
   miscut?: string;
+  protection?: string;
   grade_review?: {
     action: string;
     front_corners: number | null;
@@ -21,13 +22,14 @@ interface InspectionCard {
 }
 
 function limitingTip(card: InspectionCard) {
-  if (card.miscut || card.grade_review?.action === "verify") return null;
+  if (card.protection || card.miscut || card.grade_review?.action === "verify") return null;
   const factor = card.grade_review?.explanation?.factors.find(f => f.binding && f.area === "corners");
   if (!factor?.side || !factor.corner || !scanTarget(card, "corners", factor.side).available) return null;
   return {side: factor.side, code: factor.corner};
 }
 
 function canShowStage(card: InspectionCard, mode: string): boolean {
+  if (card.protection && mode !== "card") return false;
   if (mode === "centering") return !!card.front_file && !card.miscut;
   return !!(card.front_file || card.back_file);
 }

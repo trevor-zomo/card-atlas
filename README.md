@@ -151,6 +151,8 @@ Open `http://localhost:8765`. An empty library opens directly on **Add cards**:
 3. Select **Add 1 card → Review import** and then the card's picture to inspect corners and enter or confirm details. Browse in **Cards** (use `#58` for exact numbers or `Ryan #58`).
 4. When you are ready for automatic set matching and offline valuations, populate your first set checklist and price guide—see [Populating Checklists & Prices on Day 1](docs/grading-and-pricing.md#populating-checklists--prices-on-day-1).
 
+For [cards in sleeves or holders](docs/user-guide.md#cards-in-sleeves-or-holders), choose **Photos** or **Folder** and select **All cards are in sleeves or holders** to keep the original images and pause automatic grading. Identification and guide prices stay available.
+
 See the [Collector's User Guide](docs/user-guide.md) for all five views (**Home**, **Add cards**, **Cards**, **Sets**, **Tools**), Quick Review, pull lists, Guided cleanup, scan repair, and undo/recovery.
 
 ### 3. Native Mac, iPhone & iPad Apps (`apple/`)

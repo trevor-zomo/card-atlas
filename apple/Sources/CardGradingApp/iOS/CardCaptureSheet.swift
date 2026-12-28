@@ -14,6 +14,7 @@ struct CardCaptureSheet: View {
     @State private var batch = ""
     @State private var singleSided = false
     @State private var secondLook = false
+    @State private var protectedCards = false
     @State private var selection = PhotoSelection()
     private struct CameraRequest: Identifiable { let id = UUID() }
     @State private var cameraRequest: CameraRequest?
@@ -156,7 +157,12 @@ struct CardCaptureSheet: View {
             if selection.hasBacks {
                 Text("Remove the backs first to switch to fronts only.").font(.note).foregroundStyle(AppColors.muted)
             }
-            Toggle("Second look at cards I own", isOn: $secondLook)
+            Toggle("Second look at cards I own", isOn: $secondLook).disabled(protectedCards)
+            if !secondLook && target == nil {
+                Toggle("All cards are in sleeves or holders", isOn: $protectedCards)
+                Text("Keeps the full photos for identification and prices. Automatic grading stays paused.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
         }
         .tint(AppColors.accentFill)
     }
@@ -277,7 +283,8 @@ struct CardCaptureSheet: View {
         guard let approved = await reviewer.review(selection.cards, store: store, secondLook: secondLook, target: target),
               !changed else { return }
         let kept = await store.keepCapture(batch: batch, cards: approved, singleSided: singleSided,
-                                           secondLook: secondLook, sessionTarget: sessionTarget)
+                                           secondLook: secondLook, protectedCards: protectedCards,
+                                           sessionTarget: sessionTarget)
         if kept { dismiss() }
         else { error = "Couldn’t save these photos on this device. They’re still here. Try again." }
     }

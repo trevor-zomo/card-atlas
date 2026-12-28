@@ -81,7 +81,7 @@ struct CardDetailView: View {
     }
 
     private var geometryTaskKey: String {
-        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(card?.miscut ?? "")|\(store.serverURLString)|\(store.connectionStatus.isOnline)"
+        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(card?.miscut ?? "")|\(card?.protection ?? "")|\(store.serverURLString)|\(store.connectionStatus.isOnline)"
     }
 
     var body: some View {
@@ -202,7 +202,7 @@ struct CardDetailView: View {
                             } label: {
                                 Label(isMeasuring ? "Measuring\u{2026}" : "Preview measurements", systemImage: "ruler")
                             }
-                            .disabled(isMeasuring)
+                            .disabled(isMeasuring || card.isProtected)
 
                             if card.readBy != "hand" {
                                 let readingCard = store.deviceReadingCardIds.contains(card.cardId)
@@ -238,8 +238,8 @@ struct CardDetailView: View {
             .task(id: geometryTaskKey) {
                 let key = geometryTaskKey
                 inspectGeometry = nil
-                if card?.hasCutFlag == true {
-                    if stageMode == .centering { stageMode = .card }
+                if card?.automaticGradingPaused == true {
+                    if card?.isProtected == true || stageMode == .centering { stageMode = .card }
                     return
                 }
                 guard card?.frontFile.isEmpty == false, store.connectionStatus.isOnline else { return }
@@ -301,7 +301,7 @@ struct CardDetailView: View {
             )) { target in
                 if let card {
                     ZoomableImageSheet(
-                        relativePath: target.side == "front" ? card.frontFile : card.backFile,
+                        relativePath: imagePath(for: target.side, card: card),
                         title: "\(CardLogic.displayTitle(card)) \u{2014} \(target.side.capitalized)",
                         version: store.imageVersions[card.cardId] ?? 0,
                         geometry: target.side == "front" ? inspectGeometry : nil,
@@ -357,12 +357,21 @@ struct CardDetailView: View {
         }
     }
 
+    private func imagePath(for side: String, card: Card) -> String {
+        switch side {
+        case "original front": return "original/\(card.cardId)/front"
+        case "original back": return "original/\(card.cardId)/back"
+        case "front": return card.frontFile
+        default: return card.backFile
+        }
+    }
+
     private func inspect(_ category: FindingCategory) {
         inspect(category, preferred: category == .all ? activeStageSide : "front")
     }
 
     private func inspect(_ category: FindingCategory, preferred: String) {
-        guard let card else { return }
+        guard let card, !card.isProtected else { return }
         let side = card.frontFile.isEmpty ? "back" : card.backFile.isEmpty ? "front" : preferred
         findingTarget = FindingTarget(cardID: card.cardId, side: side, category: category)
     }
@@ -407,42 +416,46 @@ struct CardDetailView: View {
             ownGrade(card)
             #endif
             noticesAndWorkflowBanners(card)
-            if !card.frontFile.isEmpty || !card.backFile.isEmpty {
+            if !card.isProtected && (!card.frontFile.isEmpty || !card.backFile.isEmpty) {
                 CardCornerLoupeSectionView(card: card, loupeSide: $loupeSide, onZoomCorner: {
                     if card.frontFile.isEmpty { loupeSide = "back" }
                     zoomedCorner = $0
                 })
             }
             SectionCard(padding: 16, spacing: 14) {
-                DisclosureGroup("Grade evidence and confidence", isExpanded: $expandedGrade) {
-                    if let review = card.gradeReview {
-                        CardGradeReviewSection(card: card, review: review, isMeasuring: isMeasuring, inspect: { factor in
-                            if factor.area == "centering" {
-                                showCentering(proxy: proxy)
-                            } else {
-                                inspect(factor.category, preferred: factor.side.isEmpty ? activeStageSide : factor.side)
-                            }
-                        }, perform: performGradeAction)
-                    }
-                    if !card.hasCutFlag && (card.gradeReview?.action != "verify" || card.hasAIGrade) {
-                        CardAIGradeSectionView(card: card)
-                    }
-                }.id(Destination.explanation)
-                Divider()
+                if !card.isProtected {
+                    DisclosureGroup("Grade evidence and confidence", isExpanded: $expandedGrade) {
+                        if let review = card.gradeReview {
+                            CardGradeReviewSection(card: card, review: review, isMeasuring: isMeasuring, inspect: { factor in
+                                if factor.area == "centering" {
+                                    showCentering(proxy: proxy)
+                                } else {
+                                    inspect(factor.category, preferred: factor.side.isEmpty ? activeStageSide : factor.side)
+                                }
+                            }, perform: performGradeAction)
+                        }
+                        if !card.hasCutFlag && (card.gradeReview?.action != "verify" || card.hasAIGrade) {
+                            CardAIGradeSectionView(card: card)
+                        }
+                    }.id(Destination.explanation)
+                    Divider()
+                }
                 DisclosureGroup("All prices and grading fees", isExpanded: $expandedPrices) {
                     CardValueLadderSectionView(card: card)
                     Button("Edit prices") { showEditSheet = true }
                         .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
                 }.id(Destination.prices)
-                Divider()
-                DisclosureGroup("Centering measurements", isExpanded: $expandedCentering) {
-                    if card.hasCutFlag {
-                        Text("Centering is paused because the visible frame may include another card.").font(.note)
-                    } else {
-                        CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
-                                                 onMeasure: { measureCard(card.cardId) })
-                    }
-                }.id(Destination.centering)
+                if !card.isProtected {
+                    Divider()
+                    DisclosureGroup("Centering measurements", isExpanded: $expandedCentering) {
+                        if card.hasCutFlag {
+                            Text("Centering is paused because the visible frame may include another card.").font(.note)
+                        } else {
+                            CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
+                                                     onMeasure: { measureCard(card.cardId) })
+                        }
+                    }.id(Destination.centering)
+                }
             }
             .font(.item.weight(.medium))
             metadataFooter(card)
@@ -471,9 +484,36 @@ struct CardDetailView: View {
             CardReviewOverview(card: card, explain: { reveal(.explanation, proxy: proxy) },
                                showPrices: { reveal(.prices, proxy: proxy) },
                                setCut: { saveField("miscut", $0) }, savingCut: savingGrade)
-            ConditionOverview(card: card, isMeasuring: isMeasuring, perform: performGradeAction,
-                explain: { reveal(.explanation, proxy: proxy) }, centering: { showCentering(proxy: proxy) },
-                inspect: inspect, ownGrade: { reveal(.owner, proxy: proxy) })
+            if !card.isProtected {
+                ConditionOverview(card: card, isMeasuring: isMeasuring, perform: performGradeAction,
+                    explain: { reveal(.explanation, proxy: proxy) }, centering: { showCentering(proxy: proxy) },
+                    inspect: inspect, ownGrade: { reveal(.owner, proxy: proxy) })
+            } else {
+                SectionCard(padding: 16, spacing: 10) {
+                    Label("Automatic grading paused", systemImage: "shield").font(.item.weight(.semibold))
+                    Text("Plastic can hide wear or add glare. You can still identify the card and check its prices.")
+                        .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
+                    FlowLayout(spacing: 8) {
+                        if let item = store.state.identityQueue?.items.first(where: { $0.id == card.cardId }) {
+                            Button("Review identity") {
+                                collectionPage = .identity(kind: item.status == .later ? "later" : nil, cardID: card.id)
+                            }
+                            .disabled(!store.connectionStatus.isOnline)
+                        }
+                        if !card.frontOriginal.isEmpty {
+                            Button("Original front") { zoomedSide = "original front" }
+                        }
+                        if !card.backOriginal.isEmpty {
+                            Button("Original back") { zoomedSide = "original back" }
+                        }
+                        if card.gradeReview?.action == "verify" {
+                            Button("Verify both faces") { performGradeAction(.verify) }
+                        }
+                        Button("Edit protection") { showEditSheet = true }
+                            .disabled(!store.connectionStatus.isOnline)
+                    }.buttonStyle(.tonal)
+                }
+            }
         }
     }
 
@@ -581,10 +621,10 @@ struct CardDetailView: View {
                 Button { showComparison = true } label: { Text("Compare cards").frame(maxWidth: .infinity) }
                     .disabled(store.state.cards.count < 2)
                 Button { preparingRescan = true } label: { Text("Prepare rescan").frame(maxWidth: .infinity) }
-                    .disabled(CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
+                    .disabled(card.isProtected || CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
             }
             .buttonStyle(.tonal).controlSize(.small)
-            if store.state.home?.gradingCenter != nil, !CardLogic.isRescan(card) {
+            if store.state.home?.gradingCenter != nil, !card.isProtected, !CardLogic.isRescan(card) {
                 OrganizerLink(symbol: "checkmark.seal", title: "Grading center",
                               subtitle: "Inspect this copy and compare grades after costs") {
                     collectionPage = .grading(card.id)
@@ -768,13 +808,13 @@ struct CardDetailView: View {
     // MARK: - Actions
 
     private func measureCard(_ cardId: String) {
-        guard !isMeasuring else { return }
+        guard !isMeasuring, card?.isProtected != true else { return }
         if card?.pendingMatch == true { reviewPage = .pair(cardId); return }
         reviewPage = .preview(.card(cardId))
     }
 
     private func reloadGeometry() {
-        guard card?.hasCutFlag != true else { return }
+        guard card?.automaticGradingPaused != true else { return }
         let cardId = currentId
         Task {
             let key = geometryTaskKey

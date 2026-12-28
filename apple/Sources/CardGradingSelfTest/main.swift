@@ -193,6 +193,7 @@ let addedCardFields = [
     "unread", "needs_look", "worth", "grading_gain", "worth_grading", "long_gain", "long_shot",
     "grading_note", "corners_seen", "closer_look", "ladder",
     "grade_review", "ai_grade", "ai_expected", "ai_model", "ai_prob_map", "ai_ev", "edit_version", "image_revision",
+    "protection", "front_original", "back_original",
 ]
 let currentAIFields: Set<String> = ["ai_grade", "ai_expected", "ai_probs", "ai_model", "ai_prob_map", "ai_ev"]
 let removedCardFields = [
@@ -235,10 +236,15 @@ func sameNumber(_ raw: Any?, _ decoded: Int?) -> Bool {
 }
 
 /// Check the shared API contract. The server alone computes the individual grade thresholds.
-func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation) -> Bool {
+func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation, isProtected: Bool) -> Bool {
     let factors = explanation.factors
+    guard !explanation.basis.isEmpty, !explanation.support.isEmpty, !explanation.outlook.isEmpty else { return false }
+    if isProtected {
+        // The holder can obscure the edges. No measured limits or predictions are valid here.
+        return factors.isEmpty && review.level == "unrated" && review.ceiling == nil && review.prediction == nil &&
+            review.frontCorners == nil && review.backCorners == nil
+    }
     guard factors.count == 2, factors.first?.area == "centering",
-          !explanation.basis.isEmpty, !explanation.support.isEmpty, !explanation.outlook.isEmpty,
           factors.allSatisfy({ !$0.name.isEmpty && !$0.detail.isEmpty && ["front", "back", ""].contains($0.side) })
     else { return false }
     let limits = factors.compactMap(\.limit)
@@ -302,6 +308,7 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
         ("long_price", \.longPrice), ("centring_grade", \.centringGrade), ("scan_grade", \.scanGrade),
         ("condition_grade", \.conditionGrade), ("set_aside", \.setAside), ("triage", \.triage), ("miscut", \.miscut),
         ("ai_grade", \.aiGrade), ("ai_expected", \.aiExpected), ("ai_model", \.aiModel),
+        ("protection", \.protection), ("front_original", \.frontOriginal), ("back_original", \.backOriginal),
     ]
     let flagFields: [(String, KeyPath<Card, Bool>)] = [
         ("unread", \.unread), ("needs_look", \.needsLook), ("worth_grading", \.worthGrading), ("long_shot", \.longShot),
@@ -338,7 +345,9 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
                     mismatch("grade_review", card.cardId)
                 }
                 if let explanation = review.explanation {
-                    if !validEvidence(review, explanation) { mismatch("grade_review.explanation", card.cardId) }
+                    if !validEvidence(review, explanation, isProtected: card.isProtected) {
+                        mismatch("grade_review.explanation", card.cardId)
+                    }
                 } else {
                     withoutEvidence += 1
                 }

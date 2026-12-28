@@ -51,6 +51,7 @@ from card_grading import (
     offline,
     pricedb,
     prices,
+    protection,
     quick_review,
     repairs,
     rescan_center,
@@ -461,6 +462,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         held = identity_drafts.held_ids(self.library, rows)
         return {
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
+                           and not protection.held(row)
                            and row.get("duplicate") != duplicates.RESCAN
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
@@ -525,6 +527,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "ok": True,
             "app": "card-grading",
             "version": 1,
+            "protected_cards": True,
             "targeted_rescans": True,
             "guided_rescans": True,
             "library_name": resolved.name,
@@ -579,6 +582,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if scan_folder and bool(options.get("single_sided")) != (pairing == "fronts"):
             raise ApiError("Check the fronts-only setting for the selected scan folder.")
 
+        protected = capture_quality.protected_import(options)
         rescan = rescan_center.prepare(self.library, options)
         if rescan and rescan.get("rescan_target") and len(raw_cards) != 1:
             raise ApiError("Upload only the selected card for a prepared rescan.")
@@ -590,9 +594,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         for idx, item in enumerate(raw_cards, start=1):
             if not isinstance(item, dict):
                 raise ApiError(f"card {idx}: expected an object with 'front' image")
-            front_bytes = capture_quality.decode_image(item.get("front"), f"card {idx} front")
+            front_bytes = capture_quality.decode_image(item.get("front"), f"card {idx} front", source=True)
             back_raw = item.get("back")
-            back_bytes = capture_quality.decode_image(back_raw, f"card {idx} back") if back_raw else None
+            back_bytes = capture_quality.decode_image(back_raw, f"card {idx} back", source=True) if back_raw else None
             decoded.append((front_bytes, back_bytes))
 
         single_sided = bool(options.get("single_sided")) or all(back is None for _, back in decoded)
@@ -614,6 +618,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         replaced = raw_cards[idx - 1].get("replacement", False)
                         pages.append(capture.CardScan(front, back, pairing, replaced))
                 common = dict(upload_id=upload_id, rescan=rescan, stop_event=job.stop,
+                              protected=protected,
                               on_check=capture_quality.load_review(self, job, options),
                               on_progress=lambda done, total, _: self._cropping(job, done, total))
                 if scan_folder:

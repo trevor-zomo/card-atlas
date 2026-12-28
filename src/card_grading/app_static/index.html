@@ -122,6 +122,12 @@
           </button>
         </div>
 
+        <label class="check" id="protected-choice">
+          <input type="checkbox" id="protected-input">
+          <span>All cards are in sleeves or holders
+            <small>Keep the full images for reference. Identify cards and check prices with automatic grading paused.</small>
+          </span>
+        </label>
         <div id="from-photos">
           <div id="photo-rescan" hidden>
             <label class="check"><input type="checkbox" id="photo-second">
@@ -177,7 +183,7 @@
               <path d="M24 74h96m-96 9h7m5 0h3"/>
             </svg>
             <div><h3>Short edge first</h3>
-              <p>Start with standard cards vertical. Let the guides just touch the stack. Both sides are scanned unless you select Fronts only.</p>
+              <p>Use loose paper cards. Let the guides just touch the stack. For cards in sleeves or holders, use Photos or Folder.</p>
             </div>
           </div>
           <div class="scanner-status">
@@ -191,7 +197,7 @@
             <select id="device"><option value="">Auto (first Epson card scanner)</option></select>
             <label for="resolution">Resolution</label>
             <select id="resolution"><option value="300">300 dpi (faster, less corner detail)</option><option value="600">600 dpi (finer detail, slower)</option></select>
-            <label class="check"><input type="checkbox" id="fullarea"> Full scan area for sleeved or tall cards</label>
+            <label class="check"><input type="checkbox" id="fullarea"> Full scan area for tall cards</label>
             <label class="check"><input type="checkbox" id="flip"> Flip upside-down fronts before identification</label>
           </details>
         </div>
@@ -210,7 +216,7 @@
         <div id="add-error" class="field-error" role="alert" hidden></div>
         <p id="scanhint" role="status" hidden></p>
         <div class="after-add">
-          <label class="check"><input type="checkbox" id="auto"> <span>Automatically identify and grade cards<small id="auto-help"></small></span></label>
+          <label class="check"><input type="checkbox" id="auto"> <span><span id="auto-label">Automatically identify and grade cards</span><small id="auto-help"></small></span></label>
           <div class="readerline" id="readerline" hidden>
             <span class="dot" id="readerdot"></span>
             <span class="text" id="readertext"></span>
@@ -393,6 +399,7 @@
             <option value="unidentified">Not identified</option>
             <option value="missingback">No back scan</option>
             <option value="notmeasured">Not measured</option>
+            <option value="protected">Protected cards</option>
             <option value="rescans">Rescans (hidden elsewhere)</option>
           </optgroup>
         </select>
@@ -691,7 +698,7 @@
               <span class="muted kbd-hints">Keys <kbd>1</kbd>&ndash;<kbd>9</kbd>, <kbd>0</kbd> for 10</span>
             </summary>
             <div class="grades" id="grades"></div>
-            <p class="queue-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
+            <p class="queue-help" id="own-grade-help">Your grade takes priority in the value comparison. Clear it to use the estimate again.</p>
           </details>
         </div>
         <div id="price-details" hidden>
@@ -758,6 +765,7 @@
 
           <div class="cardactions">
             <div class="group">
+              <button id="change-protection" type="button">Mark as protected</button>
               <button id="remeasure" type="button" title="Re-measure centering, corners and border marks for this card">Re-measure condition</button>
             </div>
             <div class="group" id="deletebox"></div>

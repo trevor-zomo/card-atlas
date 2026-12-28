@@ -547,6 +547,7 @@ function renderTable(slice, viewIds) {
       : card.ai_grade
         ? h("span", { className: "badge " + (review?.level === "low" ? "warn" : Number(card.ai_grade) >= 9 ? "emerald" : "") },
             `AI ${card.ai_grade}` + (card.ai_expected ? ` (${Number(card.ai_expected).toFixed(1)})` : ""))
+        : card.protection ? h("span", {className: "badge"}, "Protected")
         : card.scan_grade
           ? h("span", { className: "badge", title: "Scan ceiling" }, estimate(card))
           : h("span", { className: "muted" }, "\u2014");
@@ -628,6 +629,7 @@ function tile(card, listIds, selectable = true, face = "front") {
   }
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
+  else if (card.protection) floatLeft = h("span", {className: "float-tag", title: "Automatic grading paused"}, "Protected");
   else if (review?.edge_status === "sensitive" || review?.conflict)
     floatLeft = h("span", { className: "float-tag amber", title: review.warnings.join(" ") },
       review.edge_status === "sensitive" ? "Check edges" : "Check grade");

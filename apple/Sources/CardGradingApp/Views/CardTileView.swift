@@ -13,6 +13,7 @@ struct CardTileView: View {
         if !card.ownGrade.isEmpty {
             return ("My \(card.ownGrade)", .gold, false)
         }
+        if card.isProtected { return ("Protected", .neutral, true) }
         let low = card.gradeReview?.level == "low"
         if let grade = card.aiGradeNumber {
             return ("AI \(grade)", low ? .warn : (grade >= 9 ? .good : .accent), false)

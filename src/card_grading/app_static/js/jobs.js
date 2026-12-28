@@ -273,11 +273,11 @@ function renderPipeline() {
   const cards = (state.cards || []).filter(card => !scope || card.batch === scope);
   const kept = cards.filter(card => !isRescan(card));
   const count = number => number.toLocaleString();
-  const fronts = cards.filter(card => card.front_file);
+  const fronts = cards.filter(card => card.front_file && !card.protection);
   const waits = {
     measure: fronts.filter(card => !card.corners_seen).length,
     read: cards.filter(isUnread).length,
-    grade: kept.filter(card => card.front_file && !card.ai_grade).length
+    grade: kept.filter(card => card.front_file && !card.protection && !card.ai_grade).length
   };
   const known = kept.filter(card => card.year && card.brand && card.card_number).length;
   const priced = kept.filter(hasPrices).length;

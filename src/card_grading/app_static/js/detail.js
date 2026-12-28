@@ -16,7 +16,8 @@ function syncReviewPanel() {
   for (const name of reviewPanels) $("panel-" + name).setAttribute("aria-pressed", String(name === reviewPanel));
   $("detail").dataset.panel = reviewPanel;
   $("review-summary").hidden = $("review-links").hidden = !review;
-  $("stage-bar").hidden = $("inspection-tools").hidden = !inspect;
+  $("inspection-tools").hidden = !inspect;
+  $("stage-bar").hidden = !inspect || !!current()?.protection;
   const held = current()?.grade_review?.action === "verify";
   $("grade-input").hidden = held || !review && reviewPanel !== "prices";
   $("ladder-panel").hidden = held;
@@ -375,7 +376,7 @@ function setStageMode(mode) {
 
 function renderStageSwitcher(card) {
   const bar = $("stage-bar");
-  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file, !!card.miscut].join("|");
+  const key = [card.card_id, stageMode, !!card.front_file, !!card.back_file, !!card.miscut, card.protection].join("|");
   if (bar.dataset.key === key) return;
   bar.dataset.key = key;
   const toggles = STAGE_MODES.map(mode => {
@@ -423,7 +424,7 @@ function scanCommands(side, both, paired) {
       renderStage(current());
       $("scan-layout").focus({preventScroll:true});
     }}, collectionIcon(paired ? "scan" : "compare"), h("span", {}, paired ? "One side" : "Both"));
-  const outline = h("button", {type:"button", id:"outline-scan", ariaPressed:String(stageMode === "boundary"),
+  const outline = !current()?.protection && h("button", {type:"button", id:"outline-scan", ariaPressed:String(stageMode === "boundary"),
     title:"Show detected edges and measured corners (B)", onclick:() => {
       setStageMode(stageMode === "boundary" ? "card" : "boundary");
       $("outline-scan").focus({preventScroll:true});
@@ -452,7 +453,7 @@ function renderStage(card) {
   const both = !!(card.front_file && card.back_file);
   const paired = both && stageMode === "card" && showBoth;
   const sidesKey = [card.card_id, stageMode, paired ? "pair" : side, card.front_file, card.back_file, scanVersion(card),
-    card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as].join("|");
+    card.dpi, card.scanned_at, card.note, card.duplicate, card.same_as, card.protection].join("|");
   const sides = $("sides");
   if (sidesKey === lastSidesKey) {
     // Selecting the other face keeps both decoded images and their focus targets.
@@ -774,7 +775,7 @@ async function loadBoundary(card, key) {
 $("inspect-tips").onclick = () => inspectArea("findings", "corners", loupeSide);
 function renderLoupe(card) {
   const panel = $("loupe-panel");
-  panel.hidden = !card[loupeSide + "_file"] || !["review", "inspect"].includes(reviewPanel) ||
+  panel.hidden = !!card.protection || !card[loupeSide + "_file"] || !["review", "inspect"].includes(reviewPanel) ||
     stageMode === "findings" || stageMode === "centering";
   if (panel.hidden) {
     clearTimeout(previewTimer);
@@ -896,9 +897,10 @@ function renderCenteringBars(card) {
 
 function renderGradeReview(card) {
   const panel = $("grade-review"), r = card.grade_review;
-  panel.hidden = !r;
+  $("grade-details").hidden = !!card.protection;
+  panel.hidden = !r || !!card.protection;
   panel.replaceChildren();
-  if (!r) return;
+  if (panel.hidden) return;
   const label = { high: "High", moderate: "Moderate", low: "Low", unrated: "Unrated" }[r.level];
   const why = r.explanation;
   const action = { verify: "Check the scan pair", rescan: "Rescan recommended", optional: "Rescan optional",
@@ -942,7 +944,7 @@ function renderGradeReview(card) {
 
 function renderAiPanel(card) {
   const checkPair = card.grade_review?.action === "verify";
-  $("ai-panel").hidden = !!card.miscut || checkPair;
+  $("ai-panel").hidden = !!card.protection || !!card.miscut || checkPair;
   if ($("ai-panel").hidden) {
     $("ai-panel").replaceChildren();
     return;
@@ -1088,7 +1090,12 @@ function fillDetail(fields) {
   const card = current();
   if (!card) return;
   $("dcode").textContent = nice(card.player) || "Unidentified card";
-  $("card-grading").hidden = !state.home?.grading_center || isRescan(card);
+  $("card-grading").hidden = !state.home?.grading_center || isRescan(card) || !!card.protection;
+  $("remeasure").hidden = !!card.protection;
+  $("change-protection").textContent = card.protection ? "Confirm loose card" : "Mark as protected";
+  $("own-grade-help").textContent = card.protection
+    ? "Your grade is a personal record. Automatic estimates stay paused for protected images."
+    : "Your grade takes priority in the value comparison. Clear it to use the estimate again.";
   $("card-grading").onclick = () => openGradingCenter(card.card_id);
   $("find-card").hidden = !state.home?.storage || isRescan(card);
   $("find-card").onclick = () => openStorage("card", {cid:card.card_id});
@@ -1130,6 +1137,7 @@ function fillDetail(fields) {
 
   const copies = card.card_code ? state.cards.filter(other => other.card_code === card.card_code && !isRescan(other)).length : 0;
   const facts = [
+    card.protection && (card.protection === "detected" ? "Holder detected" : "Protected card"),
     card.card_size && card.card_size !== "standard" && `${card.card_size} card`,
     copies > 1 && (copyName(card) || `${copies} copies in library`),
     card.dpi && `${card.dpi} dpi scan`,
@@ -1251,7 +1259,7 @@ async function decideAll(proposal, duplicate) {
   } catch (error) { await selectionError(error); }
 }
 
-const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut",
+const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut", "protection",
   "price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
@@ -1467,13 +1475,22 @@ async function rotate(side, degrees) {
     await refresh();
   } catch (error) { toast(error.message); }
 }
+$("change-protection").onclick = () => {
+  const card = current();
+  if (!card) return;
+  const prompt = card.protection
+    ? "Do these saved images show a loose card without plastic? Confirming resumes automatic grading."
+    : "Mark these images as protected? This clears automatic measurements and AI estimates. Your grade, identity and prices stay saved.";
+  if (window.confirm(prompt)) save({protection: card.protection ? "" : "manual"}, card);
+};
+
 async function remeasureCard() {
-  if (!selected || $("remeasure").disabled) return;
+  if (!selected || current()?.protection || $("remeasure").disabled) return;
   await previewMeasurements("card", {card_id: selected});
 }
 async function aiGradeCurrentCard() {
   const cardId = selected;
-  if (!cardId || aiGradingCard || current()?.miscut) return;
+  if (!cardId || aiGradingCard || current()?.miscut || current()?.protection) return;
   aiGradingCard = true;
   renderCardReview(current());
   if ($("aigrade-card")) $("aigrade-card").disabled = true;

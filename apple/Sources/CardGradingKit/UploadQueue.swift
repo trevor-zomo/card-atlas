@@ -67,6 +67,8 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     public var destination: CaptureDestination?
     /// Set only for sides explicitly chosen by the collector. Older captures omit this flag.
     public var preserveSides: Bool?
+    /// Optional for captures saved before protected imports were supported.
+    public var protectedCards: Bool?
     public var scanPairing: ScanPairing?
     public var takenAt: Date
     public var cards: [QueuedCard]
@@ -272,9 +274,11 @@ public actor UploadQueue {
         rescanTarget: RescanTarget? = nil,
         destination: CaptureDestination? = nil,
         preserveSides: Bool? = nil,
+        protectedCards: Bool = false,
         takenAt: Date = Date()
     ) throws -> [QueuedCapture] {
         guard !cards.isEmpty else { throw UploadQueueError.nothingToKeep }
+        if protectedCards && secondLook { throw UploadQueueError.invalidTarget }
         let pairing = cards[0].scanPairing
         guard cards.allSatisfy({ $0.scanPairing == pairing }),
               pairing == nil || (singleSided == (pairing == .fronts) && preserveSides != true) else {
@@ -317,6 +321,7 @@ public actor UploadQueue {
                     preserveSides: preserveSides, takenAt: takenAt.addingTimeInterval(Double(position) * 0.001), cards: files, bytes: bytes
                 )
                 capture.scanPairing = part.first?.scanPairing
+                capture.protectedCards = protectedCards ? true : nil
                 try write(capture, in: saving)
                 // only a capture that is whole gets its name
                 try FileManager.default.moveItem(at: saving, to: folder.appendingPathComponent(id, isDirectory: true))

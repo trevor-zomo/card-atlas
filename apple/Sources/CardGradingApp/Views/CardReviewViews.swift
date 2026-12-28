@@ -14,6 +14,7 @@ struct CardReviewOverview: View {
     let savingCut: Bool
 
     private var explanation: String {
+        if card.isProtected { return card.ownGrade.isEmpty ? "Sleeve or holder" : "Your own grade" }
         if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
         return switch card.review.source {
         case .owner: "Used for the price comparison."
@@ -24,7 +25,7 @@ struct CardReviewOverview: View {
     }
 
     private var comparison: CardReviewSummary.Comparison? {
-        guard !card.hasCutFlag, card.gradeReview?.action != "verify" else { return nil }
+        guard !card.automaticGradingPaused, card.gradeReview?.action != "verify" else { return nil }
         return card.review.comparison
     }
 
@@ -52,6 +53,7 @@ struct CardReviewOverview: View {
     }
 
     private var reference: String {
+        guard !card.isProtected else { return "" }
         let source = card.review.source
         return [
             source == .owner && !card.aiGrade.isEmpty ? "AI estimate \(card.aiGrade)" : nil,
@@ -75,7 +77,8 @@ struct CardReviewOverview: View {
                 .background(summary.grade == nil ? AppColors.raisedBackground : AppColors.accentSoft,
                             in: RoundedRectangle(cornerRadius: 14))
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(card.hasCutFlag && summary.grade == nil ? "Cut review" : summary.source.title).font(.heading)
+                    Text(summary.grade == nil && card.isProtected ? "Protected card" :
+                         card.hasCutFlag && summary.grade == nil ? "Cut review" : summary.source.title).font(.heading)
                     Text(explanation).font(.note).foregroundStyle(AppColors.muted)
                     if !reference.isEmpty {
                         Text(reference).font(.note.weight(.medium))
@@ -83,10 +86,12 @@ struct CardReviewOverview: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Why?", action: explain)
-                    .buttonStyle(.plain).font(.note.weight(.semibold))
-                    .foregroundStyle(AppColors.accent)
-                    .accessibilityLabel("Explain the grade")
+                if !card.isProtected {
+                    Button("Why?", action: explain)
+                        .buttonStyle(.plain).font(.note.weight(.semibold))
+                        .foregroundStyle(AppColors.accent)
+                        .accessibilityLabel("Explain the grade")
+                }
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(summary.recommendation).font(.item.weight(.semibold))

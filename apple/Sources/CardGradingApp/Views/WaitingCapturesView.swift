@@ -103,6 +103,7 @@ struct WaitingCapturesView: View {
         let facts = [
             "\(cards) \(cards == 1 ? "card" : "cards")",
             capture.singleSided ? "fronts only" : nil,
+            capture.protectedCards == true ? "protected · grading paused" : nil,
             capture.rescanTarget.map { "Rescan for \($0.cardID)" } ?? (capture.secondLook ? "second look" : nil),
             ByteCountFormatter.string(fromByteCount: Int64(capture.bytes), countStyle: .file),
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")

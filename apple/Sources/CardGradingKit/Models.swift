@@ -465,6 +465,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var rarity: String
     public var category: String
     public var miscut: String
+    public var protection: String
+    public var frontOriginal: String
+    public var backOriginal: String
+    public var isProtected: Bool { !protection.isEmpty }
+    public var automaticGradingPaused: Bool { isProtected || hasCutFlag }
     public var hasCutFlag: Bool { miscut == "review" || miscut == "marked" }
     public var keptApart: String
     public var triage: String
@@ -513,7 +518,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case batch, position, dpi, status, note, sides, duplicate, year, brand, player, team, alert
-        case value, rarity, category, miscut, triage, unread, worth, ladder
+        case value, rarity, category, miscut, triage, unread, worth, ladder, protection
+        case frontOriginal = "front_original"
+        case backOriginal = "back_original"
         case aiGrade = "ai_grade"
         case specimenID = "specimen_id", captureID = "capture_id", gradingStatus = "grading_status"
         case gradeReview = "grade_review"
@@ -633,6 +640,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         rarity: String = "",
         category: String = "",
         miscut: String = "",
+        protection: String = "",
+        frontOriginal: String = "",
+        backOriginal: String = "",
         keptApart: String = "",
         triage: String = "",
         judgedGrade: String = "",
@@ -717,6 +727,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         self.rarity = rarity
         self.category = category
         self.miscut = miscut
+        self.protection = protection
+        self.frontOriginal = frontOriginal
+        self.backOriginal = backOriginal
         self.keptApart = keptApart
         self.triage = triage
         self.judgedGrade = judgedGrade
@@ -801,6 +814,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         rarity = c.decodeFlexibleString(.rarity)
         category = c.decodeFlexibleString(.category)
         miscut = c.decodeFlexibleString(.miscut)
+        protection = c.decodeFlexibleString(.protection)
+        frontOriginal = c.decodeFlexibleString(.frontOriginal)
+        backOriginal = c.decodeFlexibleString(.backOriginal)
         keptApart = c.decodeFlexibleString(.keptApart)
         triage = c.decodeFlexibleString(.triage)
         specimenID = try? c.decode(String.self, forKey: .specimenID)

@@ -1659,6 +1659,24 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runt
     assert "Printed detail" not in review["cleared"] and "Limits grade" in review["cleared"] and review["closed"]
 
 
+def test_protected_card_import_and_review_controls(js_runtime, server, tmp_path):
+    state = call(server + "/api/state")[1]
+    state["cards"][0].update(protection="detected", front_original="front.tif", back_original="back.tif",
+                             review_summary={"source": "none", "grade": None}, grade_review={"action": "inspect"})
+    report = _run_page(js_runtime, tmp_path, state, "--protection")
+    assert not report["errors"]
+    result = report["protection"]
+    assert result["tiles"] == 1 and result["paused"] and result["loose"]
+    assert "Automatic grading paused" in result["summary"] and "Original back" in result["summary"]
+    assert "Review identity" in result["summary"]
+    assert result["correction"] == "Confirm loose card"
+    assert result["held"] and result["hidden"] and result["reset"]
+    assert result["auto"] == "Automatically identify and price cards" and result["graderIgnored"]
+    assert result["regularAuto"] == "Automatically identify and grade cards"
+    assert result["posts"] == [{"url": route, "protected": True, "second": False}
+                               for route in ("/api/upload", "/api/import")]
+
+
 def test_prepared_rescan_applies_to_one_box_source_and_capture(js_runtime, server, tmp_path):
     report = _load_page(js_runtime, server, tmp_path, "--rescan")
     assert not report["errors"]
@@ -1895,6 +1913,7 @@ def test_ping_and_upload_cards(server, library):
     status, ping = call(server + "/api/ping")
     assert status == 200
     assert ping["ok"] is True and ping["app"] == "card-grading" and ping["cards"] == 3 and not ping["auth_required"]
+    assert ping["protected_cards"] is True
     assert ping["targeted_rescans"] is True
     assert ping["guided_rescans"] is True
     assert ping["library_key"] == call(server + "/api/state")[1]["home"]["source"]["key"]
@@ -3176,7 +3195,9 @@ def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
         state.close()
 
 
-@pytest.mark.parametrize("change", ["rotate_front", "replace_back", "delete", "switch_grader", "miscut", "rescan"])
+@pytest.mark.parametrize("change", [
+    "rotate_front", "replace_back", "delete", "switch_grader", "miscut", "rescan", "protected",
+])
 def test_background_grader_discards_late_changes(library, monkeypatch, change):
     state = app.CardApp(library)
     key = "box01-0002"
@@ -3190,6 +3211,8 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
             make_card((1, 2, 3)).save(library / row["back_file"])
         elif change == "delete":
             state.delete_card(key)
+        elif change == "protected":
+            state.update_card(key, {"protection": "manual"})
         elif change in ("miscut", "rescan"):
             columns, rows = app.read_catalogue(library)
             edited = next(r for r in rows if r["card_id"] == key)
@@ -3208,7 +3231,7 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
         state.close()
 
 
-@pytest.mark.parametrize("change", ["miscut", "second_look", "swap", "grader"])
+@pytest.mark.parametrize("change", ["miscut", "second_look", "swap", "grader", "protection"])
 def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, change):
     state = app.CardApp(library)
     _, rows = app.read_catalogue(library)
@@ -3224,7 +3247,7 @@ def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, chan
                 app.save_settings(library, {app.GRADER_URL: "http://127.0.0.1:1"})
             else:
                 columns, edited = app.read_catalogue(library)
-                edited[1][change] = "review"
+                edited[1][change] = "manual" if change == "protection" else "review"
                 app.write_catalogue(library, columns, edited)
         return {"grade": 8, "expected_grade": 8.0, "probs": {str(i): float(i == 8) for i in range(1, 11)}}
 

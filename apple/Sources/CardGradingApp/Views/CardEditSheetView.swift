@@ -15,7 +15,8 @@ struct CardQuickGradeSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text("Your grade takes priority in the value comparison. Clear it to use the estimate again.")
+                    Text(card.isProtected ? "Your grade is a personal record. Automatic grading stays paused." :
+                         "Your grade takes priority in the value comparison. Clear it to use the estimate again.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -182,6 +183,16 @@ struct EditCardDetailsSheet: View {
                     Text("Possible miscut").tag("review")
                     Text("Miscut · error card").tag("marked")
                 }
+
+                Picker("Image protection", selection: $draft.values.protection) {
+                    Text("Loose card").tag("")
+                    Text("Sleeve or holder").tag("manual")
+                    if card.protection == "detected" {
+                        Text("Sleeve or holder detected").tag("detected")
+                    }
+                }
+                Text("Marking a card as protected clears automatic grades. Choose Loose card only for images without plastic.")
+                    .font(.note).foregroundStyle(AppColors.muted)
 
                 TextField("Notes", text: $draft.values.note, axis: .vertical)
                     .lineLimit(3 ... 6)

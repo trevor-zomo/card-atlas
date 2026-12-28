@@ -39,8 +39,17 @@ def issue(code, side="", *, advice="", card_id="") -> dict:
     return dict(code=code, side=side, title=title, advice=advice or tip, card_id=card_id)
 
 
-def decode_image(encoded: object, label: str) -> bytes:
-    """The identical EXIF correction and format checks run during preview and import."""
+def protected_import(options: dict) -> bool:
+    requested = options.get("protected", False)
+    if not isinstance(requested, bool):
+        raise ApiError("Choose whether all images show protected cards.")
+    if requested and (options.get("second_look") or options.get("rescan_target") or options.get("rescan_step")):
+        raise ApiError("Import protected cards separately from second looks.")
+    return requested
+
+
+def decode_image(encoded: object, label: str, *, source: bool = False) -> bytes:
+    """Validate uploaded pixels. Import can keep original bytes and apply EXIF once in _crop_page."""
     if not isinstance(encoded, str) or not encoded.strip():
         raise ApiError(f"{label}: image data is required")
     text = encoded.strip()
@@ -54,6 +63,8 @@ def decode_image(encoded: object, label: str) -> bytes:
         with Image.open(io.BytesIO(raw)) as img:
             dpi = scans.stated_dpi(img)
             img.load()
+            if source and img.format in capture.SOURCE_EXTENSIONS:
+                return raw
             capture.turn_as_held(img)
             return jpeg(img.convert("RGB"), dpi=(dpi, dpi) if dpi else None)
     except Image.DecompressionBombError as error:
@@ -68,9 +79,18 @@ def jpeg(image: Image.Image, *, dpi=None) -> bytes:
     return out.getvalue()
 
 
-def photo(encoded, label: str) -> tuple[Image.Image, str]:
-    with Image.open(io.BytesIO(decode_image(encoded, label))) as image:
-        return capture.isolate_photo(image)[:2]
+def photo(encoded, label: str, *, declared: bool = False) -> tuple[Image.Image, str]:
+    raw = decode_image(encoded, label, source=True)
+    return cropped_photo(raw, declared=declared)[:2]
+
+
+def cropped_photo(raw: bytes, *, declared: bool = False) -> tuple[Image.Image, str, bool]:
+    """Preview and repair the same pixels as an upload, with EXIF applied once."""
+    with Image.open(io.BytesIO(raw)) as image:
+        capture.turn_as_held(image)
+        analysis = capture.PageAnalysis(image, declared=declared)
+        card, note, _ = analysis.photo()
+        return card, note, analysis.protected
 
 
 def _around(grey: np.ndarray, patch: np.ndarray, share: int, start: int = 0) -> list[float]:
@@ -284,6 +304,7 @@ def scan_pairing(options: dict, cards: list) -> str:
 
 def check(app, options: dict) -> dict:
     """Check unsaved photos locally. Never ask a remote model to read them."""
+    declared = protected_import(options)
     cards = options.get("cards")
     if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_UPLOAD_CARDS:
         raise ApiError(f"Choose between 1 and {MAX_UPLOAD_CARDS} cards.")
@@ -297,7 +318,7 @@ def check(app, options: dict) -> dict:
         images, notes = {}, {}
         for side in SIDES:
             if side == "front" or card.get(side):
-                images[side], notes[side] = photo(card.get(side), f"card {number} {side}")
+                images[side], notes[side] = photo(card.get(side), f"card {number} {side}", declared=declared)
         if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),

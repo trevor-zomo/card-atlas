@@ -27,6 +27,7 @@ from card_grading import (
     match_evidence,
     pairing,
     prices,
+    protection,
     specimens,
 )
 from card_grading.app_cards import load_places, remeasure_groups
@@ -198,6 +199,8 @@ class Proposal:
     key: str
     sources: dict[str, dict | None]
     suggestions: dict[str, dict]
+    replacement: bytes
+    protected: bool
 
 
 def _selection(app, options, rows, records):
@@ -235,10 +238,7 @@ def _prepare(app, options) -> Proposal:
     side = options.get("side")
     if side not in SIDES or ("plan" not in options and bool(options.get("photo")) == bool(options.get("other_id"))):
         raise ApiError("Choose a side and either one replacement photo or one neighboring card.")
-    data, note = b"", ""
-    if options.get("photo"):
-        photo, note = capture_quality.photo(options["photo"], side)
-        data = capture_quality.jpeg(photo)
+    data, note, replacement, protected = b"", "", b"", False
     if "plan" in options:
         app.await_guide()
     with app.lock:
@@ -246,15 +246,23 @@ def _prepare(app, options) -> Proposal:
         records = identity_drafts.records(app.library)
         selected, sources, suggestions = _selection(app, options, rows, records)
         photos = {r["card_id"]: {s: _bytes(app.library, r, s) for s in SIDES} for r in selected}
-        incoming = {key: photos[source["card_id"]][side] if source else data for key, source in sources.items()}
-        for key, payload in incoming.items():
-            if not payload:
-                raise ApiError("Both cards need this side to exchange scans. Replace the missing photo first.")
-            photos[key][side] = payload
+    if options.get("photo"):
+        # A multi-card repair may replace just one missing face. Use that
+        # destination's protection setting when the photo has no physical scale.
+        declared = any(protection.held(r) for r in selected if sources[r["card_id"]] is None)
+        replacement = capture_quality.decode_image(options["photo"], side, source=True)
+        photo, note, protected = capture_quality.cropped_photo(replacement, declared=declared)
+        data = capture_quality.jpeg(photo)
+    incoming = {key: photos[source["card_id"]][side] if source else data for key, source in sources.items()}
+    for key, payload in incoming.items():
+        if not payload:
+            raise ApiError("Both cards need this side to exchange scans. Replace the missing photo first.")
+        photos[key][side] = payload
     known = capture_quality.index(app.library, rows, photos, drafts=records)
     checks = []
     digest = hashlib.sha256()
     digest.update(str(side).encode())
+    digest.update(replacement)
     digest.update(str(options.get("plan", "")).encode())
     for row in selected:
         cid = row["card_id"]
@@ -273,7 +281,8 @@ def _prepare(app, options) -> Proposal:
             issues.append(capture_quality.issue("pair", advice="The names still differ. Check the proposed pairing."))
         checks.append({"card_id": cid, "issues": issues})
         digest.update(hashlib.sha256(photos[cid][side]).digest())
-    return Proposal(side, selected, photos, records, checks, note, digest.hexdigest(), sources, suggestions)
+    return Proposal(side, selected, photos, records, checks, note, digest.hexdigest(), sources, suggestions,
+                    replacement, protected)
 
 
 def preview(app, options) -> dict:
@@ -376,6 +385,32 @@ def _destinations(library: Path, rows, selected, side):
     return paths
 
 
+def _repair_sources(library, selected, proposal):
+    """Move the source reference with an exchanged face. Never silently opt a card back into grading."""
+    writes = {}
+    key = proposal.side + "_original"
+    for row in selected:
+        donor = proposal.sources[row["card_id"]]
+        if donor:
+            if row.get(key) or donor.get(key):
+                row[key] = donor.get(key) or ""
+            if protection.held(donor) and not protection.held(row):
+                row["protection"] = donor["protection"]
+        elif proposal.protected or protection.held(row):
+            row["protection"] = row.get("protection") or protection.DETECTED
+            with Image.open(io.BytesIO(proposal.replacement)) as image:
+                suffix = capture.SOURCE_EXTENSIONS[image.format]
+            name = f"{row['card_id']}_source_{uuid.uuid4().hex}.{suffix}"
+            rel = f"{capture.ORIGINALS_DIR}/{row['batch']}/{name}"
+            if activity._path(library, rel).exists():
+                raise ApiError("An original already exists for this replacement.")
+            writes[rel] = proposal.replacement
+            row[key] = rel
+        elif row.get(key):
+            row[key] = ""
+    return writes
+
+
 def _refresh(row, proposal, issues):
     # Hand-entered grades, value, identity and prices are collector data and survive a retake.
     manual = row.get("read_by") == identify.BY_HAND
@@ -441,7 +476,10 @@ def apply(app, options) -> dict:
             row[side + "_file"] = destinations[row["card_id"]]
         drafts, retained = {}, []
         ids = list(destinations)
-        with activity.media(app.library, activity.image_paths(selected, [side])) as saved:
+        sources = _repair_sources(app.library, selected, proposal)
+        with activity.media(app.library, activity.image_paths(selected, [side]) | sources.keys()) as saved:
+            for rel, data in sources.items():
+                activity.write_image(activity._path(app.library, rel), data)
             for row, checked in zip(selected, proposal.checks, strict=True):
                 cid = row["card_id"]
                 rel = destinations[cid]

@@ -6,6 +6,14 @@ let previewUrls = [];
 let preparedRescan = null;
 let photoApproval = null, checkingPhotos = false;
 
+const protectedImport = () => addSource !== "feeder" && !preparedRescan && $("protected-input").checked;
+$("protected-input").addEventListener("change", () => {
+  if (protectedImport()) $("photo-second").checked = $("second").checked = false;
+  clearPhotoCheck();
+  gateIntake();
+  renderProcessing();
+});
+
 function clearPhotoCheck() {
   photoApproval = null;
   $("photo-checks").hidden = true;
@@ -34,6 +42,7 @@ function clearPreparedRescan() {
 
 function chooseSource(source) {
   if (preparedRescan && source !== preparedRescan.source) clearPreparedRescan();
+  if (addSource !== source) $("protected-input").checked = false;
   addSource = source;
   for (const name of sources) {
     $("source-" + name).setAttribute("aria-pressed", String(source === name));
@@ -45,6 +54,7 @@ function chooseSource(source) {
   $("calibration").hidden = source !== "feeder" && location.search !== "?calibration=1";
   addError("");
   gateIntake();
+  renderProcessing();
 }
 
 function renderIntake() {
@@ -67,10 +77,16 @@ function openModelSettings(field) {
 
 function renderProcessing() {
   const auto = $("auto").checked;
+  const throughPlastic = protectedImport();
   const offline = [];
   if (state.reader?.reachable === false) offline.push("Card reader");
-  if (state.grader?.reachable === false) offline.push("AI grader");
-  $("auto-help").textContent = auto
+  if (!throughPlastic && state.grader?.reachable === false) offline.push("AI grader");
+  $("auto-label").textContent = throughPlastic
+    ? "Automatically identify and price cards" : "Automatically identify and grade cards";
+  $("auto-help").textContent = throughPlastic
+    ? (auto ? "This setting also grades loose cards in all boxes. Protected cards skip grading." :
+      "Use Tools to identify and price protected cards later.")
+    : auto
     ? "Check the scans, grades and available prices in Cards."
     : "New cards are still measured. Run identification and grading later in Tools.";
   $("readerline").hidden = !auto || !offline.length;
@@ -90,9 +106,11 @@ function gateIntake() {
     "Uploading…" : photoApproval ? "Add anyway" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
   const locked = submitting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
-  $("batch").disabled = $("photo-second").disabled = $("prepared-cancel").disabled = !!locked;
+  $("batch").disabled = $("prepared-cancel").disabled = !!locked;
+  $("protected-choice").hidden = addSource === "feeder" || !!preparedRescan;
+  $("protected-input").disabled = !!locked;
   for (const source of sources) $("source-" + source).disabled = !!locked;
-  $("second").disabled = !!locked;
+  $("second").disabled = $("photo-second").disabled = !!locked || protectedImport();
   $("single").disabled = submitting || !!preparedRescan;
   $("resolution").disabled = submitting || preparedRescan?.source === "feeder";
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
@@ -223,18 +241,20 @@ async function uploadPhotos(batch) {
   // Retrying the same selection after a lost response must not create another copy.
   const second = $("photo-second").checked;
   const target = rescanFields(second);
+  const throughPlastic = protectedImport();
   if (target.rescan_target && photos.length !== 1)
     throw new Error("Rescan one card at a time. Pair the front and back or remove extra cards.");
   if (target.rescan_step && !photos[0]?.back) throw new Error("Include both sides of the card for this session.");
-  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second ||
+  if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second || uploadKey.throughPlastic !== throughPlastic ||
       uploadKey.target !== target.rescan_target || uploadKey.step !== target.rescan_step) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
-    uploadKey = {batch, id, second, target: target.rescan_target, step:target.rescan_step};
+    uploadKey = {batch, id, second, throughPlastic, target: target.rescan_target, step:target.rescan_step};
   }
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
   const body = {batch, cards, upload_id: uploadKey.id, library_key: photoLibrary, preserve_sides: true, second_look: second, ...target};
+  if (throughPlastic) body.protected = true;
   if (state.scan_repairs) {
     body.check_before_add = true;
     if (photoApproval !== uploadKey.id) {
@@ -264,7 +284,11 @@ async function uploadPhotos(batch) {
 }
 
 function finishPhotos(job) {
-  if (uploadKey && job?.upload_id === uploadKey.id && (job.already_added || job.state === "done")) setPhotos([]);
+  if (uploadKey && job?.upload_id === uploadKey.id && (job.already_added || job.state === "done")) {
+    $("protected-input").checked = false;
+    setPhotos([]);
+    renderProcessing();
+  }
 }
 
 // An accepted request can still fail before the feeder picks up the first page.
@@ -308,7 +332,10 @@ async function addCards(source) {
       if (!job) return;
       finishPhotos(job);
     } else if (source === "folder") {
+      if (protectedImport()) options.protected = true;
       job = await api("/api/import", {...options, folder});
+      $("protected-input").checked = false;
+      renderProcessing();
       store("folder", folder);
     } else {
       job = await api("/api/scan", {...options, resolution: Number($("resolution").value),

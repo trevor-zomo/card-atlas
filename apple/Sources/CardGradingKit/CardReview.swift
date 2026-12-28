@@ -74,6 +74,7 @@ public extension Card {
     func gradeAction(expanded: Bool) -> GradeAction? {
         let action = gradeReview?.action
         if action == "verify" { return .verify }
+        if isProtected { return nil }
         if hasCutFlag { return expanded ? .inspect : nil }
         if !frontFile.isEmpty && (action == "measure" || (action == nil && scanGrade.isEmpty && conditionNote.isEmpty)) {
             return .measure
@@ -86,6 +87,13 @@ public extension Card {
 
     /// Older snapshots can still show the original source. Never infer a probability or a price.
     var review: CardReviewSummary {
+        if isProtected {
+            let owner = Int(ownGrade)
+            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
+                                     recommendation: gradeReview?.action == "verify" ? "Check both faces" : "Identification and prices",
+                                     reason: gradeReview?.action == "verify" ? "Confirm that both images show this card." :
+                                        "Use images of the loose card for automatic grading.")
+        }
         if let reviewSummary { return reviewSummary }
         let owner = Int(ownGrade), model = Int(aiGrade), limit = Int(scanGrade)
         if hasCutFlag {

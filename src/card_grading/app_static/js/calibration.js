@@ -526,7 +526,7 @@ function renderCalibrationReport() {
         (transfer.jpeg_table_match ? "JPEG tables match quality " + transfer.jpeg_table_match : "Unrecognized JPEG tables") +
         (transfer.jpeg_sampling ? " · " + transfer.jpeg_sampling + " color sampling" : "")));
     }
-    if (p.flagged !== undefined) links.append(h("button", { type: "button", className: "ghost small",
+    if (p.flagged !== undefined || p.protection) links.append(h("button", { type: "button", className: "ghost small",
       onclick: () => openLightbox(base + "crop_" + p.number + ".jpg", "Page " + p.number + " · Saved crop") }, "View crop"));
     face.append(links);
     faces.append(face);

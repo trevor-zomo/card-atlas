@@ -19,6 +19,7 @@ from card_grading import (
     measurement_review,
     miscut,
     prices,
+    protection,
 )
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
@@ -67,6 +68,9 @@ def prepare(library: Path, options: dict) -> dict | None:
     row = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
     if not row or row["batch"].casefold() != str(options["batch"]).strip().casefold():
         raise ApiError("That original is no longer available in this box. Select the card again.",
+                       HTTPStatus.PRECONDITION_FAILED)
+    if protection.held(row):
+        raise ApiError("This card has protected images. Use loose-card images for a grading rescan.",
                        HTTPStatus.PRECONDITION_FAILED)
     if (options.get("rescan_stamp") and options["rescan_stamp"] != row.get("scanned_at")
             or options.get("rescan_code") and options["rescan_code"] != row.get("card_code")):
@@ -160,7 +164,10 @@ def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
             raise ApiError("Check both card identities before marking a rescan.", HTTPStatus.CONFLICT)
         # A single manually inspected fingerprint pair may predate identification. Multiple
         # possibilities still require an identity and a deliberate selection in the center.
-        if (len(originals.get(code, [])) > 2 or (not code and suggested[target] > 1)
+        if protection.held(row) or protection.held(other):
+            row["rescan_suggestion"] = target
+            duplicates.hold(row, protection.PAIR_REVIEW)
+        elif (len(originals.get(code, [])) > 2 or (not code and suggested[target] > 1)
                 or _different_names(row, other)):
             row["rescan_suggestion"] = target
             duplicates.hold(row, "Compare the scans and choose the original physical card.")
@@ -183,8 +190,9 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
         counts = Counter(r.get("card_code") for r in rows if duplicates.pending(r))
         # A prepared scan can only belong to the selected copy. Loading and comparing images
         # of every other copy would delay confirmation and cannot change that selection.
-        unassigned = [r for r in waiting if not r.get("rescan_target")]
-        guesses = duplicates.join_second_looks(unassigned, rows, lambda r, other: borders_apart(app.library, r, other))
+        unassigned = [r for r in waiting if not r.get("rescan_target") and not protection.held(r)]
+        guesses = duplicates.join_second_looks(unassigned, [r for r in rows if not protection.held(r)],
+                                               lambda r, other: borders_apart(app.library, r, other))
         joined = set()
         for row in waiting:
             cid = row["card_id"]
@@ -192,6 +200,8 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
             code = row["card_code"]
             if not candidates:
                 reason = TARGET_MISMATCH if row.get("rescan_target") else NO_ORIGINAL
+            elif protection.held(row) or any(protection.held(scan) for scan in originals[code]):
+                reason = protection.PAIR_REVIEW
             elif row.get("rescan_code") and code != row["rescan_code"]:
                 reason = "The original was edited after this scan was prepared. Confirm the identity."
             elif len(originals[code]) > 1 or counts[code] > 1:
@@ -331,7 +341,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         record = records.get(cid, {})
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
-        if miscut.held(row):
+        if miscut.held(row) or protection.held(row):
             continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),

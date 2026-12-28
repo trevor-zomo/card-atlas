@@ -744,11 +744,17 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/identities/read", method: "POST", bodyDict: payload)
     }
 
-    /// Old servers silently ignore unknown fields. Never let them treat a selected copy as a generic second look.
+    /// Older servers ignore unknown fields. Verify support before sending a protected image or a prepared rescan.
     private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool,
-                             destination: CaptureDestination? = nil) async throws {
-        guard target != nil || destination != nil else { return }
+                             destination: CaptureDestination? = nil, protectedCards: Bool = false) async throws {
+        guard target != nil || destination != nil || protectedCards else { return }
         let info = try await ping()
+        if protectedCards && !info.protectedCards {
+            throw APIError.httpError(412, "Update the library server before importing protected cards.")
+        }
+        if protectedCards && secondLook {
+            throw APIError.httpError(412, "Import protected cards separately from second looks.")
+        }
         if let destination {
             let mismatch = APIError.httpError(412, "Reconnect to the library where you took these photos.")
             guard destination.origin == CaptureDestination.endpoint(baseURL.absoluteString),
@@ -813,15 +819,17 @@ public struct APIClient: Sendable {
         folder: String,
         singleSided: Bool,
         secondLook: Bool,
-        target: RescanTarget? = nil
+        target: RescanTarget? = nil,
+        protectedCards: Bool = false
     ) async throws -> JobStatus {
-        try await checkTarget(target, batch: batch, secondLook: secondLook)
+        try await checkTarget(target, batch: batch, secondLook: secondLook, protectedCards: protectedCards)
         var payload: [String: Any] = ["batch": batch, "folder": folder, "check_before_add": true,
                                       "single_sided": singleSided, "second_look": secondLook]
         payload["rescan_target"] = target?.cardID
         payload["rescan_stamp"] = target?.stamp
         payload["rescan_code"] = target?.code
         payload["rescan_step"] = target?.step
+        if protectedCards { payload["protected"] = true }
         return try await sendJSON(path: "/api/import", method: "POST", bodyDict: payload)
     }
 
@@ -834,6 +842,7 @@ public struct APIClient: Sendable {
         singleSided: Bool = false,
         secondLook: Bool = false,
         preserveSides: Bool? = nil,
+        protectedCards: Bool = false,
         uploadId: String,
         target: RescanTarget? = nil,
         destination: CaptureDestination? = nil,
@@ -846,6 +855,7 @@ public struct APIClient: Sendable {
             let single_sided: Bool
             let second_look: Bool
             let preserve_sides: Bool?
+            let protected: Bool?
             let scan_pairing: ScanPairing?
             let upload_id: String
             let library_key: String?
@@ -880,7 +890,8 @@ public struct APIClient: Sendable {
         if target?.step != nil, singleSided || cards.first?.back?.isEmpty != false {
             throw APIError.httpError(412, "Include both sides of the card for this session.")
         }
-        try await checkTarget(target, batch: batch, secondLook: secondLook, destination: destination)
+        try await checkTarget(target, batch: batch, secondLook: secondLook, destination: destination,
+                              protectedCards: protectedCards)
         let answer: Answer = try await sendEncodable(
             path: scanPairing == nil ? "/api/upload" : "/api/upload/scans",
             body: UploadBody(
@@ -889,6 +900,7 @@ public struct APIClient: Sendable {
                 single_sided: singleSided,
                 second_look: secondLook,
                 preserve_sides: preserveSides,
+                protected: protectedCards ? true : nil,
                 scan_pairing: scanPairing,
                 upload_id: uploadId,
                 library_key: destination?.key,
@@ -1124,6 +1136,7 @@ extension APIClient: UploadTransport {
             singleSided: capture.singleSided,
             secondLook: capture.secondLook,
             preserveSides: capture.preserveSides,
+            protectedCards: capture.protectedCards == true,
             uploadId: capture.id,
             target: capture.rescanTarget,
             destination: destination,

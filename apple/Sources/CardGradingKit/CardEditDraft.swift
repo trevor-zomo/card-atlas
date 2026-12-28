@@ -50,6 +50,7 @@ public struct CardEditDraft {
             ("rarity", "Rarity", \.rarity),
             ("category", "Category", \.category),
             ("miscut", "Physical cut", \.miscut),
+            ("protection", "Image protection", \.protection),
         ]
         return fields.compactMap { key, label, path in
             let trimmed = values[keyPath: path].trimmingCharacters(in: .whitespacesAndNewlines)

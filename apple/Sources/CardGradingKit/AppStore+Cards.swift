@@ -184,7 +184,7 @@ extension AppStore {
     // MARK: - Card Mutations
 
     private static let refreshFields: Set<String> = [
-        "year", "brand", "card_number", "player", "duplicate", "miscut",
+        "year", "brand", "card_number", "player", "duplicate", "miscut", "protection",
         "own_grade", "value", "price_ungraded",
         "price_psa1", "price_psa2", "price_psa3", "price_psa4", "price_psa5",
         "price_psa6", "price_psa7", "price_psa8", "price_psa9", "price_psa10",
@@ -244,7 +244,7 @@ extension AppStore {
     @discardableResult
     public func aiGradeCard(_ cardId: String) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
-        guard card(withId: cardId)?.hasCutFlag != true, !aiGradingCardIds.contains(cardId) else { return false }
+        guard card(withId: cardId)?.automaticGradingPaused != true, !aiGradingCardIds.contains(cardId) else { return false }
         aiGradingCardIds.insert(cardId)
         defer { if isCurrent(client) { aiGradingCardIds.remove(cardId) } }
         do {

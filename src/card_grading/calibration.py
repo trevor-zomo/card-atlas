@@ -21,6 +21,7 @@ from card_grading import (
     duplicates,
     feeder_diagnostics,
     miscut,
+    protection,
     rgb,
     scanner_bands,
     scans,
@@ -169,6 +170,14 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             return result | {"detail": "No reliable feeder backing at the page start."}, None
         backing = found.colour
         rects = analysis.feeder_rectangles
+        if analysis.protected:
+            # A holder can appear to give excellent margins even when the
+            # feeder clipped the plastic. Never calibrate from that gap.
+            card, _ = analysis.isolate()
+            card.save(folder / f"crop_{number}.jpg", quality=95, dpi=(dpi, dpi))
+            return result | {"protection": protection.DETECTED, "detail": (
+                "Possible sleeve or holder. The inner crop is for identification only. "
+                "Use a loose paper card for calibration.")}, None
         if len(rects) != 1:
             return result | {"detail": "Could not isolate one card against the backing."}, None
         corners = scans.ordered_corners(rects[0])

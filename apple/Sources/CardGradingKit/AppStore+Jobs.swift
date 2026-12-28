@@ -95,9 +95,9 @@ extension AppStore {
         }
         let cards = batch.isEmpty ? state.cards : state.cards.filter { $0.batch == batch }
         switch step {
-        case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
+        case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.isProtected && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
         case "read": return cards.filter(\.unread).count
-        case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.hasCutFlag && !$0.hasAIGrade }.count
+        case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.automaticGradingPaused && !$0.hasAIGrade }.count
         default: return 0
         }
     }
@@ -279,6 +279,7 @@ extension AppStore {
 
     /// Prepare the next capture without touching hardware or changing the usual scan resolution.
     public func prepareRescan(for card: Card, step: String? = nil) {
+        guard !card.isProtected else { showToast("Grading rescans require loose-card images."); return }
         guard CardLogic.boxNameError(card.batch) == nil, !CardLogic.isRescan(card) else { return }
         scanBatch = card.batch
         preparedRescan = (RescanTarget(card, library: state.library, step: step),
@@ -291,7 +292,7 @@ extension AppStore {
     /// The one scan in the session does not change the next stack's resolution or box.
     public func scanSessionCard(_ card: Card, step: String) async throws {
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
-        guard !isScanLaneBusy, state.rescanSession?.step == step,
+        guard !card.isProtected, !isScanLaneBusy, state.rescanSession?.step == step,
               state.rescanSession?.current?.cardID == card.cardId,
               state.rescanSession?.current?.phase == .ready else {
             throw APIError.httpError(409, "Refresh the session to check the current card.")
@@ -421,7 +422,8 @@ extension AppStore {
         }
     }
 
-    public func startImportFolder(_ folderOverride: String? = nil, review: PhotoReviewer? = nil) async {
+    public func startImportFolder(_ folderOverride: String? = nil, protectedCards: Bool = false,
+                                  review: PhotoReviewer? = nil) async {
         guard !isPreparingFolder else { return }
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -441,7 +443,7 @@ extension AppStore {
                 URL(fileURLWithPath: expandedPath),
                 batch: batch,
                 singleSided: target == nil && scanSingleSided,
-                secondLook: wasSecond, target: target, review: review
+                secondLook: wasSecond, target: target, protectedCards: protectedCards, review: review
             )
             return
         }
@@ -451,7 +453,7 @@ extension AppStore {
                 batch: batch,
                 folder: folder,
                 singleSided: target == nil && scanSingleSided,
-                secondLook: wasSecond, target: target
+                secondLook: wasSecond, target: target, protectedCards: protectedCards
             )
             guard isCurrent(client) else { return }
             submittedScan(started, secondLook: wasSecond, target: target)
@@ -466,6 +468,7 @@ extension AppStore {
         singleSided: Bool,
         secondLook: Bool,
         target: RescanTarget?,
+        protectedCards: Bool,
         review: PhotoReviewer?
     ) async {
         let source = collectionSource
@@ -490,7 +493,7 @@ extension AppStore {
             return
         }
         if await keepCapture(batch: batch, cards: approved, singleSided: singleSided, secondLook: secondLook,
-                             preserveSides: false) {
+                             preserveSides: false, protectedCards: protectedCards) {
             showToast("Queued \(cards.count) card\(cards.count == 1 ? "" : "s") for \(batch).")
         }
     }

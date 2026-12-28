@@ -36,6 +36,7 @@ from card_grading import (
     miscut,
     prices,
     print_frame,
+    protection,
     rescan_center,
     scanner_bands,
     severity,
@@ -48,6 +49,7 @@ from card_grading.app_cards import (
     CORNER_CROP_FRACTION,
     EDITABLE_FIELDS,
     KEPT_APART_COLUMN,
+    MEASURE_COLUMNS,
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
     card_dpi,
@@ -80,6 +82,18 @@ def _corner_size(image: Image.Image) -> int:
 
 class CardOpsMixin:
     """Mixin for image serving, card inspection, and single/bulk card edits on ``CardApp``."""
+
+    def original_image(self, card_id: str, side: str) -> bytes:
+        """Show the whole source page for one card without exposing a filesystem or photo metadata."""
+        cid = _safe_card_id(card_id)
+        _, rows = read_catalogue(self.library)
+        row = next((r for r in rows if r["card_id"] == cid), None)
+        if row and side in ("front", "back"):
+            if path := capture.archived_source(self.library, row, side):
+                with Image.open(path) as image:
+                    capture.turn_as_held(image)
+                    return capture_quality.jpeg(image.convert("RGB"))
+        raise ApiError("No original page for this side.", HTTPStatus.NOT_FOUND)
 
     def image(self, relative: str, width: int | None) -> tuple[bytes, str]:
         """An image of the library (made ``width`` pixels wide at most), and a tag that changes when the file does."""
@@ -176,7 +190,7 @@ class CardOpsMixin:
     def _rescan_images(self, group: list[dict], row: dict, side: str):
         """Read an explicitly linked rescan one face at a time, inside the library."""
         for peer in group:
-            if peer is row:
+            if peer is row or protection.held(peer):
                 continue
             item = None
             if peer.get("status") == capture.STATUS_OK and "may be of different cards" not in (peer.get("note") or ""):
@@ -191,7 +205,8 @@ class CardOpsMixin:
     def _printed_copies(self, rows: list[dict], row: dict, digest: str):
         """Only a confirmed separate copy can be a reference for printed artwork."""
         def usable(r):
-            return (r.get("status") == capture.STATUS_OK and r.get("sides") in capture.SIDES_KNOWN
+            return (not protection.held(r) and r.get("status") == capture.STATUS_OK
+                    and r.get("sides") in capture.SIDES_KNOWN
                     and r.get("duplicate") != duplicates.RESCAN
                     and "may be of different cards" not in (r.get("note") or ""))
 
@@ -222,6 +237,8 @@ class CardOpsMixin:
         """Keep ordinary overlays single-sided. Only the defect inspector needs the opposing face."""
         _, rows = read_catalogue(self.library)
         row, path = self._resolve_card_image(rows, card_id, side)
+        if protection.held(row):
+            raise ApiError(protection.PAUSED)
         source = path.read_bytes()
         digest = hashlib.sha256(source).hexdigest()
         opposite = "back" if side == "front" else "front"
@@ -319,7 +336,9 @@ class CardOpsMixin:
         side = body.get("side")
         with self.lock:
             _, rows = read_catalogue(self.library)
-            _, path = self._resolve_card_image(rows, card_id, side)
+            row, path = self._resolve_card_image(rows, card_id, side)
+            if protection.held(row):
+                raise ApiError(protection.PAUSED)
             source = path.read_bytes()
             with Image.open(io.BytesIO(source)) as image:
                 return boundary_reviews.save(self.library, card_id, side, source, image.size, body)
@@ -330,6 +349,8 @@ class CardOpsMixin:
         row, path = self._resolve_card_image(rows, card_id, "front")
         with Image.open(path) as front:
             width, height = front.size
+            if protection.held(row):
+                return {"measured": False, "width": width, "height": height, "protection": row["protection"]}
             if miscut.held(row):
                 return {"measured": False, "width": width, "height": height, "miscut": row["miscut"]}
             candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
@@ -374,6 +395,7 @@ class CardOpsMixin:
             if (row.get(TRIAGE_COLUMN) or "") != "submit" or row["card_id"] in away:
                 continue
             scanned = prices.scan_grade(row)
+            paused = miscut.held(row) or protection.held(row)
             outlook = prices.GradingOutlook(row, fee)
             judged, gain = outlook.judged, outlook.gain
             writer.writerow({
@@ -384,8 +406,8 @@ class CardOpsMixin:
                 "card_number": row.get("card_number", ""),
                 "player": row.get("player", ""),
                 "scan_grade": "" if scanned is None else str(scanned),
-                "centering_left_right": "" if miscut.held(row) else row.get("centering_left_right", ""),
-                "centering_top_bottom": "" if miscut.held(row) else row.get("centering_top_bottom", ""),
+                "centering_left_right": "" if paused else row.get("centering_left_right", ""),
+                "centering_top_bottom": "" if paused else row.get("centering_top_bottom", ""),
                 "price_ungraded": row.get("price_ungraded", ""),
                 "judged_grade": str(judged[0]) if judged else "",
                 "judged_price": f"{judged[1]:.2f}" if judged else "",
@@ -424,7 +446,12 @@ class CardOpsMixin:
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
             previous_cut = row.get("miscut", "")
+            was_protected = protection.held(row)
             change(row)
+            protection_changed = was_protected != protection.held(row)
+            if protection_changed:
+                grader.clear_grade_from_row(row)
+                row.update(dict.fromkeys((*MEASURE_COLUMNS, "measurement_revision"), ""))
             queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
             duplicates.take_back(rows)
             if new_code:
@@ -440,7 +467,7 @@ class CardOpsMixin:
                     run = rescan_center.commit_links(self, columns, rows, joined)
                     return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
             recheck = set()
-            if was_cut != capture.is_cut_off(row):
+            if protection_changed or was_cut != capture.is_cut_off(row):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
             changed_groups = [other for other in rows
                               if other["card_id"] in recheck
@@ -504,7 +531,8 @@ class CardOpsMixin:
                 if row["card_code"] and not editing_prices:
                     prices.price_row(row, self.library)
         new_code = any(field in cleaned for field in CODE_FIELDS)
-        title = ("Corrected identity" if new_code else "Changed copy decision" if "duplicate" in changes else
+        title = ("Updated card protection" if "protection" in changes else
+                 "Corrected identity" if new_code else "Changed copy decision" if "duplicate" in changes else
                  "Edited prices" if set(cleaned) & {*prices.PRICE_FIELDS, "value"} else "Edited card")
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version)
 
@@ -703,8 +731,11 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             _, rows = read_catalogue(self.library)
-            if not any(r["card_id"] == card_id for r in rows):
+            card = next((r for r in rows if r["card_id"] == card_id), None)
+            if card is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if protection.held(card):
+                raise ApiError(protection.PAUSED)
             _, run = measurement_review.measure(self, rows, {card_id}, f"One card · {card_id}", preview=False)
             _, rows = read_catalogue(self.library)
             row = next(r for r in rows if r["card_id"] == card_id)
@@ -718,6 +749,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if protection.held(row):
+                raise ApiError(protection.PAUSED)
             if miscut.held(row):
                 raise ApiError("Standard AI grades are paused for a possible miscut.")
             front_rel = (row.get("front_file") or "").strip()
@@ -741,6 +774,8 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            if protection.held(row):
+                raise ApiError(protection.PAUSED, HTTPStatus.CONFLICT)
             if miscut.held(row):
                 raise ApiError("The cut review changed. AI grading is paused.", HTTPStatus.CONFLICT)
             if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
@@ -805,11 +840,16 @@ class CardOpsMixin:
                 measure_centering(self.library, affected, remaining)
             # Shared legacy paths must stay available to the surviving copy.
             shared = {r.get(key) for r in remaining for key in ("front_file", "back_file")}
+            shared_sources = {r.get(key) for r in remaining for key in ("front_original", "back_original")}
             paths = set()
             for row in removed:
                 sides = [side for side in ("front", "back") if row.get(side + "_file") not in shared
                          and (row.get(side + "_file") or "").startswith("images/")]
                 paths.update(activity.image_paths([row], sides))
+                for side in ("front", "back"):
+                    rel = row.get(side + "_original")
+                    if rel and rel not in shared_sources and capture.archived_source(self.library, row, side):
+                        paths.add(rel)
 
             def forget(db):
                 for table in activity.REVIEWS:
