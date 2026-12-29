@@ -210,7 +210,7 @@ function requiresNonFeeder(card) {
     ["protection", "miscut", "triage", "kept_apart", "value", "price_ungraded", "price_dearest"].some(k => k in change)))
     return true;
   if (current?.card_id === card.card_id && current.feeder_allowed !== true) return true;
-  return !!(card.protection || card.grading_status || card.miscut || card.set_aside || card.kept_apart === "yes" ||
+  return !!(card.feeder_hold || card.protection || card.grading_status || card.miscut || card.set_aside || card.kept_apart === "yes" ||
     card.worth_grading || card.triage === "submit" || card.grade_review?.action === "verify" ||
     [card.value, card.worth, card.price_ungraded, card.price_dearest].some(v => amount(v) >= (keep > 0 ? keep : 5)));
 }
@@ -221,7 +221,7 @@ function captureAdvice(text) {
   const handling = /opposite (?:long |short )?edge|feed this card flat/i;
   if (!handling.test(text)) return text;
   const findings = text.split(/(?<=[.!?])\s+/).filter(sentence => !handling.test(sentence));
-  return [...findings, "Capture both sides with all four edges visible. Use photos or files for protected or valuable cards."].join(" ");
+  return [...findings, "Capture both sides with all four edges visible. Use photos or files for protected, damaged or valuable cards."].join(" ");
 }
 const protectedDraftNote = source => "Your " + (source === "photos" ? "photos are" : "folder is") +
   " marked as protected. Finish or clear that selection before using the feeder.";

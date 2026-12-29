@@ -76,6 +76,7 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
     public struct Inspection: Decodable, Sendable {
         public static let areas = ["corners", "edges", "surface", "scratches", "creases", "gloss"]
         public let checks: [String: String]
+        public let handling: String?
         public let note: String
         public let stale: Bool
     }

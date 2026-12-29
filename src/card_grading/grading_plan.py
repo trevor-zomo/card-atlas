@@ -2,12 +2,37 @@
 
 from __future__ import annotations
 
+import json
+import re
+import uuid
 from decimal import ROUND_HALF_UP, Decimal
 
 from card_grading import prices, protection
 
 GROUPS = ("ready", "inspect", "rescan", "price", "raw", "hold", "recorded")
 CHECKS = ("corners", "edges", "surface", "scratches", "creases", "gloss")
+
+
+def inspection_record(raw):
+    """Decode an in-hand check without silently choosing between duplicate fields."""
+    def unique(items):
+        fields = dict(items)
+        if len(items) != len(fields):
+            raise ValueError("Duplicate inspection field")
+        return fields
+
+    try:
+        record = json.loads(raw, object_pairs_hook=unique)
+        checks = record["checks"]
+        sid = record["specimen"]
+        if (isinstance(sid, str) and str(uuid.UUID(sid)) == sid
+                and re.fullmatch(r"[a-f0-9]{64}", record["signature"])
+                and isinstance(record["note"], str) and isinstance(checks, dict)
+                and all(k in CHECKS and v in ("ok", "issue") for k, v in checks.items())):
+            return record
+    except (TypeError, KeyError, ValueError, RecursionError):
+        pass
+    return None
 
 
 def cents(value):

@@ -311,6 +311,41 @@ def test_guided_price_guard_remains_active_when_sorting_is_off(library, value):
     assert rescan_center.prepare(library.library, options)["rescan_target"] == "1"
 
 
+@pytest.mark.parametrize("signal", [
+    {"protection": "manual"}, {"value": "100"}, {"price_ungraded": "100", "value": ".25"},
+    {"triage": "submit"}, {"kept_apart": "yes"}, {"price_dearest": "80"},
+    {"scan_grade": "10", "price_ungraded": "4", "price_psa10": "200", "backing_sites": "scale"},
+    {"ai_grade": "10", "price_ungraded": "4", "price_psa10": "200", "backing_sites": "alignment"},
+])
+def test_warnings_on_a_confirmed_rescan_protect_only_its_copy(library, signal):
+    columns, rows = app.read_catalogue(library.library)
+    rows[1].update(card_code="code-1", same_as="1", duplicate="rescan", **signal)
+    rows[2].update(card_code="code-1", same_as="1", duplicate="copy")
+    app.write_catalogue(library.library, columns, rows)
+    settings = library.settings()
+    views = library.review_cards(rows, settings, {})[0]
+    assert {v["card_id"] for v in views if v.get("feeder_hold")} == {"1", "2"}
+    target = dict(batch="a", second_look=True, rescan_target="1")
+    if signal.get("backing_sites") == "scale":
+        with pytest.raises(app.ApiError, match="original files"):
+            start(library, ["1"])
+        with pytest.raises(app.ApiError, match="original files"):
+            rescan_center.prepare(library.library, target)
+    else:
+        shown = start(library, ["1"])
+        assert not shown["current"]["feeder_allowed"] and "Photos" in shown["current"]["message"]
+        target["rescan_step"] = shown["step"]
+        assert rescan_center.prepare(library.library, target)["rescan_target"] == "1"
+    with pytest.raises(app.ApiError, match="rollers"):
+        rescan_center.prepare(library.library, target, feeder_settings=settings)
+    with pytest.raises(app.ApiError, match="Closer look"):
+        rescan_center.check_closer(library.library, dict(second_look=True, closer_ids=["1"]), settings)
+    rescan_center.check_closer(library.library, dict(second_look=True, closer_ids=["3"]), settings)
+    rows[1]["duplicate"] = "copy"
+    app.write_catalogue(library.library, columns, rows)
+    rescan_center.check_closer(library.library, dict(second_look=True, closer_ids=["1"]), settings)
+
+
 @pytest.mark.parametrize("known", [False, True])
 def test_wait_for_comparison_before_allowing_another_pass(library, known):
     shown = start(library, ["1"])

@@ -391,7 +391,7 @@ function showRescanSetup(card) {
   const draft = submitting || feedPosting || !!preparedRescan?.job || photos.length > 0;
   $("rescan-draft").hidden = !draft;
   const protectedSource = protectedDraft();
-  const note = [blocked || (filesOnly && fileAdvice),
+  const note = [card.feeder_hold, blocked || (filesOnly && fileAdvice),
     protectedSource && "Import protected images separately. Your selection is still in Add cards."].filter(Boolean).join(" ");
   $("rescan-blocked").hidden = !note;
   $("rescan-blocked").textContent = note;

@@ -10,8 +10,18 @@ import uuid
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import activity, capture, catalogue, duplicates, evidence_checks, prices
-from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
+from card_grading import (
+    activity,
+    capture,
+    catalogue,
+    duplicates,
+    evidence_checks,
+    grading_plan,
+    miscut,
+    prices,
+    protection,
+)
+from card_grading.app_settings import DEFAULT_SETTINGS, ApiError, _safe_card_id, read_catalogue
 
 STALE = "This grading record changed. Reopen Card history before saving."
 AT_PSA = "This copy is already at PSA."
@@ -108,15 +118,86 @@ def at_psa(library, rows):
     return {cid for cid, link in links.items() if link["specimen_id"] in away}
 
 
-def enrich(library, rows, views):
+def inspections(library):
+    """Keep unreadable inspections distinct from cards with no inspection."""
+    records = catalogue.review_data(library, "SELECT card_id,record FROM grading_checks")
+    if not records:
+        return {}
+    identities = {(cid, sid): stamp for cid, sid, stamp in catalogue.review_data(
+        library, "SELECT card_id,specimen_id,scanned_at FROM capture_identities")}
+    result = {}
+    for cid, raw in records:
+        record = grading_plan.inspection_record(raw)
+        stamp = identities.get((cid, record["specimen"])) if record else None
+        result[cid] = record | {"scanned_at": stamp} if stamp is not None else None
+    return result
+
+
+def _handling_reason(row, settings):
+    """Check the stored capture before suppressing uncertain grades or editing a display value."""
+    if protection.held(row):
+        return "This copy has protected images."
+    if row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row):
+        return "This copy was flagged for separate handling."
+    threshold = settings.get("keep_value") or DEFAULT_SETTINGS["keep_value"]
+    fee, minimum = settings["fee"], settings["min_gain"]
+    raw = prices._price(row, "price_ungraded")
+    if raw >= threshold or prices.set_aside_reasons(row, fee, minimum, threshold):
+        return "Check this copy’s value or set-aside instructions."
+    # A disputed estimate cannot justify a payout. It can still warn against
+    # feeding an expensive card while its supporting scans are under review.
+    for column in ("ai_grade", "scan_grade", "own_grade"):
+        grade = str(row.get(column) or "").strip()
+        if grade and grade.isascii() and grade.isdigit() and len(grade) <= 2 and int(grade) in prices.GRADED_FIELDS:
+            quote = prices._price(row, prices.GRADED_FIELDS[int(grade)])
+            if quote and quote - raw - fee >= minimum:
+                return "A saved estimate has a high guide price. Check this copy’s value in hand."
+    return ""
+
+
+def handling_holds(library, rows, links=None, *, settings=None, selected=None, records=None):
+    """In-hand defects belong to a physical copy, even after re-identifying or rotating a scan."""
+    if records is None:
+        records = inspections(library)
+    if not records and settings is None:
+        return {}
+    # Preflight must not allocate UUIDs and invalidate the operator's reviewed revision.
+    owners = ({cid: link["original_card_id"] for cid, link in links.items()} if links is not None
+              else {cid: row["card_id"] for cid, row in original_cards(rows).items()})
+    wanted = {owners[cid] for cid in selected if cid in owners} if selected is not None else None
+    reasons = {}
+    for row in rows:
+        cid, stamp = _key(row)
+        root = owners[cid]
+        if wanted is not None and root not in wanted:
+            continue
+        if settings is not None and root not in reasons and (reason := _handling_reason(row, settings)):
+            reasons[root] = reason
+        if cid not in records:
+            continue
+        # An inspected scan can have been linked later. A reused box position is another capture.
+        record = records[cid]
+        if record is None:
+            reasons[root] = "Recheck all six areas. The in-hand inspection is unreadable."
+        elif stamp == record["scanned_at"] and "issue" in record["checks"].values():
+            problems = ", ".join(k for k in grading_plan.CHECKS if record["checks"].get(k) == "issue")
+            reasons[root] = f"In-hand inspection flagged {problems}."
+    return {cid: reasons[root] for cid, root in owners.items() if root in reasons}
+
+
+def enrich(library, rows, views, settings):
     """Tell the views of cards which copy they show, and where it is with PSA."""
     links = registry(library, rows)
     latest = _sent(library, links) if links else {}
+    selected = {v["card_id"] for v in views}
+    holds = handling_holds(library, rows, links, settings=settings, selected=selected) if links else {}
     for view in views:
         link = links[view["card_id"]]
         day, graded = latest.get(link["specimen_id"], ("", None))
         view.update(capture_id=link["capture_id"], specimen_id=link["specimen_id"],
                     grading_status="returned" if graded else "submitted" if day else "")
+        if reason := holds.get(view["card_id"]):
+            view["feeder_hold"] = reason
         if day:
             _not_raw(view, day, graded)
 

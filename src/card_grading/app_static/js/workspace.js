@@ -168,7 +168,7 @@ function drawSession() {
   if (item.phase === "ready" && card) {
     const blocked = targetProblem(rescanTarget(card, session.step));
     const scanner = state.scanner && !blocked && !requiresNonFeeder(card) && !protectedDraft() && !feedRecovery;
-    if (blocked || requiresNonFeeder(card)) instructions.append(centerText(blocked || fileAdvice));
+    if (blocked || requiresNonFeeder(card)) instructions.append(centerText([card.feeder_hold, blocked || fileAdvice].filter(Boolean).join(" ")));
     if (scanner) {
       if (guidedScannerReady())
         actions.append(button(pilotMode ? "Review pilot · 1 card" : "Review 600 dpi pass", () => scanSession(card, session.step), true));

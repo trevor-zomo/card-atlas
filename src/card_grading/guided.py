@@ -45,7 +45,7 @@ def _store(db, session: dict | None) -> None:
 def _requests(library: Path, rows: list[dict], selected: list[dict], settings: dict) -> list[dict]:
     finest = finest_scans(rows)
     views = [card_view(row, settings, finest=finest) for row in selected]
-    specimens.enrich(library, rows, views)
+    specimens.enrich(library, rows, views, settings)
     items = rescan_center.center(selected, views, measurement_review.queue_records(library), catalogue_rows=rows,
                                  library=library)
     return [item for item in items if item["kind"] == "capture"]
@@ -102,10 +102,12 @@ def _current(library, rows, session) -> dict:
                 or set(request["locations"]) != set(items[0]["locations"])):
             return current | {"phase": "changed", "message": "This request changed or was resolved. "
                               "Skip it and check the current pull list before handling the card."}
-        keep = rescan_center.keep_out_of_feeder(original, settings)
+        reason = specimens.handling_holds(library, rows, settings=settings, selected={cid}).get(cid)
+        keep = bool(reason)
         message = ("Keep this card out of the feeder. Use Photos or Import to check both faces." if keep
                    else "For a suitable loose card, use the opposite edge first. Include both sides.")
-        return current | {"phase": "ready", "message": message, "feeder_allowed": not keep}
+        return current | {"phase": "ready", "message": f"{reason} {message}" if reason else message,
+                          "feeder_allowed": not keep}
     paired = [r for r in captures if r.get("duplicate") == duplicates.RESCAN and r.get("same_as") == cid]
     pending = [r for r in captures if duplicates.pending(r)]
     if len(paired) > 1 or (len(paired) + len(pending) > 1):

@@ -20,6 +20,7 @@ from card_grading import (
     identity_drafts,
     inbox,
     prices,
+    specimens,
     storage,
 )
 from card_grading.app_cards import load_places
@@ -127,13 +128,17 @@ def _view(app, rows, plan):
     tasks = inbox.view(app.library, rows, views, identities, repairs, records, [])
     issues = {i["card_id"]: i for i in tasks["items"]}
     prospects = set(tasks["opportunities"])
-    saved = {key: json.loads(value) for key, value in catalogue.review_data(
-        app.library, "SELECT card_id,record FROM grading_checks")}
+    saved = specimens.inspections(app.library)
+    holds = specimens.handling_holds(app.library, rows, records=saved)
     media = _scans(app.library, cards, saved, issues)
     copies = {key: group for group in storage._best_copies(cards.values(), issues) for key in group["card_ids"]}
     items = {}
     for cid, card in cards.items():
         check = _check(app.library, card, saved.get(cid))
+        if cid in saved and saved[cid] is None:
+            check["stale"] = True
+        if cid in holds:
+            check["handling"] = holds[cid] + " Keep this card out of the feeder."
         entry = grading_plan.decision(card, issues.get(cid), check, copies.get(cid), fee, target, cid in prospects)
         # Keep an already selected copy frozen across refreshes. The owner must review changed evidence.
         entry["version"] = _revision([entry, card["specimen_id"], card["grade_review"], fee, target])
@@ -156,6 +161,14 @@ def _inspect(app, card, data):
     record = dict(checks={k: checks[k] for k in grading_plan.CHECKS if k in checks}, note=note.strip(),
                   signature=identity_drafts.signature(app.library, card), specimen=card["specimen_id"])
     cid = card["card_id"]
+    saved = specimens.inspections(app.library)
+    previous = saved.get(cid)
+    if cid in saved and previous is None and len(checks) != len(grading_plan.CHECKS):
+        raise ApiError("The in-hand inspection is unreadable. Recheck all six areas before saving.")
+    if previous and previous["specimen"] == card["specimen_id"]:
+        omitted = [k for k, v in previous["checks"].items() if v == "issue" and k not in checks]
+        if omitted:
+            raise ApiError("Recheck " + ", ".join(omitted) + " in hand. Choose Clear or Issue before saving.")
 
     def save(db):
         if record["checks"] or record["note"]:

@@ -1859,6 +1859,11 @@ struct LanesTests {
             #expect(!store.canScan)
             store.scanSecondLook = false
             store.state.cards[0].keptApart = ""
+            store.state.cards[0].feederHold = "In-hand inspection flagged creases."
+            let inspected = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(store.state.cards[0]))
+            #expect(inspected.feederHold == "In-hand inspection flagged creases.")
+            #expect(store.requiresNonFeederCapture(inspected) && !store.canReviewFeeder(.closerLook))
+            store.state.cards[0].feederHold = nil
             let original = store.state.cards[0]
             let target = RescanTarget(original, library: store.state.library, step: "once")
             let data = """

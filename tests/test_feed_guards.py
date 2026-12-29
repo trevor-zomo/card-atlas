@@ -7,7 +7,20 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, card_driver, protection, sane_client, scanner_evidence
+from card_grading import (
+    app,
+    capture,
+    card_driver,
+    catalogue,
+    dashboard,
+    grading_center,
+    guided,
+    measurement_review,
+    protection,
+    rescan_center,
+    sane_client,
+    scanner_evidence,
+)
 from card_grading.app_settings import ApiError, Job
 
 ENDPOINT = "epsonds:net:127.0.0.1"
@@ -176,6 +189,53 @@ def test_no_substitution_after_device_selection(api, monkeypatch, devices):
         api.scan(OPTIONS)
     with pytest.raises(capture.CaptureError, match="already requested"):
         api.scan(OPTIONS)
+
+
+@pytest.mark.parametrize("pilot", [True, False])
+@pytest.mark.parametrize("selection", ["direct", "guided", "closer", "during_discovery"])
+def test_recorded_crease_excludes_a_physical_copy_but_keeps_file_import(api, monkeypatch, selection, pilot):
+    # Address a specific inexpensive card using each rescan path. Nothing may reach scan_pages.
+    monkeypatch.setattr(api, "grader_state", lambda: {"reachable": False})
+    api.library.mkdir(exist_ok=True)
+    for face, color in (("front", "green"), ("back", "tan")):
+        Image.new("RGB", (160, 225), color).save(api.library / (face + ".png"))
+    row = dict(card_id="1", card_code="sample-1", player="SAMPLE", batch="Box", scanned_at="1", status="ok",
+               dpi="600", front_file="front.png", back_file="back.png", corners_seen="2", back_corners_seen="2",
+               feed_edge_ceilings="[]", centering_worst="53", condition_grade="6", scan_grade="6", own_grade="7",
+               price_ungraded="0.15")
+    app.write_catalogue(api.library, [], [row])
+    record = dict(stamp="1", locations=["front top-left corner"], reason="Check corner.", priority=0, manual=True)
+    catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, "1", record))
+    target = OPTIONS | dict(second_look=True, rescan_target="1", rescan_stamp="1", rescan_code="sample-1")
+
+    def inspect():
+        key = dashboard.source(api.library)["key"]
+        view = grading_center.update(api, dict(action="open", library_key=key))
+        result = grading_center.update(api, dict(action="inspect", library_key=key, version=view["version"],
+                                                 card_id="1", checks={"creases": "issue"}, note="Bent corner"))
+        assert "creases" in result["items"][0]["inspection"]["handling"]
+        return [dict(device=ENDPOINT, preferred=True)]
+
+    if selection == "during_discovery":
+        monkeypatch.setattr(capture, "list_scanners", inspect)
+    else:
+        inspect()
+    if selection == "guided":
+        session = guided.update(api, dict(action="start", card_ids=["1"]))["session"]
+        current = session["current"]
+        assert current["feeder_allowed"] is False and "creases" in current["message"]
+        assert "opposite edge" not in current["message"].lower()
+        target["rescan_step"] = session["step"]
+    options = OPTIONS | dict(second_look=True, closer_ids=["1"]) if selection == "closer" else target.copy()
+    options["rescan_revision"] = api.library_revision()
+    if pilot:
+        options["pilot_cards"] = 1
+    with pytest.raises(ApiError, match="creases|Closer look") as error:
+        api.scan(options, pilot=pilot)
+    assert int(error.value.status) == 412
+    assert not list((api.library / ".scan_requests").glob("*.started"))
+    assert rescan_center.prepare(api.library, target)["rescan_target"] == "1"
+    assert not list((api.library / capture.FAILED_SCANS_DIR).glob("*"))
 
 
 def test_saved_retry_keeps_declared_protection_and_never_queues_a_grade(api):

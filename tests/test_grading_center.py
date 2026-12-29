@@ -85,6 +85,47 @@ def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
     change(api, "a", player="OTHER PLAYER")
     stale = item(act(api))["inspection"]
     assert stale["stale"] and not stale["checks"]
+    assert "gloss" in stale["handling"]
+    with pytest.raises(app.ApiError, match="Recheck gloss"):
+        inspect(api, act(api), checks={"edges": "ok"})
+    checked = inspect(api, act(api), checks={"gloss": "ok"})
+    assert "handling" not in item(checked)["inspection"]
+    activity.undo(api, {"id": checked["activity_id"]})
+    assert item(act(api))["inspection"] == stale
+
+
+@pytest.mark.parametrize("area", grading_plan.CHECKS)
+def test_in_hand_warnings_follow_only_the_inspected_copy(api, area):
+    change(api, "b", card_code="card-a")
+    change(api, "c", card_code="card-a")
+    inspect(api, act(api), cid="b", checks={area: "issue"})
+    _, rows = app.read_catalogue(api.library)
+    holds = specimens.handling_holds(api.library, rows)
+    assert list(holds) == ["b"] and area in holds["b"]
+    rows[1].update(duplicate="rescan", same_as="a")
+    rows[2].update(same_as="a")
+    assert specimens.handling_holds(api.library, rows) == {"a": holds["b"], "b": holds["b"]}
+    rows[1].update(duplicate="", same_as="")
+    assert specimens.handling_holds(api.library, rows) == holds
+    rows[1].update(scanned_at="replacement")
+    assert not specimens.handling_holds(api.library, rows)
+
+
+@pytest.mark.parametrize("record", ["{", "null", "[]", "{}", '{"checks":{"creases":"ok"}}'])
+def test_unreadable_inspection_is_held_until_operator_rechecks(api, record):
+    catalogue.commit_review(api.library, lambda db: db.execute("INSERT INTO grading_checks VALUES ('a',?)", (record,)))
+    opened = act(api)
+    assert item(opened)["inspection"]["stale"] and "unreadable" in item(opened)["inspection"]["handling"]
+    assert "handling" not in item(opened, "b")["inspection"]
+    for partial in ({}, {"edges": "ok"}):
+        with pytest.raises(app.ApiError, match="all six"):
+            inspect(api, opened, checks=partial)
+    clear = inspect(api, opened)
+    assert "handling" not in item(clear)["inspection"]
+    detail = activity.detail(api.library, clear["activity_id"])
+    assert any(c["before"] == "Unreadable in-hand inspection" for c in detail["cards"][0]["changes"])
+    activity.undo(api, {"id": clear["activity_id"]})
+    assert item(act(api))["inspection"] == item(opened)["inspection"]
 
 
 @pytest.mark.parametrize("data", [dict(checks={"shape": "issue"}), dict(checks={"corners": True}),

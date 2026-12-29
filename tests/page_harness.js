@@ -698,6 +698,20 @@ async function verifyFeeder(html) {
   assert.equal(pass().rescan_target, id);
   finish();
   run('centerDialog.close(); state.rescan_session = null');
+  run('state.cards[0].feeder_hold = "In-hand inspection flagged creases."');
+  assert.ok(run("requiresNonFeeder(state.cards[0])"));
+  run('showRescanSetup(state.cards[0])');
+  assert.ok($("rescan-feeder").hidden && $("rescan-feeder").disabled);
+  assert.match($("rescan-blocked").textContent, /creases/);
+  assert.ok(!$("rescan-photos").disabled);
+  $("rescan-dialog").close();
+  run("delete state.cards[0].feeder_hold");
+  const tooltip = run(`tile({...state.cards[0], value:"10", own_grade:"", ai_grade:"", scan_grade:"6",
+    grade_review:{level:"low", advice:"Measured 4 of 8 corners. Feed the opposite edge first."}},[])`);
+  const tree = el => el && typeof el === "object" ? [el, ...el.children.flatMap(tree)] : [];
+  const hint = tree(tooltip).find(n => n.className?.includes("float-grade")).title;
+  assert.match(hint, /Measured 4 of 8/);
+  assert.doesNotMatch(hint, /opposite edge/i);
   assert.ok(!run('captureAdvice("Feed the opposite edge first.")').includes("edge first"));
   const findings = run('captureAdvice("3 of 8 have 0.5 mm backing. Check the original pages. For a suitable loose card, use the opposite edge.")');
   assert.ok(findings.startsWith("3 of 8 have 0.5 mm backing. Check the original pages.") && !findings.includes("opposite edge"));

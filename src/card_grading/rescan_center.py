@@ -28,7 +28,7 @@ from card_grading import (
     specimens,
 )
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
-from card_grading.app_settings import DEFAULT_SETTINGS, ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
+from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 from card_grading.storage import COLUMNS as STORAGE_COLUMNS
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
@@ -58,16 +58,6 @@ def alignment(app, card_id: str, target_id: str) -> dict:
     return {"half_turn": turned}
 
 
-def keep_out_of_feeder(row: dict, settings: dict) -> bool:
-    """An edited value or a disabled sorting threshold must not hide an expensive guide match."""
-    from card_grading import app_cards
-
-    threshold = settings.get("keep_value") or DEFAULT_SETTINGS["keep_value"]
-    return bool(row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row)
-                or protection.held(row) or prices._price(row, "price_ungraded") >= threshold
-                or app_cards.set_aside(row, settings | {"keep_value": threshold}))
-
-
 def check_closer(library: Path, options: dict, settings: dict) -> None:
     """A Closer look load can span boxes. Check every displayed copy without assigning scan partners."""
     ids = options["closer_ids"]
@@ -78,7 +68,8 @@ def check_closer(library: Path, options: dict, settings: dict) -> None:
     _, rows = read_catalogue(library)
     selected = set(ids)
     cards = [r for r in rows if r["card_id"] in selected and duplicates.original(r)]
-    if (len(cards) != len(ids) or any(keep_out_of_feeder(card, settings) for card in cards)
+    if (len(cards) != len(ids)
+            or selected & specimens.handling_holds(library, rows, settings=settings, selected=selected).keys()
             or selected & specimens.sent_in(library, rows) or selected & capture.saved_targets(library, rows)
             or evidence_checks.holds(library, rows, selected)):
         raise ApiError("Keep this load out of the feeder. Check the Closer look list and use Photos or Folder.",
@@ -111,9 +102,9 @@ def prepare(library: Path, options: dict, *, feeder_settings: dict | None = None
     if feeder_settings is not None:
         if options.get("single_sided"):
             raise ApiError("A targeted feeder rescan needs both sides of one loose card.")
-        if keep_out_of_feeder(row, feeder_settings):
-            raise ApiError("Keep this selected card out of the rollers. Review its value, condition or submission "
-                           "status and use Photos or Import instead.", HTTPStatus.PRECONDITION_FAILED)
+        if reason := specimens.handling_holds(library, rows, settings=feeder_settings, selected={cid}).get(cid):
+            raise ApiError(f"{reason} Keep this card out of the rollers. Use Photos or Import.",
+                           HTTPStatus.PRECONDITION_FAILED)
         if cid in capture.saved_targets(library, rows):
             raise ApiError("A capture for this copy is waiting. Review Matches and saved scans before another pass.",
                            HTTPStatus.PRECONDITION_FAILED)

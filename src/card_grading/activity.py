@@ -19,7 +19,7 @@ from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import capture_quality, catalogue, grader, identify, identity_drafts, prices
+from card_grading import capture_quality, catalogue, grader, grading_plan, identify, identity_drafts, prices
 from card_grading.app_settings import APP_COLUMNS, ApiError, read_catalogue
 
 CONFLICT = "This card or its scans changed. Refresh Activity and undo the newer change first."
@@ -430,11 +430,14 @@ def _review_labels(record: dict) -> dict:
         for face in ("front", "back"):
             if name := reading.get("read_" + face):
                 labels[face + "_reading"] = name
-    if raw := record.get("grading_checks"):
-        inspection = json.loads(raw)
-        labels["inspection"] = ", ".join(k + (" checked" if v == "ok" else " flagged")
-                                         for k, v in inspection["checks"].items())
-        labels["inspection_note"] = inspection["note"]
+    if "grading_checks" in record:
+        inspection = grading_plan.inspection_record(record["grading_checks"])
+        if inspection is None:
+            labels["inspection"] = "Unreadable in-hand inspection"
+        else:
+            labels["inspection"] = ", ".join(k + (" checked" if v == "ok" else " flagged")
+                                             for k, v in inspection["checks"].items())
+            labels["inspection_note"] = inspection["note"]
     if raw := record.get("rescan_queue"):
         request = json.loads(raw)
         labels["location"] = ("Pulled" if request.get("pulled") else

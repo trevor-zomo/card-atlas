@@ -180,6 +180,7 @@ function gradeChecklist(item) {
     ariaLabel:"Inspection notes",oninput:() => {grading.dirty=true;}});
   const section = h("details",{className:"grade-fold",open:item.group === "inspect" || item.inspection.stale},
     h("summary",{},"In-hand inspection · " + Object.keys(values).length + " of 6"),
+    item.inspection.handling && centerText(item.inspection.handling),
     centerText("Tilt both sides under a light. Check the corners and edges, then look across the surface for marks and uneven shine."),
     grid,note,centerButton("Save inspection",() => gradingRequest("inspect",{card_id:item.card_id,checks:values,note:note.value},
       null,"Inspection saved for this copy."),"primary"));

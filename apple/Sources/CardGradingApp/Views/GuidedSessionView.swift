@@ -153,6 +153,9 @@ struct GuidedSessionView: View {
             SectionCard(padding: 16) {
                 Text(phaseTitle(item)).font(.heading)
                 if item.phase == .ready && (item.feederAllowed != true || original.map(store.requiresNonFeederCapture) == true) {
+                    if let reason = original?.feederHold, !reason.isEmpty {
+                        Text(reason).font(.reading).foregroundStyle(AppColors.warn)
+                    }
                     Text("Keep this card out of the feeder. Use photos or existing files to check both sides.")
                         .font(.reading).foregroundStyle(AppColors.warn)
                 } else if item.phase == .ready {

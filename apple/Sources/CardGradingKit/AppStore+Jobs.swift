@@ -46,7 +46,7 @@ public final class FeederReview {
             let parts = advice.components(separatedBy: ". ").filter {
                 $0.range(of: handling, options: .regularExpression) == nil && !$0.isEmpty
             }.map { $0.hasSuffix(".") ? $0 : $0 + "." }
-            let safe = "Capture both sides with all edges visible. Use photos or files for valuable or protected cards."
+            let safe = "Capture both sides with all edges visible. Use photos or files for valuable, damaged or protected cards."
             return (parts + [safe]).joined(separator: " ")
         }
         if advice.range(of: #"(?i)\b(re[- ]?feed|reload (the )?feeder|(feed|scan|rescan)\b[^.!?\n]{0,64}\bagain)\b"#,
@@ -479,7 +479,7 @@ extension AppStore {
     public func requiresNonFeederCapture(_ card: Card) -> Bool {
         if let current = state.rescanSession?.current, current.cardID == card.cardId,
            current.feederAllowed != true { return true }
-        if card.automaticGradingPaused || card.gradeReview?.action == "verify"
+        if card.feederHold?.isEmpty == false || card.automaticGradingPaused || card.gradeReview?.action == "verify"
             || card.gradingStatus?.isEmpty == false || !card.setAside.isEmpty
             || card.keptApart == "yes" || card.worthGrading || CardLogic.triageStatus(of: card) == .submit { return true }
         let threshold = state.settings.keepValue > 0 ? state.settings.keepValue : LibrarySettings.defaults.keepValue

@@ -649,7 +649,7 @@ function renderTable(slice, viewIds) {
           h("button", { type: "button", className: "tbl-title" }, nice(card.player) || card.card_id),
           h("div", { className: "tbl-sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number, card.batch].filter(Boolean).join(" \u00b7 "))))),
     h("td", {}, gradeCell, review && !card.own_grade
-      ? h("span", { className: "grade-hint " + review.level, title: review.advice },
+      ? h("span", { className: "grade-hint " + review.level, title: captureAdvice(review.advice) },
           review.edge_status === "sensitive" ? "Check edges" : review.level === "unrated"
             ? "Unrated" : nice(review.level) + " confidence") : null),
     h("td", { className: "muted" }, centringText),
@@ -682,13 +682,13 @@ function tile(card, listIds, selectable = true, face = "front") {
 
   if (floatGrade && !card.own_grade && review) {
     floatGrade.classList.toggle("caution", review.level === "low");
-    floatGrade.title += " · " + nice(review.level) + " confidence. " + review.advice;
+    floatGrade.title += " · " + nice(review.level) + " confidence. " + captureAdvice(review.advice);
   }
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
   else if (card.protection) floatLeft = h("span", {className: "float-tag", title: "Automatic grading paused"}, "Protected");
   else if (review?.edge_status === "sensitive" || review?.conflict)
-    floatLeft = h("span", { className: "float-tag amber", title: review.warnings.join(" ") },
+    floatLeft = h("span", { className: "float-tag amber", title: review.warnings.map(captureAdvice).join(" ") },
       review.edge_status === "sensitive" ? "Check edges" : "Check grade");
   else if (closerLook(card)) floatLeft = h("span", { className: "float-tag amber", title: "Closer look: " + card.closer_look }, "Look closer");
 

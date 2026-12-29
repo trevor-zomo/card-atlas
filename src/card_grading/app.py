@@ -393,7 +393,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             holds = evidence_checks.holds(self.library, rows)
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
                            hold=holds.get(row["card_id"], "")) for row in rows]
-        specimens.enrich(self.library, rows, cards)
+        specimens.enrich(self.library, rows, cards, settings)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
         rescans = rescan_center.center(rows, cards, records, library=self.library)

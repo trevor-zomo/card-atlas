@@ -263,6 +263,9 @@ private struct GradingInspection: View {
     var body: some View {
         SectionCard(padding: 16) {
             Text("In-hand inspection · \(inputs.checks.count) of 6").font(.heading)
+            if let handling = item.inspection.handling {
+                NoticeBanner(text: handling, tone: .warn)
+            }
             if item.inspection.stale {
                 NoticeBanner(text: "These scans or details changed. Check this copy again. Your previous note is below.", tone: .warn)
             }
