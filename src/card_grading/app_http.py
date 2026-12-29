@@ -351,7 +351,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.list_scanners())
                 elif url.path == "/api/calibration":
                     session = urllib.parse.parse_qs(url.query).get("session", [""])[0]
-                    self._json(calibration.history(app.library, session))
+                    result = calibration.history(app.library, session)
+                    result["comparison"] = calibration.display_comparison(result["comparison"])
+                    self._json(result)
                 elif (sample := re.fullmatch(r"/api/calibration/([^/]+)/([^/]+)/([^/]+)", url.path)):
                     self._calibration_file(*sample.groups())
                 elif url.path == "/api/failed_scans":

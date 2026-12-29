@@ -199,25 +199,40 @@ function renderConnection() {
 }
 
 // A successful jobs poll alone cannot recover the library if the previous state request failed.
-let refreshPending = false, polling = false;
+const passRunning = job => job?.state === "running" && ["scan", "calibration"].includes(job.kind);
+let refreshPending = false, polling = null;
+function deferPassRefresh() {
+  // A pending snapshot from another action may still show the previous job.
+  if (stateRequest > appliedRequest) appliedRequest = ++stateRequest;
+  refreshPending = true;
+}
 async function tick(retry = false) {
   if (polling || signInPaused) return;
-  polling = true;
+  const poll = polling = {};
   clearTimeout(pollTimer);
   try {
     const first = awaitingState;
     // A mismatched server will reject this lightweight check. Until the original is back,
     // avoid repeatedly downloading the entire replacement library over a phone connection.
     if (!retry && libraryChanged && hasLibraryWork()) await api("/api/jobs");
-    const news = async () => {
+    if (polling !== poll) return;
+    let read = retry || disconnected() || (refreshPending && !passRunning(lanes.scan));
+    if (!read) {
       const jobs = await api("/api/jobs");
       await new Promise(unlessHeld);   // (it moves on what is said in the dialogs, next to their buttons)
-      return adopt(jobs);
-    };
-    if (retry || disconnected() || refreshPending || await news() ||
-        ((busy("scan") || busy("work")) && ++ticks % 5 === 0)) {
+      if (polling !== poll) return;
+      const wasRunning = passRunning(lanes.scan);
+      const changed = adopt(jobs);
+      // Progress, Stop and the load decision all come from jobs. Save the full
+      // catalogue read for the first terminal poll, even if a work queue changed.
+      if (wasRunning || passRunning(lanes.scan)) deferPassRefresh();
+      if (!passRunning(lanes.scan))
+        read = refreshPending || changed || ((busy("scan") || busy("work")) && ++ticks % 5 === 0);
+    }
+    if (read) {
       refreshPending = true;
       await refresh();
+      if (polling !== poll) return;
       if (first) {
         settle();
         showTab(namedTab() || (photos.length ? "scan" : homeTab()));
@@ -225,12 +240,15 @@ async function tick(retry = false) {
     }
     pollErrors = 0;
   } catch {
+    if (polling !== poll) return;
     pollErrors++;
     if (disconnected()) { renderConnection(); renderActivity(); gate(); }
   } finally {
-    polling = false;
-    clearTimeout(pollTimer);
-    if (!signInPaused) pollTimer = setTimeout(tick, busy("scan") || busy("work") ? 1000 : 5000);
+    if (polling === poll) {
+      polling = null;
+      clearTimeout(pollTimer);
+      if (!signInPaused) pollTimer = setTimeout(tick, busy("scan") || busy("work") ? 1000 : 5000);
+    }
   }
 }
 $("open-new-library").onclick = () => window.open(location.href, "_blank", "noopener");
@@ -240,6 +258,12 @@ $("reconnect").onclick = async () => {
   try { await tick(true); } finally { $("reconnect").disabled = false; }
 };
 function trackJob(job) {
+  if (job?.lane === "scan" && passRunning(job)) {
+    // A receipt supersedes any idle poll or library response already in flight.
+    // Let the next jobs poll start even if the old read has not returned.
+    polling = null;
+    deferPassRefresh();
+  }
   if (job && job.lane) lanes[job.lane] = job;
   renderActivity();
   gate();

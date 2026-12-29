@@ -45,8 +45,10 @@ const calProfiles = () => calibrationData.profiles.filter(p => !!p.card_mode ===
   (calSupports(p.card_mode) || calibrationData.runs.some(r => r.profile === p.id)));
 const calSlots = () => calProfiles().flatMap(p => ["A", "B"].map(e => calKey(p.id, e)));
 
+const usableCalibration = run => !!run?.usable && !run.sourceFailed && !calibrationData?.comparison?.paused;
+
 function nextCalibrationSlot() {
-  const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r.usable]));
+  const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), usableCalibration(r)]));
   calSlot = calSlots().find(key => !completed.get(key) &&
     calSupports(calProfile(key.split("/")[0]).card_mode)) || "";
 }
@@ -247,14 +249,38 @@ async function loadCalibration(session = "", keepSelection = false) {
 
 const feedBandName = { top: "Leading", right: "Right", bottom: "Trailing", left: "Left" };
 
+function calibrationOverlap(pair) {
+  // Older servers sent artwork matches as if they were confirmed physical copies.
+  const projection = pair.artwork_projection;
+  const positions = projection?.corner_positions ?? pair.unique_corners;
+  const sets = projection?.full_sets ?? pair.complete_cards;
+  const partial = projection?.partial_positions ?? pair.incomplete_cards;
+  const cards = pair.sides / 4;
+  if (!Number.isInteger(cards) || ![1,10].includes(cards) || !Number.isInteger(positions) ||
+      positions < 0 || positions > cards * 8 || !Number.isInteger(sets) || sets < 0 || sets > cards ||
+      !Array.isArray(partial) || partial.length !== cards - sets || new Set(partial).size !== partial.length ||
+      partial.some(n => !Number.isInteger(n) || n < 1 || n > cards) ||
+      positions < sets * 8 || positions > cards * 8 - partial.length) return "";
+  return "Artwork match only. If " + (cards === 1 ? "both passes used the same physical card" :
+    "each match is the same physical copy") + ", A and B would cover " + positions + " of " + (cards * 8) +
+    " corner positions." + (cards > 1 ? " " + sets + " of " + cards + " would have all eight." : "") +
+    (partial.length ? " Check card " + partial.join(", ") + "." : "") +
+    " Confirm the copies before combining scans in Rescan Center.";
+}
+
 function renderCalibration() {
-  const { runs, comparison } = calibrationData;
+  const {runs} = calibrationData;
+  // A failed file check can invalidate both a pair and the ranking of
+  // every other setting. Never substitute an older attempt silently.
+  const disputed = calibrationData.comparison?.paused || runs.some(r => r.sourceFailed);
+  const comparison = disputed ? {pairs:[], complementary:[], leaders:[]} : calibrationData.comparison;
   const unfinished = calibrationData.unfinished || [];
   $("cal-unfinished").hidden = !unfinished.length;
   $("cal-unfinished-title").textContent = unfinished.length === 1
     ? "1 unfinished calibration" : unfinished.length + " unfinished calibrations";
   $("cal-unfinished-files").replaceChildren(...unfinished.map(r => h("p", {},
     r.pages + " saved sides · " + r.incomplete + " incomplete · " + r.unassigned + " unassigned",
+    r.problem && h("span", {}, " · " + r.problem),
     h("br"), h("small", {style:"overflow-wrap:anywhere"}, r.folder))));
   const latest = new Map(runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r]));
   const grid = $("cal-grid");
@@ -266,21 +292,21 @@ function renderCalibration() {
       const slot = calKey(profile.id, edge), r = latest.get(slot);
       const clear = r?.pages.length === 2 * calCount() && r.pages.every(calClear);
       const empty = profile.card_mode ? "Select " + edge : "Pass " + (slots.indexOf(slot) + 1);
-      const label = !r ? empty : !r.usable ? "Review" :
+      const label = !r ? empty : !usableCalibration(r) ? "Review" :
         clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" :
         r.pages.some(p => p.corners !== 4) ? "Review" : "Narrow";
       const button = h("button", { type: "button", ariaLabel: calName(profile.id) + ", edge " + edge + ", " + label,
-        className: !r ? "" : clear && r.usable ? "cal-clear" : "cal-warn", onclick: () => {
+        className: !r ? "" : clear && usableCalibration(r) ? "cal-clear" : "cal-warn", onclick: () => {
           calSlot = slot;
           if (r) calShown = r.id;
           renderCalibration();
           grid.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
-        } }, label, r?.usable && h("span", {}, r.pages.reduce((n, p) => n + p.corners, 0) + "/" + (8 * calCount())));
+        } }, label, usableCalibration(r) && h("span", {}, r.pages.reduce((n, p) => n + p.corners, 0) + "/" + (8 * calCount())));
       button.setAttribute("aria-pressed", String(calSlot === slot));
       grid.append(button);
     }
   }
-  const completedSlots = slots.filter(key => latest.get(key)?.usable).length;
+  const completedSlots = slots.filter(key => usableCalibration(latest.get(key))).length;
   $("cal-progress").textContent = calCardDriver() ? "One pass at a time" : completedSlots + " of " + slots.length + " completed";
   const [profile, edge] = calSlot.split("/");
   const stack = calCount() === 10, vertical = calFeed() === "short";
@@ -306,7 +332,9 @@ function renderCalibration() {
   $("cal-start").textContent = latest.has(calSlot) ? "Review repeat pass" : stack ? "Review 10-card pass" : "Review one-card pass";
   const verdict = $("cal-verdict");
   verdict.replaceChildren();
-  const completed = [...new Map(runs.map(r => [calRunLabel(r), r])).values()].filter(r => r.summary);
+  if (disputed) verdict.append(h("p", {className:"notice warn"},
+    "Comparison paused. A saved pass could not be verified. Check its files and reload the session."));
+  const completed = disputed ? [] : [...new Map(runs.map(r => [calRunLabel(r), r])).values()].filter(r => r.summary);
   if (completed.length) {
     verdict.append(h("strong", {}, "Pass comparison"),
       h("p", {}, "Each clear side needs backing on all four edges before and after cropping. Latest pass per setting."));
@@ -331,17 +359,18 @@ function renderCalibration() {
       }
     }
   }
-  for (const pair of comparison.complementary || []) {
+  for (const pair of comparison.flipped_projections || comparison.complementary || []) {
+    const projection = calibrationOverlap(pair);
+    if (!projection) continue;
     verdict.append(h("h3", {}, "Opposite faces up · " + calName(pair.profile) + calExtra(pair.capture_options)),
-      h("p", {}, "A + B show " + pair.unique_corners + " of " + (pair.sides * 2) + " distinct corners. " +
-        pair.complete_cards + " of " + calCount() + " cards complete. The face changed, so these passes count for coverage only."));
+      h("p", {}, projection + " Face changes are excluded from the setting comparison."));
   }
   if (comparison.pairs.length) {
     const best = comparison.leaders;
     const pairName = p => calName(p.profile) + calExtra(p.capture_options) + " · " + calDirection(p);
     const winners = comparison.pairs.filter(p => best.includes(p.setting || p.profile)).map(pairName);
-    verdict.append(h("h3", {}, best.length > 1 ? "Tied for coverage · " + winners.join(", ") :
-      best.length ? "Best coverage so far · " + winners[0] :
+    verdict.append(h("h3", {}, best.length > 1 ? "Tied for observed coverage · " + winners.join(", ") :
+      best.length ? "Best observed pass coverage · " + winners[0] :
       comparison.pairs.length < 2 ? "Both edges tested" : "No setting cleared every side"),
       h("p", {}, best.length ? "Normal scan settings are unchanged." :
         comparison.pairs.length < 2 ? "Complete A and B at a second setting to compare." :
@@ -350,9 +379,8 @@ function renderCalibration() {
       verdict.append(h("div", { className: "cal-pair" },
         h("span", {}, pairName(pair)), h("span", {}, pair.clear + "/" + pair.sides + " clear sides · " +
           pair.corners + "/" + (pair.sides * 4) + " corner readings")));
-      if (pair.unique_corners != null) verdict.append(h("p", {}, "A + B show " + pair.unique_corners + " of " +
-        (pair.sides * 2) + " distinct corners. " + pair.complete_cards + " of " + calCount() + " cards complete." +
-        (pair.incomplete_cards.length ? " Check card " + pair.incomplete_cards.join(", ") + "." : "")));
+      const projection = calibrationOverlap(pair);
+      if (projection) verdict.append(h("p", {}, projection));
       for (const check of pair.band_checks || []) {
         const message = check.result === "page" ?
           "repeated on the same page edge after the turn. The edge shifted " + Math.abs(check.offset_px).toFixed(1) + " px." :
@@ -504,7 +532,7 @@ function renderCalibrationReport() {
           toast(error.message);
         } finally {
           r.checkingEdges = false;
-          if (calShown === r.id && calibrationData.runs.includes(r)) renderCalibrationReport();
+          if (calibrationData?.runs.includes(r)) renderCalibration();
         }
       } }, r.checkingEdges ? "Checking saved pages…" : "Check saved edges");
     box.append(review, h("p", { className: "hint" },

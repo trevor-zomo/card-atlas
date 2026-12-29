@@ -1501,6 +1501,23 @@ async function verifyCalibrationCorners() {
     assert.match(render(), /0 of 2 faces/);
     assert.doesNotMatch(render(), /9 px · Texture/);
     saved.sourceFailed = true;
+    saved.usable = true;
+    assert.equal(run("usableCalibration")(saved), false);
+    assert.equal(run("usableCalibration")({...saved, sourceFailed:false}), true);
+    assert.equal(run("usableCalibration")(null), false);
+    const overlap = run("calibrationOverlap");
+    const legacyPair = {sides:4, unique_corners:8, complete_cards:1, incomplete_cards:[]};
+    const newPair = {sides:4, artwork_projection:{corner_positions:8,full_sets:1,partial_positions:[]}};
+    assert.equal(overlap(legacyPair), overlap(newPair));
+    assert.match(overlap(newPair), /Artwork match only.*same physical card.*would cover 8 of 8 corner positions/);
+    assert.doesNotMatch(overlap(legacyPair), /cards complete|distinct corners/);
+    assert.match(overlap({sides:40, artwork_projection:{corner_positions:79, full_sets:9, partial_positions:[8]}}),
+      /same physical copy.*79 of 80.*Check card 8/);
+    assert.equal(overlap({...legacyPair, complete_cards:0}), "");
+    assert.equal(overlap({...newPair, sides:3}), "");
+    page.sampleCalibration.comparison = {paused:true};
+    assert.equal(run("usableCalibration")({...saved, sourceFailed:false}), false);
+    delete page.sampleCalibration.comparison;
     saved.channels = [{leading:{measured:1}}];
     assert.match(render(), /Treat the report as historical/);
     assert.doesNotMatch(render(), /corners measured|Smallest leading gap|Duplex channels|View wider frame/);
@@ -1700,6 +1717,105 @@ async function verifyPaperGuides() {
   page.savedPaperState = saved;
   run("state.cards = savedPaperState.cards; ({selected, stageMode, reviewPanel, loupeSide} = savedPaperState)");
   return {measured:8, supported:6, unverified:211};
+}
+
+// A delayed library refresh must not hide Stop or hold the progress poll behind the whole catalogue.
+async function verifyScanPolling() {
+  const run = code => vm.runInContext(code, page);
+  const ordinary = page.fetch, previousTicks = run("ticks");
+  const result = {};
+  let jobs = 0, snapshots = 0, release, hold = "", fail = false;
+  const pass = {lane:"scan", kind:"scan", number:101, request_id:"test-pass-101", name:"Scan",
+    state:"running", started_at:"2026-12-29T00:00:00", cancellable:true, done:0, total:20, log:[]};
+  let scan = null, work = null, queue = state.queue;
+  page.fetch = async url => {
+    if (!["/api/jobs", "/api/state"].includes(url)) return ordinary(url);
+    const active = scan?.state === "running";
+    const lanes = {...state.jobs, scan, work, revision:scan ? "updated" : "base", feeder_revision:active ? "" : "idle"};
+    const data = url === "/api/jobs" ? {...lanes, queue} : {...state, jobs:lanes, queue};
+    if (url === "/api/jobs") jobs++;
+    else {
+      snapshots++;
+      if (fail) throw new TypeError("snapshot unavailable");
+    }
+    if (hold === url) {
+      hold = "";
+      await new Promise(resolve => { release = resolve; });
+    }
+    return {ok:true, json:async () => JSON.parse(JSON.stringify(data))};
+  };
+  try {
+    for (const path of ["/api/state", "/api/jobs"]) {
+      scan = null;
+      hold = path;
+      const pending = run(path === "/api/state" ? "tick(true)" : "tick()");
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(release);
+      scan = {...pass, number:++pass.number, request_id:"test-pass-" + pass.number};
+      run("trackJob(" + JSON.stringify(scan) + ")");
+      scan = {...scan, done:1};
+      await run("tick()");
+      const advanced = run("lanes.scan?.done === 1");
+      release();
+      release = null;
+      await pending;
+      result[path] = advanced && run("lanes.scan?.done === 1") && words(getElementById("activity")).includes("Stop");
+      await run("tick()");
+      scan = {...scan, state:"done", cancellable:false};
+      await run("tick()");
+    }
+    jobs = snapshots = 0;
+    scan = {...pass, number:500, request_id:"test-pass-500"};
+    run("trackJob(" + JSON.stringify(scan) + ")");
+    for (let i = 1; i <= 12; i++) {
+      scan = {...scan, done:i};
+      if (i === 6) queue = {...queue, waiting:{...queue.waiting, price:7}};
+      await run("tick()");
+    }
+    result.jobs = jobs;
+    result.snapshots = snapshots;
+    result.latest = run("lanes.scan?.done === 12 && queue.waiting.price === 7");
+    result.stop = words(getElementById("activity")).includes("Stop");
+    scan = {...scan, quality_review:{token:"review-500", total:10, items:[]}};
+    await run("tick()");
+    result.decision = words(getElementById("load-actions")).includes("Stop before adding");
+    scan = {...scan, quality_review:null, state:"done", cancellable:false, done:20};
+    fail = true;
+    await run("tick()");
+    result.terminal = run("lanes.scan?.state === 'done' && refreshPending");
+    fail = false;
+    await run("tick()");
+    result.recovered = run("!refreshPending && state.jobs.scan?.number === 500 && state.jobs.scan?.state === 'done'");
+    result.terminalReads = snapshots - result.snapshots;
+
+    // A pass started elsewhere can be noticed by the jobs poll before a receipt arrives here.
+    hold = "/api/state";
+    const stale = run("refresh()");
+    await new Promise(resolve => setImmediate(resolve));
+    scan = {...pass, kind:"calibration", number:501, request_id:"test-pass-501"};
+    snapshots = 0;
+    await run("tick()");
+    release();
+    await stale;
+    result.calibrationStop = !snapshots && words(getElementById("activity")).includes("Stop");
+    scan = {...scan, state:"failed", cancellable:false, message:"Interrupted"};
+    await run("tick()");
+    result.failed = snapshots === 1 && run("state.jobs.scan?.state === 'failed'");
+
+    // Keep the ordinary background work heartbeat once the feeder is idle.
+    scan = null;
+    work = {lane:"work", kind:"pipeline", number:502, name:"Work", state:"running", step:"measure", log:[]};
+    await run("tick(true)");
+    run("ticks = 0");
+    snapshots = 0;
+    for (let i = 0; i < 5; i++) await run("tick()");
+    result.workSnapshots = snapshots;
+  } finally {
+    page.fetch = ordinary;
+    await run("refresh()");
+    run("ticks = " + previousTicks);
+  }
+  return result;
 }
 
 (async () => {
@@ -2125,6 +2241,13 @@ async function verifyPaperGuides() {
     await click("Revisit skipped");
     result.revisited = run("state.home.cleanup.current.card_id");
     page.fetch = ordinary;
+  }
+  if ((flags.includes("--poll-scan") || flags.includes("--loads")) && !errors.length) {
+    report.scanPoll = await verifyScanPolling();
+    assert.deepEqual(report.scanPoll, {
+      "/api/state":true, "/api/jobs":true, jobs:12, snapshots:0, latest:true, stop:true, decision:true,
+      terminal:true, recovered:true, terminalReads:2, calibrationStop:true, failed:true, workSnapshots:1,
+    });
   }
   if (flags.includes("--loads") && !errors.length) {
     const run = script => vm.runInContext(script, page);

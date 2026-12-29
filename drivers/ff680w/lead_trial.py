@@ -67,7 +67,7 @@ def _same_window(driver: dict) -> bool:
 
 
 def reference(library: Path, session: str = "", *, run: str = "") -> tuple[dict, str]:
-    history = calibration.history(library, session)
+    history = calibration.history(library, session, include_references=True)
     for report in reversed(history["runs"]):
         if run and report["id"] != run:
             continue

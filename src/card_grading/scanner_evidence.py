@@ -409,7 +409,7 @@ def _check_interrupted_spools(library: Path, folder: Path, meta: dict, manifest:
 
 
 @lru_cache(maxsize=2048)
-def _readable_tiff(path: Path, stamp: tuple) -> bool:
+def readable_tiff(path: Path, stamp: tuple) -> bool:
     """A jam can leave a valid header and a truncated last strip under the final name."""
     try:
         with Image.open(path) as image:
@@ -438,7 +438,7 @@ def _inventory(folder: Path, *, expected: int = 0, stopped: bool = False) -> tup
             pages.add(page)
             numbered.add(page)
             if name.endswith((".tif", ".tiff")):
-                if stopped and (not (stamp := file_stamp(path)) or not _readable_tiff(path, stamp)):
+                if stopped and (not (stamp := file_stamp(path)) or not readable_tiff(path, stamp)):
                     partial.add(page)
                 else:
                     complete.add(page)
