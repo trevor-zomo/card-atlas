@@ -654,23 +654,29 @@ function renderGrid() {
   if (!$("submitbar").hidden) {
     const queued = state.cards.filter(card => card.triage === "submit" && !isRescan(card) && card.grading_status !== "submitted");
     // Use the same cards for the displayed gain and the evidence count, including on older servers.
-    let raw = 0, increase = 0, comparable = 0;
+    let raw = 0, increase = 0, comparable = 0, manual = 0;
     for (const card of queued) {
       const base = Math.round((rawQuote(card) || 0) * 100);
       raw += base;
-      if (gain(card) === null) continue;
+      if (gain(card) === null) {
+        if (!manualQueueComparison(card)) continue;
+        manual++;
+      }
       comparable++;
       increase += Math.round(amount(card.judged_price) * 100) - base;
     }
     const fees = amount(sub.fees), net = increase - Math.round(fees * 100);
-    const current = queued.length === sub.cards && Number.isFinite(fees) && fees >= 0;
+    const perCard = quoteCents(state.settings?.fee), sameQueue = queued.length === sub.cards;
+    const current = sameQueue && Number.isFinite(fees) && fees >= 0 &&
+      perCard != null && perCard >= 0 && quoteCents(fees) === perCard * queued.length;
     const excluded = current ? queued.length - comparable : 0;
     $("submitbar").replaceChildren(
       h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} in the PSA queue`),
-      ` · Fees ${money(sub.fees)} · Known raw prices ${current ? gradeCash(raw) : "—"} · `,
+      ` · Fees ${current ? money(sub.fees) : "—"} · Known raw prices ${sameQueue ? gradeCash(raw) : "—"} · `,
       h("b", {}, current && comparable
         ? `Estimated change from raw after fees ${gradeGain(net)}`
         : "No supported gain estimate"),
+      current && manual > 0 ? ` · Includes ${manual} hypothetical owner comparison${manual === 1 ? "" : "s"}` : "",
       excluded > 0 ? ` · ${excluded} awaiting evidence or prices. Only fees count for these cards. ` : " ",
       h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));
   }

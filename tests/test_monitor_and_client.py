@@ -88,7 +88,7 @@ api("/api/settings", {auto:false}).then(async value => {
 
 def test_pricing_display_without_exact_prices(js_runtime):
     core = (ROOT / "src/card_grading/app_static/js/core.js").read_text()
-    quotes = core[core.index("function priceUnconfirmed("):core.index("function supportedGain(")]
+    quotes = core[core.index("const awaitingMatch ="):core.index("function supportedGain(")]
     source = (ROOT / "src/card_grading/app_static/js/detail.js").read_text()
     panel = source[source.index("function renderAiPanel("):source.index("function renderLadder(")]
     inspection = (ROOT / "src/card_grading/app_static/js/inspection.ts").read_text()
@@ -98,7 +98,7 @@ def test_pricing_display_without_exact_prices(js_runtime):
     gate = gate.replace("card: InspectionCard): boolean", "card)")
     subprocess.run([js_runtime, "-"], input=gate + quotes + panel + """
 const assert = require("node:assert/strict");
-const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String, amount = Number;
+const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String;
 const backingCoverage = () => null;
 let result;
 function h(tag, attrs, ...parts) { return parts.join(" "); }
@@ -127,6 +127,10 @@ assert.ok(result.includes("100% / 100%"));
 assert.ok(result.includes("Hypothetical gain") && !result.includes("Expected gain"));
 card.price_psa9 = "100";
 card.submission_eligible = true;
+renderAiPanel(card);
+assert.ok(result.includes("Hypothetical gain") && !result.includes("Expected gain"));
+card.front_file = "front.jpg";
+card.back_file = "back.jpg";
 renderAiPanel(card);
 assert.ok(result.includes("Expected gain vs. raw"));
 card.price_unconfirmed = true;

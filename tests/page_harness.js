@@ -2533,6 +2533,9 @@ async function verifyScanPolling() {
       card.review_summary = {source:"owner", grade:9, comparison:{grade:9, raw:12300, fee:2500}};
       card.ai_grade = "7";
       renderCardReview(card);
+      result.staleOwner = deskText($("review-summary"));
+      card.own_grade = "9";
+      renderCardReview(card);
       result.owner = deskText($("review-summary"));
       result.measured = deskText($("condition-overview"));
       factor.side = "";
@@ -2608,11 +2611,12 @@ async function verifyScanPolling() {
     result.estimate = words(getElementById("review-summary"));
     run('renderAiPanel({...current(), grade_review:{action:"optional"}, ai_grade:"8", ai_expected:"8.07", ai_prob_map:null})');
     result.archive = words(getElementById("ai-panel"));
-    run(`renderCardReview({...current(), review_summary: {source:"ai",grade:4, recommendation:"Keep raw",
+    run(`renderCardReview({...current(), ai_grade:"4", price_ungraded:"4.25", price_psa4:"12.00",
+      review_summary: {source:"ai",grade:4, recommendation:"Keep raw",
         comparison:{grade:4,raw:425,price:1200,fee:2500,net:-1300,gain:-1725,break_even:2925}}})`);
     result.comparison = words(getElementById("price-summary"));
     result.quickPrice = words(getElementById("value-preview"));
-    run(`renderCardReview({...current(), review_summary: {source:"scan",grade:8,
+    run(`renderCardReview({...current(), price_ungraded:"4.25", review_summary: {source:"scan",grade:8,
         comparison:{grade:null,raw:425,fee:2500,break_even:2925}}})`);
     result.unpriced = words(getElementById("price-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
@@ -2636,14 +2640,18 @@ async function verifyScanPolling() {
     result.hiddenAI = getElementById("ai-panel").hidden;
     run('renderGradeReview({...current(),grade_review:{...current().grade_review,explanation:null,limiter:"Legacy limit"}})');
     result.legacy = words(getElementById("grade-review"));
-    run(`renderLadder({review_summary:{source:"ai",grade:9}, scan_grade:"8", price_ungraded:"0.99",
+    const quoteExample = {review_summary:{source:"ai",grade:9}, scan_grade:"8", price_ungraded:"0.99",
       ladder:[{grade:"8",price:"15.00",net:"-10.99",mark:"judged"},
               {grade:"9",price:"",net:"",mark:""},
-              {grade:"10",price:"179.99",net:"154.00",mark:"long"}]})`);
+              {grade:"10",price:"179.99",net:"154.00",mark:"long"}]};
+    const ladder = run("renderLadder");
+    ladder(quoteExample);
     const rungs = getElementById("ladder-panel").children[1].children;
     result.quotes = rungs.map(words);
     result.aboveHighlighted = rungs[2].children.some(node =>
       typeof node === "object" && /(?:rung-bar|rung-net pos)/.test(node.className));
+    ladder({...quoteExample, scan_grade:"10"});
+    result.possible = words(getElementById("ladder-panel").children[1].children[2]);
     const scan = {side:"front", width:400, height:600, ceiling:6, image_sha256:"d".repeat(64), revision:"", decisions:{},
       findings:[{id:"a".repeat(24), category:"corners", point:[20,30], path:[], title:"Top left", limited:true}]};
     page.Image = class { naturalWidth=400; naturalHeight=600; async decode() {} };
@@ -3187,7 +3195,8 @@ async function verifyScanPolling() {
   // --pricing-evidence checks the manual PSA queue against stale and current library responses.
   if (flags.includes("--pricing-evidence") && !errors.length) {
     const run = script => vm.runInContext(script, page), $ = getElementById;
-    const previous = run("({cards:state.cards, submission:state.submission})");
+    const previous = run("({cards:state.cards, submission:state.submission, settings:state.settings})");
+    run("state.settings={...state.settings, fee:25, min_gain:50}");
     const filter = $("filter").value, selectedOptions = $("filter").selectedOptions;
     const {gain, gain10, worthGrading, longShot, expectedNet, rawQuote, gradedPrice, gradeSummary, setAsideReason,
       confirmedTotals, editValue, renderCardReview, renderLadder, renderTable, tile} =
@@ -3219,7 +3228,11 @@ async function verifyScanPolling() {
     };
     const note = "looked up by its card number alone: the card's name was not read with certainty";
     const numberOnly = {...exact, card_id:"legacy", price_note:"Other note; " + note, price_psa9:"222"};
-    for (const c of [numberOnly, {...exact, price_unconfirmed:true}, {...exact, price_unconfirmed:"false"}]) {
+    const automatic = {...exact, price_unconfirmed:false, submission_eligible:true, card_code:"1976-FIXTURE-1"};
+    for (const c of [numberOnly, {...numberOnly, price_unconfirmed:false, submission_eligible:true},
+        {...automatic, card_code:""}, {...automatic, player:"  "}, {...automatic, price_note:
+          "2 variations of this card are listed. Prices are for the cheapest; the dearest is Example."},
+        {...automatic, price_unconfirmed:true}, {...exact, price_unconfirmed:"false"}]) {
       withheld(c);
       assert.equal(rawQuote(c),null);
       assert.equal(Number(gradeSummary(c).grade),8);
@@ -3246,6 +3259,32 @@ async function verifyScanPolling() {
       judged_price:"80", grading_gain:"50", worth:"5", review_summary:null};
     assert.equal(editValue(byHand,"price_psa8"),"80");
     assert.match(queue([byHand]), /Known raw prices \$5.00.*\+\$50.00/);
+    assert.equal(gain({...byHand, price_unconfirmed:false, card_code:"", player:""}),50);
+    const base = {...automatic, price_note:"2 variations of this card are listed. Prices are for the base card."};
+    assert.equal(gain(base),115);
+    const guide = {...automatic, card_number:"574", player:"RICKEY HENDERSON",
+      card_code:"1981-FLEER-574-HENDERSON", price_product:"price guide: RICKEY HENDERSON #574 (fixture)"};
+    assert.equal(gain(guide),115);
+    assert.match(gradeSummary({...numberOnly, price_unconfirmed:false}).reason,/only the card number/);
+    for (const changes of [{price_binding:"review"}, {player:"DAVE FROST", price_binding:"a".repeat(64)},
+        {card_code:"1981-FLEER-574-FROST"}, {card_code:"1981-FLEER-123-HENDERSON"}, {card_number:"431"},
+        {price_product:"price guide: RICKEY HENDERSON #431"}, {player:"SMITH", card_number:"89",
+          card_code:"1981-FLEER-89-SMITH", price_product:"price guide: JOE SMITH #89 (fixture)"},
+        {player:"JOHN SMITH", card_number:"89", card_code:"1981-FLEER-89-SMITH",
+          price_product:"price guide: JOE SMITH #89 (fixture)"}]) {
+      const suspect = {...guide,...changes};
+      withheld(suspect);
+      assert.equal(rawQuote(suspect),null);
+    }
+    for (const [player, number, code, label] of [
+        ["REGGIE JACKSON","88","1981-FLEER-88-JACKSON","REGGIE JACKSON #88"],
+        ["REGGIE JACKSON (PORTRAIT)","79","1981-FLEER-79-PORTRAIT","REGGIE JACKSON (PORTRAIT) #79"],
+        ["JOE SMITH","M-67","1981-TOPPSBASKETBALL-M-67-SMITH","JOE SMITH #67M"],
+        ["DOUG DE CINCES","79","1978-TOPPS-79-CINCES","DOUG DECINCES #79"],
+        ["José Pérez","7","1978-TOPPS-7-PEREZ","JOSE PEREZ #7"]])
+      assert.equal(gain({...base, player, card_number:number, card_code:code, price_product:"price guide: " + label}),115);
+    assert.equal(gain({...exact, price_unconfirmed:true, submission_eligible:false}),null);
+    withheld({...exact, grade_review:{...exact.grade_review, edge_status:"pending"}});
     const model = {...exact, own_grade:"", ai_grade:"8", submission_eligible:true, price_unconfirmed:false};
     for (const c of [exact, model]) {
       assert.equal(gain(c),115);
@@ -3255,6 +3294,39 @@ async function verifyScanPolling() {
       withheld({...c, price_psa8:"", price_psa7:"150", judged_grade:"7"});
       withheld({...c, submission_eligible:false});
     }
+    // Individual edits can leave previous amounts and prose alongside a new raw quote.
+    const stale = {...automatic, price_product:"entered by hand", price_ungraded:"148", worth:"148"};
+    assert.equal(gain(stale),-23);
+    assert.ok(!worthGrading(stale));
+    assert.match(queue([stale]), /Known raw prices \$148.00.*−\$23.00/);
+    assert.match(table(stale), /-\$23/);
+    assert.doesNotMatch(setAsideReason(stale), /\$/);
+    renderCardReview(stale);
+    renderLadder(stale);
+    assert.match(words($("price-summary")), /Raw.*\$148.00.*−\$23.00/);
+    assert.match(words($("ladder-panel")), /Raw.*\$148.00.*−\$23.00/);
+    for (const id of ["review-summary","price-summary","ladder-panel","value-preview"])
+      assert.doesNotMatch(words($(id)), /\$115|Consider grading/);
+    const changed = {...exact, own_grade:"9", judged_grade:"9", price_psa9:"35", judged_price:"35", grading_gain:"0"};
+    assert.equal(Number(gradeSummary(changed).grade),9);
+    assert.equal(gradeSummary(changed).comparison.gain,0);
+    assert.equal(gain({...exact, grading_gain:""}),null);
+    for (const invalid of ["invalid", " ", false, [], "10,00", "$115.00"])
+      assert.equal(gain({...exact, grading_gain:invalid}),null);
+    for (const invalid of ["10,00", "$10.00"])
+      assert.equal(gain({...exact, price_ungraded:invalid}),null);
+    const afterFee = {...exact, price_ungraded:"", grading_gain:"", review_summary:{...exact.review_summary,
+      recommendation:"Raw price needed", comparison:{...exact.review_summary.comparison, raw:null, gain:null, break_even:null}}};
+    assert.equal(gradeSummary(afterFee).comparison.net,12500);
+    assert.equal(gradeSummary(afterFee).recommendation,"Raw price needed");
+    assert.equal(gain(afterFee),null);
+    assert.equal(gain({...exact, price_psa8:"84.99", judged_price:"84.99"}),49.99);
+    assert.ok(!worthGrading({...exact, price_psa8:"84.99", judged_price:"84.99"}));
+    assert.ok(worthGrading({...exact, price_psa8:"85", judged_price:"85"}));
+    run("state.settings.fee=0");
+    assert.equal(gain(exact),140);
+    assert.match(queue([exact]), /No supported gain/);
+    run("state.settings.fee=25");
     const quoteOnly = {...exact, submission_eligible:true, price_ungraded:"", value:"12"};
     assert.equal(gain(quoteOnly),null);
     assert.equal(Number(gradedPrice(quoteOnly).price),150);
@@ -3268,6 +3340,26 @@ async function verifyScanPolling() {
     withheld(submitted);
     assert.match(queue([submitted]), /No supported gain/);
     assert.match(queue([{...exact, price_unconfirmed:false, submission_eligible:true}]), /\+\$115.00/);
+    const manual = {...automatic, price_product:"entered by hand", front_file:"", back_file:"", scan_grade:"",
+      grade_review:{ai_paused:true, edge_status:"pending", action:"rescan", edge_ceilings:[]}};
+    assert.equal(gain(manual),null);
+    assert.equal(gradeSummary(manual).recommendation,"AI grading paused");
+    assert.match(queue([manual]), /\+\$115.00.*1 hypothetical owner comparison/);
+    renderCardReview(manual);
+    renderLadder(manual);
+    assert.match(words($("value-preview")), /Hypothetical.*\+\$115.00/);
+    assert.match(words($("ladder-panel")), /\+\$115.00.*hypothetical/);
+    for (const fields of [{price_product:"price guide: Fixture"}, {submission_eligible:false},
+        {submission_eligible:undefined}, {price_unconfirmed:true}, {own_grade:""}, {grading_gain:""},
+        {judged_grade:"7"}, {judged_price:"99"}, {price_ungraded:""}, {grading_gain:"888"},
+        {front_file:"front"}, {back_original:"back.tiff"}, {capture_source:"scanner"}, {source_digest:"old"},
+        {backing_assessment_sha256:"old"}, {measurement_media_sha256:"old"}, {measured_sites:"none"},
+        {front_crop_sha256:"stale"}, {back_input_sha256:"old"}, {card_size:"standard"}, {recovery_position:"1"},
+        {dpi:"600"}, {back_corners_seen:0}, {corner_tip_review:"back tl"}, {edge_review:"top"},
+        {scan_grade:"9"}, {condition_grade:"8"}, {centering_worst:"60"}, {ai_grade:"8"},
+        {grade_review:{...manual.grade_review, front_corners:4}}, {grade_review:{...manual.grade_review, dpi:300}},
+        {grade_review:{...manual.grade_review, ceiling:9}}, {grade_review:{...manual.grade_review, edge_ceilings:[9]}}])
+      assert.match(queue([{...manual,...fields}]), /No supported gain/,JSON.stringify(fields));
     const pending = {...exact, card_id:"pending", grade_review:{...exact.grade_review, ai_paused:true}};
     for (const c of [pending, {...exact, submission_eligible:"true"}, {...exact, grade_review:undefined},
         {...exact, backing_sites:"none"}, {...exact, grade_review:{...exact.grade_review, ai_paused:"false"}}])
@@ -3302,12 +3394,26 @@ async function verifyScanPolling() {
       renderLadder(c);
       assert.doesNotMatch(words($("ladder-panel")), /Long shot/);
       assert.match(words($("ladder-panel")), /Above limit.*\$500.00.*hypothetical/);
+      assert.doesNotMatch(words($("ladder-panel")), /\$465/);
       assert.equal(gain10({...c, grade_review:{...c.grade_review, ceiling:10}}),null);
       assert.equal(gain10({...c, scan_grade:"10"}),null);
       const possible = {...c, scan_grade:"10", grade_review:{...c.grade_review, ceiling:10}};
       assert.equal(gain10(possible),465);
       assert.ok(longShot(possible));
     }
+    // Planner prices remain visible even where the limit rules out the proceeds.
+    const planner = run("gradeLadder");
+    const low = {grade:9, price:3500, net:1000, gain:0, above_limit:false};
+    const high = {grade:10, price:50000, net:47500, gain:46500, above_limit:false};
+    const allowed = {...next, scan_grade:"10", grade_review:{...next.grade_review, ceiling:10}};
+    const marked = {...allowed, review_summary:{comparison:{grade:10, above_limit:true}}};
+    assert.equal(gain10(marked),null);
+    for (const [card, row] of [[next, high], [marked, high], [allowed, {...high, above_limit:true}]]) {
+      const output = words(planner({ladder:[low, row]}, card));
+      assert.match(output, /9 +\$35.00 +\$10.00 +\$0.00 +10\* +\$500.00 +— +—/);
+      assert.doesNotMatch(output, /\$475|\$465/);
+    }
+    assert.match(words(planner({ladder:[high]}, allowed)), /\$475.00 +\+\$465.00/);
     report.pricingEvidence = {legacyHeld:true, manualGain:gain(byHand), mixed:queue([exact,pending],"230.00"),
       ceilingHeld:true, higherHeld:true};
     Object.assign($("filter"), {value:filter, selectedOptions});

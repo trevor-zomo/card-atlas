@@ -149,12 +149,16 @@ function gradeList() {
     h("div",{className:"grade-filters"},filter,search),list);
   gradeActions(gradeQueueButton(),centerButton("Plan a submission",() => gradeGo("plan"),"primary"));
 }
-function gradeLadder(item) {
+function gradeLadder(item, card) {
   const table = h("table",{className:"grade-ladder",ariaLabel:"Price and gain by PSA grade"});
   table.append(h("thead",{},h("tr",{},["PSA","Price","After fees","vs. raw"].map(t => h("th",{scope:"col"},t)))),
-    h("tbody",{},item.ladder.map(s => h("tr",{className:s.above_limit ? "over-limit" : ""},
-      h("th",{scope:"row"},String(s.grade) + (s.above_limit ? "*" : "")),
-      h("td",{},gradeCash(s.price)),h("td",{},gradeCash(s.net)),h("td",{},gradeGain(s.gain))))));
+    h("tbody",{},item.ladder.map(s => {
+      const above = s.above_limit || aboveScanLimit(card, s.grade);
+      return h("tr",{className:above ? "over-limit" : ""},
+        h("th",{scope:"row"},String(s.grade) + (above ? "*" : "")),
+        h("td",{},gradeCash(s.price)),h("td",{},gradeCash(above ? null : s.net)),
+        h("td",{},gradeGain(above ? null : s.gain)));
+    })));
   return table;
 }
 function gradeChecklist(item) {
@@ -252,10 +256,10 @@ function gradeCard(id) {
   gradingBody.append(scanPair(card),h("h3",{},"Grading vs. raw"));
   if (unconfirmed) gradingBody.append(centerText("Verify the player and set before using the guide match."));
   else gradingBody.append(centerText(gradeCash(item.cost) + " in costs" + context + ". The table uses the local ungraded price."),
-    gradeLadder(item),
+    gradeLadder(item, card),
     centerText(["First quoted break-even grade · " + (item.break_even || "None in range"),
       gradeCash(grading.data.target) + " gain target · " + (item.target_grade || "None in range")].join("   /   ")),
-    centerText("— No quote available. " + (item.ladder.some(s => s.above_limit) ? "* Above the measured limit." : "")));
+    centerText("— No quote available. " + (item.ladder.some(s => s.above_limit || aboveScanLimit(card, s.grade)) ? "* Above the measured limit." : "")));
   if (inspection) gradingBody.append(inspection);
   const change = (title, action, message) => centerButton(title,() => gradeNavigate(() =>
     gradingRequest(action,{card_id:id},null,message)), action === "add" && item.group !== "ready" ? "" : "primary");

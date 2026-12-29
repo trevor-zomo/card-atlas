@@ -14,20 +14,34 @@ function borderShare(card) {
 
 function gradeSummary(card) {
   if (aiGradingPaused(card)) {
+    const comparison = manualQueueComparison(card);
     return {source: card.own_grade ? "owner" : "none", grade: card.own_grade || null,
+      comparison, hypothetical:!!comparison,
       recommendation: "AI grading paused",
       reason: captureAdvice(typeof card.grade_review?.advice === "string" && card.grade_review.advice ||
         "Review both images and check the saved measurements.")};
   }
   const saved = card.review_summary;
-  if (card.grading_status && saved) return {...saved, comparison:null};
   const fallback = {
     source: card.own_grade ? "owner" : card.ai_grade ? "ai" : card.scan_grade ? "scan" : "none",
     grade: card.own_grade || card.ai_grade || card.scan_grade || null,
     recommendation: "Review before grading", reason: "Check the scans and available prices before deciding."
   };
   if (priceUnconfirmed(card)) return {...fallback, recommendation:"Check identity",
-    reason:"The guide matched only the card number. Verify the player and set before using these prices."};
+    reason:numberOnlyPrice(card) ? "The guide matched only the card number. Verify the player and set before using these prices." :
+      "Verify the player, set and printing before using the guide prices."};
+  if (card.grading_status && saved) return {...saved, comparison:null};
+  const quote = saved?.comparison;
+  if (quote?.grade != null) {
+    const grade = Number(card.own_grade || card.ai_grade);
+    const current = quoteComparison(card, grade);
+    if (saved.source !== fallback.source || saved.grade !== grade || quote.grade !== grade ||
+        quote.raw !== quoteCents(rawQuote(card)) || quote.price !== quoteCents(priceAt(card, grade)) ||
+        quote.fee !== quoteCents(state.settings?.fee) ||
+        ["gain", "net"].some(key => quote[key] != null && quote[key] !== current?.[key]) ||
+        (quote.break_even != null && quote.break_even !== quote.raw + quote.fee))
+      return {...fallback, comparison:gain(card) !== null ? current : null};
+  }
   if ((saved?.comparison?.gain != null || saved?.recommendation === "Consider grading") && !quotedGrade(card)) {
     const reason = "This scenario is excluded from submission totals. Check the grade, scan evidence and exact quote.";
     if (saved.comparison && ["owner","ai"].includes(saved.source) && saved.grade === saved.comparison.grade)

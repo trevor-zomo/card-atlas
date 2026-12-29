@@ -307,14 +307,33 @@ const STAGE_MODES = [
 const awaitingMatch = card => ["yes", "review"].includes(card.second_look);
 const isRescan = card => card.duplicate === "rescan" || awaitingMatch(card);
 const undecided = card => !!card.same_as && !card.duplicate;
-// What a card is worth, what grading it earns and whether that is enough are worked out by the server, once
-// (see card_view in app.py): the page only shows them. An amount comes as text, and as "" when there is none
+// An amount comes as text, and as "" when there is none.
 const amount = text => text === "" || text == null ? null : Number(text);
-// Older snapshots can include a different player's quote alongside a number-only match.
+const numberOnlyPrice = card => /looked up by its card number alone/i.test(card.price_note);
+// Old caches can join the right number to a different player or printing. Only
+// compare unambiguous numbers and names here. The guide owns set-specific notation.
+function conflictingGuide(card) {
+  if (["card_code","player"].some(key => Object.hasOwn(card, key) && !String(card[key] ?? "").trim())) return true;
+  if (/prices are for the cheapest/i.test(card.price_note)) return true;
+  const match = /^price guide:\s*([^#]+?)\s+#(\S+)/i.exec(card.price_product);
+  if (!match) return false;
+  const [, title, number] = match;
+  const code = /^\d{4}-[A-Z0-9]+-(\d+)-([A-Z]+)$/i.exec(card.card_code);
+  const printed = String(card.card_number ?? "").trim().replace(/^#/, "");
+  if (/^\d+$/.test(number) && [printed, code?.[1]].some(n =>
+    /^\d+$/.test(n) && Number(n) !== Number(number))) return true;
+  if (!card.card_code && !card.card_number) return false;
+  const name = value => String(value || "").trim().toUpperCase().replace(/[.’']/g, "").replace(/\s+/g, " ");
+  const listed = /^([A-Z]+) ([A-Z]+)$/.exec(name(title)), player = name(card.player);
+  if (!listed || !/^[A-Z]+(?: [A-Z]+)?$/.test(player)) return false;
+  return player.replace(" ", "") !== listed[1] + listed[2] || (!!code && code[2].toUpperCase() !== listed[2]);
+}
 function priceUnconfirmed(card) {
-  if (Object.hasOwn(card, "price_unconfirmed")) return card.price_unconfirmed !== false;
-  return card.price_product !== "entered by hand" && typeof card.price_note === "string" &&
-    /looked up by its card number alone/i.test(card.price_note);
+  if (Object.hasOwn(card, "price_unconfirmed") && card.price_unconfirmed !== false) return true;
+  if (card.price_product === "entered by hand") return false;
+  // A cached false flag cannot clear an explicit warning or a missing identity.
+  return numberOnlyPrice(card) || card.price_binding === "review" ||
+    /^price guide:/i.test(card.price_product) && conflictingGuide(card);
 }
 const worth = card => amount(priceUnconfirmed(card) ? card.value : card.worth) || 0;
 const valued = card => priceUnconfirmed(card) ? amount(card.value) !== null :
@@ -331,11 +350,17 @@ function priceAt(card, grade) {
   return Number.isFinite(price) && price > 0 ? price : null;
 }
 const rawQuote = card => priceAt(card, "raw");
-const aboveScanLimit = (card, grade) => [card.grade_review?.ceiling, card.scan_grade].some(limit =>
-  limit != null && limit !== "" && Number(grade) > Number(limit));
+function aboveScanLimit(card, grade) {
+  const quote = card.review_summary?.comparison;
+  return (quote?.above_limit === true && Number(quote.grade) === Number(grade)) ||
+    [card.grade_review?.ceiling, card.scan_grade].some(limit =>
+      limit != null && limit !== "" && Number(grade) > Number(limit));
+}
 // A measured ceiling sets a limit. Only an owner grade or an estimate selects a quote.
 function quotedGrade(card, higher = false) {
-  if (aiGradingPaused(card)) return null;
+  const review = card.grade_review;
+  if ((!card.front_file && !card.back_file) || aiGradingPaused(card) || isRescan(card) ||
+      (review?.edge_status != null && !["clear", "stable"].includes(review.edge_status))) return null;
   // The manual queue can contain a returned copy. A copy still at PSA is never eligible.
   if (card.grading_status && (higher || card.grading_status !== "returned" || card.triage !== "submit")) return null;
   if (Object.hasOwn(card, "submission_eligible") ? card.submission_eligible !== true :
@@ -349,17 +374,59 @@ function quotedGrade(card, higher = false) {
     return null;
   return target;
 }
+// A response may contain an older comparison or ladder. Recheck each displayed
+// amount against the current raw quote, exact grade and library fee in cents.
+function quoteCents(value) {
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return null;
+  const n = Number(value), cents = Math.round(n * 100);
+  return Number.isFinite(n) && Number.isSafeInteger(cents) ? cents : null;
+}
+function quoteComparison(card, grade, sale = priceAt(card, grade)) {
+  const raw = quoteCents(rawQuote(card)), price = quoteCents(sale);
+  const fee = quoteCents(state.settings?.fee);
+  if (!price || fee == null || fee < 0 || aboveScanLimit(card, grade)) return null;
+  return {grade, raw, price, fee, net:price - fee, gain:raw ? price - fee - raw : null, break_even:raw ? raw + fee : null};
+}
+// A manually queued, entirely hand-priced comparison can have a cost without
+// any capture. A missing-image scan cannot become one by losing its file paths.
+function manualQueueComparison(card) {
+  const review = card.grade_review, factors = review?.explanation?.factors;
+  if (card.front_file || card.back_file || card.triage !== "submit" || card.grading_status ||
+      card.price_product !== "entered by hand" || card.submission_eligible !== true || card.price_unconfirmed !== false ||
+      !["string","number"].includes(typeof card.own_grade) || !/^(?:[1-9]|10)$/.test(card.own_grade) ||
+      String(card.own_grade) !== String(card.judged_grade) || card.protection || card.miscut || isRescan(card) ||
+      review?.ai_paused !== true || review.conflict || (review.level && review.level !== "unrated") ||
+      (review.action && review.action !== "rescan") || (review.edge_status && review.edge_status !== "pending") ||
+      (review.edge_ceilings != null && (!Array.isArray(review.edge_ceilings) || review.edge_ceilings.length)) ||
+      (factors != null && (!Array.isArray(factors) || factors.some(f => !f || f.binding || f.limit != null))) ||
+      Object.keys(card.ai_prob_map || {}).length) return null;
+  const present = value => value != null && value !== "";
+  if ([review.dpi, review.front_corners, review.back_corners, review.ceiling, review.evidence_limit, review.prediction]
+      .some(present)) return null;
+  // Catalogue IDs and timestamps also exist on entries made entirely by hand.
+  const signals = ["dpi","card_size","load_id","capture_source","capture_checks","source_digest","folder_originals",
+    "manifest_sha256","recovery_position","image_revision","read_source","feed_edge_ceilings","border_marks",
+    "merged_corner_sites","measured_sites","repeated_margin_review","ai_grade","ai_expected","ai_model","ai_probs",
+    "ai_ev","ai_media_sha256","ai_evidence_sha256"];
+  if (signals.some(key => present(card[key])) || Object.keys(card).some(key => present(card[key]) &&
+      /^(front|back|backing|measurement|scan|edge|corner|corners|centering|centring|condition)_/.test(key))) return null;
+  const quote = quoteComparison(card, Number(card.own_grade));
+  return quote?.gain != null && quote.price === quoteCents(card.judged_price) &&
+    quote.gain === quoteCents(card.grading_gain) ? quote : null;
+}
 function supportedGain(card, higher) {
   const target = quotedGrade(card, higher);
   if (!target || !rawQuote(card) || (higher && gain(card) === null) || target !== Number(higher ? card.long_grade : card.judged_grade) ||
       priceAt(card, target) !== amount(higher ? card.long_price : card.judged_price)) return null;
-  const result = amount(higher ? card.long_gain : card.grading_gain);
-  return Number.isFinite(result) ? result : null;
+  if (quoteCents(higher ? card.long_gain : card.grading_gain) == null) return null;
+  const quote = quoteComparison(card, target);
+  return quote?.gain == null ? null : quote.gain / 100;
 }
 const gain = card => supportedGain(card, false);
-const worthGrading = card => !card.grading_status && !!card.worth_grading && gain(card) !== null;
+const meetsTarget = value => value !== null && value >= (state.settings?.min_gain ?? 0);
+const worthGrading = card => !card.grading_status && !!card.worth_grading && meetsTarget(gain(card));
 const gain10 = card => supportedGain(card, true);
-const longShot = card => !!card.long_shot && gain10(card) !== null;
+const longShot = card => !!card.long_shot && meetsTarget(gain10(card));
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
 const needsAttention = card => needsLook(card) || undecided(card);
@@ -367,10 +434,11 @@ const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isR
 // Keep the physical pull and handling instructions. Older notices can contain stale price advice.
 function setAsideReason(card) {
   const uncertain = priceUnconfirmed(card);
-  if (!uncertain && gain(card) !== null) return card.set_aside;
+  const current = gain(card), changed = current !== null && current !== amount(card.grading_gain);
+  if (!uncertain && current !== null && !changed) return card.set_aside;
   const reasons = (card.set_aside || "").split("; ").filter(text =>
     !/^(?:could be )?worth grading:/i.test(text) &&
-    !(uncertain && /^(?:sells for about|a variation of this card sells for) \$/i.test(text)));
+    !((uncertain || changed) && /^(?:sells for about|a variation of this card sells for) \$/i.test(text)));
   return reasons.join("; ") || (uncertain ? "Verify the guide match first." : "Check the grade and scan evidence.");
 }
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";

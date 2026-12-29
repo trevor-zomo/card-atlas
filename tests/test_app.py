@@ -1772,6 +1772,7 @@ def test_grading_desk_keeps_each_measurement_with_its_face(js_runtime, server, t
     assert desk["tipLabels"] == ["This scan 2/4 · Saved result 4/4 · 300 dpi", "This back scan · 0 of 4 measured"]
     assert "Back · limit 8" in desk["measured"] and "Max wear 0.25 mm" in desk["measured"]
     assert "Limit 8" in desk["unknown"] and "Back · limit" not in desk["unknown"] and "mm" not in desk["unknown"]
+    assert "Your grade" not in desk["staleOwner"] and "AI estimate 7" in desk["staleOwner"]
     assert "Your grade" in desk["owner"] and "AI estimate 7" in desk["owner"]
     held, limit = desk["held"]
     assert "Check the scan pair" in held and "Your grade" not in held and "$" not in held and limit is None
@@ -1803,7 +1804,9 @@ def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runt
     assert "Check pair" in review["verify"] and "Compare both faces" in review["verify"] and review["hiddenAI"]
     fallback, prediction, high = review["quotes"]
     assert "AI estimate" not in fallback and "AI estimate" in prediction
-    assert "Above limit" in high and "179.99" in high and "154.00" in high
+    assert "Above limit" in high and "179.99" in high and "hypothetical" in high
+    assert "154.00" not in high and "net" not in high
+    assert "179.99" in review["possible"] and "154.00" in review["possible"] and "hypothetical" in review["possible"]
     assert "Long shot" not in high and not review["aboveHighlighted"]
     assert review["saving"] and review["stayed"] and review["canClose"]
     assert review["side"] == "front" and review["photo"].endswith("&sha256=" + "d" * 64)

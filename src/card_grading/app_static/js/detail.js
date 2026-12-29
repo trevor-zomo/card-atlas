@@ -1253,15 +1253,19 @@ function renderLadder(card) {
   const summary = gradeSummary(card), selectedGrade = quotedGrade(card);
   const maxPrice = Math.max(...ladder.map(rung => amount(rung.price) || 0), 0);
   const rungs = ladder.map(rung => {
-    const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
+    const raw = rung.grade === "raw", field = raw ? "price_ungraded" : "price_psa" + rung.grade;
+    const price = Object.hasOwn(card, field) ? priceAt(card, rung.grade) : amount(rung.price);
     const above = !raw && (rung.ruled_out || aboveScanLimit(card, rung.grade));
+    const quote = !raw && !above && quoteCents(rung.net) != null && quoteComparison(card, rung.grade, price);
+    const net = quote && quote.gain != null ? quote.gain / 100 : null;
     const matched = !raw && String(summary.grade) === rung.grade;
     const upside = !above && !matched && rung.mark === "long" && longShot(card) && Number(rung.grade) === quotedGrade(card, true);
     let netText = "\u2014", netCls = "";
     if (raw) netText = price ? "Baseline" : "No raw price";
+    else if (above && price > 0) netText = "Excluded · hypothetical price";
     else if (price > 0 && net !== null && rawQuote(card)) {
       netText = (net > 0 ? "+" : net < 0 ? "−" : "") + money(Math.abs(net)) + " net";
-      if (above || !selectedGrade) netText += " · hypothetical";
+      if (!selectedGrade) netText += " · hypothetical";
       else netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
     }
     const barW = maxPrice > 0 && price ? Math.max(8, Math.round((price / maxPrice) * 100)) : 0;
