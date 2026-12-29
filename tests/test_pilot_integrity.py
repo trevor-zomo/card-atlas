@@ -56,6 +56,7 @@ def test_preflight_rejects_an_old_extension_and_an_unavailable_or_tolerant_decod
     lib = SimpleNamespace(sane_epsonds_card_pilot_v1=Mock(return_value=0))
     monkeypatch.setattr(strict_jpeg, "_native", lambda _: lambda *args: True)
     monkeypatch.setattr(strict_jpeg, "_command", lambda _: lambda *args: True)
+    monkeypatch.setattr(strict_jpeg, "_opencv", lambda *args: True)
     monkeypatch.setattr(strict_jpeg, "decoder", strict_jpeg.decoder.__wrapped__)
     with pytest.raises(RuntimeError, match="Strict JPEG validation is unavailable.*No feed"):
         card_driver.arm_pilot(lib, None)
@@ -69,6 +70,22 @@ def test_pilot_requires_the_guard_even_if_the_plugin_exports_it():
     with pytest.raises(RuntimeError, match="window check.*No feed"):
         card_driver.arm_pilot(lib, None)
     lib.sane_epsonds_card_pilot_v1.assert_called_once()
+
+
+def test_isolated_codec_rejects_premature_entropy_even_when_a_tolerant_reader_returns_pixels(monkeypatch):
+    monkeypatch.setattr(strict_jpeg, "_native", lambda _: lambda *args: True)
+    monkeypatch.setattr(strict_jpeg, "_command", lambda _: lambda *args: True)
+    check = strict_jpeg.decoder.__wrapped__()
+    assert check is strict_jpeg._opencv
+    frame = _jpeg()
+    size = (256, 256)
+    assert check(frame, size)
+    assert not check(frame, (256, 257))
+    for damaged in (frame[:65536] + frame[131072:], frame[:-4098] + frame[-2:]):
+        assert not check(damaged, size)
+    with pytest.raises(strict_jpeg.Unavailable):
+        monkeypatch.setattr(strict_jpeg.subprocess, "run", Mock(side_effect=OSError("cannot start")))
+        strict_jpeg.decoder.__wrapped__()
 
 
 def test_archived_pilot_requires_exact_origin_and_strict_data_even_if_hashes_agree(tmp_path, monkeypatch):

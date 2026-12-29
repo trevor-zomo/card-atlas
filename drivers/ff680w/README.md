@@ -37,7 +37,7 @@ With either option selected, even in Card native, the backend verifies the feede
 
 The supervised 600 dpi pilot requires a rebuilt normal module with `sane_epsonds_card_pilot_v1`. Its centered window must be `[1251, 0, 2592, 2362]` in left, top, width, height order. The backend checks the calculated area before sending scan parameters and verifies the active area before starting a transfer. Older pilot receipts with this same window remain readable.
 
-Install Homebrew `jpeg-turbo` on macOS or `libjpeg-turbo-progs` on Debian or Ubuntu for pilot capture and offline validation. CardAtlas tests TurboJPEG 3 with warnings treated as errors, then tries `djpeg -strict` if the library is unavailable. A missing strict decoder stops the pilot before feeding. A damaged transfer stays in its `.part` file. Archive validation repeats the check against the complete JPEG, including rows beyond paper end. A valid stream and matching hashes cannot detect every transmission error that occurred before the first checksum.
+Install Homebrew `jpeg-turbo` on macOS or `libjpeg-turbo-progs` on Debian or Ubuntu for pilot capture and offline validation. CardAtlas tries TurboJPEG 3 with warnings treated as errors, then `djpeg -strict`. With neither installed, it can use the project's OpenCV decoder in an isolated process if the decoder reports a known truncated stream. This slower path rejects all decoder output and mismatched dimensions. A missing strict decoder stops the pilot before feeding. A damaged transfer stays in its `.part` file. Archive validation repeats the check against the complete JPEG, including rows beyond paper end. A valid stream and matching hashes cannot detect every transmission error that occurred before the first checksum.
 
 ### Duplex image evidence
 

@@ -6,6 +6,7 @@ import ctypes as ct
 import io
 import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
@@ -65,6 +66,34 @@ def _command(path: str) -> Decoder:
     return decode
 
 
+_OPENCV_PROBE = """
+import sys
+import cv2
+import numpy as np
+data = np.frombuffer(sys.stdin.buffer.read(), dtype=np.uint8)
+pixels = cv2.imdecode(data, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+if pixels is None or pixels.shape != (int(sys.argv[2]), int(sys.argv[1]), 3):
+    sys.exit(1)
+"""
+
+
+def _opencv(data: bytes, size: tuple[int, int]) -> bool:
+    """Isolate the codec's process-wide warning stream from other cards and the app.
+
+    A successful imdecode alone accepts truncated data. Use this path only
+    on builds that demonstrably report corruption and require silence on
+    *both* output streams for the entire decode.
+    """
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", _OPENCV_PROBE, str(size[0]), str(size[1])],
+            input=data, capture_output=True, timeout=15, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise Unavailable("Could not verify the JPEG in an isolated decoder.") from error
+    return result.returncode == 0 and not result.stderr and not result.stdout
+
+
 @cache
 def decoder() -> Decoder:
     """Probe a good image and an incomplete entropy stream before the first feed."""
@@ -87,6 +116,11 @@ def decoder() -> Decoder:
                     return check
             except (AttributeError, OSError, Unavailable):
                 continue
+    try:
+        if _opencv(good, (64, 64)) and not _opencv(incomplete, (64, 64)):
+            return _opencv
+    except Unavailable:
+        pass
     raise Unavailable("Strict JPEG validation is unavailable. Install jpeg-turbo on macOS or "
                       "libjpeg-turbo-progs on Debian/Ubuntu, then try again.")
 
