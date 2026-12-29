@@ -220,11 +220,11 @@ def _verdict(result, incoming, saved):
     return "clear", "Backing is visible along all four edges before and after cropping."
 
 
-def _strip(rgb: np.ndarray, end: str, dpi: int, path: Path) -> None:
+def _strip(rgb: np.ndarray, end: str, dpi: int) -> Image.Image:
     """A magnified portion of the first rows, in the original feeding direction."""
     span = round(18 * dpi / 25.4)
     start = 0 if end == "left" else max(0, rgb.shape[1] - span)
-    Image.fromarray(rgb[:round(4 * dpi / 25.4), start:start + span]).save(path)
+    return Image.fromarray(rgb[:round(4 * dpi / 25.4), start:start + span])
 
 
 def _head(page: Image.Image, dpi: int) -> capture.PageAnalysis:
@@ -233,10 +233,13 @@ def _head(page: Image.Image, dpi: int) -> capture.PageAnalysis:
     return capture.PageAnalysis(page if page.height <= depth else page.crop((0, 0, page.width, depth)))
 
 
-def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
+def _page(source: Path, number: int, dpi: int, *, replay: bool = False) -> tuple[dict, float | None]:
     """Keep the raw TIFF untouched. Reproduce the ordinary card extraction and saved JPEG."""
-    folder = source.parent
-    with Image.open(source) as page:
+    def render(kind, image, **options):
+        name = f"{kind}_{number}." + ("jpg" if kind == "crop" else "png")
+        return calibration_files.render(source.parent / name, image, result, replay=replay, **options)
+
+    with Image.open(source, formats=["TIFF"]) as page:
         result = {"number": number, "pixels": list(page.size), "status": "unknown"}
         stated = scans.stated_dpi(page)
         expected = scan_backing.window(page.size)
@@ -255,7 +258,7 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             # A holder can appear to give excellent margins even when the
             # feeder clipped the plastic. Never calibrate from that gap.
             card, _ = analysis.isolate()
-            card.save(folder / f"crop_{number}.jpg", quality=95, dpi=(dpi, dpi))
+            render("crop", card, quality=95, dpi=(dpi, dpi))
             return result | {"protection": protection.DETECTED, "detail": (
                 "Possible sleeve or holder. The inner crop is for identification only. "
                 "Use a loose paper card for calibration.")}, None
@@ -288,7 +291,7 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             raw_bands = scanner_bands.measure(Image.fromarray(region), dpi, False, page_origin=(left, top))
             result["bands"] = raw_bands["edges"]
             del region
-        _strip(raw, end, dpi, folder / f"raw_{number}.png")
+        render("raw", _strip(raw, end, dpi))
         del raw, head
         # A partial calibration window cannot tell us whether another card is farther down the page.
         if analysis.image is not page:
@@ -299,24 +302,24 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
         return result | {"detail": note}, None
     if band := miscut.edge_band(card, dpi):
         result["outer_ink"] = band
-    path = folder / f"crop_{number}.jpg"
-    card.save(path, quality=95, dpi=(dpi, dpi), comment=card.info.get("comment", b""))
+    data = render("crop", card, quality=95, dpi=(dpi, dpi), comment=card.info.get("comment", b""))
     result.update(flagged=note == capture.NOTE_CUT_OFF, size=capture.size_of(card, dpi))
-    with Image.open(path) as jpeg:
+    with Image.open(io.BytesIO(data), formats=["JPEG"]) as jpeg:
         result["fingerprint"] = duplicates.fingerprint(jpeg)
         result["rotated"] = duplicates.fingerprint(jpeg.transpose(Image.Transpose.ROTATE_180))
         # extract_card turns a landscape card clockwise. Undo that turn for the comparison only.
         saved = np.asarray(jpeg.transpose(Image.Transpose.ROTATE_90) if result["feed"] == "long" else jpeg)
         extracted = _edges(saved, backing, dpi)
         result.update(saved=extracted["leading"], saved_mm=_margins(extracted))
-        _strip(saved, end, dpi, folder / f"saved_{number}.png")
+        render("saved", _strip(saved, end, dpi))
     result["status"], result["detail"] = _verdict(result, incoming, extracted)
     return result, capture.picture_score(card)
 
 
-def analyse_pair(folder: Path, dpi: int, position: int = 1) -> list[dict]:
-    """Measure faces separately, then apply the same pair-level exclusion used by condition grading."""
-    measured = [_page(folder / f"page_{n:04d}.tif", n, dpi) for n in (position * 2 - 1, position * 2)]
+def analyse_pair(folder: Path, dpi: int, position: int = 1, *, replay: bool = False) -> list[dict]:
+    """Measure both faces. Historical replay regenerates diagnostics in memory without writing them."""
+    measured = [_page(folder / f"page_{n:04d}.tif", n, dpi, replay=replay)
+                for n in (position * 2 - 1, position * 2)]
     pages = [p for p, _ in measured]
     first, second = (score for _, score in measured)
     if first is None or second is None:
@@ -332,7 +335,9 @@ def analyse_pair(folder: Path, dpi: int, position: int = 1) -> list[dict]:
         side = "back" if (p["number"] % 2 == 1) == back_first else "front"
         if side != "front":
             p.pop("bands", None)
-        with Image.open(folder / f"crop_{p['number']}.jpg") as card:
+        path = folder / f"crop_{p['number']}.jpg"
+        data = calibration_files.measured_crop(path, p)
+        with Image.open(io.BytesIO(data), formats=["JPEG"]) as card:
             view = condition.inspect_boundary(card, dpi, side, cut)
         p.update(side=side, corners=view["corners_seen"], excluded_edge=view["cut_edge"],
                  reasons={key: tip["reason"] for key, tip in view["corners"].items() if tip["reason"]})
@@ -588,8 +593,8 @@ def source_view(library: Path, session: str, run: str, number: int, *, surround:
                 or not calibration_files.intact(path.parent, report)
                 or before != (scanner_evidence.file_stamp(path), scanner_evidence.file_stamp(manifest))):
             return None
-    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError,
-            Image.DecompressionBombError, capture.CaptureError):
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, ArithmeticError,
+            Image.DecompressionBombError, SyntaxError, cv2.error, capture.CaptureError):
         return None
     pixels, corners, dpi = source
     left, top, right, bottom = _view_box(pixels, corners, dpi, surround=surround)
@@ -653,8 +658,8 @@ def review_edges(library: Path, session: str, run: str) -> dict | None:
                 or not calibration_files.intact(path.parent, report)):
             return None
         return {"pages": pages, "channels": feeder_diagnostics.channels(pages, target)}
-    except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError, capture.CaptureError,
-            Image.DecompressionBombError):
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError, ArithmeticError, capture.CaptureError,
+            Image.DecompressionBombError, SyntaxError, cv2.error):
         return None
 
 
@@ -667,6 +672,7 @@ def _band_checks(a: dict, b: dict) -> list[dict]:
     """
     first, second = (next((p for p in run["pages"] if p.get("side") == "front"), None) for run in (a, b))
     if (not first or not second or first["number"] % 2 != second["number"] % 2
+            or not all(calibration_files.valid_dimensions(p.get("pixels")) for p in (first, second))
             or first["pixels"][0] != second["pixels"][0]):
         return []
     one, two = first.get("bands", {}), second.get("bands", {})
@@ -817,36 +823,46 @@ def _unfinished(library: Path, completed: set[tuple[str, str]]) -> list[dict]:
     """A failed calibration has no report. Keep its bytes visible and out of the score table."""
     root = _root(library)
     saved = []
-    folders = {p.parent for name in ("request.json", "report.json") for p in root.glob("*/*/" + name)}
-    for folder in folders:
+    # A failed pass can retain its TIFFs but lose both JSON records.
+    for folder in root.glob("*/*"):
         path = folder / "request.json"
         session, run = folder.parent.name, folder.name
         if (not ID.fullmatch(session) or not ID.fullmatch(run) or (session, run) in completed
-                or folder.resolve() != folder or not folder.is_dir()):
+                or folder.parent.is_symlink() or folder.is_symlink() or not folder.is_dir()):
             continue
         try:
             request = scanner_evidence.read_object(path)
         except capture.CaptureError:
             request = {}
         try:
-            assigned, incomplete, unassigned = scanner_evidence.page_inventory(folder)
-        except OSError:
+            assigned, incomplete, unassigned = calibration_files.inventory(folder)
+            has_report = (folder / "report.json").exists()
+            remnants = any(p.name != "request.json" for p in folder.iterdir())
+        except (OSError, ValueError):
+            assigned, incomplete, unassigned = 0, 0, 1
+            has_report, remnants = False, True
+        if not remnants and not path.exists():
             continue
         key = request.get("request_id")
         problem = ("The report or saved files could not be verified. Check the originals before using this pass."
-                   if (folder / "report.json").exists() else "This pass has no complete report.")
+                   if has_report else "This pass has no complete report.")
+        if "trial_top_codes" in request or (folder / "restored.json").is_file():
+            problem = "Diagnostic trial outside normal calibration. Check the original pages and restoration receipt."
         saved.append({"session": session, "id": run, "folder": str(folder.relative_to(root.parent)), "problem": problem,
                       "request_id": key if isinstance(key, str) and re.fullmatch("[a-zA-Z0-9_-]{8,128}", key) else "",
                       "captured": request.get("captured") if isinstance(request.get("captured"), str) else "",
-                      "pages": assigned, "incomplete": incomplete, "unassigned": unassigned})
+                      "pages": assigned, "incomplete": incomplete, "unassigned": unassigned,
+                      "evidence_pending": remnants or not request})
     return sorted(saved, key=lambda r: (r["captured"], r["id"]), reverse=True)
 
 
 def _historical_inputs(folder: Path, pages: list[dict], receipts: list[dict], dpi: int) -> bool:
     """Old reports have no file manifest. Compare every available original measurement."""
     if not any("pixels" in face for face in pages):
-        return True  # Early summaries without recorded pixel dimensions.
+        return True  # Early summaries without measured faces cannot win a comparison.
     for face, receipt in zip(pages, receipts, strict=True):
+        if not calibration_files.valid_dimensions(face.get("pixels")):
+            return False
         path = folder / f"page_{face['number']:04d}.tif"
         with Image.open(path, formats=["TIFF"]) as page:
             if not _matches_face(path, page, face, receipt) or round(scans.stated_dpi(page) or 0) != dpi:
@@ -874,7 +890,8 @@ def _recorded_pass(folder: Path, report: dict, *, include_references: bool = Fal
     """One incomplete or corrupt pass must not erase every other session."""
     receipts = _receipts(report, folder.parent.name, folder.name)
     target = report.get("crop_margin_mm", capture.EXTRACT_SURROUND_MM)
-    if (receipts is None or not isinstance(report.get("profile"), str) or report["profile"] not in PROFILES
+    if (receipts is None or "trial_top_codes" in report or "restored_top_codes" in report
+            or not isinstance(report.get("profile"), str) or report["profile"] not in PROFILES
             or PROFILES[report["profile"]][0] != report["dpi"] or report.get("edge") not in EDGES
             or type(report.get("usable")) is not bool or type(target) not in (float, int) or target <= 0
             or not valid_setup(report.get("card_count", 1), report.get("feed", "long"), report.get("flipped", False))
@@ -916,28 +933,47 @@ def _recorded_pass(folder: Path, report: dict, *, include_references: bool = Fal
 
 def history(library: Path, session: str = "", *, include_references: bool = False) -> dict:
     """Reopen the most recently used test card, or a selected earlier one."""
-    reports = []
+    # Other sessions supply picker metadata only. Replaying their TIFFs here would
+    # block a one-card review behind the entire archive. No scores leave this branch.
+    listed = []
     for path in _root(library).glob("*/*/report.json"):
-        if not artifact(library, path.parent.parent.name, path.parent.name, path.name):
-            continue
+        group, run = path.parent.parent.name, path.parent.name
         try:
+            if not artifact(library, group, run, path.name):
+                continue
             stamp = scanner_evidence.file_stamp(path)
             report = scanner_evidence.read_object(path)
-            if (stamp and _recorded_pass(path.parent, report, include_references=include_references)
-                    and stamp == scanner_evidence.file_stamp(path)):
-                reports.append(report)
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError,
-                Image.DecompressionBombError, capture.CaptureError, OverflowError):
+            if (stamp and stamp == scanner_evidence.file_stamp(path)
+                    and report.get("session") == group and report.get("id") == run
+                    and isinstance(report.get("profile"), str) and report["profile"] in PROFILES
+                    and "trial_top_codes" not in report and "restored_top_codes" not in report
+                    and all(isinstance(report.get(k), str) and report[k] for k in ("captured", "device"))
+                    and valid_setup(report.get("card_count", 1), report.get("feed", "long"),
+                                    report.get("flipped", False))):
+                listed.append((report, path, stamp))
+        except (OSError, ValueError, RuntimeError, capture.CaptureError):
             continue
-    reports.sort(key=lambda r: r["captured"])
-    sessions = {}
-    for r in reports:
-        sessions.setdefault(r["session"], {"id": r["session"], "device": r["device"],
-                                             "started": r["captured"], "card_count": r.get("card_count", 1)})
-    session = session or (reports[-1]["session"] if reports else "new")
-    if session != "new" and session not in sessions:
+    listed.sort(key=lambda item: item[0]["captured"])
+    session = session or (listed[-1][0]["session"] if listed else "new")
+    sessions, runs, accounted = {}, [], set()
+    for report, path, stamp in listed:
+        group = report["session"]
+        sessions.setdefault(group, {"id": group, "started": report["captured"],
+                                    "card_count": report.get("card_count", 1)})
+        if group == session:
+            try:
+                if (not _recorded_pass(path.parent, report, include_references=include_references)
+                        or stamp != scanner_evidence.file_stamp(path)):
+                    continue
+            except (OSError, ValueError, TypeError, AttributeError, LookupError, RuntimeError,
+                    Image.DecompressionBombError, capture.CaptureError, ArithmeticError, SyntaxError, cv2.error):
+                continue
+            sessions[group]["device"] = report["device"]
+            runs.append(report)
+        accounted.add((group, report["id"]))
+    unfinished = _unfinished(library, accounted)
+    if session != "new" and session not in sessions and not any(item["session"] == session for item in unfinished):
         raise ValueError("Unknown calibration session")
-    runs = [r for r in reports if r["session"] == session]
     # Keep saved passes inspectable if this library is reopened on a machine without the plugin.
     show_card = card_driver.PLUGIN.is_file() or any(r["profile"] in CARD_MODES for r in runs)
     checks = _inspections(library)
@@ -947,10 +983,8 @@ def history(library: Path, session: str = "", *, include_references: bool = Fals
     modes.update(CARD_MODES[r["profile"]] for r in runs if r["profile"] in CARD_MODES)
     speeds = {speed for check in checks.values() for speed in check["latest"]["speeds"] if speed in card_driver.SPEEDS}
     speeds.update(CARD_SPEEDS[r["profile"]] for r in runs if r["profile"] in CARD_SPEEDS)
-    unfinished = _unfinished(library, {(r["session"], r["id"]) for r in reports})
     # A missing latest pass must not turn an older, better result into the winner.
-    paused = any(r["session"] == session and (r["pages"] or r["incomplete"] or r["unassigned"]
-                  or (library / r["folder"] / "report.json").is_file()) for r in unfinished)
+    paused = any(r["session"] == session and r["evidence_pending"] for r in unfinished)
     comparison = _comparison([] if paused else [r for r in runs if "summary" in r])
     if paused:
         comparison["paused"] = True
@@ -1085,13 +1119,15 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     if mode and not card_driver.confirmed(report.get("driver", {}), mode, speed, dpi, count,
                                           require_readback=report.get("readback_required", False), options=options):
         raise capture.CaptureError("The private driver did not confirm all pages and the requested setting")
-    faces = []
+    faces, rendered = [], {}
     for position in range(1, count + 1):
         if stop_event and stop_event.is_set():
             raise capture.CaptureError("Calibration stopped")
         if on_progress:
             on_progress("measure", position - 1, count)
-        faces.extend(analyse_pair(folder, dpi, position))
+        for face in analyse_pair(folder, dpi, position):
+            rendered.update(face.pop("inspection_sha256", {}))
+            faces.append(face)
     if stop_event and stop_event.is_set():
         raise capture.CaptureError("Calibration stopped")
     if on_progress:
@@ -1134,6 +1170,6 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
                   channels=feeder_diagnostics.channels(faces, capture.EXTRACT_SURROUND_MM))
     if scanner_evidence.page_inventory(folder) != (len(expected), 0, 0):
         raise capture.CaptureError("The saved calibration pages changed. Check the originals before another pass.")
-    calibration_files.record(folder, report, before)
+    calibration_files.record(folder, report, before, rendered)
     scanner_evidence.atomic_json(folder / "report.json", report)
     return report

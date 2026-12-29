@@ -3,19 +3,85 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import re
 from functools import lru_cache
 from pathlib import Path
 
+import cv2
 from PIL import Image, ImageChops
 
-from card_grading import capture, card_driver, duplicates, scanner_evidence
+from card_grading import capture, card_driver, scanner_evidence
 
 VERSION = "evidence_version"
 FILES = re.compile(r"(?:page_00(0[1-9]|1\d|20)\.(?:tif|jpg)|(?:crop_([1-9]|1\d|20)\.jpg)"
                    r"|(?:raw|saved)_([1-9]|1\d|20)\.png|report\.json)")
 CHANGED = "The saved calibration files changed. Keep the originals and check the capture before another pass."
+
+
+def inventory(folder: Path) -> tuple[int, int, int]:
+    """The retained shorter TIFF is the same scanner side, even in a failed diagnostic."""
+    assigned, incomplete, unassigned = scanner_evidence.page_inventory(folder)
+    for old in folder.glob("page_*.tif.original"):
+        if not old.is_file() or not re.fullmatch(r"page_00(?:0[1-9]|1\d|20)\.tif\.original", old.name):
+            continue
+        current = old.with_suffix("")
+        # A transfer can outlive the repaired TIFF. Its JPEG or partial stream
+        # already accounts for the corresponding side and its incomplete state.
+        if any(current.with_suffix(ext).is_file() for ext in (".tif", ".jpg", ".tif.part", ".jpg.part", ".part")):
+            assigned -= 1
+        else:
+            incomplete += 1
+    return assigned, incomplete, unassigned
+
+
+def valid_dimensions(value) -> bool:
+    return isinstance(value, list) and len(value) == 2 and all(type(v) is int and v > 0 for v in value)
+
+
+def render(path: Path, image: Image.Image, face: dict, *, replay: bool, **options) -> bytes:
+    """Bind the encoded inspection to its measurement before any progress callback can run."""
+    stream = io.BytesIO()
+    image.save(stream, format="JPEG" if path.suffix == ".jpg" else "PNG", **options)
+    data = stream.getvalue()
+    digest = hashlib.sha256(data).hexdigest()
+    face.setdefault("inspection_sha256", {})[path.name] = digest
+    if replay:
+        if not scanner_evidence.matches(path, digest):
+            raise capture.CaptureError(CHANGED)
+    else:
+        if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
+            raise capture.CaptureError(CHANGED)
+        path.write_bytes(data)
+    return data
+
+
+def measured_crop(path: Path, face: dict) -> bytes:
+    """Inspect only the same JPEG bytes that supplied the saved margins."""
+    if not scanner_evidence.file_stamp(path):
+        raise capture.CaptureError(CHANGED)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != face["inspection_sha256"][path.name]:
+        raise capture.CaptureError(CHANGED)
+    return data
+
+
+def _required(pages: list[dict]) -> set[str]:
+    expected = set()
+    for face in pages:
+        n = face["number"]
+        if "raw" in face:
+            expected.add(f"raw_{n}.png")
+        if "saved" in face:
+            expected.add(f"saved_{n}.png")
+        if "saved" in face or face.get("protection"):
+            expected.add(f"crop_{n}.jpg")
+    return expected
+
+
+def _inspections(files: dict) -> set[str]:
+    return {name for name in files if name.startswith(("crop_", "raw_", "saved_"))}
 
 
 def _snapshot(folder: Path, *, inputs: bool, preserved: frozenset[str] = frozenset()) -> dict[str, tuple]:
@@ -48,7 +114,9 @@ def before_measurement(folder: Path, report: dict) -> dict[str, tuple]:
         return {}
     inputs = _snapshot(folder, inputs=True)
     request = scanner_evidence.read_object(folder / "request.json")
-    if (request.get(VERSION) != 1 or any(request.get(key) != report.get(key)
+    if (inputs != _snapshot(folder, inputs=False) or (folder / "report.json").exists()
+            or type(request.get(VERSION)) is not int or request.get(VERSION) != 1
+            or any(request.get(key) != report.get(key)
             for key in ("session", "id", "edge", "profile", "card_count", "feed", "flipped", "device", "dpi"))):
         raise capture.CaptureError(CHANGED)
     return inputs
@@ -60,33 +128,91 @@ def _checksum(report: dict, files: dict) -> str:
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
-def record(folder: Path, report: dict, before: dict[str, tuple]) -> None:
+def record(folder: Path, report: dict, before: dict[str, tuple], rendered: dict[str, str]) -> None:
     """Reject a transfer that changed during analysis. Never rewrite the originals."""
     if not before:
         return
     try:
         stamps = _snapshot(folder, inputs=False)
-        if before != _snapshot(folder, inputs=True):
+        if ((folder / "report.json").exists() or before != _snapshot(folder, inputs=True)
+                or rendered.keys() != _required(report["pages"])
+                or stamps.keys() != before.keys() | rendered.keys()):
             raise capture.CaptureError(CHANGED)
         files = {name: scanner_evidence.digest(folder / name) for name in sorted(stamps)}
+        if any(files[name] != digest for name, digest in rendered.items()):
+            raise capture.CaptureError(CHANGED)
         if (stamps != _snapshot(folder, inputs=False)
                 or scanner_evidence.page_inventory(folder) != (len(report["pages"]), 0, 0)):
             raise capture.CaptureError(CHANGED)
     except OSError as exc:
         raise capture.CaptureError(CHANGED) from exc
+    # This statement is itself covered by the checksum. Earlier v1 writers could seal
+    # an already-substituted crop, so readers replay those passes before trusting them.
+    report["inspection_bound"] = True
     report["evidence"] = {"sha256": _checksum(report, files), "files": files}
 
 
 @lru_cache(maxsize=1024)
-def _crop_matches(path: Path, stamp: tuple, straight: str, turned: str) -> bool:
-    """Old reports stored artwork fingerprints, not file digests. Compare only what they recorded."""
-    with Image.open(path, formats=["JPEG"]) as image:
-        image.load()
-        if straight and duplicates.fingerprint(image) != straight:
+def _jpeg_matches(jpeg: Path, page: Path, stamps: tuple) -> bool:
+    """Old transfers may have no hashes. Their TIFF must still decode to the JPEG's actual prefix."""
+    if max(s[2] for s in stamps) > card_driver.MAX_BYTES:
+        return False
+    with Image.open(jpeg, formats=["JPEG"]) as raw, Image.open(page, formats=["TIFF"]) as saved:
+        return (raw.mode == saved.mode == "RGB" and saved.n_frames == 1
+                and saved.width == raw.width and saved.height <= raw.height
+                and ImageChops.difference(saved, raw.crop((0, 0, *saved.size))).getbbox() is None)
+
+
+@lru_cache(maxsize=512)
+def _replay(folder: Path, position: int, dpi: int, stamps: tuple, optional: tuple) -> bytes:
+    """Replay on file identity changes only. Keep a digest, never images or mutable results."""
+    from card_grading import calibration
+
+    return _readings(calibration.analyse_pair(folder, dpi, position, replay=True), optional)
+
+
+def _bands(face: dict) -> dict:
+    # The older zero-width controls sampled a different colour curve. No band was detected,
+    # and compatible() never compares those samples. Preserve every positive band measurement.
+    return {edge: data if data["width"] else {k: v for k, v in data.items() if k != "curve"}
+            for edge, data in face.get("bands", {}).items()}
+
+
+def _readings(pages: list[dict], optional: tuple) -> bytes:
+    # Session ordering and manual notes changed over time. Only compare measured quantities.
+    fields = ("number", "pixels", "status", "feed", "raw", "saved", "tight_mm", "saved_mm", "margins_mm",
+              "flagged", "end", "skew_deg", "side", "size", "corners", "reasons", "excluded_edge",
+              "fingerprint", "rotated", "protection")
+    measurements = [[_bands(p), *[p.get(key) for key in fields + extra]]
+                    for p, extra in zip(pages, optional, strict=True)]
+    return hashlib.sha256(json.dumps(measurements, sort_keys=True, allow_nan=False).encode()).digest()
+
+
+def _consistent(folder: Path, report: dict, stamps: dict) -> bool:
+    """These reports predate manifests. Do not mint one from whatever files happen to remain."""
+    pages = report["pages"]
+    if _inspections(stamps) != _required(pages):
+        return False
+    if not any("status" in face for face in pages):
+        return not report.get("usable") and not report.get("summary")
+    if len(pages) not in (2, 20) or report.get("dpi") not in (300, 600):
+        return False
+    for offset in range(0, len(pages), 2):
+        pair = pages[offset:offset + 2]
+        if any(not valid_dimensions(p.get("pixels")) for p in pair):
             return False
-        if turned and duplicates.fingerprint(image.transpose(Image.Transpose.ROTATE_180)) != turned:
+        # A past failure with neither measured face nor output files can only document a failed attempt.
+        if not report.get("usable") and all(p.get("status") == "unknown" and not p.get("raw")
+                                            and not p.get("fingerprint") and not p.get("corners") for p in pair):
+            continue
+        names = _required(pair) | {f"page_{n:04d}.tif" for n in (offset + 1, offset + 2)}
+        inputs = tuple((name, stamps[name]) for name in sorted(names))
+        # Validate newer diagnostic fields wherever recorded. Old passes predate the fields.
+        extras = ("surround", "corner_views", "skew_span_mm", "fit_overhang_px", "shadows", "outer_ink")
+        optional = tuple(tuple(k for k in extras if k in face) for face in pair)
+        if _readings(pair, optional) != _replay(folder, offset // 2 + 1, report["dpi"], inputs, optional):
             return False
-    return scanner_evidence.file_stamp(path) == stamp
+    return True
 
 
 def _same_transfer(jpeg: Path, full: Path, initial: Path, info: dict) -> bool:
@@ -138,13 +264,30 @@ def _preserved_pages(folder: Path, report: dict, driver: dict) -> frozenset[str]
 
 def _legacy_files(folder: Path, report: dict) -> bool:
     request = folder / "request.json"
+    if request.is_symlink():
+        return False
     if request.exists():
         original = scanner_evidence.read_object(request)
         # Older versions could regroup a session, detect the feed axis or
         # correct a flipped stack. Compare invariant acquisition fields.
         if VERSION in original or any(original[k] != report.get(k) for k in (
-                "id", "device", "profile", "card_count", "captured", "dpi", "edge") if k in original):
+                "id", "device", "profile", "card_count", "captured", "dpi", "edge", "capture_options",
+                "driver_crop_requested", "crop_margin_mm", "reference") if k in original):
             return False
+        if ("trial_top_codes" in original or "trial_top_codes" in report or "restored_top_codes" in report
+                or (folder / "restored.json").exists()):
+            codes = report.get("trial_top_codes")
+            restored = scanner_evidence.read_object(folder / "restored.json")
+            if (any(not isinstance(pair, list) or len(pair) != 2 or not all(type(v) is int for v in pair)
+                    for pair in (codes, original.get("trial_top_codes"), restored.get("trial"),
+                                 restored.get("original"), report.get("restored_top_codes")))
+                    or original["trial_top_codes"] != codes or restored["trial"] != codes
+                    or restored["original"] != report["restored_top_codes"]
+                    or any(restored.get(k) != report.get(k) for k in ("id", "device", "reference"))):
+                return False
+    elif "session" in report and ("trial_top_codes" in report or "restored_top_codes" in report
+                                  or (folder / "restored.json").exists()):
+        return False
     if "summary" not in report:
         # Source-only TIFF previews and standalone artwork references have no verdict.
         return not request.exists() and ("usable" not in report or not any(folder.glob("page_*")))
@@ -154,7 +297,8 @@ def _legacy_files(folder: Path, report: dict) -> bool:
         return False
     pages = report["pages"]
     if not any("pixels" in face for face in pages):
-        return not report.get("usable")
+        return (not report.get("usable") and not any(folder.glob("page_*"))
+                and all(p.get("status") == "unknown" and not p.get("corners") for p in pages))
     preserved = _preserved_pages(folder, report, driver)
     stamps = _snapshot(folder, inputs=False, preserved=preserved)
     assigned = len(pages) + len(preserved - {"sane.json.original"})
@@ -167,15 +311,12 @@ def _legacy_files(folder: Path, report: dict) -> bool:
             return False
         if info.get("transfer") == "JPEG":
             jpeg = folder / f"page_{n:04d}.jpg"
-            if (stamps[jpeg.name][2] != info["bytes"] or any(
+            if (stamps[jpeg.name][2] != info["bytes"]
+                    or not _jpeg_matches(jpeg, page, (stamps[jpeg.name], stamps[page.name])) or any(
                     key in info and not scanner_evidence.matches(jpeg, info[key])
                     for key in ("sha256", "jpeg_sha256"))):
                 return False
-        if face.get("saved") or face.get("fingerprint"):
-            crop = folder / f"crop_{n}.jpg"
-            if not _crop_matches(crop, stamps[crop.name], face.get("fingerprint", ""), face.get("rotated", "")):
-                return False
-    return stamps == _snapshot(folder, inputs=False, preserved=preserved)
+    return _consistent(folder, report, stamps) and stamps == _snapshot(folder, inputs=False, preserved=preserved)
 
 
 def intact(folder: Path, report: dict) -> bool:
@@ -190,9 +331,11 @@ def intact(folder: Path, report: dict) -> bool:
         files = proof["files"]
         stamps = _snapshot(folder, inputs=False)
         return bool("request.json" in files and stamps.keys() == files.keys()
+                    and _required(report["pages"]) == _inspections(files)
                     and proof.get("sha256") == _checksum(report, files)
                     and all(scanner_evidence.matches(folder / name, value) for name, value in files.items())
+                    and (report.get("inspection_bound") is True or _consistent(folder, report, stamps))
                     and stamps == _snapshot(folder, inputs=False))
-    except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, OverflowError,
-            Image.DecompressionBombError, SyntaxError, capture.CaptureError):
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RuntimeError, ArithmeticError,
+            Image.DecompressionBombError, SyntaxError, cv2.error, capture.CaptureError):
         return False

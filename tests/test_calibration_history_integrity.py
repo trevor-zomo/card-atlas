@@ -261,3 +261,215 @@ def test_historical_compact_view_is_bound_to_both_tiffs_and_one_jpeg(tmp_path, c
     before = {path: scanner_evidence.digest(path) for path in tmp_path.iterdir()}
     assert calibration_files.intact(tmp_path, report) == (not change)
     assert {path: scanner_evidence.digest(path) for path in tmp_path.iterdir()} == before
+
+
+@pytest.mark.parametrize("change", [
+    "missing_crop", "wrong_crop", "short_crop", "missing_strip", "wrong_strip", "extra",
+])
+def test_receipt_binds_each_inspection_before_progress_can_change_it(tmp_path, monkeypatch, change):
+    originals = {}
+
+    def offline(folder, **_):
+        paths = [page(folder / f"page_{n:04d}.tif", seed=50 + n) for n in (1, 2)]
+        originals.update({p: scanner_evidence.digest(p) for p in paths})
+        return paths
+
+    def changed(step, position, count):
+        if step != "measure" or position != count:
+            return
+        root = next(iter(originals)).parent
+        crop = root / "crop_1.jpg"
+        if change == "missing_crop":
+            crop.unlink()
+        elif change == "wrong_crop":
+            shutil.copyfile(root / "crop_2.jpg", crop)
+        elif change == "short_crop":
+            crop.write_bytes(crop.read_bytes()[:64])
+        elif change == "missing_strip":
+            (root / "raw_2.png").unlink()
+        elif change == "wrong_strip":
+            shutil.copyfile(root / "raw_1.png", root / "saved_1.png")
+        else:
+            shutil.copyfile(crop, root / "crop_3.jpg")
+
+    monkeypatch.setattr(capture, "scan_pages", offline)
+    with pytest.raises(capture.CaptureError, match="changed"):
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True, on_progress=changed)
+    assert originals and all(scanner_evidence.matches(p, digest) for p, digest in originals.items())
+    state = calibration.history(tmp_path)
+    assert len(state["unfinished"]) == 1 and not state["runs"]
+    assert not any(tmp_path.glob("calibration/*/*/report.json"))
+
+
+@pytest.mark.parametrize("change", ["contact", "different_art", "gap", "missing_width", "no_dimensions", "status",
+                                    "crop_border", "strip", "missing_strip", "extra_output", "corner_count",
+                                    "shadows", "corner_views", "surround", "protection"])
+def test_historical_measurements_must_still_follow_their_source_after_cache_hit(earlier, tmp_path, change):
+    report = historical(earlier)
+    args = tmp_path, earlier.parent.name, earlier.name
+    assert calibration.history(tmp_path)["runs"] and calibration.review_edges(*args)
+    assert calibration.source_view(*args, 1)
+    face = report["pages"][0]
+    if change in ("contact", "different_art"):
+        page(earlier / "page_0001.tif", gap=-10 if change == "contact" else 12,
+             seed=201 if change == "contact" else 518)
+    elif change == "gap":
+        face["tight_mm"]["trailing"] = 0.0
+    elif change == "missing_width":
+        del next(p for p in report["pages"] if p["side"] == "front")["pixels"]
+    elif change == "no_dimensions":
+        for p in report["pages"]:
+            del p["pixels"]
+    elif change == "status":
+        face["status"] = "contact"
+    elif change in {"shadows", "corner_views", "surround", "protection"}:
+        assert change == "protection" or change in face
+        face[change] = {"modified": True}
+    elif change == "corner_count":
+        face["corners"] = 3 if face["corners"] == 4 else 4
+        face["reasons"] = {"tl": "unknown"} if face["corners"] == 3 else {}
+    elif change == "crop_border":
+        path = earlier / "crop_1.jpg"
+        with Image.open(path) as image:
+            image.paste("white", (0, 0, image.width, 16))
+            image.save(path, quality="keep", dpi=(300, 300))
+    elif change == "strip":
+        shutil.copyfile(earlier / "raw_1.png", earlier / "saved_1.png")
+    elif change == "extra_output":
+        shutil.copyfile(earlier / "crop_1.jpg", earlier / "crop_3.jpg")
+    else:
+        (earlier / "raw_2.png").unlink()
+    report["summary"] = calibration._summary(report["pages"])
+    (earlier / "report.json").write_text(json.dumps(report))
+    before = {p: scanner_evidence.digest(p) for p in earlier.iterdir()}
+    assert not calibration_files.intact(earlier, report)
+    assert calibration.review_edges(*args) is None and calibration.source_view(*args, 2) is None
+    saved = calibration.history(tmp_path)
+    assert not saved["runs"] and saved["unfinished"][0]["id"] == earlier.name
+    assert {p: scanner_evidence.digest(p) for p in earlier.iterdir()} == before
+
+
+def test_orphaned_later_tiffs_keep_a_previous_winner_paused(tmp_path, monkeypatch):
+    session = "new"
+    for profile, edge, repeated in [("300-card", "A", False), ("300-card", "B", False),
+                                    ("300-full", "A", False), ("300-full", "B", False), ("300-card", "A", True)]:
+        def offline(folder, turn=edge == "B", full=profile == "300-full", repeat=repeated, **_):
+            return [page(folder / f"page_{n:04d}.tif", seed=50 + n, turn=turn, full=full,
+                         gap=-10 if repeat or (full and n == 2) else 12) for n in (1, 2)]
+
+        monkeypatch.setattr(capture, "scan_pages", offline)
+        result = calibration.scan_pass(tmp_path, session, profile, edge, DEVICE, operator_confirmed=True)
+        session = result["session"]
+        if profile == "300-full" and edge == "B":
+            assert calibration.history(tmp_path)["comparison"]["leaders"] == ["300-card"]
+    folder = tmp_path / "calibration" / session / result["id"]
+    assert result["summary"]["contact"] == 2
+    assert not calibration.history(tmp_path)["comparison"]["leaders"]
+    for name in ("report.json", "request.json"):
+        (folder / name).unlink()
+        saved = calibration.history(tmp_path)
+        assert len(saved["runs"]) == 4 and saved["comparison"]["paused"] and not saved["comparison"]["leaders"]
+        assert len(saved["unfinished"]) == 1 and saved["unfinished"][0]["pages"] == 2
+
+
+def test_legacy_trial_requires_matching_request_and_restoration_without_counting_an_extra_side(earlier, tmp_path):
+    doc = historical(earlier)
+    request, manifest, restoration = (earlier / name for name in ("request.json", "report.json", "restored.json"))
+    codes = [-75, -75]
+    doc.update(trial_top_codes=codes, restored_top_codes=[0, 0])
+    original = dict(json.loads(request.read_text()), trial_top_codes=codes)
+    request.write_text(json.dumps(original))
+    manifest.write_text(json.dumps(doc))
+    restored = dict(id=doc["id"], device=doc["device"], trial=codes, original=[0, 0])
+    restoration.write_text(json.dumps(restored))
+    args = tmp_path, earlier.parent.name, earlier.name
+    assert calibration.review_edges(*args) and calibration.source_view(*args, 1)
+    assert not calibration.history(tmp_path)["runs"]
+    for file, data, key in [(request, original, "trial_top_codes"), (restoration, restored, "trial")]:
+        for trial in ([-50, -50], [-75.0, -75], None):
+            file.write_text(json.dumps(data | {key: trial}))
+            assert not calibration_files.intact(earlier, doc)
+            assert not calibration.review_edges(*args) and not calibration.source_view(*args, 1)
+        file.write_text(json.dumps(data))
+    assert calibration.review_edges(*args)
+    shutil.copyfile(earlier / "page_0001.tif", earlier / "page_0001.tif.original")
+    state = calibration.history(tmp_path)
+    assert not state["runs"] and state["unfinished"][0]["pages"] == 2
+    assert "Diagnostic trial" in state["unfinished"][0]["problem"]
+    assert not calibration.review_edges(*args)
+
+
+@pytest.mark.parametrize("survivor", ["", ".jpg", ".tif.part", ".jpg.part"])
+def test_trial_missing_current_tiff_does_not_create_a_third_side(tmp_path, survivor):
+    for name in ("page_0001.tif.original", "page_0002.tif", "page_0002.jpg"):
+        (tmp_path / name).write_bytes(b"diagnostic")
+    if survivor:
+        (tmp_path / ("page_0001" + survivor)).write_bytes(b"partial")
+    assert calibration_files.inventory(tmp_path) == (2, 1, 0)
+
+
+def test_picker_checks_each_session_only_when_selected(earlier, tmp_path, monkeypatch):
+    historical(earlier)
+    other = earlier.parent.parent / ("c" * 32) / ("d" * 32)
+    shutil.copytree(earlier, other)
+    for name in ("request.json", "report.json"):
+        path = other / name
+        data = json.loads(path.read_text())
+        data.update(id=other.name, session=other.parent.name, captured="2099-12-20T10:30:40+00:00")
+        path.write_text(json.dumps(data))
+    checked = []
+    original = calibration.analyse_pair
+
+    def replay(folder, *args, **kwargs):
+        assert kwargs["replay"] is True
+        checked.append(folder)
+        return original(folder, *args, **kwargs)
+
+    monkeypatch.setattr(calibration, "analyse_pair", replay)
+    first = calibration.history(tmp_path)
+    assert checked == [other] and first["session"] == other.parent.name
+    assert len(first["sessions"]) == 2 and [r["id"] for r in first["runs"]] == [other.name]
+    assert first["sessions"][1].keys() == {"id", "started", "card_count"}
+    assert calibration.history(tmp_path) == first and checked == [other]
+    assert calibration.history(tmp_path, earlier.parent.name)["runs"] and checked == [other, earlier]
+    shutil.copyfile(earlier / "crop_2.jpg", earlier / "crop_1.jpg")
+    selected = calibration.history(tmp_path, earlier.parent.name)
+    assert checked == [other, earlier, earlier]
+    assert not selected["runs"] and selected["comparison"]["paused"] and not selected["comparison"]["leaders"]
+    assert selected["unfinished"][0]["id"] == earlier.name and selected["session"] == earlier.parent.name
+    assert not calibration.history(tmp_path)["comparison"].get("paused")
+
+
+@pytest.mark.parametrize("change", ["", "missing", "truncated", "swapped"])
+def test_early_manifest_must_not_certify_a_substitution_made_before_its_first_checksum(earlier, tmp_path, change):
+    original = earlier / "crop_1.jpg"
+    report = json.loads((earlier / "report.json").read_text())
+    assert report.pop("inspection_bound") is True
+    if change == "missing":
+        original.unlink()
+    if change == "truncated":
+        original.write_bytes(original.read_bytes()[:64])
+    if change == "swapped":
+        shutil.copyfile(earlier / "crop_2.jpg", original)
+    # Reproduce the older writer sealing whatever inspection files remained at the end.
+    files = {p.name: scanner_evidence.digest(p) for p in earlier.iterdir() if p.name != "report.json"}
+    report["evidence"] = {"sha256": calibration_files._checksum(report, files), "files": files}
+    (earlier / "report.json").write_text(json.dumps(report))
+    assert calibration_files.intact(earlier, report) == (not change)
+    state = calibration.history(tmp_path)
+    assert bool(state["runs"]) == (not change)
+    assert bool(calibration.review_edges(tmp_path, earlier.parent.name, earlier.name)) == (not change)
+
+
+def test_failed_legacy_decode_keeps_all_other_history_available(earlier, tmp_path, monkeypatch):
+    historical(earlier)
+
+    def invalid(*args, **kwargs):
+        raise calibration.cv2.error("invalid pixels")
+
+    monkeypatch.setattr(calibration, "analyse_pair", invalid)
+    state = calibration.history(tmp_path)
+    assert not state["runs"] and state["comparison"]["paused"]
+    assert state["unfinished"][0]["id"] == earlier.name
+    assert calibration.review_edges(tmp_path, earlier.parent.name, earlier.name) is None
+    assert calibration.source_view(tmp_path, earlier.parent.name, earlier.name, 1) is None
