@@ -54,6 +54,7 @@ GRADED_FIELDS = pricedb.GRADED_FIELDS
 PRICE_COLUMNS = pricedb.PRICE_COLUMNS
 
 GUIDE_FILE = pricedb.GUIDE_FILE
+PENDING_FILE = ".pending-prices"
 GUIDE_COLUMNS = pricedb.GUIDE_COLUMNS
 GUIDE_KEY_COLUMNS = pricedb.GUIDE_KEY_COLUMNS
 # what ``price_product`` says of prices that were typed into the app

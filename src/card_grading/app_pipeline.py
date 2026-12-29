@@ -154,6 +154,9 @@ class PipelineMixin:
 
     # ---- the cards that wait: measured, read, priced and graded behind the scenes
 
+    # An outstanding local lookup gets a fresh attempt each time the library opens.
+    _allow_price_retry = True
+
     def watch(self) -> None:
         """Have the cards that wait worked through by themselves from here on (see ``_watch``)."""
         if self._watcher is None:
@@ -222,10 +225,10 @@ class PipelineMixin:
             if not settings["auto"] or not any(waiting.values()):
                 self._try_again_in(None)
                 return
-            if not (waiting[STEP_MEASURE] or waiting.get(STEP_PRICE)
+            if not (waiting[STEP_MEASURE] or (waiting.get(STEP_PRICE) and self._allow_price_retry)
                     or (waiting[STEP_READ] and self.reader_state(refresh=True)["reachable"])
                     or (waiting[STEP_GRADE] and self.grader_state(refresh=True)["reachable"])):
-                self._try_again_in(self._retry_pause)   # still gone: asked again later
+                self._try_again_in(self._retry_pause if waiting[STEP_READ] or waiting[STEP_GRADE] else None)
                 return
         try:
             self.start(PIPELINE_JOB if settings["auto"] else MEASURE_JOB, self._work_through,
@@ -266,9 +269,13 @@ class PipelineMixin:
         _, rows = read_catalogue(self.library)
         left = {step: len(cards) for step, cards in self.waiting(rows).items()}
         retry_delay = _app_attr("PIPELINE_RETRY_SECONDS", PIPELINE_RETRY_SECONDS)
+        # A broken guide gets one timed retry. Keep the request on disk for a restart,
+        # another stack or Prices, without scheduling the same failed lookup forever.
+        self._allow_price_retry = not (before.get(STEP_PRICE) and left.get(STEP_PRICE) and not new)
         if job.stop.is_set():
             self._retry_pause = retry_delay or 0.0
-        elif auto and retry_delay is not None and (left[STEP_READ] or left[STEP_GRADE] or left.get(STEP_PRICE)):
+        elif auto and retry_delay is not None and (left[STEP_READ] or left[STEP_GRADE]
+                                                   or (left.get(STEP_PRICE) and self._allow_price_retry)):
             # cards still wait for a model server: tried again by themselves, at longer and longer
             # pauses while nothing comes of it
             got_on = any(left[step] < before.get(step, 0) for step in left)
@@ -728,8 +735,7 @@ class PipelineMixin:
         cards that were just added, to ``new_batch``: only they are named as cards to set aside.
         Cards that could not be read stay unread, and the rest is done all the same (see ``_read``).
         """
-        said = self._read(job, batch, redo)
-        said += self._check_and_price(job, batch)
+        said = self._check_and_price(job, batch, read=True, redo=redo)
         said += rescan_center.join(self, job)
 
         settings = self.settings()
@@ -763,11 +769,26 @@ class PipelineMixin:
 
     @property
     def _price_retry(self) -> Path:
-        return self.library / ".pending-prices"
+        return self.library / prices.PENDING_FILE
 
-    def _check_and_price(self, job: Job, batch: str | None = None) -> list[str]:
-        """Hold the cards against the lists of their sets and look their prices up. Returns what there is to say."""
-        said = []
+    def _set_price_pending(self, pending: bool) -> None:
+        """Keep backups and changes to the library-wide obligation under the same lock."""
+        with self.lock:
+            if not pending:
+                self._price_retry.unlink(missing_ok=True)
+                self._allow_price_retry = True
+            elif not self._price_retry.is_file():
+                scanner_evidence.atomic_json(self._price_retry, {"step": STEP_PRICE})
+
+    def _check_and_price(self, job: Job, batch: str | None = None, *, read: bool = False,
+                         redo: bool = False) -> list[str]:
+        """Optionally read first, check against the set lists, then look up local prices."""
+        # The reader commits identities as it goes. Record the obligation *before* its
+        # last write can make the queue look idle, even if the process never unwinds.
+        # A box lookup can neither request nor complete a library-wide retry.
+        if batch is None:
+            self._set_price_pending(True)
+        said = self._read(job, batch, redo) if read else []
         changed = self._check_sets(batch)
         if changed:
             said.append(f"{changed} checked against the list of their set")
@@ -778,14 +799,11 @@ class PipelineMixin:
         except (prices.PriceError, pricedb.PriceDbError, OSError) as error:
             if batch is not None:
                 raise
-            # This marker survives a restart. Retries only use the local guide, without
-            # repeating an upload, feeder operation or an explicit price overwrite.
-            self._price_retry.touch()
             message = f"Local prices pending ({error}). Check the guide or use Prices again. The scans are saved."
             job.went_wrong(message)
             return [*said, message]
         if batch is None:
-            self._price_retry.unlink(missing_ok=True)
+            self._set_price_pending(False)   # a completed lookup includes a normal miss
         if looked_up:
             said.append(f"prices found for {found} of {looked_up}")
         return said
@@ -984,7 +1002,7 @@ class PipelineMixin:
             looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), batch=batch,
                                                     say=self._price_remarks(job))
             if batch is None:
-                self._price_retry.unlink(missing_ok=True)
+                self._set_price_pending(False)
             if not looked_up:
                 _, rows = read_catalogue(self.library)
                 if any(miscut.held(row) and (batch is None or row["batch"] == batch) for row in rows):

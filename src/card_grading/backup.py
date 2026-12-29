@@ -3,10 +3,10 @@
 USAGE:
     card-grading-backup --library ./my_cards --to /Volumes/Backup
 
-The library goes to ``<to>/<name of the library>``. Only the files that are new or have changed
-are copied, so running it again after a scan is quick. Nothing is ever removed from the backup,
-and every run also keeps the catalogue as it is now under a name with the date and time
-(``catalogues/cards-20260101-120000.csv``): the catalogue is the one file that is written over.
+The library goes to ``<to>/<name of the library>``. Unchanged files and saved loads are reused.
+Each run keeps a dated copy of the catalogue (``catalogues/cards-20260101-120000.csv``). Replaced
+or recovered loads move to ``catalogues/recovery-<timestamp>/`` with their old settings, outside
+the queue for retry.
 Two libraries whose folders have the same name need two folders to back up to: a backup that holds
 none of the library's cards is taken for that of another one, and is left alone. So is one that was
 opened in the app and worked in since: its cards are in no list that the backups keep.
@@ -25,11 +25,19 @@ import uuid
 from pathlib import Path
 
 from card_grading import catalogue as catalogue_store
-from card_grading import pricedb
-from card_grading.capture import CATALOGUE_FILE, FAILED_SCANS_DIR, LOCK_FILE, catalogue_lock, is_saved_scan
+from card_grading import pricedb, prices, scanner_evidence
+from card_grading.capture import (
+    CATALOGUE_FILE,
+    FAILED_META_FILE,
+    FAILED_SCANS_DIR,
+    LOCK_FILE,
+    catalogue_lock,
+    is_saved_scan,
+)
 
 # what is not worth a place in the backup: it is made again from the rest
 SKIPPED_FOLDERS = ("training_data",)
+RECOVERY_FILES = (FAILED_META_FILE, prices.PENDING_FILE)
 
 
 class BackupError(Exception):
@@ -44,6 +52,126 @@ def _same(a: Path, b: Path) -> bool:
             if chunk != right.read(len(chunk)):
                 return False
     return True
+
+
+def _saved_loads(library: Path, *, destination: bool = False) -> dict[Path, set[Path]]:
+    """Treat a spool as one unit, including partial pages and any scanner-specific receipts."""
+    root = library / FAILED_SCANS_DIR
+    if root.is_symlink():
+        raise BackupError(f"Cannot back up linked saved scans in {library}")
+    if not root.exists():
+        return {}
+    loads = {}
+    for item in root.iterdir():
+        if item.name.startswith("."):
+            continue   # an interrupted removal
+        if item.is_symlink():
+            raise BackupError(f"Cannot back up a linked saved scan: {item}")
+        if item.is_dir() and not is_saved_scan(item):
+            if destination:
+                raise BackupError(f"A scan is running in {library}. Close the destination library first")
+            continue
+        # A jammed page can also be a file directly under failed_scans.
+        files = set()
+        for path in item.rglob("*") if item.is_dir() else (item,):
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise BackupError(f"Expected a regular saved scan file: {path}")
+            if path.is_file():
+                files.add(path.relative_to(library))
+        loads[item.relative_to(library)] = files
+    return loads
+
+
+def _recovery_files(library: Path, loads: dict[Path, set[Path]], stage: Path) -> dict[str, Path]:
+    """Keep the shared settings for saved folders only. A scan in progress already has an entry."""
+    sources = {name: library / name for name in RECOVERY_FILES if (library / name).is_file()}
+    if FAILED_META_FILE in sources:
+        path = sources[FAILED_META_FILE]
+        try:
+            settings = scanner_evidence.read_object(path)
+        except scanner_evidence.CaptureError as error:
+            raise BackupError(str(error)) from error
+        # A retry may already have renamed its folder while waiting on the catalogue lock.
+        names = {load.name for load in loads}
+        saved = {name: value for name, value in settings.items() if name in names}
+        if not saved:
+            del sources[FAILED_META_FILE]
+        elif saved != settings:
+            sources[FAILED_META_FILE] = stage / "saved-settings.json"
+            scanner_evidence.atomic_json(sources[FAILED_META_FILE], saved)
+    return sources
+
+
+def _copy_receipt(source: Path, dest: Path) -> None:
+    shutil.copy2(source, dest)
+    if not _same(source, dest):
+        raise BackupError(f"Could not verify the copy of {source.name}")
+
+
+@contextlib.contextmanager
+def _recovery_snapshot(library: Path, target: Path, stage: Path, history: Path):
+    """Stage complete changed loads. Keep the previous queue if catalogue publication fails."""
+    current = _saved_loads(library)
+    previous = _saved_loads(target, destination=True)
+    changed = previous.keys() - current.keys()
+    copied = total = 0
+    for load, files in current.items():
+        total += len(files)
+        if files == previous.get(load) and all(_same(library / name, target / name) for name in files):
+            continue
+        changed.add(load)
+        (stage / load).parent.mkdir(exist_ok=True)
+        if (library / load).is_dir():
+            shutil.copytree(library / load, stage / load, symlinks=True)
+        else:
+            shutil.copy2(library / load, stage / load)
+        copied += len(files)
+
+    staged = _saved_loads(stage)
+    if (staged != {load: current[load] for load in changed & current.keys()}
+            or any(not _same(library / p, stage / p) for files in staged.values() for p in files)):
+        raise BackupError("A saved scan changed while it was being copied. Try the backup again")
+
+    for name in RECOVERY_FILES:
+        for path in (library / name, target / name):
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise BackupError(f"Expected a regular recovery file: {path}")
+    sources = _recovery_files(library, current, stage)
+    for name, source in sources.items():
+        total += 1
+        if not _same(source, target / name):
+            _copy_receipt(source, stage / name)
+            copied += 1
+
+    retired = changed & previous.keys()
+    # Save the original settings before the first rename, even when only the pages changed.
+    for name in RECOVERY_FILES:
+        if (target / name).is_file() and ((stage / name).exists() or (name == FAILED_META_FILE and retired)):
+            history.mkdir(parents=True, exist_ok=True)
+            _copy_receipt(target / name, history / name)
+
+    with contextlib.ExitStack() as undo:
+        def move(source: Path, dest: Path) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(source, dest)
+            undo.callback(os.replace, dest, source)
+
+        # Old pages leave first. Install the matching settings before exposing any new pages.
+        for load in retired:
+            move(target / load, history / load)
+        for name in RECOVERY_FILES:
+            old, new = target / name, stage / name
+            if old.is_file() and name not in sources:
+                move(old, history / name)
+            elif old.is_file() and new.exists():
+                os.replace(new, old)
+                undo.callback(os.replace, history / name, old)
+            elif new.exists():
+                move(new, old)
+        for load in staged:
+            move(stage / load, target / load)
+        yield copied, total
+        undo.pop_all()
 
 
 def _verify(db: Path) -> None:
@@ -143,11 +271,9 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         _require_closed(target)
         _require_same_library(library, target, expected[1])
         sources = sorted(library.rglob("*"))
-        # the pages of a scan that runs are on their way into the library: in the backup they would stay for good
-        passing = {folder for folder in library.glob(f"{FAILED_SCANS_DIR}/*") if not is_saved_scan(folder)}
         for source in sources:
             relative = source.relative_to(library)
-            if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS or source.parent in passing
+            if (not source.is_file() or relative.parts[0] in (*SKIPPED_FOLDERS, FAILED_SCANS_DIR, *RECOVERY_FILES)
                     or any(part.startswith((".transfer-", ".receipt-")) for part in relative.parts)
                     or source.name.endswith((".tmp", ".swap", *catalogue_store.DB_TRANSIENT_SUFFIXES))
                     or source.name == LOCK_FILE
@@ -183,16 +309,21 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             _verify(price)
         _require_closed(target)
         archive = target / "catalogues"
+        if archive.is_symlink():
+            raise BackupError("Cannot save backup history through a link")
         archive.mkdir(exist_ok=True)
-        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        shutil.copy2(snapshot, archive / f"cards-{stamp}-{uuid.uuid4().hex[:8]}.csv")
-        for item in (price, snapshot):
-            if item.exists():
-                total += 1
-                copied += int(not _same(item, target / item.name))
-                os.replace(item, target / item.name)
-        # The catalogue counts as one logical file including its CSV mirror.
-        os.replace(db, target / db.name)
+        stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}"
+        shutil.copy2(snapshot, archive / f"cards-{stamp}.csv")
+        with _recovery_snapshot(library, target, stage, archive / f"recovery-{stamp}") as (added, count):
+            copied += added
+            total += count
+            for item in (price, snapshot):
+                if item.exists():
+                    total += 1
+                    copied += int(not _same(item, target / item.name))
+                    os.replace(item, target / item.name)
+            # The catalogue counts as one logical file including its CSV mirror.
+            os.replace(db, target / db.name)
     return copied, total
 
 
