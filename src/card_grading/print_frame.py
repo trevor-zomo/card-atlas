@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image, ImageEnhance
 
 from card_grading import centering, condition
+from card_grading.rgb import outside_mask
 
 SIDES = ("left", "right", "top", "bottom")
 
@@ -256,7 +257,7 @@ def _inspect(rgb, plan, candidates, *, stock=False):
     h, w = rgb.shape[:2]
     kind, profiles = _detect(rgb, stock)
     # A plain ink transition is less specific than a printed rule. Require
-    # broad support on every stroke when using it to question a dark border.
+    # broad support on every stroke when using it to question a plain border.
     support = 1 - centering.MAX_BORDER_NOISE if stock else .4
     lines = {s: line for s, (line, _) in profiles.items() if line and line.support >= support
              and line.span >= .55 and line.runs}
@@ -376,8 +377,40 @@ def black_landmark_conflict(rgb, reference):
     return False
 
 
+def _native_strokes(rgb, colour, side, start, end, scale):
+    """Check ink missed when wide spacing between probes merges distinct marks."""
+    along = rgb if side in ("left", "right") else rgb.swapaxes(0, 1)
+    if side in ("right", "bottom"):
+        along = along[:, ::-1]
+    # Use every sample from the same central band as the plain border reader.
+    lo, hi = int(.2 * len(along)), int(.8 * len(along))
+    rows = np.arange(lo, hi)
+    ink = outside_mask(along[lo:hi, start:end], colour, centering.COLOR_TOLERANCE) != 0
+    span = centering.MIN_BORDER_LINES
+    first = ink[:, :span]
+    if not centering.MAX_BORDER_NOISE < (~first).mean(axis=0).min() <= 1 - centering.PICTURE_FRACTION:
+        return False
+    title = _stroke(rows, first, scale)
+    if not title:
+        return False
+    depth = np.logical_and.accumulate(ink[:, span - 1:], axis=1).sum(axis=1)
+    # A flanked upright and a separate cap that narrows to one stem must
+    # end on the same baseline. Ignore fragments touching the sampling limits.
+    uprights, stems = [], []
+    for i, (a, b) in enumerate(title.runs):
+        if a <= lo or b >= hi - 1:
+            continue
+        section = depth[a - lo:b - lo + 1]
+        tall = np.flatnonzero(section > b - a)
+        if len(tall) == len(section) and 0 < i < len(title.runs) - 1:
+            uprights.append(np.median(section))
+        elif len(tall) >= span and np.median(section) < b - a and tall[-1] - tall[0] + 1 == len(tall):
+            stems.append(np.median(section[tall]))
+    return any(abs(a - b) <= span for a in uprights for b in stems)
+
+
 def stock_landmark_conflict(rgb, reference, colour):
-    """Check a plain dark reading against long ink transitions, including fine or dim rules."""
+    """Check a plain reading against long ink transitions, including fine or dim rules."""
     h, w = rgb.shape[:2]
     if not _frame_size(w, h):
         return False
@@ -401,17 +434,32 @@ def stock_landmark_conflict(rgb, reference, colour):
 
     # A title can cross the picture threshold, then give way to the same
     # stock again before the actual frame. Check for both changes in order.
-    _, strip = _strips(rgb)[0][side]
-    paper = (np.abs(strip - colour).max(axis=2) <= centering.COLOR_TOLERANCE).mean(axis=0)
+    strips, scale = _strips(rgb)
+    rows, strip = strips[side]
+    ink = np.abs(strip - colour).max(axis=2) > centering.COLOR_TOLERANCE
+    paper = (~ink).mean(axis=0)
     end = round(check["positions"][side])
     start = round(end - delta)
     span = centering.MIN_BORDER_LINES
-    # An uninterrupted outer line may be the genuine edge of a multi-panel design.
-    onset = paper[start:start + span].min()
-    if not centering.MAX_BORDER_NOISE < onset <= 1 - centering.PICTURE_FRACTION:
-        return False
     returned = paper[start + span:end] >= 1 - centering.MAX_BORDER_NOISE
     if len(returned) < span or np.convolve(returned, np.ones(span), mode="valid").max() < span:
+        return False
+    # An uninterrupted outer line may be the genuine edge of a multi-panel design.
+    onset = paper[start:start + span].min()
+    if colour.max() >= centering.CARD_DARK:
+        # On pale stock the top of a multi-panel design may have gaps.
+        # Look for an upright mark flanked by distinct ink on both sides.
+        length = h if side in ("left", "right") else w
+        middle = (rows >= .2 * length) & (rows < .8 * length)
+        first = ink[:, start:start + span]
+        onset = (~first[middle]).mean(axis=0).min()
+        title = _stroke(rows, first, scale)
+        depth = np.logical_and.accumulate(ink[:, start + span - 1:end], axis=1).sum(axis=1)
+        tall = title and any(depth[(rows >= a) & (rows <= b)].max() > b - a for a, b in title.runs[1:-1])
+        if not tall or not centering.MAX_BORDER_NOISE < onset <= 1 - centering.PICTURE_FRACTION:
+            if not _native_strokes(rgb, colour, side, start, end, scale):
+                return False
+    elif not centering.MAX_BORDER_NOISE < onset <= 1 - centering.PICTURE_FRACTION:
         return False
     return "margins" in _review(Image.fromarray(rgb), None, (), check, stock=True)
 

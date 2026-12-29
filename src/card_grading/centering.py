@@ -165,8 +165,8 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
                    landmark_conflict=any(c.landmark_conflict for c in centrings))
 
 
-def _border_width(profile: np.ndarray, inset: float | None = None) -> int | None:
-    """The width of the border in a profile of 'share of pixels that differ from the border colour'.
+def _plain_border(profile: np.ndarray, inset: float | None = None) -> tuple[int, int] | None:
+    """The width and first picture position in a profile of 'share of pixels that differ from the border colour'.
 
     The profile starts at the edge of the image. A scan shows shadow and backing around a card,
     and a thin strip of that may have the colour of the border, so the border is the first stretch
@@ -178,7 +178,7 @@ def _border_width(profile: np.ndarray, inset: float | None = None) -> int | None
     for position in range(limit):
         if profile[position] >= PICTURE_FRACTION:
             if position - start >= narrowest:
-                return position - start
+                return position - start, position
             if inset is not None:
                 # Within the edge fit's pixel tolerance, require both a clean strip of
                 # stock and a sustained change into the artwork. Use the observed width.
@@ -186,7 +186,7 @@ def _border_width(profile: np.ndarray, inset: float | None = None) -> int | None
                 if (position - start >= max(MIN_BORDER_LINES, narrowest - tolerance)
                         and abs(start - inset) <= tolerance and profile[start:position].mean() <= MAX_BORDER_NOISE
                         and (profile[position:position + MIN_BORDER_LINES] >= PICTURE_FRACTION).all()):
-                    return position - start
+                    return position - start, position
             if position > len(profile) * MAX_SURROUND_FRACTION:
                 return None   # the picture started before a border was seen
             start = position + 1
@@ -311,14 +311,14 @@ class BorderAnalysis:
         if borders := _measure_frame(self, start, _dark_framed, _framed):
             return self.check_landmarks(borders)
         colour, plain = self.border(start)
-        return self.check_landmarks(_measure_plain(self.pixels, colour, start)) if plain else None
+        return _measure_plain(self, colour, start) if plain else None
 
     def check_landmarks(self, borders: Centering | None) -> Centering | None:
-        """Hold a disputed dark print even if another border model produced a ratio."""
+        """Hold a disputed print even if another border model produced a ratio."""
         if borders is None:
             return None
         colour, _ = self.sample
-        if colour.max() >= CARD_DARK or np.ptp(colour) >= CARD_COLOUR:
+        if np.ptp(colour) >= CARD_COLOUR:
             return borders
         from card_grading import print_frame
 
@@ -539,18 +539,28 @@ def measure_aligned(image: Image.Image, start: str = "", *, for_review: bool = F
     return None if measured and measured.landmark_conflict and not for_review else measured
 
 
-def _measure_plain(pixels: np.ndarray, border_color: np.ndarray, start: str) -> Centering | None:
+def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -> Centering | None:
     """Measure a plain border of one colour around the picture."""
+    pixels = face.pixels
     height, width = pixels.shape[:2]
     differs = rgb.outside_mask(pixels, border_color, COLOR_TOLERANCE) != 0
     # the middle of each side is used, so that rounded or worn corners do not count
     columns = differs[int(height * 0.2):int(height * 0.8)].mean(axis=0)
     rows = differs[:, int(width * 0.2):int(width * 0.8)].mean(axis=1)
     profiles = {"left": columns, "right": columns[::-1], "top": rows, "bottom": rows[::-1]}
-    borders = {side: _border_width(profile) for side, profile in profiles.items()}
-    missing = [side for side, value in borders.items() if value is None]
+    marks = {side: _plain_border(profile) for side, profile in profiles.items()}
+    borders = {side: mark[0] for side, mark in marks.items() if mark}
+    missing = [side for side in profiles if side not in borders]
     if not missing:
-        return Centering(**borders)
+        result = Centering(**borders)
+        # On light stock, skip the full frame check unless the picture gives
+        # way to another band of paper inside the existing frame search.
+        if border_color.max() < CARD_DARK or any(
+            (p[marks[s][1] + MIN_BORDER_LINES:int(len(p) * FRAME_SEARCH_FRACTION)] <= MAX_BORDER_NOISE).any()
+            for s, p in profiles.items()
+        ):
+            return face.check_landmarks(result)
+        return result
     # A white border can land just below the width cutoff after deskewing.
     # Only reconsider a single side, away from the uncertain leading edge.
     if (len(missing) != 1 or start in missing or min(border_color) < WHITE_MIN
@@ -560,5 +570,7 @@ def _measure_plain(pixels: np.ndarray, border_color: np.ndarray, start: str) -> 
     inset = boundary.backed_inset(pixels, side)
     if inset is None:
         return None
-    borders[side] = _border_width(profiles[side], inset)
-    return Centering(**borders) if borders[side] is not None else None
+    if mark := _plain_border(profiles[side], inset):
+        borders[side] = mark[0]
+        return Centering(**borders)
+    return None
