@@ -61,6 +61,7 @@ from card_grading import (
     scans,
 )
 from card_grading import catalogue as catalogue_store
+from card_grading.import_publication import ImportSession, check_upload, publishing, recover_import
 from card_grading.loads import load_key
 from card_grading.scanner_evidence import CaptureError
 
@@ -894,6 +895,9 @@ def check_recovery(library: Path) -> None:
     if pending.exists() or pending.is_symlink():
         raise CaptureError("A scanner adjustment is still marked pending. Stop feeding cards until the "
                            "operator verifies recovery.")
+    if (library / catalogue_store.CATALOGUE_DB_FILE).is_file():
+        with catalogue_lock(library):
+            recover_import(library)
 
 
 def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
@@ -1135,12 +1139,17 @@ def read_catalogue(path: Path) -> tuple[list[str], list[dict]]:
     return catalogue_store.read_catalogue(path, lock_fn=catalogue_lock)
 
 
-def write_catalogue(path: Path, columns: list[str], rows: list[dict]) -> None:
+def write_catalogue(path: Path, columns: list[str], rows: list[dict], publishing: bool = False) -> None:
     """Replace a catalogue atomically in SQLite ``cards.db`` and ``cards.csv``.
 
     Columns that rows have and the catalogue does not yet are added to it.
     """
-    catalogue_store.write_catalogue(path, columns, rows, lock_fn=catalogue_lock)
+    if publishing:
+        # A folder import must never publish rows via a CSV rename before the DB commit.
+        catalogue_store.commit_review(path.parent, lambda db: catalogue_store.mark_import(db, path),
+                                      (columns, rows), publishing=True)
+    else:
+        catalogue_store.write_catalogue(path, columns, rows, lock_fn=catalogue_lock)
 
 
 def keep_original(library: Path, file: str) -> None:
@@ -1428,7 +1437,7 @@ def _keep_page(library: Path, page: CroppedPage, row: dict, side: str, publish) 
     target = directory / (name + source.suffix.lower())
     if target.exists() or target.is_symlink():
         target = directory / f"{name}_{uuid.uuid4().hex}{source.suffix.lower()}"
-    publish(source, target)
+    publish(source, target, page.input_sha256)
     row[side + "_fragment"] = target.relative_to(library).as_posix()
     row[side + "_fragment_sha256"] = page.input_sha256
 
@@ -1605,7 +1614,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                  on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
                  protected: bool = False, transfer: scanner_evidence.Load | None = None,
-                 upload_sha256: str | None = None) -> list[dict]:
+                 upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1625,10 +1634,17 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     ``existing_batch``): the rows say which batch the cards went into.
     """
     check_batch_name(batch)
+    if not card_scans:
+        raise CaptureError("No cards to import")
+    session = receipt or ImportSession(library, "pages", card_scans[0].front.parent)
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
-        return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
+        rows = _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
                              Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order, load_id,
-                             protected, transfer, upload_sha256)
+                             protected, transfer, upload_sha256, session)
+    if receipt is None:
+        with catalogue_lock(library):
+            session.acknowledge()
+    return rows
 
 
 def turn_as_held(image: Image.Image) -> None:
@@ -1859,7 +1875,7 @@ def _keep_sources(library: Path, row: dict, pages: list[CroppedPage | None], swa
         target = directory / f"{row['card_id']}_source_{number}{page.source.suffix}"
         if target.exists() or target.is_symlink():
             raise CaptureError("This original page is already saved. Check the library.")
-        publish(page.source, target)
+        publish(page.source, target, page.input_sha256)
         row[f"{side}_original"] = target.relative_to(library).as_posix()
 
 
@@ -1896,61 +1912,13 @@ def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[s
         return dict(pool.map(prepare, pages))
 
 
-@contextlib.contextmanager
-def _publishing(library: Path, transfer: scanner_evidence.Load | None):
-    """Roll back our own uncommitted media. Never remove images referenced by a committed catalogue."""
-    created, moves = {}, {}
-    journal = None
-
-    def publish(source: Path, target: Path):
-        if (target.exists() or target.is_symlink()
-                or target.resolve() != library.resolve() / target.relative_to(library)):
-            raise CaptureError("An image already exists or is outside this library. Check the saved load.")
-        moves[target] = source
-
-    def flush():
-        nonlocal journal
-        if transfer:
-            # One record per transfer, never a half-published series of per-card writes.
-            journal = scanner_evidence.publication(library, transfer)
-            files = {p.relative_to(library).as_posix(): scanner_evidence.digest(src) for p, src in moves.items()}
-            scanner_evidence.atomic_json(journal, {"source_digest": transfer.record["source_digest"], "files": files})
-        for target, source in moves.items():
-            if target.exists() or target.is_symlink():
-                raise CaptureError("An image appeared during import. Check the library before retrying.")
-            shutil.move(source, target)
-            created[target] = _source_stamp(target)
-
-    try:
-        yield publish, flush
-        if journal:
-            with contextlib.suppress(OSError):
-                journal.unlink(missing_ok=True)
-    except BaseException:
-        if created:
-            # A write may report failure after the SQLite commit or CSV rename. If we
-            # cannot tell, keep the files. Never orphan a successfully written row.
-            try:
-                _, rows = read_catalogue(library / CATALOGUE_FILE)
-            except Exception:
-                pass
-            else:
-                live = {r.get(k) for r in rows for k in ("front_file", "back_file", "front_original", "back_original",
-                                                          "front_fragment", "back_fragment")}
-                for path, stamp in created.items():
-                    with contextlib.suppress(OSError):
-                        if path.relative_to(library).as_posix() not in live and _source_stamp(path) == stamp:
-                            path.unlink()
-        raise
-
-
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                   on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
                   protected: bool = False, transfer: scanner_evidence.Load | None = None,
-                  upload_sha256: str | None = None) -> list[dict]:
+                  upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     def replay(rows):
         if transfer is None:
@@ -1964,8 +1932,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                                "before closing the saved load.")
         return added
 
-    if load_id and replay(read_catalogue(library / CATALOGUE_FILE)[1]):
-        return []   # Check again after review under the catalogue lock.
+    with catalogue_lock(library):
+        receipt.check()
+        recover_import(library)
+        if load_id and replay(read_catalogue(library / CATALOGUE_FILE)[1]):
+            return []   # Check again after review under the catalogue lock.
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
     pages = [(index, side, source) for index, card_scan in enumerate(card_scans)
@@ -1984,6 +1955,10 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 on_progress(index + 1, total, "")
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
+
+    if receipt.uploaded and receipt.uploaded != {
+            path: loaded[i][side].input_sha256 for i, side, path in pages if path}:
+        raise CaptureError("The uploaded pages changed before processing. Keep the originals and try again.")
 
     # the cards may have been loaded face down: then the first image of a card is its back
     scores: list[tuple[float | None, float | None]] = [
@@ -2017,21 +1992,31 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         manifest_digest = scanner_evidence.digest(transfer.pages[0].parent / "manifest.json")
     paired = bool(transfer and transfer.supports_margins())
     if paired:
-        receipt = scanner_evidence.read_object(transfer.pages[0].parent / "sane.json")
+        sane = scanner_evidence.read_object(transfer.pages[0].parent / "sane.json")
         boundaries = {path.name: {"paper_end": page.get("expected_lines"), "retained": page["received_lines"],
                                   "extra": page.get("jpeg_lines", page["received_lines"]) - page["received_lines"]}
-                      for path, page in zip(transfer.pages, receipt["pages"], strict=True)}
+                      for path, page in zip(transfer.pages, sane["pages"], strict=True)}
 
-    with catalogue_lock(library), _publishing(library, transfer) as (publish, flush):
+    if not transfer and not upload_id:
+        inputs = [(str(path.resolve()) if receipt.folder else "", loaded[i][side].input_sha256)
+                  for i, side, path in pages if path]
+        decisions = [(scan.pairing, scan.replacement, bool(scan.back)) for scan in card_scans]
+        receipt.bind(inputs, [batch.casefold(), protected, photo, preserve_sides, rescan, turned_sides,
+                              fallback_dpi, odd_pages, by_order, bool(on_check), decisions])
+
+    with catalogue_lock(library), publishing(library, transfer, receipt) as (publish, flush, verify):
         if stop_event is not None and stop_event.is_set():
             raise CaptureError("Import was stopped")
         catalogue_path = library / CATALOGUE_FILE
         columns, existing = read_catalogue(catalogue_path)
+        if receipt.replay(existing):
+            return []
         if upload_id:
             intent = (upload_sha256, rescan) if upload_sha256 else None
             if catalogue_store.upload_intent(library, upload_id) != intent:
                 raise CaptureError("The original upload request changed. Check the library before retrying.")
-            if catalogue_store.upload_receipt(library, upload_id):
+            if uploaded := catalogue_store.upload_receipt(library, upload_id):
+                check_upload(library, uploaded, existing)
                 return []
         if load_id and replay(existing):
             return []
@@ -2097,13 +2082,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     continue
                 file_name = f"{card_id}_{side}.jpg"
                 jpeg, fingerprint = staged[kept]
-                publish(jpeg, image_dir / file_name)
+                checksum = scanner_evidence.digest(jpeg)
+                publish(jpeg, image_dir / file_name, checksum)
                 if side == "front":
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
                 if transfer or folder_upload:
-                    row[f"{side}_crop_sha256"] = scanner_evidence.digest(jpeg)
+                    row[f"{side}_crop_sha256"] = checksum
                 if scanned.surround:
                     recorded = scanned.surround | {"paired": paired}
                     if paired:
@@ -2171,7 +2157,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
         # the whole catalogue is written again: the look-alikes may add columns to it, and a catalogue
         # that other commands have added columns to keeps those
-        flush()
+        flush(rows)
         catalogue = existing + rows
         duplicates.mark_look_alikes(library, catalogue, prepared=fingerprints)
         columns = columns or list(CATALOGUE_COLUMNS)
@@ -2179,10 +2165,15 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                                           *duplicates.DUPLICATE_COLUMNS) if column not in columns]
         if rescan:
             columns += [k for k in (*rescan, "rescan_reason") if k not in columns]
-        if upload_id and rows:
-            catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows)
+        if transfer:
+            transfer.verify()
+            if not scanner_evidence.matches(transfer.pages[0].parent / "manifest.json", manifest_digest):
+                raise CaptureError("The saved manifest changed. Keep the original transfer and check the archive.")
+        verify()
+        if upload_id:
+            catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows, publishing=True)
         else:
-            write_catalogue(catalogue_path, columns, catalogue)
+            write_catalogue(catalogue_path, columns, catalogue, True)
     return rows
 
 
@@ -2191,9 +2182,11 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                   on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                   on_check: Callable | None = None, protected: bool = False,
-                  upload_sha256: str | None = None) -> list[dict]:
+                  upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
+    delivery = receipt or ImportSession(library, "folder", folder)
+    delivery.check()
     # (a Mac puts a file "._name" beside every file on a disk of another system: that is no picture)
     files = [path for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")]
     paths = [path for path in files if path.suffix.lower() in scans.SCAN_SUFFIXES]
@@ -2260,6 +2253,8 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
             photo, preserve_sides = False, False
     # FastFoto's names say which images belong together; pages that only alternate must come in twos
     pairs, named = _pair_files(paths, single_sided)
+    if not transfer and delivery.folder:
+        delivery.inventory = tuple(sorted(paths))
     if not photo and not named and not single_sided:
         _check_folder_sequence(paths)
     # Folder imports and uploads have identical evidence requirements, regardless of extension.
@@ -2271,7 +2266,11 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                         by_order=not single_sided and not named and not (transfer and transfer.verified_transfer),
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
                         preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check,
-                        protected=protected, load_id=load_id, transfer=transfer, upload_sha256=upload_sha256)
+                        protected=protected, load_id=load_id, transfer=transfer, upload_sha256=upload_sha256,
+                        receipt=delivery)
+    if receipt is None:
+        with catalogue_lock(library):
+            delivery.acknowledge()
     if not rows and confirmed:
         with catalogue_lock(library):
             scanner_evidence.confirm_publication(library, transfer.record, read_catalogue(library / CATALOGUE_FILE)[1])
@@ -2305,7 +2304,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       on_pages: Callable[[int], None] | None = None, rescan: dict | None = None,
                       on_check: Callable | None = None, on_saved: Callable[[str], None] | None = None, *,
                       pilot_cards: int = 0, operator_confirmed: bool | None = None, request_id: str = "",
-                      before_feed: Callable[[], None] | None = None, reservation: Path | None = None) -> list[dict]:
+                      before_feed: Callable[[], None] | None = None, reservation: Path | None = None,
+                      receipt: ImportSession | None = None) -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -2379,7 +2379,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
                                 by_order=not single_sided and not transfer.verified_transfer,
                                 stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check,
-                                load_id=load_id, transfer=transfer)
+                                load_id=load_id, transfer=transfer, receipt=receipt)
         except Exception as error:
             count, incomplete, unassigned = scanner_evidence.page_inventory(folder)
             if not count and not unassigned:

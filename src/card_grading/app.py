@@ -201,6 +201,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self.lock = LibraryLock(library)
         if (library / catalogue.CATALOGUE_DB_FILE).exists():
             with self.lock:
+                with suppress(capture.CaptureError, OSError):
+                    capture.recover_import(library)  # A conflict blocks an import, never the rest of the library.
                 activity.recover(library)
         self._thumbnails: dict[tuple, bytes] = {}
         self._thumbnails_lock = threading.Lock()
@@ -594,6 +596,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if "library_key" in options and options["library_key"] != dashboard.source(self.library)["key"]:
             raise ApiError("The library changed. Reconnect to the original library before uploading.",
                            HTTPStatus.PRECONDITION_FAILED)
+        receipt = capture.ImportSession(self.library, "scan-upload" if scan_folder else "photo-upload", activity=True)
         upload_id = options.get("upload_id", "")
         if not isinstance(upload_id, str) or (upload_id and not _UPLOAD_ID_RE.fullmatch(upload_id)):
             raise ApiError("upload_id: letters, digits, '-', '_' and '.', 100 at most")
@@ -650,15 +653,15 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 pages = []
                 for idx, (front_bytes, back_bytes) in enumerate(decoded, start=1):
                     front = folder / f"card_{idx:04d}.jpg"
-                    front.write_bytes(front_bytes)
+                    receipt.save_upload(front, front_bytes)
                     back = None
                     if back_bytes is not None and not single_sided:
                         back = folder / f"card_{idx:04d}_b.jpg"
-                        back.write_bytes(back_bytes)
+                        receipt.save_upload(back, back_bytes)
                     if scan_folder:
                         pages.append(capture.CardScan(front, back, pairing, replacements[idx - 1]))
                 common = dict(upload_id=upload_id, rescan=rescan, stop_event=job.stop,
-                              protected=protected, upload_sha256=request,
+                              protected=protected, upload_sha256=request, receipt=receipt,
                               on_check=capture_quality.load_review(self, job, options),
                               on_progress=lambda done, total, _: self._cropping(job, done, total))
                 if scan_folder:
@@ -668,22 +671,42 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 else:
                     rows = capture.import_folder(folder, self.library, batch, single_sided=single_sided, **common,
                                                  preserve_sides=options.get("preserve_sides") is True, photo=True)
-            if upload_id and not rows and catalogue.upload_receipt(self.library, upload_id):
-                return "Already added"
+            if not rows and not upload_id:
+                with self.lock:
+                    receipt.acknowledge()
+                return capture.ALREADY_ADDED
+            if upload_id and not rows:
+                with self.lock:
+                    receipt.check()
+                    if catalogue.upload_receipt(self.library, upload_id):
+                        return "Already added"
             if upload_id and rows:
                 # Keep the bounded legacy history for older clients. SQLite is authoritative.
                 with self.lock:
+                    receipt.check()
                     try:
                         remember_upload(self.library, upload_id, rows[0]["batch"], len(rows), request)
                     except OSError as error:
                         job.say(f"Upload committed. Could not update legacy upload history ({error}).")
-            return self._added(job, rows)
+            summary = self._added(job, rows)
+            with self.lock:
+                receipt.acknowledge()
+            return summary
 
         # Check and reserve together, after decoding and before the worker can touch any files.
         # Do not revalidate today's target for a committed upload. Its session may have ended.
         with self.lock:
+            try:
+                receipt.check()
+            except capture.CaptureError as error:
+                raise ApiError(str(error), HTTPStatus.PRECONDITION_FAILED) from error
             running = self.running(SCAN_LANE)
             if upload_id:
+                try:
+                    capture.recover_import(self.library)
+                    catalogue.refresh_mirror(self.library)
+                except capture.CaptureError as error:
+                    raise ApiError(str(error), HTTPStatus.CONFLICT) from error
                 earlier = catalogue.upload_receipt(self.library, upload_id) or next(
                     (upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
                 intent = catalogue.upload_intent(self.library, upload_id)
@@ -698,6 +721,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         raise ApiError("This older receipt cannot confirm the images. Check the saved cards "
                                        "against the original upload before adding anything again.",
                                        HTTPStatus.PRECONDITION_FAILED)
+                    try:
+                        capture.check_upload(self.library, earlier, read_catalogue(self.library)[1])
+                    except capture.CaptureError as error:
+                        raise ApiError(str(error), HTTPStatus.CONFLICT) from error
                     number = earlier.get("cards")
                     return {"already_added": True, "card_ids": earlier.get("card_ids", []),
                             "upload_id": upload_id, "batch": earlier.get("batch") or "",

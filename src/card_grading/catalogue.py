@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import sqlite3
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -62,6 +63,15 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS import_publications (
+    slot TEXT PRIMARY KEY,
+    record TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS import_acks (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope TEXT UNIQUE NOT NULL,
+    load_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS upload_intents (
     upload_id TEXT PRIMARY KEY,
     request_sha256 TEXT NOT NULL,
@@ -72,6 +82,11 @@ CREATE TABLE IF NOT EXISTS upload_receipts (
     batch TEXT NOT NULL,
     card_ids TEXT NOT NULL,
     added_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS upload_media (
+    upload_id TEXT PRIMARY KEY,
+    load_id TEXT NOT NULL,
+    files TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS measurement_runs (
     id TEXT PRIMARY KEY,
@@ -302,7 +317,9 @@ def _store_in_db(
     """
     try:
         with contextlib.closing(_connect(db_path)) as conn:
-            _replace_db_contents(conn, columns, rows, csv_sig, digest=digest)
+            _replace_db_contents(conn, columns, rows, csv_sig, digest=digest,
+                                 review=(lambda db: db.execute("DELETE FROM meta WHERE key='unexported_loads'"))
+                                 if csv_holds_them else None)
         return
     except (OSError, sqlite3.Error) as first:
         error: Exception = first
@@ -345,7 +362,15 @@ def _read_csv_raw(csv_path: Path) -> tuple[list[str], list[dict[str, str]]]:
     return columns, [row for row in rows if any(row.values())]
 
 
-def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict]) -> tuple[tuple[int, int], str]:
+def _mirror_hash(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except FileNotFoundError:
+        return ""
+
+
+def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict],
+                      expected: str | None = None) -> tuple[tuple[int, int], str]:
     """Write ``cards.csv``. Returns its signature and the hash of its contents."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     text = io.StringIO(newline="")
@@ -353,12 +378,19 @@ def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict]) -> t
     writer.writeheader()
     writer.writerows(rows)
     data = text.getvalue().encode()
-    temporary = csv_path.with_suffix(".csv.tmp")
-    with open(temporary, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(temporary, csv_path)
+    with tempfile.NamedTemporaryFile(dir=csv_path.parent, prefix=".cards-", suffix=".tmp", delete=False) as f:
+        temporary = Path(f.name)
+        try:
+            if f.write(data) != len(data):
+                raise CatalogueError("The spreadsheet could not be saved in full.")
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            if expected is not None and _mirror_hash(csv_path) != expected:
+                raise CatalogueChanged("cards.csv changed during export. Keep both copies and check the library.")
+            os.replace(temporary, csv_path)
+        finally:
+            temporary.unlink(missing_ok=True)
     sig = _csv_signature(csv_path)
     assert sig is not None
     _own_csv[os.path.abspath(csv_path)] = sig
@@ -511,6 +543,23 @@ def _import_csv(csv_path: Path, columns: list[str], rows: list[dict], sig: tuple
             return
         if not rows:
             raise CatalogueError(f"{csv_path} has no cards, and the library has {held}")
+        # The spreadsheet may have been edited between a load's SQLite commit and
+        # the next successful export. The old sheet could never show those new cards.
+        meta = _get_meta(conn)
+        unexported = set(json.loads(meta.get("unexported_loads", "[]")))
+        if unexported:
+            saved_columns, saved_rows = _read_db_rows(conn, meta)
+            by_id = {row.get("card_id"): row for row in rows}
+            for saved in saved_rows:
+                if saved.get("load_id") not in unexported:
+                    continue
+                other = by_id.get(saved["card_id"])
+                if other is None:
+                    rows.append(saved)
+                elif _normalize_row(other, saved_columns) != saved:
+                    raise CatalogueChanged("A new card conflicts with an edit in cards.csv. "
+                                           "Keep both versions and check the library.")
+            columns = list(dict.fromkeys([*columns, *saved_columns]))
         place = dict(conn.execute("SELECT card_id, seq FROM cards"))
         known = [place[row["card_id"]] for row in rows if row.get("card_id") in place]
         if known != sorted(known):   # sorted in a spreadsheet. (If not, a card that comes back stands in its place)
@@ -633,19 +682,98 @@ def upload_receipt(library: Path, upload_id: str) -> dict | None:
     return dict(id=upload_id, batch=row[0], cards=len(ids), card_ids=ids, added_at=row[2])
 
 
-def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: str, added: list[dict]) -> None:
+def begin_import(library: Path, record: dict) -> None:
+    """Reserve the sole media publication slot before exposing a single image. Caller holds the lock."""
+    if not catalogue_exists(library):
+        write_catalogue(library / CATALOGUE_FILE, [], [], sync_csv=False)
+
+    def reserve(db):
+        path = library / CATALOGUE_FILE
+        _require_seen(db, path)
+        previous = _mirror_hash(path)
+        if previous and previous != _seen_sha256(_get_meta(db)):
+            raise CatalogueChanged("cards.csv changed before import. Check the spreadsheet and try again.")
+        value = record | {"mirror": _csv_sync_enabled(None), "previous": previous}
+        db.execute("INSERT INTO import_publications VALUES ('pending', ?)", (json.dumps(value),))
+
+    commit_review(library, reserve)
+
+
+def staged_import(library: Path, stamps: dict, sizes: dict) -> None:
+    """Bind every destination to the particular file we staged before exposing any of them."""
+    def save(db):
+        raw, = db.execute("SELECT record FROM import_publications WHERE slot='pending'").fetchone()
+        record = json.loads(raw) | {"stamps": stamps, "copy_sizes": sizes}
+        db.execute("UPDATE import_publications SET record=? WHERE slot='pending'", (json.dumps(record),))
+    commit_review(library, save)
+
+
+def mark_import(db: sqlite3.Connection, path: Path, upload_id: str = "") -> None:
+    """The load, Activity, images and optional upload receipt become visible together."""
+    from card_grading import activity
+
+    pending = db.execute("SELECT record FROM import_publications WHERE slot='pending'").fetchone()
+    if not pending:
+        raise CatalogueError("The pending import changed. Check the library before retrying.")
+    record = json.loads(pending[0])
+    if _mirror_hash(path) != record["previous"]:
+        raise CatalogueChanged("cards.csv changed during import. Check the spreadsheet and try again.")
+    if record.get("activity"):
+        activity.record_added(db, record["added"])
+    if upload_id:
+        db.execute("INSERT INTO upload_media VALUES (?, ?, ?)",
+                   (upload_id, record["load_id"], json.dumps({k: record[k] for k in ("files", "cards")})))
+    unexported = json.loads(_get_meta(db).get("unexported_loads", "[]"))
+    db.execute("INSERT OR REPLACE INTO meta VALUES ('unexported_loads', ?)",
+               (json.dumps([*unexported, record["load_id"]]),))
+    db.execute("UPDATE import_publications SET slot='committed' WHERE slot='pending'")
+
+
+def recover_mirror(library: Path, record: dict) -> None:
+    """Only regenerate the old mirror we observed. Spreadsheet edits keep the usual Activity history."""
+    if not record.get("mirror") or not _csv_sync_enabled(None):
+        return
+    path = library / CATALOGUE_FILE
+    digest = _mirror_hash(path)
+    if not digest or digest == record.get("previous"):
+        export_csv(library, expected=digest)
+        return
+    refresh_mirror(library)
+
+
+def refresh_mirror(library: Path) -> None:
+    """Detect an external edit even when the editor restored both length and mtime."""
+    path = library / CATALOGUE_FILE
+    sig = _csv_signature(path)
+    if sig is None:
+        return
+    digest = _mirror_hash(path)
+    meta = _checked_meta(db_path_for(path)) or {}
+    if sig and _db_matches_csv(meta, sig) and digest != _seen_sha256(meta):
+        columns, rows = _read_csv_raw(path)
+        if _csv_signature(path) != sig or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise CatalogueChanged("cards.csv changed during recovery. Try again.")
+        _import_csv(path, columns, rows, sig, digest)
+    else:
+        read_catalogue(path)
+
+
+def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: str, added: list[dict],
+                  *, publishing: bool = False) -> None:
     """Caller holds the library lock. Publish the CSV mirror only after the receipt and rows commit."""
     columns = list(dict.fromkeys([*columns, *(k for row in rows for k in row if k)]))
     receipt = (upload_id, added[0]["batch"], [row["card_id"] for row in added], added[0]["scanned_at"])
     with contextlib.closing(_connect(db_path_for(path))) as conn:
         _require_seen(conn, path)
-        _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt)
+        previous = _seen_sha256(_get_meta(conn)) if publishing else None
+        _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt,
+                             review=(lambda db: mark_import(db, path, upload_id)) if publishing else None)
     if _csv_sync_enabled(None):
-        export_csv(path.parent)
+        export_csv(path.parent, previous)
 
 
 def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
-                  catalogue: tuple[list[str], list[dict]] | None = None) -> None:
+                  catalogue: tuple[list[str], list[dict]] | None = None, *, publishing: bool = False) -> None:
     """Commit review metadata and any corresponding card changes as one locked transaction.
 
     Like commit_upload, the caller holds the library lock. A preview never rewrites the CSV.
@@ -664,8 +792,9 @@ def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
         columns = list(dict.fromkeys([*columns, *(key for row in rows for key in row if key)]))
         _require_seen(conn, path)
         _replace_db_contents(conn, columns, rows, _csv_signature(path), review=review)
+        previous = _seen_sha256(_get_meta(conn)) if publishing else None
     if _csv_sync_enabled(None):
-        export_csv(library)
+        export_csv(library, previous)
 
 
 def review_data(library: Path, query: str, args: tuple = ()) -> list[tuple]:
@@ -716,6 +845,7 @@ def write_catalogue(
 
 def export_csv(
     library: Path,
+    expected: str | None = None,
     *,
     lock_fn: Callable[[Path], contextlib.AbstractContextManager] | None = None,
 ) -> Path:
@@ -724,12 +854,15 @@ def export_csv(
     db_path = db_path_for(csv_path)
     ctx = lock_fn(Path(library)) if lock_fn is not None else contextlib.nullcontext()
     with ctx:
+        if expected is not None and _mirror_hash(csv_path) != expected:
+            raise CatalogueChanged("cards.csv changed after the cards were saved. Check both versions.")
         columns, rows = read_catalogue(csv_path)
-        written = _write_csv_atomic(csv_path, columns, rows)
+        written = _write_csv_atomic(csv_path, columns, rows, expected)
         if db_path.is_file():
             with contextlib.closing(_connect(db_path)) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 _note_csv(conn, *written)
+                conn.execute("DELETE FROM meta WHERE key='unexported_loads'")
                 conn.execute("COMMIT")
     return csv_path
 

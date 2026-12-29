@@ -10,13 +10,13 @@ from http import HTTPStatus
 from pathlib import Path
 
 from card_grading import (
-    activity,
     backup,
     calibration,
     capture,
     capture_quality,
     card_driver,
     catalogue,
+    dashboard,
     duplicates,
     evidence_checks,
     grader,
@@ -133,8 +133,6 @@ class PipelineMixin:
             raise ApiError("No cards were scanned")
         batch = rows[0]["batch"]   # as the library spells it, which may not be how it was typed
         job.card_ids = [row["card_id"] for row in rows]
-        with self.lock:
-            activity.added(self.library, rows)
         to_review = sum(row["status"] == capture.STATUS_REVIEW for row in rows)
         fronts_only = sum(row.get("note") == "no back image" for row in rows)
         look_alikes = sum(bool(row.get(duplicates.SAME_AS_COLUMN)) for row in rows)
@@ -549,9 +547,11 @@ class PipelineMixin:
         scan_area = None if options.get("full_area") else capture.DEFAULT_SCAN_AREA_MM
         sides = 1 if options.get("single_sided") else 2
         self._confirmed_request(options)
+        receipt = capture.ImportSession(self.library, "feeder", activity=True)
 
         def work(job: Job) -> str:
             def check_selection():
+                receipt.check()
                 if rescan and selection() != rescan:
                     raise ApiError("The selected copy changed. Check it before confirming a new pass.")
                 self._check_feed(job)
@@ -581,7 +581,7 @@ class PipelineMixin:
             rows = capture.scan_into_library(
                 self.library, batch, resolution, device, flip=bool(options.get("flip")),
                 operator_confirmed=True, pilot_cards=count, request_id=options["request_id"], reservation=reservation,
-                before_feed=check_selection,
+                before_feed=check_selection, receipt=receipt,
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
@@ -671,16 +671,22 @@ class PipelineMixin:
         folder = Path(str(options.get("folder") or "")).expanduser()
         if not str(options.get("folder") or "").strip() or not folder.is_dir():
             raise ApiError(f"Not a folder: {folder}")
+        if "library_key" in options and options["library_key"] != dashboard.source(self.library)["key"]:
+            raise ApiError("The library changed. Reconnect before importing.", HTTPStatus.PRECONDITION_FAILED)
+        receipt = capture.ImportSession(self.library, "folder", folder, activity=True)
 
         def work(job: Job) -> str:
             job.stoppable = True
             job.say(f"Importing the scans in {folder} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")),
-                protected=protected,
+                protected=protected, receipt=receipt,
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
-            return self._added(job, rows) if rows else capture.ALREADY_ADDED
+            summary = self._added(job, rows) if rows else capture.ALREADY_ADDED
+            with self.lock:
+                receipt.acknowledge()
+            return summary
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
     def _failed_scan_folder(self, name: str) -> Path:
@@ -705,6 +711,7 @@ class PipelineMixin:
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")), protected=protected,
+                receipt=receipt,
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
@@ -715,6 +722,7 @@ class PipelineMixin:
         # can then wait for a quality decision without holding the catalogue lock.
         with self.lock:
             folder = self._failed_scan_folder(options.get("name") or "")
+            receipt = capture.ImportSession(self.library, "saved", folder, activity=True)
             meta = capture._load_failed_meta(self.library, folder)
             batch = str(meta.get("batch") or options.get("batch") or capture.failed_batch(folder.name)).strip()
             _check_batch(batch)

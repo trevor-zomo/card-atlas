@@ -1060,12 +1060,14 @@ def recover_publication(library: Path, transfer: Load, rows: list[dict]) -> None
     files = record.get("files")
     if record.get("source_digest") != transfer.record["source_digest"] or not isinstance(files, dict):
         raise CaptureError("This transfer has a conflicting recovery receipt. Check the saved pages.")
-    live = {r.get(key) for r in rows for key in ("front_file", "back_file")}
+    live = {str((library / r[key]).resolve()).casefold() for r in rows
+            for key in ("front_file", "back_file", "front_original", "back_original", "front_fragment", "back_fragment")
+            if r.get(key)}
     removable = []
     for relative, checksum in files.items():
         path = library / relative
         if (not MEDIA_PATH.fullmatch(relative)
-                or path.resolve() != library.resolve() / relative or relative in live
+                or path.resolve() != library.resolve() / relative or str(path.resolve()).casefold() in live
                 or path.is_symlink() or (path.exists() and digest(path) != checksum)):
             raise CaptureError("A working image changed after interruption. Keep both copies and check the library.")
         removable.append(path)

@@ -275,12 +275,17 @@ def added(library: Path, rows: list[dict]) -> None:
     """A receipt for a load. Removing a particular capture is always a separate, recoverable edit."""
     if not rows:
         return
+    catalogue.commit_review(library, lambda db: record_added(db, rows))
+
+
+def record_added(db, rows: list[dict]) -> None:
+    """Store a single load receipt in the transaction which publishes its cards."""
     ids = [r["card_id"] for r in rows]
     first = rows[0]
-    catalogue.commit_review(library, lambda db: _event(db, uuid.uuid4().hex, "add",
-                            f"Added to {first.get('batch') or 'library'}", ids, ids[0], first.get("player") or "",
-                            {"ids": ids, "batch": first.get("batch") or "", "scanned_at": first.get("scanned_at") or "",
-                             "load_id": first.get("load_id") or ""}))
+    _event(db, uuid.uuid4().hex, "add", f"Added to {first.get('batch') or 'library'}", ids, ids[0],
+           first.get("player") or "", {"ids": ids, "batch": first.get("batch") or "",
+                                       "scanned_at": first.get("scanned_at") or "",
+                                       "load_id": first.get("load_id") or ""})
 
 
 def notice(library: Path, title: str, ids: list[str]) -> None:

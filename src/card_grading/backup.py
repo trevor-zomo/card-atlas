@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import json
 import os
 import shutil
 import sqlite3
@@ -33,6 +34,7 @@ from card_grading.capture import (
     LOCK_FILE,
     catalogue_lock,
     is_saved_scan,
+    recover_import,
 )
 
 # what is not worth a place in the backup: it is made again from the rest
@@ -180,6 +182,76 @@ def _verify(db: Path) -> None:
             raise BackupError(f"Snapshot verification failed for {db.name}")
 
 
+def _originals(library: Path) -> dict:
+    """A protected upload's immutable pages still need a backup if someone edited their CSV pointers."""
+    originals = {}
+    for load, record in catalogue_store.review_data(library, "SELECT load_id, files FROM upload_media"):
+        for relative, checksum in json.loads(record)["files"].items():
+            path = Path(relative)
+            if path.parent.parent == Path("originals") and "_source_" in path.stem:
+                cid = path.stem.rsplit("_source_", 1)[0]
+                originals.setdefault((load, cid), {})[relative] = checksum
+    return originals
+
+
+def _verify_media(library: Path, rows: list[dict], originals: dict) -> None:
+    """Check every referenced image and all pages of each receipted transfer, including Epson streams."""
+    expected: dict[Path, str] = {}
+
+    def require(relative, checksum) -> None:
+        path = library / relative
+        if (not relative or Path(relative).is_absolute() or ".." in Path(relative).parts
+                or path.resolve() != path or not scanner_evidence.file_stamp(path)
+                or (checksum and expected.get(path) and expected[path] != checksum)):
+            raise BackupError(f"Cannot verify {relative}. Check the original library before backing up.")
+        expected[path] = checksum or expected.get(path, "")
+
+    for row in rows:
+        recorded = originals.get((row.get("load_id"), row.get("card_id")), {})
+        for name, checksum in recorded.items():
+            require(name, checksum)
+        for side in ("front", "back"):
+            for kind, digest in (("file", "crop"), ("fragment", "fragment"), ("original", "input")):
+                relative = row.get(f"{side}_{kind}")
+                checksum = row.get(f"{side}_{digest}_sha256")
+                if (kind == "original" and checksum in recorded.values()
+                        and relative in (row.get("front_file"), row.get("back_file"))):
+                    # The working JPEG is checked separately. The receipt above binds
+                    # the actual original, even when the sheet points at that JPEG.
+                    continue
+                if relative or (checksum and kind != "original"):
+                    require(relative or "", checksum)
+        if not row.get("source_digest"):
+            continue
+        key = row.get("load_id") or ""
+        if not key or Path(key).name != key or key in (".", ".."):
+            raise BackupError("Check the acquisition ID before backing up.")
+        directory = scanner_evidence.ARCHIVES / key
+        manifest = directory / "manifest.json"
+        first = library / manifest not in expected
+        require(manifest, row.get("manifest_sha256"))
+        if first:
+            try:
+                record = scanner_evidence.read_object(library / manifest)
+            except scanner_evidence.CaptureError as error:
+                raise BackupError(str(error)) from error
+            files = record.get("files")
+            if (record.get("source_digest") != row["source_digest"] or record.get("load_id") != key
+                    or not isinstance(files, dict) or not files):
+                raise BackupError("The archive and catalogue disagree. Keep both copies and check the original load.")
+            for name, checksum in files.items():
+                if Path(name).name != name or not isinstance(checksum, str) or not checksum:
+                    raise BackupError("Check the archived filenames and checksums before backing up.")
+                require(directory / name, checksum)
+
+    def check(item):
+        path, checksum = item
+        if checksum and not scanner_evidence.matches(path, checksum):
+            raise BackupError(f"Could not verify {path.relative_to(library)}. Check the original files.")
+
+    scanner_evidence._map_files(check, list(expected.items()))
+
+
 def _scans(rows: list[dict]) -> dict[tuple, dict]:
     return {(row.get("card_id"), row.get("scanned_at")): row for row in rows}
 
@@ -257,7 +329,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
     if not destination.is_dir():
         raise BackupError(f"Not a folder: {destination}")
     target = destination / library.name
-    if target == library or library in target.parents or target in library.parents:
+    if target.is_symlink() or target == library or library in target.parents or target in library.parents:
         raise BackupError("The backup has to go to a folder outside the library")
 
     target.mkdir(parents=True, exist_ok=True)
@@ -265,11 +337,18 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
     with catalogue_lock(library), catalogue_lock(target), tempfile.TemporaryDirectory(dir=target) as temp:
         stage = Path(temp)
         csv = library / CATALOGUE_FILE
+        try:
+            recover_import(library)
+            catalogue_store.refresh_mirror(library)
+        except scanner_evidence.CaptureError as error:
+            raise BackupError(str(error)) from error
         expected = catalogue_store.read_catalogue(csv)
         if not csv.exists():
             catalogue_store.export_csv(library)
         _require_closed(target)
         _require_same_library(library, target, expected[1])
+        originals = _originals(library)
+        _verify_media(library, expected[1], originals)
         sources = sorted(library.rglob("*"))
         for source in sources:
             relative = source.relative_to(library)
@@ -281,11 +360,15 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
                                     Path(pricedb.DB_FILE))):
                 continue
             copy = target / relative
+            if source.is_symlink() or copy.is_symlink() or copy.resolve() != copy:
+                raise BackupError(f"Cannot back up {relative} through a link.")
             try:
                 changed = not _same(source, copy)
                 if changed:
                     copy.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(source, stage / "copy")
+                    if not _same(source, stage / "copy"):
+                        raise BackupError(f"Could not verify the backup of {relative}. Keep the original files.")
             except FileNotFoundError:
                 if source.exists():
                     raise
@@ -313,8 +396,9 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             raise BackupError("Cannot save backup history through a link")
         archive.mkdir(exist_ok=True)
         stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}"
-        shutil.copy2(snapshot, archive / f"cards-{stamp}.csv")
+        _copy_receipt(snapshot, archive / f"cards-{stamp}.csv")
         with _recovery_snapshot(library, target, stage, archive / f"recovery-{stamp}") as (added, count):
+            _verify_media(target, expected[1], originals)
             copied += added
             total += count
             for item in (price, snapshot):
