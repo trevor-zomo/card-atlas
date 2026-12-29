@@ -26,6 +26,7 @@ from card_grading import (
     identity_drafts,
     identity_review,
     match_evidence,
+    page_history,
     page_identity,
     pairing,
     prices,
@@ -634,6 +635,8 @@ def apply(app, options) -> dict:
         _check_partners(app.library, rows, selected, current, side, proposal.replacement)
         destinations = _destinations(app.library, rows, selected, side)
         for row in selected:
+            if not current[row["card_id"]]:
+                page_history.remember(app.library, row, retiring=(side,))
             row[side + "_file"] = destinations[row["card_id"]]
         drafts, retained = {}, []
         ids = list(destinations)

@@ -36,6 +36,7 @@ from card_grading import (
     match_evidence,
     measurement_review,
     miscut,
+    page_history,
     prices,
     print_frame,
     protection,
@@ -829,6 +830,8 @@ class CardOpsMixin:
 
             approvals = approved_turns(self.library, rows, {card_id} if rotations else set())
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
+                if rotations:
+                    page_history.remember(self.library, row)
                 if observed:
                     observed.will_turn(saved, rotations, row)
                 before = same_card(rows)
@@ -909,6 +912,7 @@ class CardOpsMixin:
             identity_review.retain_pair_check(self.library, row)
             approvals = approved_turns(self.library, rows, {card_id})
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
+                page_history.remember(self.library, row)
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
                 capture.rotate_saved(path, degrees)

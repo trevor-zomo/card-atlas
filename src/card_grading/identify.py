@@ -49,7 +49,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import duplicates, identity_drafts, scanner_evidence
+from card_grading import duplicates, identity_drafts, page_history, scanner_evidence
 from card_grading.capture import (
     CATALOGUE_FILE,
     catalogue_exists,
@@ -925,6 +925,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 row.update(result)
                 row[ALERT_COLUMN] = alert(row)
             if row["card_id"] in turns:
+                page_history.remember(library, row)
                 try:
                     for column, rotation in turns[row["card_id"]].items():
                         side = column.removesuffix("_file")

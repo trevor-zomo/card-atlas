@@ -166,6 +166,8 @@ class _Index:
     """
 
     def __init__(self, library: Path, rows: list[dict], decoded: dict[str, str] | None = None):
+        from card_grading.page_history import Earlier
+
         root = library.resolve()
         aliases = (decoded or {}).copy()
         self.crops = {}
@@ -194,6 +196,7 @@ class _Index:
                 cid = row["card_id"]
                 self.verified.add(cid)
                 self.crops[cid] = tuple(_crop(root, row, s) for s in SIDES)
+        self.earlier = Earlier(library, rows, self)
 
     def resolve(self, pair):
         return tuple(self.aliases.get(key) or key for key in pair)
@@ -217,11 +220,16 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False) 
             marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL else ""
             raw = [row.get(side + "_input_sha256") for side in SIDES]
             for i in (0, 1):
-                if marked and marked in raw and raw[i] != marked:
+                if marked and raw[i] != marked:
                     continue
                 for key in (index.sources[cid][i], index.crops.get(cid, ("", ""))[i]):
                     if key:
                         owners.setdefault(key, cid)
+            for face in index.earlier.owners.get(cid, ()):
+                if not marked or marked == face.raw:
+                    for key in (face.source, face.crop, face.raw):
+                        if key:
+                            owners.setdefault(key, cid)
     copies = {}
     for row in rows:
         cid = row["card_id"]
@@ -240,7 +248,7 @@ def conflicts(library: Path, pairs: list[tuple[str, str]], rows: list[dict], dec
     proposed = {i: index.resolve(pair) for i, pair in enumerate(pairs)}
     copied = index.derivatives(index.sources)
     return (proposed.keys() & _ambiguous(index.sources | proposed)) | {
-        i for i, pair in proposed.items() if any(key in copied for key in pair)
+        i for i, pair in proposed.items() if index.earlier.disputes(pair) or any(key in copied for key in pair)
     }
 
 
@@ -283,7 +291,8 @@ def conflicting_repair(library: Path, rows: list[dict], selected: list[dict], so
         pair = list(index.sources[cid])
         pair[moved] = index.sources[donor["card_id"]][moved] if donor else key
         proposed[cid] = tuple(pair)
-    if _ambiguous(proposed).intersection(sources):
+    if (_ambiguous(proposed).intersection(sources)
+            or any(index.earlier.disputes(proposed[cid]) for cid in sources)):
         return True
     # Swapping two genuine sides is valid. Replacing either one with a working copy is not.
     copies = index.derivatives(index.sources)
@@ -300,6 +309,8 @@ def disputed(library: Path, rows: list[dict]) -> set[str]:
     index = _Index(library, rows)
     sources = {cid: index.sources[cid] for cid in index.verified & accepted.keys() if all(index.sources[cid])}
     held = _ambiguous(sources)
+    held.update(index.earlier.invalid & accepted.keys())
+    held.update(cid for cid, pair in sources.items() if index.earlier.disputes(pair))
     editable = {cid for cid in sources if not all(accepted[cid].get(s + "_crop_sha256") for s in SIDES)}
     # A changed unsealed face must not discredit its intact donor.
     copies = index.derivatives((index.verified & accepted.keys()) - editable)

@@ -57,6 +57,7 @@ from card_grading import (
     card_driver,
     duplicates,
     miscut,
+    page_history,
     page_identity,
     protection,
     rgb,
@@ -1434,6 +1435,7 @@ def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None
             margins.append(margin)
         for row, back_first in zip(load, backs_first(margins), strict=True):
             if back_first:
+                page_history.remember(library, row)
                 swap_sides(library, row)
                 swapped.append(row)
                 row[SIDES_COLUMN] = SIDES_CHECKED

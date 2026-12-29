@@ -19,14 +19,25 @@ from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import capture_quality, catalogue, grader, grading_plan, identify, identity_drafts, pricedb, prices
+from card_grading import (
+    capture_quality,
+    catalogue,
+    grader,
+    grading_plan,
+    identify,
+    identity_drafts,
+    page_history,
+    pricedb,
+    prices,
+)
 from card_grading.app_settings import APP_COLUMNS, ApiError, read_catalogue
 
 CONFLICT = "This card or its scans changed. Refresh Activity and undo the newer change first."
 PAGE_SIZE = 25
 SUMMARY = "a.seq, a.id, a.created, a.kind, a.title, a.card_id, a.player, a.quantity, a.run_id, a.undone_by"
 REVIEWS = ("identity_reviews", "rescan_queue", "grading_checks")
-INTERNAL = {"fingerprint", "measurement_revision", "measured_sites", "feed_edge_ceilings", "rescan_step",
+INTERNAL = {page_history.COLUMN, "fingerprint", "measurement_revision", "measured_sites", "feed_edge_ceilings",
+            "rescan_step",
             "rescan_run", "rescan_sites", "rescan_stamp", "rescan_moved", "card_id", "image_revision", "capture_checks",
             "load_id", grader.AI_MEDIA, grader.AI_EVIDENCE, "measurement_media_sha256", "read_media_sha256"}
 ORDER = ("player", "year", "brand", "card_number", "price_ungraded", "value", "own_grade", "scan_grade",
@@ -525,6 +536,11 @@ def undo(app, options: dict) -> dict:
                 raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
         # Re-insert adjacent deletions in original scan order, independent of selection and card ID order.
         order = list(current)
+        undo_record = {"reverses": event["id"]}
+        # Reversing a repair can retire its replacement. Remember it before
+        # restoring files. Do not retire a face transferred between two rows.
+        returning = {pair[0] for item in cards.values() for field, pair in item["values"].items()
+                     if field in ("front_input_sha256", "back_input_sha256")}
         for cid, change in sorted(cards.items(), key=lambda item: item[1].get("index", -1)):
             row = current.get(cid, {})
             if row and change["values"].get("card_id", ["shown before"])[0] == "":
@@ -535,6 +551,13 @@ def undo(app, options: dict) -> dict:
                 # what was looked up since are the prices of what is undone
                 row.update({key: earlier[cid].get(key) or "" for key in prices.PRICE_COLUMNS})
             if {row.get("front_file"), row.get("back_file")} & saved["originals"].keys():
+                retired = [side for side in ("front", "back") if (key := side + "_input_sha256") in change["values"]
+                           and row.get(key) and row[key] not in returning]
+                previous = dict(row)
+                page_history.remember(library, previous, retiring=retired)
+                if previous.get(page_history.COLUMN):
+                    undo_record.setdefault("retired_pages", {})[cid] = [
+                        row.get("load_id") or "", row.get("scanned_at") or "", previous[page_history.COLUMN]]
                 grader.clear_grade_from_row(row)   # what the AI gave since is of the scans that go
             row.update({key: values[0] for key, values in change["values"].items()})
             if "index" in change:
@@ -564,7 +587,7 @@ def undo(app, options: dict) -> dict:
             count = sum("index" in change for change in cards.values())
             title = f"Restored {count} cards" if count > 1 else "Restored card"
             _event(db, undo_id, "undo", title if restored else "Undid · " + event["title"],
-                   cards, event["card_id"], event["player"], {"reverses": event["id"]})
+                   cards, event["card_id"], event["player"], undo_record)
 
         with media(library, saved["images"]):
             _restore(library, saved["originals"])

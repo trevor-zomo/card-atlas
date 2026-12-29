@@ -17,6 +17,7 @@ from card_grading import (
     identify,
     identity_drafts,
     match_evidence,
+    page_history,
     pricedb,
     prices,
     reader_images,
@@ -629,6 +630,8 @@ def read_missing(app, options: dict) -> dict:
                         prices.forget_prices(now)
                         angles = {}
                     with activity.media(app.library, activity.image_paths([now], angles), keep=False):
+                        if angles:
+                            page_history.remember(app.library, now)
                         for side, angle in angles.items():
                             if not scanner_evidence.intact_crop(app.library, now, side):
                                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
