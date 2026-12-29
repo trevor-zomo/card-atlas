@@ -30,7 +30,8 @@ DIAGNOSTIC = re.compile(r"(?:crop_\d+\.jpg|(?:saved|raw)_\d+\.png)")
 ACQUISITION = "acquisition.json"
 SPOOL_ORIGIN = ".spool.json"
 FAILED_META_FILE = ".failed_scans_meta.json"
-RECEIPTS = (ACQUISITION, SPOOL_ORIGIN, "request.json", "sane.json", "transfer.json", "report.json", "restored.json")
+RECEIPTS = (ACQUISITION, SPOOL_ORIGIN, "request.json", "sane.json", "transfer.json", "report.json", "restored.json",
+            "report-before-fix.json")
 CAPTURE_FIELDS = ("dpi", "single_sided", "turned_sides", "pilot_cards")
 RESCAN_FIELDS = ("second_look", "rescan_target", "rescan_stamp", "rescan_code", "rescan_step", "rescan_sites")
 MEDIA_PATH = re.compile(r"images/([A-Za-z0-9][A-Za-z0-9_.-]*)/\1-\d{4,}_(front|back)\.jpg")
@@ -972,6 +973,50 @@ def _check_restoration(folder: Path, request: dict, report: dict) -> None:
         raise CaptureError(f"Cannot verify the original trial JPEGs. {error}") from error
 
 
+def _standalone_pass(folder: Path, request: dict, report: dict, hashes: dict) -> bool:
+    """Check the original one-card operator export. It has no calibration session or run ID.
+
+    Never apply this contract to a session with a missing or edited identifier.
+    The light is an operator observation, never evidence of a particular motor speed.
+    """
+    from card_grading import capture
+
+    options = card_driver.Options(detail=True).fields()["capture_options"]
+    expected = {"model": "FF-680W", "profile": "600-overscan-end", "dpi": 600, "card_count": 1,
+                "feed": "short", "flipped": False, "readback_required": True, "driver_crop_requested": False,
+                "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "capture_options": options,
+                "operator_slow_light": True, "slow_light_source": "operator confirmation only"}
+    if (not {"request.json", "report.json", "sane.json", "transfer.json"} <= hashes.keys()
+            or request.keys() != expected.keys() | {"captured", "edge", "area_mm", "before"}
+            or report.keys() != request.keys() | {"driver", "scan_seconds", "issues", "usable",
+                                                   "pages", "summary", "channels"}
+            or any(not same_settings(request[k], value) for k, value in expected.items())
+            or request["area_mm"] != [110, 100] or not isinstance(request["captured"], str) or not request["captured"]):
+        return False
+    before = request["before"]
+    driver = report["driver"]
+    if (not isinstance(before, dict) or before.get("same_scanner") is not True
+            or before.get("model") != request["model"]
+            or not same_settings(before.get("positions"), {"front": 0, "back": 0, "origin": 0})
+            or not isinstance(driver, dict) or driver.get("verified_window_px") != list(card_driver.PILOT_WINDOW)
+            or not isinstance(driver.get("pages"), list) or len(driver["pages"]) != 2
+            or any(key in driver for key in ("trial_top_codes", "restored_top_codes"))
+            or any(driver.get(k, False) is not False for k in ("compact_window", "extended_window", "compact_batch"))):
+        return False
+    transfer = read_object(folder / "transfer.json")
+    files = transfer.get("files")
+    if (not isinstance(files, dict) or not same_settings(report["scan_seconds"], transfer.get("scan_seconds"))
+            or type(report["scan_seconds"]) not in (int, float) or report["scan_seconds"] <= 0):
+        return False
+    for number, page in enumerate(driver["pages"], 1):
+        for extension, rows in (("jpg", "jpeg_lines"), ("tif", "received_lines")):
+            entry = files.get(f"page_{number:04d}.{extension}")
+            if (not isinstance(page, dict) or not isinstance(entry, dict)
+                    or not same_settings(entry.get("pixels"), [page.get("width"), page.get(rows)])):
+                return False
+    return True
+
+
 def _check_calibration(folder: Path, request: dict, report: dict, hashes: dict, count: int, meta: dict) -> None:
     """A calibration is importable only if its original pair and saved measurements still agree."""
     trial = "restored.json" in hashes or any(
@@ -986,13 +1031,15 @@ def _check_calibration(folder: Path, request: dict, report: dict, hashes: dict, 
     edge = report.get("edge")
     reason = "Incomplete or inconsistent calibration. Keep the originals and check both faces before importing."
     required = {"session", "id", "profile", "card_count", "dpi", "edge", "device", "captured", "feed", "flipped"}
-    if (meta.get("single_sided") or not required <= request.keys() <= report.keys()
-            or not all(isinstance(report[k], str) and report[k] for k in ("device", "captured"))
-            or not all(isinstance(report[k], str) and calibration.ID.fullmatch(report[k]) for k in ("session", "id"))
+    session = (required <= request.keys() <= report.keys()
+               and all(isinstance(report[k], str) and report[k] for k in ("device", "captured"))
+               and all(isinstance(report[k], str) and calibration.ID.fullmatch(report[k]) for k in ("session", "id")))
+    standalone = not session and not trial and _standalone_pass(folder, request, report, hashes)
+    if (meta.get("single_sided") or not (session or standalone)
             or edge not in calibration.EDGES or report["profile"] not in calibration.PROFILES
             or report["dpi"] != calibration.PROFILES[report["profile"]][0]
             or not calibration.valid_setup(report["card_count"], report.get("feed"), report.get("flipped"))
-            or calibration._receipts(report, report["session"], report["id"]) is None
+            or calibration._receipts(report, report.get("session"), report.get("id")) is None
             or report.get("usable") is not (not issues) or count != len(report["pages"])
             or not isinstance(report.get("summary"), dict)):
         raise CaptureError(reason)
@@ -1015,11 +1062,18 @@ def _check_calibration(folder: Path, request: dict, report: dict, hashes: dict, 
         raise CaptureError(reason)
     coverage = []
     if not calibration_files.intact(folder, report, coverage_issues=coverage):
-        raise CaptureError(reason)
+        raise CaptureError("The original files and saved inspection could not be verified together. "
+                           "Keep the entire folder and review both faces and the inspection report in Calibration.")
     if coverage:
         raise CaptureError(coverage[0])
     summary = calibration._summary(pages)
     recorded = report["summary"]
+    if standalone:
+        from card_grading import capture, feeder_diagnostics
+
+        if (not same_settings(report.get("channels"), feeder_diagnostics.channels(pages, capture.EXTRACT_SURROUND_MM))
+                or not same_settings(recorded, summary)):
+            raise CaptureError(reason)
     if (not {"sides", "corners", "clear"} <= recorded.keys()
             or any(not same_settings(recorded[k], summary[k]) for k in recorded.keys() & summary.keys())):
         raise CaptureError(reason)

@@ -543,7 +543,7 @@ def _source_pixels(page: Image.Image, *, review: dict | None = None) -> tuple[np
     return pixels, corners, dpi
 
 
-def _receipts(report: dict, session: str, run: str, *, preview: bool = False) -> list[dict] | None:
+def _receipts(report: dict, session: str | None, run: str | None, *, preview: bool = False) -> list[dict] | None:
     """The image preview and the diagnostics must refer to the same ordered pass."""
     pages = report.get("pages")
     if not isinstance(pages, list) or any(
