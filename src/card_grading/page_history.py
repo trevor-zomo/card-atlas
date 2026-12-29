@@ -76,20 +76,129 @@ def _journal(library: Path):
     db = library / catalogue.CATALOGUE_DB_FILE
     stamps = tuple(scanner_evidence.file_stamp(db.with_name(db.name + suffix))
                    for suffix in ("", "-wal", "-journal"))
-    return _reversed(library, stamps) if stamps[0] else {}
+    return _read(library, stamps) if stamps[0] else ({}, {})
+
+
+def deleted_owners(library: Path) -> dict:
+    return _journal(library)[1]
+
+
+def _binding(row):
+    return (row.get("card_id"), row.get("load_id") or "", row.get("scanned_at") or "")
+
+
+def _saved_pixels(library, digest, cache):
+    """An old edit names its exact outgoing file. Never search nearby images for a likely card."""
+    import hashlib
+    import io
+
+    from PIL import Image
+
+    if not digest or not DIGEST.fullmatch(digest):
+        return ""
+    if digest not in cache:
+        cache[digest] = ""
+        for body, in catalogue.review_data(library, "SELECT body FROM activity_images WHERE digest=?", (digest,)):
+            if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != digest:
+                continue
+            try:
+                with Image.open(io.BytesIO(body)) as image:
+                    if getattr(image, "n_frames", 1) == 1:
+                        cache[digest] = pages.raster(image)
+            except (OSError, ValueError, OverflowError, SyntaxError, Image.DecompressionBombError):
+                pass
+    return cache[digest]
+
+
+def _previous(library, row, files, retired, cache):
+    """Read only authenticated source bytes, recorded full-page receipts and journaled working copies."""
+    from card_grading import capture
+
+    raw = [row.get(s + "_input_sha256") or "" for s in pages.SIDES]
+    sources = []
+    for side, digest in zip(pages.SIDES, raw, strict=True):
+        key = pages._recorded(row, side)
+        if not key and DIGEST.fullmatch(digest):
+            key = pages.pixels(pages._source(library, row, side))
+            if not key and files.get(row.get(side + "_original")) == digest:
+                key = _saved_pixels(library, digest, cache)
+        sources.append(key or digest)
+    for i, side in enumerate(pages.SIDES):
+        if not DIGEST.fullmatch(raw[i]):
+            continue
+        receipt = row.get(side + "_crop_sha256")
+        saved = files.get(row.get(side + "_file"))
+        crop = _saved_pixels(library, saved, cache) if saved and (not receipt or saved == receipt) else ""
+        partner = sources[1 - i] if not capture.pair_flagged(row) else ""
+        yield Face(raw[i], sources[i], crop, partner, raw[i] in retired)
+
+
+def _edits(library: Path, extra):
+    """Undo has its own point in time. Walk both sides of each image edit in reverse order."""
+    query = """SELECT a.seq,u.seq,a.kind,a.payload FROM activity a LEFT JOIN activity u ON u.id=a.undone_by
+               WHERE a.kind IN ('undo','delete') OR instr(a.payload,'"images/')"""
+    changes = []
+    for seq, undo, kind, raw in catalogue.review_data(library, query):
+        try:
+            event = json.loads(raw)
+            if kind == "undo":
+                for cid, (load, scanned, text) in event.get("retired_pages", {}).items():
+                    extra[cid, load, scanned].extend(decode(text))
+                continue
+            if (not isinstance(event.get("originals"), dict) or not isinstance(event.get("images"), dict)
+                    or not (event["images"] or event["originals"])):
+                continue
+            cards = {cid: item["values"] for cid, item in event["cards"].items()}
+            if all(isinstance(value, list) and len(value) == 2 and all(isinstance(s, str) for s in value)
+                   for values in cards.values() for value in values.values()):
+                changes.append((seq, 0, cards, event["originals"], kind == "delete" and not undo))
+                if undo:
+                    changes.append((undo, 1, cards, event["images"], False))
+        except (AttributeError, ValueError, TypeError, KeyError, RecursionError, CaptureError):
+            continue
+    return sorted(changes, key=lambda c: c[0], reverse=True)
 
 
 @lru_cache(maxsize=16)
-def _reversed(library: Path, stamps: tuple):
-    """An undone card must recover its exact previous row, even when still earlier edits can be undone."""
-    extra = defaultdict(list)
-    for raw, in catalogue.review_data(library, "SELECT payload FROM activity WHERE kind='undo'"):
-        try:
-            for cid, (load, scanned, text) in json.loads(raw).get("retired_pages", {}).items():
-                extra[cid, load, scanned].extend(decode(text))
-        except (AttributeError, ValueError, TypeError, RecursionError, CaptureError):
-            continue
-    return {key: tuple(set(values)) for key, values in extra.items()}
+def _read(library: Path, stamps: tuple):
+    """Rebuild older identities without editing old cards, media, review events or their Undo guards."""
+    extra, deleted, cache = defaultdict(list), {}, {}
+    changes = _edits(library, extra)
+    ids = sorted({cid for _, _, cards, _, _ in changes for cid in cards})
+    current = {}
+    for start in range(0, len(ids), 400):
+        group = ids[start:start + 400]
+        query = "SELECT card_id,data_json FROM cards WHERE card_id IN (" + ",".join("?" for _ in group) + ")"
+        for cid, raw in catalogue.review_data(library, query, tuple(group)):
+            current[cid] = json.loads(raw)
+    for _, index, cards, files, removed in changes:
+        inputs = [set(), set()]
+        for values in cards.values():
+            for name, both in values.items():
+                if name in ("front_input_sha256", "back_input_sha256"):
+                    for group, value in zip(inputs, both, strict=True):
+                        if value:
+                            group.add(value)
+        retired = inputs[index] - inputs[1 - index]
+        for cid, values in cards.items():
+            if cid not in current and not removed:
+                continue
+            row = current.setdefault(cid, {})
+            if any((row.get(k) or "") != pair[1 - index] for k, pair in values.items()
+                   if k in ("load_id", "scanned_at", "front_input_sha256", "back_input_sha256")):
+                continue
+            row.update({k: pair[index] for k, pair in values.items()})
+            if removed:
+                if not row.get("protection"):
+                    continue
+                deleted[cid] = dict(row)
+            elif COLUMN in values:
+                # New edits already carry a verified snapshot in the row or the undo event.
+                continue
+            if not row.get("card_id"):
+                continue
+            extra[_binding(row)].extend(_previous(library, row, files, retired, cache))
+    return {key: tuple(set(values)) for key, values in extra.items()}, deleted
 
 
 class Earlier:
@@ -106,12 +215,12 @@ class Earlier:
         self.partners = defaultdict(set)
         self.retired = set()
         self.invalid = set()
-        undo = _journal(library)
-        for row in rows:
+        undo, self.deleted = _journal(library)
+        for row in (*rows, *self.deleted.values()):
             cid = row["card_id"]
             try:
                 history = decode(row.get(COLUMN) or "")
-                history += undo.get((cid, row.get("load_id") or "", row.get("scanned_at") or ""), ())
+                history += undo.get(_binding(row), ())
             except CaptureError:
                 self.invalid.add(cid)
                 continue
@@ -123,7 +232,7 @@ class Earlier:
                     continue
                 key, mate = index.resolve((face.source, face.partner))
                 self.partners[key].add(mate)
-                if face.retired and key not in index.sources[cid]:
+                if face.retired and key not in index.sources.get(cid, ()):
                     self.retired.add(key)
 
     def disputes(self, pair) -> bool:

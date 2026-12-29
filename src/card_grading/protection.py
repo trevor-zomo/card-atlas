@@ -23,18 +23,23 @@ def held(row: dict) -> bool:
     return bool(row.get("protection"))
 
 
-def shared(library, rows: list[dict]) -> dict[str, str]:
+def shared(library, rows: list[dict], *, index=None) -> dict[str, str]:
     """Map exact reuses to their declared or detected source, independent of name or physical copy."""
     if len(rows) < 2 or not any(held(r) and r["protection"] != REUSED for r in rows):
-        return {}
+        from card_grading.page_history import deleted_owners
+        if not rows or not (index.earlier.deleted if index else deleted_owners(library)):
+            return {}
     from card_grading.page_identity import protected_copies
-    return {cid: next(iter(matches.values())) for cid, matches in protected_copies(library, rows).items()}
+    copies = protected_copies(library, rows, index=index)
+    return {cid: next(iter(matches.values())) for cid, matches in copies.items()}
 
 
 def mark_repeats(library, rows: list[dict], changed: set[str]) -> None:
     """Persist the warning with the import or edit, so losing the donor cannot unlock the copy."""
     if len(rows) < 2 or not any(held(r) for r in rows):
-        return
+        from card_grading.page_history import deleted_owners
+        if not rows or not deleted_owners(library):
+            return
     from card_grading.page_identity import protected_copies
     copies = protected_copies(library, rows, include_repeats=True)
     for row in rows:

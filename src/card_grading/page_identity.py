@@ -132,6 +132,19 @@ def _prior(path: Path, stamp: tuple) -> str:
     return key if scanner_evidence.file_stamp(path) == stamp else ""
 
 
+@lru_cache(maxsize=16384)
+def _checked_source(library: Path, side: str, original: str, key: str, batch: str, digest: str,
+                    stamp: tuple, receipt: tuple) -> Path:
+    """Bind only a successful source lookup to its current file and manifest, never a hold."""
+    from card_grading import capture
+
+    row = {"load_id": key, "batch": batch, side + "_original": original, side + "_input_sha256": digest}
+    path = capture.archived_source(library, row, side)
+    if not path or not scanner_evidence.matches(path, digest):
+        raise ValueError("Unverified original")
+    return path
+
+
 def _source(library: Path, row: dict, side: str) -> Path | None:
     """Only the verified, current source can describe this face. The opposite face may be a retake."""
     if not row.get(side + "_original"):
@@ -139,6 +152,26 @@ def _source(library: Path, row: dict, side: str) -> Path | None:
     try:
         from card_grading import capture
 
+        original = row[side + "_original"]
+        relative = Path(original)
+        path = library / relative
+        # Recovery packages depend on other evidence files. Resolve those afresh.
+        # Always check the directory chain, even for an otherwise unchanged file.
+        if (not row.get("recovery_position") and relative.suffix != ".evidence"
+                and relative.is_relative_to(capture.ORIGINALS_DIR) and ".." not in relative.parts
+                and path.resolve() == path):
+            key = row.get("load_id") or ""
+            manifest = path.parent / "manifest.json" if scanner_evidence.archived_page(relative, key) else None
+            receipt = scanner_evidence.file_stamp(manifest) if manifest else ()
+            stamp = scanner_evidence.file_stamp(path)
+            if not stamp or (manifest and not receipt):
+                return None
+            source = _checked_source(library, side, original, key, row.get("batch") or "",
+                                     row.get(side + "_input_sha256"), stamp, receipt)
+            if (stamp == scanner_evidence.file_stamp(path)
+                    and (not manifest or receipt == scanner_evidence.file_stamp(manifest))):
+                return source
+            return None
         path = capture.archived_source(library, row, side)
         if path and scanner_evidence.matches(path, row.get(side + "_input_sha256")):
             return path
@@ -208,13 +241,14 @@ class _Index:
                 if crop and key and crop != key}
 
 
-def protected_copies(library: Path, rows: list[dict], *, include_repeats=False) -> dict[str, dict[str, str]]:
+def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
+                     index: _Index | None = None) -> dict[str, dict[str, str]]:
     """Map reused input digests to their owners. Compare exact files or full rasters, never similar artwork."""
     from card_grading import protection
 
-    index = _Index(library, rows)
+    index = index or _Index(library, rows)
     owners = {}
-    for row in rows:
+    for row in (*rows, *index.earlier.deleted.values()):
         if protection.held(row) and (include_repeats or row["protection"] != protection.REUSED):
             cid = row["card_id"]
             marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL else ""
@@ -222,12 +256,12 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False) 
             for i in (0, 1):
                 if marked and raw[i] != marked:
                     continue
-                for key in (index.sources[cid][i], index.crops.get(cid, ("", ""))[i]):
+                for key in (index.sources.get(cid, ("", ""))[i], index.crops.get(cid, ("", ""))[i]):
                     if key:
                         owners.setdefault(key, cid)
             for face in index.earlier.owners.get(cid, ()):
                 if not marked or marked == face.raw:
-                    for key in (face.source, face.crop, face.raw):
+                    for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
                         if key:
                             owners.setdefault(key, cid)
     copies = {}
@@ -299,18 +333,28 @@ def conflicting_repair(library: Path, rows: list[dict], selected: list[dict], so
     return any(page in copies for cid in sources for page in proposed[cid])
 
 
-def disputed(library: Path, rows: list[dict]) -> set[str]:
+def review(library: Path, rows: list[dict]) -> tuple[set[str], dict[str, str]]:
+    """Build one snapshot for both reviews. No verdict or membership survives this call."""
+    from card_grading import protection
+
+    if not rows:
+        return set(), {}
+    index = _Index(library, rows)
+    return disputed(library, rows, index=index), protection.shared(library, rows, index=index)
+
+
+def disputed(library: Path, rows: list[dict], *, index: _Index | None = None) -> set[str]:
     """Recheck accepted pairs without discrediting a previous intact acquisition on a rejected import."""
     from card_grading import capture
 
     accepted = {r["card_id"]: r for r in rows if not capture.pair_flagged(r)}
     if not accepted:
         return set()
-    index = _Index(library, rows)
+    index = index or _Index(library, rows)
     sources = {cid: index.sources[cid] for cid in index.verified & accepted.keys() if all(index.sources[cid])}
     held = _ambiguous(sources)
     held.update(index.earlier.invalid & accepted.keys())
-    held.update(cid for cid, pair in sources.items() if index.earlier.disputes(pair))
+    held.update(cid for cid in accepted if index.earlier.disputes(index.sources[cid]))
     editable = {cid for cid in sources if not all(accepted[cid].get(s + "_crop_sha256") for s in SIDES)}
     # A changed unsealed face must not discredit its intact donor.
     copies = index.derivatives((index.verified & accepted.keys()) - editable)

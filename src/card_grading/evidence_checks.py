@@ -228,8 +228,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
     copied = {cid for cid, _ in reused_photos(library, rows)}
-    copied.update(page_identity.disputed(library, rows))
-    shared = protection.shared(library, rows)
+    disputed_pages, shared = page_identity.review(library, rows)
+    copied.update(disputed_pages)
     groups, blocked = {}, {}
     expected, present, all_captures = {}, {}, {}
     for row in rows:
