@@ -86,8 +86,22 @@ function savedScanCounts({pages, incomplete, unassigned, missing}) {
 // A saved load has its own declaration. Keep it through refreshes and failed
 // imports, without transferring a photo or folder draft to unrelated pages.
 const protectedRetries = new Set();
+const looseRetries = new Set();
+function savedPaperChoice(item, key, index) {
+  const option = (title, selected, other) => h("label", {className:"check"},
+    h("input", {type:"radio", name:"saved-stock-" + index, autocomplete:"off", checked:selected.has(key),
+      onchange:event => {
+        if (!event.currentTarget.checked || savedLoadKey(item) !== key ||
+            !state.failed_scans?.some(load => savedLoadKey(load) === key)) return;
+        other.delete(key);
+        selected.add(key);
+      }}), title);
+  return h("div", {role:"group", ariaLabel:"Images in " + item.name},
+    option("Loose paper only", looseRetries, protectedRetries),
+    option("Protected or unsure", protectedRetries, looseRetries));
+}
 const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
-  item.batch, item.dpi, item.protected === undefined ? false : item.protected, item.revision, item.review_load_id,
+  item.batch, item.dpi, typeof item.protected, item.protected, item.revision, item.review_load_id,
   item.incomplete, item.unassigned, item.missing, item.review_required]);
 const savedLoadAvailable = key => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
   !positionCheck?.pending && !positionCheck?.dialog &&
@@ -96,10 +110,15 @@ const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + act
   ...(action === "recover" && window.AbortSignal?.timeout && {signal:AbortSignal.timeout(30000)}),
   headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 async function retrySavedScan(item, key) {
-  const available = () => savedLoadAvailable(key);
+  const available = () => savedLoadAvailable(key) && savedLoadKey(item) === key &&
+    state.failed_scans.filter(scan => scan.name === item.name).length === 1;
   if (submitting || !available()) return;
+  if (item.protected !== undefined && typeof item.protected !== "boolean")
+    return toast("Check the protection setting on the library computer before importing these files.");
   const batch = item.batch || $("batch").value;
   const throughPlastic = item.protected === true || protectedRetries.has(key);
+  if (!throughPlastic && !looseRetries.has(key))
+    return toast("Choose Loose paper only or Protected or unsure for " + item.name + ".");
   const body = {name:item.name, revision:item.revision, batch, check_before_add:state.scan_repairs ? true : undefined,
     ...(throughPlastic && {protected:true})};
   submitting = true;
@@ -110,6 +129,11 @@ async function retrySavedScan(item, key) {
     if (!available() || batch !== (item.batch || $("batch").value) ||
         throughPlastic !== (item.protected === true || protectedRetries.has(key)))
       throw new Error("The saved load changed. Check its pages and protection setting.");
+    if (!throughPlastic) {
+      // A lost reply can still mean this exact load was accepted.
+      looseRetries.delete(key);
+      renderFailedScans();
+    }
     trackJob(await savedLoadAction("retry", body));
   } catch (error) {
     toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : error.message);
@@ -255,11 +279,12 @@ function renderFailedScans() {
   const items = state.failed_scans || [];
   const keys = new Set(items.map(savedLoadKey));
   if (positionCheck && !currentPositionCheck(positionCheck)) clearPositionCheck(false);
-  for (const key of protectedRetries) if (!keys.has(key)) protectedRetries.delete(key);
+  for (const choices of [protectedRetries, looseRetries])
+    for (const key of choices) if (!keys.has(key)) choices.delete(key);
   $("failedscans").hidden = !items.length;
   $("failed-import-help").hidden = items.every(interruptedTransfer);
   $("failedcount").textContent = items.length === 1 ? "1 saved load" : `${items.length} saved loads`;
-  $("failedlist").replaceChildren(...items.map(item => {
+  $("failedlist").replaceChildren(...items.map((item, index) => {
     const key = savedLoadKey(item), interrupted = interruptedTransfer(item);
     const checked = positionCheck?.key === key && positionCheck;
     const addition = canCheckPositions(item) && pilotAdditions.get(pilotLoadKey(item));
@@ -268,11 +293,7 @@ function renderFailedScans() {
       h("strong", {}, item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
       "Keep the files together for review. This load can’t be imported as saved.") :
       item.protected === true ? h("small", {}, "Protected · Automatic grading paused") :
-      h("label", {className:"check"}, h("input", {type:"checkbox", autocomplete:"off",
-        checked:protectedRetries.has(key), onchange:event => {
-          if (event.currentTarget.checked) protectedRetries.add(key);
-          else protectedRetries.delete(key);
-        }}), "All cards in this load are in sleeves or holders");
+      savedPaperChoice(item, key, index);
     return h("div", { className: "failrow" },
       h("div", { className: "grow" },
         h("b", {}, item.name),

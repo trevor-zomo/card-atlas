@@ -1070,40 +1070,47 @@ async function verifyFeeder(html) {
   const protectedCount = imports.length;
   // Saved scans are a file import, even on servers without the new pilot.
   run('state.failed_scans = [{name:"saved", batch:"oldbox", pages:2}]; renderFailedScans()');
-  await expectNoPass($("failedlist").children[0].children[1].onclick);
+  const row = index => $("failedlist").children[index];
+  const retry = index => row(index).children[1].onclick();
+  const savedChoice = (index, protectedImages) =>
+    row(index).children[0].children[2].children[protectedImages ? 1 : 0].children[0];
+  const chooseSaved = (index, protectedImages) => {
+    const input = savedChoice(index, protectedImages);
+    savedChoice(index, !protectedImages).checked = false;
+    input.checked = true;
+    input.onchange({currentTarget:input});
+  };
+  await expectNoPass(() => retry(0));
+  assert.equal(imports.length, protectedCount, "A missing declaration cannot enable grading on saved images");
+  assert.ok(!savedChoice(0, false).checked && !savedChoice(0, true).checked);
+  chooseSaved(0, false);
+  await expectNoPass(() => retry(0));
   assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry",
     body:{name:"saved", batch:"oldbox", check_before_add:true}});
   finish();
   legacy = false;
   run('state.failed_scans.push({name:"different", batch:"other", pages:2}, {name:"already", batch:"other", pages:4, protected:true}); renderFailedScans()');
-  const row = index => $("failedlist").children[index];
-  const retry = index => row(index).children[1].onclick();
-  const checkbox = index => row(index).children[0].children[2].children[0];
-  const protect = (index, checked) => {
-    const input = checkbox(index);
-    input.checked = checked;
-    input.onchange({currentTarget:input});
-  };
-  protect(0, true);
+  assert.ok(!savedChoice(0, false).checked, "An accepted retry consumes the loose choice");
+  chooseSaved(0, true);
   run("renderFailedScans()");
-  assert.ok(checkbox(0).checked && !checkbox(1).checked);
+  assert.ok(savedChoice(0, true).checked && !savedChoice(1, true).checked);
   const beforeProtectedRetry = imports.length;
   for (const unsupported of [{protected_cards:false}, {protected_retries:false}, {protected_retries:undefined},
     {protected_retries:"true"}, {app:"different"}, {library_key:"different"}]) {
     ping = unsupported;
     await expectNoPass(() => retry(0));
-    assert.ok(checkbox(0).checked && imports.length === beforeProtectedRetry);
+    assert.ok(savedChoice(0, true).checked && imports.length === beforeProtectedRetry);
   }
   // This file-only operation is also safe without a scanner or a private driver.
   ping = {scanner:false, ff680w_pilot:false};
   delayPing = new Promise(done => { releasePing = done; });
   const pendingRetry = retry(0);
-  protect(0, false);
+  chooseSaved(0, false);
   releasePing();
   await pendingRetry;
   delayPing = null;
   assert.equal(imports.length, beforeProtectedRetry);
-  protect(0, true);
+  chooseSaved(0, true);
   failure = "lost import";
   await expectNoPass(() => Promise.all([retry(0), retry(0)]));
   assert.equal(imports.length, beforeProtectedRetry + 1);
@@ -1111,7 +1118,10 @@ async function verifyFeeder(html) {
     body:{name:"saved", batch:"oldbox", check_before_add:true, protected:true}});
   failure = "";
   run("renderFailedScans()");
-  assert.ok(checkbox(0).checked);
+  assert.ok(savedChoice(0, true).checked);
+  await expectNoPass(() => retry(1));
+  assert.equal(imports.length, beforeProtectedRetry + 1);
+  chooseSaved(1, false);
   await expectNoPass(() => retry(1));
   assert.ok(!("protected" in imports.at(-1).body), "Do not override an archived declaration or copy one from another row");
   finish();
@@ -1162,6 +1172,8 @@ async function verifyFeeder(html) {
   assert.match(words(row(1)), /Check the pages and receipt/);
   assert.doesNotMatch(words(row(1)), /Retry import|Discard|Set aside/);
   const beforeReplaced = row(0).children[1].onclick;
+  chooseSaved(0, false);
+  const stalePaper = savedChoice(0, false);
   const aside = row(0).children[2];
   aside.onclick({currentTarget:aside});
   assert.match(aside.textContent, /Confirm move to originals/);
@@ -1170,9 +1182,34 @@ async function verifyFeeder(html) {
   await expectNoPass(() => aside.onclick({currentTarget:aside}));
   assert.equal(aside.dataset.confirm, "1");
   assert.equal(imports.length, beforeFragments);
+  stalePaper.onchange({currentTarget:stalePaper});
+  await expectNoPass(() => retry(0));
+  assert.equal(imports.length, beforeFragments, "Replaced pages need a fresh declaration");
+  assert.ok(!savedChoice(0, false).checked);
+  chooseSaved(0, false);
   await expectNoPass(() => retry(0));
   assert.equal(imports.at(-1).body.revision, "b".repeat(64));
   finish();
+  const withoutConsent = imports.length;
+  for (const malformed of ["false", null, 0, 1, "true"]) {
+    run('state.failed_scans = [{name:"marked", pages:2, protected:' + JSON.stringify(malformed) + '}]; renderFailedScans()');
+    chooseSaved(0, false);
+    await expectNoPass(() => retry(0));
+    assert.equal(imports.length, withoutConsent);
+  }
+  run('state.failed_scans = [{name:"conflict", pages:2}, {name:"conflict", pages:2, protected:true}]; renderFailedScans()');
+  chooseSaved(0, false);
+  await expectNoPass(() => retry(0));
+  await expectNoPass(() => retry(1));
+  assert.equal(imports.length, withoutConsent, "A repeated saved-load name is ambiguous");
+  run('state.failed_scans.pop(); renderFailedScans()');
+  chooseSaved(0, false);
+  const previousLibrary = run('state.library');
+  run('state.library = "/other"; renderFailedScans()');
+  await expectNoPass(() => retry(0));
+  run('state.library = ' + JSON.stringify(previousLibrary) + '; renderFailedScans()');
+  await expectNoPass(() => retry(0));
+  assert.equal(imports.length, withoutConsent, "Changing libraries invalidates a loose declaration");
   run(`state.set_aside_scans = [{name:"kept", pages:2, id:"9".repeat(32), revision:"c".repeat(64)},
     {name:"bad", review_required:true}]; renderFailedScans()`);
   assert.ok(!$("retainedscans").hidden);
