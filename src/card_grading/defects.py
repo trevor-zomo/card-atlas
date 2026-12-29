@@ -267,17 +267,18 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
     if not front and "front" in looks:
         source = image if side == "front" else other
         start = centering.scan_start(source) if cut_off and min(source.size) >= 100 else ""
-        centre = centering.measure_centering(source, start)
+        centre = centering.measure_scan(source, start, for_review=True)[0]
 
     check = None
-    if centre is not None and centre.framed or recovery is not None:
+    if centre is not None and (centre.framed or centre.landmark_conflict) or recovery is not None:
         # The same header disagreement applies to both sides and every hypothetical trial.
         if side == "front":
             check = print_frame.check_front(image, plan, view["cut_edge_candidates"], centre)
         elif other is not None:
             check = print_frame.check_front(other, other_plan, other_view["cut_edge_candidates"], centre)
     warnings = edge_review.columns([review] if review else [], limits_of, review_source)
-    if missing_pair or suspect_pair or projection_held or warnings or (check and check.get("conflict")):
+    disputed = view.get("centering_conflict") or (other is not None and other_view.get("centering_conflict"))
+    if missing_pair or suspect_pair or projection_held or warnings or disputed or (check and check.get("conflict")):
         centre, limits_of = None, None
 
     def ceiling(trial: condition.Look | None) -> int | None:

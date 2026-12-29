@@ -165,22 +165,37 @@ def measurement_source(library: Path, row: dict) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
-def measurement_seal(source: str, row: dict, readings: dict) -> str:
-    """A receipt for the files alone cannot vouch for the condition measured from them."""
+def _measurement_tokens(source: str, row: dict, readings: dict) -> tuple[str, str]:
+    """The current review and its exact predecessor for this import route, media and readings."""
     if not source:
-        return ""
+        return "", ""
     key = scan_backing.assessment_key(row, readings | {scan_backing.MEASURE_MEDIA: ""})
-    # Keep valid receipts for paths already checked. Earlier measurements on
-    # newly covered imports need a fresh perimeter review on the current pair.
     if edge_review.newly_checked_pair(row):
         key = "loose-perimeter-v3:" + key
     elif row.get("scan_pairing") == "direct":
         key = "direct-perimeter-v2:" + key
-    return hashlib.sha256((source + key).encode()).hexdigest()
+    current = hashlib.sha256((source + "stock-frame-v5:" + key).encode()).hexdigest()
+    prior = hashlib.sha256((source + key).encode()).hexdigest()
+    return current, prior
+
+
+def measurement_seal(source: str, row: dict, readings: dict) -> str:
+    """Only a completed measurement issues a current receipt."""
+    return _measurement_tokens(source, row, readings)[0]
+
+
+def measurement_binding(library: Path, row: dict) -> tuple[str, bool]:
+    """Return the expected stamp and whether the images still need a local review."""
+    current, prior = _measurement_tokens(measurement_source(library, row), row, row)
+    stored = (row.get(scan_backing.MEASURE_MEDIA) or "").split("|")
+    if prior and prior in stored:
+        return prior, True
+    # A recheck can veto a disputed ratio, never authenticate a damaged receipt.
+    return current, not current or current not in stored
 
 
 def measurement_key(library: Path, row: dict) -> str:
-    return measurement_seal(measurement_source(library, row), row, row)
+    return measurement_binding(library, row)[0]
 
 
 def _evidence(row: dict, *, result: bool = False) -> str:

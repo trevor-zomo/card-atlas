@@ -427,10 +427,10 @@ class CardOpsMixin:
                 raise ApiError(scan_backing.SCALE_ADVICE, HTTPStatus.CONFLICT)
             candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
             start = candidates[0] if candidates else ""
-            measured, plan = measure_scan(front, start)
+            measured, plan = measure_scan(front, start, for_review=True)
             check = print_frame.check_front(front, plan, candidates, measured)
             extra = {"print_frame": check} if check and check.get("paths") else {}
-            if measured is not None:
+            if measured is not None and not measured.landmark_conflict:
                 left_ratio = round(Centering._shares(*measured._sides())[0], 1)
                 top_ratio = round(Centering._shares(*measured._ends())[0], 1)
                 result = {
@@ -482,7 +482,8 @@ class CardOpsMixin:
                 # A bare number in a spreadsheet could be read as a grade on an incomplete scan.
                 limit += f" AI grading paused. {issue.advice}"
                 scanned = None
-            paused = miscut.held(row) or protection.held(row)
+            paused = (miscut.held(row) or protection.held(row)
+                      or "front" in scan_backing.FRAME_RECHECKS.get(row.get(scan_backing.RECHECK), ()))
             judged = prices.judged_grade(row)
             reason = prices.submission_hold(row, judged)
             if reason:
@@ -996,7 +997,7 @@ class CardOpsMixin:
                     raise ApiError(scan_backing.CLEARANCE_ADVICE, HTTPStatus.CONFLICT)
                 if problem == scan_backing.REPEATED_MARGIN:
                     raise ApiError(scan_backing.REPEATED_ADVICE, HTTPStatus.CONFLICT)
-                if problem == scan_backing.RECHECK:
+                if problem in scan_backing.MEASUREMENT_RECHECKS:
                     raise ApiError(scan_backing.RECHECK_ADVICE, HTTPStatus.CONFLICT)
                 if problem == "pair":
                     raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)

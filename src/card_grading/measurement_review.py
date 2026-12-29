@@ -521,7 +521,7 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
                 or active(row, records.get(cid, {}))):
             continue
         if (is_stale(row) or (waiting and not row.get("corners_seen"))
-                or (holds.get(cid) == scan_backing.RECHECK and any(row.get(k) for k in MEASURE_COLUMNS))):
+                or (holds.get(cid) in scan_backing.MEASUREMENT_RECHECKS and any(row.get(k) for k in MEASURE_COLUMNS))):
             wanted.add(cid)
     if not wanted:
         return wanted

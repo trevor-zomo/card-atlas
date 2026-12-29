@@ -243,6 +243,8 @@ def for_review(row: dict, hold: str = "") -> dict:
         # cannot supply the current inventory, price, or submission decision.
         row = row | {"card_code": "", "identify_note": reader_images.REVIEW,
                      "status": "needs_review", "price_unconfirmed": True}
+    if hold in scan_backing.FRAME_RECHECKS:
+        return row | {scan_backing.RECHECK: hold}
     if hold in scan_backing.PROJECTION_HOLDS:
         return row | {hold: "yes"}
     fields = dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
@@ -303,6 +305,15 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
         view.update(dict.fromkeys(grader.AI_GRADE_COLUMNS, ""))
     if not prices.condition_grade(valuation):
         view["condition_grade"] = ""
+    if faces := scan_backing.FRAME_RECHECKS.get(row.get(scan_backing.RECHECK)):
+        view[scan_backing.RECHECK] = "yes"
+        if "front" in faces:
+            view.update(dict.fromkeys(assess.CENTERING_COLUMNS, ""))
+        if "back" in faces and view.get("condition_note"):
+            # Only replace the generated back ratio, never the collector's note or observed wear.
+            view["condition_note"] = "; ".join(
+                "check the printed frame on the back" if re.fullmatch(r"back off centre \(\d+/\d+ or \d+/\d+\)", note)
+                else note for note in view["condition_note"].split("; "))
     if miscut.held(row):
         # Keep the measurements available if review clears the flag. A standard
         # centering ratio or learned grade is misleading on a split design.
@@ -479,17 +490,19 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     assessed = (condition.assess_scans(scans, dpi, support=support, review_sources=sources)
                 if review else condition.assess_scans(scans, dpi))
     card_scans, centrings, edges, starts = [], [], [], []
-    print_conflict = False
+    # One conflicting landmark invalidates the combined ratios. Keep the observed wear.
+    print_conflicts = set(assessed.landmark_conflicts)
     for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):
         front, back, cut_off, resolution = pair
-        if centring:
+        if centring and "front" not in assessed.landmark_conflicts:
             centrings.append(centring.scaled(dpi / resolution))
             starts.append(scan_start(front) if cut_off and min(front.size) >= 50 else "")
-            if centring.framed and not print_conflict:
+            if centring.framed and "front" not in print_conflicts:
                 _, plan = boundary.measurement_plan(front, bool(starts[-1]))
                 candidates = (starts[-1],) if starts[-1] else ()
                 checked = print_frame.check_front(front, plan, candidates, centring)
-                print_conflict = bool(checked and checked.get("conflict"))
+                if checked and checked.get("conflict"):
+                    print_conflicts.add("front")
             if support:
                 edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))
@@ -497,8 +510,8 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
-    if print_conflict:
-        columns[scan_backing.PRINT_CONFLICT] = "front"
+    if print_conflicts:
+        columns[scan_backing.PRINT_CONFLICT] = "|".join(sorted(print_conflicts))
     if centring and centring.made_up:
         columns["centering_inferred"] = centring.made_up
     elif starts and starts[0] and len(set(starts)) == 1:

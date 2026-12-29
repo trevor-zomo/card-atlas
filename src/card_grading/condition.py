@@ -142,6 +142,7 @@ class Condition:
     conflicts: tuple[str, ...] = field(default=(), compare=False, repr=False)
     # Warnings are not measurements. The catalogue adds these after all sensitivity trials.
     reviews: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
+    landmark_conflicts: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -840,6 +841,7 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
         look = Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
     frame = None
     if (outline and side == "front" and outline.centring and not outline.centring.made_up
+            and not outline.centring.landmark_conflict
             and all(s in supported and supported[s].any() for s in edges)):
         # Offset each fitted edge by its measured print margin. Even a preview-only
         # scan can have a slope, so the guides must follow it in source coordinates.
@@ -891,6 +893,10 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
             "corner_marks_pct": {"".join(p[0] for p in n.split("-")): round(100 * v, 2)
                                  for n, v in corner_marks.items()},
             "edges": edges, "corners": corners, "corners_seen": len(outline.wear) if outline else 0}
+    if face.centring and face.centring.landmark_conflict:
+        view["centering_conflict"] = side
+        if side == "back" and look:
+            look = replace(look, centring=None)  # No disputed back ratio in severity trials.
     return view, outline, plan, look
 
 
@@ -948,6 +954,8 @@ def _limits(side: str, look: Look) -> list[tuple[int, str]]:
             why = f"{side} {name} corner discoloured"
         elif metric == "edge":
             why = f"{side} {name} border marked"
+        elif look.centring.landmark_conflict:
+            why = "check the printed frame on the back"
         else:
             why = f"back off centre ({look.centring.left_right} or {look.centring.top_bottom})"
         limits.append((grade, why))
@@ -1000,6 +1008,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     supported: dict[str, list[set[str]]] = {"front": [], "back": []}
     bases: dict[str, float] = {}
     pass_corners, reviews = [], []
+    landmark_conflicts = set()
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
         # Use a separate result per face. A hypothetical feed edge is never another observation.
         checks = None
@@ -1012,6 +1021,8 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                                       if look is not None for corner in look.wear))
         fronts.append(pair["front"][0] if "front" in pair else None)
         for side, (centring, look) in pair.items():
+            if centring and centring.landmark_conflict:
+                landmark_conflicts.add(side)
             base = bases.setdefault(side, resolution)
             if look is not None:
                 if centring is not None and resolution != base:
@@ -1035,6 +1046,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                 if limit < caps.get(key, 10):
                     conflicts.append(f"{side} {key[1] or 'centering'}")
     return replace(result, front_centrings=tuple(fronts), pass_corners=tuple(pass_corners),
+                   landmark_conflicts=frozenset(landmark_conflicts),
                    conflicts=tuple(dict.fromkeys(conflicts)), reviews=edge_review.columns(reviews))
 
 

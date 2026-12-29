@@ -43,7 +43,15 @@ OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS,
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
 UNCLEAR_MARGIN = "backing_clearance_review"
-PROJECTION_HOLDS = (RECHECK, REPEATED_MARGIN, UNCLEAR_MARGIN)
+# Only a new conflict in a rechecked historical image withdraws that face's
+# saved ratios from the current view. The original measurements remain available.
+FRAME_RECHECKS = {
+    "front_frame_recheck": {"front"},
+    "back_frame_recheck": {"back"},
+    "both_frames_recheck": {"front", "back"},
+}
+MEASUREMENT_RECHECKS = (RECHECK, *FRAME_RECHECKS)
+PROJECTION_HOLDS = (*MEASUREMENT_RECHECKS, REPEATED_MARGIN, UNCLEAR_MARGIN)
 CLEARANCE_ADVICE = ("The image shows too little clear backing at an edge. Inspect the original or use a separate "
                     "image showing all four edges.")
 REPEATED_ADVICE = "The saved image shows a repeating pattern at the border. Check the original scan before grading."

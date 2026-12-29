@@ -26,6 +26,8 @@ BORDER_SAMPLE_FRACTION = 0.02
 MAX_SURROUND_FRACTION = 0.06
 # A border is not looked for beyond this share of the card's width or height
 MAX_BORDER_FRACTION = 0.25
+# Both frame readers search this far into the scan for a printed rule.
+FRAME_SEARCH_FRACTION = 0.30
 # How different from the border colour (0-255) a pixel must be to count as part of the picture
 COLOR_TOLERANCE = 28
 # A line of pixels belongs to the picture when this share of it differs from the border colour
@@ -88,6 +90,8 @@ class Centering:
     top_share: float = 0.5
     made_up: str = ""
     left_share: float = 0.5
+    # Retain the raw widths for inspecting wear. Conflicting landmarks cannot supply a ratio.
+    landmark_conflict: bool = False
 
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
@@ -157,7 +161,8 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
         if not seen:
             made_up = side
         borders[side] = float(np.mean(seen or [getattr(centring, side) for centring in centrings]))
-    return replace(centrings[0], **borders, made_up=made_up)
+    return replace(centrings[0], **borders, made_up=made_up,
+                   landmark_conflict=any(c.landmark_conflict for c in centrings))
 
 
 def _border_width(profile: np.ndarray, inset: float | None = None) -> int | None:
@@ -304,9 +309,23 @@ class BorderAnalysis:
         if min(height, width) < 50:
             return None
         if borders := _measure_frame(self, start, _dark_framed, _framed):
-            return borders
+            return self.check_landmarks(borders)
         colour, plain = self.border(start)
-        return _measure_plain(self.pixels, colour, start) if plain else None
+        return self.check_landmarks(_measure_plain(self.pixels, colour, start)) if plain else None
+
+    def check_landmarks(self, borders: Centering | None) -> Centering | None:
+        """Hold a disputed dark print even if another border model produced a ratio."""
+        if borders is None:
+            return None
+        colour, _ = self.sample
+        if colour.max() >= CARD_DARK or np.ptp(colour) >= CARD_COLOUR:
+            return borders
+        from card_grading import print_frame
+
+        if ((colour.max() < DARK_BORDER_MAX and print_frame.black_landmark_conflict(self.pixels, borders))
+                or (not borders.framed and print_frame.stock_landmark_conflict(self.pixels, borders, colour))):
+            return replace(borders, landmark_conflict=True)
+        return borders
 
 
 def _measure_frame(face: BorderAnalysis, start: str,
@@ -348,7 +367,9 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
     """
     if min(image.size) < 50:
         return None
-    return _measure_frame(BorderAnalysis(rgb.pixels(image)), start, _framed)
+    face = BorderAnalysis(rgb.pixels(image))
+    borders = face.check_landmarks(_measure_frame(face, start, _framed))
+    return None if borders and borders.landmark_conflict else borders
 
 
 def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
@@ -358,7 +379,7 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
     across, down = slice(int(width * 0.3), int(width * 0.7)), slice(int(height * 0.25), int(height * 0.75))
     borders = {}
     for side, (white_share, card_share) in _profiles(down, across, white, card):
-        surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * 0.3)
+        surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * FRAME_SEARCH_FRACTION)
         edge = next((at for at in range(surround) if card_share[at] >= 0.5), None)
         line = None if edge is None else next(
             (at for at in range(edge, limit) if white_share[at] >= WHITE_LINE_FRACTION), None)
@@ -426,7 +447,9 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
     """
     if min(image.size) < 50:
         return None
-    return _measure_frame(BorderAnalysis(rgb.pixels(image)), start, _dark_framed)
+    face = BorderAnalysis(rgb.pixels(image))
+    borders = face.check_landmarks(_measure_frame(face, start, _dark_framed))
+    return None if borders and borders.landmark_conflict else borders
 
 
 def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
@@ -441,7 +464,7 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
     strong_frame = True
     for side, (white_share, dark_share, zero_share, backing_share) in profiles:
         white_threshold = DARK_SIDE_WHITE_FRACTION if side in ("left", "right") else DARK_END_WHITE_FRACTION
-        surround, limit = int(len(dark_share) * MAX_SURROUND_FRACTION), int(len(dark_share) * 0.3)
+        surround, limit = int(len(dark_share) * MAX_SURROUND_FRACTION), int(len(dark_share) * FRAME_SEARCH_FRACTION)
         scan_from = 0
         # A crooked leading edge can have pure-black warp fill outside the scanner's backing: step
         # past both when a strip of backing separates the warp fill from the black border.
@@ -503,15 +526,17 @@ def measure_centering(image: Image.Image, start: str = "") -> Centering | None:
     return measure_scan(image, start)[0]
 
 
-def measure_scan(image: Image.Image, start: str = "") -> tuple[Centering | None, boundary.Alignment | None]:
-    """Measure in the level card's axes and retain the transform for the original scan's overlay."""
+def measure_scan(image: Image.Image, start: str = "", *, for_review: bool = False
+                 ) -> tuple[Centering | None, boundary.Alignment | None]:
+    """Retain the transform for overlays. Only inspection needs a rejected candidate."""
     _, plan = boundary.measurement_plan(image, bool(start))
-    return measure_aligned(plan.apply(image) if plan else image, start), plan
+    return measure_aligned(plan.apply(image) if plan else image, start, for_review=for_review), plan
 
 
-def measure_aligned(image: Image.Image, start: str = "") -> Centering | None:
+def measure_aligned(image: Image.Image, start: str = "", *, for_review: bool = False) -> Centering | None:
     """Measure a prepared face without doing another alignment pass."""
-    return BorderAnalysis(rgb.pixels(image)).measure(start)
+    measured = BorderAnalysis(rgb.pixels(image)).measure(start)
+    return None if measured and measured.landmark_conflict and not for_review else measured
 
 
 def _measure_plain(pixels: np.ndarray, border_color: np.ndarray, start: str) -> Centering | None:

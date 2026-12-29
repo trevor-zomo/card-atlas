@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 from PIL import Image
@@ -10,6 +13,8 @@ from PIL import Image
 from card_grading import boundary, rgb, scans
 
 EDGES = ("top", "right", "bottom", "left")
+_FRAME_TOLERANCE = .08
+_STOCK_TOLERANCE = .045
 
 
 def _runs(mask: np.ndarray):
@@ -134,10 +139,37 @@ def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: floa
     return {"samples": n, "shoulders": int(shoulder.sum()), "findings": findings}
 
 
-def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...], *, brown=False) -> tuple[dict, str]:
+def _stock_dimensions(pixels, fits):
+    # A padded miniature can pass a bounding-box check. An absent edge adds
+    # no estimate of its missing clearance.
+    h, w = pixels.shape[:2]
+    for name, (line, _) in fits.items():
+        if name in ("left", "right"):
+            w -= line.at(.5)
+        else:
+            h -= line.at(.5)
+    return sorted((h, w))
+
+
+def _screening_scale(pixels, fits, dpi):
+    """Upper estimate of samples per inch for a warning, never a calibration."""
+    if not fits or dpi < 200:
+        return 0
+    short, long = _stock_dimensions(pixels, fits)
+    x, y = short / scans.CARD_SHORT_INCHES, long / scans.CARD_LONG_INCHES
+    # Check both axes against the same outer tolerance, and against one
+    # another. A missing edge leaves an upper bound on that dimension.
+    if (max(abs(x / dpi - 1), abs(y / dpi - 1)) > _FRAME_TOLERANCE
+            or max(x, y) / min(x, y) - 1 > _STOCK_TOLERANCE):
+        return 0
+    return max(x, y)
+
+
+def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...], *, brown=False,
+          source_checked=False) -> tuple[dict, str]:
     """Locate independent backed edges in the existing aligned grid. Never refit a measured corner."""
     if (not dpi or dpi != scans.valid_dpi(dpi) or pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.dtype != np.uint8
-            or scans.card_size(*sorted(pixels.shape[:2]), dpi, tolerance=.08) != scans.STANDARD):
+            or scans.card_size(*sorted(pixels.shape[:2]), dpi, tolerance=_FRAME_TOLERANCE) != scans.STANDARD):
         return {}, "scale_or_format"
     extra = round(1.1 * dpi / 25.4)
     if brown:
@@ -156,17 +188,22 @@ def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...], *, brown=Fa
         fits = {k: v for k, v in boundary._backed_edges(pixels, extra=extra).items() if k not in excluded}
     if len(fits) < 3:
         return {}, "no_fit"
-    # A padded miniature can pass a bounding-box check. An absent edge adds
-    # no estimate of its missing clearance.
-    h, w = pixels.shape[:2]
-    for name, (line, _) in fits.items():
-        if name in ("left", "right"):
-            w -= line.at(.5)
-        else:
-            h -= line.at(.5)
-    if scans.card_size(*sorted((h, w)), dpi, tolerance=.045) != scans.STANDARD:
+    size = scans.card_size(*_stock_dimensions(pixels, fits), dpi, tolerance=_STOCK_TOLERANCE)
+    if size != scans.STANDARD:
+        # The stock-size test still fails. Only a source-checked review
+        # can use these lines to flag an interruption in the original RGB.
+        if source_checked and _screening_scale(pixels, fits, dpi):
+            return fits, "stock_size"
         return {}, "stock_size"
     return fits, ""
+
+
+def _warning_only(result: dict) -> dict:
+    """Keep the contradiction and its location, never a distance or a successful measurement."""
+    if "unseen" in result:
+        return result
+    warnings = [{k: f[k] for k in ("kind", "at_pct") if k in f} for f in result["findings"]]
+    return {"unseen": "stock_size", "findings": warnings} if warnings else {"unseen": "stock_size"}
 
 
 def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=(), source_checked=False):
@@ -178,10 +215,11 @@ def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=(), source
     if not source_checked and dpi not in (300, 600):
         fits, reason = {}, "scale_or_format"
     else:
-        fits, reason = _grid(pixels, dpi, excluded)
-    middle = fits
+        fits, reason = _grid(pixels, dpi, excluded, source_checked=source_checked)
+    middle, middle_reason = fits, reason
     if reason == "no_fit" and not excluded and any(s in sites for s in EDGES):
-        middle, _ = _grid(pixels, dpi, excluded, brown=True)
+        middle, middle_reason = _grid(pixels, dpi, excluded, brown=True, source_checked=source_checked)
+    scale = _screening_scale(pixels, middle, dpi) if source_checked else 0
     edges, tips, flanks = {}, {}, {}
     for name in EDGES:
         if name in excluded:
@@ -194,8 +232,20 @@ def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=(), source
             length = pixels.shape[0 if name in ("left", "right") else 1]
             # A brown transition can lie just inside the cut. Never use it
             # to bridge a dark line, assess a tip or measure a flank.
-            edges[name] = _inspect_side(*middle[name], length, dpi, bridge_shadow=name in fits)
+            reading = _inspect_side(*middle[name], length, dpi, bridge_shadow=name in fits)
+            # A resampled page can still pass the stock test. If both
+            # dimensions fall below the one-percent density allowance,
+            # check the same line at the larger estimate. Keep only alarms.
+            if 0 < scale < .99 * dpi and reading.get("findings") == []:
+                check = _inspect_side(*middle[name], length, scale, bridge_shadow=name in fits)
+                if check.get("findings"):
+                    edges[name] = _warning_only(check)
+                    continue
+            edges[name] = _warning_only(reading) if middle_reason == "stock_size" else reading
 
+    warning_only = bool(fits) and reason == "stock_size"
+    if warning_only:
+        reason = ""
     if not reason:
         if outline is None:
             reason = "no_outline"
@@ -224,6 +274,8 @@ def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=(), source
             s: {"unseen": why} if why else corner_review.flank(pixels, outline, name, s, fits[s][0], dpi / 25.4)
             for s in sides
         }
+        if warning_only and not why:
+            flanks[name] = {side: _warning_only(result) for side, result in flanks[name].items()}
     return edges, tips, flanks
 
 
@@ -327,3 +379,64 @@ def columns(reviews: list[Review], *saved: dict | None) -> dict[str, str]:
         if reading:
             result.update({k: reading[k] for k in locations if reading.get(k)})
     return result
+
+
+def legacy_findings(library: Path, row: dict) -> set[str]:
+    """Check old evidence for new vetoes without changing any grade, measurement or receipt."""
+    from card_grading import capture, scan_backing, scanner_evidence
+
+    if (not row.get("front_file")
+            or not any(row.get(k) for k in ("corners_seen", "back_corners_seen", "condition_grade", "scan_grade",
+                                            "centering_worst", "centering_left_right", "centering_top_bottom",
+                                            "ai_grade"))):
+        return set()
+    try:
+        root = library.resolve()
+        pages = tuple(root / row[key] for key in ("front_file", "back_file") if row.get(key))
+        if any(not p.is_relative_to(root / "images") or p.resolve() != p for p in pages):
+            return {"missing"}
+        stamps = tuple(scanner_evidence.file_stamp(p) for p in pages)
+        if not all(stamps):
+            return {"missing"}
+        # Recreate the source inputs of an assessment, without any saved
+        # readings. A price or personal grade edit cannot change this check.
+        fields = ("card_id", "load_id", "dpi", "card_size", "capture_source", "source_digest", "folder_originals",
+                  "brand", "recovery_position", "front_file", "back_file", "front_original", "back_original",
+                  "front_input_sha256", "back_input_sha256", "front_crop_sha256", "back_crop_sha256",
+                  "front_backing", "back_backing", "front_backing_sha256", "back_backing_sha256")
+        evidence = tuple((key, str(row[key])) for key in fields if row.get(key))
+        original = row | {"note": ""} if row.get("feed_cut_before_edit") == "clear" else row
+        cut = capture.is_cut_off(original)
+        findings = _legacy_warning(pages, stamps, evidence, cut)
+        if any(scanner_evidence.file_stamp(p) != stamp for p, stamp in zip(pages, stamps, strict=True)):
+            return {"missing"}
+        new = {signal for signal, _ in findings if not row.get(signal)}
+        for signal, detail in findings:
+            if signal == scan_backing.PRINT_CONFLICT:
+                new.update(set(detail.split("|")) - set((row.get(signal) or "").split("|")))
+        return new
+    except (OSError, RuntimeError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return {scan_backing.RECHECK}
+
+
+@lru_cache(maxsize=4096)
+def _legacy_warning(pages: tuple, stamps: tuple, evidence: tuple, cut: bool) -> tuple:
+    """Check only the available faces once per evidence state. Never cache images or assign grades."""
+    from card_grading import app_cards, scan_backing, scanner_evidence
+
+    row = dict(evidence)
+    if cut:
+        row["feed_cut_before_edit"] = "cut"
+    with (Image.open(pages[0]) as front,
+          (Image.open(pages[1]) if len(pages) == 2 else nullcontext()) as back):
+        if scans.scale_conflict(row, front, back):
+            raise ValueError("The working pair has inconsistent density.")
+        dpi, _ = app_cards.card_dpi(row, front, back)
+        if back is not None:
+            back_dpi, _ = app_cards.card_dpi(row, back, front)
+            if abs((scale := dpi / back_dpi) - 1) > .03:
+                back = back.resize([round(side * scale) for side in back.size])
+        checked = app_cards.measure_images([(front, back, cut, dpi)], dpi, sources=[row])
+    if any(scanner_evidence.file_stamp(p) != stamp for p, stamp in zip(pages, stamps, strict=True)):
+        raise OSError("The working pair changed during review.")
+    return tuple((k, checked[k]) for k in scan_backing.REVIEW_SIGNALS if checked.get(k))

@@ -281,7 +281,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         from card_grading import measurement_review, rescan_center
 
         records = measurement_review.queue_records(library)
-        measured, actual, linked = {}, {}, {}
+        measured, actual, linked, disputed = {}, {}, {}, {}
         for row in rows:
             cid = row["card_id"]
             if cid not in groups:
@@ -292,9 +292,14 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                     or (cid != root and (confidence.linked_capture_issue(row) or scan_backing.review_advice(row)
                                          or row.get(scan_backing.CONFLICT)))):
                 blocked.setdefault(root, scan_backing.RECHECK)
+            # A single archived scan can have only a backing receipt.
+            legacy = True
             if seal := row.get(scan_backing.MEASURE_MEDIA):
                 measured.setdefault(root, set()).update(seal.split("|"))
-                actual.setdefault(root, set()).add(grader.measurement_key(library, row))
+                key, legacy = grader.measurement_binding(library, row)
+                if not key:
+                    blocked.setdefault(root, scan_backing.RECHECK)
+                actual.setdefault(root, set()).add(key)
             elif edge_review.loose_scan_pair(row) and (row.get("corners_seen") or row.get(grader.AI_MEDIA)):
                 # An estimate binds the image pair, not the measurements that informed it.
                 blocked.setdefault(root, scan_backing.RECHECK)
@@ -302,6 +307,19 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and not confidence.ai_issue(row)):
                 # An old, unbound pair can be measured again without losing the saved grade or submission history.
                 blocked.setdefault(root, scan_backing.RECHECK)
+            if legacy and blocked.get(root, scan_backing.RECHECK) == scan_backing.RECHECK:
+                if findings := edge_review.legacy_findings(library, row):
+                    if "missing" in findings:
+                        # A recheck cannot recover absent or unrecognized working files.
+                        # Show Scan repair instead of offering them as older measurements.
+                        blocked[root] = "missing"
+                        disputed.pop(root, None)
+                        continue
+                    blocked[root] = scan_backing.RECHECK
+                    if faces := findings & {"front", "back"}:
+                        disputed.setdefault(root, set()).update(faces)
+        for root, faces in disputed.items():
+            blocked[root] = next(key for key, sides in scan_backing.FRAME_RECHECKS.items() if sides == faces)
         for root, keys in measured.items():
             if keys != actual[root]:
                 blocked.setdefault(root, scan_backing.RECHECK)

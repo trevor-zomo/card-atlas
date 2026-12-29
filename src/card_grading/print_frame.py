@@ -144,9 +144,9 @@ def _profile(rows, rgb, scale, kind):
     return line, edge
 
 
-def _detect(rgb):
+def _detect(rgb, stock=False):
     strips, scale = _strips(rgb)
-    kind = _style(strips, scale)
+    kind = "plain" if stock else _style(strips, scale)
     profiles = {s: _profile(*strip, scale, kind) for s, strip in strips.items()}
     return kind, profiles
 
@@ -240,15 +240,25 @@ def _paths(lines, size, plan):
     return paths
 
 
+def _frame_size(w, h):
+    return min(w, h) >= 240 and .58 <= min(w, h) / max(w, h) <= .89
+
+
 def inspect(image, plan=None, candidates=()):
     """Find a coherent printed rectangle without consulting the catalogue or original ratios."""
     aligned = plan.apply(image) if plan else image
-    w, h = aligned.size
-    if min(w, h) < 240 or not .58 <= min(w, h) / max(w, h) <= .89:
+    if not _frame_size(*aligned.size):
         return {"status": "unresolved", "reason": "size"}
-    rgb = np.asarray(aligned.convert("RGB"))
-    kind, profiles = _detect(rgb)
-    lines = {s: line for s, (line, _) in profiles.items() if line and line.support >= .4
+    return _inspect(np.asarray(aligned.convert("RGB")), plan, candidates)
+
+
+def _inspect(rgb, plan, candidates, *, stock=False):
+    h, w = rgb.shape[:2]
+    kind, profiles = _detect(rgb, stock)
+    # A plain ink transition is less specific than a printed rule. Require
+    # broad support on every stroke when using it to question a dark border.
+    support = 1 - centering.MAX_BORDER_NOISE if stock else .4
+    lines = {s: line for s, (line, _) in profiles.items() if line and line.support >= support
              and line.span >= .55 and line.runs}
     edges = {s: edge for s, (_, edge) in profiles.items()}
     result = dict(status="unresolved", reason="incomplete", kind=kind,
@@ -268,7 +278,7 @@ def inspect(image, plan=None, candidates=()):
         return result | {"reason": "stock"}
     layout, share = _layout(rgb, kind, lines, edges, widths)
     uncertain = [s for s in SIDES if edges[s] < 1 or s in candidates]
-    result.update(layout=layout, paths=_paths(lines, aligned.size, plan), uncertain=uncertain,
+    result.update(layout=layout, paths=_paths(lines, (w, h), plan), uncertain=uncertain,
                   positions={s: round(p, 2) for s, p in positions.items()},
                   margins={s: round(v, 2) for s, v in widths.items()},
                   status="frame", reason="design", inferred=None)
@@ -322,13 +332,16 @@ def _compare(original, trial, size, changed, invert):
 
 def review(image, plan=None, candidates=()):
     """Validate new frame candidates before displaying them. Never replace measured ratios."""
-    initial = inspect(image, plan, candidates)
+    return _review(image, plan, candidates, inspect(image, plan, candidates))
+
+
+def _review(image, plan, candidates, initial, *, stock=False):
     if "paths" not in initial:
         return initial
     aligned = (plan.apply(image) if plan else image).convert("RGB")
     checks = {}
     for name, variant, feed in _variants(aligned, candidates):
-        trial = inspect(variant, candidates=feed)
+        trial = _inspect(np.asarray(variant), None, feed, stock=stock) if _frame_size(*variant.size) else {}
         checks[name] = _compare(initial, trial, aligned.size, variant.size, name == "inverted")
     if not all(c["frame"] for c in checks.values()):
         return dict(status="unresolved", kind=initial["kind"], reason="unstable", checks=checks,
@@ -341,10 +354,74 @@ def review(image, plan=None, candidates=()):
     return initial
 
 
+def black_landmark_conflict(rgb, reference):
+    """Check the visible rule in the original aligned pixels. Never supply an alternate ratio."""
+    h, w = rgb.shape[:2]
+    if not _frame_size(w, h):
+        return False
+    check = _inspect(rgb, None, ())
+    if check.get("kind") != "black" or "margins" not in check:
+        return False
+    for side, width in check["margins"].items():
+        extent = w if side in ("left", "right") else h
+        measured = getattr(reference, side)
+        # A clipped edge may really be wider. Only question a reconstruction when
+        # its rule lies beyond the entire search for a frame on this axis.
+        if side == reference.made_up and measured <= centering.FRAME_SEARCH_FRACTION * extent:
+            continue
+        # Even a severe miscut can agree with the print. Require a gap larger than
+        # the entire search for the stock edge and four stable strokes.
+        if abs(measured - width) > centering.MAX_SURROUND_FRACTION * extent:
+            return "margins" in _review(Image.fromarray(rgb), None, (), check)
+    return False
+
+
+def stock_landmark_conflict(rgb, reference, colour):
+    """Check a plain dark reading against long ink transitions, including fine or dim rules."""
+    h, w = rgb.shape[:2]
+    if not _frame_size(w, h):
+        return False
+    check = _inspect(rgb, None, (), stock=True)
+    if "margins" not in check:
+        return False
+
+    # Require one displaced side of an otherwise matching rectangle. A wide or
+    # uneven margin alone gives no reason to dispute the measured picture.
+    displaced = {}
+    for side, margin in check["margins"].items():
+        axis = w if side in ("left", "right") else h
+        delta = margin - getattr(reference, side)
+        if abs(delta) >= max(centering.MIN_BORDER_LINES, round(axis * centering.MIN_BORDER_FRACTION)):
+            displaced[side] = delta
+    if len(displaced) != 1:
+        return False
+    side, delta = displaced.popitem()
+    if delta <= 0:
+        return False
+
+    # A title can cross the picture threshold, then give way to the same
+    # stock again before the actual frame. Check for both changes in order.
+    _, strip = _strips(rgb)[0][side]
+    paper = (np.abs(strip - colour).max(axis=2) <= centering.COLOR_TOLERANCE).mean(axis=0)
+    end = round(check["positions"][side])
+    start = round(end - delta)
+    span = centering.MIN_BORDER_LINES
+    # An uninterrupted outer line may be the genuine edge of a multi-panel design.
+    onset = paper[start:start + span].min()
+    if not centering.MAX_BORDER_NOISE < onset <= 1 - centering.PICTURE_FRACTION:
+        return False
+    returned = paper[start + span:end] >= 1 - centering.MAX_BORDER_NOISE
+    if len(returned) < span or np.convolve(returned, np.ones(span), mode="valid").max() < span:
+        return False
+    return "margins" in _review(Image.fromarray(rgb), None, (), check, stock=True)
+
+
 def check_front(image, plan, candidates, reference):
     """Keep established measurements. Flag conflicting header orientation for inspection."""
     if reference is None:
         return review(image, plan, candidates)
+    if reference.landmark_conflict:
+        return {"status": "unresolved", "reason": "landmark", "conflict": True}
     if not np.isclose(abs(reference.top_share - .5), centering.FRAMED_TOP_SHARE - .5):
         return None
     check = inspect(image, plan, candidates)
