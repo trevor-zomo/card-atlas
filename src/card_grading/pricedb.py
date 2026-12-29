@@ -378,6 +378,23 @@ def _file_sig(path: Path) -> str:
     return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
 
 
+@lru_cache(maxsize=128)
+def _csv_digest(path: Path, stamp: str) -> str:
+    """Only persist a portable signature. Local file identity guards the cache and import."""
+    if not stamp:
+        return ""
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+    except OSError as error:
+        raise PriceDbError(f"{path} cannot be read ({error})") from error
+    if _file_sig(path) != stamp:
+        raise PriceDbError(f"{path} changed during import. Try again when the file is saved.")
+    return digest.hexdigest()
+
+
 def _init_db(conn: sqlite3.Connection) -> None:
     """Create schema tables and idempotently migrate legacy ``guide`` tables."""
     conn.executescript(_SCHEMA)
@@ -593,7 +610,8 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
     kind = "guide" if guide else "checklist"
     path = library / (GUIDE_FILE if guide else CHECKLIST_FILE)
     columns = GUIDE_COLUMNS if guide else CHECKLIST_COLUMNS
-    signature = _file_sig(path)
+    stamp = _file_sig(path)
+    signature = _csv_digest(path, stamp)
     signature_key = f"{kind}_csv_sig"
     if signature == _get_meta(conn, signature_key):
         return
@@ -631,7 +649,7 @@ def _sync_csv(conn: sqlite3.Connection, library: Path, *, guide: bool) -> None:
         conn.executemany("INSERT OR REPLACE INTO csv_sets (kind, year, brand_key, content_hash) VALUES (?, ?, ?, ?)",
                          ((kind, *key, digest) for key, digest in changed.items()))
 
-    if _file_sig(path) != signature:
+    if _file_sig(path) != stamp:
         raise PriceDbError(f"{path} changed during import. Try again when the file is saved.")
     _set_meta(conn, signature_key, signature)
 
@@ -647,10 +665,10 @@ def ensure_synced(library: Path, sync_guide: bool = True, sync_checklist: bool =
     # Fast path without acquiring catalogue_lock when DB already matches current CSV signatures
     if db_path.is_file():
         with contextlib.closing(_connect(library)) as conn:
-            guide_ok = (not sync_guide) or (_file_sig(library / GUIDE_FILE) == _get_meta(conn, "guide_csv_sig"))
-            checklist_ok = (not sync_checklist) or (
-                _file_sig(library / CHECKLIST_FILE) == _get_meta(conn, "checklist_csv_sig")
-            )
+            guide, checklist = library / GUIDE_FILE, library / CHECKLIST_FILE
+            guide_ok = not sync_guide or _csv_digest(guide, _file_sig(guide)) == _get_meta(conn, "guide_csv_sig")
+            checklist_ok = not sync_checklist or (
+                _csv_digest(checklist, _file_sig(checklist)) == _get_meta(conn, "checklist_csv_sig"))
             if guide_ok and checklist_ok:
                 return True
 

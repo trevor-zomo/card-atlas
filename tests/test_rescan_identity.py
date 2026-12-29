@@ -129,6 +129,10 @@ def test_a_draft_cannot_lose_its_pair_warning_by_becoming_a_rescan(tmp_path, rou
     first, second = _save(tmp_path, rows)
     disputed = first if route == "target" else second
     _review(service, disputed, "stage", reading=dict(evidence=dict(front="ALPHA AARON", back="BRAVO BROWN")))
+    # Staging now retains unattributed prices privately. A rejected link must change nothing else.
+    assert not disputed.get("price_binding")
+    disputed["price_binding"] = "review"
+    assert [first, second] == read_catalogue(tmp_path)[1]
     assert identity_review.needs_pair_check(tmp_path, disputed)
     if route == "legacy":
         second["duplicate"] = "rescan"

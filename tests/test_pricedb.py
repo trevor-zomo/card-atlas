@@ -4,6 +4,7 @@ import datetime
 import http.client
 import io
 import json
+import os
 import sqlite3
 import threading
 import urllib.error
@@ -837,6 +838,25 @@ def test_csv_sync_preserves_variation_order_and_legacy_fields_across_interleaved
     with contextlib.closing(sqlite3.connect(tmp_path / pricedb.DB_FILE)) as db:
         ordered = db.execute("SELECT player FROM guide ORDER BY id").fetchall()
     assert [name for name, in ordered] == [direct[i]["player"] for i in (0, 2, 1)]
+
+
+@pytest.mark.parametrize("filename", [pricedb.CHECKLIST_FILE, pricedb.GUIDE_FILE])
+def test_csv_copy_keeps_database_revision_but_real_edit_with_same_size_and_date_refreshes(tmp_path, filename):
+    sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
+    original = pricedb.all_lines(tmp_path)
+    revision = pricedb.revision(tmp_path)
+    path = tmp_path / filename
+    saved = path.read_bytes()
+    assert b"FIRST" in saved.upper()
+    stamp = path.stat()
+    for changed in (False, True):
+        copy = tmp_path / "other.csv"
+        copy.write_bytes(saved.replace(b"FIRST", b"OTHER").replace(b"First", b"Other") if changed else saved)
+        assert copy.stat().st_size == stamp.st_size
+        os.utime(copy, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        copy.replace(path)
+        assert (pricedb.all_lines(tmp_path) != original) is changed
+        assert (pricedb.revision(tmp_path) != revision) is changed
 
 
 def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatch):
