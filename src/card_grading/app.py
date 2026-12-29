@@ -156,6 +156,23 @@ from card_grading.capture import CATALOGUE_FILE
 GUIDE_WAIT_SECONDS = 0.5
 
 
+def _upload_digest(batch, options, decoded, pairing, replacements):
+    """Bind a retry to the source bytes, ordered pairs and the sender's original choices."""
+    def digest(raw):
+        return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+    intent = {
+        "batch": batch.casefold(), "pairing": pairing, "protected": options.get("protected", False),
+        "preserve_sides": options.get("preserve_sides") is True,
+        "single_sided": bool(options.get("single_sided")), "second_look": bool(options.get("second_look")),
+        "check_before_add": bool(options.get("check_before_add")),
+        "target": [options.get(f"rescan_{field}") or "" for field in ("target", "stamp", "code", "step")],
+        "cards": [(digest(front), digest(back), replaced)
+                  for (front, back), replaced in zip(decoded, replacements, strict=True)],
+    }
+    return hashlib.sha256(json.dumps(intent, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 class CardApp(CardOpsMixin, PipelineMixin):
     """The app's state: its library and the job that is running."""
 
@@ -576,23 +593,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if "library_key" in options and options["library_key"] != dashboard.source(self.library)["key"]:
             raise ApiError("The library changed. Reconnect to the original library before uploading.",
                            HTTPStatus.PRECONDITION_FAILED)
-        upload_id = options.get("upload_id") or ""
+        upload_id = options.get("upload_id", "")
         if not isinstance(upload_id, str) or (upload_id and not _UPLOAD_ID_RE.fullmatch(upload_id)):
             raise ApiError("upload_id: letters, digits, '-', '_' and '.', 100 at most")
-        if upload_id:
-            earlier = catalogue.upload_receipt(self.library, upload_id) or next(
-                (upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
-            if earlier is not None:
-                number = earlier.get("cards")
-                return {"already_added": True, "card_ids": earlier.get("card_ids", []),
-                        "upload_id": upload_id, "batch": earlier.get("batch") or "",
-                        "cards": number if isinstance(number, int) else 0, "added_at": earlier.get("added_at") or "",
-                        "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
-                                   + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
-                                   + (f" at {earlier['added_at']}" if earlier.get("added_at") else "")}
-            running = self.running(SCAN_LANE)
-            if running and running.upload_id == upload_id:
-                return running.as_dict()
+        options = dict(options)
         raw_cards = options.get("cards")
         if not isinstance(raw_cards, list) or not raw_cards:
             raise ApiError("cards: provide at least one card image to upload")
@@ -606,23 +610,36 @@ class CardApp(CardOpsMixin, PipelineMixin):
             raise ApiError("Check the fronts-only setting for the selected scan folder.")
 
         protected = capture_quality.protected_import(options)
-        rescan = rescan_center.prepare(self.library, options)
-        if rescan and rescan.get("rescan_target") and len(raw_cards) != 1:
-            raise ApiError("Upload only the selected card for a prepared rescan.")
-        if rescan and rescan.get("rescan_step") and (not isinstance(raw_cards[0], dict)
-                                                      or not raw_cards[0].get("back")):
-            raise ApiError("Include both sides of the card for this session.")
-
+        for flag in ("preserve_sides", "single_sided", "second_look", "check_before_add"):
+            if not isinstance(options.get(flag, False), bool):
+                raise ApiError("Choose the upload settings again before adding these cards.")
+        for field in ("rescan_target", "rescan_stamp", "rescan_code", "rescan_step"):
+            if options.get(field) is not None and not isinstance(options[field], str):
+                raise ApiError("Choose a valid original before uploading a rescan.")
+        if options.get("rescan_step"):
+            if len(raw_cards) != 1 or not isinstance(raw_cards[0], dict) or not raw_cards[0].get("back"):
+                raise ApiError("Include both sides of the card for this session.")
+            if not upload_id:
+                # Give a moved-on guided session its useful recovery message before decoding.
+                # A named retry may already have committed and must consult the receipt first.
+                rescan_center.prepare(self.library, options)
         decoded: list[tuple[bytes, bytes | None]] = []
         for idx, item in enumerate(raw_cards, start=1):
             if not isinstance(item, dict):
                 raise ApiError(f"card {idx}: expected an object with 'front' image")
+            if "protected" in item:
+                raise ApiError("Choose protection for the whole upload. Send protected cards separately.")
             front_bytes = capture_quality.decode_image(item.get("front"), f"card {idx} front", source=True)
             back_raw = item.get("back")
             back_bytes = capture_quality.decode_image(back_raw, f"card {idx} back", source=True) if back_raw else None
             decoded.append((front_bytes, back_bytes))
 
-        single_sided = bool(options.get("single_sided")) or all(back is None for _, back in decoded)
+        single_sided = all(back is None for _, back in decoded)
+        if options.get("single_sided") and not single_sided:
+            raise ApiError("A fronts-only upload cannot include backs. Check both sides before sending.")
+
+        replacements = [item.get("replacement", False) if scan_folder else False for item in raw_cards]
+        request = _upload_digest(batch, options, decoded, pairing, replacements) if upload_id else None
 
         def work(job: Job) -> str:
             job.stoppable = True
@@ -638,10 +655,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         back = folder / f"card_{idx:04d}_b.jpg"
                         back.write_bytes(back_bytes)
                     if scan_folder:
-                        replaced = raw_cards[idx - 1].get("replacement", False)
-                        pages.append(capture.CardScan(front, back, pairing, replaced))
+                        pages.append(capture.CardScan(front, back, pairing, replacements[idx - 1]))
                 common = dict(upload_id=upload_id, rescan=rescan, stop_event=job.stop,
-                              protected=protected,
+                              protected=protected, upload_sha256=request,
                               on_check=capture_quality.load_review(self, job, options),
                               on_progress=lambda done, total, _: self._cropping(job, done, total))
                 if scan_folder:
@@ -657,12 +673,57 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 # Keep the bounded legacy history for older clients. SQLite is authoritative.
                 with self.lock:
                     try:
-                        remember_upload(self.library, upload_id, rows[0]["batch"], len(rows))
+                        remember_upload(self.library, upload_id, rows[0]["batch"], len(rows), request)
                     except OSError as error:
                         job.say(f"Upload committed. Could not update legacy upload history ({error}).")
             return self._added(job, rows)
-        return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
-                          lane=SCAN_LANE, kind="upload")
+
+        # Check and reserve together, after decoding and before the worker can touch any files.
+        # Do not revalidate today's target for a committed upload. Its session may have ended.
+        with self.lock:
+            running = self.running(SCAN_LANE)
+            if upload_id:
+                earlier = catalogue.upload_receipt(self.library, upload_id) or next(
+                    (upload for upload in known_uploads(self.library) if upload["id"] == upload_id), None)
+                intent = catalogue.upload_intent(self.library, upload_id)
+                bound = intent[0] if intent else (earlier or {}).get("request_sha256")
+                if bound is not None and bound != request:
+                    raise ApiError("This upload ID belongs to different images or settings. "
+                                   "Check the original upload and retry it unchanged.", HTTPStatus.PRECONDITION_FAILED)
+                if earlier is not None:
+                    # A legacy receipt proves only that something arrived. Even a matching
+                    # batch and count must not cause the sender to drop a different draft.
+                    if bound is None:
+                        raise ApiError("This older receipt cannot confirm the images. Check the saved cards "
+                                       "against the original upload before adding anything again.",
+                                       HTTPStatus.PRECONDITION_FAILED)
+                    number = earlier.get("cards")
+                    return {"already_added": True, "card_ids": earlier.get("card_ids", []),
+                            "upload_id": upload_id, "batch": earlier.get("batch") or "",
+                            "cards": number if isinstance(number, int) else 0,
+                            "added_at": earlier.get("added_at") or "",
+                            "message": "already added" + (f": {cards_of(number)}" if isinstance(number, int) else "")
+                                       + (f" went into {earlier['batch']}" if earlier.get("batch") else "")
+                                       + (f" at {earlier['added_at']}" if earlier.get("added_at") else "")}
+                if running and running.upload_id == upload_id:
+                    return running.as_dict()
+            if running:
+                raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
+
+            rescan = rescan_center.prepare(self.library, options)
+            if rescan and rescan.get("rescan_target") and len(decoded) != 1:
+                raise ApiError("Upload only the selected card for a prepared rescan.")
+            if rescan and rescan.get("rescan_step") and decoded[0][1] is None:
+                raise ApiError("Include both sides of the card for this session.")
+            if upload_id:
+                if intent is None:
+                    catalogue.reserve_upload(self.library, upload_id, request, rescan)
+                elif intent[1] != rescan:
+                    # Older senders can omit the stamp and code. Preserve what the server first resolved.
+                    raise ApiError("The selected original changed. Check the saved photos and select the card again.",
+                                   HTTPStatus.PRECONDITION_FAILED)
+            return self.start(f"Upload into {batch}", work, writes_catalogue=False, upload_id=upload_id,
+                              lane=SCAN_LANE, kind="upload")
 
     def _require_idle_writer(self) -> None:
         for lane in LANES:

@@ -253,10 +253,11 @@ def known_uploads(library: Path) -> list[dict]:
     return [upload for upload in uploads or [] if isinstance(upload, dict) and isinstance(upload.get("id"), str)]
 
 
-def remember_upload(library: Path, upload_id: str, batch: str, cards: int) -> None:
+def remember_upload(library: Path, upload_id: str, batch: str, cards: int, request_sha256: str = "") -> None:
     """Note that the cards of an upload are in the library, so that it is not added again when it comes again."""
     uploads = [upload for upload in known_uploads(library) if upload["id"] != upload_id]
     uploads.append({"id": upload_id, "batch": batch, "cards": cards,
+                    **({"request_sha256": request_sha256} if request_sha256 else {}),
                     "added_at": datetime.datetime.now().isoformat(timespec="seconds")})
     temporary = library / (UPLOADS_FILE + ".tmp")
     temporary.write_text(json.dumps({"uploads": uploads[-_app_attr('UPLOADS_KEPT', UPLOADS_KEPT):]}, indent=1) + "\n")

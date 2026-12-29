@@ -62,6 +62,11 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS upload_intents (
+    upload_id TEXT PRIMARY KEY,
+    request_sha256 TEXT NOT NULL,
+    rescan TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS upload_receipts (
     upload_id TEXT PRIMARY KEY,
     batch TEXT NOT NULL,
@@ -599,6 +604,20 @@ def read_catalogue(
         if _made_anew(db, error):
             return _read_csv_raw(path)
         raise CatalogueError(f"The catalogue database {db} could not be read: {error}") from error
+
+
+def upload_intent(library: Path, upload_id: str) -> tuple[str, dict | None] | None:
+    """The accepted request survives cancellation. Only an upload_receipt proves a commit."""
+    rows = review_data(library, "SELECT request_sha256, rescan FROM upload_intents WHERE upload_id=?", (upload_id,))
+    return (rows[0][0], json.loads(rows[0][1])) if rows else None
+
+
+def reserve_upload(library: Path, upload_id: str, request_sha256: str, rescan: dict | None) -> None:
+    """Caller holds the library lock. Bind this ID before starting a worker, even on the first upload."""
+    if not catalogue_exists(library):
+        write_catalogue(library / CATALOGUE_FILE, [], [], sync_csv=False)
+    commit_review(library, lambda db: db.execute("INSERT INTO upload_intents VALUES (?, ?, ?)",
+                                                (upload_id, request_sha256, json.dumps(rescan))))
 
 
 def upload_receipt(library: Path, upload_id: str) -> dict | None:

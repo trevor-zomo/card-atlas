@@ -1604,7 +1604,8 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                  on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
-                 protected: bool = False, transfer: scanner_evidence.Load | None = None) -> list[dict]:
+                 protected: bool = False, transfer: scanner_evidence.Load | None = None,
+                 upload_sha256: str | None = None) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1627,7 +1628,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
                              Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order, load_id,
-                             protected, transfer)
+                             protected, transfer, upload_sha256)
 
 
 def turn_as_held(image: Image.Image) -> None:
@@ -1948,7 +1949,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                   on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
-                  protected: bool = False, transfer: scanner_evidence.Load | None = None) -> list[dict]:
+                  protected: bool = False, transfer: scanner_evidence.Load | None = None,
+                  upload_sha256: str | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     def replay(rows):
         if transfer is None:
@@ -2025,8 +2027,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             raise CaptureError("Import was stopped")
         catalogue_path = library / CATALOGUE_FILE
         columns, existing = read_catalogue(catalogue_path)
-        if upload_id and catalogue_store.upload_receipt(library, upload_id):
-            return []
+        if upload_id:
+            intent = (upload_sha256, rescan) if upload_sha256 else None
+            if catalogue_store.upload_intent(library, upload_id) != intent:
+                raise CaptureError("The original upload request changed. Check the library before retrying.")
+            if catalogue_store.upload_receipt(library, upload_id):
+                return []
         if load_id and replay(existing):
             return []
         if transfer:
@@ -2184,7 +2190,8 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                   stop_event: threading.Event | None = None,
                   on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
-                  on_check: Callable | None = None, protected: bool = False) -> list[dict]:
+                  on_check: Callable | None = None, protected: bool = False,
+                  upload_sha256: str | None = None) -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
     # (a Mac puts a file "._name" beside every file on a disk of another system: that is no picture)
@@ -2264,7 +2271,7 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                         by_order=not single_sided and not named and not (transfer and transfer.verified_transfer),
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
                         preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check,
-                        protected=protected, load_id=load_id, transfer=transfer)
+                        protected=protected, load_id=load_id, transfer=transfer, upload_sha256=upload_sha256)
     if not rows and confirmed:
         with catalogue_lock(library):
             scanner_evidence.confirm_publication(library, transfer.record, read_catalogue(library / CATALOGUE_FILE)[1])
