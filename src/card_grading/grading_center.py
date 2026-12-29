@@ -19,6 +19,7 @@ from card_grading import (
     grading_plan,
     identity_drafts,
     inbox,
+    offline,
     prices,
     specimens,
     storage,
@@ -221,6 +222,7 @@ def update(app, data):
             raise ApiError(STALE, HTTPStatus.CONFLICT)
         columns, rows = read_catalogue(app.library)
         plan = _load(app.library)
+        guide_before = offline.signature(app.library) if action == "queue" else None
         view, cards = _view(app, rows, plan)
         if action == "open":
             return view
@@ -241,8 +243,14 @@ def update(app, data):
             for row in rows:
                 if row["card_id"] in plan["members"]:
                     row["triage"] = "submit"
+
+            def verify_guide():
+                if guide_before != offline.signature(app.library):
+                    raise ApiError(STALE, HTTPStatus.CONFLICT)
+
             receipt = activity.commit(app.library, "Added grading draft to PSA queue", (columns, rows),
                                       focus=ids[0], kind="triage", review=storage.queued_again(ids),
+                                      before_commit=verify_guide,
                                       after_record=lambda db, key: _save(db, plan | {"queued": key}))
             plan = _load(app.library)
         else:

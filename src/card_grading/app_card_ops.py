@@ -461,6 +461,7 @@ class CardOpsMixin:
         _, rows = read_catalogue(self.library)
         holds = evidence_checks.holds(self.library, rows, grading=True)
         away = specimens.at_psa(self.library, rows)
+        price_issues = prices.price_issues(self.library, rows)
         photos = photo_groups(rows)
         fee = self.settings()["fee"]
         output = io.StringIO()
@@ -471,7 +472,7 @@ class CardOpsMixin:
                 continue
             if (row.get(TRIAGE_COLUMN) or "") != "submit" or row["card_id"] in away:
                 continue
-            row = for_review(row, holds.get(row["card_id"], ""))
+            row = for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
             if row["card_id"] in photos:
                 row = row | {"capture_source": "photo"}
             scanned = prices.scan_grade(row)
@@ -521,6 +522,7 @@ class CardOpsMixin:
         settings = self.settings()
         view = card_view(row, settings, load_places(rows, self.library), finest_scans(rows),
                          has_photo=row["card_id"] in photo_groups(rows),
+                         price_issues=prices.price_issues(self.library, [row]),
                          hold=evidence_checks.problem(self.library, rows, row["card_id"], grading=True))
         specimens.enrich(self.library, rows, [view], settings)
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,

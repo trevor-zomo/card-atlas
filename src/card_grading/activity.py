@@ -19,7 +19,7 @@ from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import capture_quality, catalogue, grader, grading_plan, identify, identity_drafts, prices
+from card_grading import capture_quality, catalogue, grader, grading_plan, identify, identity_drafts, pricedb, prices
 from card_grading.app_settings import APP_COLUMNS, ApiError, read_catalogue
 
 CONFLICT = "This card or its scans changed. Refresh Activity and undo the newer change first."
@@ -568,6 +568,18 @@ def undo(app, options: dict) -> dict:
 
         with media(library, saved["images"]):
             _restore(library, saved["originals"])
+            # An undo restores catalogue values, but leaves later imports in the guide.
+            # Recheck after restoring the actual pictures for decisions that depend on size.
+            terms = {*identify.CODE_FIELDS, "read_by", *prices.PRICE_COLUMNS}
+            changed = {cid for cid, item in cards.items() if "index" in item or item["values"].keys() & terms}
+            quotes = {row["card_id"]: row for row in rows if row["card_id"] in changed}
+            for cid, warning in prices.price_issues(library, list(quotes.values())).items():
+                if warning == prices.CHECK_QUOTE:
+                    raise ApiError("Check the local price guide before undoing this decision.", HTTPStatus.CONFLICT)
+                if warning.startswith(prices.NOTE_PRODUCT):
+                    pricedb._withhold_product(quotes[cid], warning)
+                else:
+                    quotes[cid].update(price_binding="review", price_note=warning)
             update = (columns, rows) if any(c["values"] for c in cards.values()) else None
             catalogue.commit_review(library, save, update)
         if saved["images"]:

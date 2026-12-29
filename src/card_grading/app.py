@@ -391,15 +391,17 @@ class CardApp(CardOpsMixin, PipelineMixin):
                   self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
-    def review_cards(self, rows, settings, places, *, holds=None):
+    def review_cards(self, rows, settings, places, *, holds=None, price_issues=None):
         """Use the same scan and identity safeguards in Home and the grading planner."""
         finest = finest_scans(rows)
         photos = photo_groups(rows)
         if holds is None:
             holds = evidence_checks.holds(self.library, rows, grading=True)
+        if price_issues is None:
+            price_issues = prices.price_issues(self.library, rows)
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
-                           hold=holds.get(row["card_id"], "")) for row in rows]
-        specimens.enrich(self.library, rows, cards, settings)
+                           hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in rows]
+        specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
         rescans = rescan_center.center(rows, cards, records, library=self.library)
@@ -420,7 +422,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         settings, places = self.settings(), load_places(rows, groups=groups)
         kept = [row for row in rows if duplicates.original(row)]
         holds = evidence_checks.holds(self.library, rows, grading=True)
-        inventory = [for_review(row, holds.get(row["card_id"], "")) for row in rows]
+        price_issues = prices.price_issues(self.library, rows)
+        inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], "")) for row in rows]
         try:
             held = sets.inventory(inventory, sets.load_checklist(self.library))
         except sets.SetError:
@@ -430,7 +433,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds)
+        cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds,
+                                                                      price_issues=price_issues)
         if self.mac_reader is not None:
             local_reader.annotate(self, identities, rows, settings)
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
@@ -462,7 +466,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
             "totals": {"cards": len(kept), "value": money(sum(worth(r) for r in inventory if duplicates.original(r)))},
-            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"], holds,
+            "submission": submission([prices.checked_quote(row, price_issues) for row in kept
+                                      if row["card_id"] not in away], settings["fee"], holds,
                                      photos=photo_groups(rows)),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),

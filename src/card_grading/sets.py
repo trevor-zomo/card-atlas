@@ -1159,7 +1159,8 @@ def main(argv: list[str] | None = None) -> None:
             raise SetError(f"Not a folder: {args.library}")
         _, rows = read_catalogue(args.library / CATALOGUE_FILE)
         checklist = load_checklist(args.library)
-        sets = inventory(rows, checklist)
+        issues = prices.price_issues(args.library, rows)
+        sets = inventory([prices.checked_quote(row, issues) for row in rows], checklist)
     except SetError as error:
         raise SystemExit(str(error)) from error
     except OSError as error:   # a library that cannot be read, for example

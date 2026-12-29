@@ -42,6 +42,7 @@ import datetime
 import hashlib
 import json
 import re
+import sqlite3
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -840,20 +841,60 @@ def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep
     return GradingOutlook(row, fee).set_aside(min_gain, keep_value)
 
 
-def _local_prices(row: dict, guide: pricedb.SqliteGuide, checklist: pricedb.SqliteChecklist) -> dict:
-    """A newly imported second series can invalidate an old automatic quote before an identity refresh."""
+def _listing_issue(row: dict, checklist: pricedb.SqliteChecklist) -> str:
+    """A second edition, conflicting series or different title can invalidate a saved automatic quote."""
     from card_grading import match_evidence, sets
 
     size = match_evidence.size_choice(row, checklist)
     if size.get("read_warning") or (size and _key(row | size) != _key(row)):
-        # A refresh may discover a second edition. Never quote a different
-        # printing implicitly. Identification must resolve that change first.
-        row = row | {"read_warning": size.get("read_warning") or match_evidence.SIZE_UNCONFIRMED}
-    elif warning := sets.product_warning(row, checklist):
+        return size.get("read_warning") or match_evidence.SIZE_UNCONFIRMED
+    if warning := sets.product_warning(row, checklist):
+        return warning
+    if sets.checklist_disagrees(row, checklist):
+        return match_evidence.SET_UNCONFIRMED
+    return ""
+
+
+def _local_prices(row: dict, guide: pricedb.SqliteGuide, checklist: pricedb.SqliteChecklist) -> dict:
+    """A price refresh must never select a different printing implicitly."""
+    warning = _listing_issue(row, checklist)
+    if warning.startswith(NOTE_PRODUCT):
         row = row | {"card_code": "", "identify_note": warning}
-    elif sets.checklist_disagrees(row, checklist):
-        row = row | {"read_warning": match_evidence.SET_UNCONFIRMED}
+    elif warning:
+        row = row | {"read_warning": warning}
     return guide_prices(row, guide)
+
+
+def price_issues(library: Path, rows: list[dict]) -> dict[str, str]:
+    """Recheck saved automatic quotes against the current local lists, independent of when they were restored.
+
+    This projection does not change a row's edit version. A stale catalogue, undo or interrupted price import
+    can each leave a perfectly bound price for a series the current evidence no longer establishes.
+    """
+    from card_grading import offline
+
+    candidates = [r for r in rows if r.get("card_code") and r.get("card_id") and r.get("price_product")
+                  and r["price_product"] != BY_HAND and r.get(identify.READ_BY_COLUMN) != identify.BY_HAND]
+    if not candidates:
+        return {}
+    try:
+        if not pricedb.ensure_synced(library):
+            return {}
+        signature = offline.signature(library)
+        with pricedb.SqliteChecklist(library) as checklist:
+            issues = {r["card_id"]: issue for r in candidates if (issue := _listing_issue(r, checklist))}
+        if signature == offline.signature(library):
+            return issues
+    except (OSError, sqlite3.Error, pricedb.PriceDbError):
+        pass
+    return {r["card_id"]: CHECK_QUOTE for r in candidates}
+
+
+def checked_quote(row: dict, issues: dict[str, str]) -> dict:
+    """Only for this view. Preserve the recorded quote and its evidence in the catalogue."""
+    if warning := issues.get(row.get("card_id")):
+        return row | {"price_binding": "review", "price_note": warning}
+    return row
 
 
 def disputed_reading(record: dict) -> bool:
@@ -1060,6 +1101,8 @@ def main(argv: list[str] | None = None) -> None:
         holds = evidence_checks.holds(args.library, catalogue_rows, grading=True)
         photos = app_cards.photo_groups(catalogue_rows)
         sent = specimens.sent_in(args.library, catalogue_rows)
+        issues = price_issues(args.library, catalogue_rows)
+        catalogue_rows = [checked_quote(row, issues) for row in catalogue_rows]
         rows = [app_cards.for_review(r | {"capture_source": "photo"} if r["card_id"] in photos else r,
                                      holds.get(r["card_id"], "")) for r in catalogue_rows
                 if duplicates.original(r) and r["card_id"] not in sent]

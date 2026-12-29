@@ -158,7 +158,7 @@ def _handling_reason(row, settings):
     return ""
 
 
-def handling_holds(library, rows, links=None, *, settings=None, selected=None, records=None):
+def handling_holds(library, rows, links=None, *, settings=None, selected=None, records=None, price_issues=None):
     """In-hand defects belong to a physical copy, even after re-identifying or rotating a scan."""
     if records is None:
         records = inspections(library)
@@ -168,14 +168,18 @@ def handling_holds(library, rows, links=None, *, settings=None, selected=None, r
     owners = ({cid: link["original_card_id"] for cid, link in links.items()} if links is not None
               else {cid: row["card_id"] for cid, row in original_cards(rows).items()})
     wanted = {owners[cid] for cid in selected if cid in owners} if selected is not None else None
+    if settings is not None and price_issues is None:
+        relevant = rows if wanted is None else [row for row in rows if owners[row["card_id"]] in wanted]
+        price_issues = prices.price_issues(library, relevant)
     reasons = {}
     for row in rows:
         cid, stamp = _key(row)
         root = owners[cid]
         if wanted is not None and root not in wanted:
             continue
-        if settings is not None and root not in reasons and (reason := _handling_reason(row, settings)):
-            reasons[root] = reason
+        if settings is not None and root not in reasons:
+            if reason := _handling_reason(prices.checked_quote(row, price_issues), settings):
+                reasons[root] = reason
         if cid not in records:
             continue
         # An inspected scan can have been linked later. A reused box position is another capture.
@@ -188,12 +192,13 @@ def handling_holds(library, rows, links=None, *, settings=None, selected=None, r
     return {cid: reasons[root] for cid, root in owners.items() if root in reasons}
 
 
-def enrich(library, rows, views, settings):
+def enrich(library, rows, views, settings, *, price_issues=None):
     """Tell the views of cards which copy they show, and where it is with PSA."""
     links = registry(library, rows)
     latest = _sent(library, links) if links else {}
     selected = {v["card_id"] for v in views}
-    holds = handling_holds(library, rows, links, settings=settings, selected=selected) if links else {}
+    holds = (handling_holds(library, rows, links, settings=settings, selected=selected, price_issues=price_issues)
+             if links else {})
     for view in views:
         link = links[view["card_id"]]
         day, graded = latest.get(link["specimen_id"], ("", None))

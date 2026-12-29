@@ -246,7 +246,8 @@ def for_review(row: dict, hold: str = "") -> dict:
 
 
 def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
-              finest: dict[str, float] | None = None, *, has_photo: bool = False, hold: str | None = None) -> dict:
+              finest: dict[str, float] | None = None, *, has_photo: bool = False, hold: str | None = None,
+              price_issues: dict[str, str] | None = None) -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
@@ -257,6 +258,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
     version = activity.version(row)
+    if price_issues:
+        row = prices.checked_quote(row, price_issues)
     # Only an explicit, current all-clear can supersede the former shared-DPI
     # check. Keep the saved result untouched and withhold its measurements.
     if (hold == "" and row.get(scan_backing.COLUMN) == "missing" and scan_backing._mixed_photo(row)
