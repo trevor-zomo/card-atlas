@@ -847,7 +847,8 @@ class CardOpsMixin:
             approvals = approved_turns(self.library, rows, {card_id} if rotations else set())
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
                 if rotations:
-                    page_history.remember(self.library, row)
+                    # Record the unturned pair on the candidate so row.update cannot overwrite its history.
+                    page_history.remember(self.library, candidate)
                 if observed:
                     observed.will_turn(saved, rotations, row)
                 before = same_card(rows)
