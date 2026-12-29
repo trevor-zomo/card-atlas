@@ -30,12 +30,16 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None) -> dict
                   if not root.get("card_code") and (roots is None or root["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
     groups, blocked = {}, {}
+    expected, present = {}, {}
     for row in rows:
         root = originals[row["card_id"]]["card_id"]
         if protection.held(row) or (roots is not None and root not in roots):
             continue
         cid = row["card_id"]
         groups[cid] = root
+        if row.get(scan_backing.ASSESSMENT):
+            expected.setdefault(root, set()).update(str(row[scan_backing.ASSESSMENT]).split("|"))
+            present.setdefault(root, set()).add(scan_backing.assessment_key(row, row))
         if (root != _root(row) or (root == cid and row.get("duplicate") == duplicates.RESCAN)
                 or capture.pair_flagged(row) or confidence.repeated_image(row)
                 or confidence.capture_issue(row) == confidence.PAIR_ISSUE
@@ -44,6 +48,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None) -> dict
         elif not app_cards.intact_sources(library, row):
             blocked.setdefault(root, "missing")
         elif scan_backing.issue(row):
+            blocked.setdefault(root, "missing")
+    for root, checksums in expected.items():
+        if checksums != present[root]:
             blocked.setdefault(root, "missing")
     return {cid: blocked[root] for cid, root in groups.items() if root in blocked}
 

@@ -14,6 +14,7 @@ from card_grading import (
     capture,
     condition,
     confidence,
+    evidence_checks,
     grader,
     measurement_review,
     prices,
@@ -160,7 +161,7 @@ def test_invalid_capture_blocks_stale_automatic_limits_and_models_but_keeps_owne
 def test_pre_backing_review_is_undoable_only_if_new_evidence_remains_absent(tmp_path):
     row = {"card_id": "Test-0001", "corners_seen": "2", "measurement_revision": "earlier"}
     before = measurement_review._snapshot(row)
-    for name in ("backing_sites", "backing_review", "backing_conflicts"):
+    for name in ("backing_sites", "backing_review", "backing_conflicts", scan_backing.ASSESSMENT):
         del before[name]
     change = {"card_id": "Test-0001", "signature": measurement_review._signature(tmp_path, [row]),
               "before": {"Test-0001": before},
@@ -169,6 +170,86 @@ def test_pre_backing_review_is_undoable_only_if_new_evidence_remains_absent(tmp_
     measurement_review._check(tmp_path, change, [row], undo_id="earlier")
     with pytest.raises(app_settings.ApiError, match="changed"):
         measurement_review._check(tmp_path, change, [row | {"backing_sites": "unverified"}], undo_id="earlier")
+
+
+def backed_row(n):
+    key = str(n) * 32
+    row = record(measured()) | dict(card_id=f"Box-{n:04}", source_digest=str(n) * 64, load_id=key,
+                                    front_file=f"{n}.jpg", back_file=f"{n}-back.jpg")
+    for i, face in enumerate(("front", "back"), 1):
+        row[face + "_original"] = f"originals/loads/{key}/page_{i:04d}.tif"
+        row[face + "_input_sha256"] = str(i + n) * 64
+        row[face + "_backing_sha256"] = scan_backing.page_checksum(row, face)
+    return row
+
+
+def full_reading(*rows):
+    columns = dict(corners_seen="4", back_corners_seen="4", centering_worst="54", condition_grade="8",
+                   corner_wear="0.15", backing_sites="|".join(sorted(scan_backing.SITES)),
+                   measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES)))
+    scan_backing.bind_assessment(list(rows), columns)
+    return columns
+
+
+@pytest.mark.parametrize("change", [
+    {"front_backing": ""}, {"front_backing_sha256": ""}, {"front_input_sha256": "0" * 64},
+    {"front_backing": json.dumps(measured(extra=12))}, {"backing_sites": ""}, {"corners_seen": "3"},
+    {"corner_wear": "0.00"}, {"condition_grade": "10"}, {"backing_review": "front top-left"},
+    {"backing_conflicts": "front centering"}, {scan_backing.ASSESSMENT: ""}, {"measured_sites": ""},
+])
+def test_backing_and_result_cannot_be_edited_into_stronger_evidence(change):
+    row = backed_row(1)
+    row.update(full_reading(row))
+    assert not scan_backing.issue(row) and prices.scan_grade(row) == 8
+    assert not any(k.endswith("_sha256") for k in app_cards.card_view(row))
+    damaged = row | change
+    assert scan_backing.issue(damaged) == "record" and scan_backing.unverified(damaged)
+    assert prices.scan_grade(damaged) is None and prices.judged_grade(damaged) is None
+    assert not grader.batch_eligible(damaged)
+    assert app_cards.card_view(damaged)["grade_review"]["level"] == "unrated"
+
+
+def test_backing_belongs_to_the_input_page_and_the_whole_linked_group(tmp_path, monkeypatch):
+    a, b = backed_row(1), backed_row(2)
+    b.update(duplicate="rescan", same_as=a["card_id"])
+    combined = full_reading(a, b)
+    a.update(combined)
+    b.update(combined)
+    monkeypatch.setattr(app_cards, "intact_sources", lambda *_: True)
+    assert not evidence_checks.holds(tmp_path, [a, b])
+    assert evidence_checks.holds(tmp_path, [a]) == {a["card_id"]: "missing"}
+    other = b | {k: a[k] for k in ("front_backing", "front_backing_sha256")}
+    assert scan_backing.issue(other) == "record"
+    for damaged in (other, b | {"condition_grade": "10"}, b | {scan_backing.ASSESSMENT: ""}):
+        assert evidence_checks.holds(tmp_path, [a, damaged]) == {r["card_id"]: "missing" for r in (a, b)}
+    assert not evidence_checks.holds(tmp_path, [a, b])
+
+
+def test_deleting_all_backing_fields_does_not_turn_an_archived_full_page_into_a_photo(tmp_path):
+    source, lib = tmp_path / "source", tmp_path / "library"
+    source.mkdir()
+    for n, ink in enumerate(("navy", "red"), 1):
+        page = Image.new("RGB", (1296, 1181), (198, 207, 215))
+        page.paste("ivory", (273, 50, 1023, 1100))
+        page.paste(ink, (312, 100, 990, 1050))
+        page.save(source / f"page_{n:04}.tif", dpi=(300, 300))
+    row, = capture.import_folder(source, lib, "Box")
+    assert row["front_backing"] and row["back_backing"] and app_cards.intact_sources(lib, row)
+    stripped = {k: v for k, v in row.items() if "backing" not in k}
+    assert not app_cards.intact_sources(lib, stripped)
+    assert evidence_checks.holds(lib, [stripped]) == {row["card_id"]: "missing"}
+    assert app_cards.intact_sources(lib, row)
+
+
+@pytest.mark.parametrize("turn", (0, 90, 180, 270))
+def test_duplex_markers_must_turn_together_after_artwork_alignment(turn):
+    front, back, *_ = pair("top")
+    scans.mark_edge(back, "right")
+    original = app_cards._feed_orientation(front, back)
+    assert original == app_cards._feed_orientation(scans.rotated_card(front, turn), scans.rotated_card(back, -turn))
+    assert original != app_cards._feed_orientation(scans.rotated_card(front, turn), scans.rotated_card(back, 90 - turn))
+    assert app_cards._feed_orientation(front, None) is None
+    assert app_cards._feed_orientation(front, Image.new("RGB", (25, 35))) is None
 
 
 @pytest.mark.parametrize("damaged", ["page_0001.jpg", "page_0002.tif", "sane.json", "manifest.json"])
@@ -190,6 +271,7 @@ def test_original_preview_and_measurement_refuse_a_changed_archive(tmp_path, dam
         row[side + "_crop_sha256"] = scanner_evidence.digest(crop)
         row[side + "_original"] = str(source.relative_to(tmp_path))
         row[side + "_input_sha256"] = scanner_evidence.digest(source)
+        row[side + "_backing_sha256"] = scan_backing.page_checksum(row, side)
     scanner_evidence.atomic_json(archive / "sane.json", {"pages": []})
     manifest = {"load_id": key, "source_digest": row["source_digest"],
                 "files": {p.name: scanner_evidence.digest(p) for p in archive.iterdir()}}

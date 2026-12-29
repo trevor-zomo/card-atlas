@@ -1279,7 +1279,7 @@ def swap_sides(library: Path, row: dict) -> None:
                 os.utime(path)   # so that what shows the images sees that they changed
     # Source pages are immutable and numbered in import order. Only the
     # references change when a reader or collector corrects the sides.
-    for field in ("original", "input_sha256", "crop_sha256", "backing"):
+    for field in ("original", "input_sha256", "crop_sha256", "backing", "backing_sha256"):
         front, back = "front_" + field, "back_" + field
         if row.get(front) or row.get(back):
             row[front], row[back] = row.get(back, ""), row.get(front, "")
@@ -2014,6 +2014,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     if paired:
                         recorded.update(boundaries[scanned.source.name])
                     row[f"{side}_backing"] = json.dumps(recorded, separators=(",", ":"))
+                    row[f"{side}_backing_sha256"] = scan_backing.page_checksum(row, side)
                     if recorded.get("issue") == "dpi":
                         notes.append(f"{side}: scanner frame and DPI disagree")
                 if not note or note == NOTE_CUT_OFF:

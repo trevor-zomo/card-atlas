@@ -229,7 +229,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
-                              "front_crop_sha256", "back_crop_sha256", duplicates.MOVED_COLUMN)}
+                              "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
+                              scan_backing.ASSESSMENT, duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = version
     if protection.held(row) or capture.pair_flagged(row):
@@ -363,7 +364,8 @@ def clean_field(field: str, value: object) -> str:
 # what is worked out from the images of a card about its condition, and the grade that all of it allows
 # (what the page shows as "looks 8": see ``prices.scan_grade``)
 MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN, "measured_sites",
-                   scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT, prices.SCAN_GRADE_COLUMN]
+                   scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT, scan_backing.ASSESSMENT,
+                   prices.SCAN_GRADE_COLUMN]
 
 
 def is_stale(row: dict) -> bool:
@@ -458,9 +460,20 @@ def _same_way_up(first: Image.Image, image: Image.Image) -> Image.Image:
     return scans.rotated_card(image, -90 * turns) if turns else image
 
 
+def _feed_orientation(front: Image.Image, back: Image.Image | None) -> int | None:
+    """A physical turn moves the two aligned feed markers by equal angles in opposite directions.
+
+    This can rule out a contradictory pair. Agreement alone never establishes a shared physical copy.
+    """
+    if back is not None and (a := scans.feed_edge(front)) and (b := scans.feed_edge(back)):
+        return (scan_backing.AXES.index(a) + scan_backing.AXES.index(b)) % 4
+    return None
+
+
 def intact_sources(library: Path, row: dict) -> bool:
     """Verify the working images as well as the original pages backing those images."""
-    return (intact_originals(library, row)
+    return (all(scan_backing.intact_reading(row, side) for side in ("front", "back"))
+            and intact_originals(library, row)
             and all(scanner_evidence.intact_crop(library, row, side) for side in ("front", "back")))
 
 
@@ -503,6 +516,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     opened: list[Image.Image] = []
     try:
         images, stated, first, sources = [], [], {}, []
+        direction = None
         for scan in (row, *rescans):
             if protection.held(scan) or capture.pair_flagged(scan) or confidence.repeated_image(scan):
                 continue
@@ -525,10 +539,17 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                     back = back.resize([round(side * scale) for side in back.size])
                 back = _same_way_up(first.setdefault("back", back), back)
             front = _same_way_up(first.setdefault("front", front), front)
+            orientation = _feed_orientation(front, back)
+            if orientation is not None:
+                if direction is not None and direction != orientation:
+                    raise _Unaligned
+                direction = orientation
             images.append((front, back, cut_off, resolution))
             sources.append(scan)
             stated.append(known)
-        return _without_coarse_ten(measure_images(images, images[0][3], sources=sources), images, stated)
+        columns = _without_coarse_ten(measure_images(images, images[0][3], sources=sources), images, stated)
+        scan_backing.bind_assessment(sources, columns)
+        return columns
     except _Unaligned:
         return {scan_backing.COLUMN: "alignment"}
     except (OSError, ValueError):

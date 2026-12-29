@@ -971,6 +971,17 @@ def companion(tiff: Path, key: str) -> Path:
     raise CaptureError("The original Epson JPEG is missing. Keep the transfer for review.")
 
 
+@lru_cache(maxsize=8192)
+def _full_frame(path: Path, stamp: tuple) -> bool:
+    """Deleting a clearance reading and its checksum cannot turn a scanner page into an ordinary photo."""
+    from card_grading import scan_backing
+
+    if not stamp or path.resolve() != path:
+        return True
+    with Image.open(path) as page:
+        return scan_backing.window(page.size) is not None or stamp != file_stamp(path)
+
+
 def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
     """Recheck the original page hashes, including any corresponding Epson streams and receipts."""
     if not re.fullmatch("[a-f0-9]{32}", key):
@@ -984,10 +995,15 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
         if (not isinstance(files, dict) or record.get("load_id") != key
                 or record.get("source_digest") != row["source_digest"]):
             return False
+        from card_grading import protection, scan_backing
         for face in ("front", "back"):
             name = Path(row.get(face + "_original") or "").name
             expected = row.get(face + "_input_sha256")
             if name in names and (not expected or files.get(name) != expected):
+                return False
+            if (name in names and row.get(face + "_file") and not row.get(face + "_backing")
+                    and row.get("capture_source") != "photo" and not protection.held(row)
+                    and _full_frame(root / name, file_stamp(root / name))):
                 return False
         numbers = {int(PAGE.fullmatch(name)[1]) for name in names}
         related = {n for n in files if n in RECEIPTS or
@@ -995,7 +1011,6 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
         if not names <= related:
             return False
         if any(row.get(side + "_backing") for side in ("front", "back")):
-            from card_grading import scan_backing
             for side in ("front", "back"):
                 if scan_backing.read(row, side).get("paired"):
                     original = Path(row.get(side + "_original") or "").name
@@ -1006,5 +1021,5 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
                                for n in related):
                         return False
         return all(matches(root / n, files[n]) for n in related)
-    except (CaptureError, OSError, RuntimeError, TypeError, ValueError):
+    except (CaptureError, OSError, RuntimeError, TypeError, ValueError, Image.DecompressionBombError):
         return False

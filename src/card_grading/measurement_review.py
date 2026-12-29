@@ -253,7 +253,7 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") ->
         expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
     # Reviews saved before per-corner backing was recorded have these
     # columns implicitly empty. A new nonempty observation still invalidates them.
-    defaults = {scan_backing.COLUMN: "", scan_backing.EXTRA: "", scan_backing.CONFLICT: ""}
+    defaults = {scan_backing.COLUMN: "", scan_backing.EXTRA: "", scan_backing.CONFLICT: "", scan_backing.ASSESSMENT: ""}
     expected = {cid: defaults | values for cid, values in expected.items()}
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
             or _signature(library, group) != change["signature"]):

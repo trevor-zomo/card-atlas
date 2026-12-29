@@ -6,7 +6,9 @@ a reading but can never increase the support measured on the incoming page.
 
 from __future__ import annotations
 
+import hashlib
 import json
+from functools import lru_cache
 
 import numpy as np
 from PIL import Image
@@ -19,6 +21,48 @@ SITES = frozenset(f"{side} {corner}" for side in ("front", "back") for corner in
 COLUMN = "backing_sites"
 EXTRA = "backing_review"
 CONFLICT = "backing_conflicts"
+ASSESSMENT = "backing_assessment_sha256"
+_READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", "centering_top_bottom",
+             "centering_worst", "feed_edge_ceilings", *condition.CONDITION_COLUMNS)
+
+
+@lru_cache(maxsize=8192)
+def _checksum(parts: tuple[str, ...]) -> str:
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _fields(row: dict, names) -> tuple[str, ...]:
+    return tuple(str(row.get(name) or "") for name in names)
+
+
+def page_checksum(row: dict, side: str) -> str:
+    """Bind the measured clearance to the incoming page. It follows the page through a side swap."""
+    return _checksum(_fields(row, ("load_id", "source_digest", side + "_original", side + "_input_sha256",
+                                  side + "_backing")))
+
+
+def intact_reading(row: dict, side: str) -> bool:
+    stored = row.get(side + "_backing_sha256")
+    if not row.get(side + "_backing"):
+        return not stored
+    return stored == page_checksum(row, side) if stored or row.get("source_digest") else True
+
+
+def assessment_key(row: dict, columns: dict) -> str:
+    """Associate one participant in a linked result with the exact measurements it shares."""
+    source = _fields(row, ("card_id", "load_id", "dpi", "front_input_sha256", "back_input_sha256",
+                           "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256"))
+    return _checksum(source + _fields(columns, _READINGS))
+
+
+def bind_assessment(sources: list[dict], columns: dict) -> None:
+    if columns.get(COLUMN) and any(row.get("source_digest") for row in sources):
+        columns[ASSESSMENT] = "|".join(sorted(assessment_key(row, columns) for row in sources))
+
+
+def _assessment_present(row: dict) -> bool:
+    return bool(row.get(ASSESSMENT) or row.get("source_digest") and
+                (row.get("front_backing") or row.get("back_backing")) and any(row.get(k) for k in _READINGS))
 
 
 def window(size: tuple[int, int]) -> int | None:
@@ -121,6 +165,8 @@ def read(row: dict, side: str) -> dict:
 def issue(row: dict) -> str:
     """Reject incompatible scale or a damaged reading before any millimetre measurement."""
     for side in ("front", "back"):
+        if not intact_reading(row, side):
+            return "record"
         data = read(row, side)
         if not data:
             continue
@@ -129,6 +175,10 @@ def issue(row: dict) -> str:
         if (data.get("issue") == "dpi" or type(data.get("dpi")) is not int
                 or str(data["dpi"]) != str(row.get("dpi"))):
             return "dpi"
+    if _assessment_present(row) and row.get(COLUMN) not in ("missing", "alignment", "pair"):
+        keys = str(row.get(ASSESSMENT) or "").split("|")
+        if assessment_key(row, row) not in keys:
+            return "record"
     return ""
 
 
@@ -137,7 +187,7 @@ def unverified(row: dict) -> bool:
     if row.get(COLUMN) in ("missing", "unverified", "pair", "alignment"):
         return True
     if not row.get("front_backing") and not row.get("back_backing"):
-        return False
+        return bool(row.get(ASSESSMENT) or row.get("front_backing_sha256") or row.get("back_backing_sha256"))
     return bool(issue(row) or any(data and (data.get("paired") is not True or data.get("issue"))
                                   for data in (read(row, "front"), read(row, "back"))))
 
@@ -221,7 +271,7 @@ def coverage(rows: list[dict], images: list[tuple], observations: tuple) -> dict
 
 def advice(row: dict) -> tuple[str, str] | None:
     sites = row.get(COLUMN)
-    if not sites and not row.get("front_backing") and not row.get("back_backing"):
+    if not sites and not row.get("front_backing") and not row.get("back_backing") and not unverified(row):
         return None
     if sites == "pair":
         return "verify", "Check both faces of the original and all linked captures before grading."
