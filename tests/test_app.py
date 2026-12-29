@@ -1841,7 +1841,7 @@ def test_protected_card_import_and_review_controls(js_runtime, server, tmp_path)
     assert result["auto"] == "Automatically identify and price cards" and result["graderIgnored"]
     assert result["regularAuto"] == "Automatically identify and grade cards"
     assert result["posts"] == [{"url": route, "protected": True, "second": False}
-                               for route in ("/api/upload", "/api/import")]
+                               for route in ("/api/upload/v1", "/api/import/v1")]
 
 
 def test_prepared_rescan_applies_to_one_box_source_and_capture(js_runtime, server, tmp_path):
@@ -2047,6 +2047,71 @@ def _encode_card(color):
     buf = io.BytesIO()
     make_card(color).save(buf, "JPEG", quality=92, dpi=(300, 300))
     return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+@pytest.mark.parametrize("route", ["/api/import/v1", "/api/upload/v1", "/api/upload/scans/v1"])
+def test_protected_routes_require_a_bound_library_and_an_explicit_declaration(server, library, route, tmp_path):
+    info = call(server + "/api/ping")[1]
+    assert info["protected_cards"] is True and info["protected_routes_v1"] is True
+    headers = {"X-Card-Library": info["library_key"]}
+    payload = {"protected": True, "batch": "covered"}
+    if route == "/api/import/v1":
+        folder = tmp_path / "protected"
+        folder.mkdir()
+        for side in (1, 2):
+            make_card((40, 70, 90 + side)).save(folder / f"page_{side:04d}.tif", dpi=(300, 300))
+        payload["folder"] = str(folder)
+    else:
+        payload["cards"] = [{"front": _encode_card((40, 70, 91)), "back": _encode_card((40, 70, 92))}]
+        if route == "/api/upload/scans/v1":
+            payload.update(scan_pairing="named", upload_id="protected-scans")
+    assert call(server + route, payload)[0] == 409
+    assert call(server + route, payload | {"library_key": "other"}, headers)[0] == 409
+    for wrong in (False, None, "true", 1, []):
+        assert call(server + route, payload | {"protected": wrong}, headers)[0] == 400
+    assert call(server + route, {k: v for k, v in payload.items() if k != "protected"}, headers)[0] == 400
+    assert len(app.read_catalogue(library)[1]) == 3
+    assert call(server + route, payload, headers)[0] == 200
+    assert wait_for_job(server, "scan")["state"] == "done"
+    row, = [r for r in app.read_catalogue(library)[1] if r["batch"] == "covered"]
+    assert row["protection"] == "manual" and not row["condition_grade"] and not row["ai_grade"]
+    assert all((library / row[side + "_original"]).is_file() for side in ("front", "back"))
+
+
+@pytest.mark.parametrize("action", ["retry", "delete"])
+def test_saved_actions_pin_the_revision_and_retain_both_original_pages(server, library, action):
+    info = call(server + "/api/ping")[1]
+    assert info["saved_scan_routes_v1"] is True and info["protected_retries"] is True
+    headers = {"X-Card-Library": info["library_key"]}
+    folder = library / capture.FAILED_SCANS_DIR / "replay-20261119-120000"
+    folder.mkdir(parents=True)
+    for i in (1, 2):
+        make_card((100, 45, i + 80)).save(folder / f"page_{i:04d}.tif", dpi=(300, 300))
+    capture._save_failed_meta(library, folder.name, {"dpi": 300})
+    current, = call(server + "/api/failed_scans")[1]
+    payload = {"name": folder.name, "revision": current["revision"]}
+    if action == "retry":
+        payload["protected"] = True
+    pages = {p.name: p.read_bytes() for p in folder.glob("*.tif")}
+    route = server + f"/api/failed_scans/{action}/v1"
+    assert call(route, payload)[0] == 409
+    assert call(route, payload | {"library_key": "other"}, headers)[0] == 409
+    assert call(route, {"name": folder.name}, headers)[0] == 409
+    for invalid in ("", None, "7", [current["revision"]], "d" * 64):
+        assert call(route, payload | {"revision": invalid}, headers)[0] == 409
+    assert {p.name: p.read_bytes() for p in folder.glob("*.tif")} == pages
+    assert call(route, payload, headers)[0] == 200
+    if action == "retry":
+        assert wait_for_job(server, "scan")["state"] == "done"
+        row, = [r for r in app.read_catalogue(library)[1] if r["batch"] == "replay"]
+        assert row["protection"] == "manual" and not row["condition_grade"] and not row["ai_grade"]
+        archived = [library / row[side + "_original"] for side in ("front", "back")]
+    else:
+        aside, = (library / "originals/set-aside").iterdir()
+        archived = list((aside / "pages").glob("*.tif"))
+    assert {p.name: p.read_bytes() for p in archived} == pages
+    assert not folder.exists()
+    assert call(route, payload, headers)[0] == 404
 
 
 def test_remote_scan_sizes_require_valid_calibration_and_untouched_faces(server, library):

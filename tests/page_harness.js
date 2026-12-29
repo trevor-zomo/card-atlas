@@ -96,6 +96,7 @@ let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
   : pathname === "/api/ping" ? {ok:true, app:"card-grading", scanner:state.scanner, library_key:state.home?.source?.key,
     library:state.library, protected_cards:true, protected_retries:true, ff680w_pilot:true,
+    protected_routes_v1:true, saved_scan_routes_v1:true,
     targeted_rescans:true, guided_rescans:true, feeder_confirmation:true, feeder_routes_v1:true, feeder_receipts:true, reviewed_rescans:true}
   : pathname === "/api/capture/check" ? {items:[]}
   : pathname === "/api/jobs" ? { ...state.jobs, queue: state.queue }
@@ -353,20 +354,21 @@ async function verifyFeeder(html) {
       if (inspectionDelay) await inspectionDelay;
       return reply(inspectionReply);
     }
-    if (url === "/api/failed_scans/restore" || url === "/api/failed_scans/delete") {
+    if (url === "/api/failed_scans/restore" || url === "/api/failed_scans/delete/v1") {
       assert.equal(options.redirect, "error");
       assert.equal(options.headers["X-Card-Library"], state.home.source.key);
       const body = JSON.parse(options.body);
       imports.push({url, body});
       return url.endsWith("/restore") ? reply({restored:"kept"}) : reply({deleted:body.name});
     }
-    if (["/api/upload","/api/import","/api/capture/check","/api/failed_scans/retry"].includes(url)) {
+    if (["/api/upload/v1","/api/import/v1","/api/capture/check","/api/failed_scans/retry/v1"].includes(url)) {
       assert.equal(options.redirect, "error");
+      assert.equal(options.headers["X-Card-Library"], state.home.source.key);
       const body = JSON.parse(options.body);
       imports.push({url, body});
       if (url === "/api/capture/check") return reply({items:[]});
       if (failure === "lost import") throw new TypeError(failure);
-      if (url === "/api/upload") return reply({already_added:true, upload_id:body.upload_id});
+      if (url === "/api/upload/v1") return reply({already_added:true, upload_id:body.upload_id});
       return reply(state.jobs.scan = lane(800 + imports.length, "import"));
     }
     attempts.push(url);
@@ -1058,7 +1060,14 @@ async function verifyFeeder(html) {
   assert.ok($("protected-input").checked && !$("protection-conflict").hidden && !imports.length);
   change("second", false);
   failure = "lost import";
+  for (const flag of [false, undefined, "true"]) {
+    ping = {protected_routes_v1:flag};
+    await $("import").onclick();
+    assert.ok($("protected-input").checked && !imports.length);
+  }
+  ping = {};
   await $("import").onclick();
+  assert.equal(imports.at(-1).url, "/api/import/v1");
   assert.ok($("protected-input").checked && imports.at(-1).body.protected);
   run('chooseSource("feeder")');
   await expectNoPass(open);
@@ -1069,7 +1078,7 @@ async function verifyFeeder(html) {
   change("photo-second", false);
   await $("upload").onclick();
   const lost = imports.at(-1);
-  assert.equal(lost.url, "/api/upload");
+  assert.equal(lost.url, "/api/upload/v1");
   assert.ok(lost.body.protected && !lost.body.second_look);
   run('chooseSource("folder")');
   assert.ok($("protected-input").checked);
@@ -1096,9 +1105,12 @@ async function verifyFeeder(html) {
   assert.ok(!$("protected-input").checked && !$("folder").value);
   assert.ok(reads.includes("/api/jobs") && reads.includes("/api/ping"));
   const protectedCount = imports.length;
-  // Saved scans are a file import, even on servers without the new pilot.
+  // A stale server may permanently discard files on the old path or import different pages.
   run('state.failed_scans = [{name:"saved", batch:"oldbox", pages:2}]; renderFailedScans()');
   const row = index => $("failedlist").children[index];
+  assert.doesNotMatch(words(row(0)), /Retry import|Set aside|Discard/);
+  assert.match(words(row(0)), /Update CardAtlas/);
+  run('state.failed_scans[0].revision = "1".repeat(64); renderFailedScans()');
   const retry = index => row(index).children[1].onclick();
   const savedChoice = (index, protectedImages) =>
     row(index).children[0].children[2].children[protectedImages ? 1 : 0].children[0];
@@ -1113,11 +1125,32 @@ async function verifyFeeder(html) {
   assert.ok(!savedChoice(0, false).checked && !savedChoice(0, true).checked);
   chooseSaved(0, false);
   await expectNoPass(() => retry(0));
-  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry",
-    body:{name:"saved", batch:"oldbox", check_before_add:true}});
-  finish();
+  assert.equal(imports.length, protectedCount);
   legacy = false;
-  run('state.failed_scans.push({name:"different", batch:"other", pages:2}, {name:"already", batch:"other", pages:4, protected:true}); renderFailedScans()');
+  const setAside = async () => {
+    const btn = row(0).children[2];
+    await btn.onclick({currentTarget:btn});
+    assert.equal(btn.dataset.confirm, "1");
+    let repeats = 0;
+    for (const key of ["Enter", " "]) btn.onkeydown({key, repeat:true, preventDefault:() => {repeats++;}});
+    assert.equal(repeats, 2);
+    await btn.onclick({currentTarget:btn});
+    assert.equal(btn.textContent, "Set aside");
+    assert.notEqual(btn.dataset.confirm, "1");
+  };
+  for (const flag of [false, undefined, "true"]) {
+    ping = {saved_scan_routes_v1:flag};
+    await expectNoPass(() => retry(0));
+    await expectNoPass(setAside);
+    assert.equal(imports.length, protectedCount);
+  }
+  ping = {};
+  await expectNoPass(() => retry(0));
+  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry/v1",
+    body:{name:"saved", batch:"oldbox", revision:"1".repeat(64), check_before_add:true}});
+  finish();
+  run('state.failed_scans.push({name:"different", batch:"other", pages:2, revision:"2".repeat(64)},' +
+    ' {name:"already", batch:"other", pages:4, protected:true, revision:"3".repeat(64)}); renderFailedScans()');
   assert.ok(!savedChoice(0, false).checked, "An accepted retry consumes the loose choice");
   chooseSaved(0, true);
   run("renderFailedScans()");
@@ -1142,8 +1175,8 @@ async function verifyFeeder(html) {
   failure = "lost import";
   await expectNoPass(() => Promise.all([retry(0), retry(0)]));
   assert.equal(imports.length, beforeProtectedRetry + 1);
-  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry",
-    body:{name:"saved", batch:"oldbox", check_before_add:true, protected:true}});
+  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry/v1",
+    body:{name:"saved", batch:"oldbox", revision:"1".repeat(64), check_before_add:true, protected:true}});
   failure = "";
   run("renderFailedScans()");
   assert.ok(savedChoice(0, true).checked);
@@ -1174,7 +1207,7 @@ async function verifyFeeder(html) {
   assert.match(history(), /1 saved load · 0 pages · 1 unassigned fragment\. Transfer interrupted/);
   assert.doesNotMatch(words(row(0)) + history(), /Retry import|Retry saved pages|Discard|Set aside/);
   run(`state.failed_scans.push({name:"saved", batch:"oldbox", pages:2, incomplete:1, unassigned:2},
-    {name:"complete", pages:2, incomplete:0, unassigned:0}); renderFailedScans()`);
+    {name:"complete", pages:2, revision:"4".repeat(64), incomplete:0, unassigned:0}); renderFailedScans()`);
   assert.match(words(row(1)), /2 pages \(1 incomplete\) · 2 unassigned fragments/);
   assert.match(words(row(1)), /Keep the files together/);
   assert.doesNotMatch(words(row(1)), /Retry import|Discard|Set aside/);
@@ -1187,7 +1220,7 @@ async function verifyFeeder(html) {
   assert.equal(staleDiscard.dataset.confirm, "1");
   assert.equal(imports.length, beforeFragments, "A stale retry cannot import an incomplete load");
   run(`state.failed_scans = [{name:"saved", batch:"oldbox", pages:2, missing:1},
-    {name:"stopped", pages:3}]; renderFailedScans()`);
+    {name:"stopped", pages:3, revision:"5".repeat(64)}]; renderFailedScans()`);
   assert.match(words(row(0)), /2 pages · 1 missing page/);
   assert.doesNotMatch(words(row(0)), /Retry import/);
   assert.match(words(row(1)), /Retry import/);
@@ -1218,14 +1251,25 @@ async function verifyFeeder(html) {
   await expectNoPass(() => retry(0));
   assert.equal(imports.at(-1).body.revision, "b".repeat(64));
   finish();
+  delayPing = new Promise(done => { releasePing = done; });
+  const pendingMove = setAside();
+  await Promise.resolve();
+  run('state.failed_scans[0].revision = "c".repeat(64); renderFailedScans()');
+  releasePing();
+  await pendingMove;
+  delayPing = null;
+  assert.equal(imports.length, beforeFragments + 1, "A changed load cannot be moved after the confirmation");
+  await expectNoPass(setAside);
+  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/delete/v1", body:{name:"same", revision:"c".repeat(64)}});
   const withoutConsent = imports.length;
   for (const malformed of ["false", null, 0, 1, "true"]) {
-    run('state.failed_scans = [{name:"marked", pages:2, protected:' + JSON.stringify(malformed) + '}]; renderFailedScans()');
+    run('state.failed_scans = [{name:"marked", pages:2, revision:"a".repeat(64), protected:' + JSON.stringify(malformed) + '}]; renderFailedScans()');
     chooseSaved(0, false);
     await expectNoPass(() => retry(0));
     assert.equal(imports.length, withoutConsent);
   }
-  run('state.failed_scans = [{name:"conflict", pages:2}, {name:"conflict", pages:2, protected:true}]; renderFailedScans()');
+  run('state.failed_scans = [{name:"conflict", pages:2, revision:"5".repeat(64)},' +
+    '{name:"conflict", pages:2, revision:"6".repeat(64), protected:true}]; renderFailedScans()');
   chooseSaved(0, false);
   await expectNoPass(() => retry(0));
   await expectNoPass(() => retry(1));
@@ -1321,7 +1365,7 @@ async function verifyFeeder(html) {
     const prior = uploads;
     page.fetch = async (url, options) => {
       if (url === "/api/capture/check" && fault === "changed") run("holdLibrary()");
-      if (url !== "/api/upload") return captureFetch(url, options);
+      if (url !== "/api/upload/v1") return captureFetch(url, options);
       uploads++;
       const data = {already_added:true, upload_id:JSON.parse(options.body).upload_id};
       if (fault === "auth") return reply({error:"Sign in"}, 401);
@@ -2897,7 +2941,7 @@ function checkGuideTitles(run) {
     page.document.querySelector = selector => selector === "main" ? getElementById("main") : null;
     const ordinary = page.fetch;
     page.fetch = async (url, options) => {
-      if (!["/api/import", "/api/upload"].includes(url)) return ordinary(url, options);
+      if (!["/api/import/v1", "/api/upload/v1"].includes(url)) return ordinary(url, options);
       const body = JSON.parse(options.body);
       result.posts.push({url, protected: body.protected, second: body.second_look});
       return {ok: true, json: async () => ({already_added: true, upload_id: body.upload_id})};

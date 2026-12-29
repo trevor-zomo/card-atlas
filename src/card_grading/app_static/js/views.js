@@ -74,9 +74,10 @@ function renderSummary(kept) {
 // ---- Scan tab lists ----
 // An incomplete numbered page is already in the page total. An unassigned
 // fragment may be the only data saved and must never count as another page.
+const hasSavedRevision = scan => typeof scan.revision === "string" && /^[0-9a-f]{64}$/.test(scan.revision);
 const interruptedTransfer = scan => !scan.pages || scan.incomplete > 0 || scan.unassigned > 0 || scan.missing > 0 ||
-  (scan.review_required !== undefined && scan.review_required !== false) ||
-  (scan.revision !== undefined && !/^[0-9a-f]{64}$/.test(scan.revision));
+  (scan.review_required !== undefined && scan.review_required !== false);
+const savedNeedsReview = scan => interruptedTransfer(scan) || !hasSavedRevision(scan);
 function savedScanCounts({pages, incomplete, unassigned, missing}) {
   const count = pages + (pages === 1 ? " page" : " pages");
   return count + (incomplete ? " (" + incomplete + " incomplete)" : "") +
@@ -104,16 +105,24 @@ function savedPaperChoice(item, key, index) {
 const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
   item.batch, item.dpi, typeof item.protected, item.protected, item.revision, item.review_load_id,
   item.incomplete, item.unassigned, item.missing, item.review_required]);
-const savedLoadAvailable = key => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
+const savedLoadAvailable = (item, key) => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
   !positionCheck?.pending && !positionCheck?.dialog &&
-  state.failed_scans?.some(scan => savedLoadKey(scan) === key && !interruptedTransfer(scan));
+  savedLoadKey(item) === key && state.failed_scans?.filter(scan => scan.name === item.name).length === 1 &&
+  state.failed_scans.some(scan => savedLoadKey(scan) === key && !savedNeedsReview(scan));
+async function checkSavedSelection(item, key, throughPlastic = false) {
+  const info = await captureCapabilities();
+  if (info.saved_scan_routes_v1 !== true)
+    throw new Error("Update CardAtlas on the library computer and refresh Saved scans. Keep the original pages together.");
+  if (throughPlastic && (info.protected_cards !== true || info.protected_retries !== true))
+    throw new Error("Update CardAtlas on the library computer to protect saved scans. These pages haven’t been imported.");
+  if (!savedLoadAvailable(item, key))
+    throw new Error("The saved load changed. Check its pages before continuing.");
+}
 const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
   ...(action === "recover" && window.AbortSignal?.timeout && {signal:AbortSignal.timeout(30000)}),
   headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 async function retrySavedScan(item, key) {
-  const available = () => savedLoadAvailable(key) && savedLoadKey(item) === key &&
-    state.failed_scans.filter(scan => scan.name === item.name).length === 1;
-  if (submitting || !available()) return;
+  if (submitting || !savedLoadAvailable(item, key)) return;
   if (item.protected !== undefined && typeof item.protected !== "boolean")
     return toast("Check the protection setting on the library computer before importing these files.");
   const batch = item.batch || $("batch").value;
@@ -125,9 +134,8 @@ async function retrySavedScan(item, key) {
   submitting = true;
   gate();
   try {
-    if (throughPlastic && (await checkCaptureSupport(body)).protected_retries !== true)
-      throw new Error("Update CardAtlas on the library computer to protect saved scans. These pages haven’t been imported.");
-    if (!available() || batch !== (item.batch || $("batch").value) ||
+    await checkSavedSelection(item, key, throughPlastic);
+    if (!savedLoadAvailable(item, key) || batch !== (item.batch || $("batch").value) ||
         throughPlastic !== (item.protected === true || protectedRetries.has(key)))
       throw new Error("The saved load changed. Check its pages and protection setting.");
     if (!throughPlastic) {
@@ -135,9 +143,26 @@ async function retrySavedScan(item, key) {
       looseRetries.delete(key);
       renderFailedScans();
     }
-    trackJob(await savedLoadAction("retry", body));
+    trackJob(await savedLoadAction("retry/v1", body));
   } catch (error) {
     toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : error.message);
+  } finally {
+    submitting = false;
+    gate();
+  }
+}
+async function setAsideSavedScan(item, key) {
+  submitting = true;
+  gate();
+  try {
+    await checkSavedSelection(item, key);
+    if (!savedLoadAvailable(item, key)) return;
+    const result = await savedLoadAction("delete/v1", {name:item.name, revision:item.revision});
+    if (result?.deleted !== item.name) throw new Error("Check the saved pages. The selected load wasn’t confirmed.");
+    toast("Saved pages moved to originals");
+    await refresh();
+  } catch (error) {
+    toast(error instanceof TypeError ? "Couldn’t confirm the move. Check Saved scans and retained pages." : error.message);
   } finally {
     submitting = false;
     gate();
@@ -283,15 +308,17 @@ function renderFailedScans() {
   for (const choices of [protectedRetries, looseRetries])
     for (const key of choices) if (!keys.has(key)) choices.delete(key);
   $("failedscans").hidden = !items.length;
-  $("failed-import-help").hidden = items.every(interruptedTransfer);
+  $("failed-import-help").hidden = items.every(savedNeedsReview);
   $("failedcount").textContent = items.length === 1 ? "1 saved load" : `${items.length} saved loads`;
   $("failedlist").replaceChildren(...items.map((item, index) => {
-    const key = savedLoadKey(item), interrupted = interruptedTransfer(item);
+    const key = savedLoadKey(item), interrupted = savedNeedsReview(item);
     const checked = positionCheck?.key === key && positionCheck;
     const addition = canCheckPositions(item) && pilotAdditions.get(pilotLoadKey(item));
-    const remove = item.revision ? "Set aside" : "Discard";
+    const missingReceipt = !interruptedTransfer(item) && !hasSavedRevision(item);
+    let moveTimer;
     const protection = interrupted ? h("p", {className:"transfer-note"},
-      h("strong", {}, item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
+      h("strong", {}, missingReceipt ? "Update CardAtlas and refresh Saved scans. " :
+        item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
       "Keep the files together for review. This load can’t be imported as saved.") :
       item.protected === true ? h("small", {}, "Protected · Automatic grading paused") :
       savedPaperChoice(item, key, index);
@@ -305,22 +332,24 @@ function renderFailedScans() {
         onclick:() => checkPositions(item, key)}, checked ? checked.pending === "inspect" ? "Checking files…" : "Check again" : "Check positions"),
       checked && !addition?.published && positionSummary(checked),
       !interrupted && h("button", { className: "small primary", disabled:!!positionCheck?.pending, onclick: () => retrySavedScan(item, key) }, "Retry import"),
-      !interrupted && h("button", { className: "small danger", disabled:!!positionCheck?.pending, onclick: event => {
-        if (submitting || !savedLoadAvailable(key)) return;
-        const btn = event.currentTarget;
-        if (btn.dataset.confirm !== "1") {
-          btn.dataset.confirm = "1";
-          btn.textContent = item.revision ? "Confirm move to originals" : "Confirm discard";
-          setTimeout(() => { btn.dataset.confirm = ""; btn.textContent = remove; }, 4000);
-          return;
+      !interrupted && h("button", { className: "small danger", disabled:!!positionCheck?.pending,
+        onkeydown:event => {
+          if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+        }, onclick: event => {
+          if (submitting || !savedLoadAvailable(item, key)) return;
+          const btn = event.currentTarget;
+          const reset = () => { btn.dataset.confirm = ""; btn.textContent = "Set aside"; };
+          if (btn.dataset.confirm !== "1") {
+            btn.dataset.confirm = "1";
+            btn.textContent = "Confirm move to originals";
+            moveTimer = setTimeout(reset, 4000);
+            return;
+          }
+          clearTimeout(moveTimer);
+          reset();
+          return setAsideSavedScan(item, key);
         }
-        btn.dataset.confirm = "";
-        return savedLoadAction("delete", {name:item.name, revision:item.revision}).then(result => {
-          if (result?.deleted !== item.name) throw new Error("Check the saved pages. The selected load wasn’t confirmed.");
-          toast(item.revision ? "Saved pages moved to originals" : "Saved scan discarded");
-          return refresh();
-        }).catch(e => toast(e.message));
-      } }, remove));
+      }, "Set aside"));
   }));
 }
 

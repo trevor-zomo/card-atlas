@@ -709,7 +709,7 @@ public final class AppStore: ObservableObject {
         lastRefreshAt = Date()
         do {
             let fetched = try await client.fetchState()
-            guard generation == refreshGeneration else { return }
+            guard generation == refreshGeneration, !Task.isCancelled else { return }
             await visionEngine.selectSource(scanSource(for: fetched))
             guard generation == refreshGeneration else { return }
             snapshotGeneration += 1
@@ -743,7 +743,9 @@ public final class AppStore: ObservableObject {
             uploadNote = failedCapturesNote
             uploadWaitingCaptures()
         } catch {
-            guard generation == refreshGeneration else { return }
+            // A new job can cancel a poll while it waits for the full snapshot.
+            // Canceling that read says nothing about the library's reachability.
+            guard generation == refreshGeneration, !Task.isCancelled else { return }
             let msg = error.localizedDescription
             connectionStatus = .offline(msg)
             noteInterruptedFeeder()

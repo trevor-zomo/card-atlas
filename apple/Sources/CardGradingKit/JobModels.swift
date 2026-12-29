@@ -108,6 +108,8 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var authRequired: Bool
     public var protectedCards = false
     public var protectedRetries = false
+    public var protectedRoutesV1 = false
+    public var savedScanRoutesV1 = false
     public var deviceReviewV1 = false
     public var rescanPositionsV1 = false
     public var targetedRescans = false
@@ -125,6 +127,8 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case authRequired = "auth_required"
         case protectedCards = "protected_cards"
         case protectedRetries = "protected_retries"
+        case protectedRoutesV1 = "protected_routes_v1"
+        case savedScanRoutesV1 = "saved_scan_routes_v1"
         case deviceReviewV1 = "device_review_v1"
         case rescanPositionsV1 = "rescan_positions_v1"
         case targetedRescans = "targeted_rescans"
@@ -169,6 +173,8 @@ public struct PingInfo: Codable, Sendable, Equatable {
         deviceReviewV1 = (try? c.decode(Bool.self, forKey: .deviceReviewV1)) ?? false
         rescanPositionsV1 = (try? c.decode(Bool.self, forKey: .rescanPositionsV1)) ?? false
         protectedRetries = (try? c.decode(Bool.self, forKey: .protectedRetries)) ?? false
+        protectedRoutesV1 = (try? c.decode(Bool.self, forKey: .protectedRoutesV1)) ?? false
+        savedScanRoutesV1 = (try? c.decode(Bool.self, forKey: .savedScanRoutesV1)) ?? false
         targetedRescans = (try? c.decode(Bool.self, forKey: .targetedRescans)) ?? false
         reviewedRescans = (try? c.decode(Bool.self, forKey: .reviewedRescans)) ?? false
         guidedRescans = (try? c.decode(Bool.self, forKey: .guidedRescans)) ?? false
@@ -700,9 +706,17 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
             && (pages > 0 || (unassigned ?? 0) > 0 || missing != nil || reviewRequired == true)
     }
 
-    public var canProcessFiles: Bool {
+    static func validSelection(name: String, revision: String?) -> Bool {
+        validSavedName(name) && validSavedKey(revision, length: 64)
+    }
+
+    private var completeTransfer: Bool {
         validInventory && pages > 0 && (incomplete ?? 0) == 0 && (unassigned ?? 0) == 0
             && missing == nil && reviewRequired != true && reviewLoadID == nil
+    }
+
+    public var canProcessFiles: Bool {
+        completeTransfer && Self.validSelection(name: name, revision: revision)
     }
 
     public var canCheckPositions: Bool {
@@ -748,6 +762,9 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
 
     public var transferWarning: String? {
         guard !canProcessFiles else { return nil }
+        if completeTransfer {
+            return "Update CardAtlas on the library computer and refresh Saved scans before processing or setting aside these files."
+        }
         if reviewRequired == true {
             return "Check the saved pages and receipt. Keep the original files together. Don’t feed these cards again."
         }

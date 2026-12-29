@@ -346,7 +346,7 @@ async function checkCaptureSupport(body, feeder = false, privateDriver = false) 
   if (feeder && body.second_look && info.reviewed_rescans !== true)
     throw new Error("Update CardAtlas on the library computer to recheck the original cards before a feeder rescan.");
   if ((body.pilot_cards || privateDriver) && info.ff680w_pilot !== true) throw new Error(driverHelp);
-  if (body.protected && info.protected_cards !== true)
+  if (body.protected && (info.protected_cards !== true || info.protected_routes_v1 !== true))
     throw new Error("Update the library server to import protected cards. Your selection is still here.");
   if ((body.rescan_target && info.targeted_rescans !== true) || (body.rescan_step && info.guided_rescans !== true))
     throw new Error("Update the library server to use a prepared rescan.");
@@ -896,7 +896,7 @@ async function uploadPhotos(batch) {
   }
   if (body.upload_id !== uploadKey?.id) return null;
   check();
-  return sendImport("/api/upload", body);
+  return sendImport(throughPlastic ? "/api/upload/v1" : "/api/upload", body);
 }
 
 function finishPhotos(job) {
@@ -964,7 +964,7 @@ async function addCards(source) {
       await checkCaptureSupport(options);
       check();
       if (folder !== $("folder").value.trim()) throw new Error("Check the selected folder before importing.");
-      job = await sendImport("/api/import", options);
+      job = await sendImport(throughPlastic ? "/api/import/v1" : "/api/import", options);
       clearLoose("folder");
       // A job receipt is not an import success. The folder remains selected
       // on failure, on a stopped quality check, and when importing it again.

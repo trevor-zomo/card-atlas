@@ -69,6 +69,10 @@ if TYPE_CHECKING:
 _FEEDER_POSTS = {path + "/v1": path for path in (
     "/api/scan", "/api/scan/ff680w", "/api/calibration", "/api/calibration/inspect",
 )}
+# A stale server can ignore a protected declaration or permanently delete a load
+# on the legacy discard path. A preflight alone cannot cover a server restart.
+_PROTECTED_POSTS = {"/api/upload/v1", "/api/upload/scans/v1", "/api/import/v1"}
+_SAVED_POSTS = {"/api/failed_scans/retry/v1", "/api/failed_scans/delete/v1"}
 
 
 def _accepts_gzip(header: str) -> bool:
@@ -406,8 +410,9 @@ def make_handler(app: CardApp, check_host: bool = True,
 
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
-                path = urllib.parse.urlsplit(self.path).path
-                path = _FEEDER_POSTS.get(path, path)
+                route = urllib.parse.urlsplit(self.path).path
+                file_action = route in _PROTECTED_POSTS or route in _SAVED_POSTS
+                path = route.removesuffix("/v1") if file_action else _FEEDER_POSTS.get(route, route)
                 stopping = app.running("scan") if path == "/api/cancel" else None
                 images = ("/api/upload", "/api/upload/scans", "/api/capture/check",
                           "/api/repairs/preview", "/api/repairs/apply")
@@ -425,6 +430,14 @@ def make_handler(app: CardApp, check_host: bool = True,
                 # An upload can take long enough for a library to be restored
                 # or replaced between the header check and the first write.
                 expected = self.headers.get("X-Card-Library")
+                if file_action and not expected:
+                    raise ApiError("Reconnect to the original library before continuing.", HTTPStatus.CONFLICT)
+                if route in _PROTECTED_POSTS and body.get("protected") is not True:
+                    raise ApiError("Confirm that these are protected images before importing.")
+                if route in _SAVED_POSTS:
+                    revision = body.get("revision")
+                    if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+                        raise ApiError("Refresh and check the current saved pages first.", HTTPStatus.CONFLICT)
                 if path in ("/api/failed_scans/compare", "/api/failed_scans/recover") and not expected:
                     raise ApiError("Reconnect to this library to review saved positions.", HTTPStatus.CONFLICT)
                 if expected is not None and path in ("/api/scan", "/api/scan/ff680w", "/api/calibration",

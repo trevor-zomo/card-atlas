@@ -98,6 +98,8 @@ private let guardedPing = """
 {"ok":true,"app":"card-grading","scanner":true,"feeder_routes_v1":true,"feeder_confirmation":true,"ff680w_pilot":true,
  "guided_rescans":true,"targeted_rescans":true,"reviewed_rescans":true,"protected_cards":true,"library":"/data/my_cards"}
 """
+private let filePing = guardedPing.replacingOccurrences(
+    of: "{", with: #"{"protected_routes_v1":true,"saved_scan_routes_v1":true,"library_key":"A","#)
 private let scannerList = """
 {"installed":true,"scanners":[
   {"device":"epsonds:net:pretend","label":"Epson","preferred":true},
@@ -581,7 +583,7 @@ struct LanesTests {
     }
 
     @MainActor
-    private func prepareFeeder(_ store: AppStore) async throws {
+    private func prepareFeeder(_ store: AppStore, ping: String = guardedPing) async throws {
         let reviewed = #"{"scan":null,"work":null,"revision":"review-v1","feeder_revision":"guard-A"}"#
         store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: reviewed, queue: nil).utf8))
         store.state.cards[0].closerLook = "Check the top corners"
@@ -591,11 +593,11 @@ struct LanesTests {
         LaneServer.handler = { method, path, _ in
             switch (method, path) {
             case ("GET", "/api/scanners/v1"): return (200, scannerList)
-            case ("GET", "/api/ping"): return (200, guardedPing)
+            case ("GET", "/api/ping"): return (200, ping)
             case ("GET", "/api/jobs"): return (200, reviewed)
             case ("GET", "/api/failed_scans"): return (200, "[]")
-            case ("POST", "/api/scan/v1"), ("POST", "/api/scan/ff680w/v1"), ("POST", "/api/import"),
-                 ("POST", "/api/failed_scans/retry"), ("POST", "/api/upload"):
+            case ("POST", "/api/scan/v1"), ("POST", "/api/scan/ff680w/v1"), ("POST", "/api/import"), ("POST", "/api/import/v1"),
+                 ("POST", "/api/failed_scans/retry/v1"), ("POST", "/api/upload"):
                 jobs.add()
                 return (200, job(41 + jobs.value, "Test", lane: "scan", kind: "scan", state: "done"))
             case ("POST", "/api/rescans/session"): return (200, "{}")
@@ -1134,13 +1136,13 @@ struct LanesTests {
             for (field, value) in [(#""ok":true"#, #""ok":false"#), (#""ok":true"#, #""ok":"true""#),
                                    (#""ok":true"#, #""error":"failed""#), (#""app":"card-grading""#, #""app":"other""#),
                                    (#""protected_cards":true"#, #""protected_cards":1"#)] {
-                let ping = guardedPing.replacingOccurrences(of: field, with: value)
+                let ping = filePing.replacingOccurrences(of: field, with: value)
                 LaneServer.handler = { _, path, _ in path == "/api/ping" ? (200, ping) : (200, "{}") }
                 _ = try? await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))],
                     protectedCards: true, uploadId: "protected", destination: destination)
                 _ = try? await api.startImportFolder(batch: "box03", folder: "/server/scans", singleSided: true,
                     secondLook: false, protectedCards: true, destination: destination)
-                #expect(LaneServer.requests(to: "/api/upload").isEmpty && LaneServer.requests(to: "/api/import").isEmpty)
+                #expect(!LaneServer.routes.contains { $0.hasPrefix("POST ") })
             }
         }
     }
@@ -1500,10 +1502,10 @@ struct LanesTests {
             #expect(scans[2].pageSummary == "1 page (1 incomplete)")
             #expect(scans[3].pageSummary == "2 pages · 1 missing page")
             #expect(scans[4].pageSummary == "0 pages · 2 missing pages")
-            #expect(scans[7].pageSummary == "2 pages" && scans[7].transferWarning == nil)
+            #expect(scans[7].pageSummary == "2 pages" && scans[7].transferWarning?.contains("Update") == true)
             #expect(scans[7].incomplete == nil && scans[7].unassigned == nil && scans[7].missing == nil)
             #expect(scans[7].reviewRequired == nil && scans[7].revision == nil)
-            #expect(scans[7].canProcessFiles)
+            #expect(!scans[7].canProcessFiles)
             #expect(FailedScan.pageSummary(for: scans) == "13 pages (3 incomplete) · 3 missing pages · 4 unassigned fragments")
             let huge = FailedScan(name: "overflow", pages: Int.max)
             #expect(FailedScan.pageSummary(for: [huge, scans[7]]) == "Page counts unavailable")
@@ -1520,8 +1522,8 @@ struct LanesTests {
             let snapshot = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(store.state))
             #expect(snapshot.failedScans == scans)
             #expect(LaneServer.requests(to: "/api/ping").isEmpty)
-            #expect(LaneServer.requests(to: "/api/failed_scans/delete").isEmpty)
-            #expect(LaneServer.requests(to: "/api/failed_scans/retry").isEmpty)
+            #expect(LaneServer.requests(to: "/api/failed_scans/delete/v1").isEmpty)
+            #expect(LaneServer.requests(to: "/api/failed_scans/retry/v1").isEmpty)
             #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty && LaneServer.requests(to: "/api/scan/v1").isEmpty)
             #expect(LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             store.state.failedScans[3].missing = 2
@@ -1535,7 +1537,8 @@ struct LanesTests {
         try await withStore { store in
             store.connectionStatus = .online
             let payload = """
-            {"library":"/cards","failed_scans":[{"name":"one","pages":1,"review_required":false},
+            {"library":"/cards","failed_scans":[{"name":"one","pages":1,"review_required":false,
+              "revision":"\(String(repeating: "a", count: 64))"},
               {"name":"receipt","pages":2,"review_required":true},
               {"name":"mixed","pages":3,"incomplete":1,"unassigned":2,"missing":1,"review_required":true}]}
             """
@@ -1562,7 +1565,7 @@ struct LanesTests {
     @Test("A new gap expires a feeder confirmation and stale file actions without sacrificing a complete odd load")
     @MainActor func savedScanGaps() async throws {
         try await withStore { store in
-            try await prepareFeeder(store)
+            try await prepareFeeder(store, ping: filePing)
             let complete = FailedScan(name: "saved", pages: 3, batch: "box03", revision: String(repeating: "a", count: 64))
             store.state.failedScans = [complete]
             let review = try #require(store.reviewFeeder())
@@ -1575,13 +1578,13 @@ struct LanesTests {
             await store.retryFailedScan(complete)
             await store.retryFailedScan(complete, protectedCards: true)
             await store.deleteFailedScan(complete)
-            #expect(LaneServer.requests(to: "/api/failed_scans/retry").isEmpty)
-            #expect(LaneServer.requests(to: "/api/failed_scans/delete").isEmpty)
+            #expect(LaneServer.requests(to: "/api/failed_scans/retry/v1").isEmpty)
+            #expect(LaneServer.requests(to: "/api/failed_scans/delete/v1").isEmpty)
             store.state.failedScans = [complete]
             await store.startScan(confirmed: review)
             #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             await store.retryFailedScan(complete)
-            let requests = LaneServer.requests(to: "/api/failed_scans/retry")
+            let requests = LaneServer.requests(to: "/api/failed_scans/retry/v1")
             let request = try #require(requests.first)
             #expect(requests.count == 1 && request["name"] as? String == "saved")
             #expect(request["batch"] as? String == "box03" && request["check_before_add"] as? Bool == true)
@@ -1590,7 +1593,124 @@ struct LanesTests {
         }
     }
 
-    @Test("File actions require the same saved pages and distinguish retained originals from legacy deletion")
+    @Test("A server without safe file routes cannot turn Set aside into deletion or import protected images as loose")
+    @MainActor func savedScanDowngrade() async throws {
+        try await withStore { store in
+            let saved = FailedScan(name: "saved", pages: 2, batch: "box03", revision: String(repeating: "a", count: 64))
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: nil, queue: nil).utf8))
+            store.connectionStatus = .online
+            store.scanBatch = "box03"
+            let api = try #require(store.client)
+            // Both historical servers advertised version 1. The later one supported protected uploads only.
+            for flag in ["", #""protected_cards":true,"#, #""protected_cards":true,"protected_retries":true,"#] {
+                let ping = """
+                {"ok":true,"app":"card-grading","version":1,\(flag)"targeted_rescans":true,"guided_rescans":true,
+                 "library_name":"my_cards","library_key":"A","library":"/data/my_cards","host":"mock",
+                 "cards":2,"scanner":true,"auth_required":false}
+                """
+                LaneServer.forget()
+                LaneServer.handler = { _, route, _ in
+                    switch route {
+                    case "/api/state": return (200, state(jobs: nil, queue: nil))
+                    case "/api/ping": return (200, ping)
+                    case "/api/failed_scans/delete": return (200, #"{"deleted":"saved"}"#)
+                    default: return (404, "{}")
+                    }
+                }
+                store.state.failedScans = [saved]
+                for profile in [FeederProfile.standard, .ff680w] {
+                    store.feederProfile = profile
+                    await store.loadScanners(notify: false)
+                    #expect(!store.scannerNotice.isEmpty && !store.canScan && !store.ff680wPilotAvailable)
+                }
+                await store.retryFailedScan(saved)
+                await store.retryFailedScan(saved, protectedCards: true)
+                await store.deleteFailedScan(saved)
+                #expect(store.toastMessage?.contains("Update") == true)
+                _ = try? await api.startImportFolder(batch: "box03", folder: "/in", singleSided: false,
+                                                    secondLook: false, protectedCards: true)
+                for pairing: ScanPairing? in [nil, .named] {
+                    _ = try? await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))],
+                                                  protectedCards: true, uploadId: "protected", scanPairing: pairing)
+                }
+                #expect(LaneServer.routes == Array(repeating: "GET /api/ping", count: 8))
+            }
+        }
+    }
+
+    @Test("Lost replies and missing file routes never retry against a legacy server")
+    @MainActor func savedScanNoFallback() async throws {
+        try await withStore { store in
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: nil, queue: nil).utf8))
+            let api = try #require(store.client)
+            let revision = String(repeating: "b", count: 64)
+            let ready = filePing.replacingOccurrences(of: "{", with: #"{"protected_retries":true,"#)
+            let paths = ["/api/failed_scans/delete/v1", "/api/failed_scans/retry/v1", "/api/import/v1",
+                         "/api/upload/v1", "/api/upload/scans/v1"]
+            for status in [404, 307, URLError.timedOut.rawValue] {
+                LaneServer.forget()
+                LaneServer.handler = { _, path, _ in path == "/api/ping" ? (200, ready) : (status, "{}") }
+                _ = try? await api.deleteFailedScan(name: "saved", revision: revision)
+                _ = try? await api.retryFailedScan(name: "saved", batch: "box03", protectedCards: true, revision: revision)
+                _ = try? await api.startImportFolder(batch: "box03", folder: "/in", singleSided: false,
+                                                    secondLook: false, protectedCards: true)
+                for pairing: ScanPairing? in [nil, .named] {
+                    _ = try? await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))],
+                                                  protectedCards: true, uploadId: "protected", scanPairing: pairing)
+                }
+                #expect(LaneServer.routes == paths.flatMap { ["GET /api/ping", "POST " + $0] })
+                for path in paths {
+                    #expect(LaneServer.destinations(for: path) == ["A"])
+                    let body = try #require(LaneServer.requests(to: path).first)
+                    if path.contains("failed_scans") { #expect(body["revision"] as? String == revision) }
+                    if !path.contains("delete") { #expect(body["protected"] as? Bool == true) }
+                }
+            }
+        }
+    }
+
+    @Test("Set aside and retry recheck the selected load and library after the ping")
+    @MainActor func savedScanPreflight() async throws {
+        try await withStore { store in
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: nil, queue: nil).utf8))
+            store.connectionStatus = .online
+            let saved = FailedScan(name: "saved", pages: 2, batch: "box03", revision: String(repeating: "a", count: 64))
+            let api = try #require(store.client)
+            for revision in [nil, "", "short", String(repeating: "g", count: 64)] {
+                _ = try? await api.retryFailedScan(name: "saved", batch: "box03", revision: revision)
+                _ = try? await api.deleteFailedScan(name: "saved", revision: revision)
+            }
+            var marked = saved
+            marked.protectedCards = true
+            store.state.failedScans = [marked]
+            await store.retryFailedScan(marked)
+            #expect(LaneServer.routes.isEmpty)
+            for retry in [true, false] {
+                store.state.failedScans = [saved]
+                var ping = LaneServer.delayNext("/api/ping").makeAsyncIterator()
+                let action = Task {
+                    if retry { await store.retryFailedScan(saved) }
+                    else { await store.deleteFailedScan(saved) }
+                }
+                let reply = try #require(await ping.next())
+                store.state.failedScans[0].revision = String(repeating: "b", count: 64)
+                reply(200, filePing)
+                await action.value
+            }
+            store.state.failedScans = [saved]
+            for ping in [filePing.replacingOccurrences(of: "/data/my_cards", with: "/other"),
+                         filePing.replacingOccurrences(of: #""library_key":"A","#, with: ""),
+                         filePing.replacingOccurrences(of: #""ok":true"#, with: #""ok":false"#),
+                         filePing.replacingOccurrences(of: #""saved_scan_routes_v1":true"#, with: #""saved_scan_routes_v1":1"#)] {
+                LaneServer.handler = { _, _, _ in (200, ping) }
+                await store.retryFailedScan(saved)
+                await store.deleteFailedScan(saved)
+            }
+            #expect(LaneServer.routes == Array(repeating: "GET /api/ping", count: 10))
+        }
+    }
+
+    @Test("Set aside requires the same saved pages and never accepts a legacy deletion")
     @MainActor func savedScanRevisions() async throws {
         try await withStore { store in
             let revision = String(repeating: "ab12", count: 16)
@@ -1618,9 +1738,10 @@ struct LanesTests {
                 await store.deleteFailedScan(blocked)
             }
             #expect(LaneServer.tokensSeen.isEmpty)
-            let path = "/api/failed_scans/delete"
+            let path = "/api/failed_scans/delete/v1"
             LaneServer.handler = { method, route, _ in
                 switch (method, route) {
+                case ("GET", "/api/ping"): return (200, filePing.replacingOccurrences(of: "/data/my_cards", with: "/cards"))
                 case ("POST", path): return (200, #"{"deleted":"saved"}"#)
                 case ("GET", "/api/state"): return (200, #"{"library":"/cards","failed_scans":[]}"#)
                 default: return (404, "{}")
@@ -1631,12 +1752,15 @@ struct LanesTests {
             #expect(store.toastMessage == "Saved pages moved to originals")
             let legacy = FailedScan(name: "saved", pages: 1)
             store.state.failedScans = [legacy]
+            #expect(!store.canUseSavedScan(legacy) && legacy.transferWarning?.contains("refresh") == true)
             await store.deleteFailedScan(legacy)
-            #expect(store.toastMessage == "Saved scan discarded")
+            await store.retryFailedScan(legacy)
+            #expect(store.toastMessage?.contains("Update") == true)
             let requests = LaneServer.requests(to: path)
-            try #require(requests.count == 2)
-            #expect(requests[0]["revision"] as? String == revision && requests[1]["revision"] == nil)
-            #expect(requests.allSatisfy { $0["name"] as? String == "saved" })
+            try #require(requests.count == 1)
+            #expect(requests[0]["revision"] as? String == revision && requests[0]["name"] as? String == "saved")
+            #expect(LaneServer.destinations(for: path) == ["A"])
+            #expect(LaneServer.routes == ["GET /api/ping", "POST " + path, "GET /api/state"])
         }
     }
 
@@ -1830,7 +1954,7 @@ struct LanesTests {
             try #require(store.state.failedScans.count == 2)
             let selected = store.state.failedScans[0], legacy = store.state.failedScans[1]
             #expect(selected.reviewLoadID == inspectionID && store.canInspectSavedPilot(selected))
-            #expect(legacy.canProcessFiles && !legacy.canCheckPositions)
+            #expect(!legacy.canProcessFiles && !legacy.canCheckPositions)
             #expect(!store.canUseSavedScan(selected))
             await store.retryFailedScan(selected)
             await store.retryFailedScan(selected, protectedCards: true)
@@ -2656,17 +2780,17 @@ struct LanesTests {
         try await withStore { store in
             try await prepareFeeder(store)
             let saved = FailedScan(name: "saved", pages: 2, batch: "box03", revision: String(repeating: "a", count: 64))
-            let path = "/api/failed_scans/retry"
+            let path = "/api/failed_scans/retry/v1"
             store.state.failedScans = [saved]
             for value in ["false", "1", "null", #""true""#, "[]", "{}"] {
-                let ping = guardedPing.replacingOccurrences(of: "{", with: #"{"protected_retries":\#(value),"#)
+                let ping = filePing.replacingOccurrences(of: "{", with: #"{"protected_retries":\#(value),"#)
                 LaneServer.handler = { _, _, _ in (200, ping) }
                 await store.retryFailedScan(saved, protectedCards: true)
             }
-            LaneServer.handler = { _, _, _ in (200, guardedPing) }
+            LaneServer.handler = { _, _, _ in (200, filePing) }
             await store.retryFailedScan(saved, protectedCards: true)
             #expect(LaneServer.requests(to: path).isEmpty)
-            let ready = guardedPing.replacingOccurrences(of: "{", with: #"{"protected_retries":true,"library_key":"A","#)
+            let ready = filePing.replacingOccurrences(of: "{", with: #"{"protected_retries":true,"#)
             var gap = saved, held = saved, replaced = saved
             gap.missing = 1
             held.reviewRequired = true
@@ -2698,12 +2822,12 @@ struct LanesTests {
     @Test("Protected folders stay checked across failure and second looks. Imports, uploads and retries never feed")
     @MainActor func feederIndependentIntake() async throws {
         try await withStore { store in
-            try await prepareFeeder(store)
+            try await prepareFeeder(store, ping: filePing)
             let pass = try #require(store.reviewFeeder())
             store.protectedFolder = true
             #expect(store.canImportFolder && !store.canScan)
             await store.startScan(confirmed: pass)
-            var held = LaneServer.delayNext("/api/import").makeAsyncIterator()
+            var held = LaneServer.delayNext("/api/import/v1").makeAsyncIterator()
             let draft = store.folderDraft
             let failed = Task { try await store.startImportFolder("/server/folder", draft: draft, singleSided: false) }
             let reply = try #require(await held.next())
@@ -2719,20 +2843,20 @@ struct LanesTests {
                 try await store.startImportFolder(store.importFolder, draft: store.folderDraft, singleSided: false)
                 Issue.record("A protected folder was accepted for a second look")
             } catch APIError.httpError(412, _) {}
-            #expect(LaneServer.requests(to: "/api/import").count == 1)
+            #expect(LaneServer.requests(to: "/api/import/v1").count == 1)
             store.scanSecondLook = false
             try await store.startImportFolder(store.importFolder, draft: store.folderDraft, singleSided: false)
-            let imports = LaneServer.requests(to: "/api/import")
+            let imports = LaneServer.requests(to: "/api/import/v1")
             #expect(store.protectedFolder && imports.count == 2)
             #expect(imports.allSatisfy { $0["protected"] as? Bool == true && $0["second_look"] as? Bool == false })
             let api = try #require(store.client)
             _ = try await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))], uploadId: "photo")
-            let saved = FailedScan(name: "saved", pages: 2, batch: "box03")
+            let saved = FailedScan(name: "saved", pages: 2, batch: "box03", revision: String(repeating: "a", count: 64))
             store.state.failedScans = [saved]
             await store.retryFailedScan(saved)
-            #expect(LaneServer.requests(to: "/api/failed_scans/retry").last?["revision"] == nil)
+            #expect(LaneServer.requests(to: "/api/failed_scans/retry/v1").last?["revision"] as? String == saved.revision)
             _ = try await api.changeSession(.retry, version: "v1")
-            for path in ["/api/import", "/api/upload", "/api/failed_scans/retry", "/api/rescans/session"] {
+            for path in ["/api/import/v1", "/api/upload", "/api/failed_scans/retry/v1", "/api/rescans/session"] {
                 let request = try #require(LaneServer.requests(to: path).last)
                 #expect(request["loose_confirmed"] == nil && request["request_id"] == nil && request["pilot_cards"] == nil)
             }
@@ -3350,6 +3474,26 @@ struct LanesTests {
                 #expect(store.toastUndoID == nil && store.submissionNet == -25)
                 #expect(await store.cache.cachedImage(relativePath: key, width: 360)?.data == Data([4, 2]))
             }
+        }
+    }
+
+    @Test("Canceling a poll during a library refresh keeps the last online snapshot")
+    @MainActor func cancelledSnapshotPoll() async throws {
+        try await withStore { store in
+            let old = state(jobs: #"{"scan":null,"work":null,"revision":"before"}"#, queue: nil)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(old.utf8))
+            store.connectionStatus = .online
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":null,"revision":"after"}"#) : (404, "{}")
+            }
+            var pending = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let poll = Task { await store.refreshJobs() }
+            _ = try #require(await pending.next())
+            poll.cancel()
+            await poll.value
+            #expect(store.connectionStatus.isOnline)
+            #expect(store.state.jobs?.revision == "before")
+            #expect(LaneServer.routes == ["GET /api/jobs", "GET /api/state"])
         }
     }
 

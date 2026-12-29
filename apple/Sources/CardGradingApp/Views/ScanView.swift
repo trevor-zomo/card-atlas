@@ -1237,8 +1237,9 @@ struct ScanView: View {
                                     await store.retryFailedScan(item)
                                 }
                             }
+                            .disabled(item.protectedCards == true)
                         }
-                        Button(item.revision == nil ? "Discard…" : "Set aside", role: item.revision == nil ? .destructive : nil) {
+                        Button("Set aside") {
                             confirmingDiscard = (item, source)
                         }
                         .buttonStyle(.tonal)
@@ -1249,11 +1250,10 @@ struct ScanView: View {
                 }
             }
         }
-        .confirmationDialog(confirmingDiscard?.scan.revision == nil ? "Discard saved files?" : "Set saved pages aside?", isPresented: Binding(
+        .confirmationDialog("Set saved pages aside?", isPresented: Binding(
             get: { confirmingDiscard != nil }, set: { if !$0 { confirmingDiscard = nil } }
         ), titleVisibility: .visible, presenting: confirmingDiscard) { selection in
-            Button(selection.scan.revision == nil ? "Delete saved files" : "Set aside",
-                   role: selection.scan.revision == nil ? .destructive : nil) {
+            Button("Set aside") {
                 Task {
                     guard selection.source == store.collectionSource else { return }
                     await store.deleteFailedScan(selection.scan)
@@ -1261,11 +1261,7 @@ struct ScanView: View {
             }
             Button("Keep files", role: .cancel) {}
         } message: { selection in
-            if selection.scan.revision != nil {
-                Text("Move \(selection.scan.name) · \(selection.scan.pageSummary) out of Saved scans. All files will be kept together in Originals.")
-            } else {
-                Text("This permanently deletes \(selection.scan.name) · \(selection.scan.pageSummary). Back up the originals first.")
-            }
+            Text("Move \(selection.scan.name) · \(selection.scan.pageSummary) out of Saved scans. All files will be kept together in Originals.")
         }
     }
 

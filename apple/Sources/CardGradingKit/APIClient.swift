@@ -237,20 +237,22 @@ public struct APIClient: Sendable {
         path: String,
         method: String = "POST",
         body: Body,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        verifiedLibraryKey: String? = nil
     ) async throws -> T {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         let encoded = try encoder.encode(body)
-        if encoded.count > 50_000_000 && (path == "/api/upload/scans" || path == "/api/capture/check") {
+        if encoded.count > 50_000_000 && ["/api/upload/scans", "/api/upload/scans/v1", "/api/capture/check"].contains(path) {
             throw APIError.httpError(413, "These images exceed the server request limit. Keep the files and import them on the library computer.")
         }
-        if path == "/api/upload", encoded.count > 50_000_000 {
+        if encoded.count > 50_000_000 && ["/api/upload", "/api/upload/v1"].contains(path) {
             throw APIError.httpError(413, "Upload is too large. Retake at a smaller size. The original is still queued.")
         }
         // A verified destination may not redirect the selected photos to another library.
-        return try await execute(makeRequest(path: path, method: method, body: encoded, timeout: timeout),
-                                 delegate: FeederRedirectPolicy())
+        var request = try makeRequest(path: path, method: method, body: encoded, timeout: timeout)
+        if let verifiedLibraryKey { request.setValue(verifiedLibraryKey, forHTTPHeaderField: "X-Card-Library") }
+        return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
     private func execute<T: Decodable>(_ request: URLRequest, delegate: URLSessionTaskDelegate? = nil) async throws -> T {
@@ -1146,16 +1148,27 @@ public struct APIClient: Sendable {
         try await execute(makeRequest(path: "/api/ping", timeout: 5), delegate: FeederRedirectPolicy())
     }
 
+    private func verifiedFileKey(_ info: PingInfo) throws -> String {
+        guard info.ok, info.app == "card-grading", let key = info.libraryKey,
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              library == nil || library == info.library,
+              libraryKey == nil || libraryKey == key else {
+            throw APIError.httpError(412, "Reconnect to the original library and refresh before continuing.")
+        }
+        return key
+    }
+
     /// Older servers ignore unknown fields. Verify support before sending a protected image or a prepared rescan.
+    @discardableResult
     private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool,
                              destination: CaptureDestination? = nil, protectedCards: Bool = false,
-                             checkedServer: PingInfo? = nil) async throws {
-        guard target != nil || destination != nil || protectedCards else { return }
+                             checkedServer: PingInfo? = nil) async throws -> String? {
+        guard target != nil || destination != nil || protectedCards else { return nil }
         let info: PingInfo
         if let checkedServer { info = checkedServer }
         else { info = try await captureServer().info }
-        if protectedCards && !info.protectedCards {
-            throw APIError.httpError(412, "Update the library server before importing protected cards.")
+        if protectedCards && !(info.protectedCards && info.protectedRoutesV1) {
+            throw APIError.httpError(412, "Update CardAtlas on the library computer and refresh before importing protected cards.")
         }
         if protectedCards && secondLook {
             throw APIError.httpError(412, "Import protected cards separately from second looks.")
@@ -1172,7 +1185,7 @@ public struct APIClient: Sendable {
                 guard actual == expected else { throw mismatch }
             }
         }
-        guard let target else { return }
+        guard let target else { return protectedCards ? try verifiedFileKey(info) : nil }
         guard secondLook, target.batch == batch else {
             throw APIError.httpError(412, "Keep Second look on and choose the original box.")
         }
@@ -1185,6 +1198,7 @@ public struct APIClient: Sendable {
         guard target.library.isEmpty || info.library == target.library else {
             throw APIError.httpError(412, "Reconnect to the library where you selected this card.")
         }
+        return nil
     }
 
     // MARK: - Jobs
@@ -1310,8 +1324,8 @@ public struct APIClient: Sendable {
         destination: CaptureDestination? = nil,
         validate: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws -> JobStatus {
-        try await checkTarget(target, batch: batch, secondLook: secondLook,
-                              destination: destination, protectedCards: protectedCards)
+        let key = try await checkTarget(target, batch: batch, secondLook: secondLook,
+                                        destination: destination, protectedCards: protectedCards)
         var payload: [String: Any] = ["batch": batch, "folder": folder, "check_before_add": true,
                                       "single_sided": singleSided, "second_look": secondLook]
         payload["rescan_target"] = target?.cardID
@@ -1321,8 +1335,9 @@ public struct APIClient: Sendable {
         if protectedCards { payload["protected"] = true }
         try await validate?()
         try Task.checkCancellation()
-        let request = try makeRequest(path: "/api/import", method: "POST",
+        var request = try makeRequest(path: protectedCards ? "/api/import/v1" : "/api/import", method: "POST",
                                       body: JSONSerialization.data(withJSONObject: payload))
+        if let key { request.setValue(key, forHTTPHeaderField: "X-Card-Library") }
         return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
@@ -1396,10 +1411,11 @@ public struct APIClient: Sendable {
         if target?.step != nil, singleSided || cards.first?.back?.isEmpty != false {
             throw APIError.httpError(412, "Include both sides of the card for this session.")
         }
-        try await checkTarget(target, batch: batch, secondLook: secondLook, destination: destination,
-                              protectedCards: protectedCards)
+        let key = try await checkTarget(target, batch: batch, secondLook: secondLook, destination: destination,
+                                        protectedCards: protectedCards)
+        let path = scanPairing == nil ? "/api/upload" : "/api/upload/scans"
         let answer: Answer = try await sendEncodable(
-            path: scanPairing == nil ? "/api/upload" : "/api/upload/scans",
+            path: protectedCards ? path + "/v1" : path,
             body: UploadBody(
                 batch: batch,
                 cards: cards,
@@ -1409,13 +1425,13 @@ public struct APIClient: Sendable {
                 protected: protectedCards ? true : nil,
                 scan_pairing: scanPairing,
                 upload_id: uploadId,
-                library_key: destination?.key,
+                library_key: destination?.key ?? key,
                 rescan_target: target?.cardID,
                 rescan_stamp: target?.stamp,
                 rescan_code: target?.code,
                 rescan_step: target?.step
             ),
-            timeout: 120
+            timeout: 120, verifiedLibraryKey: key
         )
         if answer.alreadyAdded {
             guard !uploadId.isEmpty, answer.receiptID == uploadId,
@@ -1454,26 +1470,30 @@ public struct APIClient: Sendable {
         return data
     }
 
+    /// Old servers delete the original pages by name and ignore the revision. Only a
+    /// versioned route remains safe if the server is replaced after this check.
+    private func checkSavedScan(name: String, revision: String?, protectedCards: Bool) async throws -> String {
+        guard FailedScan.validSelection(name: name, revision: revision) else {
+            throw APIError.httpError(412, "Update CardAtlas on the library computer and refresh Saved scans before continuing.")
+        }
+        let info = try await captureServer().info
+        guard info.savedScanRoutesV1 else {
+            throw APIError.httpError(412, "Update CardAtlas on the library computer and refresh Saved scans before continuing.")
+        }
+        guard !protectedCards || (info.protectedCards && info.protectedRetries) else {
+            throw APIError.httpError(412, "Update the library server before processing protected saved scans.")
+        }
+        return try verifiedFileKey(info)
+    }
+
     public func retryFailedScan(name: String, batch: String, protectedCards: Bool = false,
                                 revision: String? = nil,
                                 validate: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> JobStatus {
         var payload: [String: Any] = ["name": name, "batch": batch, "check_before_add": true]
         if let revision { payload["revision"] = revision }
-        var key = libraryKey
-        if protectedCards {
-            // Servers that support protected uploads may still ignore protection on retries.
-            let info = try await captureServer().info
-            guard info.ok, info.app == "card-grading", info.protectedRetries else {
-                throw APIError.httpError(412, "Update the library server before processing protected saved scans.")
-            }
-            guard library == nil || library == info.library,
-                  libraryKey == nil || libraryKey == info.libraryKey else {
-                throw APIError.httpError(412, "The library changed. Check the saved scans again.")
-            }
-            key = info.libraryKey
-            payload["protected"] = true
-        }
-        var request = try makeRequest(path: "/api/failed_scans/retry", method: "POST",
+        let key = try await checkSavedScan(name: name, revision: revision, protectedCards: protectedCards)
+        if protectedCards { payload["protected"] = true }
+        var request = try makeRequest(path: "/api/failed_scans/retry/v1", method: "POST",
                                       body: JSONSerialization.data(withJSONObject: payload))
         request.setValue(key, forHTTPHeaderField: "X-Card-Library")
         try await validate?()
@@ -1546,11 +1566,16 @@ public struct APIClient: Sendable {
         }
     }
 
-    public func deleteFailedScan(name: String, revision: String? = nil) async throws -> DeletedResponse {
+    public func deleteFailedScan(name: String, revision: String? = nil,
+                                 validate: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> DeletedResponse {
+        let key = try await checkSavedScan(name: name, revision: revision, protectedCards: false)
         var payload = ["name": name]
         payload["revision"] = revision
-        let reply: DeletedResponse = try await sendEncodable(path: "/api/failed_scans/delete", body: payload)
-        guard reply.deleted == name else {
+        try await validate?()
+        try Task.checkCancellation()
+        let reply: DeletedResponse = try await sendEncodable(path: "/api/failed_scans/delete/v1", body: payload,
+                                                             verifiedLibraryKey: key)
+        guard reply.deleted.utf8.elementsEqual(name.utf8) else {
             throw APIError.decodeError("The server did not confirm this load. Check Saved scans.")
         }
         return reply

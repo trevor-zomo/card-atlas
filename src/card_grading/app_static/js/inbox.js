@@ -225,6 +225,7 @@ function savedLoads(body) {
       unassigned:total("unassigned"), missing:total("missing")});
     block.append(centerText(saved.length + (saved.length === 1 ? " saved load" : " saved loads") + " · " +
       counts + (saved.some(interruptedTransfer) ? ". Transfer interrupted. Keep the files for review. Don’t feed these cards again." :
+        saved.some(savedNeedsReview) ? ". Update CardAtlas and refresh Saved scans. Don’t feed these cards again." :
         ". Retry saved pages without feeding the cards again.")),
       centerButton("Open saved scans", () => {
         inboxDialog.close();

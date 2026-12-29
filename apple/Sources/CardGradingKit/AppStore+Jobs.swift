@@ -786,6 +786,10 @@ extension AppStore {
             showToast(failed.transferWarning ?? "Check the current list of saved scans before processing.")
             return
         }
+        guard failed.protectedCards != true || protectedCards else {
+            showToast("Choose Protected to keep automatic grading paused for these saved images.")
+            return
+        }
         guard let client else { return }
         let source = collectionSource
         let batch = failed.batch.isEmpty ? scanBatch : failed.batch
@@ -807,14 +811,20 @@ extension AppStore {
 
     public func deleteFailedScan(_ failed: FailedScan) async {
         guard canUseSavedScan(failed), !needsFeederCheck else {
-            showToast(failed.transferWarning ?? "Check jobs and saved scans before discarding any files.")
+            showToast(failed.transferWarning ?? "Check jobs and saved scans before setting files aside.")
             return
         }
         guard let client else { return }
+        let source = collectionSource
         do {
-            _ = try await client.deleteFailedScan(name: failed.name, revision: failed.revision)
+            _ = try await client.deleteFailedScan(name: failed.name, revision: failed.revision) {
+                guard self.isCurrent(client), self.collectionSource == source, self.canUseSavedScan(failed),
+                      !self.needsFeederCheck else {
+                    throw APIError.httpError(409, "The saved scans changed. Check the list again.")
+                }
+            }
             guard isCurrent(client) else { return }
-            showToast(failed.revision == nil ? "Saved scan discarded" : "Saved pages moved to originals")
+            showToast("Saved pages moved to originals")
             await refresh()
         } catch {
             showError(error, from: client)
