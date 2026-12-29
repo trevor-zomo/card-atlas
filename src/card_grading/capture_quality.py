@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, duplicates, identity_drafts, match_evidence, scanner_evidence, scans
+from card_grading import capture, duplicates, identity_drafts, match_evidence, page_identity, scanner_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
 from card_grading.loads import load_key
 
@@ -91,18 +91,24 @@ def photo(encoded, label: str, *, declared: bool = False) -> tuple[Image.Image, 
 
 
 def cropped_photo(raw: bytes, *, declared: bool = False,
-                  pair: list[capture.PrefixPage] | None = None) -> tuple[Image.Image, str, bool]:
+                  pair: list[capture.PrefixPage] | None = None,
+                  rasters: list[str] | None = None) -> tuple[Image.Image, str, bool]:
     """Preview and repair the same pixels as an upload, with EXIF applied once."""
     with Image.open(io.BytesIO(raw)) as image:
         probes = ()
+        key = ""
         if pair is not None and (scans.feed_edge(image) or not scans._from_camera(image)):
             image.load()
             probes = capture.prefix_probes(image)
+            if rasters is not None:
+                key = page_identity.raster(image)
         capture.turn_as_held(image)
         analysis = capture.PageAnalysis(image, declared=declared)
         card, note, _ = analysis.photo()
         if pair is not None and probes and not analysis.protected:
             pair.append(capture.PrefixPage(raw, probes))
+        if rasters is not None and key and not analysis.protected:
+            rasters.append(key)
         return card, note, analysis.protected
 
 
@@ -325,22 +331,30 @@ def check(app, options: dict) -> dict:
     known = index(app.library, rows)
     pairing = scan_pairing(options, cards) if "scan_pairing" in options else ""
     pairs = []
+    decoded = {}
+    older = pairing and page_identity.unarchived(rows)
     repeated = []
     scores = []
     results = []
     for number, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             raise ApiError("Choose a front image for each card.")
-        images, notes, digests = {}, {}, {}
+        images, notes, digests, rasters = {}, {}, {}, []
+        legacy = {}
         pair = [] if pairing and card.get("back") and not (declared or card.get("replacement")) else None
         for side in SIDES:
             if side == "front" or card.get(side):
                 raw = decode_image(card.get(side), f"card {number} {side}", source=True)
-                images[side], notes[side], _ = cropped_photo(raw, declared=declared, pair=pair)
+                images[side], notes[side], _ = cropped_photo(raw, declared=declared, pair=pair, rasters=rasters)
                 if pairing:
                     digests[side] = hashlib.sha256(raw).hexdigest()
+                    if older and pair is not None and (old := page_identity.before_metadata(raw)):
+                        legacy[old] = digests[side]
         if pairing:
             pairs.append((digests["front"], digests.get("back", "")))
+            if len(rasters) == 2:
+                decoded.update(zip(pairs[-1], rasters, strict=True))
+                decoded.update({old: decoded[key] for old, key in legacy.items()})
         if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
@@ -353,7 +367,7 @@ def check(app, options: dict) -> dict:
         start = capture._mispaired_from(scores, odd=not cards[-1].get("back"))
     if pairs:
         code = "reuse" if pairing == "named" else "pair"
-        for i in capture.conflicting_hashes(pairs[:start], rows):
+        for i in page_identity.conflicts(app.library, pairs[:start], rows, decoded):
             if not any(w["code"] == code for w in results[i]["issues"]):
                 results[i]["issues"].append(issue(code, advice=capture.REUSED_PAGE))
     if start is not None:
@@ -381,7 +395,7 @@ def load_review(app, job, options):
         numbered = any(page and page.source and scanner_evidence.PAGE.fullmatch(page.source.name)
                        for pages in loaded for page in pages)
         contested = capture.conflicting_pairs(loaded, rows) if numbered else (
-            capture.folder_conflicts(loaded, rows, mispaired) if pairing else set())
+            capture.folder_conflicts(app.library, loaded, rows, mispaired) if pairing else set())
         flagged = {}
         for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
             if job.stop.is_set() or app._closed.is_set():
@@ -403,7 +417,7 @@ def load_review(app, job, options):
             reused = i - 1 in contested and pairing == "named"
             if reused:
                 issues.append(issue("reuse"))
-            warning = capture.pair_warning(pages, previous) or (
+            warning = capture.pair_warning(pages, {} if pairing and not numbered else previous) or (
                 capture.REUSED_PAGE if i - 1 in contested and not reused else "")
             if warning:
                 if not any(w["code"] == "pair" for w in issues):

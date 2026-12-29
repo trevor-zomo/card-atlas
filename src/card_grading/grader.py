@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import confidence, miscut, prices, protection, rgb, scan_backing, scanner_evidence
+from card_grading import confidence, edge_review, miscut, prices, protection, rgb, scan_backing, scanner_evidence
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
@@ -170,10 +170,11 @@ def measurement_seal(source: str, row: dict, readings: dict) -> str:
     if not source:
         return ""
     key = scan_backing.assessment_key(row, readings | {scan_backing.MEASURE_MEDIA: ""})
-    # Earlier loose uploads could pass despite a gap through a scanner shadow.
-    # Preserve the saved reading for comparison and request a fresh assessment
-    # on these images before using its grade. Other acquisition paths keep their checks.
-    if row.get("scan_pairing") == "direct":
+    # Keep valid receipts for paths already checked. Earlier measurements on
+    # newly covered imports need a fresh perimeter review on the current pair.
+    if edge_review.newly_checked_pair(row):
+        key = "loose-perimeter-v3:" + key
+    elif row.get("scan_pairing") == "direct":
         key = "direct-perimeter-v2:" + key
     return hashlib.sha256((source + key).encode()).hexdigest()
 

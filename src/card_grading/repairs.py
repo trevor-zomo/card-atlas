@@ -266,6 +266,34 @@ def _selection(app, options, rows, records):
     return selected, sources, {}
 
 
+def _check_direct_exchange(library, selected, sources, side, *, previewed=None):
+    """Check both before reading and inside the transaction that publishes the new pairs."""
+    for row in selected:
+        cid = row["card_id"]
+        donor = sources[cid]
+        if not donor or row.get("scan_pairing") != "direct":
+            continue
+        # Older local pairs have hashes but no archived pages. A working
+        # JPEG, including the copy kept for undo, cannot replace that input.
+        if not donor.get(side + "_original"):
+            raise ApiError(f"There is no saved original for the {side} of {donor['card_id']}. "
+                           "Keep the files and replace each incorrect side with a new photo.", HTTPStatus.CONFLICT)
+        try:
+            original = capture.photo_source(library, donor, side)
+            valid = (original and scanner_evidence.matches(original, donor.get(side + "_input_sha256"))
+                     and intact_sources(library, row))
+        except (OSError, RuntimeError, ValueError):
+            valid = False
+        if not valid:
+            raise ApiError("Restore the original files and saved scans before exchanging faces.", HTTPStatus.CONFLICT)
+        if previewed is not None:
+            # record_crop hashes the file on disk. Independently check that the
+            # installed bytes are the ones the collector actually reviewed.
+            expected = hashlib.sha256(previewed[cid][side]).hexdigest()
+            if not scanner_evidence.matches(activity._path(library, row[side + "_file"]), expected):
+                raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+
+
 def _check_partners(library, rows, selected, sources, side, replacement):
     """Confirm that the complete move will not give one exact page two different partners."""
     digest = hashlib.sha256(replacement).hexdigest() if replacement else ""
@@ -281,6 +309,7 @@ def _check_partners(library, rows, selected, sources, side, replacement):
             raise ApiError("Choose an independent photo instead of a saved crop.", HTTPStatus.CONFLICT)
     if any(row.get("recovery_position") and not intact_originals(library, row) for row in selected):
         raise ApiError("Restore the original recovery evidence before changing the pair.", HTTPStatus.CONFLICT)
+    _check_direct_exchange(library, selected, sources, side)
     moved = set(sources)
     proposed = []
     for row in selected:
@@ -468,7 +497,7 @@ def _repair_sources(library, selected, proposal):
         if proposal.side == "back" and row.get("direct_front_only"):
             row["direct_front_only"] = ""
         donor = proposal.sources[row["card_id"]]
-        for field in ("_backing", "_backing_sha256"):
+        for field in ("_backing", "_backing_sha256", "_page_pixels"):
             backing = proposal.side + field
             if row.get(backing) or (donor and donor.get(backing)):
                 row[backing] = donor.get(backing, "") if donor else ""
@@ -631,11 +660,14 @@ def apply(app, options) -> dict:
                 for key, draft in drafts.items():
                     identity_drafts.store(db, key, draft)
 
+            def verify_exchange():
+                _check_direct_exchange(app.library, selected, proposal.sources, side, previewed=proposal.pictures)
+
             title = f"Exchanged {side} scans" if len(ids) > 1 else f"Replaced {side} scan"
             if proposal.suggestions:
                 title = f"Repaired {len(ids)} scan pairs"
             event = activity.commit(app.library, title, (columns, rows), review=save, kind="repair", subjects=ids,
-                                    focus=ids[0], images=saved)
+                                    focus=ids[0], images=saved, before_commit=verify_exchange if len(ids) > 1 else None)
         with app._thumbnails_lock:
             app._thumbnails.clear()
         return {"activity_id": event, "card_ids": ids, "manual": retained, "quotes": quotes,

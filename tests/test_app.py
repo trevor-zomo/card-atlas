@@ -784,9 +784,10 @@ def test_a_second_look_is_joined_to_its_first_scan_and_measured_with_it(server, 
 
     measured, assess_scans = [], app.condition.assess_scans
 
-    def spy(scans, dpi=300.0):
+    def spy(scans, dpi=300.0, **kwargs):
         measured.append(len(scans))
-        return assess_scans(scans, dpi)
+        assert len(kwargs["review_sources"]) == len(scans)
+        return assess_scans(scans, dpi, **kwargs)
 
     monkeypatch.setattr(identify, "_identify_row", read)
     monkeypatch.setattr(identify, "DEFAULT_WORKERS", 1)
@@ -827,9 +828,10 @@ def test_single_card_duplicate_toggle_remeasures_both_scans(server, library, tmp
 
     measured, assess_scans = [], app.condition.assess_scans
 
-    def spy(scans_arg, dpi=300.0):
+    def spy(scans_arg, dpi=300.0, **kwargs):
         measured.append(len(scans_arg))
-        return assess_scans(scans_arg, dpi)
+        assert len(kwargs["review_sources"]) == len(scans_arg)
+        return assess_scans(scans_arg, dpi, **kwargs)
 
     monkeypatch.setattr(app.condition, "assess_scans", spy)
     status, card = call(server + "/api/card/box01-0004", {"duplicate": "rescan"})
@@ -3754,10 +3756,11 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     assert call(server + "/api/rescans/pull", pull | {"pulled": "yes"})[0] == 400
     assert call(server + "/api/rescans/pull", pull | {"stamp": "old"})[0] == 409
     assert call(server + "/api/rescans/pull", pull | {"pulled": False})[0] == 200
-    from card_grading import condition
+    from card_grading import app_cards, condition
 
     sites = "|".join(f"{side} {tip} corner" for side in ("front", "back") for tip in condition.CORNERS)
-    monkeypatch.setattr(app, "measured_row", lambda *a: dict(centering_worst="53", condition_grade="8",
+    # Replace only the image measurements. Preview and approve must bind the real pair to these readings.
+    monkeypatch.setattr(app_cards, "measure_images", lambda *a, **kw: dict(centering_worst="53", condition_grade="8",
                         corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]", measured_sites=sites))
     call(path + "/preview", {"scope": "card", "card_id": first["card_id"]})
     latest = wait_for_job(server)
@@ -3767,6 +3770,7 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     decision = {"run_id": latest["run_id"], "card_ids": [first["card_id"]], "action": "apply"}
     assert call(path + "/decide", decision)[1]["saved"] == 1
     approved = call(server + "/api/state")[1]
+    assert app.read_catalogue(library)[1][0]["measurement_media_sha256"]
     assert approved["rescan_center"] == []
     assert approved["cards"][0]["scan_grade"] == "8" and not approved["cards"][0]["grade_review"]["ai_paused"]
     assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1

@@ -864,9 +864,23 @@ def disputed_reading(record: dict) -> bool:
     return bool(match_evidence.pair_hold(reading) or (reading.get("read_warning") or "").startswith(NOTE_PRODUCT))
 
 
-def _review_hold(library: Path, row: dict, drafts: dict | None = None) -> bool:
+def _review_hold(library: Path, row: dict, drafts: dict | None = None,
+                 *, disputed_pages: set[str] | None = None) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
-    from card_grading import match_evidence
+    from card_grading import match_evidence, page_identity
+
+    if (row.get("front_input_sha256") and row.get("back_input_sha256")
+            and not row.get("source_digest") and row.get("capture_source") != "photo"):
+        if disputed_pages is None:
+            # Single-card repricing can be invoked independently of a full refresh.
+            disputed_pages = page_identity.disputed(library, read_catalogue(library / CATALOGUE_FILE)[1])
+        if row.get("card_id") in disputed_pages:
+            if row.get("price_product"):
+                forget_prices(row)
+            elif any(row.get(k) for k in (*PRICE_FIELDS, "price_dearest")):
+                # Do not erase an older amount of unknown origin.
+                row["price_binding"] = "review"
+            return True
 
     if (row.get("read_by") != identify.BY_HAND and row.get("card_code")
             and (row.get("read_media_sha256") or row.get("read_source") == "device"
@@ -943,15 +957,18 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
     except pricedb.PriceDbError as error:
         raise PriceError(str(error)) from error
     with guide, checklist, catalogue_lock(library):
+        from card_grading import page_identity
+
         columns, rows = read_catalogue(catalogue_path)
         before = [dict(row) for row in rows]
         drafts = identity_drafts.records(library)
+        disputed_pages = page_identity.disputed(library, rows)
         looked_up, found, uncovered = set(), set(), set()
         for row in rows:
             # A previous, disputed number can still be a valid key for a different player.
             if batch is not None and row.get("batch") != batch:
                 continue
-            if _review_hold(library, row, drafts):
+            if _review_hold(library, row, drafts, disputed_pages=disputed_pages):
                 continue
             if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
                 continue

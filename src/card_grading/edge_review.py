@@ -136,7 +136,7 @@ def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: floa
 
 def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...], *, brown=False) -> tuple[dict, str]:
     """Locate independent backed edges in the existing aligned grid. Never refit a measured corner."""
-    if (dpi not in (300, 600) or pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.dtype != np.uint8
+    if (not dpi or dpi != scans.valid_dpi(dpi) or pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.dtype != np.uint8
             or scans.card_size(*sorted(pixels.shape[:2]), dpi, tolerance=.08) != scans.STANDARD):
         return {}, "scale_or_format"
     extra = round(1.1 * dpi / 25.4)
@@ -169,11 +169,16 @@ def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...], *, brown=Fa
     return fits, ""
 
 
-def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=()):
+def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=(), source_checked=False):
     """Share one independent fit across all supported sites on this face."""
     from card_grading import condition, corner_review
 
-    fits, reason = _grid(pixels, dpi, excluded)
+    # A bare grid has no independent density or source record. Only Review
+    # can check a different scale against the imported pages and metadata.
+    if not source_checked and dpi not in (300, 600):
+        fits, reason = {}, "scale_or_format"
+    else:
+        fits, reason = _grid(pixels, dpi, excluded)
     middle = fits
     if reason == "no_fit" and not excluded and any(s in sites for s in EDGES):
         middle, _ = _grid(pixels, dpi, excluded, brown=True)
@@ -234,12 +239,18 @@ def near_corners(pixels: np.ndarray, dpi: float, outline, excluded=(), obscured=
     return _readings(pixels, dpi, excluded, condition.CORNERS, outline=outline, obscured=obscured)[2]
 
 
-def direct_pair(row: dict) -> bool:
-    """A direct pair can expose an obstruction without proving any scanner clearance."""
-    return bool(row.get("scan_pairing") == "direct" and not row.get("capture_source")
-                and not row.get("source_digest") and not row.get("folder_originals")
+def loose_scan_pair(row: dict) -> bool:
+    """The same calibrated paper crops can arrive as internal, direct or folder imports."""
+    return bool(row.get("card_size") == scans.STANDARD and scans.valid_dpi(row.get("dpi"))
+                and (row.get("capture_source") or "") in ("", "scanner", "folder") and not row.get("source_digest")
                 and all(row.get(side + "_file") and row.get(side + "_input_sha256")
                         and not row.get(side + "_backing") for side in ("front", "back")))
+
+
+def newly_checked_pair(row: dict) -> bool:
+    """Earlier measurements checked only direct uploads at exactly 300 or 600 dpi."""
+    return loose_scan_pair(row) and bool(row.get("scan_pairing") != "direct" or row.get("capture_source")
+                                         or scans.valid_dpi(row.get("dpi")) not in (300, 600))
 
 
 def _sites(row: dict, image: Image.Image, dpi: float, side: str) -> set[str]:
@@ -248,10 +259,10 @@ def _sites(row: dict, image: Image.Image, dpi: float, side: str) -> set[str]:
 
     if (row.get("card_size") != scans.STANDARD or capture.pair_flagged(row) or protection.held(row)
             or row.get(scan_backing.COLUMN) in (*scan_backing.HOLDS, "unverified") or scan_backing.issue(row)
-            or image.mode != "RGB" or dpi not in (300, 600) or dpi != scans.valid_dpi(row.get("dpi"))
+            or image.mode != "RGB" or not dpi or dpi != scans.valid_dpi(row.get("dpi"))
             or scans.scale_conflict(row, image) or scans._from_camera(image)):
         return set()
-    if direct_pair(row):
+    if loose_scan_pair(row):
         return set(condition.CORNERS).union(EDGES)
     if (row.get("capture_source") != "scanner" or not row.get("source_digest") or row.get("folder_originals")
             or not row.get(side + "_input_sha256") or not row.get(side + "_crop_sha256")
@@ -290,7 +301,7 @@ class Review:
                 if face.tilt and not (face.plan and face.plan.angle):
                     return
                 excluded = ()
-        middle, tips, near = _readings(face.pixels, dpi, excluded, sites, outline=face.outline)
+        middle, tips, near = _readings(face.pixels, dpi, excluded, sites, outline=face.outline, source_checked=True)
         for edge, strip in middle.items():
             origin = "top" if edge in ("left", "right") else "left"
             for finding in strip.get("findings", ()):

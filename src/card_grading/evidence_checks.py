@@ -14,6 +14,7 @@ from card_grading import (
     capture,
     catalogue,
     duplicates,
+    edge_review,
     identity_drafts,
     match_evidence,
     page_identity,
@@ -291,6 +292,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             if seal := row.get(scan_backing.MEASURE_MEDIA):
                 measured.setdefault(root, set()).update(seal.split("|"))
                 actual.setdefault(root, set()).add(grader.measurement_key(library, row))
+            elif edge_review.loose_scan_pair(row) and (row.get("corners_seen") or row.get(grader.AI_MEDIA)):
+                # An estimate binds the image pair, not the measurements that informed it.
+                blocked.setdefault(root, scan_backing.RECHECK)
             elif (not grader.archived_pair(row) and not row.get(grader.AI_MEDIA)
                   and not confidence.ai_issue(row)):
                 # An old, unbound pair can be measured again without losing the saved grade or submission history.

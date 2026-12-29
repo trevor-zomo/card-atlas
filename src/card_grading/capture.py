@@ -1398,7 +1398,7 @@ def swap_sides(library: Path, row: dict) -> None:
                 os.utime(path)   # so that what shows the images sees that they changed
     # Source pages are immutable and numbered in import order. Only the
     # references change when a reader or collector corrects the sides.
-    for field in ("original", "input_sha256", "crop_sha256", "backing", "backing_sha256"):
+    for field in ("original", "input_sha256", "page_pixels", "crop_sha256", "backing", "backing_sha256"):
         front, back = "front_" + field, "back_" + field
         if row.get(front) or row.get(back):
             row[front], row[back] = row.get(back, ""), row.get(front, "")
@@ -1940,9 +1940,9 @@ def conflicting_hashes(pairs: list[tuple[str, str]], rows: list[dict]) -> set[in
     return {index for index, pair in candidates.items() if any(len(partners[face]) > 1 for face in pair)}
 
 
-def folder_conflicts(loaded, rows, mispaired):
+def folder_conflicts(library, loaded, rows, mispaired):
     """A run held for a missing page cannot establish contradictory partners for earlier, intact pairs."""
-    return conflicting_pairs(loaded[:mispaired], rows)
+    return page_identity.incoming(library, loaded[:mispaired], rows)
 
 
 REUSED_PAGE = "A scanner page has different partners. Check both faces against the physical cards."
@@ -2340,6 +2340,10 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             # from the submitted paths, never the temporary fragment locations.
             if any(path and not path.resolve().is_relative_to(root) for path in (scan.front, scan.back)):
                 direct.add(i)
+        # Complete paper pairs in this load can exchange either face. A local
+        # input hash alone cannot supply a direct recipient's original later.
+        if direct:
+            direct.update(direct_pairs)
     for index, sides in enumerate(loaded):
         if not archived and (folder_upload or index in direct or protected or any(p and p.protected for p in sides)):
             _stage_sources(sides)
@@ -2422,15 +2426,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         if transfer or recovery:
             contested = conflicting_pairs(ordered, existing)
         elif folder_upload:
-            contested = folder_conflicts(ordered, existing, mispaired)
-            named = [pair if card.pairing == "named" else [None, None]
-                     for pair, card in zip(ordered, card_scans, strict=True)]
-            contested.update(page_identity.incoming(library, named[:mispaired], existing))
+            contested = folder_conflicts(library, ordered, existing, mispaired)
         elif direct_pairs:
             # Keep positions aligned while excluding fragments and photos.
             candidates = [pair if i in direct_pairs else [None, None] for i, pair in enumerate(ordered)]
-            contested = folder_conflicts(candidates, existing, mispaired)
-            contested.update(page_identity.incoming(library, candidates[:mispaired], existing))
+            contested = folder_conflicts(library, candidates, existing, mispaired)
         else:
             contested = set()
         for index, sides in enumerate(ordered):
@@ -2480,6 +2480,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
+                if index in direct_pairs and index not in direct and (key := page_identity.pixels(scanned.source)):
+                    row[f"{side}_page_pixels"] = scanned.input_sha256 + ":" + key
                 if transfer or recovery or folder_upload or index in direct:
                     row[f"{side}_crop_sha256"] = checksum
                 if scanned.surround:
@@ -2513,7 +2515,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             reused = index in contested and (index in direct_pairs or card_scans[index].pairing == "named")
             if reused and not any(w["code"] == "reuse" for w in issues):
                 issues.append({"code": "reuse", "side": ""})
-            warning = pair_warning(sides, previous_pairs) or (REUSED_PAGE if index in contested and not reused else "")
+            # Complete paper pairs already used the normalized partner comparison.
+            prior = {} if folder_upload or index in direct_pairs else previous_pairs
+            warning = pair_warning(sides, prior) or (REUSED_PAGE if index in contested and not reused else "")
             if warning and (transfer or recovery or folder_upload):
                 # A persistent pair hold blocks identification and grading until repair.
                 row["note"] = "; ".join(filter(None, (row["note"], warning)))

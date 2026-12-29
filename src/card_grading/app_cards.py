@@ -231,7 +231,9 @@ def for_review(row: dict, hold: str = "") -> dict:
     if not hold:
         return row
     if (hold in ("missing", "pair") and row.get("card_code") and row.get("read_by") != identify.BY_HAND
-            and (row.get(reader_images.MEDIA) or row.get("read_source") in ("reader", "device"))):
+            and (row.get(reader_images.MEDIA) or row.get("read_source") in ("reader", "device")
+                 or hold == "pair" and row.get("read_by") and row.get("front_input_sha256")
+                 and row.get("back_input_sha256"))):
         # Keep the recorded identity and prices for history. A changed scan
         # cannot supply the current inventory, price, or submission decision.
         row = row | {"card_code": "", "identify_note": reader_images.REVIEW,
@@ -266,6 +268,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
+                              "front_page_pixels", "back_page_pixels",
                               "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
                               scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, reader_images.MEDIA,
                               duplicates.MOVED_COLUMN)}
@@ -464,7 +467,7 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
     support = scan_backing.support(sources, images)
     scans = [(front, back, cut, None, resolution) for front, back, cut, resolution in images]
-    review = support or any(edge_review.direct_pair(row) for row in sources or ())
+    review = support or any(edge_review.loose_scan_pair(row) for row in sources or ())
     assessed = (condition.assess_scans(scans, dpi, support=support, review_sources=sources)
                 if review else condition.assess_scans(scans, dpi))
     card_scans, centrings, edges, starts = [], [], [], []
