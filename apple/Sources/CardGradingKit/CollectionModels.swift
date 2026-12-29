@@ -143,6 +143,30 @@ public struct RepairItem: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey { case kind, reason, cardID = "card_id" }
 }
 
+/// Only a verified pair of coordinates can locate a physical card in the original stack.
+/// A recovery may have saved fewer pairs than the scanner was asked to read.
+public struct StackPosition: Equatable, Sendable {
+    public static let unverified = "Stack position unverified"
+    public let place, total: Int
+
+    init?(_ place: Int?, of total: Int?) {
+        guard let place, let total, place > 0, place <= total else { return nil }
+        self.place = place
+        self.total = total
+    }
+
+    public var title: String { "Card \(place) of \(total)" }
+}
+
+extension Card {
+    public var stackPosition: StackPosition? { StackPosition(loadPlace, of: loadSize) }
+
+    public var stackHint: String? {
+        guard let position = stackPosition else { return StackPosition.unverified }
+        return position.total > 1 ? "\(position.total - position.place + 1) from end" : nil
+    }
+}
+
 public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public var id: String { cardID }
     public let cardID, version, frontName, backName, number, warning: String
@@ -158,6 +182,7 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     }
 
     public let place, total, frontRotation, backRotation: Int
+    public var stackPosition: StackPosition? { StackPosition(place, of: total) }
     public let manual: Bool
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", version, number, manual, warning, place, total

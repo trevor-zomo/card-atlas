@@ -797,13 +797,14 @@ struct CardDetailView: View {
 
     private func metadataFooter(_ card: Card) -> some View {
         let copies = card.cardCode.isEmpty ? 0 : store.keptCards.filter { $0.cardCode == card.cardCode }.count
+        let date = store.stackDate(card)
         let parts = [
             card.cardId,
             card.cardCode.isEmpty ? nil : card.cardCode,
             card.batch.isEmpty ? nil : card.batch,
             copies > 1 ? "\(copies) copies" : nil,
             card.cardSize.isEmpty || card.cardSize == "standard" ? nil : "\(card.cardSize) size",
-            card.scannedAt.isEmpty ? nil : "scanned \(CardLogic.shortScannedAt(card.scannedAt))",
+            date.isEmpty ? nil : "scanned \(date)",
             card.dpi.isEmpty ? nil : "\(card.dpi) dpi",
             card.readBy.isEmpty ? nil : "read by \(card.readBy)",
         ].compactMap { $0 }

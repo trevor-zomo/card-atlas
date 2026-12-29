@@ -6,7 +6,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from card_grading import card_driver, scan_backing
@@ -25,6 +25,7 @@ class Position:
     feed_ids: frozenset[str] = frozenset()
     ordinal: int = 0
     uncertain: bool = False
+    requested: int = field(default=0, compare=False)  # Reconciled stack size for display only.
 
 
 _UNKNOWN = Position(uncertain=True)
@@ -236,6 +237,28 @@ def claims_position(row):
                    or scan_backing.read(row, side).get("paired") for side in ("front", "back")))
 
 
+def recovery_positions(library: Path | None, rows: list[dict]) -> dict[str, Position]:
+    """Only a verified recovery can turn a partial publication into stack directions."""
+    from card_grading import recovery_archive, recovery_reservations
+
+    # A stale CSV export may omit the marker on some or all recovered cards.
+    # The original load and the roster survive later moves and photo retakes.
+    known = {}
+    if library is not None and any(r.get("load_id") or r.get("source_digest") for r in rows):
+        try:
+            known = recovery_reservations.records(library)
+        except _INVALID:
+            return {r["card_id"]: _UNKNOWN for r in rows if r.get("load_id") or claims_position(r)}
+    published = {identity for item in known.values() for identity in item.published}
+    prefix = recovery_archive.RECOVERIES.as_posix() + "/"
+    recovered = [r for r in rows if r.get("recovery_position") or r.get("load_id") in known
+                 or (r["card_id"], r.get("scanned_at")) in published
+                 or any((r.get(s + "_original") or "").startswith(prefix) for s in ("front", "back"))]
+    if not recovered or library is None:
+        return {r["card_id"]: _UNKNOWN for r in recovered}
+    return resolve(library, recovered)
+
+
 def resolve(library: Path, rows: Iterable[dict]) -> dict[str, Position]:
     """Resolve any subset once per operation. Keep positions through box moves, retakes and rotations."""
     from card_grading import recovery_archive, recovery_reservations
@@ -278,7 +301,8 @@ def resolve(library: Path, rows: Iterable[dict]) -> dict[str, Position]:
                     if (i and str(row.get("recovery_position")) == str(i) and not row.get("folder_originals")
                             and row.get("source_digest") == item.revision and row.get("manifest_sha256") == item.digest
                             and (not order or order == (key, i, item.pairs))):
-                        result[row["card_id"]] = Position(frozenset({"acquisition:" + key}), i)
+                        result[row["card_id"]] = Position(frozenset({"acquisition:" + key}), i,
+                                                          requested=item.requested)
             elif archive.exists() or archive.is_symlink():
                 evidence_set = _archive(library, key)
                 for row, _, order in members:

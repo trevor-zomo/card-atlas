@@ -168,7 +168,8 @@ struct ScanRepairView: View {
             HStack {
                 Text(current.id).font(.heading)
                 Spacer()
-                Text("Card \(current.place) of \(current.total) in load").font(.note).foregroundStyle(AppColors.muted)
+                Text(current.stackPosition.map { "\($0.title) in load" } ?? StackPosition.unverified)
+                    .font(.note).foregroundStyle(AppColors.muted)
             }
             HStack(alignment: .top, spacing: 10) {
                 ForEach(RepairSide.allCases, id: \.self) { side in
@@ -228,7 +229,7 @@ struct ScanRepairView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 330), spacing: 12, alignment: .top)], spacing: 14) {
                 ForEach(detail.neighbors) { other in
                     SectionCard(padding: 12) {
-                        Text("\(other.id) · \(other.place)").font(.item.bold())
+                        Text(other.stackPosition.map { "\(other.id) · \($0.place)" } ?? other.id).font(.item.bold())
                         HStack(alignment: .top, spacing: 8) {
                             ForEach(RepairSide.allCases, id: \.self) { side in
                                 RepairFaceView(scan: other, side: side, height: 155)

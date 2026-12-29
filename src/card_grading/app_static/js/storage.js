@@ -194,8 +194,9 @@ function storageCard(body,actions,data,{cid}) {
     }
     body.append(centerButton("Compare side by side", () => showPair(card,cardsFor(copies.card_ids.filter(id => id !== cid)))));
   }
-  body.append(centerText("Original scan · " + card.batch + " · Position " + card.position + " · " +
-    (card.load_place || "–") + " of " + (card.load_size || "–") + " in this import · " + scannedAt(card)));
+  const origin = card.load_size ? "Position " + card.position + " · " + card.load_place + " of " + card.load_size +
+    " in original load · " + scannedAt(card) : unverifiedStack;
+  body.append(centerText("Original scan · " + card.batch + " · " + origin));
   if (pull) {
     const next = {waiting:["Mark pulled","pull"],pulled:["Mark returned","return"],returned:["Pull again","reset"]}[pull.state];
     actions.append(storageCommand(next[0], () => changePull(card,pull,next[1])));

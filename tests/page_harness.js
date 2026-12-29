@@ -646,6 +646,33 @@ async function verifyFeeder(html) {
   assert.equal($("pilot-cards").value, "10");
   assert.ok($("single").checked && $("fullarea").checked && $("resolution").value === "300");
 
+  // A changed timestamp can invalidate one recovered position without
+  // moving it ahead of the other original or shortening the physical stack.
+  {
+    const current = run("state"), {cards} = current, {loads} = current.home;
+    const first = {...cards[0], card_id:"Review-0001", player:"", load_id:"interrupted", load_place:1, load_size:10,
+      scanned_at:"2026-12-25", duplicate:"", second_look:"", set_aside:"Check", kept_apart:"", closer_look:"Check"};
+    const second = {...first, card_id:"Review-0002", load_place:"", load_size:"", receipt_order:2, scanned_at:"2026-12-26"};
+    current.cards = [second, first];
+    current.home.loads = [{id:first.load_id, scanned_at:first.scanned_at, card_ids:[first.card_id, second.card_id]}];
+    $("aside").open = $("closer").open = true;
+    run("renderAside(); renderCloser()");
+    assert.match(words($("asidelist")), /Review-0001.*Review-0002/);
+    assert.match(words($("asidelist")), /Original load of 10 cards/);
+    for (const list of [$("asidelist"), $("closerlist")]) {
+      const rows = list.children.filter(node => node.className === "asiderow").map(words);
+      assert.ok(rows.some(row => /1 of 10.*Review-0001.*10 from the last/.test(row)));
+      const uncertain = rows.find(row => row.includes("Review-0002"));
+      assert.match(uncertain, /Stack position unverified/);
+      assert.doesNotMatch(uncertain, / of |from the last|2026-12-26/);
+    }
+    assert.match(words(run('repairHeadline({card_id:"Review-0002",place:0,total:0})')), /Stack position unverified/);
+    current.cards = cards;
+    current.home.loads = loads;
+    $("aside").open = $("closer").open = false;
+    run("asideBefore = null; renderAside(); renderCloser()");
+  }
+
   // Every entry point validates the current original, not just the old row
   // captured by a click handler. A guided step can move on another device.
   run('state.cards.forEach(c => c.closer_look = ""); state.cards[0].closer_look = "Check corners"; $("closer").open = true; renderCloser()');
@@ -1110,7 +1137,9 @@ async function verifyFeeder(html) {
   const row = index => $("failedlist").children[index];
   assert.doesNotMatch(words(row(0)), /Retry import|Set aside|Discard/);
   assert.match(words(row(0)), /Update CardAtlas/);
-  run('state.failed_scans[0].revision = "1".repeat(64); renderFailedScans()');
+  run('state.failed_scans[0].revision = "1".repeat(64); state.failed_scans[0].rescan_target = "oldbox-0002"; renderFailedScans()');
+  assert.match(words(row(0)), /Second look for oldbox-0002/);
+  assert.match(run('receiptLine({added:0,matches:1,card_ids:[],identified:0,priced:0})'), /0 cards added.*1 to match/);
   const retry = index => row(index).children[1].onclick();
   const savedChoice = (index, protectedImages) =>
     row(index).children[0].children[2].children[protectedImages ? 1 : 0].children[0];
@@ -1148,7 +1177,19 @@ async function verifyFeeder(html) {
   await expectNoPass(() => retry(0));
   assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry/v1",
     body:{name:"saved", batch:"oldbox", revision:"1".repeat(64), check_before_add:true}});
-  finish();
+  const retryJob = state.jobs.scan;
+  retryJob.load_id = "b".repeat(32);
+  retryJob.quality_review = {token:"saved-look", total:1, second_look:true, rescan_target:"oldbox-0002", items:[]};
+  run("adopt(" + JSON.stringify(state.jobs) + ")");
+  assert.match(words($("load-body")), /Second look for oldbox-0002.*Saved scans.*Do not reload/);
+  assert.match(words($("load-actions")), /Save rescan/);
+  delete retryJob.quality_review;
+  retryJob.message = "Stopped before adding cards. Original files kept in Saved scans. Do not reload.";
+  finish("stopped");
+  const stoppedRetry = $("activity").children[0];
+  assert.match(stoppedRetry.className, /warned/);
+  assert.match(words(stoppedRetry), /Saved scans.*Stopped before adding cards/);
+  assert.ok(!words(stoppedRetry).includes("Review import"));
   run('state.failed_scans.push({name:"different", batch:"other", pages:2, revision:"2".repeat(64)},' +
     ' {name:"already", batch:"other", pages:4, protected:true, revision:"3".repeat(64)}); renderFailedScans()');
   assert.ok(!savedChoice(0, false).checked, "An accepted retry consumes the loose choice");
@@ -2713,6 +2754,12 @@ function checkGuideTitles(run) {
     control("home-content", "Resume rescan").onclick();
     result.session = run("centerState.page");
     run("centerDialog.close()");
+    // A second look creates one more capture while the count of originals stays unchanged.
+    run('visits.delete("last-visit.test")');
+    state.activity.cursor++;
+    state.activity.added++;
+    await run("refresh()");
+    result.rescanVisit = words(all(getElementById("home-content")).find(node => node.className === "visit-changes"));
     state.home.source.key = "new";
     await run("refresh()");
     result.newSource = run('visits.get("last-visit.new")');

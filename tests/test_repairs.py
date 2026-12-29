@@ -531,6 +531,18 @@ def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatc
         assert len(rows(api)) == 4
         kept = api.state()["failed_scans"]
         assert len(kept) == 1 and kept[0]["pages"] == 2
+        item, = kept
+        meta = capture._load_failed_meta(api.library, api.library / capture.FAILED_SCANS_DIR / item["name"])
+        api.retry_failed_scan({"name": item["name"], "revision": item["revision"], "check_before_add": True})
+        job = api.jobs["scan"]
+        wait_until(lambda: job.quality_review is not None or job.state != "running")
+        retry = job.as_dict()
+        assert retry["kind"] == "import" and "request_id" not in retry and retry["load_id"] == meta["load_id"]
+        assert retry["quality_review"]["items"] == check["items"]
+        quality.decide(api, {"token": retry["quality_review"]["token"], "action": "stop"})
+        wait_until(lambda: job.state != "running")
+        assert job.step == "stopped" and "Saved scans" in job.message and "Do not reload" in job.message
+        assert api.state()["failed_scans"] == kept and len(rows(api)) == 4
         api.retry_failed_scan({"name": kept[0]["name"]})
         wait_until(lambda: api.jobs["scan"].state != "running")
         assert len(rows(api)) == 5 and not api.state()["failed_scans"]

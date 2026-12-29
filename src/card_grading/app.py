@@ -423,7 +423,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         guide_version = self.guide_version()
         _, rows = read_catalogue(self.library)
         groups = load_history._groups(self.library, rows)
-        settings, places = self.settings(), load_places(rows, groups=groups)
+        settings, places = self.settings(), load_places(rows, self.library, groups=groups)
         copies = copy_positions.Inventory(self.library, rows)
         kept = [row for row in copies.rows if duplicates.original(row)]
         holds = evidence_checks.holds(self.library, rows, grading=True)

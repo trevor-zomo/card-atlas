@@ -12,7 +12,7 @@ const itemsInLoad = load => {
 const receiptLine = load => {
   const left = itemsInLoad(load).length;
   return [cardsOf(load.added) + " added", load.linked && load.linked + " linked", load.removed && load.removed + " removed",
-    load.identified + " identified", load.priced + " priced", left && left + " to review",
+    load.matches && load.matches + " to match", load.identified + " identified", load.priced + " priced", left && left + " to review",
     load.coverage?.incomplete.length && load.coverage.incomplete.length + " with incomplete coverage",
     load.coverage?.inspect.length && load.coverage.inspect.length + " to inspect",
     load.coverage?.rescan.length && load.coverage.rescan.length + " with rescan advice"].filter(Boolean).join(" · ");
@@ -404,7 +404,8 @@ function drawLoadCards(body,actions,load,items,filter) {
     const supported = load.coverage?.backing[cid];
     const row = h("div", {className:"load-card"},
       h("button", {type:"button",className:"load-card-title",id:"load-card-" + cid,onclick:open},
-        h("span", {ariaLabel:"Position " + card.load_place}, String(card.load_place)),
+        h("span", {ariaLabel:card.load_place ? "Position " + card.load_place : unverifiedStack},
+          String(card.load_place || "?")),
         !missing && h("img", {src:imageUrl(card,face,96),alt:"",loading:"lazy"}),
         h("span", {className:"change-copy"}, h("strong", {}, label),
           h("small", {}, [copyName(card), label !== cid && cid,

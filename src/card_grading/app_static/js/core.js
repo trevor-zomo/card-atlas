@@ -685,6 +685,7 @@ function setAsideReason(card) {
     !((uncertain || changed) && /^(?:sells for about|a variation of this card sells for) \$/i.test(text)));
   return reasons.join("; ") || (uncertain ? "Verify the guide match first." : "Check the grade and scan evidence.");
 }
+const unverifiedStack = "Stack position unverified";
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
 // A name as it is written: the catalogue keeps players, makers and teams in capitals ("JOHN O'DONOGHUE")
 const nice = text => String(text || "").toLowerCase()

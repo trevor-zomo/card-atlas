@@ -1726,7 +1726,8 @@ def test_web_checks_before_saving_and_opens_the_right_review(js_runtime, server,
     report = _load_page(js_runtime, server, tmp_path, "--collection")
     assert not report["errors"], report["errors"]
     result = report["collection"]
-    assert result["lastVisit"] == "Since your last visit · 2 cards added · 1 change"
+    assert result["lastVisit"] == "Since your last visit · 2 captures saved · 1 change"
+    assert result["rescanVisit"] == "Since your last visit · 1 capture saved"
     assert result["sameSession"] == result["lastVisit"] and result["newSource"] == result["newPosition"] == ""
     assert result["resume"] == ["review", "box01-0002"]
     assert result["bookmark"] and result["rescanPhoto"] and result["session"] == "session"

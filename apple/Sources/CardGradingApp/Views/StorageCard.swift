@@ -56,7 +56,8 @@ struct StorageCard: View {
                 if let copies = storage.copies.first(where: { $0.cardIDs.contains(card.id) }) {
                     measuredCopies(copies)
                 }
-                Text("Original scan · \(card.id) · \(CardLogic.shortScannedAt(card.scannedAt)) · \(CardLogic.placeText(card))")
+                Text(["Original scan", card.id, store.stackDate(card), CardLogic.placeText(card)]
+                    .filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.note).foregroundStyle(AppColors.muted)
             }.frame(maxWidth: 690).frame(maxWidth: .infinity).padding(16)
         }

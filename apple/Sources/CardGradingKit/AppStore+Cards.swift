@@ -59,13 +59,39 @@ extension AppStore {
         )
     }
 
+    /// An edited timestamp can invalidate a recovered position. Only use the load's
+    /// date for that card if the receipt still includes it.
+    public func stackDate(_ card: Card) -> String {
+        if card.stackPosition == nil, let id = card.loadID, !id.isEmpty {
+            guard let receipt = state.home?.receipt(id), receipt.cardIDs.contains(card.id) else { return "" }
+            return CardLogic.shortScannedAt(receipt.scannedAt)
+        }
+        return CardLogic.shortScannedAt(card.scannedAt)
+    }
+
     public var setAsideCards: [Card] {
-        state.cards
-            .filter(CardLogic.isToSetAside)
-            .sorted { a, b in
-                if a.scannedAt != b.scannedAt { return a.scannedAt > b.scannedAt }
-                return (a.loadPlace ?? 0) < (b.loadPlace ?? 0)
+        let cards = state.cards.filter(CardLogic.isToSetAside)
+        // One changed row can lose its position and timestamp. Use the same ordering
+        // for the whole load, without assigning a physical position to a saved pair.
+        var order: [String: (date: String, index: Int)] = [:]
+        if cards.contains(where: { $0.stackPosition == nil }) {
+            let ids = Set(cards.map(\.id))
+            for load in state.home?.loads ?? [] {
+                for id in load.cardIDs where ids.contains(id) {
+                    order[id] = (load.scannedAt, order.count)
+                }
             }
+            let missing = cards.filter { order[$0.id] == nil }
+            for group in Dictionary(grouping: missing, by: CardLogic.loadKey).values {
+                guard let first = group.first, group.contains(where: { $0.stackPosition == nil }) else { continue }
+                for (index, card) in group.enumerated() { order[card.id] = (first.scannedAt, index) }
+            }
+        }
+        return cards.sorted { a, b in
+            let left = order[a.id] ?? (date: a.scannedAt, index: a.loadPlace ?? 0)
+            let right = order[b.id] ?? (date: b.scannedAt, index: b.loadPlace ?? 0)
+            return left.date == right.date ? left.index < right.index : left.date > right.date
+        }
     }
 
     /// A box can contain several imports. Resolve a joined rescan to the card in the collection.
@@ -98,9 +124,9 @@ extension AppStore {
             return []
         }
         let key = CardLogic.loadKey(newest)
-        return state.cards
-            .filter { CardLogic.loadKey($0) == key }
-            .sorted { ($0.loadPlace ?? 0) < ($1.loadPlace ?? 0) }
+        let cards = state.cards.filter { CardLogic.loadKey($0) == key }
+        guard cards.allSatisfy({ $0.stackPosition != nil }) else { return cards }
+        return cards.sorted { ($0.loadPlace ?? 0) < ($1.loadPlace ?? 0) }
     }
 
     // The library's totals and the submission's sums are the server's own figures.

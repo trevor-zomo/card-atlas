@@ -9,6 +9,7 @@ from pathlib import Path
 from PIL import Image
 
 from card_grading import (
+    acquisition_positions,
     activity,
     assess,
     boundary,
@@ -66,7 +67,7 @@ def is_unread(row: dict) -> bool:
 
 
 def load_places(rows: list[dict], library=None, *, groups=None) -> dict[str, tuple[int, int]]:
-    """Keep original feeder positions across removals. Legacy imports only have the surviving rows."""
+    """Return order and stack size. A zero size keeps the order for sorting only."""
     if groups is None:
         groups = load_history._groups(library, rows)
     places = {}
@@ -78,6 +79,13 @@ def load_places(rows: list[dict], library=None, *, groups=None) -> dict[str, tup
         else:
             ordered = sorted(group, key=lambda r: int(r["position"]) if str(r.get("position") or "").isdigit() else 0)
             places.update({r["card_id"]: (n, len(ordered)) for n, r in enumerate(ordered, 1)})
+    # A stopped pilot adds only its complete pairs. Locate those cards in the
+    # reconciled stack while leaving the actual import receipt unchanged.
+    for cid, position in acquisition_positions.recovery_positions(library, rows).items():
+        if position.requested:
+            places[cid] = position.ordinal, position.requested
+        else:
+            places[cid] = places.get(cid, (0, 0))[0], 0
     return places
 
 
@@ -374,7 +382,10 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
         view["set_aside"] = "; ".join(filter(None, (view["set_aside"], notice)))
     dpi = (finest or {}).get(row.get("card_id"), _dpi(row))
     view["closer_look"] = _closer_look(outlook, min_gain, dpi)
-    view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
+    order, size = (places or {}).get(row.get("card_id"), (0, 0))
+    view["load_place"], view["load_size"] = (order, size) if size else ("", "")
+    if order and not size:
+        view["receipt_order"] = order
     # (a mark that is no longer one, from a catalogue of before: the closer-look list has taken its place)
     view[TRIAGE_COLUMN] = view.get(TRIAGE_COLUMN) if view.get(TRIAGE_COLUMN) in TRIAGE_VALUES else ""
     # how many of the front's four corners a scan showed; empty for a card that was not measured (or not since

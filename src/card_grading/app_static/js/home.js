@@ -63,7 +63,9 @@ function rememberVisit() {
   if (!visits.has(key)) {
     const valid = previous && log.cursor >= previous.cursor && log.added >= previous.added && log.edits >= previous.edits;
     const added = valid && log.added - previous.added, edits = valid && log.edits - previous.edits;
-    const changes = [added && cardsOf(added) + " added", edits && edits + (edits === 1 ? " change" : " changes")].filter(Boolean);
+    // Activity counts every saved capture, including repeat scans of the same card.
+    const changes = [added && added + (added === 1 ? " capture saved" : " captures saved"),
+      edits && edits + (edits === 1 ? " change" : " changes")].filter(Boolean);
     visits.set(key, !valid ? "" : changes.length ? "Since your last visit · " + changes.join(" · ") : "No changes since your last visit");
   }
   store(key, JSON.stringify({cursor:log.cursor, added:log.added, edits:log.edits}));

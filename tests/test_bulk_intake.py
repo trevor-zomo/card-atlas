@@ -1,4 +1,5 @@
 """Recovery and evidence invariants. These tests cannot select or open a scanner."""
+import random
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 
@@ -14,6 +15,7 @@ from card_grading import (  # noqa: E402
     app_settings,
     backup,
     capture,
+    capture_quality,
     card_driver,
     duplicates,
     identify,
@@ -542,13 +544,60 @@ def test_interrupted_distinct_confirmed_request_keeps_its_own_acquisition(tmp_pa
     saved, = app.list_failed_scans(tmp_path)
     monkeypatch.setattr(capture, "scan_pages", forbidden)
     api = sync_api(tmp_path)
-    api.retry_failed_scan({"name": saved["name"]})
+    message = api.retry_failed_scan({"name": saved["name"]})
+    if second:
+        assert saved["rescan_target"] == first["card_id"]
+        assert message.startswith("1 rescan saved for Box") and "card added" not in message
+    else:
+        assert "rescan_target" not in saved and message.startswith("1 card added to Box")
     original, new = app.read_catalogue(tmp_path)[1]
     assert original["source_digest"] == new["source_digest"] and original["load_id"] != new["load_id"]
     assert new["card_id"] == "Box-0002" and (new.get("rescan_target") or "") == (first["card_id"] if second else "")
     assert not app.list_failed_scans(tmp_path)
     assert len(list((tmp_path / scanner_evidence.ARCHIVES).glob("*/manifest.json"))) == 2
     api.close()
+
+
+@pytest.mark.parametrize("target", ["Box-0001", "Box-0002"])
+def test_saved_second_look_checks_the_original_target_before_adding(tmp_path, monkeypatch, target):
+    stack = iter((1, 2, 2))
+
+    def feed(folder, *args, **kwargs):
+        copy = next(stack)
+        for i, path in enumerate(pages(folder)):
+            with Image.open(path) as page:
+                art = Image.frombytes("RGB", (14, 18), random.Random(10 * copy + i).randbytes(14 * 18 * 3))
+                page.paste(art.resize((550, 820), Image.Resampling.NEAREST), (100, 110))
+                page.save(path, dpi=(300, 300))
+        return sorted(folder.glob("*.tif"))
+
+    def stop(*args):
+        raise capture.ReviewStopped("Keep the selected copy for review")
+
+    def keep(name, work, **kwargs):
+        job = Job(name, **kwargs)
+        job.keep_load.set()
+        return work(job)
+
+    monkeypatch.setattr(capture, "scan_pages", feed)
+    for _ in range(2):
+        capture.scan_into_library(tmp_path, "Box", device=DEVICE, operator_confirmed=True)
+    # The saved pair is always copy 2. Only its originally selected target changes.
+    with pytest.raises(capture.ReviewStopped):
+        capture.scan_into_library(tmp_path, "Box", device=DEVICE, operator_confirmed=True,
+                                  on_check=stop, rescan={"second_look": "yes", "rescan_target": target})
+    saved, = app.list_failed_scans(tmp_path)
+    monkeypatch.setattr(capture, "scan_pages", forbidden)
+    api = app.CardApp(tmp_path, "", "")
+    api.start = keep
+    try:
+        api.retry_failed_scan({"name": saved["name"], "revision": saved["revision"], "check_before_add": True})
+        retried = app.read_catalogue(tmp_path)[1][-1]
+        assert retried["rescan_target"] == target and retried["second_look"] == "yes"
+        assert capture.pair_flagged(retried) == (target != "Box-0002")
+        assert not any(issue["code"] == "duplicate" for issue in capture_quality.recorded(retried))
+    finally:
+        api.close()
 
 
 @pytest.mark.parametrize("fronts, protected", [(True, False), (False, True), (True, True)])

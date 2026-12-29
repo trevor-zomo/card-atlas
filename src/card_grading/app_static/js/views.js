@@ -103,7 +103,7 @@ function savedPaperChoice(item, key, index) {
     option("Protected or unsure", protectedRetries, looseRetries));
 }
 const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
-  item.batch, item.dpi, typeof item.protected, item.protected, item.revision, item.review_load_id,
+  item.batch, item.dpi, typeof item.protected, item.protected, item.revision, item.review_load_id, item.rescan_target,
   item.incomplete, item.unassigned, item.missing, item.review_required]);
 const savedLoadAvailable = (item, key) => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
   !positionCheck?.pending && !positionCheck?.dialog &&
@@ -325,7 +325,8 @@ function renderFailedScans() {
     return h("div", { className: "failrow" },
       h("div", { className: "grow" },
         h("b", {}, item.name),
-        h("small", {}, [savedScanCounts(item), item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" · ")),
+        h("small", {}, [savedScanCounts(item), item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`,
+          item.rescan_target && "Second look for " + item.rescan_target].filter(Boolean).join(" · ")),
         addition ? h("p", {className:"transfer-note", role:"status"}, addition.note) : protection),
       canCheckPositions(item) && !addition?.published && h("button", {type:"button", className:"small",
         disabled:!!positionCheck?.pending || submitting || busy("scan") || disconnected() || feedPosting || !!feedReview,
@@ -360,8 +361,17 @@ function stackList(key, cards, rows) {
   $(key + "list").replaceChildren(...rows);
 }
 
+const stackOrder = card => card.load_place || card.receipt_order || 0;
+const stackPlace = card => h("div", {className:"place"}, h("b", {}, String(card.load_place || "?")),
+  card.load_size && h("small", {}, "of " + card.load_size));
+const stackHint = card => !card.load_size ? unverifiedStack :
+  card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`;
+
 function renderAside() {
-  const cards = (state.cards || []).filter(toSetAside).sort((a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || a.load_place - b.load_place);
+  const receipts = new Map((state.home?.loads || []).map(load => [load.id, load]));
+  const source = card => receipts.get(card.load_id) || (card.load_size ? card : {});
+  const cards = (state.cards || []).filter(toSetAside).sort((a, b) =>
+    (source(b).scanned_at || "").localeCompare(source(a).scanned_at || "") || stackOrder(a) - stackOrder(b));
   if (asideBefore !== null && cards.length > asideBefore) beep();
   asideBefore = cards.length;
   $("aside").hidden = !cards.length;
@@ -379,14 +389,16 @@ function renderAside() {
   const rows = [];
   preview.forEach((card, index) => {
     if (!index || loadOf(card) !== loadOf(cards[index - 1]))
-      rows.push(h("div", { className: "asideload" }, `${card.batch} \u00b7 scanned ${scannedAt(card)} \u00b7 ${card.load_size} ${card.load_size === 1 ? "card" : "cards"}`));
+      rows.push(h("div", {className:"asideload"}, [card.batch,
+        source(card).scanned_at && "scanned " + scannedAt(source(card)),
+        card.load_size && "Original load of " + cardsOf(card.load_size)].filter(Boolean).join(" · ")));
     rows.push(h("div", { className: "asiderow" },
-      h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),
+      stackPlace(card),
       h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
       h("div", {},
         h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, asideIds); } }, (nice(card.player) || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
         h("div", { className: "why" }, setAsideReason(card)),
-        h("small", {}, [[card.year, nice(card.brand)].filter(Boolean).join(" "), card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
+        h("small", {}, [[card.year, nice(card.brand)].filter(Boolean).join(" "), stackHint(card)].filter(Boolean).join(" \u00b7 "))),
       h("button", { className: "small", onclick: () => keptApart([card], "yes") }, "Done")));
   });
   stackList("aside", cards, rows);
@@ -407,13 +419,13 @@ function renderCloser() {
   gateIntake();
   const ids = cards.map(card => card.card_id);
   const rows = cards.slice(0, STACK_PREVIEW).map(card => h("div", { className: "asiderow" },
-    h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),
+    stackPlace(card),
     h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
     h("div", {},
       h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, ids); } }, (nice(card.player) || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
       h("div", { className: "why" }, card.closer_look[0].toUpperCase() + card.closer_look.slice(1)),
-      h("small", {}, [`${card.batch}, stack scanned ${scannedAt(card)}`, [card.year, nice(card.brand)].filter(Boolean).join(" "),
-        card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
+      h("small", {}, [card.load_size ? `${card.batch}, stack scanned ${scannedAt(card)}` : card.batch,
+        [card.year, nice(card.brand)].filter(Boolean).join(" "), stackHint(card)].filter(Boolean).join(" \u00b7 "))),
     aiGradingPaused(card) ? h("div", {className:"gain"}, "Review scans") :
     couldEarn(card) === null ? h("div", {className:"gain"}, "Check grade and prices") :
     h("div", { className: "gain" }, "+" + moneyShort(couldEarn(card)),
@@ -447,7 +459,7 @@ function renderLastLoad() {
   $("lastload").hidden = !newest;
   if (!newest) return;
   const cards = latest ? cardsFor(latest.card_ids) :
-    state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => a.load_place - b.load_place);
+    state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => stackOrder(a) - stackOrder(b));
   const count = test => cards.filter(test).length;
   const unread = count(isUnread), look = count(needsLook);
   $("lastinfo").textContent = latest ? [loadName(latest),receiptLine(latest)].join(" · ") : [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,

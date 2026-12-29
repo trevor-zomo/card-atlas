@@ -110,7 +110,7 @@ def describe(app, row, records, places):
         problem = reader_images.previous_pair_issue(app.library, row)
     if problem and problem != identity_review.SIZE_WARNING:
         problem = identity_review.checklist_conflict(app.guide_at_hand, reading) or problem
-    return {"card_id": row["card_id"], "place": place, "total": total,
+    return {"card_id": row["card_id"], "place": place if total else 0, "total": total,
             # Use the same stored declaration as the replacement crop. The
             # library view can show an inherited hold without a persisted mark.
             "protected": protection.held(row),

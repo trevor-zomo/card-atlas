@@ -127,7 +127,8 @@ def history(library, cards, identities, waiting, *, groups=None) -> list[dict]:
         groups = _groups(library, cards)
     views = {card["card_id"]: card for card in cards}
     for key, (receipt, created, rows) in groups.items():
-        group = sorted((views[row["card_id"]] for row in rows), key=lambda c: c["load_place"])
+        group = sorted((views[row["card_id"]] for row in rows),
+                       key=lambda c: c["load_place"] or c.get("receipt_order", 0))
         first = group[0] if group else {}
         kept = [c for c in group if duplicates.original(c)]
         ids = [c["card_id"] for c in group]

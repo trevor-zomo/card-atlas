@@ -257,7 +257,9 @@ def list_failed_scans(library: Path, *, name: str | None = None) -> list[dict]:
             default_batch = meta.get("batch") or capture.failed_batch(path.name)
             pilot = (not revision and meta.get("pilot_cards") and isinstance(meta.get("load_id"), str)
                      and re.fullmatch("[0-9a-f]{32}", meta["load_id"]))
+            target = meta.get("rescan_target") if revision and meta.get("load_id") and duplicates.pending(meta) else ""
             found.append((changed, {"name": path.name, "pages": pages, "batch": default_batch,
+                                    **({"rescan_target": target} if isinstance(target, str) and target else {}),
                                     **({"review_required": True} if review else {}),
                                     **({"review_load_id": meta["load_id"]} if pilot else {}),
                                     **({"revision": revision} if revision else {}),

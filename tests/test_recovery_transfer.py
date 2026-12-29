@@ -7,7 +7,7 @@ import threading
 import pytest
 from PIL import Image, ImageDraw
 
-from card_grading import app_cards, backup, capture, catalogue, dashboard, evidence_checks, scan_backing, scans
+from card_grading import app, app_cards, backup, capture, catalogue, dashboard, evidence_checks, scan_backing, scans
 from card_grading import recovery_reservations as reservations
 from card_grading import recovery_transfer as transfer
 from card_grading import scanner_evidence as evidence
@@ -15,7 +15,7 @@ from card_grading.recovery_source import inspect_pilot_source
 from card_grading.scanner_guard import CaptureError
 from synthetic_surround import textured_backing
 from test_recovery_archive import _decision
-from test_recovery_inventory import _request, _short_source, _snapshot
+from test_recovery_inventory import _pilot, _request, _short_source, _snapshot
 from test_recovery_inventory import images as _frames
 from test_recovery_inventory import pilot as pilot
 
@@ -63,6 +63,98 @@ def _rows(library):
     return capture.read_catalogue(library / catalogue.CATALOGUE_FILE)[1]
 
 
+def test_one_recovered_card_keeps_its_place_in_the_requested_ten_without_inflating_receipts(
+        tmp_path, images, monkeypatch):
+    folder, meta = _pilot(tmp_path, images, 10)
+    for path in folder.glob("page_000[3456].*"):
+        path.unlink()
+    driver = evidence.read_object(folder / "sane.json")
+    evidence.atomic_json(folder / "sane.json", driver | {"pilot_cards": 10, "pages": driver["pages"][:2]})
+    evidence.record_transfer(tmp_path, folder, meta, None)
+    selected = {"name": folder.name, "load_id": meta["load_id"]}
+    source = inspect_pilot_source(tmp_path, **selected)
+    decision = _decision(source, ("pair",) + ("missing",) * 9)
+    transfer.recover(tmp_path, **selected, decision=decision)
+
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    monkeypatch.setattr(app.CardApp, "reader_state", lambda self: {"reachable": False})
+    monkeypatch.setattr(app.CardApp, "grader_state", lambda self: {"reachable": False})
+    api = app.CardApp(tmp_path, "", "")
+    try:
+        state = api.state()
+    finally:
+        api.close()
+    card, = state["cards"]
+    receipt, = state["home"]["loads"]
+    assert (card["load_place"], card["load_size"]) == (1, 10)
+    assert (receipt["captured"], receipt["added"], receipt["removed"]) == (1, 1, 0)
+
+
+def test_unverified_recovery_keeps_receipt_order_but_withholds_stack_directions(tmp_path, review, monkeypatch):
+    from card_grading import app_pipeline, cleanup, recovery_archive, repairs
+
+    selected, decision = review
+    transfer.recover(tmp_path, **selected, decision=decision)
+    sheet = tmp_path / catalogue.CATALOGUE_FILE
+    columns, rows = capture.read_catalogue(sheet)
+    first, second = (row["card_id"] for row in rows)
+    archive = tmp_path / recovery_archive.RECOVERIES / selected["load_id"]
+    assert app_cards.load_places(rows) == {first: (1, 0), second: (2, 0)}
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    monkeypatch.setattr(app.CardApp, "reader_state", lambda self: {"reachable": False})
+    monkeypatch.setattr(app.CardApp, "grader_state", lambda self: {"reachable": False})
+    notices = []
+    monkeypatch.setattr(app, "notify", lambda title, text: notices.append(text))
+    monkeypatch.setattr(app_pipeline, "set_aside", lambda *args: True)
+    monkeypatch.setattr(app_pipeline.rescan_center, "join", lambda *args: [])
+    api = app.CardApp(tmp_path, "", "")
+    monkeypatch.setattr(api, "_check_and_price", lambda *args, **kwargs: [])
+    settings = api.settings() | {"notify": True}
+    monkeypatch.setattr(api, "settings", lambda: settings)
+
+    def check(verified):
+        state = api.state()
+        receipt, = state["home"]["loads"]
+        assert receipt["card_ids"] == [first, second]
+        assert (receipt["captured"], receipt["added"], receipt["removed"]) == (2, 2, 0)
+        detail = repairs.detail(api, second)
+        entries = {v["card_id"]: v for v in [detail["card"], *detail["neighbors"]]}
+        checks = [{"card_id": second, "kind": "pair", "reason": "Compare both faces"}]
+        step = cleanup.view(api, _rows(tmp_path), {"items": []}, checks, {}, None)["current"]
+        assert step["scan"] == detail["card"]
+        job = app.Job("Check a saved load", writes_catalogue=False)
+        api._process(job)
+        for card in state["cards"]:
+            cid = card["card_id"]
+            i = receipt["card_ids"].index(cid) + 1
+            assert (card["load_place"], card["load_size"]) == ((i, 3) if cid in verified else ("", ""))
+            assert (entries[cid]["place"], entries[cid]["total"]) == ((i, 3) if cid in verified else (0, 0))
+            if cid in verified:
+                assert f"card {i} of 3" in notices[-1]
+            else:
+                assert card["receipt_order"] == i
+                assert cid in notices[-1] and "Stack position unverified" in notices[-1]
+            assert f"card {i} of 2" not in notices[-1] and "of 0" not in notices[-1]
+        assert notices[-1] in job.log[-1]
+
+    try:
+        moved = archive.rename(tmp_path / "missing-archive")
+        check(set())
+        moved.rename(archive)
+        check({first, second})
+        # The CSV position can disappear while the publication roster survives.
+        # Do not let the shorter import receipt then stand in for the full stack.
+        partial = [rows[0], {**rows[1], "recovery_position": ""}]
+        assert app_cards.load_places(partial, tmp_path) == {first: (1, 3), second: (2, 0)}
+        stripped = [{**row, "recovery_position": "", "front_original": "", "back_original": ""} for row in rows]
+        assert app_cards.load_places(stripped, tmp_path) == {first: (1, 0), second: (2, 0)}
+        rows[1]["scanned_at"] = "2025-01-02T03:04:05"
+        capture.write_catalogue(sheet, columns, rows[::-1])
+        check({first})
+    finally:
+        api.close()
+
+
 def test_recovery_verifies_full_pages_keeps_every_physical_position_and_permanent_receipt(
         tmp_path, pilot, review, tmp_path_factory):
     selected, decision = review
@@ -78,6 +170,8 @@ def test_recovery_verifies_full_pages_keeps_every_physical_position_and_permanen
             assert image.format == "JPEG" and max(image.size) == 960
     rows = transfer.recover(tmp_path, **selected, decision=decision)
     assert len(rows) == 2 and len(_rows(tmp_path)) == 2
+    assert app_cards.load_places(rows, tmp_path) == {"Review-0001": (1, 3), "Review-0002": (2, 3)}
+    assert app_cards.load_places(rows[1:], tmp_path) == {"Review-0002": (2, 3)}
     assert before == _snapshot(pilot[0])
     published = transfer.compare(tmp_path, **selected)
     assert published["published"] is True and published["card_ids"] == ["Review-0001", "Review-0002"]

@@ -160,7 +160,14 @@ class PipelineMixin:
         with self._pipeline_lock:
             self._new_cards |= {row["card_id"]: batch for row in rows}
         self._go_on()
-        summary = [f"{cards_of(len(rows))} added to {batch}"]
+        # The receipt and collection count originals only. A pending match is still a rescan.
+        added = sum(map(duplicates.original, rows))
+        summary = [f"{cards_of(added)} added to {batch}"] if added else []
+        if rescans := len(rows) - added:
+            label = "1 rescan" if rescans == 1 else f"{rescans} rescans"
+            summary.append(f"{label} saved for {batch}")
+            if not added:
+                summary.append("No new cards")
         if count := sum(map(protection.held, rows)):
             summary.append(f"{count} protected · received images saved, automatic grading paused")
         if fronts_only:
@@ -888,9 +895,9 @@ class PipelineMixin:
             job.stoppable = True
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
             rows = capture.import_folder(
-                folder, self.library, batch, bool(options.get("single_sided")), protected=protected,
+                folder, self.library, batch, single_sided, protected=protected,
                 receipt=receipt, selection=revision,
-                stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
+                stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, review),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
             summary = self._added(job, rows) if rows else capture.ALREADY_ADDED
@@ -901,11 +908,16 @@ class PipelineMixin:
         # can then wait for a quality decision without holding the catalogue lock.
         with self.lock:
             folder, meta, revision = self._failed_scan_folder(options.get("name") or "", options.get("revision", ""))
+            # The Retry form selects a saved load. Check the same copy and sides that
+            # import_folder restores from its revision-bound acquisition settings.
+            single_sided = meta.get("single_sided", bool(options.get("single_sided")))
+            review = meta | {"single_sided": single_sided, "check_before_add": options.get("check_before_add")}
             receipt = capture.ImportSession(self.library, "saved", folder, activity=True)
             batch = str(meta.get("batch") or options.get("batch") or capture.failed_batch(folder.name)).strip()
             _check_batch(batch)
             rescan = rescan_center.prepare(self.library, options | {"batch": batch})
-            return self.start(f"Retry {folder.name}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
+            return self.start(f"Retry {folder.name}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import",
+                              recovery_id=meta.get("load_id", ""))
 
     def delete_failed_scan(self, options: dict) -> dict:
         with self.lock:
@@ -1017,9 +1029,15 @@ class PipelineMixin:
                                           holds.get(row["card_id"], "")), settings)
                  and duplicates.original(row)]   # a second scan is no further card
         if aside:
-            cards = [f"card {places[row['card_id']][0]} of {places[row['card_id']][1]} "
-                     f"{(row.get('player') or row['card_id']).title()} #{row.get('card_number') or '?'}"
-                     for row in aside]
+            cards = []
+            for row in aside:
+                cid = row["card_id"]
+                place, total = places[cid]
+                if total:
+                    cards.append(f"card {place} of {total} {(row.get('player') or cid).title()} "
+                                 f"#{row.get('card_number') or '?'}")
+                else:
+                    cards.append(f"{cid} · Stack position unverified")
             # which ones is for the page's list and the notification: the message only says how many
             job.say("To set aside: " + ", ".join(cards))
             said.append(f"{len(aside)} to set aside")

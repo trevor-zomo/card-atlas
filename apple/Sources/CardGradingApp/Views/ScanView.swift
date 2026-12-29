@@ -1315,6 +1315,21 @@ struct ScanView: View {
         }
     }
 
+    private func stackNumber(_ card: Card, color: Color) -> some View {
+        let position = card.stackPosition
+        return VStack(spacing: 0) {
+            Text(position.map { String($0.place) } ?? "?")
+                .font(.title2.weight(.bold).monospacedDigit())
+                .foregroundStyle(color)
+            if let position {
+                Text("of \(position.total)")
+                    .font(.fine.monospacedDigit())
+                    .foregroundStyle(AppColors.muted)
+            }
+        }
+        .frame(width: 48)
+    }
+
     private func pullList(_ cards: [Card]) -> some View {
         let allIds = cards.map(\.cardId)
         let shown = Array(cards.prefix(Self.stackPreview))
@@ -1324,25 +1339,16 @@ struct ScanView: View {
                 .foregroundStyle(AppColors.muted)
             ForEach(Array(shown.enumerated()), id: \.element.id) { index, card in
                 if index == 0 || CardLogic.loadKey(card) != CardLogic.loadKey(cards[index - 1]) {
-                    let size = card.loadSize ?? 0
-                    Text("\(card.batch) \u{00b7} \(CardLogic.shortScannedAt(card.scannedAt)) \u{00b7} \(size) \(size == 1 ? "card" : "cards")")
+                    let size = card.stackPosition.map { "Original load of " + Activity.cards($0.total) } ?? ""
+                    let parts = [card.batch, store.stackDate(card), size]
+                    Text(parts.filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.note.weight(.semibold))
                         .foregroundStyle(AppColors.muted)
                         .padding(.top, 6)
                 }
                 Divider()
                 HStack(spacing: 12) {
-                    VStack(spacing: 0) {
-                        Text(card.loadPlace.map(String.init) ?? "?")
-                            .font(.title2.weight(.bold).monospacedDigit())
-                            .foregroundStyle(AppColors.alert)
-                        if let size = card.loadSize {
-                            Text("of \(size)")
-                                .font(.fine.monospacedDigit())
-                                .foregroundStyle(AppColors.muted)
-                        }
-                    }
-                    .frame(width: 48)
+                    stackNumber(card, color: AppColors.alert)
 
                     ZStack {
                         AppColors.raisedBackground
@@ -1380,9 +1386,7 @@ struct ScanView: View {
 
                         let tail = [
                             [card.year, CardLogic.nice(card.brand)].filter { !$0.isEmpty }.joined(separator: " "),
-                            (card.loadSize ?? 0) > 1 && card.loadPlace != nil
-                                ? "\((card.loadSize ?? 0) - (card.loadPlace ?? 0) + 1) from end"
-                                : "",
+                            card.stackHint ?? "",
                         ].filter { !$0.isEmpty }.joined(separator: " \u{00b7} ")
                         if !tail.isEmpty {
                             Text(tail)
@@ -1471,26 +1475,15 @@ struct ScanView: View {
 
     private func closerLookRow(_ card: Card, allIds: [String]) -> some View {
         // Where the card is: its box, and its place in the stack it was scanned with.
+        let date = store.stackDate(card)
         let whereabouts = [
             card.batch.isEmpty ? nil : card.batch,
-            card.scannedAt.isEmpty ? nil : "stack of \(CardLogic.shortScannedAt(card.scannedAt))",
-            (card.loadSize ?? 0) > 1 && card.loadPlace != nil
-                ? "\((card.loadSize ?? 0) - (card.loadPlace ?? 0) + 1) from end"
-                : nil,
+            date.isEmpty ? nil : "stack of \(date)",
+            card.stackHint,
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")
 
         return HStack(spacing: 12) {
-            VStack(spacing: 0) {
-                Text(card.loadPlace.map(String.init) ?? "?")
-                    .font(.title2.weight(.bold).monospacedDigit())
-                    .foregroundStyle(AppColors.warn)
-                if let size = card.loadSize {
-                    Text("of \(size)")
-                        .font(.fine.monospacedDigit())
-                        .foregroundStyle(AppColors.muted)
-                }
-            }
-            .frame(width: 48)
+            stackNumber(card, color: AppColors.warn)
 
             ZStack {
                 AppColors.raisedBackground
@@ -1572,10 +1565,11 @@ struct ScanView: View {
         let checks = receipt.flatMap { store.state.home?.reviewItems(loadID: $0.id) } ?? []
         let unread = cards.filter(\.unread).count
         let look = cards.filter(\.needsLook).count
+        let date = store.stackDate(newest)
         let info = [
             newest.batch,
             "\(cards.count) \(cards.count == 1 ? "card" : "cards")",
-            CardLogic.shortScannedAt(newest.scannedAt),
+            date.isEmpty ? nil : date,
             unread > 0 ? "\(unread) unread" : "\(cards.filter { !$0.cardCode.isEmpty }.count) identified",
             look > 0 ? "\(look) to review" : nil,
         ].compactMap { $0 }.joined(separator: " \u{00b7} ")

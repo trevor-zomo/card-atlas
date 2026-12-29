@@ -109,7 +109,7 @@ struct CleanupView: View {
         let scan = step.scan
         let record = store.card(withId: step.cardID)
         let title = record.flatMap { $0.cardCode.isEmpty || $0.player.isEmpty ? nil : CardLogic.displayTitle($0) }
-        let facts = [title == nil ? "" : step.title, record?.batch ?? "", "Card \(scan.place) of \(scan.total)",
+        let facts = [title == nil ? "" : step.title, record?.batch ?? "", scan.stackPosition?.title ?? StackPosition.unverified,
                      record?.copyLabel ?? "", step.cardID]
         return SectionCard(spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {

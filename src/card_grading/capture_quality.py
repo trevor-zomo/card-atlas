@@ -398,6 +398,9 @@ def load_review(app, job, options):
     if not options.get("check_before_add"):
         return None
 
+    saved = job.kind == "import" and bool(job.recovery_id)
+    feeder = job.kind == "scan" or saved
+
     def review(loaded, swaps, mispaired):
         rows = read_catalogue(app.library)[1]
         known = index(app.library, rows)
@@ -423,7 +426,7 @@ def load_review(app, job, options):
                     with Image.open(page.path) as image:
                         images[side] = image.convert("RGB")
                     notes[side] = page.note
-            issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
+            issues = inspect_pair(app.library, images, notes, known, number=i, feeder=feeder,
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
             reused = i - 1 in contested and pairing == "named"
             if reused:
@@ -434,7 +437,7 @@ def load_review(app, job, options):
                 if not any(w["code"] == "pair" for w in issues):
                     issues.append(issue("pair", advice=warning))
             if mispaired is not None and i - 1 >= mispaired:
-                tip = (MISSING_FEED_PAGE if job.kind == "scan"
+                tip = (MISSING_FEED_PAGE if feeder
                        else "A page may be missing. Check the order of this load.")
                 issues.append(issue("pair", advice=tip))
             if (job.kind != "upload" and not any(w["code"] == "pair" for w in issues)
@@ -445,14 +448,18 @@ def load_review(app, job, options):
         if not flagged or job.kind == "upload":
             return flagged
         job.at("review", len(flagged), len(loaded))
+        stopped = ("Stopped before adding cards. Original files kept in Saved scans. Do not reload."
+                   if saved else "Stopped before adding cards. Original files kept.")
         job.quality_review = {"token": secrets.token_hex(16), "total": len(loaded),
+                              **({"second_look": True, "rescan_target": options.get("rescan_target") or ""}
+                                 if options.get("second_look") else {}),
                               "items": [{"index": n, "issues": items} for n, items in flagged.items()]}
         try:
             while not job.keep_load.wait(0.25):
                 if job.stop.is_set() or app._closed.is_set():
-                    raise capture.ReviewStopped("Stopped before adding cards. Original files kept.")
+                    raise capture.ReviewStopped(stopped)
             if job.stop.is_set():
-                raise capture.ReviewStopped("Stopped before adding cards. Original files kept.")
+                raise capture.ReviewStopped(stopped)
         finally:
             job.quality_review = None
         return flagged

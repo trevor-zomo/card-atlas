@@ -51,12 +51,16 @@ def images(tmp_path_factory):
 
 @pytest.fixture
 def pilot(tmp_path, images):
+    return _pilot(tmp_path, images, 3)
+
+
+def _pilot(tmp_path, images, count):
     folder = tmp_path / capture.FAILED_SCANS_DIR / "Review-20261228-120000-000001"
     shutil.copytree(images, folder)
     (tmp_path / ".scan_requests/loads").mkdir(parents=True)
     meta = evidence.start_acquisition(tmp_path, folder, {
         "batch": "Review", "spool": folder.name, "load_id": "a" * 32, "single_sided": False,
-        "dpi": 600, "turned_sides": ["back"], "pilot_cards": 3, "request_id": "test-recovery",
+        "dpi": 600, "turned_sides": ["back"], "pilot_cards": count, "request_id": "test-recovery",
     })
     evidence.atomic_json(folder / "request.json", evidence.pilot_request(meta))
     return folder, meta

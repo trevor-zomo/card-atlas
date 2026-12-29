@@ -858,6 +858,81 @@ struct LanesTests {
         }
     }
 
+    @Test("Recovered cards and repairs only describe verified positions in the original stack")
+    func recoveredStackLabels() throws {
+        func scan(_ place: Int, _ total: Int) throws -> RepairScan {
+            let row = """
+            {"card_id":"B","version":"v","manual":false,"front_name":"","back_name":"","number":"",
+             "warning":"","place":\(place),"total":\(total),"front_rotation":0,"back_rotation":0}
+            """
+            return try JSONDecoder().decode(RepairScan.self, from: Data(row.utf8))
+        }
+        let second = Card(cardId: "B", loadPlace: 2, loadSize: 10)
+        let repair = try scan(2, 10)
+        #expect(second.stackPosition?.title == "Card 2 of 10")
+        #expect(repair.stackPosition == second.stackPosition)
+        #expect(second.stackHint == "9 from end")
+        #expect(Card(cardId: "A", loadPlace: 1, loadSize: 1).stackHint == nil)
+        #expect(Card(cardId: "B", loadPlace: 2).stackPosition == nil)
+        #expect(Card(cardId: "B", loadSize: 2).stackPosition == nil)
+        for (place, total) in [(0, 0), (0, 10), (2, 0), (2, 1), (-1, 1)] {
+            let unknown = try scan(place, total)
+            #expect(unknown.stackPosition == nil)
+            let card = Card(cardId: "B", loadPlace: place, loadSize: total)
+            #expect(card.stackPosition == nil)
+            #expect(card.stackHint == "Stack position unverified")
+        }
+    }
+
+    @Test("A recovered load keeps receipt order when a position or its timestamp is uncertain")
+    @MainActor func recoveredStackOrder() async throws {
+        try await withStore { store in
+            let fixture = """
+            {"library":"/cards","home":{"source":{"key":"A","label":"Mac","host":"mock","name":"cards"},
+             "tasks":[],"boxes":[],"batch":"Review","recent":[],"loads":[
+             {"id":"pilot","batch":"Review","scanned_at":"2026-12-21","card_ids":["A","B"],"value":"",
+              "captured":2,"added":2,"removed":0,"linked":0,"matches":0,"identified":0,
+              "measured":0,"graded":0,"priced":0,"aside":2,"waiting":{}}]},
+             "cards":[
+             {"card_id":"B","batch":"Review","scanned_at":"2026-12-22","load_id":"pilot","set_aside":"Inspect",
+              "load_place":"","load_size":""},
+             {"card_id":"A","batch":"Review","scanned_at":"2026-12-21","load_id":"pilot","set_aside":"Inspect",
+              "load_place":1,"load_size":10}]}
+            """
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(fixture.utf8))
+            #expect(store.lastLoadCards.map(\.id) == ["A", "B"])
+            #expect(store.setAsideCards.map(\.id) == ["A", "B"])
+            #expect(CardLogic.placeText(store.state.cards[0]).isEmpty)
+            #expect(CardLogic.placeText(store.state.cards[1]) == "card 1 of 10")
+            #expect(store.state.cards[0].stackPosition == nil)
+            #expect(store.state.cards[0].stackHint == "Stack position unverified")
+            #expect(store.stackDate(store.state.cards[0]) == "2026-12-21")
+            #expect(store.stackDate(store.state.cards[1]) == "2026-12-21")
+
+            // A missing archive may leave every member unverified.
+            store.state.cards[1].loadPlace = nil
+            store.state.cards[1].loadSize = nil
+            #expect(store.setAsideCards.map(\.id) == ["A", "B"])
+            #expect(store.setAsideCards.allSatisfy { $0.stackPosition == nil })
+            store.state.cards[1].loadPlace = 1
+            store.state.cards[1].loadSize = 10
+
+            // Keep catalogue order when the receipt is absent.
+            store.state.home = nil
+            store.state.cards.reverse()
+            #expect(store.stackDate(store.state.cards[1]).isEmpty)
+            #expect(store.lastLoadCards.map(\.id) == ["A", "B"])
+            #expect(store.setAsideCards.map(\.id) == ["A", "B"])
+            store.state.cards[1].scannedAt = store.state.cards[0].scannedAt
+            store.state.cards[1].loadPlace = 2
+            store.state.cards[1].loadSize = 10
+            store.state.cards.reverse()
+            #expect(store.setAsideCards.map(\.id) == ["A", "B"])
+            #expect(store.lastLoadCards.map(\.id) == ["A", "B"])
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
     @Test("Startup, reconnection and queue-driven library refresh never discover hardware")
     @MainActor func feederDiscoveryIsExplicit() async throws {
         try await withStore { store in

@@ -54,12 +54,13 @@ function watchLoadCheck(job) {
 function showLoadCheck(review) {
   if (!review || decidingLoad || lanes.scan?.quality_review?.token !== review.token) return;
   const body = $("load-body"), actions = $("load-actions");
-  const tip = lanes.scan.kind === "scan" ?
+  const tip = lanes.scan.kind === "scan" || lanes.scan.load_id ?
     "If you stop, check Saved scans for any pages. Use those files only. Do not reload." :
     "If you stop, your original files stay in place.";
   const status = h("p", {className:"center-note", role:"status"});
+  const target = review.rescan_target ? "Second look for " + review.rescan_target + ". " : "";
   body.replaceChildren(h("h3", {}, review.items.length + " of " + cardsOf(review.total) + " flagged"),
-    centerText("This load is paused. Check the positions below against your stack. " + tip),
+    centerText(target + "This load is paused. Check the positions below against your stack. " + tip),
     ...review.items.map(item => h("section", {className:"flagged-card"}, h("strong", {}, "Card " + item.index),
       captureIssues(item.issues))), status);
   const decide = async action => {
@@ -76,7 +77,8 @@ function showLoadCheck(review) {
       keep.disabled = stop.disabled = $("load-close").disabled = decidingLoad = false;
     }
   };
-  const keep = centerButton("Add " + cardsOf(review.total), () => decide("keep"), "primary");
+  const save = review.total === 1 ? "Save rescan" : "Save " + review.total + " rescans";
+  const keep = centerButton(review.second_look ? save : "Add " + cardsOf(review.total), () => decide("keep"), "primary");
   const stop = centerButton("Stop before adding", () => decide("stop"));
   actions.replaceChildren(stop, keep);
   if (!loadDialog.open) loadDialog.showModal();
@@ -245,7 +247,7 @@ function repairNav(cardId) {
 }
 function repairHeadline(entry) {
   return h("div", {className:"repair-heading"}, h("h3", {}, entry.card_id),
-    h("span", {}, "Card " + entry.place + " of " + entry.total + " in load"));
+    h("span", {}, entry.total ? "Card " + entry.place + " of " + entry.total + " in load" : unverifiedStack));
 }
 function repairIdentityButton(id, multiple = false) {
   const item = identityQueue().items.find(i => i.card_id === id);
@@ -302,7 +304,7 @@ async function showRepair(cardId, around = "") {
           change.disabled = !repairImages(entry)?.[side + "_file"] || !repairImages(other)?.[side + "_file"];
           actions.append(change);
         }
-        grid.append(h("section", {className:"neighbor"}, h("strong", {}, other.card_id + " · " + other.place),
+        grid.append(h("section", {className:"neighbor"}, h("strong", {}, other.card_id + " · " + (other.total ? other.place : "?")),
           h("div", {className:"repair-pair"}, repairFace(other,"front",{compact:true}),
             repairFace(other,"back",{compact:true})), actions));
       }
