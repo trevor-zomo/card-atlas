@@ -345,3 +345,47 @@ def test_a_second_look_never_automatically_combines_plastic_with_loose_paper(tmp
         _, waiting = app.read_catalogue(tmp_path)[1]
         assert waiting["second_look"] == "review" and waiting["rescan_reason"] == protection.PAIR_REVIEW
         assert not waiting.get("same_as") and not waiting.get("scan_grade")
+
+
+def partial_wrap(*, left=20, right=20, height=390, colour=(145, 156, 169),
+                 gap=0, printed=False, shadow=False, angle=0):
+    """A standard cream card with a partial, cool outside layer on both long sides."""
+    backing = (195, 204, 212)
+    image = Image.new("RGB", (1250, 1230), backing)
+    start, stop = (250 + left, 1000 - right) if printed else (250, 1000)
+    image.paste(colour, (start - left, 260, stop + right, 260 + height))
+    if gap:
+        image.paste(backing, (start - gap, 260, stop + gap, 260 + height))
+    if shadow:
+        for i in range(left):
+            grey = tuple(v - round(52 * i / left) for v in backing)
+            image.paste(grey, (start - left + i, 260, stop + right - i, 260 + height))
+    image.paste((240, 230, 221), (start, 90, stop, 1140))
+    image.paste((106, 29, 26), (start + 40, 180, stop - 40, 1030))
+    if angle:
+        image = image.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=backing)
+    image.info["dpi"] = (300, 300)
+    return image
+
+
+@pytest.mark.parametrize("angle", [0, 2, -3])
+def test_partial_layer_is_a_hold_even_without_complete_outer_contour(angle):
+    image = partial_wrap(angle=angle)
+    for rotation in (None, Image.Transpose.ROTATE_90, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_270):
+        page = image if rotation is None else image.transpose(rotation)
+        assert capture.PageAnalysis(page).protected
+
+
+@pytest.mark.parametrize("changes", [
+    {"left": 0, "right": 0}, {"left": 0}, {"right": 0}, {"height": 60},
+    {"colour": (149, 129, 110)}, {"printed": True}, {"shadow": True}, {"gap": 10},
+])
+def test_partial_layer_requires_two_sustained_separate_borders(changes):
+    assert not capture.PageAnalysis(partial_wrap(**changes)).protected
+
+
+def test_partial_layer_missing_scale_requires_explicit_declaration():
+    image = partial_wrap()
+    image.info.clear()
+    assert not capture.PageAnalysis(image).protected
+    assert capture.PageAnalysis(image, declared=True).protected

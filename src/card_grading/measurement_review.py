@@ -11,11 +11,23 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import activity, capture, catalogue, condition, confidence, duplicates, prices, protection, specimens
+from card_grading import (
+    activity,
+    capture,
+    catalogue,
+    condition,
+    confidence,
+    duplicates,
+    prices,
+    protection,
+    scan_backing,
+    specimens,
+)
 from card_grading.app_cards import (
     MEASURE_COLUMNS,
     cards_of,
     finest_scans,
+    intact_sources,
     is_stale,
     measure_centering,
     measurement_groups,
@@ -39,6 +51,10 @@ def _signature(library: Path, scans: list[dict]) -> str:
     digest = hashlib.sha256()
     for row in scans:
         info = [row.get(k) or "" for k in ("card_id", "scanned_at", "front_file", "back_file", "dpi", "card_code")]
+        if row.get("source_digest") or row.get("front_backing") or row.get("back_backing"):
+            info.extend(row.get(k) or "" for k in ("source_digest", "front_original", "back_original",
+                                                    "front_backing", "back_backing"))
+            info.append(intact_sources(library, row))
         digest.update(json.dumps([*info, capture.is_cut_off(row)]).encode())
         for key in ("front_file", "back_file"):
             try:
@@ -220,6 +236,10 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") ->
     expected = change["before"]
     if undo_id:
         expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
+    # Reviews saved before per-corner backing was recorded have these
+    # columns implicitly empty. A new nonempty observation still invalidates them.
+    defaults = {scan_backing.COLUMN: "", scan_backing.EXTRA: "", scan_backing.CONFLICT: ""}
+    expected = {cid: defaults | values for cid, values in expected.items()}
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
             or _signature(library, group) != change["signature"]):
         raise ApiError(f"{change['card_id']} changed since this review. No changes applied. Preview it again.",
@@ -230,7 +250,7 @@ def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) ->
     for row in group:
         if undo:
             row.update(change["before"][row["card_id"]])
-            if not any(row[k] for k in MEASURE_COLUMNS):
+            if not any(row.get(k) for k in MEASURE_COLUMNS):
                 row[REVISION] = "undone-" + run_id  # Do not auto-measure this card again on the next idle tick.
         else:
             row.update(change["after"], measurement_revision=run_id)

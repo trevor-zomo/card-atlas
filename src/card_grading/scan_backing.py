@@ -1,0 +1,257 @@
+"""Separate visible wear from evidence of backing in a full FF-680W frame.
+
+All four raw distances are in incoming scanner axes. A saved crop can disqualify
+a reading but can never increase the support measured on the incoming page.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+from PIL import Image
+
+from card_grading import card_driver, condition, feeder_diagnostics, scans
+
+EDGES = ("leading", "right", "trailing", "left")
+AXES = ("top", "right", "bottom", "left")
+SITES = frozenset(f"{side} {corner}" for side in ("front", "back") for corner in condition.CORNERS)
+COLUMN = "backing_sites"
+EXTRA = "backing_review"
+CONFLICT = "backing_conflicts"
+
+
+def window(size: tuple[int, int]) -> int | None:
+    """Recognise the standard short-edge frame for consistency checks only. Never set DPI from it."""
+    width, height = size
+    for expected in (300, 600):
+        if width == (round(110 * expected / 25.4) & ~7) and 3.5 * expected <= height <= round(100 * expected / 25.4):
+            return expected
+    return None
+
+
+def suspect_entry(scan: np.ndarray, dpi: float) -> bool:
+    """Flat, repeated or directly copied rows cannot establish a physical leading margin.
+
+    An arbitrary textured edit can also defeat a visual test. Require the retained
+    original pair and matching readback separately before crediting any clearance.
+    """
+    from card_grading import capture
+
+    height, width = scan.shape[:2]
+    rows = max(2, round(capture.EXTRACT_SURROUND_MM * dpi / 25.4))
+    if width < 100 or height < 4 * rows:
+        return False
+    head = scan[:rows]
+    if card_driver.textured_rows(Image.fromarray(head)):
+        samples = scan[:, ::max(1, width // 8)]
+        matches = np.flatnonzero((samples[rows:height - rows + 1] == samples[0]).all(axis=(1, 2))) + rows
+        return any(np.array_equal(scan[i:i + rows], head) for i in matches)
+    # A wholly flat drawing does not establish a change in bed texture.
+    strip = max(2, int(width * capture.BACKING_STRIP_FRACTION))
+    for x in (0, width - strip):
+        rail = scan[height // 4:height // 4 + rows, x:x + strip]
+        low, high = Image.fromarray(rail).convert("L").getextrema()
+        if high - low < 4:
+            return False
+    return True
+
+
+def incoming(analysis, expected: int, stated: float | None, cut: bool) -> dict:
+    """Measure the untouched page before disposing of its decoded arrays."""
+    from card_grading import calibration
+
+    if not stated or abs(stated - expected) > 1:
+        return {"issue": "dpi"}
+    data = {"dpi": round(stated), "cut": cut}
+    if not analysis.light_feeder or len(analysis.feeder_rectangles) != 1:
+        return data | {"issue": "outline"}
+    found = analysis.backing
+    if found.padding_rows[0] or suspect_entry(analysis.pixels, stated):
+        return data | {"issue": "padding", "cut": True}
+    corners = scans.ordered_corners(analysis.feeder_rectangles[0])
+    stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
+    pixels = analysis.pixels[:stop]
+    raw = calibration._edges(pixels, found.colour, stated, corners)
+    diagnostics = feeder_diagnostics.inspect(pixels, corners, stated, calibration._margins(raw))
+    return data | {"colour": found.colour.tolist(), "raw": calibration._margins(raw, "tight_px"),
+                   "shadows": [k for k, v in diagnostics["shadows"].items() if v],
+                   "overhang": diagnostics["fit_overhang_px"]}
+
+
+def finish(data: dict, jpeg: Image.Image) -> None:
+    """Measure what survived deskew and JPEG encoding, aligned back to page axes."""
+    from card_grading import calibration
+
+    marker = scans.feed_edge(jpeg)
+    colour = data.pop("colour", None)
+    if colour and marker:
+        saved = np.asarray(jpeg.rotate(90 * AXES.index(marker), expand=True) if marker != "top" else jpeg)
+        reference = np.asarray(colour)
+        data["saved"] = calibration._margins(calibration._edges(saved, reference, data["dpi"]), "tight_px")
+        # Black fill at a clipped leading tip can make an entire long edge fail.
+        # Keep that global failure. Separately test each end, including the tip
+        # and an overlap at the midpoint, to support only the opposite corner.
+        across = saved.swapaxes(0, 1)
+        data["ends"] = {}
+        for edge, view in zip(EDGES, (saved, across[::-1], saved[::-1], across), strict=True):
+            if (data["saved"].get(edge) or 0) >= condition.MIN_SURROUND_PIXELS:
+                continue
+            middle = view.shape[1] // 2
+            overlap = max(3, round(.5 * data["dpi"] / 25.4))
+            halves = (view[:, :middle + overlap], view[:, max(0, middle - overlap):])
+            readings = [calibration._clearance(half, reference, data["dpi"], depth=round(.15 * data["dpi"]))
+                        for half in halves]
+            data["ends"][edge] = [item["tight_px"] if item else None for item in readings]
+
+
+def read(row: dict, side: str) -> dict:
+    value = row.get(side + "_backing")
+    if not value:
+        return {}
+    try:
+        data = json.loads(value)
+        if isinstance(data, dict) and data:
+            return data
+    except (ValueError, TypeError):
+        pass
+    return {"issue": "record"}
+
+
+def issue(row: dict) -> str:
+    """Reject incompatible scale or a damaged reading before any millimetre measurement."""
+    for side in ("front", "back"):
+        data = read(row, side)
+        if not data:
+            continue
+        if data.get("issue") == "record":
+            return "record"
+        if (data.get("issue") == "dpi" or type(data.get("dpi")) is not int
+                or str(data["dpi"]) != str(row.get("dpi"))):
+            return "dpi"
+    return ""
+
+
+def unverified(row: dict) -> bool:
+    """Withhold numeric scan limits for missing or inconsistent scanner originals."""
+    if row.get(COLUMN) in ("missing", "unverified"):
+        return True
+    if not row.get("front_backing") and not row.get("back_backing"):
+        return False
+    return bool(issue(row) or any(data and (data.get("paired") is not True or data.get("issue"))
+                                  for data in (read(row, "front"), read(row, "back"))))
+
+
+def _supported(data: dict, marker: str) -> set[str]:
+    from card_grading import capture
+
+    if data.get("issue") or marker not in AXES or data.get("paired") is not True:
+        return set()
+    raw, saved, overhang = (data.get(k) for k in ("raw", "saved", "overhang"))
+    if (not all(isinstance(d, dict) for d in (raw, saved, overhang)) or data.get("dpi") not in (300, 600)
+            or type(data.get("cut")) is not bool
+            or any(type(overhang.get(k)) is not int for k in ("leading", "trailing"))):
+        return set()
+    # Rotate the aligned corner back to the incoming frame, never a guessed feed edge.
+    result = set()
+    ends = data.get("ends", {})
+    if not isinstance(ends, dict):
+        return set()
+    for corner, pair in condition.CORNERS.items():
+        axes = [EDGES[(AXES.index(edge) - AXES.index(marker)) % 4] for edge in pair]
+        for edge, neighbour in (axes, axes[::-1]):
+            clearance, retained = raw.get(edge), saved.get(edge)
+            if edge in ends:
+                readings = ends[edge]
+                if not isinstance(readings, list) or len(readings) != 2:
+                    break
+                retained = readings[int(neighbour in ("right", "trailing"))]
+            if ((edge == "leading" and data.get("cut")) or overhang.get(edge)
+                    or type(clearance) is not int or type(retained) is not int
+                    or clearance * 25.4 < capture.EXTRACT_SURROUND_MM * data["dpi"]
+                    or retained < condition.MIN_SURROUND_PIXELS):
+                break
+        else:
+            result.add(corner)
+    return result
+
+
+def support(rows: list[dict] | None, images: list[tuple]) -> list[dict[str, set[str]]] | None:
+    """Map aligned corners and whole edges to passes that actually support them."""
+    if not rows or not any(row.get("front_backing") or row.get("back_backing") for row in rows):
+        return None
+    result = []
+    for row, pair in zip(rows, images, strict=True):
+        sides = {}
+        for side, image in zip(("front", "back"), pair[:2], strict=True):
+            corners = _supported(read(row, side), scans.feed_edge(image)) if image is not None else set()
+            sides[side] = corners | {edge for edge in AXES if all(
+                name in corners for name, edges in condition.CORNERS.items() if edge in edges)}
+        result.append(sides)
+    return result
+
+
+def coverage(rows: list[dict], images: list[tuple], observations: tuple) -> dict:
+    """A corner and both adjoining clearances must come from the same face of one pass."""
+    if not any(row.get("front_backing") or row.get("back_backing") for row in rows):
+        return {}
+    covered, review = set(), set()
+    paired = False
+    for row, pair, seen in zip(rows, images, observations, strict=True):
+        for side, image in zip(("front", "back"), pair[:2], strict=True):
+            if image is None:
+                continue
+            data = read(row, side)
+            paired |= data.get("paired") is True
+            marker = scans.feed_edge(image)
+            supported = _supported(data, marker)
+            for corner, adjacent in condition.CORNERS.items():
+                location = f"{side} {corner}"
+                if location not in seen:
+                    continue
+                if corner in supported:
+                    covered.add(location)
+                elif (marker and data.get("paired") is True and type(data.get("extra")) is int
+                      and data["extra"] > 0 and AXES[(AXES.index(marker) + 2) % 4] in adjacent):
+                    # The JPEG can be inspected, but these rows never approve a site.
+                    review.add(location)
+    return {COLUMN: "|".join(sorted(covered)) or ("none" if paired else "unverified"),
+            EXTRA: "|".join(sorted(review - covered))}
+
+
+def advice(row: dict) -> tuple[str, str] | None:
+    sites = row.get(COLUMN)
+    if not sites and not row.get("front_backing") and not row.get("back_backing"):
+        return None
+    problem = issue(row)
+    if problem == "dpi":
+        return "inspect", "The scanner frame and DPI disagree. Check the original transfer before measuring."
+    if sites == "missing" or problem:
+        return "inspect", "Scanner evidence changed or is missing. Restore the original transfer before measuring."
+    if any(read(row, side).get("issue") == "padding" for side in ("front", "back")):
+        return "inspect", "The page may contain padding or repeated rows. Check the original before grading."
+    if any(read(row, side).get("issue") == "outline" for side in ("front", "back")):
+        return "inspect", "The scanner did not establish a single paper outline. Check both original pages."
+    if sites == "unverified" or unverified(row):
+        return "inspect", "No matching original Epson transfer. Check the page and its source before grading."
+    if not sites:
+        return "measure", "Measure the saved pages to check the backing at each corner."
+    supported = set(str(sites).split("|")) & SITES
+    if supported != SITES:
+        review = set(str(row.get(EXTRA) or "").split("|")) & SITES
+        if (supported | review == SITES and str(row.get("corners_seen")) == "4"
+                and str(row.get("back_corners_seen")) == "4"):
+            return "inspect", (f"All eight corners were measured. Only {len(supported)} have confirmed 0.5 mm backing. "
+                               "Check the extra rows of the original Epson JPEG before deciding on another scan. "
+                               "Automatic grading stays paused.")
+        return "rescan", (f"{len(supported)} of 8 corner sites have 0.5 mm of measured scanner backing and a "
+                          "clear crop. Check the original pages. For a suitable loose card, use the opposite edge.")
+    if row.get(CONFLICT):
+        return "inspect", ("The original scans disagree about possible wear or centering. Compare "
+                           + str(row[CONFLICT]).replace("|", ", ") + " before grading.")
+    if any(len(_supported(read(row, side), "top")) < 4 for side in ("front", "back")):
+        # The grader sends one pair of images. A linked assessment can have
+        # complete evidence even though the model cannot see all those sites.
+        return "inspect", ("All eight corners have backing across the linked scans. Check the combined measurements. "
+                           "AI grading stays paused because this image pair alone lacks complete backing.")
+    return None

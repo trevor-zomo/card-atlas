@@ -391,6 +391,9 @@ def _repair_sources(library, selected, proposal):
     key = proposal.side + "_original"
     for row in selected:
         donor = proposal.sources[row["card_id"]]
+        backing = proposal.side + "_backing"
+        if row.get(backing) or (donor and donor.get(backing)):
+            row[backing] = donor.get(backing, "") if donor else ""
         digest = proposal.side + "_input_sha256"
         if row.get(digest) or (donor and donor.get(digest)):
             row[digest] = donor.get(digest, "") if donor else hashlib.sha256(proposal.replacement).hexdigest()

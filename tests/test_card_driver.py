@@ -791,3 +791,21 @@ def test_invalid_pilot_never_looks_for_a_feeder(tmp_path, monkeypatch, options):
     params = {"pilot_cards": 1, "operator_confirmed": True, "resolution": 600, "device": "epsonds:net:127.0.0.1"}
     with pytest.raises(capture.CaptureError):
         capture.scan_pages(tmp_path, **(params | options))
+
+
+@pytest.mark.parametrize("tail", ["repeat", "flat_patch", "mirror_patch", "backing"])
+def test_obscured_parts_of_a_full_size_captured_tail_are_a_veto_only(tail):
+    width, height, end = 2592, 2362, 2146
+    encoded = _paper_end_jpeg(width, height, end, "repeat" if tail == "repeat" else "backing")
+    with Image.open(io.BytesIO(encoded)) as frame:
+        if tail == "flat_patch":
+            frame.paste((205, 205, 205), (320, end + 25, 332, end + 37))
+        elif tail == "mirror_patch":
+            patch = frame.crop((1485, end - 16, 1497, end))
+            frame.paste(patch.transpose(Image.Transpose.FLIP_LEFT_RIGHT), (1485, end + 85))
+        if tail.endswith("_patch"):
+            out = io.BytesIO()
+            frame.save(out, format="JPEG", quality=100, subsampling=1)
+            encoded = out.getvalue()
+    received = card_driver._decode(bytearray(encoded), width, end, True, 0, paper_window=(width, height))
+    assert received.height == (height if tail == "backing" else end)

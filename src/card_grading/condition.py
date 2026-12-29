@@ -136,6 +136,10 @@ class Condition:
     observed: tuple[str, ...] = ()  # Exact sites, so a lost limiting corner cannot masquerade as less wear.
     # Native pixels for each input, including a failed border fit. No image arrays survive the assessment.
     front_centrings: tuple[Centering | None, ...] = field(default=(), compare=False, repr=False)
+    # Keep the actual observed sites per aligned pass. A union alone cannot prove
+    # that a particular wear reading came from the face with adequate clearance.
+    pass_corners: tuple[frozenset[str], ...] = field(default=(), compare=False, repr=False)
+    conflicts: tuple[str, ...] = field(default=(), compare=False, repr=False)
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -832,17 +836,25 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
     return view, outline, plan, look
 
 
-def _together(looks: list[Look]) -> Look:
-    """What several scans of one side of a card show together: every corner and edge as the mean of
-    the scans that showed it, and the borders likewise (see ``centering.combined``)."""
+def _together(looks: list[Look], support: list[set[str]] | None = None) -> Look:
+    """Use supported measurements at each site. An unsupported-only site stays provisional.
+
+    The separate clearance report prevents a provisional corner from approving
+    an assessment. Keep its visible wear for inspection, including older scans.
+    """
     def mean(measures: list[dict[str, float]]) -> dict[str, float]:
-        return {name: float(np.mean([measure[name] for measure in measures if name in measure]))
-                for name in dict.fromkeys(name for measure in measures for name in measure)}
+        result = {}
+        for name in dict.fromkeys(name for measure in measures for name in measure):
+            preferred = [m[name] for m, sites in zip(measures, support, strict=True)
+                         if name in m and name in sites] if support else []
+            result[name] = float(np.mean(preferred or [m[name] for m in measures if name in m]))
+        return result
     if len(looks) == 1:
         return looks[0]
     starts = {look.start for look in looks}
     centrings = [look.centring for look in looks if look.centring is not None]
-    return Look(combined(centrings), starts.pop() if len(starts) == 1 else "",
+    edges = [s for look, s in zip(looks, support, strict=True) if look.centring is not None] if support else None
+    return Look(combined(centrings, support=edges), starts.pop() if len(starts) == 1 else "",
                 mean([look.wear for look in looks]), mean([look.corner_marks for look in looks]),
                 mean([look.edge_marks for look in looks]))
 
@@ -904,7 +916,8 @@ def _look_pair(scan: tuple, resolution: float, edges: tuple[str, str] | None):
 
 
 def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
-                 feed_edges: list[tuple[str, str]] | None = None) -> Condition:
+                 feed_edges: list[tuple[str, str]] | None = None,
+                 support: list[dict[str, set[str]]] | None = None) -> Condition:
     """What several scans of one card say of its condition together (see ``assess``, which is this for one scan).
 
     Each scan is its front, its back if it has one, whether it may not show the edge that went
@@ -923,9 +936,13 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     resolutions = [scan[4] if len(scan) > 4 and scan[4] else dpi for scan in scans]
     fronts: list[Centering | None] = []
     looks: dict[str, list[Look]] = {"front": [], "back": []}
+    supported: dict[str, list[set[str]]] = {"front": [], "back": []}
     bases: dict[str, float] = {}
+    pass_corners = []
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
         pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None)
+        pass_corners.append(frozenset(f"{side} {corner}" for side, (_, look) in pair.items()
+                                      if look is not None for corner in look.wear))
         fronts.append(pair["front"][0] if "front" in pair else None)
         for side, (centring, look) in pair.items():
             base = bases.setdefault(side, resolution)
@@ -933,10 +950,25 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                 if centring is not None and resolution != base:
                     look = replace(look, centring=centring.scaled(base / resolution))
                 looks[side].append(look)
+                if support:
+                    supported[side].append(support[i][side])
     # Preserve the distinction between an absent face and an image with no measurable outline.
-    looked = {side: _together(found) if found else None for side, found in looks.items() if side in bases}
+    looked = {side: _together(found, supported[side]) if found else None
+              for side, found in looks.items() if side in bases}
     result = assess_looks(looked, resolutions, any(scan[2] for scan in scans))
-    return replace(result, front_centrings=tuple(fronts))
+    conflicts = []
+    if support and len(scans) > 1:
+        for side, merged in looked.items():
+            if merged is None or len(looks[side]) < 2:
+                continue
+            # Excluding a poor reading must not silently erase worse apparent
+            # damage. Flag the location if it would have set a stricter limit.
+            caps = measurement_caps(side, merged)
+            for key, limit in measurement_caps(side, _together(looks[side])).items():
+                if limit < caps.get(key, 10):
+                    conflicts.append(f"{side} {key[1] or 'centering'}")
+    return replace(result, front_centrings=tuple(fronts), pass_corners=tuple(pass_corners),
+                   conflicts=tuple(dict.fromkeys(conflicts)))
 
 
 def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_off: bool) -> Condition:

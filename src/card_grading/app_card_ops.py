@@ -20,6 +20,7 @@ from card_grading import (
     capture_quality,
     card_evidence,
     condition,
+    confidence,
     dashboard,
     defects,
     duplex_index,
@@ -38,7 +39,9 @@ from card_grading import (
     print_frame,
     protection,
     rescan_center,
+    scan_backing,
     scanner_bands,
+    scanner_evidence,
     severity,
     specimens,
     storage,
@@ -56,6 +59,7 @@ from card_grading.app_cards import (
     card_view,
     clean_field,
     finest_scans,
+    intact_sources,
     load_places,
     measure_centering,
     photo_groups,
@@ -89,8 +93,22 @@ class CardOpsMixin:
         _, rows = read_catalogue(self.library)
         row = next((r for r in rows if r["card_id"] == cid), None)
         if row and side in ("front", "back"):
+            paired = scan_backing.read(row, side).get("paired") is True
+            if paired and not intact_sources(self.library, row):
+                raise ApiError("The original transfer changed. Check the saved files.", HTTPStatus.CONFLICT)
             if path := capture.archived_source(self.library, row, side):
+                if paired:
+                    try:
+                        path = scanner_evidence.companion(path, row["load_id"])
+                    except capture.CaptureError as exc:
+                        raise ApiError(str(exc), HTTPStatus.CONFLICT) from exc
                 with Image.open(path) as image:
+                    # A verified Epson JFIF with no private metadata needs no
+                    # re-encoding. Show every received row, including the unused
+                    # tail, without changing what was accepted into the TIFF.
+                    if (paired and image.format == "JPEG" and image.info.get("jfif")
+                            and all(tag == "APP0" and len(data) == 14 for tag, data in image.applist)):
+                        return path.read_bytes()
                     capture.turn_as_held(image)
                     return capture_quality.jpeg(image.convert("RGB"))
         raise ApiError("No original page for this side.", HTTPStatus.NOT_FOUND)
@@ -239,6 +257,8 @@ class CardOpsMixin:
         row, path = self._resolve_card_image(rows, card_id, side)
         if protection.held(row):
             raise ApiError(protection.PAUSED)
+        if scan_backing.issue(row) or not intact_sources(self.library, row):
+            raise ApiError("Check the original pages and scanner resolution before measuring.", HTTPStatus.CONFLICT)
         source = path.read_bytes()
         digest = hashlib.sha256(source).hexdigest()
         opposite = "back" if side == "front" else "front"
@@ -759,6 +779,12 @@ class CardOpsMixin:
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             if miscut.held(row):
                 raise ApiError("Standard AI grades are paused for a possible miscut.")
+            if issue := confidence.capture_issue(row):
+                raise ApiError(issue.advice, HTTPStatus.CONFLICT)
+            if confidence.repeated_image(row):
+                raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
+            if not intact_sources(self.library, row):
+                raise ApiError("Check the original scanner transfer before grading.", HTTPStatus.CONFLICT)
             front_rel = (row.get("front_file") or "").strip()
             front_path = (self.library / front_rel) if front_rel else None
             if front_path is None or not front_path.is_file():
@@ -786,7 +812,12 @@ class CardOpsMixin:
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             if miscut.held(row):
                 raise ApiError("The cut review changed. AI grading is paused.", HTTPStatus.CONFLICT)
-            if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
+            if issue := confidence.capture_issue(row):
+                raise ApiError(issue.advice, HTTPStatus.CONFLICT)
+            if confidence.repeated_image(row):
+                raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
+            if (not intact_sources(self.library, row) or grader.image_revision(self.library, row) != revision
+                    or self.settings()[GRADER_URL] != grader_url):
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)
             activity.commit(self.library, "Saved AI estimate", (columns, rows), focus=card_id)

@@ -78,3 +78,69 @@ def nested(pixels: np.ndarray, mask: np.ndarray, inner: tuple, dpi: float | None
     if any(cv2.pointPolygonTest(outer, (float(x), float(y)), True) < gap for x, y in corners):
         return False
     return True
+
+
+def _side_support(pixels: np.ndarray, mask: np.ndarray, dpi: float | None) -> int:
+    """Count 128 cross sections with *both* a distinct cool layer and a paper edge.
+
+    A transparent layer may fall below the segmentation threshold or end partway
+    down the page. A large contour alone is ambiguous with feeder shadow. Require
+    two transitions per side at the same height and a plausible inner paper width.
+    The measured points are only a reason to hold the image, never grading data.
+    """
+    if not dpi:
+        return 0
+    width, height = dpi * scans.CARD_SHORT_INCHES, dpi * scans.CARD_LONG_INCHES
+    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+    # A sleeve edge can disconnect from the rest of the mask under JPEG
+    # compression. Include fragments in the search extent only. Require one
+    # dominant object and corroborate both edges against the original pixels.
+    area = width * height
+    pieces = [c for c in contours if cv2.contourArea(c) >= .01 * area]
+    if sum(cv2.contourArea(c) >= .1 * area for c in pieces) != 1:
+        return 0
+    box = cv2.minAreaRect(np.concatenate(pieces))
+    short, long = sorted(box[1])
+    if not (1.04 <= short / width <= 1.32 and .965 <= long / height <= 1.32):
+        return 0
+    cx, cy = box[0]
+    span_x, span_y = np.ptp(cv2.boxPoints(box), axis=0)
+    if span_x > span_y:
+        pixels = pixels.transpose(1, 0, 2)
+        cx, cy = cy, cx
+    mm = dpi / 25.4
+    radius = max(1, round(.08 * mm))
+    ys = np.rint(cy + height * np.linspace(-.4, .4, 128)).astype(int)
+    offsets = width / 2 + np.arange(round(11 * mm), -round(5 * mm), -1)
+    xs = np.rint(cx + np.array([[-1], [1]]) * offsets).astype(int)
+    if (ys.min() < radius or ys.max() >= pixels.shape[0] - radius or
+            xs.min() < 0 or xs.max() >= pixels.shape[1] or xs.shape[1] <= 2 * radius):
+        return 0
+    # Look inward on both sides. Average adjacent source lines to suppress noise.
+    rows = ys[:, None] + np.arange(-radius, radius + 1)
+    band = pixels[rows[None, :, :, None], xs[:, None, None, :]].mean(axis=2)
+    before, after = band[:, :, :-2 * radius], band[:, :, 2 * radius:]
+    step = (after - before).mean(axis=-1)
+    paper = (step >= 32) & (before.mean(axis=-1) < 185) & (np.ptp(before, axis=-1) < 48)
+    at = paper.argmax(axis=-1)
+    span = xs[1, radius] - xs[0, radius] + 1
+    inside = span - at.sum(axis=0)
+    # Match the existing cool-rim photometric bounds on the darkening outer step.
+    distance = (at[:, :, None] - np.arange(step.shape[-1])) / mm
+    layer = ((distance >= .5) & (distance <= 8) & (step <= -12) &
+             (after[..., 2] >= after[..., 0] + 4) &
+             (after.min(axis=-1) >= 85) & (np.ptp(after, axis=-1) <= 65))
+    outside = span - np.where(layer, -step, -1).argmax(axis=-1).sum(axis=0)
+    # A streak can step back to the backing before the actual paper. Check
+    # the near interior against the observed backing farther out on each side.
+    far = band[:, :, :max(1, round(mm))].mean(axis=2)
+    index = np.minimum(at + 2 * radius, after.shape[2] - 1)
+    surface = np.take_along_axis(after, index[:, :, None, None], axis=2)[:, :, 0]
+    distinct = np.max(np.abs(surface - far), axis=-1) >= 12
+    pair = (paper.any(axis=-1) & layer.any(axis=-1) & distinct).all(axis=0)
+    return int(np.count_nonzero(pair & (abs(inside / width - 1) <= .035) & (outside >= 1.025 * width)))
+
+
+def suspect_layer(pixels: np.ndarray, mask: np.ndarray, dpi: float | None) -> bool:
+    """Demand corroborating transitions on both sides across >=20% of samples."""
+    return _side_support(pixels, mask, dpi) >= 26

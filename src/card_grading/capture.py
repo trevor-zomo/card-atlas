@@ -56,6 +56,7 @@ from card_grading import (
     protection,
     rgb,
     sane_client,
+    scan_backing,
     scanner_evidence,
     scans,
 )
@@ -373,6 +374,8 @@ def _cut_off(scan: np.ndarray, mask: np.ndarray, dpi: float | None, found: Feede
         found = _backing(scan)
     if found is None:
         return False
+    if found.colour.min() >= FEEDER_BACKING_MIN and scan_backing.suspect_entry(scan, dpi):
+        return True
     depth = max(2, round(CUT_OFF_DEPTH_MM / 25.4 * dpi))
     region = slice(columns[0], columns[-1] + 1)
     start = rgb.outside_mask(scan[:depth, region], found.colour, BACKING_MIN_CONTRAST) != 0
@@ -440,7 +443,8 @@ def _visible_part(scan: np.ndarray, mask: np.ndarray, dpi: float | None = None,
 
 def is_cut_off(row: dict) -> bool:
     """Whether the scans of a card may not show the edge that went into the scanner first (see ``NOTE_CUT_OFF``)."""
-    return NOTE_CUT_OFF in (row.get("note") or "")
+    return NOTE_CUT_OFF in (row.get("note") or "") or any(
+        scan_backing.read(row, side).get("cut") for side in ("front", "back"))
 
 
 def _is_oversized_for_card(rectangle: tuple, dpi: float | None) -> bool:
@@ -496,9 +500,12 @@ class PageAnalysis:
     def light_feeder(self) -> bool:
         return self.backing is not None and float(self.backing.colour.min()) >= FEEDER_BACKING_MIN
 
-    @property
+    @cached_property
     def protected(self) -> bool:
-        return self.declared or (not _is_one_card(*self.image.size, self.dpi) and self._candidates[2])
+        if self.declared or _is_one_card(*self.image.size, self.dpi):
+            return self.declared
+        return self._candidates[2] or (
+            self.light_feeder and protection.suspect_layer(self.pixels, self.feeder_mask, self.dpi))
 
     def _enclosed(self, inner: tuple) -> bool:
         if not self.dpi and not self.declared:
@@ -1223,7 +1230,7 @@ def swap_sides(library: Path, row: dict) -> None:
                 os.utime(path)   # so that what shows the images sees that they changed
     # Source pages are immutable and numbered in import order. Only the
     # references change when a reader or collector corrects the sides.
-    for field in ("original", "input_sha256"):
+    for field in ("original", "input_sha256", "backing"):
         front, back = "front_" + field, "back_" + field
         if row.get(front) or row.get(back):
             row[front], row[back] = row.get(back, ""), row.get(front, "")
@@ -1484,6 +1491,7 @@ class CroppedPage(NamedTuple):
     input_sha256: str = ""
     thumbnail: bytes = b""
     warnings: tuple[str, ...] = ()
+    surround: dict | None = None
 
 
 def known_pairs(rows: list[dict]) -> dict[str, set[str]]:
@@ -1542,7 +1550,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
         stamp = _source_stamp(source)
         original_digest = original_digest or scanner_evidence.digest(source)
         with Image.open(source) as image:
-            dpi = scans.stated_dpi(image)
+            dpi = stated = scans.stated_dpi(image)
             image.load()
             # Match rotations on incoming pixels, before independent edge fitting
             # and JPEG encoding can make identical sides appear different.
@@ -1557,6 +1565,10 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             else:
                 card, note = analysis.isolate(portrait=portrait)
             protected = analysis.protected
+            surround = None
+            if (not photo and not protected and scanner_evidence.PAGE.fullmatch(source.name)
+                    and (expected := scan_backing.window(image.size))):
+                surround = scan_backing.incoming(analysis, expected, stated, note == NOTE_CUT_OFF)
             del analysis
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         return CroppedPage(None, f"the scan could not be read ({error})", source, None, "", "", "")
@@ -1573,7 +1585,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
     return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card),
                        "" if protected else miscut.edge_band(card, dpi), source, protected, stamp,
-                       original_digest, thumb.tobytes(), tuple(warnings))
+                       original_digest, thumb.tobytes(), tuple(warnings), surround)
 
 
 SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "WEBP": "webp"}
@@ -1648,10 +1660,13 @@ def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[s
                       **({"dpi": (dpi, dpi)} if dpi else {}))
         page.path.unlink()  # Release the temporary TIFF as soon as the JPEG is ready.
         fingerprint = ""
-        if side == "front":
-            # Compression can change the fingerprint. Use the exact bytes going into the library.
+        if side == "front" or page.surround:
+            # Fingerprinting and edge checks must see exactly the bytes going into the library.
             with Image.open(jpeg) as saved:
-                fingerprint = duplicates.fingerprint(saved)
+                if side == "front":
+                    fingerprint = duplicates.fingerprint(saved)
+                if page.surround:
+                    scan_backing.finish(page.surround, saved)
         return page.path, (jpeg, fingerprint)
 
     pages = ((side, page) for pair in ordered for side, page in zip(("front", "back"), pair, strict=True)
@@ -1766,6 +1781,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     staged = _stage_images(ordered, turned_sides, stop_event)
     if transfer:
         transfer.verify()
+    paired = bool(transfer and transfer.supports_margins())
+    if paired:
+        receipt = scanner_evidence.read_object(transfer.pages[0].parent / "sane.json")
+        boundaries = {path.name: {"paper_end": page.get("expected_lines"), "retained": page["received_lines"],
+                                  "extra": page.get("jpeg_lines", page["received_lines"]) - page["received_lines"]}
+                      for path, page in zip(transfer.pages, receipt["pages"], strict=True)}
 
     with catalogue_lock(library), _publishing(library, transfer) as (publish, flush):
         if stop_event is not None and stop_event.is_set():
@@ -1830,6 +1851,13 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
+                if scanned.surround:
+                    recorded = scanned.surround | {"paired": paired}
+                    if paired:
+                        recorded.update(boundaries[scanned.source.name])
+                    row[f"{side}_backing"] = json.dumps(recorded, separators=(",", ":"))
+                    if recorded.get("issue") == "dpi":
+                        notes.append(f"{side}: scanner frame and DPI disagree")
                 if not note or note == NOTE_CUT_OFF:
                     row[SIZE_COLUMN] = row[SIZE_COLUMN] or size
                 if note == NOTE_CUT_OFF:

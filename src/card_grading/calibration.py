@@ -23,6 +23,7 @@ from card_grading import (
     miscut,
     protection,
     rgb,
+    scan_backing,
     scanner_bands,
     scans,
 )
@@ -159,7 +160,8 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
     with Image.open(source) as page:
         result = {"number": number, "pixels": list(page.size), "status": "unknown"}
         stated = scans.stated_dpi(page)
-        if stated and abs(stated - dpi) > 1:
+        expected = scan_backing.window(page.size)
+        if (stated and abs(stated - dpi) > 1) or (expected and expected != dpi):
             return result | {"detail": "The page resolution differs from the selected setting."}, None
         if capture._is_one_card(*page.size, dpi):
             return result | {"detail": "The driver returned a card-sized page. Check automatic cropping."}, None
@@ -178,6 +180,8 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             return result | {"protection": protection.DETECTED, "detail": (
                 "Possible sleeve or holder. The inner crop is for identification only. "
                 "Use a loose paper card for calibration.")}, None
+        if scan_backing.suspect_entry(head, dpi):
+            return result | {"detail": "Flat or repeated leading rows cannot establish scanner backing."}, None
         if len(rects) != 1:
             return result | {"detail": "Could not isolate one card against the backing."}, None
         corners = scans.ordered_corners(rects[0])

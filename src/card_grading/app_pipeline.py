@@ -34,6 +34,7 @@ from card_grading.app_cards import (
     MEASURE_COLUMNS,
     cards_of,
     fix_sides,
+    intact_sources,
     is_stale,
     is_unread,
     load_places,
@@ -352,7 +353,7 @@ class PipelineMixin:
         problems: list[str] = []
 
         def still_current(row: dict | None) -> bool:
-            return (row is not None and grader.batch_eligible(row)
+            return (row is not None and grader.batch_eligible(row) and intact_sources(self.library, row)
                     and grader.image_revision(self.library, row) == revisions[row["card_id"]])
 
         def save() -> None:

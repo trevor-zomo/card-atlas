@@ -308,6 +308,46 @@ def textured_rows(image: Image.Image) -> bool:
     return len(rows) == image.height and all(max(row) - min(row) >= 4 for row in rows)
 
 
+def _suspect_join(image: Image.Image, end: int) -> bool:
+    """Veto flat or repeated parts of a standard 600 dpi tail, even when other columns have texture.
+
+    Check for a strip copied from either side of the paper-end join. Texture alone
+    never establishes authenticity. Unsupported formats retain the ordinary checks.
+    """
+    if image.size != (2592, 2362) or image.mode != "RGB":
+        return False
+    import cv2
+    import numpy as np
+
+    block, rows = 12, JPEG_BLOCK_SLACK + 1  # 0.5 mm footprint and one complete JPEG block
+    if not rows <= end <= image.height - rows:
+        return True
+    pixels = np.asarray(image.crop((0, end - rows, *image.size)).convert("L"))
+    tail = pixels[rows:]
+    width = image.width - block + 1
+    ranges = cv2.morphologyEx(tail, cv2.MORPH_GRADIENT, np.ones((block, block), np.uint8), anchor=(0, 0))
+    if cv2.minMaxLoc(ranges[:len(tail) - block + 1, :width])[0] < 4:
+        return True
+    # Compare the luminance within every complete 12-column interval. A mirrored
+    # or lightly re-encoded duplicate may differ by a fraction of a grey level.
+    for start in (0, rows):
+        source = pixels[start:start + rows]
+        for y in range(start + rows, len(pixels) - rows + 1):
+            target = pixels[y:y + rows]
+            for candidate in (target, target[::-1]):
+                col = cv2.reduce(cv2.absdiff(source, candidate), 0, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
+                if cv2.minMaxLoc(cv2.blur(col, (block, 1), anchor=(0, 0))[:, :width])[0] < 0.5:
+                    return True
+            mirrored = np.zeros((1, width), np.float32)
+            for i in range(block):
+                j = block - i - 1
+                delta = cv2.absdiff(source[:, i:i + width], target[:, j:j + width])
+                mirrored += cv2.reduce(delta, 0, cv2.REDUCE_AVG, dtype=cv2.CV_32F)
+            if cv2.minMaxLoc(mirrored)[0] < 0.5 * block:
+                return True
+    return False
+
+
 def _backing_after_end(image: Image.Image, end: int) -> bool:
     """Only keep a continuous strip of textured feeder backing beyond Epson's paper end.
 
@@ -333,7 +373,7 @@ def _backing_after_end(image: Image.Image, end: int) -> bool:
             return False
     # A flat or repeated last JPEG block can have the right colour. Require
     # variation across each row and distinct rows, including at the join.
-    return textured_rows(image.crop((0, end - 1, width, image.height)))
+    return textured_rows(image.crop((0, end - 1, width, image.height))) and not _suspect_join(image, end)
 
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,

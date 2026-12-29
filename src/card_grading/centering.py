@@ -127,17 +127,21 @@ class Centering:
         return max(*self._shares(self.left, self.right), *self._shares(*self._ends()))
 
 
-def combined(centrings: list[Centering]) -> Centering | None:
+def combined(centrings: list[Centering], *, support: list[set[str]] | None = None) -> Centering | None:
     """The borders of a card from several scans of it, the same way up and at one resolution (see ``Centering.scaled``).
 
     Every border is the mean of the scans that showed it; a border that a scan made up, as its
-    scan began there, only counts when no scan showed it. ``None`` without any.
+    scan began there, only counts when no scan showed it. When recorded scanner
+    backing is available, prefer the passes that supported both ends of that edge.
     """
     if not centrings:
         return None
     borders, made_up = {}, ""
     for side in ("left", "right", "top", "bottom"):
         seen = [getattr(centring, side) for centring in centrings if centring.made_up != side]
+        if support:
+            seen = [getattr(c, side) for c, sites in zip(centrings, support, strict=True)
+                    if c.made_up != side and side in sites] or seen
         if not seen:
             made_up = side
         borders[side] = float(np.mean(seen or [getattr(centring, side) for centring in centrings]))

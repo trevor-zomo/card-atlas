@@ -21,6 +21,8 @@ from card_grading import (
     miscut,
     prices,
     protection,
+    scan_backing,
+    scanner_evidence,
     scans,
     sets,
     storage,
@@ -87,6 +89,7 @@ def worth(row: dict) -> float:
 def needs_look(row: dict) -> bool:
     """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
     return (capture.pair_flagged(row) or row.get("miscut") == miscut.REVIEW
+            or bool(row.get(scan_backing.COLUMN) and scan_backing.advice(row))
             or row.get("status") == capture.STATUS_REVIEW
             or (not row.get("card_code") and not is_unread(row)))
 
@@ -208,13 +211,17 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view = {column: value for column, value in row.items()
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
-                              duplicates.MOVED_COLUMN)}
+                              "front_input_sha256", "back_input_sha256", "source_digest", duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
     if protection.held(row) or capture.pair_flagged(row):
         # Also guard imported catalogues that already contain stale estimates.
         # A personal grade belongs to the collector and remains labelled as such.
         view.update(dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), ""))
+    if scan_backing.advice(row):
+        view.update(dict.fromkeys(grader.AI_GRADE_COLUMNS, ""))
+        if scan_backing.unverified(row):
+            view["condition_grade"] = ""
     if miscut.held(row):
         # Keep the measurements available if review clears the flag. A standard
         # centering ratio or learned grade is misleading on a split design.
@@ -229,7 +236,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     effective_settings = settings or DEFAULT_SETTINGS
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
-    outlook = prices.GradingOutlook(row, fee)
+    valuation = row | {"capture_source": "photo"} if has_photo else row
+    outlook = prices.GradingOutlook(valuation, fee)
     view["worth"] = money(outlook.worth or None)
     judged, centring = outlook.judged, prices.centring_grade(row)
     view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
@@ -261,7 +269,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view.setdefault("ai_probs", "")
     view.setdefault("ai_model", "")
     view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
-    view["ai_ev"] = grader.expected_grading_ev(ai_probs, row, fee)
+    view["ai_ev"] = grader.expected_grading_ev(ai_probs, valuation, fee)
     view["grade_review"] = confidence.review(row, dpi, ai_probs, has_photo=has_photo)
     view["review_summary"] = card_review.summary(view, effective_settings, ai_probs)
     return view
@@ -336,7 +344,7 @@ def clean_field(field: str, value: object) -> str:
 # what is worked out from the images of a card about its condition, and the grade that all of it allows
 # (what the page shows as "looks 8": see ``prices.scan_grade``)
 MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN, "measured_sites",
-                   prices.SCAN_GRADE_COLUMN]
+                   scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT, prices.SCAN_GRADE_COLUMN]
 
 
 def is_stale(row: dict) -> bool:
@@ -347,22 +355,37 @@ def is_stale(row: dict) -> bool:
         row.get(column) for column in MEASURE_COLUMNS)
 
 
-def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, float]], dpi: float) -> dict:
+def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, float]], dpi: float,
+                   *, sources: list[dict] | None = None) -> dict:
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
+    support = scan_backing.support(sources, images)
     assessed = condition.assess_scans([(front, back, cut, None, resolution)
-                                       for front, back, cut, resolution in images], dpi)
-    card_scans, centrings = [], []
-    for (front, back, cut_off, resolution), centring in zip(images, assessed.front_centrings, strict=True):
+                                       for front, back, cut, resolution in images], dpi, support=support)
+    card_scans, centrings, edges = [], [], []
+    for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):
+        front, back, cut_off, resolution = pair
         if centring:
             centrings.append(centring.scaled(dpi / resolution))
+            if support:
+                edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))
-    centring = combined(centrings)
+    centring = combined(centrings, support=edges)
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
     columns.update(assessed.columns())
     columns["measured_sites"] = "|".join(assessed.observed)
-    columns[confidence.EDGE_COLUMN] = confidence.check_edges(card_scans, dpi, prices.scan_grade(columns))
+    if sources:
+        columns.update(scan_backing.coverage(sources, images, assessed.pass_corners))
+    if support:
+        conflicts = list(assessed.conflicts)
+        previous = combined(centrings)
+        prior_limit = prices.centring_grade({"centering_worst": f"{previous.worst:.0f}"}) if previous else None
+        if prior_limit and prior_limit < (prices.centring_grade(columns) or 0):
+            conflicts.append("front centering")
+        columns[scan_backing.CONFLICT] = "|".join(conflicts)
+    columns[confidence.EDGE_COLUMN] = confidence.check_edges(
+        card_scans, dpi, prices.scan_grade(columns), support=support)
     return columns
 
 
@@ -406,6 +429,26 @@ def _same_way_up(first: Image.Image, image: Image.Image) -> Image.Image:
     return scans.rotated_card(image, -90 * turns) if turns else image
 
 
+def intact_sources(library: Path, row: dict) -> bool:
+    """Check the two page files for this card and the receipt they depend on, not other cards in the load."""
+    if not row.get("source_digest"):
+        return not any(scan_backing.read(row, side).get("paired") for side in ("front", "back"))
+    key = row.get("load_id") or ""
+    names = set()
+    for side in ("front", "back"):
+        rel = row.get(side + "_original")
+        if not rel:
+            if scan_backing.read(row, side):
+                return False
+            continue
+        if not scanner_evidence.archived_page(Path(rel), key):
+            if row.get("capture_source") == "photo":
+                continue
+            return False
+        names.add(Path(rel).name)
+    return scanner_evidence.intact_pages(library, key, row, names)
+
+
 def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
     """The centring and condition columns of a card, from its images. Empty when they cannot be opened.
 
@@ -419,10 +462,12 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         return {}
     opened: list[Image.Image] = []
     try:
-        images, stated, first = [], [], {}
+        images, stated, first, sources = [], [], {}, []
         for scan in (row, *rescans):
             if protection.held(scan) or capture.pair_flagged(scan):
                 continue
+            if scan_backing.issue(scan) or not intact_sources(library, scan):
+                return {scan_backing.COLUMN: "missing"}
             cut_off = capture.is_cut_off(scan)
             if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
                 if scan is row:
@@ -441,8 +486,9 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                 back = _same_way_up(first.setdefault("back", back), back)
             front = _same_way_up(first.setdefault("front", front), front)
             images.append((front, back, cut_off, resolution))
+            sources.append(scan)
             stated.append(known)
-        return _without_coarse_ten(measure_images(images, images[0][3]), images, stated)
+        return _without_coarse_ten(measure_images(images, images[0][3], sources=sources), images, stated)
     except (OSError, ValueError):
         return {}
     finally:

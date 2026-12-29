@@ -107,6 +107,14 @@ class Load:
     external: bool
     replay: bool
 
+    def supports_margins(self) -> bool:
+        """Require original JPEGs, matching decoded pages, sensor geometry and density readback."""
+        if not self.verified_transfer or self.dpi not in (300, 600):
+            return False
+        driver = read_object(self.pages[0].parent / "sane.json")
+        return (driver.get("verified_dpi") == self.dpi and driver.get("verified_color_bits") == 24
+                and card_driver._valid_window(driver.get("verified_window_px"), self.dpi))
+
     def verify(self) -> None:
         """A review may have paused for minutes. Verify both copies again before publication."""
         archive = self.pages[0].parent
@@ -230,10 +238,22 @@ def _pages(folder: Path) -> tuple[list[str], list[str]]:
     return [tif[n] for n in sorted(tif)], [jpg[n] for n in sorted(jpg)]
 
 
-def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: bool) -> None:
+def _checked_tail(raw: Image.Image, end: int, info: dict, *, trial: bool) -> bool:
+    """Reproduce the original, stricter crossing test only for recorded early-start trials."""
+    if info.get("card_crosses_paper_end") is not True:
+        return card_driver._backing_after_end(raw, end)
+    from card_grading import epson_trial
+
+    return (trial and info.get("initial_lines") == end
+            and info.get("backing_checked_from") == end + epson_trial.ADVANCE_ROWS
+            and epson_trial.crosses_paper_end(raw, end))
+
+
+def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: bool, trial: bool = False) -> None:
     """Epson may supply extra trailing rows beyond paper end. Match the actual retained prefix."""
     try:
         with Image.open(page) as saved, Image.open(jpeg) as raw:
+            paper_end = info.get("expected_lines")
             if (raw.format != "JPEG" or saved.format != "TIFF" or saved.n_frames != 1
                     or raw.mode != "RGB" or saved.mode != "RGB"
                     or saved.width != raw.width or saved.height > raw.height
@@ -242,13 +262,18 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                                   or info.get("received_lines") != saved.height
                                   or info.get("bytes") != jpeg.stat().st_size
                                   or info.get("jpeg_lines", raw.height) != raw.height))
+                    or (paper_end is not None and (type(paper_end) is not int or not 0 < paper_end <= saved.height))
                     or (pilot and (saved.width != 2592 or raw.height > 2362 + card_driver.JPEG_BLOCK_SLACK
-                                   or not 0 < info["expected_lines"] <= saved.height <= 2362
+                                   or paper_end is None or saved.height > 2362
                                    or info.get("jpeg_table_match") != 100
                                    or raw.quantization != card_driver._jpeg_tables(100)))):
                 raise CaptureError(f"{page.name} disagrees with the Epson image, DPI or transfer receipt.")
             if ImageChops.difference(raw.crop((0, 0, *saved.size)), saved).getbbox() is not None:
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
+            if (paper_end and paper_end < saved.height and raw.size == (2592, 2362)
+                    and (saved.size != raw.size or not _checked_tail(raw, paper_end, info, trial=trial))):
+                raise CaptureError(f"{page.name} includes rows beyond paper end without confirmed backing. "
+                                   "Keep both originals for inspection.")
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise CaptureError(f"Unreadable scanner data for {page.name}. Keep both originals for review.") from error
 
@@ -344,7 +369,15 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict, meta
             if (pilot and any(k not in info for k in ("page", "side", "sha256", "tiff_sha256"))
                     or info.get("sha256", hashes[jpeg]) != hashes[jpeg]):
                 raise CaptureError(f"Incorrect scanner checksum for {jpeg}.")
-            _check_pair(folder / name, folder / jpeg, info, dpi, pilot=bool(pilot))
+            trial = False
+            if info.get("card_crosses_paper_end"):
+                from card_grading import epson_trial
+
+                trial = (not pilot and private and dpi == epson_trial.DPI and count == 2
+                         and driver.get("verified_window_px") == epson_trial.WINDOW
+                         and report.get("trial_top_codes") == request.get("trial_top_codes")
+                         == list(epson_trial.EARLY_CODES))
+            _check_pair(folder / name, folder / jpeg, info, dpi, pilot=bool(pilot), trial=trial)
         elif info.get("transfer") == "JPEG":
             raise CaptureError(f"Missing the original JPEG for {name}.")
     return dpi, private
@@ -471,3 +504,55 @@ def recover_publication(library: Path, transfer: Load, rows: list[dict]) -> None
 def archived_page(relative: Path, key: str) -> bool:
     return (bool(re.fullmatch("[0-9a-f]{32}", key)) and relative.parent == ARCHIVES / key
             and bool(re.fullmatch(r"page_\d+\.tiff?", relative.name, re.IGNORECASE)))
+
+
+def companion(tiff: Path, key: str) -> Path:
+    """Resolve only the original JPEG for this page, without trusting a user-supplied path."""
+    number = int(PAGE.fullmatch(tiff.name)[1])
+    files = read_object(tiff.parent / "manifest.json").get("files", {})
+    for name in files:
+        if (match := PAGE.fullmatch(name)) and int(match[1]) == number and match[2].lower().startswith("j"):
+            path = tiff.parent / name
+            if path.is_file() and not path.is_symlink() and original_intact(path, key):
+                return path
+    raise CaptureError("The original Epson JPEG is missing. Keep the transfer for review.")
+
+
+def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
+    """Recheck the original page hashes, including any corresponding Epson streams and receipts."""
+    if not re.fullmatch("[a-f0-9]{32}", key):
+        return False
+    root = library.resolve() / ARCHIVES / key
+    try:
+        if root.resolve() != root:
+            return False
+        record = read_object(root / "manifest.json")
+        files = record.get("files")
+        if (not isinstance(files, dict) or record.get("load_id") != key
+                or record.get("source_digest") != row["source_digest"]):
+            return False
+        for face in ("front", "back"):
+            name = Path(row.get(face + "_original") or "").name
+            expected = row.get(face + "_input_sha256")
+            if name in names and expected and files.get(name) != expected:
+                return False
+        numbers = {int(PAGE.fullmatch(name)[1]) for name in names}
+        related = {n for n in files if n in RECEIPTS or
+                   ((match := PAGE.fullmatch(n)) and int(match[1]) in numbers)}
+        if not names <= related:
+            return False
+        if any(row.get(side + "_backing") for side in ("front", "back")):
+            from card_grading import scan_backing
+            for side in ("front", "back"):
+                if scan_backing.read(row, side).get("paired"):
+                    original = Path(row.get(side + "_original") or "").name
+                    if not original or original not in related or "sane.json" not in related:
+                        return False
+                    number = int(PAGE.fullmatch(original)[1])
+                    if not any((m := PAGE.fullmatch(n)) and int(m[1]) == number and m[2].lower().startswith("j")
+                               for n in related):
+                        return False
+        return all(not (root / n).is_symlink() and (root / n).is_file() and digest(root / n) == files[n]
+                   for n in related)
+    except (CaptureError, OSError, ValueError):
+        return False

@@ -43,7 +43,7 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from card_grading import identity_drafts, miscut, pricedb, protection
+from card_grading import identity_drafts, miscut, pricedb, protection, scan_backing
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
 
@@ -316,7 +316,7 @@ def best_grade(row: dict) -> tuple[int, float] | None:
 
 def centring_grade(row: dict) -> int | None:
     """The highest grade that the centring of a card's front allows; ``None`` when it was not measured."""
-    if miscut.held(row) or protection.held(row):
+    if miscut.held(row) or protection.held(row) or scan_backing.unverified(row):
         return None
     try:
         worst = float(row.get("centering_worst") or "")
@@ -343,7 +343,7 @@ def condition_grade(row: dict) -> int | None:
 
     See ``condition.assess``. ``None`` when they were not looked at.
     """
-    if miscut.held(row) or protection.held(row):
+    if miscut.held(row) or protection.held(row) or scan_backing.unverified(row):
         return None
     grade = str(row.get("condition_grade") or "").strip()
     return int(grade) if grade.isdecimal() and len(grade) <= 2 and 1 <= int(grade) <= 10 else None
@@ -376,7 +376,7 @@ def own_grade(row: dict) -> int | None:
 
 def ai_grade(row: dict) -> int | None:
     """The AI grader's most likely PSA grade (1 to 10); ``None`` when not graded."""
-    if miscut.held(row) or protection.held(row):
+    if miscut.held(row) or protection.held(row) or scan_backing.advice(row):
         return None
     text = str(row.get("ai_grade") or "").strip()
     if text.isdigit():

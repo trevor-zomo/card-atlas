@@ -7,7 +7,17 @@ from itertools import product
 from math import prod
 from typing import NamedTuple
 
-from card_grading import capture, centering, condition, grade_explanation, identify, miscut, prices, protection
+from card_grading import (
+    capture,
+    centering,
+    condition,
+    grade_explanation,
+    identify,
+    miscut,
+    prices,
+    protection,
+    scan_backing,
+)
 
 # A single duplex scan has at most four plausible feed edges per face. Avoid exponential
 # work for repeated scans. Never label an incomplete search stable.
@@ -24,7 +34,8 @@ SCALE_ISSUE = CaptureIssue("inspect", "Check the scan resolution before relying 
 PAIR_ISSUE = CaptureIssue("verify", grade_explanation.PAIR_ADVICE)
 
 
-def check_edges(scans: list[tuple], dpi: float, ceiling: int | None) -> str:
+def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
+                support: list[dict[str, set[str]]] | None = None) -> str:
     """Replay only tied feed edges. Keep the primary result first, including a missing grade.
 
     An empty array means no tie. A JSON null means the combinations exceeded the budget.
@@ -45,15 +56,18 @@ def check_edges(scans: list[tuple], dpi: float, ceiling: int | None) -> str:
     next(cases)  # The normal grader has already evaluated the first combination.
     for case in cases:
         pairs = list(zip(case[::2], case[1::2], strict=True))
-        trial, borders = [], []
+        trial, borders, edges = [], [], []
         for i, (front, back, cut, centre, resolution) in enumerate(scans):
             if pairs[i][0] != choices[2 * i][0]:
                 centre = centering.measure_centering(front, pairs[i][0])
             if centre is not None:
                 borders.append(centre.scaled(dpi / resolution))
+                if support:
+                    edges.append(support[i]["front"])
             trial.append((front, back, cut, centre, resolution))
-        combined = centering.combined(borders)
-        measured = condition.assess_scans(trial, dpi, feed_edges=pairs).columns()
+        combined = centering.combined(borders, support=edges)
+        evidence = {"support": support} if support else {}
+        measured = condition.assess_scans(trial, dpi, feed_edges=pairs, **evidence).columns()
         if combined is not None:
             measured["centering_worst"] = f"{combined.worst:.0f}"
         grade = prices.scan_grade(measured)
@@ -93,11 +107,18 @@ def capture_issue(row: dict) -> CaptureIssue | None:
 
         if capture_quality.pair_flagged(row):
             return PAIR_ISSUE
+        if scan_backing.unverified(row) and (hold := scan_backing.advice(row)):
+            return CaptureIssue(*hold)
         for check in capture_quality.recorded(row):
+            if check["code"] == "edge" and scan_backing.read(row, check["side"]).get("cut"):
+                # This specific feed contact is assessed in the aligned per-site check below.
+                continue
             if check["code"] in ("blur", "glare", "corner", "edge", "missing"):
                 side = check["side"] if check["side"] in ("front", "back") else "card"
                 advice = f"{check['title']}. Check the {side} in Scan repair before relying on the grade."
                 return CaptureIssue("inspect", advice)
+    if hold := scan_backing.advice(row):
+        return CaptureIssue(*hold)
     return SCALE_ISSUE if _suspect_scale(row) else None
 
 

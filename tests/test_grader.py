@@ -211,8 +211,13 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
     scans = tmp_path / "scans"
     scans.mkdir()
     for i in range(1, 4):
-        _make_scan(scans / f"c{i}.jpg", size=(1800, 1260))
-        _make_scan(scans / f"c{i}_b.jpg", size=(1800, 1260))
+        # This test needs usable, distinct faces. A duplicate solid page now correctly
+        # stops before contacting the remote grader, including for direct requests.
+        for suffix, color in (("", (35, 90, 155)), ("_b", (168, 102, 37))):
+            card = Image.new("RGB", (1800, 1260), (239, 231, 215))
+            card.paste(color, (65, 70, 1700, 1190))
+            card.paste((28, 31, 35), (110, 120, 1000 + 40 * i, 225))
+            card.save(scans / f"c{i}{suffix}.jpg", quality=92, dpi=(600, 600))
     library = tmp_path / "library"
     capture.import_folder(scans, library, "box01")
     app.save_settings(library, {"auto": False, "notify": False})
