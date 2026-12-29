@@ -1,10 +1,23 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
-// Some library versions append a suggestion to feed again to the job error.
-// Keep the failure, but point the operator to the saved pages instead.
-const jobMessage = (job, text = job.message) => ["scan","calibration"].includes(job.kind) ?
-  (text || "").replace(/,? and press scan feeder again\.?/i, ". Check jobs and saved pages first.")
-    .replace(/(^|[.!?]\s+)(?:please )?(?:try (?:scanning )?again|scan (?:feeder )?again|retry the scan)\.?/i,
-      "$1Check jobs and saved pages first.") : text;
+// Older servers can attach handling instructions to a job. Preserve the diagnosis and any saved page counts.
+function jobMessage(job, text = job.message) {
+  if (!["scan","calibration"].includes(job.kind)) return text;
+  const original = text || "";
+  const retry = /^(?:please )?(?:try (?:scanning )?again|(?:press )?scan (?:feeder )?again|retry the scan(?! from files)|reload (?:the )?feeder|re[- ]?feed (?:this card|the cards)|feed the cards again)\b/i;
+  const clean = original.replace(/,? and (?:press scan feeder|try) again\.?/gi, ".")
+    .replace(/Check the feeder for a jam or double feed and separate the cards\.?/gi, "Possible jam or double feed.")
+    .replace(/Check the feeder and separate cards\.?/gi, "")
+    .replace(/Scanned pages saved for retry\./gi, "Look for pages in Saved scans. Use those files only.");
+  const parts = clean.split(/(?<=[.!?])\s+/), facts = parts.filter(part => !retry.test(part));
+  const failure = (job.state === "failed" && text === job.message) || (job.problem && text === job.problem);
+  if (!failure && clean === original && parts.length === facts.length) return original;
+  const detail = facts.join(" ").trim();
+  const stop = "Stop. Check jobs and saved pages. Look for missing or damaged cards. " +
+    "Check count and order with saved originals. Do not reload. No automatic retry. Confirm every pass.";
+  if (detail.endsWith(stop) || (detail.includes("No automatic retry.") && detail.includes("fresh confirmation")))
+    return detail;
+  return (detail + " " + stop).trim();
+}
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
   "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];

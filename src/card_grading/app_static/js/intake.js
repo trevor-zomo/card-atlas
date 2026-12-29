@@ -259,10 +259,13 @@ const fileAdvice = "Keep this card out of the feeder. Use Photos or Folder for e
 // Replace only handling instructions. Keep counts, margins and advice about the saved originals.
 function captureAdvice(text) {
   if (!text) return text;
-  const handling = /opposite (?:long |short )?edge|feed this card flat/i;
-  if (!handling.test(text)) return text;
-  const findings = text.split(/(?<=[.!?])\s+/).filter(sentence => !handling.test(sentence));
-  return [...findings, "Capture both sides with all four edges visible. Use photos or files for protected, damaged or valuable cards."].join(" ");
+  const hint = text.replace(/Move the light to one side or tilt the sleeve away from it\./i,
+    "For photos, move the light to one side. Keep sleeves and holders out of the feeder.");
+  const handling = /opposite (?:long |short )?edge|feed this card flat|rescan both sides at 600 dpi/i;
+  if (!handling.test(hint)) return hint;
+  const findings = hint.split(/(?<=[.!?])\s+/).filter(sentence => !handling.test(sentence));
+  if (/600 dpi/i.test(hint)) findings.push("Look for 600 dpi images with backing around all four edges.");
+  return [...findings, "Check both saved originals for clear edges. Use photos or files for protected, damaged or valuable cards or unknown stock."].join(" ");
 }
 const protectedDraftNote = source => "Your " + (source === "photos" ? "photos are" : "folder is") +
   " marked as protected. Finish or clear that selection before using the feeder.";

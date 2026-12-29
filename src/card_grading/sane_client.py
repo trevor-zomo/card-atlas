@@ -163,9 +163,19 @@ def _load_libsane(path: str | None = None) -> ctypes.CDLL:
     return lib
 
 
+_STOP = ("Stop. Check for missing or damaged cards. Compare count and order with any saved originals. "
+         "Do not reload. No automatic retry. Each pass needs fresh confirmation.")
+
+
+def scan_failure(detail: str) -> str:
+    """Keep the original diagnosis when the worker and importer report the same interruption."""
+    return detail if _STOP in detail else f"{detail.rstrip('.')}. {_STOP}"
+
+
 def _strstatus(lib: ctypes.CDLL, code: int) -> str:
     raw = lib.sane_strstatus(code)
-    return raw.decode("utf-8", errors="replace") if raw else f"status {code}"
+    status = raw.decode("utf-8", errors="replace") if raw else f"status {code}"
+    return scan_failure(status) if code == SANE_STATUS_JAMMED else status
 
 
 def discover_epson_wifi_ips(timeout: float = 1.5) -> list[str]:
@@ -569,13 +579,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             started = time.monotonic()
             if rc in (SANE_STATUS_NO_DOCS, SANE_STATUS_EOF):
                 if page_num == 0:
-                    print(f"sane_start: {_strstatus(lib, rc)}", file=sys.stderr)
+                    print(scan_failure(f"sane_start: {_strstatus(lib, rc)}"), file=sys.stderr)
                     return rc
                 return 0
             if args.card_driver:
                 scanning_started = rc == SANE_STATUS_GOOD
                 if rc == SANE_STATUS_JAMMED:
-                    raise RuntimeError("FF-680W reported a jam or double feed. Check the feeder and separate cards.")
+                    raise RuntimeError(scan_failure("FF-680W reported a jam or double feed."))
                 card_driver.record_window(lib, handle, diagnostics, scanning_started)
             if rc != SANE_STATUS_GOOD:
                 print(f"sane_start (page {page_num + 1}): {_strstatus(lib, rc)}", file=sys.stderr)
@@ -630,7 +640,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             image = _frame_to_image(params, bytes(raw))
             if image is None:
                 if page_num == 0:
-                    print("sane_read: Document feeder out of documents", file=sys.stderr)
+                    print(scan_failure("sane_read: Document feeder out of documents"), file=sys.stderr)
                     return SANE_STATUS_NO_DOCS
                 return 0
 
@@ -682,8 +692,9 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--one-card", action="store_true", help="Stop after one duplex pair.")
     scan_p.add_argument("--batch-count", action=ScanSetting, type=int, help="Duplex page limit for a bounded pass.")
     scan_p.add_argument("--confirm-loose", action="store_true", required=True,
-                        help="Confirm only inexpensive, flat, undamaged loose uncoated paper. "
-                             "Keep sleeves, top loaders, other covers, plastic and valuable cards out of the feeder.")
+                        help="Confirm one pass of inexpensive, flat, undamaged loose cards on plain uncoated paper. "
+                             "Never feed sleeves, top loaders, other covers, plastic, valuable or damaged cards "
+                             "or unknown stock.")
     scan_p.add_argument("--device", action=ScanSetting, required=True)
     scan_p.add_argument("--output-dir", action=ScanSetting, required=True, help="Fresh folder for this pass.")
     scan_p.add_argument("--source", action=ScanSetting, default="ADF Duplex")

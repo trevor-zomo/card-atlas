@@ -39,6 +39,41 @@ struct CardGradingKitTests {
         }
     }
 
+    @Test("Every pass has a fresh safety check and interruptions preserve the reported evidence")
+    @MainActor func feederSafetyCopy() {
+        for word in ["unknown stock", "plastic", "protected", "valuable", "damaged", "jams", "count",
+                     "missing cards", "saved originals", "No automatic retry", "Confirm every pass"] {
+            #expect(FeederReview.safetyNote.contains(word))
+        }
+        let old = "Transfer failed at pair 2. Check the feeder for a jam or double feed and separate the cards. "
+            + "Any completed pages were kept."
+        let failure = FeederReview.failureAdvice(old)
+        for fact in ["pair 2", "jam or double feed", "completed pages", "saved originals", "fresh confirmation"] {
+            #expect(failure.contains(fact))
+        }
+        #expect(!failure.contains("separate the cards"))
+        #expect(FeederReview.failureAdvice(failure) == failure)
+        let lost = "Jam at pair 3. Try again. 4 pages were kept in Box."
+        let recovery = FeederReview.failureAdvice(lost)
+        #expect(recovery.contains("pair 3") && recovery.contains("4 pages were kept in Box."))
+        #expect(!recovery.contains("Try again") && recovery.contains("fresh confirmation"))
+        let safe = "Check the saved scans again. Retry the scan from files only."
+        #expect(FeederReview.displayAdvice(safe) == safe)
+        let paused = FeederReview.displayAdvice("Stopped before adding cards. Scanned pages saved for retry.")
+        #expect(paused.contains("Saved scans") && paused.contains("Do not reload") && !paused.contains("for retry"))
+        let file = "Couldn’t open the selected photo. Try again."
+        #expect(FeederReview.displayAdvice(file) == file)
+        let interrupted = "Transfer failed at pair 4.\nCheck the feeder and separate cards.\n6 pages were kept."
+        let notice = FeederReview.failureAdvice(interrupted)
+        #expect(notice.contains("pair 4") && notice.contains("6 pages were kept."))
+        #expect(!notice.contains("separate cards") && notice.contains("saved originals"))
+        let oldHint = "Rescan both sides at 600 dpi with backing visible around all four edges."
+        let hint = FeederReview.displayAdvice(oldHint)
+        #expect(hint.contains("600 dpi") && hint.contains("backing") && !hint.contains("Rescan"))
+        let glare = FeederReview.displayAdvice("Move the light to one side or tilt the sleeve away from it.")
+        #expect(glare.contains("photos") && !glare.contains("tilt the sleeve"))
+    }
+
     @Test("Feeder preflight and discovery never follow redirects or reuse a cached ping")
     func feederPreflightRedirect() async throws {
         let config = URLSessionConfiguration.ephemeral

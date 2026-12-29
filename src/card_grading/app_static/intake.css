@@ -56,6 +56,13 @@
 }
 #feed-settings small { color: var(--muted); font-size: 14px; }
 #feed-dialog button, #feed-recovery button { min-height: 44px; white-space: normal; }
+@media (max-height: 700px) {
+  #feed-dialog { padding: 10px 14px; }
+  #feed-dialog .review-dialog-head { margin-bottom: 6px; }
+  #feed-settings { gap: 2px; padding: 8px 10px; margin-bottom: 6px; }
+  #feed-dialog p { margin: 6px 0; line-height: 1.35; }
+  #feed-dialog .check { margin: 8px 0; padding: 8px 10px; line-height: 1.35; }
+}
 #feed-recovery {
   display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
   padding: 14px 16px; margin-bottom: 12px; border-radius: var(--radius-sm);

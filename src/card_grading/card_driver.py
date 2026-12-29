@@ -579,6 +579,7 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         SANE_STATUS_IO_ERROR,
         SANE_STATUS_JAMMED,
         _strstatus,
+        scan_failure,
     )
     from card_grading.scanner_evidence import atomic_json, digest
 
@@ -601,9 +602,8 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         rc = reader(handle, ctypes.byref(block))
         now = time.monotonic()
         if rc == SANE_STATUS_JAMMED:
-            raise RuntimeError(f"FF-680W image transfer failed at pair {offset // 2 + 1}. "
-                               "Check the feeder for a jam or double feed and separate the cards. "
-                               "Any completed pages were kept.")
+            raise RuntimeError(scan_failure(f"FF-680W image transfer failed at pair {offset // 2 + 1}. "
+                                             "Possible jam or double feed. Any completed pages were kept."))
         if rc == SANE_STATUS_IO_ERROR and version == "v2" and block.back == -1:
             _keep_unassigned(folder, block)
             raise RuntimeError("FF-680W image transfer failed. Missing or conflicting duplex image headers. "

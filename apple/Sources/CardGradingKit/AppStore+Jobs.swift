@@ -36,35 +36,59 @@ public final class FeederReview {
     fileprivate var used = false
     fileprivate init(_ pass: FeederPass) { self.pass = pass }
 
-    public static let safetyNote = "Never feed valuable or protected cards. Keep sleeves, top loaders, magnetic holders, slabs and all other plastic out of the feeder. Use photos or existing files instead."
-    nonisolated public static let recoveryAdvice = "Check jobs and Saved scans in Add cards. Do not reload the feeder. A new pass needs fresh confirmation."
+    public static let safetyNote = "Never feed protected, valuable, graded, damaged, thick or coated cards or unknown stock. "
+        + "No plastic, sleeves, top loaders, magnetic holders, slabs or thick stacks. Use photos or files. "
+        + "Stop immediately for jams, bends, resistance, misfeeds, damage or a wrong count. "
+        + "Check saved originals for missing cards. No automatic retry. Confirm every pass."
+    nonisolated public static let recoveryAdvice = "Stop. Check jobs and Saved scans in Add cards. "
+        + "Check for missing or damaged cards and compare the order with saved originals. "
+        + "Do not reload. No automatic retry. Each pass needs fresh confirmation."
 
     /// Older servers can give feeder instructions in results shown outside the scan screen.
     /// Keep the original evidence and change only the advice displayed to the operator.
     nonisolated public static func displayAdvice(_ advice: String) -> String {
-        let handling = #"(?i)(?:opposite (?:long |short )?edge|feed this card flat)"#
-        if advice.range(of: handling, options: .regularExpression) != nil {
-            let parts = advice.components(separatedBy: ". ").filter {
-                $0.range(of: handling, options: .regularExpression) == nil && !$0.isEmpty
-            }.map { $0.hasSuffix(".") ? $0 : $0 + "." }
-            let safe = "Capture both sides with all edges visible. Use photos or files for valuable, damaged or protected cards."
-            return (parts + [safe]).joined(separator: " ")
+        displayAdvice(advice, feederFailure: false)
+    }
+
+    nonisolated private static func displayAdvice(_ advice: String, feederFailure: Bool) -> String {
+        let hint = advice.replacingOccurrences(of: "Move the light to one side or tilt the sleeve away from it.",
+            with: "For photos, move the light to one side. Keep sleeves and holders out of the feeder.", options: .caseInsensitive)
+            .replacingOccurrences(of: "Scanned pages saved for retry.",
+                with: "Look for pages in Saved scans. Use those files only. Do not reload.", options: .caseInsensitive)
+        let handling = #"(?i)(?:opposite (?:long |short )?edge|feed this card flat|rescan both sides at 600 dpi)"#
+        let retry = #"(?i)\b(re[- ]?feed|reload (the )?feeder|retry the scan(?! from files)|try scanning again|(feed|scan|rescan)\b[^.!?\n]{0,64}\bagain)\b"#
+        var capture = false, pause = false
+        let sentences = hint.components(separatedBy: .newlines).flatMap { $0.components(separatedBy: ". ") }
+        let facts = sentences.compactMap { sentence -> String? in
+            if sentence.range(of: handling, options: .regularExpression) != nil {
+                capture = true
+                return sentence.localizedCaseInsensitiveContains("600 dpi")
+                    ? "Look for 600 dpi images with backing around all four edges." : nil
+            }
+            if sentence.localizedCaseInsensitiveContains("Check the feeder for a jam or double feed and separate the cards") {
+                pause = true
+                return "Possible jam or double feed."
+            }
+            if sentence.range(of: retry, options: .regularExpression) != nil
+                || (feederFailure && sentence.localizedCaseInsensitiveContains("try again"))
+                || sentence.localizedCaseInsensitiveContains("Check the feeder and separate cards") {
+                pause = true
+                if let suffix = sentence.range(of: #"(?i),? and (press scan feeder|try) again\.?$"#, options: .regularExpression) {
+                    return String(sentence[..<suffix.lowerBound]) + "."
+                }
+                return nil
+            }
+            return sentence.isEmpty ? nil : sentence.hasSuffix(".") ? sentence : sentence + "."
         }
-        if advice.range(of: #"(?i)\b(re[- ]?feed|reload (the )?feeder|(feed|scan|rescan)\b[^.!?\n]{0,64}\bagain)\b"#,
-                        options: .regularExpression) != nil {
-            return recoveryAdvice
-        }
-        return advice
+        guard capture || pause else { return hint }
+        let safe = "Check both saved originals for clear edges. Use photos or files for protected, damaged or valuable cards or unknown stock."
+        return (facts + [pause ? recoveryAdvice : safe]).joined(separator: " ")
     }
 
     nonisolated public static func failureAdvice(_ reason: String) -> String {
-        if reason.localizedCaseInsensitiveContains("card scanner was not found") {
-            return "The card scanner was not found. \(recoveryAdvice)"
-        }
-        let detail = displayAdvice(reason)
-        if detail.isEmpty || detail == recoveryAdvice || detail.localizedCaseInsensitiveContains("try again") {
-            return recoveryAdvice
-        }
+        let detail = displayAdvice(reason, feederFailure: true)
+        if detail.isEmpty { return recoveryAdvice }
+        if detail.contains("No automatic retry.") && detail.contains("fresh confirmation") { return detail }
         return "\(detail) \(recoveryAdvice)"
     }
 

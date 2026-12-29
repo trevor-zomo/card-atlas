@@ -876,7 +876,8 @@ def inspect_scanner(device: str) -> dict:
             raise CaptureError("Unexpected scanner response")
         return report
     except subprocess.TimeoutExpired as error:
-        raise CaptureError("Scanner inspection timed out. Check the connection and try again.") from error
+        raise CaptureError("Scanner inspection timed out. No feed started. Check the connection. "
+                           "A new pass needs fresh confirmation.") from error
     except (OSError, ValueError) as error:
         raise CaptureError("Could not read the FF-680W hardware report") from error
     finally:
@@ -1100,7 +1101,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                                 seen = pages_now
                                 on_pages(seen)
                         if stop_event is not None and stop_event.is_set():
-                            raise CaptureError("Scan was stopped")
+                            raise CaptureError(sane_client.scan_failure("Scan was stopped."))
                         time.sleep(0.1)
                     _, stderr = proc.communicate()
                     returncode = proc.returncode
@@ -1122,22 +1123,24 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     except FileNotFoundError as error:
         raise CaptureError(
             "scanimage was not found. Direct scanning needs SANE (the sane-backends package on Linux and macOS). "
-            "Otherwise scan with the scanner's own software and import its folder with --from_folder.") from error
+            "Use photos or import existing files with --from_folder.") from error
     finally:
         with _SCAN_STATE_LOCK:
             _ACTIVE_SCAN_COUNT = max(0, _ACTIVE_SCAN_COUNT - 1)
     pages = sorted(folder.glob("page_*.tif"), key=_natural_key)
     if card_mode and returncode != 0:
-        raise CaptureError(stderr.strip() or f"The FF-680W card driver exited with status {returncode}")
+        detail = stderr.strip() or f"The FF-680W card driver exited with status {returncode}"
+        raise CaptureError(sane_client.scan_failure(detail))
     if not pages:
         # scanimage also ends with an error when the feeder runs empty, so only this case is a failure
         print(f"[scan] no pages returned (rc={returncode}): {stderr.strip()}", file=sys.stderr, flush=True)
-        raise CaptureError(f"The scanner returned no pages. scanimage said: {stderr.strip() or 'nothing'}")
+        detail = f"The scanner returned no pages. scanimage said: {stderr.strip() or 'nothing'}"
+        raise CaptureError(sane_client.scan_failure(detail))
     if returncode != 0 and not _is_normal_feeder_end(returncode, stderr):
         print(f"[scan] error after {len(pages)} page(s) (rc={returncode}): {stderr.strip()}",
               file=sys.stderr, flush=True)
         reason = stderr.strip() or f"process exited with status {returncode}"
-        raise CaptureError(f"Scanner error after {len(pages)} page(s): {reason}")
+        raise CaptureError(sane_client.scan_failure(f"Scanner error after {len(pages)} page(s): {reason}"))
     return pages
 
 
@@ -2835,18 +2838,21 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
             if on_saved:
                 on_saved(folder.name)
             if unassigned or incomplete or missing:
-                raise CaptureError(f"{str(error).rstrip('.')}. The scanner returned {count} assigned page(s), "
-                                   f"{incomplete} incomplete, {missing} missing, "
-                                   f"and {unassigned} unassigned fragment(s). Files were kept in {folder}. "
-                                   "Stop and reconcile the load. Keep the files for inspection.") from error
+                detail = (f"{str(error).rstrip('.')}. The scanner returned {count} assigned page(s), "
+                          f"{incomplete} incomplete, {missing} missing, "
+                          f"and {unassigned} unassigned fragment(s). Files were kept in {folder}. "
+                          "Keep the files for inspection.")
+                raise CaptureError(sane_client.scan_failure(detail)) from error
             if pages is None:
-                raise CaptureError(f"{error}. The {count} page(s) scanned so far were kept in {folder}.") from error
+                detail = f"{str(error).rstrip('.')}. The {count} page(s) scanned so far were kept in {folder}."
+                raise CaptureError(sane_client.scan_failure(detail)) from error
             if isinstance(error, ReviewStopped):
-                raise ReviewStopped("Stopped before adding cards. Scanned pages saved for retry.") from error
+                raise ReviewStopped("Stopped before adding cards. Scanned pages saved for retry from files only. "
+                                    "Check the saved originals. Do not reload.") from error
             raise CaptureError(
                 f"The {count} scanned page(s) could not be added to the library ({type(error).__name__}: {error}). "
-                f"They were kept in {folder}: once the cause is put right, import that folder instead of feeding "
-                "the cards again.") from error
+                f"They were kept in {folder}. Check the saved originals. Once the issue is resolved, "
+                "import from that folder only. Do not reload.") from error
         finally:
             if rows is not None:
                 try:
@@ -2896,8 +2902,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--driver_crop", action="store_true",
                         help="Ask the scanner driver to straighten and crop the cards")
     parser.add_argument("--confirm-loose", action="store_true",
-                        help="Confirm this pass contains only inexpensive, flat, undamaged, loose uncoated paper. "
-                             "Never feed sleeves, top loaders, other covers, plastic or valuable cards.")
+                        help="Confirm one pass of inexpensive, flat, undamaged loose cards on plain uncoated paper. "
+                             "Never feed sleeves, top loaders, other covers, plastic, valuable or damaged cards "
+                             "or unknown stock.")
     parser.add_argument("--scanimage_option", action=ScanSetting, nargs=1, default=[],
                         help="Optional color depth setting. Only --scanimage_option=--depth=8 is accepted.")
     args = parser.parse_args(argv)

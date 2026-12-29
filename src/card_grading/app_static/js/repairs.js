@@ -54,7 +54,8 @@ function watchLoadCheck(job) {
 function showLoadCheck(review) {
   if (!review || decidingLoad || lanes.scan?.quality_review?.token !== review.token) return;
   const body = $("load-body"), actions = $("load-actions");
-  const tip = lanes.scan.kind === "scan" ? "If you stop, the pages will be saved for retry." :
+  const tip = lanes.scan.kind === "scan" ?
+    "If you stop, check Saved scans for any pages. Use those files only. Do not reload." :
     "If you stop, your original files stay in place.";
   const status = h("p", {className:"center-note", role:"status"});
   body.replaceChildren(h("h3", {}, review.items.length + " of " + cardsOf(review.total) + " flagged"),

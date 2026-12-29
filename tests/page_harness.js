@@ -361,7 +361,8 @@ async function verifyFeeder(html) {
   };
   const notice = html.match(/<dialog id="feed-dialog"[\s\S]*?<\/dialog>/)[0];
   for (const word of ["inexpensive","flat","undamaged","loose","plain","uncoated","paper","plastic","sleeves","protected",
-    "holders","valuable","graded","thick stack","bends","resistance","misfeeds","damage","count"])
+    "holders","valuable","graded","thick stack","bends","resistance","misfeeds","damage","count",
+    "unknown stock","jams","missing cards","saved originals","No automatic retry","Confirm every pass"])
     assert.ok(notice.includes(word), "Missing warning about " + word);
   state.scanner = true;
   state.jobs.scan = null;
@@ -763,6 +764,31 @@ async function verifyFeeder(html) {
   assert.ok(findings.startsWith("3 of 8 have 0.5 mm backing. Check the original pages.") && !findings.includes("opposite edge"));
   assert.ok(!run('jobMessage({kind:"scan",message:"Check USB, and press Scan feeder again."})').includes("again"));
   assert.doesNotMatch(run('jobMessage({kind:"calibration",message:"Lost connection. Try again."})'), /try again/i);
+
+  const glare = run('captureAdvice("Move the light to one side or tilt the sleeve away from it.")');
+  assert.ok(glare.includes("photos") && !glare.includes("tilt the sleeve"));
+  const priorJam = "Transfer failed at pair 2. Check the feeder for a jam or double feed and separate the cards. Any completed pages were kept.";
+  const jamDetail = run(`jobMessage({kind:"scan",message:${JSON.stringify(priorJam)}})`);
+  for (const bit of ["pair 2", "jam or double feed", "completed pages", "saved originals", "No automatic retry"])
+    assert.ok(jamDetail.includes(bit), "Lost " + bit);
+  assert.doesNotMatch(jamDetail, /separate the cards/);
+  for (const instruction of ["Feed the cards again.", "Re-feed this card.", "Reload the feeder.", "Retry the scan."]) {
+    const old = run(`jobMessage({kind:"scan",message:${JSON.stringify(instruction)}})`);
+    assert.ok(!old.includes(instruction) && old.includes("Confirm every pass"));
+  }
+  assert.equal(run('jobMessage({kind:"import",message:"Retry the scan."})'), "Retry the scan.");
+  const interrupted = run('jobMessage({kind:"scan",message:"Jam at pair 3. Try again. 4 pages were kept in Box."})');
+  assert.ok(interrupted.includes("pair 3") && interrupted.includes("4 pages were kept in Box."));
+  assert.doesNotMatch(interrupted, /try again/i);
+  const stopMessage = run('jobMessage({kind:"scan",state:"failed",message:"Jam near card 2. 2 pages were kept."})');
+  assert.ok(stopMessage.includes("Jam near card 2") && stopMessage.includes("2 pages were kept.") && stopMessage.includes("Do not reload"));
+  assert.equal(run(`jobMessage({kind:"scan",state:"failed",message:${JSON.stringify(stopMessage)}})`), stopMessage);
+  const heldPages = run('jobMessage({kind:"scan",message:"Stopped before adding cards. Scanned pages saved for retry."})');
+  assert.ok(heldPages.includes("Saved scans") && heldPages.includes("Do not reload") && !heldPages.includes("for retry"));
+  const safe = "Check the saved scans again. Retry the scan from files only.";
+  assert.equal(run(`jobMessage({kind:"scan",message:${JSON.stringify(safe)}})`), safe);
+  const oldHint = run('captureAdvice("Rescan both sides at 600 dpi with backing visible around all four edges.")');
+  assert.ok(oldHint.includes("600 dpi") && oldHint.includes("backing") && !oldHint.includes("Rescan"));
 
   // Denied/quota-limited browser storage must fail before sending.
   const write = page.localStorage.setItem;
@@ -2547,6 +2573,10 @@ function checkGuideTitles(run) {
     run("adopt(" + JSON.stringify({scan:{number:1,state:"running",kind:"scan",step:"review",
       done:1,total:1,log:[],quality_review:review}}) + ")");
     result.paused = getElementById("load-review").open;
+    const warning = words(getElementById("load-body"));
+    assert.match(warning, /Saved scans/);
+    assert.match(warning, /Do not reload/);
+    assert.doesNotMatch(warning, /saved for retry/i);
     getElementById("load-close").onclick();
     run("watchLoadCheck(lanes.scan)");
     result.paused &&= !getElementById("load-review").open;

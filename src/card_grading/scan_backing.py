@@ -678,7 +678,8 @@ def advice(row: dict) -> tuple[str, str] | None:
                                "Check the extra rows of the original Epson JPEG before deciding on another scan. "
                                "Automatic grading stays paused.")
         return "rescan", (f"{len(supported)} of 8 corner sites have 0.5 mm of measured scanner backing and a "
-                          "clear crop. Check the original pages. For a suitable loose card, use the opposite edge.")
+                          "clear crop. Check the original pages for missing corners. "
+                          "Keep the card aside if you are unsure.")
     if row.get(CONFLICT):
         return "inspect", ("The original scans disagree about possible wear or centering. Compare "
                            + str(row[CONFLICT]).replace("|", ", ") + " before grading.")

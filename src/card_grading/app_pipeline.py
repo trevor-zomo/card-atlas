@@ -641,8 +641,8 @@ class PipelineMixin:
                 job.say("Looking for the card scanner ...")
                 device = capture.find_scanner()
                 if device is None:
-                    raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
-                                   "or USB, and press Scan feeder again.")
+                    raise ApiError("The card scanner was not found. No feed started. Check Wi-Fi or USB "
+                                   "and review saved scans. A new pass needs fresh confirmation.")
             check_selection()
             job.at("scan", 0, count)
             job.say(f"Scanning the feeder at {resolution} dpi"

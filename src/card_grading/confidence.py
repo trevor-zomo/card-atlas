@@ -447,12 +447,14 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     elif pending:
         action, advice = "measure", "Re-measure the saved scans to check both faces and possible feed edges."
     elif unstable:
-        action, advice = "rescan", "Rescan both sides at 600 dpi with backing visible around all four edges."
+        action, advice = ("rescan", "Check the saved originals. Look for 600 dpi images of both sides "
+                                    "with backing around all four edges.")
     elif back is None:
         action, advice = (("measure", "Measure both saved images to check the back.") if row.get("back_file")
-                          else ("rescan", "Add a scan of the back so its wear can be checked."))
+                          else ("rescan", "Add a clear image of the back to check for wear."))
     elif scarce or (ceiling is None and front < 4):
-        action, advice = "rescan", "Scan both sides again at 600 dpi with the opposite edge first."
+        action, advice = ("rescan", "Check the saved originals. Look for 600 dpi images of both sides "
+                                    "with all corners visible.")
     elif partial or coarse or dpi < condition.FINE_DPI:
         action, advice = "optional", "A 600 dpi scan with all edges visible could clarify wear."
     elif ceiling is None:

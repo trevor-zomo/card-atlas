@@ -106,7 +106,8 @@ def _current(library, rows, session) -> dict:
         reason = specimens.handling_holds(library, rows, settings=settings, selected={cid}).get(cid)
         keep = bool(reason)
         message = ("Keep this card out of the feeder. Use Photos or Import to check both faces." if keep
-                   else "For a suitable loose card, use the opposite edge first. Include both sides.")
+                   else "Check both saved originals first. Use Photos or Import for valuable, damaged or protected "
+                        "cards or unknown stock. Each pass needs fresh confirmation.")
         return current | {"phase": "ready", "message": f"{reason} {message}" if reason else message,
                           "feeder_allowed": not keep}
     paired = [r for r in captures if r.get("duplicate") == duplicates.RESCAN and r.get("same_as") == cid]

@@ -21,6 +21,8 @@ from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, rea
 from card_grading.loads import load_key
 
 PAIR = "The two sides may not belong together. Check the names and number on the physical card."
+MISSING_FEED_PAGE = ("Stop. A page may be missing. Do not reload. Check count and order against saved originals. "
+                     "No automatic retry. Each pass needs fresh confirmation.")
 GUIDANCE = {
     "blur": ("Soft detail", "Hold the camera steady and tap to focus on the printed name."),
     "glare": ("Possible glare", "Move the light to one side or tilt the sleeve away from it."),
@@ -281,9 +283,16 @@ def inspect_pair(library: Path, images: dict, notes: dict, known, *, second=Fals
     for side, image in images.items():
         flags = visual(image, side, notes.get(side, "")) if image else [issue("missing", side)]
         for flag in flags:
-            if feeder and flag["code"] in ("edge", "corner", "blur"):
-                flag["advice"] = ("Clean the scanner glass and feed this card flat." if flag["code"] == "blur"
-                                  else "Check the guides and feed the opposite edge first.")
+            if not feeder:
+                continue
+            if flag["code"] == "missing":
+                flag["advice"] = MISSING_FEED_PAGE + " Add a missing side from a file in Scan repair."
+            elif flag["code"] == "glare":
+                flag["advice"] = ("Check the saved original for glare. Keep sleeves, holders and all plastic out of "
+                                  "the feeder. Use photos or files for protected cards.")
+            elif flag["code"] in ("edge", "corner", "blur"):
+                flag["advice"] = ("Check the saved original for clear detail and all four corners. "
+                                  "Use a photo or existing file in Scan repair if needed.")
         issues.extend(flags)
     a, b = (duplicates.fingerprint(images[s]) if images.get(s) else "" for s in SIDES)
     distance, match = nearest(a, known)
@@ -425,7 +434,9 @@ def load_review(app, job, options):
                 if not any(w["code"] == "pair" for w in issues):
                     issues.append(issue("pair", advice=warning))
             if mispaired is not None and i - 1 >= mispaired:
-                issues.append(issue("pair", advice="A page may be missing. Check the order of this load."))
+                tip = (MISSING_FEED_PAGE if job.kind == "scan"
+                       else "A page may be missing. Check the order of this load.")
+                issues.append(issue("pair", advice=tip))
             if (job.kind != "upload" and not any(w["code"] == "pair" for w in issues)
                     and capture.possible_miscut(pages)):
                 issues.append(issue("miscut"))

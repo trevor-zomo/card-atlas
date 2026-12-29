@@ -824,7 +824,7 @@ struct ScanView: View {
                     ScannerSelection()
                     if store.feederProfile == .ff680w { pilotOptions }
                 }
-                Text("Only flat, inexpensive, undamaged, loose cards made of plain, uncoated paper. \(FeederReview.safetyNote)")
+                Text("Only loose, flat, undamaged, inexpensive cards on plain, uncoated paper. \(FeederReview.safetyNote)")
                     .foregroundStyle(AppColors.muted)
             }
         }
