@@ -101,10 +101,13 @@ public final class AppStore: ObservableObject {
 
     @Published public internal(set) var state: AppState = .empty {
         didSet {
+            if feederCheckComplete && state.failedScans != oldValue.failedScans { feederCheckComplete = false }
             if state.library != oldValue.library || state.home?.source.key != oldValue.home?.source.key {
                 if preparedRescanID != nil { scanSecondLook = false }
                 if !oldValue.library.isEmpty { selectedDevice = "" }
                 resetLibraryWork()
+            } else if oldValue.scanner && !state.scanner {
+                resetScanners()
             }
             // A new scan can reuse a filename after deletion or a library change.
             var stamps = [String: String]()
@@ -122,7 +125,17 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var scannersLoaded: Bool = false
     @Published public internal(set) var isLoadingScanners: Bool = false
     @Published public internal(set) var ff680wPilotAvailable = false
+    @Published public internal(set) var scannerNotice = ""
+    var scannerKey: String?
+    var feederGeneration = UUID()
     @Published public internal(set) var isSubmittingFeeder = false
+    // Keep an interrupted pass tied to its original library across reconnects and relaunches.
+    // No request body, credential or reusable consent is stored.
+    @Published var pendingFeederChecks: Set<String> {
+        didSet { defaults.set(Array(pendingFeederChecks), forKey: Keys.pendingFeederChecks) }
+    }
+    @Published public internal(set) var isCheckingFeeder = false
+    @Published public internal(set) var feederCheckComplete = false
     @Published public internal(set) var isPreparingFolder = false
     @Published public internal(set) var isCheckingReader: Bool = false
     @Published public internal(set) var isCheckingGrader: Bool = false
@@ -139,6 +152,8 @@ public final class AppStore: ObservableObject {
 
     /// The job of each lane: the one that is running there, or the last that did.
     @Published public internal(set) var jobs: LaneJobs = LaneJobs()
+    /// The endpoint can be remounted before its last running job disappears from the UI.
+    var scanJobSource: String?
     /// The cards that wait to be measured, read and graded behind the scenes; `nil` from a server
     /// that does not say.
     @Published public internal(set) var queue: QueueStatus?
@@ -295,6 +310,7 @@ public final class AppStore: ObservableObject {
         static let scanResolution = "cardgrading.scanResolution"
         static let selectedDevice = "cardgrading.selectedDevice"
         static let feederProfile = "cardgrading.feederProfile"
+        static let pendingFeederChecks = "cardgrading.pendingFeederChecks"
         static let protectedFolder = "cardgrading.protectedFolder"
         static let importFolder = "cardgrading.importFolder"
         static let backupFolder = "cardgrading.backupFolder"
@@ -336,6 +352,7 @@ public final class AppStore: ObservableObject {
         self.scanResolution = storedRes > 0 ? storedRes : 300
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
         self.feederProfile = FeederProfile(rawValue: userDefaults.string(forKey: Keys.feederProfile) ?? "") ?? .standard
+        self.pendingFeederChecks = Set(userDefaults.stringArray(forKey: Keys.pendingFeederChecks) ?? [])
         self.protectedFolder = userDefaults.bool(forKey: Keys.protectedFolder)
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
         self.backupFolder = userDefaults.string(forKey: Keys.backupFolder) ?? ""
@@ -353,10 +370,12 @@ public final class AppStore: ObservableObject {
         guard let url = APIClient.normalizeURLString(serverURLString) else { return nil }
         let server = "\(url.absoluteString)|\(authToken)"
         let key = state.home?.source.key
-        if let keptClient, keptClient.server == server, keptClient.client.libraryKey == key {
+        let library = state.library.isEmpty ? nil : state.library
+        if let keptClient, keptClient.server == server, keptClient.client.libraryKey == key,
+           keptClient.client.library == library {
             return keptClient.client
         }
-        let made = APIClient(baseURL: url, token: authToken, session: session, libraryKey: key)
+        let made = APIClient(baseURL: url, token: authToken, session: session, libraryKey: key, library: library)
         keptClient = (server, made)
         return made
     }
@@ -439,16 +458,25 @@ public final class AppStore: ObservableObject {
         return isShown || kept.isEmpty ? entered : kept
     }
 
-    private func resetLibraryWork() {
-        keptClient = nil
-        aiGradingCardIds = []
-        deviceReadingCardIds = []
-        imageVersions = [:]
+    private func resetScanners() {
+        feederGeneration = UUID()
+        scannerKey = nil
+        scannerNotice = ""
         scanners = []
         scannersLoaded = false
         isLoadingScanners = false
         ff680wPilotAvailable = false
         pilotDevice = ""
+    }
+
+    private func resetLibraryWork() {
+        keptClient = nil
+        aiGradingCardIds = []
+        deviceReadingCardIds = []
+        imageVersions = [:]
+        resetScanners()
+        isCheckingFeeder = false
+        feederCheckComplete = false
         isCheckingReader = false
         isCheckingGrader = false
         cancelPrefetch()
@@ -526,9 +554,6 @@ public final class AppStore: ObservableObject {
         if scanBatch.isEmpty { scanBatch = batches.last ?? "box01" }
         didBootstrap = true
         await refreshVisionIndexStats()
-        if connectionStatus.isOnline && state.scanner {
-            await loadScanners(notify: false)
-        }
     }
 
     /// The app is in front again: look whether the server is in reach. A look that finds it brings
@@ -542,9 +567,6 @@ public final class AppStore: ObservableObject {
         serverURLString = urlString
         if let token { authToken = token }
         await refresh()
-        if connectionStatus.isOnline && state.scanner {
-            await loadScanners(notify: false)
-        }
         return connectionStatus.isOnline
     }
 
@@ -608,6 +630,9 @@ public final class AppStore: ObservableObject {
             guard generation == refreshGeneration else { return }
             let msg = error.localizedDescription
             connectionStatus = .offline(msg)
+            noteInterruptedFeeder()
+            resetScanners()
+            feederCheckComplete = false
             await restoreSnapshot()
             guard generation == refreshGeneration else { return }
             watchJobs()   // looks again until the server is back

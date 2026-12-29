@@ -175,8 +175,8 @@ func testLiveServer(urlString: String) async throws {
     check(ping.ok && ping.app == "card-grading" && ping.cards > 0, "live ping")
     let state = try await client.fetchState()
     check(state.cards.count > 100 && !state.sets.isEmpty, "live state decoded \(state.cards.count) cards")
-    let scanners = try await client.fetchScanners()
-    check(scanners.installed, "live scanners endpoint")
+    // A library contract check must never probe attached scanners. Discovery is exercised
+    // only with a protocol mock in the test suite.
     if let first = state.cards.first(where: { !$0.frontFile.isEmpty }) {
         let img = try await client.fetchImageData(relativePath: first.frontFile, width: 120)
         check((img.data?.count ?? 0) > 100 && img.etag != nil, "live image fetch + ETag")

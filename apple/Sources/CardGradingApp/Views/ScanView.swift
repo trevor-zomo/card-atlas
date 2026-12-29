@@ -42,6 +42,116 @@ struct FeederButton<Label: View>: View {
     }
 }
 
+/// Discovery contacts hardware only when the operator presses the button. Both Add cards
+/// and guided rescans use the same device and capability checks.
+struct ScannerSelection: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Feeder profile", selection: $store.feederProfile) {
+                Text("Standard").tag(FeederProfile.standard)
+                Text("FF-680W pilot").tag(FeederProfile.ff680w)
+            }
+            .pickerStyle(.segmented)
+            .disabled(store.isLoadingScanners || store.isSubmittingFeeder)
+            HStack {
+                Text(store.isLoadingScanners ? "Checking scanners…" :
+                    store.scannersLoaded ? "Scanner selection" : "Find scanners connected to \(store.serverName).")
+                Spacer()
+                Button(store.scannersLoaded ? "Find again" : "Find scanners") {
+                    Task { await store.loadScanners(notify: true) }
+                }
+                .buttonStyle(.tonal)
+                .controlSize(.small)
+                .disabled(!store.canFindScanners)
+            }
+            if !store.scannerNotice.isEmpty {
+                Text(store.scannerNotice).foregroundStyle(AppColors.warn)
+            } else if store.scannersLoaded && !store.isLoadingScanners {
+                if store.feederProfile == .ff680w {
+                    pilotScanner
+                } else if store.scanners.isEmpty {
+                    Text("No scanner found. Check the USB or network connection.").foregroundStyle(AppColors.muted)
+                } else {
+                    standardScanner
+                }
+            }
+        }
+        .font(.note)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var standardScanner: some View {
+        let preferred = store.scanners.filter(\.preferred)
+        let missing = !store.selectedDevice.isEmpty && !store.scanners.contains { $0.device == store.selectedDevice }
+        Picker("Scanner", selection: $store.selectedDevice) {
+            Text(preferred.count == 1 ? "Default · \(preferred[0].label)" : "Choose a scanner…").tag("")
+            if missing { Text("Unavailable · \(store.selectedDevice)").tag(store.selectedDevice) }
+            ForEach(store.scanners) { scanner in
+                Text("\(scanner.label) · \(scanner.device)").tag(scanner.device)
+            }
+        }.pickerStyle(.menu)
+        if missing {
+            Text("The selected scanner is missing. Choose a listed device.").foregroundStyle(AppColors.warn)
+        }
+    }
+
+    @ViewBuilder private var pilotScanner: some View {
+        if store.pilotScanners.isEmpty {
+            Text("No compatible Epson device found. Check the USB or network connection.")
+        } else if !store.ff680wPilotAvailable {
+            Text("Pilot support could not be verified on this server. This pass is blocked.")
+                .foregroundStyle(AppColors.warn)
+        } else {
+            Picker("Pilot scanner", selection: $store.pilotDevice) {
+                Text("Choose a device…").tag("")
+                ForEach(store.pilotScanners) { scanner in
+                    Text("\(scanner.label) · \(scanner.device)").tag(scanner.device)
+                }
+            }.pickerStyle(.menu)
+        }
+    }
+}
+
+struct FeederCheckPanel: View {
+    @EnvironmentObject private var store: AppStore
+
+    var body: some View {
+        SectionCard(tone: .warn) {
+            Text("Check the last feeder pass").font(.heading)
+            Text("The scanner may have taken cards. \(FeederReview.recoveryAdvice)").font(.note)
+            if store.feederCheckComplete {
+                if let job = store.jobs.scan, let row = Activity.scannerRow(job: job) {
+                    Text("Job \(job.number) · \(row.title)").font(.note.weight(.medium))
+                    if !row.detail.isEmpty { Text(row.detail).font(.note) }
+                } else {
+                    Text("No scanner job reported.").font(.note)
+                }
+                let saved = store.state.failedScans
+                Text(saved.count == 1 ? "1 saved scan" : "\(saved.count) saved scans").font(.note.weight(.medium))
+                ForEach(saved.prefix(3)) { item in
+                    Text("\(item.name) · \(item.pages) \(item.pages == 1 ? "page" : "pages")").font(.note)
+                }
+                Text("Check the library for cards already added.").font(.note)
+                Button("I checked jobs and saved scans") { store.acknowledgeFeederCheck() }
+                    .buttonStyle(.tonal)
+                    .disabled(!store.connectionStatus.isOnline || store.isScanLaneBusy || store.pollDisconnected)
+            } else if store.isScanLaneBusy {
+                Text("The scanner job is still open. Check its status before continuing.").font(.note)
+            }
+            Button(store.isCheckingFeeder ? "Checking…" : "Check jobs and saved scans") {
+                Task {
+                    if !store.connectionStatus.isOnline { await store.refresh() }
+                    await store.checkFeederStatus()
+                }
+            }
+            .buttonStyle(.tonal)
+            .disabled(store.isCheckingFeeder)
+        }
+    }
+}
+
 struct ScanView: View {
     @EnvironmentObject private var store: AppStore
     @Binding var selectedDetail: CardDetailContext?
@@ -68,6 +178,7 @@ struct ScanView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if store.needsFeederCheck { FeederCheckPanel() }
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
                 if !store.state.failedScans.isEmpty { failedScansCard }
@@ -90,10 +201,7 @@ struct ScanView: View {
             // A first-time user can save a photo even while the initial connection is pending.
             if store.scanBatch.isEmpty { store.scanBatch = store.batches.last ?? "box01" }
         }
-        .refreshable {
-            await store.refresh()
-            await store.loadScanners(notify: false)
-        }
+        .refreshable { await store.refresh() }
         #if os(iOS)
         .sheet(isPresented: $showCaptureSheet) {
             CardCaptureSheet()
@@ -246,33 +354,14 @@ struct ScanView: View {
             if store.connectionStatus.isOnline { macDropZone }
             #endif
 
-            if store.connectionStatus.isOnline && store.state.scanner && !store.scannerAvailable && store.feederProfile == .standard {
-                HStack {
-                    Text(store.isLoadingScanners ? "Checking for a scanner…" :
-                        (store.scanners.isEmpty ? "No scanner found. Connect the feeder and try again."
-                            : "Select a scanner in Scan options below."))
-                        .font(.note)
-                        .foregroundStyle(AppColors.muted)
-                    Spacer()
-                    Button(store.isLoadingScanners ? "Looking…" : "Find scanner") {
-                        Task { await store.loadScanners(notify: true) }
-                    }
-                    .buttonStyle(.tonal)
-                    .controlSize(.small)
-                    .disabled(store.isLoadingScanners)
-                }
-            }
-
             // What the next scan goes by, in a word each
             FlowLayout(spacing: 6) {
                 if store.feederProfile == .ff680w {
                     if store.connectionStatus.isOnline && !store.pilotDevice.isEmpty {
                         PillBadge(text: store.pilotDevice, tone: .neutral, systemImage: "scanner", compact: true)
                     }
-                } else if store.connectionStatus.isOnline && store.scannerAvailable && !store.selectedDevice.isEmpty {
-                    PillBadge(text: store.selectedDevice, tone: .neutral, systemImage: "scanner", compact: true)
-                } else if store.connectionStatus.isOnline && store.scannersLoaded && store.scannerAvailable {
-                    PillBadge(text: "Card scanner ready", tone: .good, systemImage: "checkmark.circle.fill", compact: true)
+                } else if store.connectionStatus.isOnline && store.scannerAvailable, let device = store.standardScanner?.device {
+                    PillBadge(text: device, tone: .neutral, systemImage: "scanner", compact: true)
                 }
                 if store.connectionStatus.isOnline {
                     PillBadge(
@@ -467,11 +556,6 @@ struct ScanView: View {
 
     private var feederOptions: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("Feeder profile", selection: $store.feederProfile) {
-                Text("Standard").tag(FeederProfile.standard)
-                Text("FF-680W pilot").tag(FeederProfile.ff680w)
-            }.pickerStyle(.segmented)
-            if store.feederProfile == .ff680w { pilotOptions }
             if store.protectedFolder {
                 Text("Protected folder selected. The feeder is off. Review this setting in Scan options and folder import.")
                     .foregroundStyle(AppColors.warn)
@@ -480,6 +564,10 @@ struct ScanView: View {
                 Text("Keep this card out of the feeder. Use photos or existing files.")
                     .foregroundStyle(AppColors.warn)
             } else {
+                if !store.needsFeederCheck {
+                    ScannerSelection()
+                    if store.feederProfile == .ff680w { pilotOptions }
+                }
                 Text("Only flat, inexpensive, undamaged, loose cards made of plain, uncoated paper. \(FeederReview.safetyNote)")
                     .foregroundStyle(AppColors.muted)
             }
@@ -489,24 +577,8 @@ struct ScanView: View {
     }
 
     @ViewBuilder private var pilotOptions: some View {
-        HStack {
-            Text("600 dpi · both sides · standard area").fontWeight(.medium)
-            Spacer()
-            findScannerButton
-        }
-        if store.isLoadingScanners {
-            Text("Checking for pilot support…")
-        } else if store.pilotScanners.isEmpty {
-            Text("No compatible Epson device found. Check the USB or network connection and look again.")
-        } else if !store.ff680wPilotAvailable {
-            Text("Pilot support could not be verified on this server. This pass is blocked.")
-        } else {
-            Picker("Pilot scanner", selection: $store.pilotDevice) {
-                Text("Choose a device…").tag("")
-                ForEach(store.pilotScanners) { scanner in
-                    Text("\(scanner.label) · \(scanner.device)").tag(scanner.device)
-                }
-            }.pickerStyle(.menu)
+        Text("600 dpi · both sides · standard area").fontWeight(.medium)
+        if store.ff680wPilotAvailable {
             if store.preparedTarget != nil || store.scanSecondLook {
                 Text("One card only for this rescan.")
             } else {
@@ -515,19 +587,10 @@ struct ScanView: View {
                         Text(Activity.cards(count)).tag(count)
                     }
                 }.pickerStyle(.menu)
-                Text("After a successful smaller trial, confirm each group separately. Load thick originals one at a time.")
+                Text("After a successful smaller trial, confirm each group separately. Use photos or files for thick cards.")
                     .foregroundStyle(AppColors.muted)
             }
         }
-    }
-
-    private var findScannerButton: some View {
-        Button(store.isLoadingScanners ? "Looking…" : "Look again") {
-            Task { await store.loadScanners(notify: true) }
-        }
-        .buttonStyle(.tonal)
-        .controlSize(.small)
-        .disabled(store.isLoadingScanners || !store.connectionStatus.isOnline || !store.state.scanner)
     }
 
     @ViewBuilder private var standardOptions: some View {
@@ -541,19 +604,6 @@ struct ScanView: View {
                     Text("600 dpi — sharp corners").tag(600)
                 }.pickerStyle(.segmented).labelsHidden()
             }
-        }
-        HStack(alignment: .bottom, spacing: 8) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Scanner").font(.note.weight(.semibold)).foregroundStyle(AppColors.muted)
-                Picker("Scanner", selection: $store.selectedDevice) {
-                    Text("The card scanner (found by itself)").tag("")
-                    ForEach(store.scanners) { scanner in
-                        Text(scanner.label + (scanner.preferred ? " (card scanner)" : "")).tag(scanner.device)
-                    }
-                }.labelsHidden()
-            }
-            Spacer(minLength: 0)
-            findScannerButton
         }
     }
 
@@ -828,13 +878,13 @@ struct ScanView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "arrow.clockwise.circle.fill")
                         .foregroundStyle(AppColors.warn)
-                    Text("Saved scans to try again")
+                    Text("Saved scans")
                         .font(.heading)
                 }
                 Spacer()
                 PillBadge(text: "\(store.state.failedScans.count) saved", tone: .warn, compact: true)
             }
-            Text("These pages went through the feeder but could not be made into cards. Try them again without feeding them once more.")
+            Text("Check which cards are already in the library. Processing saved pages uses the files only and never starts the feeder.")
                 .font(.note)
                 .foregroundStyle(AppColors.muted)
 
@@ -851,7 +901,7 @@ struct ScanView: View {
                         Text(meta).font(.note).foregroundStyle(AppColors.muted)
                     }
                     Spacer()
-                    Button("Retry") {
+                    Button("Process files") {
                         Task { await store.retryFailedScan(item) }
                     }
                     .buttonStyle(.primary)

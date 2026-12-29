@@ -107,6 +107,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var protectedCards = false
     public var targetedRescans = false
     public var guidedRescans = false
+    public var feederConfirmation = false
     public var ff680wPilot = false
 
     enum CodingKeys: String, CodingKey {
@@ -117,6 +118,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case protectedCards = "protected_cards"
         case targetedRescans = "targeted_rescans"
         case guidedRescans = "guided_rescans"
+        case feederConfirmation = "feeder_confirmation"
         case ff680wPilot = "ff680w_pilot"
     }
 
@@ -152,6 +154,8 @@ public struct PingInfo: Codable, Sendable, Equatable {
         protectedCards = c.decodeFlexibleBool(.protectedCards, default: false)
         targetedRescans = c.decodeFlexibleBool(.targetedRescans, default: false)
         guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: false)
+        // A string or number is never an affirmative hardware capability.
+        feederConfirmation = (try? c.decode(Bool.self, forKey: .feederConfirmation)) ?? false
         ff680wPilot = (try? c.decode(Bool.self, forKey: .ff680wPilot)) ?? false
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
@@ -216,6 +220,9 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var isRunning: Bool { state == "running" }
     public var isFailed: Bool { state == "failed" }
     public var isDone: Bool { state == "done" }
+    public var isFeederJob: Bool {
+        kind == "scan" || kind == "calibration" || (kind.isEmpty && name.hasPrefix("Scan into "))
+    }
 
     /// The job is over and did not fail outright, but part of it did.
     public var finishedWithProblem: Bool {

@@ -87,13 +87,14 @@ struct GuidedSessionView: View {
             Text("\(session.accepted) accepted · \(session.aside) set aside · \(session.skipped) skipped")
                 .font(.note).foregroundStyle(AppColors.muted)
             if let error { NoticeBanner(text: error, tone: .alert) }
+            if store.needsFeederCheck { FeederCheckPanel() }
             if let review = store.jobs.scan?.qualityReview {
                 Text("The load is paused before adding.").font(.reading)
                 LoadReviewButton(review: review, guided: true).id(review.id)
             } else if let job = busyJob {
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text(job.latestLogLine.isEmpty ? job.name : job.latestLogLine).font(.note)
+                    Text(FeederReview.displayAdvice(job.latestLogLine.isEmpty ? job.name : job.latestLogLine)).font(.note)
                     if job.cancellable {
                         Spacer()
                         Button("Stop") { Task { await store.cancelJob(in: job.lane == "scan" ? .scan : .work) } }
@@ -102,7 +103,8 @@ struct GuidedSessionView: View {
                 }
             } else if let job = [store.jobs.scan, store.jobs.work].compactMap({ $0 }).first(where: { $0.number == startedJob }),
                       job.isFailed || job.finishedWithProblem {
-                NoticeBanner(text: job.problem.isEmpty ? job.message : job.problem, tone: .alert)
+                let reason = job.problem.isEmpty ? job.message : job.problem
+                NoticeBanner(text: job.isFeederJob ? FeederReview.failureAdvice(reason) : reason, tone: .alert)
             }
             if let item = session.current { request(item) }
             else { summary }
@@ -163,6 +165,10 @@ struct GuidedSessionView: View {
                     NoticeBanner(text: waiting.failure.isEmpty ? "Both photos are saved on this device and waiting to upload."
                         : waiting.failure, tone: waiting.failure.isEmpty ? .neutral : .warn)
                 } else if item.phase == .ready, let original {
+                    if store.connectionStatus.isOnline && store.state.scanner && !store.protectedFolder
+                        && !store.needsFeederCheck && !store.requiresNonFeederCapture(original) {
+                        ScannerSelection()
+                    }
                     capture(original)
                 }
                 FlowLayout(spacing: 8) {

@@ -39,7 +39,7 @@ struct MenuBarView: View {
                     }
                 } else {
                     Label(
-                        store.state.scanner ? "This Mac can scan" : "No scanning software on this Mac",
+                        store.state.scanner ? "Scanner software installed" : "No scanning software on this Mac",
                         systemImage: store.state.scanner ? "scanner" : "exclamationmark.triangle"
                     )
                     .font(.note)
@@ -93,15 +93,24 @@ struct MenuBarView: View {
                 }
             }
 
+            if store.needsFeederCheck {
+                Text(FeederReview.recoveryAdvice)
+                    .font(.note)
+                    .foregroundStyle(AppColors.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 8) {
                 Button {
-                    confirmFeederFromMenu(store)
+                    if store.canScan { confirmFeederFromMenu(store) }
+                    else {
+                        store.selectedTab = .scan
+                        activateApp()
+                    }
                 } label: {
-                    Label("Review scan…", systemImage: "scanner")
+                    Label(store.canScan ? "Review scan…" : "Add cards", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.primary)
-                .disabled(!store.canScan)
 
                 Button {
                     activateApp()

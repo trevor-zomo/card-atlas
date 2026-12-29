@@ -50,7 +50,7 @@ private struct LoadReviewSheet: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     Text("\(review.items.count) of \(Activity.cards(review.total)) flagged").font(.heading)
                     Text("This load is paused. Check the positions below against your stack.")
-                    Text(store.jobs.scan?.kind == "scan" ? "If you stop, the pages will be saved for retry." :
+                    Text(store.jobs.scan?.kind == "scan" ? "If you stop, look for the pages in Saved scans. Process those files without reloading the feeder." :
                          "If you stop, your original files stay in place.")
                         .foregroundStyle(AppColors.muted)
                     ForEach(review.items) { item in

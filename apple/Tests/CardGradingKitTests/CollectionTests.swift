@@ -129,7 +129,11 @@ struct CollectionTests {
 
     @Test("Repair and undo select the correct cached faces and corners, even with identical paths")
     @MainActor func revision() throws {
-        let store = AppStore()
+        // Changing libraries clears the persisted device selection. Keep that write in the fixture.
+        let suite = "CollectionRevision.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
         store.state = try state()
         let first = store.imageCacheKey("f.jpg")
         let corner = try #require(CornerPosition.allCases.first)
