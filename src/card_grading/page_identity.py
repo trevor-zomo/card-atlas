@@ -205,9 +205,11 @@ class _Index:
         aliases = (decoded or {}).copy()
         self.crops = {}
         self.verified = set()
+        self.archived_pairs = set()
         older = unarchived(rows)
         for row in rows:
             cid = row["card_id"]
+            intact = 0
             for side in SIDES:
                 digest = row.get(side + "_input_sha256")
                 if not digest or not row.get(side + "_file"):
@@ -215,10 +217,14 @@ class _Index:
                 path = _source(library, row, side)
                 key = pixels(path) if path else _recorded(row, side)
                 if key:
+                    if path:
+                        intact += 1
                     self.verified.add(cid)
                     aliases.setdefault(digest, key)
                     if older and path and (old := _prior(path, scanner_evidence.file_stamp(path))):
                         aliases.setdefault(old, key)
+            if intact == len(SIDES):
+                self.archived_pairs.add(cid)
             if cid in self.verified:
                 self.crops[cid] = tuple(_crop(root, row, side) for side in SIDES)
         self.aliases = aliases
@@ -354,7 +360,12 @@ def disputed(library: Path, rows: list[dict], *, index: _Index | None = None) ->
     sources = {cid: index.sources[cid] for cid in index.verified & accepted.keys() if all(index.sources[cid])}
     held = _ambiguous(sources)
     held.update(index.earlier.invalid & accepted.keys())
-    held.update(cid for cid in accepted if index.earlier.disputes(index.sources[cid]))
+    # A record ID or a crop alone cannot prove that a surviving earlier
+    # acquisition is intact. Both archived page receipts must still resolve.
+    for cid in accepted:
+        earlier = cid if cid in index.archived_pairs else None
+        if index.earlier.disputes(index.sources[cid], existing=earlier):
+            held.add(cid)
     editable = {cid for cid in sources if not all(accepted[cid].get(s + "_crop_sha256") for s in SIDES)}
     # A changed unsealed face must not discredit its intact donor.
     copies = index.derivatives((index.verified & accepted.keys()) - editable)

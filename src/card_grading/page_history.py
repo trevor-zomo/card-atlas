@@ -76,7 +76,7 @@ def _journal(library: Path):
     db = library / catalogue.CATALOGUE_DB_FILE
     stamps = tuple(scanner_evidence.file_stamp(db.with_name(db.name + suffix))
                    for suffix in ("", "-wal", "-journal"))
-    return _read(library, stamps) if stamps[0] else ({}, {})
+    return _read(library, stamps) if stamps[0] else ({}, {}, {}, {})
 
 
 def deleted_owners(library: Path) -> dict:
@@ -171,7 +171,11 @@ def _read(library: Path, stamps: tuple):
         query = "SELECT card_id,data_json FROM cards WHERE card_id IN (" + ",".join("?" for _ in group) + ")"
         for cid, raw in catalogue.review_data(library, query, tuple(group)):
             current[cid] = json.loads(raw)
-    for _, index, cards, files, removed in changes:
+    # A correction can release an existing intact pair that previously shared
+    # one of these pages. Record the most recent change to either input and
+    # the earliest retirement. A new import cannot inherit this exception.
+    first_retired, last_change = {}, {}
+    for seq, index, cards, files, removed in changes:
         inputs = [set(), set()]
         for values in cards.values():
             for name, both in values.items():
@@ -180,7 +184,11 @@ def _read(library: Path, stamps: tuple):
                         if value:
                             group.add(value)
         retired = inputs[index] - inputs[1 - index]
+        for digest in retired:
+            first_retired[digest] = seq
         for cid, values in cards.items():
+            if values.keys() & {"front_input_sha256", "back_input_sha256", "load_id", "scanned_at"}:
+                last_change.setdefault(cid, seq)
             if cid not in current and not removed:
                 continue
             row = current.setdefault(cid, {})
@@ -198,7 +206,13 @@ def _read(library: Path, stamps: tuple):
             if not row.get("card_id"):
                 continue
             extra[_binding(row)].extend(_previous(library, row, files, retired, cache))
-    return {key: tuple(set(values)) for key, values in extra.items()}, deleted
+    seen = {}
+    if first_retired:
+        query = """SELECT c.card_id,COALESCE(MAX(CASE WHEN a.kind='add' THEN c.seq END),MIN(c.seq))
+                   FROM activity_cards c JOIN activity a ON c.seq=a.seq GROUP BY c.card_id"""
+        for cid, seq in catalogue.review_data(library, query):
+            seen[cid] = max(seq, last_change.get(cid, 0))
+    return {key: tuple(set(values)) for key, values in extra.items()}, deleted, first_retired, seen
 
 
 class Earlier:
@@ -213,9 +227,9 @@ class Earlier:
         self.owners = {}
         self.crops = set()
         self.partners = defaultdict(set)
-        self.retired = set()
+        self.retired = {}
         self.invalid = set()
-        undo, self.deleted = _journal(library)
+        undo, self.deleted, removed, self.seen = _journal(library)
         for row in (*rows, *self.deleted.values()):
             cid = row["card_id"]
             try:
@@ -233,10 +247,17 @@ class Earlier:
                 key, mate = index.resolve((face.source, face.partner))
                 self.partners[key].add(mate)
                 if face.retired and key not in index.sources.get(cid, ()):
-                    self.retired.add(key)
+                    at = removed.get(face.raw, 0)
+                    self.retired[key] = min(self.retired.get(key, at), at)
 
-    def disputes(self, pair) -> bool:
+    def disputes(self, pair, *, existing=None) -> bool:
         if any(key in self.crops for key in pair):
             return True
-        return bool(all(pair) and any(key in self.retired and mate not in self.partners[key]
-                                     for key, mate in (pair, pair[::-1])))
+        if not all(pair):
+            return False
+        seen = self.seen.get(existing)
+        for key, mate in (pair, pair[::-1]):
+            if key in self.retired and mate not in self.partners[key]:
+                if seen is None or seen >= self.retired[key]:
+                    return True
+        return False
