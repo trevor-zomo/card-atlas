@@ -382,6 +382,21 @@ struct GuideMatcherTests {
             #expect(!mixed.isIdentifiable && mixed.evidence?.sure == false)
         }
 
+        // Two club labels can land on the same OCR line. Even an exact
+        // checklist title cannot resolve the competing club on that front.
+        for labels in [["ROYALS BRAVES"], ["YANKEES BRAVES TEAM"], ["BRAVES TEAM", "YANKEES"],
+                       ["ATLANTA BRAVES"], ["BRAVES TEAM"]] {
+            let paired = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: labels.map { line($0) }), back: SideOCRResult(lines: back), matcher: matcher
+            )
+            let valid = labels == ["ATLANTA BRAVES"] || labels == ["BRAVES TEAM"]
+            #expect(paired.isIdentifiable == valid && paired.evidence?.sure == valid, "\(labels)")
+            if !valid {
+                #expect(paired.player.isEmpty && paired.identifyNote.contains("pair"))
+                #expect(paired.suggestions.first?.card.number == "652" && paired.evidence?.number == "652")
+            }
+        }
+
         let conflict = matcher.match(sides: [front, back + [line("© 1972 TOPPS")]])
         #expect(conflict.confidence == .unsure && conflict.candidates.first?.evidence.year == .conflict)
         let duplicate = GuideSet(year: "1968", brand: "TOPPS", cards: [card("652", "ATLANTA BRAVES")])
@@ -549,6 +564,16 @@ struct GuideMatcherTests {
             #expect(read.evidence?.sure == (front == "ANGELS"))
             #expect(read.evidence?.warning.isEmpty == false)
         }
+        for labels in [team, team + [line("YANKEES")], [line("YANKEES CALIFORNIA ANGELS")]] {
+            let read = OnDeviceCardReader.interpret(front: SideOCRResult(lines: labels),
+                back: SideOCRResult(lines: back("A. MESSERSMITH")), matcher: lists)
+            #expect(read.isIdentifiable == (labels == team))
+            #expect(read.evidence?.sure == (labels == team))
+        }
+        // The existing conflict between two independently recognized players still requires review.
+        let conflicting = OnDeviceCardReader.interpret(front: SideOCRResult(lines: team),
+            back: SideOCRResult(lines: back("ANDY MESSERSMITH")), matcher: lists)
+        #expect(!conflicting.isIdentifiable && conflicting.evidence?.sure == false)
         let misread = lists.match(sides: [back("ANDY MESSERSMITH", of: "CALIFORNIA ANGEIS")])
         #expect(misread.confidence != .unsure && misread.candidates.first?.id == "1975|topps|442")
         let proof = lists.faceEvidence(front: team, back: back("A. MESSERSMITH"), match: lists.match(sides: [team, back("A. MESSERSMITH")]))

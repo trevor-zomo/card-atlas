@@ -544,8 +544,16 @@ public struct GuideMatcher: Sendable {
         return last != "BLUE" && clubs.contains(last)
     }
 
+    /// An exact team title can share an OCR line with a different club.
+    /// BLUE alone is a color, as in the team title check above.
+    static func hasCompetingClub(_ front: [ReadLine], for title: String) -> Bool {
+        guard isTeam(title) else { return false }
+        let others = clubs.subtracting(words(title) + ["BLUE"])
+        return front.contains { !others.isDisjoint(with: words($0.text)) }
+    }
+
     /// A team card can print just the club on the front, e.g. ANGELS for
-    /// CALIFORNIA ANGELS. A second club or a player label makes that ambiguous.
+    /// CALIFORNIA ANGELS. A player label makes that ambiguous.
     static func teamFront(_ front: [ReadLine], player: String, matches title: String) -> Bool {
         guard isTeam(title) else { return false }
         // Stray lettering on a team photo can look like words followed by

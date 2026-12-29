@@ -515,6 +515,9 @@ public enum OnDeviceCardReader {
                 reading.evidence = proof
                 reading.suggestions = Array(matched.candidates.prefix(5))
 
+                if paired, GuideMatcher.hasCompetingClub(front.lines, for: playerName) {
+                    return reviewPair(reading)
+                }
                 // A name and number from the same back can win the ranking even
                 // when the supplied front is a club or an unrecognized player.
                 if paired, !proof.warning.isEmpty, !top.card.names.contains(proof.front) {
