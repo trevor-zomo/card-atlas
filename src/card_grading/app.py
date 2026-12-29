@@ -32,6 +32,7 @@ from card_grading import (
     backup,
     capture,
     capture_quality,
+    card_driver,
     catalogue,
     cleanup,
     condition,
@@ -460,14 +461,19 @@ class CardApp(CardOpsMixin, PipelineMixin):
         """
         gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
         held = identity_drafts.held_ids(self.library, rows)
+        pending = {}
+        if self._price_retry.is_file():
+            pending[STEP_PRICE] = [r for r in rows if r["card_id"] not in held and r.get("card_code")
+                                   and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
         return {
+            **pending,
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
-                           and not protection.held(row)
+                           and not protection.held(row) and not capture.pair_flagged(row)
                            and row.get("duplicate") != duplicates.RESCAN
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
-            STEP_GRADE: [row for row in rows if grader.batch_eligible(row)
+            STEP_GRADE: [row for row in rows if not capture.pair_flagged(row) and grader.batch_eligible(row)
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }
@@ -490,6 +496,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         counts = {step: len(cards) for step, cards in waiting.items()}
         cards = len({row["card_id"] for step_cards in waiting.values() for row in step_cards})
         blocked = []
+        if counts.get(STEP_PRICE):
+            blocked.append({"step": STEP_PRICE, "reason": "the local price guide needs another lookup"})
         # Polling /api/jobs only needs the services with work waiting for them.
         if counts[STEP_READ] and self.reader_state()["reachable"] is False:
             blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
@@ -528,6 +536,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "app": "card-grading",
             "version": 1,
             "protected_cards": True,
+            "ff680w_pilot": card_driver.PLUGIN.is_file(),
             "targeted_rescans": True,
             "guided_rescans": True,
             "library_name": resolved.name,

@@ -56,6 +56,7 @@ from card_grading.capture import (
     catalogue_lock,
     is_cut_off,
     keep_original,
+    pair_flagged,
     read_catalogue,
     rotate_saved,
     write_catalogue,
@@ -745,7 +746,8 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
 
 def needs_read(row: dict, *, redo: bool = False) -> bool:
     """Even a partial hand entry belongs to the collector. Do not send or rotate its scans."""
-    return row.get(READ_BY_COLUMN) != BY_HAND and (redo or not (row.get("card_code") or row.get("identify_note")))
+    return (row.get(READ_BY_COLUMN) != BY_HAND and not pair_flagged(row)
+            and (redo or not (row.get("card_code") or row.get("identify_note"))))
 
 
 def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT_MODEL, batch: str | None = None,

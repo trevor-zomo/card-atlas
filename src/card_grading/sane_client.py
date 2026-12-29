@@ -288,11 +288,11 @@ def _frame_to_image(params: _SaneParameters, raw: bytes) -> Image.Image | None:
     bpl = params.bytes_per_line
     if width <= 0 or bpl <= 0 or not raw:
         return None
-    available_lines = len(raw) // bpl
-    height = min(params.lines, available_lines) if params.lines > 0 else available_lines
-    if height <= 0:
-        return None
-    buf = raw[: height * bpl]
+    height, remainder = divmod(len(raw), bpl)
+    if remainder or (params.lines > 0 and params.lines != height) or not height:
+        raise RuntimeError(f"Unexpected SANE page length ({len(raw)} bytes, {params.lines} rows of {bpl} expected). "
+                           "Check the saved transfer before pairing.")
+    buf = raw
     if params.format == SANE_FRAME_RGB:
         if params.depth == 8:
             return Image.frombytes("RGB", (width, height), buf, "raw", "RGB", bpl, 1)
@@ -384,6 +384,13 @@ def _cmd_inspect(device: str) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
+    if getattr(args, "pilot_cards", 0):
+        if (not args.calibration or args.calibration_cards != 1 or args.card_driver != "overscan-end"
+                or not args.card_detail or args.double_feed != "default" or args.card_speed != "default"
+                or args.resolution != 600 or args.pilot_cards not in card_driver.PILOT_COUNTS):
+            print("The pilot requires the fixed duplex FF-680W 600 dpi profile", file=sys.stderr)
+            return 1
+        args.calibration_cards = args.pilot_cards
     if args.calibration_cards != 1 and (not args.calibration or not card_driver.selected_device(device)):
         print("Stack calibration requires a selected Epson", file=sys.stderr)
         return 1
@@ -467,6 +474,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if args.card_driver:
                 diagnostics = card_driver.prepare(
                     lib, handle, args.card_driver, settings, args.card_speed, card_options)
+                if args.pilot_cards:
+                    diagnostics["pilot_cards"] = args.pilot_cards
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -506,6 +515,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 return rc
 
             raw = bytearray()
+            stream_path = output_dir / f"page_{page_num + 1:04d}.raw.part"
             first_data = None
             feeder_done = False
             while not stop_requested:
@@ -514,7 +524,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 if read_len.value > 0:
                     if first_data is None:
                         first_data = time.monotonic()
-                    raw.extend(bytes(read_buf[: read_len.value]))
+                    block = bytes(read_buf[:read_len.value])
+                    with stream_path.open("ab" if raw else "xb") as partial:
+                        partial.write(block)
+                    raw.extend(block)
                 if rc == SANE_STATUS_EOF:
                     break
                 if rc == SANE_STATUS_NO_DOCS:
@@ -545,6 +558,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             unfinished = out_path.with_suffix(".part")
             image.save(unfinished, format="TIFF", compression="raw", dpi=(args.resolution, args.resolution))
             os.replace(unfinished, out_path)
+            stream_path.unlink(missing_ok=True)
 
             if args.calibration:
                 # These are host API timings. They cannot locate the hardware's edge trigger.
@@ -591,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
     scan_p.add_argument("--driver-crop", action="store_true")
     scan_p.add_argument("--calibration", action="store_true",
                         help="Read a bounded duplex test and record driver settings and host timings")
+    scan_p.add_argument("--pilot-cards", type=int, choices=card_driver.PILOT_COUNTS)
     scan_p.add_argument("--calibration-cards", type=int, choices=card_driver.CALIBRATION_COUNTS, default=1)
     scan_p.add_argument("--card-driver", choices=card_driver.MODES, help="Use the private FF-680W calibration backend")
     scan_p.add_argument("--card-speed", choices=["default", *card_driver.SPEEDS], default="default")

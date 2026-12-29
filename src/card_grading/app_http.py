@@ -71,7 +71,8 @@ def _accepts_gzip(header: str) -> bool:
 def make_handler(app: CardApp, check_host: bool = True,
                  token: str | None = None) -> type[BaseHTTPRequestHandler]:
     """The request handler of an app. ``check_host`` refuses requests that were not addressed to this computer."""
-    posts = {"/api/scan": app.scan, "/api/import": app.import_folder, "/api/upload": app.upload_cards,
+    posts = {"/api/scan": app.scan, "/api/scan/ff680w": lambda options: app.scan(options, pilot=True),
+             "/api/import": app.import_folder, "/api/upload": app.upload_cards,
              "/api/upload/scans": lambda options: app.upload_cards(options, scan_folder=True),
              "/api/cleanup": lambda options: cleanup.update(app, options),
              "/api/inbox": lambda options: inbox.update(app, options),

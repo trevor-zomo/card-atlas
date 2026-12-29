@@ -601,6 +601,8 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
                 return self._card_result(row, rows)
+            if capture.pair_flagged(row):
+                raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             if card_id in identity_drafts.held_ids(self.library, [row]):
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
                                HTTPStatus.CONFLICT)
@@ -736,6 +738,8 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if protection.held(card):
                 raise ApiError(protection.PAUSED)
+            if capture.pair_flagged(card):
+                raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             _, run = measurement_review.measure(self, rows, {card_id}, f"One card · {card_id}", preview=False)
             _, rows = read_catalogue(self.library)
             row = next(r for r in rows if r["card_id"] == card_id)
@@ -751,6 +755,8 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if protection.held(row):
                 raise ApiError(protection.PAUSED)
+            if capture.pair_flagged(row):
+                raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             if miscut.held(row):
                 raise ApiError("Standard AI grades are paused for a possible miscut.")
             front_rel = (row.get("front_file") or "").strip()
@@ -776,6 +782,8 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if protection.held(row):
                 raise ApiError(protection.PAUSED, HTTPStatus.CONFLICT)
+            if capture.pair_flagged(row):
+                raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             if miscut.held(row):
                 raise ApiError("The cut review changed. AI grading is paused.", HTTPStatus.CONFLICT)
             if grader.image_revision(self.library, row) != revision or self.settings()[GRADER_URL] != grader_url:
@@ -848,7 +856,10 @@ class CardOpsMixin:
                 paths.update(activity.image_paths([row], sides))
                 for side in ("front", "back"):
                     rel = row.get(side + "_original")
-                    if rel and rel not in shared_sources and capture.archived_source(self.library, row, side):
+                    # An archive belongs to its entire load and stays intact when deleting one catalogue row.
+                    if (rel and rel not in shared_sources
+                            and not capture.scanner_evidence.archived_page(Path(rel), row.get("load_id") or "")
+                            and capture.archived_source(self.library, row, side)):
                         paths.add(rel)
 
             def forget(db):

@@ -48,9 +48,20 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-from card_grading import boundary, card_driver, duplicates, miscut, protection, rgb, sane_client, scans
+from card_grading import (
+    boundary,
+    card_driver,
+    duplicates,
+    miscut,
+    protection,
+    rgb,
+    sane_client,
+    scanner_evidence,
+    scans,
+)
 from card_grading import catalogue as catalogue_store
 from card_grading.loads import load_key
+from card_grading.scanner_evidence import CaptureError
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
@@ -173,10 +184,6 @@ NOTE_CUT_OFF = "the edge of the card that went into the scanner first is at the 
 
 
 ALREADY_ADDED = "The cards of this scan are in the library already"
-
-
-class CaptureError(Exception):
-    """The scan or import could not be carried out."""
 
 
 class ReviewStopped(CaptureError):
@@ -798,9 +805,24 @@ def inspect_scanner(device: str) -> dict:
             _ACTIVE_SCAN_COUNT -= 1
 
 
-def _is_normal_feeder_end(stderr: str) -> bool:
+def pair_flagged(row: dict) -> bool:
+    """A repair hold follows the capture through edits, jobs and catalogue reopens."""
+    if MISSING_PAGE in (row.get("note") or ""):
+        return True
+    try:
+        checks = json.loads(row.get("capture_checks") or "[]")
+    except (TypeError, ValueError):
+        return True
+    return not isinstance(checks, list) or any(
+        not isinstance(item, dict) or item.get("code") == "pair" for item in checks)
+
+
+def _is_normal_feeder_end(returncode: int, stderr: str) -> bool:
+    """Only SANE_STATUS_NO_DOCS can turn a nonzero scanimage exit into success."""
     text = stderr.lower()
-    return not text.strip() or any(hint in text for hint in _EMPTY_FEEDER_HINTS)
+    return (returncode == 7 and any(hint in text for hint in _EMPTY_FEEDER_HINTS)
+            and not any(error in text for error in ("jam", "double feed", "cancel", "i/o error", "timed out",
+                                                     "failed", "no space", "write error", "disconnected")))
 
 
 def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
@@ -809,7 +831,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                on_process: Callable[[subprocess.Popen | None], None] | None = None,
                stop_event: threading.Event | None = None,
                on_pages: Callable[[int], None] | None = None, *, calibration: bool = False,
-               calibration_cards: int = 1,
+               calibration_cards: int = 1, pilot_cards: int = 0, operator_confirmed: bool | None = None,
                card_mode: str | None = None, card_speed: str = "default",
                card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
@@ -819,6 +841,16 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     enable cooperative cancellation (used by the web app), and ``on_pages`` is told how many
     pages the feeder has given so far, as they come. Calibration is bounded to one or ten duplex pairs.
     """
+    if operator_confirmed is False or (pilot_cards and operator_confirmed is not True):
+        raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
+    if type(pilot_cards) is not int or pilot_cards not in (0, *card_driver.PILOT_COUNTS):
+        raise CaptureError("Choose 1, 3, 4, 5 or 10 loose cards for the pilot.")
+    if pilot_cards:
+        if (calibration or calibration_cards != 1 or card_mode or card_speed != "default" or card_options
+                or resolution != 600 or not duplex or not card_driver.selected_device(device)
+                or scan_area_mm != DEFAULT_SCAN_AREA_MM or driver_crop or extra_options):
+            raise CaptureError("Select one Epson and the fixed duplex 600 dpi pilot profile.")
+        calibration, card_mode, card_options = True, "overscan-end", card_driver.Options(detail=True)
     if (type(calibration_cards) is not int or calibration_cards not in card_driver.CALIBRATION_COUNTS
             or (calibration_cards != 1 and (not calibration or not card_driver.selected_device(device)))):
         raise CaptureError("Choose one or ten test cards and select an Epson for stack calibration")
@@ -858,7 +890,9 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command.append("--driver-crop")
         if calibration:
             command.append("--calibration")
-            if calibration_cards != 1:
+            if pilot_cards:
+                command += ["--pilot-cards", str(pilot_cards)]
+            elif calibration_cards != 1:
                 command += ["--calibration-cards", str(calibration_cards)]
         if card_mode:
             command += ["--card-driver", card_mode]
@@ -943,10 +977,11 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         # scanimage also ends with an error when the feeder runs empty, so only this case is a failure
         print(f"[scan] no pages returned (rc={returncode}): {stderr.strip()}", file=sys.stderr, flush=True)
         raise CaptureError(f"The scanner returned no pages. scanimage said: {stderr.strip() or 'nothing'}")
-    if returncode != 0 and not _is_normal_feeder_end(stderr):
+    if returncode != 0 and not _is_normal_feeder_end(returncode, stderr):
         print(f"[scan] error after {len(pages)} page(s) (rc={returncode}): {stderr.strip()}",
               file=sys.stderr, flush=True)
-        raise CaptureError(f"Scanner error after {len(pages)} page(s): {stderr.strip()}")
+        reason = stderr.strip() or f"process exited with status {returncode}"
+        raise CaptureError(f"Scanner error after {len(pages)} page(s): {reason}")
     return pages
 
 
@@ -1305,20 +1340,13 @@ CROP_WORKERS = max(1, min(4, os.cpu_count() or 1))
 def _save_failed_meta(library: Path, folder_name: str, meta: dict | None) -> None:
     """Record scan metadata (dpi, turned_sides, single_sided) for a saved ``failed_scans`` load; None forgets it."""
     path = library / FAILED_META_FILE
-    try:
-        stored = json.loads(path.read_text())
-    except (OSError, ValueError):
-        stored = {}
-    if not isinstance(stored, dict):
-        stored = {}
-    stored.pop(folder_name, None)
-    if meta is not None:
-        stored[folder_name] = meta
-    with contextlib.suppress(OSError):
+    with catalogue_lock(library):
+        stored = scanner_evidence.read_object(path) if path.exists() else {}
+        stored.pop(folder_name, None)
+        if meta is not None:
+            stored[folder_name] = meta
         if stored:
-            temporary = path.with_name(path.name + ".tmp")
-            temporary.write_text(json.dumps(stored))
-            os.replace(temporary, path)
+            scanner_evidence.atomic_json(path, stored)
         else:
             path.unlink(missing_ok=True)
 
@@ -1331,9 +1359,23 @@ def _load_id_of(folder: Path) -> str:
 def discard_saved_scan(library: Path, folder: Path) -> None:
     """Remove the pages of a scan in ``failed_scans``, and what was noted of it."""
     # out of sight first: what is left of a folder that is half removed would pass for a scan with other pages
-    folder.rename(folder.with_name(f".{folder.name}"))
-    for removed in folder.parent.glob(".*"):   # (and what an earlier removal may have left)
-        shutil.rmtree(removed, ignore_errors=True)
+    if folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR:
+        raise CaptureError("Cannot discard files outside this library's saved scans.")
+    removed = folder.with_name(f".{folder.name}-{uuid.uuid4().hex}")
+    folder.rename(removed)
+    shutil.rmtree(removed, ignore_errors=True)
+    # A previous version used a leading dot as its deletion marker. Only
+    # finish those removals when every remaining item belongs to that scan.
+    for old in folder.parent.glob(".*"):
+        if (not old.is_symlink() and old.is_dir()
+                and re.fullmatch(r"\.[a-zA-Z0-9][a-zA-Z0-9_.-]*-\d{8}-\d{6}(?:-\d{6})?(?:-[a-f0-9]{32})?", old.name)
+                and all(scanner_evidence.PAGE.fullmatch(p.name) and p.is_file() for p in old.iterdir())):
+            # The old naming convention alone cannot prove every page was abandoned.
+            # Keep those bytes outside the recovery queue, never erase an unrelated folder.
+            legacy = library / ORIGINALS_DIR / "interrupted-removals"
+            if legacy.resolve() == library.resolve() / ORIGINALS_DIR / legacy.name:
+                legacy.mkdir(parents=True, exist_ok=True)
+                old.rename(legacy / f"{old.name[1:]}-{uuid.uuid4().hex}")
     with contextlib.suppress(OSError):
         folder.parent.rmdir()   # (when it was the only one)
     _save_failed_meta(library, folder.name, None)
@@ -1375,13 +1417,17 @@ def failed_batch(name: str) -> str:
 def _load_failed_meta(library: Path, folder: Path) -> dict:
     """Read saved scan metadata for ``folder`` when re-importing a ``failed_scans`` load."""
     path = library / FAILED_META_FILE
-    if not path.is_file():
+    if not path.is_file() or folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR:
         return {}
-    try:
-        stored = json.loads(path.read_text())
-        return stored.get(folder.name, {}) if isinstance(stored, dict) else {}
-    except (OSError, ValueError):
-        return {}
+    value = scanner_evidence.read_object(path).get(folder.name, {})
+    if (not isinstance(value, dict)
+            or ("single_sided" in value and type(value["single_sided"]) is not bool)
+            or ("dpi" in value and (type(value["dpi"]) is not int or not 1 <= value["dpi"] <= MAX_FEEDER_RESOLUTION))
+            or ("pilot_cards" in value and (type(value["pilot_cards"]) is not int
+                                            or value["pilot_cards"] not in card_driver.PILOT_COUNTS))
+            or ("turned_sides" in value and value["turned_sides"] not in ([], ["front"], ["back"]))):
+        raise CaptureError("The saved scan metadata is unreadable. Keep the pages for review.")
+    return value
 
 
 def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: float | None = None,
@@ -1390,7 +1436,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                  on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
-                 protected: bool = False) -> list[dict]:
+                 protected: bool = False, transfer: scanner_evidence.Load | None = None) -> list[dict]:
     """Add scanned cards to a library. Returns the catalogue rows that were added.
 
     ``dpi`` is the resolution of images that do not state their own. The sides in ``turned_sides``
@@ -1413,7 +1459,7 @@ def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: flo
     with tempfile.TemporaryDirectory(prefix="card_grading_crops_") as crops:
         return _import_cards(card_scans, library, batch, dpi, turned_sides, odd_pages, stop_event, on_progress,
                              Path(crops), upload_id, preserve_sides, rescan, photo, on_check, by_order, load_id,
-                             protected)
+                             protected, transfer)
 
 
 def turn_as_held(image: Image.Image) -> None:
@@ -1492,6 +1538,11 @@ def archived_source(library: Path, row: dict, side: str) -> Path | None:
     """A current source may have followed a face from another card in the same load during repair."""
     relative = Path(row.get(side + "_original") or "")
     batch = row.get("batch") or ""
+    if scanner_evidence.archived_page(relative, row.get("load_id") or ""):
+        path = library.resolve() / relative
+        if path.resolve() == path and path.is_file() and scanner_evidence.original_intact(path, row["load_id"]):
+            return path
+        return None
     if (not batch or Path(batch).name != batch or batch in (".", "..")
             or relative.parent != Path(ORIGINALS_DIR) / batch
             or not re.fullmatch(re.escape(batch) + r"-\d{4,}_source_(?:[12]|[0-9a-f]{32})", relative.stem)
@@ -1517,7 +1568,7 @@ def _stage_sources(pages: list[CroppedPage | None]) -> None:
         pages[i] = page._replace(source=staged)
 
 
-def _keep_sources(library: Path, row: dict, pages: list[CroppedPage | None], swapped: bool) -> None:
+def _keep_sources(library: Path, row: dict, pages: list[CroppedPage | None], swapped: bool, publish) -> None:
     """Keep the surround and original orientation. Never overwrite a previous import."""
     directory = library / ORIGINALS_DIR / row["batch"]
     if directory.resolve() != library.resolve() / ORIGINALS_DIR / row["batch"]:
@@ -1530,7 +1581,7 @@ def _keep_sources(library: Path, row: dict, pages: list[CroppedPage | None], swa
         target = directory / f"{row['card_id']}_source_{number}{page.source.suffix}"
         if target.exists() or target.is_symlink():
             raise CaptureError("This original page is already saved. Check the library.")
-        shutil.move(page.source, target)
+        publish(page.source, target)
         row[f"{side}_original"] = target.relative_to(library).as_posix()
 
 
@@ -1564,15 +1615,65 @@ def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[s
         return dict(pool.map(prepare, pages))
 
 
+@contextlib.contextmanager
+def _publishing(library: Path, transfer: scanner_evidence.Load | None):
+    """Roll back our own uncommitted media. Never remove images referenced by a committed catalogue."""
+    created, moves = {}, {}
+    journal = None
+
+    def publish(source: Path, target: Path):
+        if (target.exists() or target.is_symlink()
+                or target.resolve() != library.resolve() / target.relative_to(library)):
+            raise CaptureError("An image already exists or is outside this library. Check the saved load.")
+        moves[target] = source
+
+    def flush():
+        nonlocal journal
+        if transfer:
+            # One record per transfer, never a half-published series of per-card writes.
+            journal = scanner_evidence.publication(library, transfer)
+            files = {p.relative_to(library).as_posix(): scanner_evidence.digest(src) for p, src in moves.items()}
+            scanner_evidence.atomic_json(journal, {"source_digest": transfer.record["source_digest"], "files": files})
+        for target, source in moves.items():
+            if target.exists() or target.is_symlink():
+                raise CaptureError("An image appeared during import. Check the library before retrying.")
+            shutil.move(source, target)
+            created[target] = _source_stamp(target)
+
+    try:
+        yield publish, flush
+        if journal:
+            with contextlib.suppress(OSError):
+                journal.unlink(missing_ok=True)
+    except BaseException:
+        if created:
+            # A write may report failure after the SQLite commit or CSV rename. If we
+            # cannot tell, keep the files. Never orphan a successfully written row.
+            try:
+                _, rows = read_catalogue(library / CATALOGUE_FILE)
+            except Exception:
+                pass
+            else:
+                live = {r.get(k) for r in rows for k in ("front_file", "back_file", "front_original", "back_original")}
+                for path, stamp in created.items():
+                    with contextlib.suppress(OSError):
+                        if path.relative_to(library).as_posix() not in live and _source_stamp(path) == stamp:
+                            path.unlink()
+        raise
+
+
 def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallback_dpi: float | None,
                   turned_sides: tuple[str, ...], odd_pages: bool, stop_event: threading.Event | None,
                   on_progress: Callable[[int, int, str], None] | None, crops: Path, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                   on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
-                  protected: bool = False) -> list[dict]:
+                  protected: bool = False, transfer: scanner_evidence.Load | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
-    if load_id and any(row.get("load_id") == load_id for row in read_catalogue(library / CATALOGUE_FILE)[1]):
-        return []   # (nobody is to be asked about them. Under the lock it is looked at again)
+    def replay(rows):
+        return transfer.already_added(rows) if transfer else any(row.get("load_id") == load_id for row in rows)
+
+    if load_id and replay(read_catalogue(library / CATALOGUE_FILE)[1]):
+        return []   # Check again after review under the catalogue lock.
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
     pages = [(index, side, source) for index, card_scan in enumerate(card_scans)
@@ -1602,22 +1703,34 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     if split_odd:
         mispaired = 0
     swaps = [False] * len(loaded) if preserve_sides else backs_first(margins)
+    archived = bool(load_id and card_scans and all(
+        page.parent == library / scanner_evidence.ARCHIVES / load_id for _, _, page in pages if page))
     for sides in loaded:
-        if protected or any(page and page.protected for page in sides):
+        if not archived and (protected or any(page and page.protected for page in sides)):
             _stage_sources(sides)
-    checks = on_check(loaded, swaps, mispaired) if on_check else {}
+    if on_check:
+        stamps = {p.path: _source_stamp(p.path) for pair in loaded for p in pair if p and p.path}
+        checks = on_check(loaded, swaps, mispaired)
+        if any(_source_stamp(path) != stamp for path, stamp in stamps.items()):
+            raise CaptureError("A working image changed during review. Check the saved pages.")
+    else:
+        checks = {}
     ordered = [sides[::-1] if swapped else sides for sides, swapped in zip(loaded, swaps, strict=True)]
     staged = _stage_images(ordered, turned_sides, stop_event)
+    if transfer:
+        transfer.verify()
 
-    with catalogue_lock(library):
+    with catalogue_lock(library), _publishing(library, transfer) as (publish, flush):
         if stop_event is not None and stop_event.is_set():
             raise CaptureError("Import was stopped")
         catalogue_path = library / CATALOGUE_FILE
         columns, existing = read_catalogue(catalogue_path)
         if upload_id and catalogue_store.upload_receipt(library, upload_id):
             return []
-        if load_id and any(row.get("load_id") == load_id for row in existing):
+        if load_id and replay(existing):
             return []
+        if transfer:
+            scanner_evidence.recover_publication(library, transfer, existing)
         if rescan and rescan.get("rescan_step"):
             # Re-check under the catalogue lock, after the feeder and crop work. A queued
             # upload or a second device may have filled this slot in the meantime.
@@ -1640,7 +1753,18 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                    "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             if protected or any(p and p.protected for p in sides):
                 row["protection"] = protection.MANUAL if protected else protection.DETECTED
-                _keep_sources(library, row, loaded[index], swaps[index])
+                if not archived:
+                    _keep_sources(library, row, loaded[index], swaps[index], publish)
+            if transfer:
+                row["source_digest"] = transfer.record["source_digest"]
+            if archived:
+                row["capture_source"] = "scanner"
+                sources = (card_scans[index].front, card_scans[index].back)
+                if swaps[index]:
+                    sources = sources[::-1]
+                for face, original in zip(("front", "back"), sources, strict=True):
+                    if original:
+                        row[f"{face}_original"] = original.relative_to(library).as_posix()
             notes, cut_off = [], False
             for side, scanned in zip(("front", "back"), sides, strict=True):
                 if scanned is None:
@@ -1653,7 +1777,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     continue
                 file_name = f"{card_id}_{side}.jpg"
                 jpeg, fingerprint = staged[kept]
-                shutil.move(jpeg, image_dir / file_name)
+                publish(jpeg, image_dir / file_name)
                 if side == "front":
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
@@ -1674,7 +1798,15 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             row["note"] = "; ".join([*notes, *([NOTE_CUT_OFF] if cut_off else [])])
             row[SIDES_COLUMN] = SIDES_CHECKED
             issues = checks.get(index + 1) or []
-            if mispaired is not None and index >= mispaired and not any(w["code"] == "pair" for w in issues):
+            original = card_scans[index]
+            hashes = transfer.record["files"] if transfer else {}
+            repeated = bool(transfer and original.back and hashes[original.front.name] == hashes[original.back.name])
+            if repeated:
+                # The page files decoded successfully. The separate durable pair hold
+                # blocks identification, measurements and grading until repair.
+                row["note"] = "; ".join(filter(None, (row["note"], "Identical images. Check the duplex pair.")))
+            if ((repeated or (mispaired is not None and index >= mispaired))
+                    and not any(w["code"] == "pair" for w in issues)):
                 issues = [*issues, {"code": "pair", "side": ""}]
             # Cut review has a reversible field of its own. A dismissed flag
             # must not survive as an unrelated scan repair.
@@ -1702,6 +1834,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
         # the whole catalogue is written again: the look-alikes may add columns to it, and a catalogue
         # that other commands have added columns to keeps those
+        flush()
         catalogue = existing + rows
         duplicates.mark_look_alikes(library, catalogue, prepared=fingerprints)
         columns = columns or list(CATALOGUE_COLUMNS)
@@ -1735,12 +1868,17 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
             f"{len(unreadable)} picture(s) in {folder} are in a format that cannot be read here: "
             f"{', '.join(unreadable[:5])}{' ...' if len(unreadable) > 5 else ''}. Save them as JPEG first. Nothing was "
             "added: without them, fronts and backs of different cards would be put together")
+    if any(path.is_symlink() for path in paths):
+        raise CaptureError("Import regular image files only. Remove links from the source folder.")
     if not paths:
         raise CaptureError(f"No scans found in {folder}")
     # Restore saved scan metadata (dpi, turned_sides, single_sided) when retrying a failed_scans folder
     dpi: float | None = None
     turned_sides: tuple[str, ...] = ()
-    saved_scans = library / FAILED_SCANS_DIR
+    saved = folder.resolve().parent == library.resolve() / FAILED_SCANS_DIR
+    if saved and (folder.is_symlink() or not is_saved_scan(folder)):
+        raise CaptureError("This scan is still in progress. Wait for the saved pages.")
+    load_id = _load_id_of(folder) if saved else ""
     meta = _load_failed_meta(library, folder)
     if meta:
         if meta.get("second_look"):
@@ -1749,8 +1887,21 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                       if k in meta}
         dpi = meta.get("dpi")
         turned_sides = tuple(meta.get("turned_sides") or ())
-        if not single_sided and meta.get("single_sided"):
-            single_sided = True
+        single_sided = bool(meta.get("single_sided"))
+        if meta.get("single_sided") is not None:
+            photo, preserve_sides = False, False
+    transfer = None
+    if saved or scanner_evidence.numbered(paths) or (folder / "sane.json").exists():
+        intent = library / ".scan_requests/loads" / f"{load_id}.json"
+        if saved and intent.exists() and scanner_evidence.read_object(intent) != meta:
+            raise CaptureError("This saved scan lost its settings or they changed. Check the original load receipt.")
+        if not saved and single_sided and not (folder / "sane.json").exists():
+            meta = {"single_sided": True}
+        transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=True)
+        paths, load_id, dpi = list(transfer.pages), transfer.key, transfer.dpi
+        if transfer.private:
+            single_sided = False
+            photo, preserve_sides = False, False
     # FastFoto's names say which images belong together; pages that only alternate must come in twos
     stems = {path.stem for path in paths}
     named = (any(stem.endswith(suffix) and stem[:-len(suffix)] in stems
@@ -1758,11 +1909,17 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
              or _sides_by_name(sorted(paths, key=_natural_key)) is not None)
     return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
-                        by_order=not single_sided and not named and not meta,
+                        by_order=not single_sided and not named and not (transfer and transfer.verified_transfer),
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
                         preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check,
                         protected=protected,
-                        load_id=_load_id_of(folder) if folder.resolve().parent == saved_scans.resolve() else "")
+                        load_id=load_id, transfer=transfer)
+
+
+def retire_saved_scan(library: Path, folder: Path) -> None:
+    """Delete a temporary spool only after verifying the archive and the current source again."""
+    scanner_evidence.verify_before_removal(folder, library, _load_id_of(folder))
+    discard_saved_scan(library, folder)
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
@@ -1774,7 +1931,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       stop_event: threading.Event | None = None,
                       on_progress: Callable[[int, int, str], None] | None = None,
                       on_pages: Callable[[int], None] | None = None, rescan: dict | None = None,
-                      on_check: Callable | None = None, on_saved: Callable[[str], None] | None = None) -> list[dict]:
+                      on_check: Callable | None = None, on_saved: Callable[[str], None] | None = None, *,
+                      pilot_cards: int = 0, operator_confirmed: bool | None = None, request_id: str = "") -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -1786,25 +1944,43 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     middle of it: the cards have been through the scanner and need not be fed again.
     """
     check_batch_name(batch)   # before the scan, so that a typo does not cost a feeder load
+    scanner_evidence.storage_ready(library, batch, pilot_cards)
     turned_sides = ("back",) if flip else ("front",)
     folder = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
     folder.mkdir(parents=True)
-    _save_failed_meta(library, folder.name, {
-        "dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided, **(rescan or {})})
+    meta = {"dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided, **(rescan or {})}
+    if pilot_cards:
+        meta["pilot_cards"] = pilot_cards
+    if request_id:
+        meta["request_id"] = request_id
+    scanner_evidence.atomic_json(library / ".scan_requests/loads" / f"{_load_id_of(folder)}.json", meta)
+    _save_failed_meta(library, folder.name, meta)
     pages = rows = None
     with _running_scan(folder):
         try:
+            if stop_event is not None and stop_event.is_set():
+                raise CaptureError("Stopped before starting the feeder.")
+            if pilot_cards:
+                scanner_evidence.atomic_json(folder / "request.json", {
+                    "model": "FF-680W", "profile": "600-overscan-end", "dpi": resolution, "card_count": pilot_cards,
+                    "pilot_cards": pilot_cards, "readback_required": True, "flipped": flip,
+                    **card_driver.Options(detail=True).fields()})
             pages = scan_pages(folder, resolution, device, duplex=not single_sided,
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
                                on_process=on_process, stop_event=stop_event,
+                               pilot_cards=pilot_cards, operator_confirmed=operator_confirmed,
                                **({"on_pages": on_pages} if on_pages is not None else {}))
-            rows = import_cards(pair_scans(pages, single_sided), library, batch, dpi=resolution,
+            transfer = scanner_evidence.archive(folder, library, meta, _load_id_of(folder))
+            if [p.name for p in pages] != [p.name for p in transfer.pages]:
+                raise CaptureError("Unexpected pages in the feeder load. Check the transfer before pairing.")
+            rows = import_cards(pair_scans(list(transfer.pages), single_sided), library, batch, dpi=resolution,
                                 turned_sides=turned_sides,
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
+                                by_order=not single_sided and not transfer.verified_transfer,
                                 stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check,
-                                load_id=_load_id_of(folder))
+                                load_id=_load_id_of(folder), transfer=transfer)
         except Exception as error:
-            count = len(list(folder.glob("page_*.tif")))
+            count = scanner_evidence.page_count(folder)
             if not count:
                 raise
             if on_saved:
@@ -1818,8 +1994,16 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                 f"They were kept in {folder}: once the cause is put right, import that folder instead of feeding "
                 "the cards again.") from error
         finally:
-            if rows is not None or not any(folder.glob("page_*.tif")):
-                with contextlib.suppress(OSError):
+            if rows is not None:
+                try:
+                    retire_saved_scan(library, folder)
+                except (OSError, CaptureError) as error:
+                    if on_saved:
+                        on_saved(folder.name)
+                    raise CaptureError(f"Cards were added. The transfer changed or could not be removed ({error}). "
+                                       "Reconcile the saved scan without feeding again.") from error
+            elif not any(p.name not in (RUNNING_SCAN_FILE, "request.json") for p in folder.iterdir()):
+                with contextlib.suppress(OSError, CaptureError):
                     discard_saved_scan(library, folder)
     return rows
 

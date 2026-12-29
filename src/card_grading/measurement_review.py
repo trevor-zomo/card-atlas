@@ -55,7 +55,7 @@ def _signature(library: Path, scans: list[dict]) -> str:
 def _groups(rows: list[dict]) -> dict[str, list[dict]]:
     together = measurement_groups(rows)
     return {r["card_id"]: [r, *(s for s in together.get(r["card_id"], []) if s is not r)] for r in rows
-            if r.get("duplicate") != duplicates.RESCAN and not protection.held(r)}
+            if r.get("duplicate") != duplicates.RESCAN and not protection.held(r) and not capture.pair_flagged(r)}
 
 
 def initial_sources(library: Path, rows: list[dict], ids: set[str]) -> dict[str, tuple]:
@@ -350,6 +350,10 @@ def preview(app, options: dict) -> dict:
         records = queue_records(app.library)
 
         def eligible(row):
+            if capture.pair_flagged(row):
+                if scope == "card" and row["card_id"] == cid:
+                    raise ApiError("Check both sides in Scan repair before measuring this card.")
+                return False
             if protection.held(row):
                 if scope == "card" and row["card_id"] == cid:
                     raise ApiError(protection.PAUSED)

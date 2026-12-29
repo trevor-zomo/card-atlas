@@ -86,7 +86,8 @@ def worth(row: dict) -> float:
 
 def needs_look(row: dict) -> bool:
     """Whether a card needs a look: its scan does, or it was read and what was read gives no code."""
-    return (row.get("miscut") == miscut.REVIEW or row.get("status") == capture.STATUS_REVIEW
+    return (capture.pair_flagged(row) or row.get("miscut") == miscut.REVIEW
+            or row.get("status") == capture.STATUS_REVIEW
             or (not row.get("card_code") and not is_unread(row)))
 
 
@@ -210,7 +211,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
-    if protection.held(row):
+    if protection.held(row) or capture.pair_flagged(row):
         # Also guard imported catalogues that already contain stale estimates.
         # A personal grade belongs to the collector and remains labelled as such.
         view.update(dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), ""))
@@ -414,13 +415,13 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     scans of the same card: they are measured with it, so that what one scan does not show is
     taken from another (see ``condition.assess_scans``), turned to lie as the card does in ``row``.
     """
-    if protection.held(row):
+    if protection.held(row) or capture.pair_flagged(row):
         return {}
     opened: list[Image.Image] = []
     try:
         images, stated, first = [], [], {}
         for scan in (row, *rescans):
-            if protection.held(scan):
+            if protection.held(scan) or capture.pair_flagged(scan):
                 continue
             cut_off = capture.is_cut_off(scan)
             if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
@@ -463,7 +464,7 @@ def same_card(rows: list[dict]) -> dict[str, list[dict]]:
 
 def measurement_groups(rows: list[dict]) -> dict[str, list[dict]]:
     """Keep physical links for inventory, but never pool plastic with loose-card evidence."""
-    return same_card([r for r in rows if not protection.held(r)])
+    return same_card([r for r in rows if not protection.held(r) and not capture.pair_flagged(r)])
 
 
 def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | None = None,
@@ -481,7 +482,7 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
         if stop is not None and stop():
             break
         row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
-        if row.get("front_file") and not protection.held(row):
+        if row.get("front_file") and not protection.held(row) and not capture.pair_flagged(row):
             others = tuple(other for other in groups.get(row["card_id"], []) if other["card_id"] != row["card_id"])
             fn = _app_attr("measured_row", measured_row)
             if others:

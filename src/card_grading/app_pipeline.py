@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
 import time
 import traceback
@@ -27,6 +26,7 @@ from card_grading import (
     prices,
     protection,
     rescan_center,
+    scanner_evidence,
     sets,
 )
 from card_grading.app_cards import (
@@ -222,7 +222,7 @@ class PipelineMixin:
             if not settings["auto"] or not any(waiting.values()):
                 self._try_again_in(None)
                 return
-            if not (waiting[STEP_MEASURE]
+            if not (waiting[STEP_MEASURE] or waiting.get(STEP_PRICE)
                     or (waiting[STEP_READ] and self.reader_state(refresh=True)["reachable"])
                     or (waiting[STEP_GRADE] and self.grader_state(refresh=True)["reachable"])):
                 self._try_again_in(self._retry_pause)   # still gone: asked again later
@@ -268,10 +268,10 @@ class PipelineMixin:
         retry_delay = _app_attr("PIPELINE_RETRY_SECONDS", PIPELINE_RETRY_SECONDS)
         if job.stop.is_set():
             self._retry_pause = retry_delay or 0.0
-        elif auto and retry_delay is not None and (left[STEP_READ] or left[STEP_GRADE]):
+        elif auto and retry_delay is not None and (left[STEP_READ] or left[STEP_GRADE] or left.get(STEP_PRICE)):
             # cards still wait for a model server: tried again by themselves, at longer and longer
             # pauses while nothing comes of it
-            got_on = any(left[step] < before[step] for step in left)
+            got_on = any(left[step] < before.get(step, 0) for step in left)
             self._retry_pause = (retry_delay if got_on
                                  else min(PIPELINE_RETRY_MAX_SECONDS, max(self._retry_pause, 1.0) * 2))
             self._try_again_in(self._retry_pause)
@@ -445,9 +445,35 @@ class PipelineMixin:
             self.grader_state(refresh=True)   # so that the page says how the grader stands now
         return [f"{graded} AI graded"] if graded else []
 
-    def scan(self, options: dict) -> dict:
+    def _reserve_feed(self, options: dict, kind: str) -> bool:
+        """Reserve before discovery. Once the result is uncertain only saved files can be retried."""
+        key = options.get("request_id") or options.get("upload_id")
+        if key:
+            receipt = {k: options[k] for k in ("batch", "device", "resolution", "pilot_cards", "card_count",
+                                               "profile", "edge", "rescan_target", "rescan_step", "single_sided",
+                                               "full_area", "flip", "loose_confirmed") if k in options}
+            scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
+        # Older clients can still import and inspect. The hardware boundary rejects an unconfirmed scan.
+        return bool(key) and options.get("loose_confirmed") is True
+
+    def scan(self, options: dict, *, pilot: bool = False) -> dict:
         if options.get("protected"):
             raise ApiError("Use Photos or Import folder to add images of protected cards.")
+        count = options.get("pilot_cards", 0)
+        if pilot:
+            if (type(count) is not int or count not in card_driver.PILOT_COUNTS
+                    or options.get("loose_confirmed") is not True or not options.get("request_id")
+                    or not card_driver.selected_device(options.get("device"))
+                    or options.get("resolution") != 600 or options.get("single_sided") is not False
+                    or options.get("full_area") is not False or (options.get("second_look") and count != 1)
+                    or any(k in options for k in ("capture_options", "driver_crop", "card_mode", "card_speed",
+                                                  "extra_options", "scan_area_mm", "profile", "calibration"))):
+                raise ApiError("Confirm a fresh load of 1, 3, 4, 5 or 10 loose cards and select the Epson. "
+                               "The pilot uses 600 dpi duplex. A rescan takes one card.")
+            if not card_driver.PLUGIN.is_file():
+                raise ApiError("Install the private FF-680W driver on the library computer. No feed started.")
+        elif "pilot_cards" in options:
+            raise ApiError("Use the dedicated FF-680W pilot action. No feed started.")
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
         rescan = rescan_center.prepare(self.library, options | {"batch": batch})
@@ -460,7 +486,10 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
-            if chosen_device:
+            confirmed = self._reserve_feed(options, "ff680w" if pilot else "scan")
+            if pilot:
+                device = self._calibration_device(chosen_device)
+            elif chosen_device:
                 device = chosen_device
             else:
                 # Without the card scanner, scanimage would take whatever scanner it finds first (a printer
@@ -470,18 +499,19 @@ class PipelineMixin:
                 if device is None:
                     raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
                                    "or USB, and press Scan feeder again.")
-            job.at("scan")
+            job.at("scan", 0, count)
             job.say(f"Scanning the feeder at {resolution} dpi"
                     + (" (full area)" if scan_area is None else "") + " ...")
             rows = capture.scan_into_library(
                 self.library, batch, resolution, device, flip=bool(options.get("flip")),
+                operator_confirmed=confirmed, pilot_cards=count, request_id=options.get("request_id") or "",
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_saved=lambda name: setattr(job, "saved_scan", name),
                 on_progress=lambda done, total, _: self._cropping(job, done, total),
                 # how many cards have left the feeder so far (how many there are in it is not known)
-                on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides))
+                on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides, count))
             return self._added(job, rows)
         return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
 
@@ -536,6 +566,7 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
+            confirmed = self._reserve_feed(options, "calibration")
             job.say("Looking for the scanner…")
             device = self._calibration_device(selected)
             if job.stop.is_set():
@@ -543,7 +574,7 @@ class PipelineMixin:
             job.at("scan", 0, count)
             report = calibration.scan_pass(
                 self.library, session, profile, edge, device, card_count=count, feed=feed, flipped=flipped,
-                card_options=card_options,
+                card_options=card_options, operator_confirmed=confirmed,
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
                 on_progress=job.at)
             if report["issues"]:
@@ -577,7 +608,9 @@ class PipelineMixin:
         cleaned = str(name or "").strip()
         if not cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
             raise ApiError("Invalid saved scan folder name")
-        root = (self.library / capture.FAILED_SCANS_DIR).resolve()
+        root = self.library.resolve() / capture.FAILED_SCANS_DIR
+        if root.is_symlink() or (root / cleaned).is_symlink():
+            raise ApiError("Select the original saved scan folder. Links cannot be retried or discarded.")
         folder = (root / cleaned).resolve()
         if not folder.is_relative_to(root) or folder == root or not folder.is_dir():
             raise ApiError(f"Saved scan folder not found: {cleaned}", HTTPStatus.NOT_FOUND)
@@ -595,8 +628,7 @@ class PipelineMixin:
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
             summary = self._added(job, rows) if rows else capture.ALREADY_ADDED
-            with contextlib.suppress(OSError):
-                capture.discard_saved_scan(self.library, folder)
+            capture.retire_saved_scan(self.library, folder)
             return summary
         # Resolve the folder and reserve the lane under the same lock as discard. The worker
         # can then wait for a quality decision without holding the catalogue lock.
@@ -721,6 +753,10 @@ class PipelineMixin:
         remaining = wanted - identity_drafts.held_ids(self.library, rows)
         return sum(1 for row in rows if row["card_id"] in remaining and is_unread(row))
 
+    @property
+    def _price_retry(self) -> Path:
+        return self.library / ".pending-prices"
+
     def _check_and_price(self, job: Job, batch: str | None = None) -> list[str]:
         """Hold the cards against the lists of their sets and look their prices up. Returns what there is to say."""
         said = []
@@ -729,7 +765,19 @@ class PipelineMixin:
             said.append(f"{changed} checked against the list of their set")
         job.at(STEP_PRICE)
         job.say("Looking the prices up ...")
-        looked_up, found = prices.price_library(self.library, batch=batch, say=self._price_remarks(job))
+        try:
+            looked_up, found = prices.price_library(self.library, batch=batch, say=self._price_remarks(job))
+        except (prices.PriceError, pricedb.PriceDbError, OSError) as error:
+            if batch is not None:
+                raise
+            # This marker survives a restart. Retries only use the local guide, without
+            # repeating an upload, feeder operation or an explicit price overwrite.
+            self._price_retry.touch()
+            message = f"Local prices pending ({error}). Check the guide or use Prices again. The scans are saved."
+            job.went_wrong(message)
+            return [*said, message]
+        if batch is None:
+            self._price_retry.unlink(missing_ok=True)
         if looked_up:
             said.append(f"prices found for {found} of {looked_up}")
         return said
@@ -927,6 +975,8 @@ class PipelineMixin:
             job.say("Looking the prices up ...")
             looked_up, found = prices.price_library(self.library, redo=bool(options.get("redo")), batch=batch,
                                                     say=self._price_remarks(job))
+            if batch is None:
+                self._price_retry.unlink(missing_ok=True)
             if not looked_up:
                 _, rows = read_catalogue(self.library)
                 if any(miscut.held(row) and (batch is None or row["batch"] == batch) for row in rows):

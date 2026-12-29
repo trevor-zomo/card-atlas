@@ -1,0 +1,476 @@
+"""Recovery and evidence invariants. These tests cannot select or open a scanner."""
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from PIL import Image
+
+pytest.importorskip("cv2")
+
+from card_grading import (  # noqa: E402
+    app,
+    app_cards,
+    app_settings,
+    backup,
+    capture,
+    card_driver,
+    duplicates,
+    identify,
+    prices,
+    rescan_center,
+    scanner_evidence,
+)
+from card_grading.app_settings import ApiError, Job  # noqa: E402
+
+DEVICE = "epsonds:net:127.0.0.1"
+PILOT = dict(batch="Stack", device=DEVICE, resolution=600, single_sided=False, full_area=False,
+             pilot_cards=1, loose_confirmed=True, request_id="first-feed-confirmation")
+
+
+def forbidden(*a, **kw):
+    pytest.fail("No hardware, discovery or model calls in intake tests")
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch):
+    for name in ("find_scanner", "inspect_scanner", "scan_pages", "list_scanners"):
+        monkeypatch.setattr(capture, name, forbidden)
+    monkeypatch.setattr(app.CardApp, "reader_state", forbidden)
+    monkeypatch.setattr(app.CardApp, "grader_state", forbidden)
+    monkeypatch.setattr(app.CardApp, "_go_on", lambda self: None)
+    monkeypatch.setattr(app, "PIPELINE_START_SECONDS", None)
+
+
+def pages(folder, *args, **kwargs):
+    folder.mkdir(exist_ok=True, parents=True)
+    for i, color in enumerate(((178, 44, 98), (34, 52, 55)), 1):
+        page = Image.new("RGB", (750, 1050), (245, 246, 240))
+        page.paste(color, (60, 60, 690, 990))
+        page.save(folder / f"page_{i:04d}.tif", dpi=(300, 300))
+    return sorted(folder.glob("*.tif"))
+
+
+def companion_pages(folder):
+    for path in pages(folder):
+        jpeg = path.with_suffix(".jpg")
+        with Image.open(path) as source:
+            source.save(jpeg, quality=100)
+        with Image.open(jpeg) as data:
+            data.save(path, dpi=(300, 300))
+    transfer = {p.name: {"sha256": scanner_evidence.digest(p)} for p in folder.glob("page_*")}
+    scanner_evidence.atomic_json(folder / "transfer.json", {"files": transfer})
+    for name in ("raw_1.png", "saved_1.png", "crop_1.jpg", "crop_2.jpg"):
+        Image.new("RGB", (100, 100)).save(folder / name)
+    return transfer
+
+
+def sync_api(library):
+    service = app.CardApp(library, "", "")
+    service.start = lambda name, work, **kw: work(Job(name, **kw))
+    return service
+
+
+def test_exact_transfer_archive_reorders_and_reopens_without_a_second_import(tmp_path):
+    folder, lib = tmp_path / "source", tmp_path / "library"
+    transfer = companion_pages(folder)
+    row, = capture.import_folder(folder, lib, "Stack")
+    stored, = app.read_catalogue(lib)[1]
+    root = lib / scanner_evidence.ARCHIVES / stored["load_id"]
+    manifest = scanner_evidence.read_object(root / "manifest.json")
+    assert set(manifest["files"]) == set(transfer) | {"transfer.json"}
+    assert all(scanner_evidence.digest(root / name) == scanner_evidence.digest(folder / name) == digest
+               for name, digest in manifest["files"].items())
+    assert {capture.archived_source(lib, stored, side).name for side in ("front", "back")} == set(manifest["pages"])
+    assert row["card_id"] == stored["card_id"] == "Stack-0001"
+    copied = tmp_path / "copy"
+    shutil.copytree(folder, copied)
+    assert capture.import_folder(copied, lib, "Other") == []
+    assert len(app.read_catalogue(lib)[1]) == 1
+    dest = tmp_path / "backup"
+    dest.mkdir()
+    backup.back_up(lib, dest)
+    restored = dest / lib.name
+    assert app.read_catalogue(restored)[1] == [stored]
+    assert all(scanner_evidence.digest(restored / root.relative_to(lib) / name) == checksum
+               for name, checksum in manifest["files"].items())
+    (root / "page_0001.jpg").write_bytes(b"damaged archive")
+    with pytest.raises(capture.CaptureError, match="changed"):
+        capture.import_folder(folder, lib, "Stack")
+    assert (root / "page_0001.jpg").read_bytes() == b"damaged archive"
+
+
+@pytest.mark.parametrize("fault", [
+    "gap", "extra", "part", "unexpected", "link", "JPEG", "hash", "inconsistent", "report", "missing",
+    "bad_receipt", "missing_hash", "wrong_dpi",
+])
+def test_uncertain_transfer_never_pairs_or_deletes_files(tmp_path, fault):
+    folder, library = tmp_path / "input", tmp_path / "out"
+    companion_pages(folder)
+    first, second = folder / "page_0001.tif", folder / "page_0002.tif"
+    if fault == "gap":
+        second.rename(folder / "page_0004.tif")
+    elif fault == "extra":
+        first.rename(folder / "page_0000.tif")
+    elif fault == "part":
+        (folder / "page_0003.part").write_bytes(b"half a transfer")
+    elif fault == "unexpected":
+        shutil.copyfile(first, folder / "leftover.tif")
+    elif fault == "link":
+        second.unlink()
+        second.symlink_to(first)
+    elif fault == "JPEG":
+        first.with_suffix(".jpg").unlink()
+    elif fault == "hash":
+        first.write_bytes(b"damaged")
+    elif fault == "inconsistent":
+        (folder / "transfer.json").unlink()
+        shutil.copy2(second, first)  # valid TIFF, different face
+    elif fault == "report":
+        scanner_evidence.atomic_json(folder / "report.json", {"issues": ["Position 1 has two different players."]})
+    elif fault == "missing":
+        scanner_evidence.atomic_json(folder / "request.json", {"card_count": 3})
+    elif fault == "wrong_dpi":
+        scanner_evidence.atomic_json(folder / "request.json", {"card_count": 1, "dpi": 600})
+    elif fault == "missing_hash":
+        scanner_evidence.atomic_json(folder / "transfer.json", {"files": {}})
+    else:
+        (folder / "sane.json").write_text('{"pages": [null,')
+    before = {p: scanner_evidence.digest(p) for p in folder.iterdir()}
+    with pytest.raises(capture.CaptureError):
+        capture.import_folder(folder, library, "Box")
+    assert before == {p: scanner_evidence.digest(p) for p in folder.iterdir()}
+    assert not app.read_catalogue(library)[1]
+    assert not list(library.rglob("manifest.json"))
+
+
+def test_disk_failure_rolls_back_only_new_media_and_reuses_archive(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", pages)
+    unrelated = tmp_path / "images/Stack/note.jpg"
+    unrelated.parent.mkdir(parents=True)
+    unrelated.write_bytes(b"leave alone")
+    with monkeypatch.context() as patch:
+        def full(*a):
+            raise OSError("simulated disk full")
+        patch.setattr(capture, "write_catalogue", full)
+        with pytest.raises(capture.CaptureError, match="disk full"):
+            capture.scan_into_library(tmp_path, "Stack", device=DEVICE)
+    assert list(unrelated.parent.iterdir()) == [unrelated]
+    saved, = app.list_failed_scans(tmp_path)
+    assert saved["pages"] == 2
+    folder = tmp_path / capture.FAILED_SCANS_DIR / saved["name"]
+    first, = capture.import_folder(folder, tmp_path, "Stack", single_sided=True)
+    assert first["card_id"] == "Stack-0001" and first["back_file"]
+    assert capture.import_folder(folder, tmp_path, "Stack") == []
+    assert len(list(tmp_path.rglob("manifest.json"))) == 1
+    assert unrelated.read_bytes() == b"leave alone"
+
+
+def test_reported_failure_after_publication_never_removes_committed_files(tmp_path, monkeypatch):
+    write = capture.write_catalogue
+
+    def interrupted(*a):
+        write(*a)
+        raise OSError("late failure")
+
+    monkeypatch.setattr(capture, "scan_pages", pages)
+    monkeypatch.setattr(capture, "write_catalogue", interrupted)
+    with pytest.raises(capture.CaptureError, match="late failure"):
+        capture.scan_into_library(tmp_path, "Stack", device=DEVICE)
+    folder, = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    assert capture.import_folder(folder, tmp_path, "Stack") == []
+    row, = app.read_catalogue(tmp_path)[1]
+    for side in ("front", "back"):
+        assert (tmp_path / row[side + "_file"]).is_file()
+        assert capture.archived_source(tmp_path, row, side).is_file()
+
+
+def test_same_basename_cannot_inherit_a_target_or_orientation(tmp_path):
+    library = tmp_path / "out"
+    folder = tmp_path / "Box-20261228-101219"
+    pages(folder)
+    capture._save_failed_meta(library, folder.name, {"second_look": "yes", "rescan_target": "unrelated-0001",
+                                                     "single_sided": True})
+    row, = capture.import_folder(folder, library, "Box")
+    assert not row.get("second_look") and not row.get("rescan_target") and row["back_file"]
+
+
+@pytest.mark.parametrize("suffix", ["jpg", "part", "tif.part"])
+def test_incomplete_transfer_remains_visible_and_cannot_be_paired(tmp_path, monkeypatch, suffix):
+    def interrupted(folder, *a, **kw):
+        (folder / f"page_0001.{suffix}").write_bytes(b"partial")
+        raise capture.CaptureError("communication lost")
+
+    monkeypatch.setattr(capture, "scan_pages", interrupted)
+    with pytest.raises(capture.CaptureError, match="communication lost.*kept"):
+        capture.scan_into_library(tmp_path, "Box", device=DEVICE)
+    saved, = app.list_failed_scans(tmp_path)
+    assert saved["pages"] == 1
+    folder = tmp_path / capture.FAILED_SCANS_DIR / saved["name"]
+    with pytest.raises(capture.CaptureError):
+        capture.import_folder(folder, tmp_path, "Box")
+    assert (folder / f"page_0001.{suffix}").read_bytes() == b"partial"
+
+
+def test_discard_is_scoped_to_its_own_saved_load(tmp_path):
+    root = tmp_path / capture.FAILED_SCANS_DIR
+    hidden = root / ".unrelated/notes"
+    hidden.parent.mkdir(parents=True)
+    hidden.write_text("keep")
+    pages(root / "Stack-20261228-100000")
+    capture.discard_saved_scan(tmp_path, root / "Stack-20261228-100000")
+    assert hidden.read_text() == "keep"
+
+
+def test_one_request_is_reserved_only_once_across_concurrent_callers(tmp_path):
+    def reserve(_):
+        try:
+            scanner_evidence.reserve_request(tmp_path, "same-key", {})
+        except capture.CaptureError as error:
+            assert "already requested" in str(error)
+            return False
+        return True
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        assert sum(workers.map(reserve, range(12))) == 1
+
+
+def test_stale_replay_is_rejected_before_discovery_even_after_restart(tmp_path, monkeypatch):
+    count = []
+
+    def jam(folder, *a, **kw):
+        count.append((kw["pilot_cards"], kw["operator_confirmed"]))
+        raise capture.CaptureError("simulated jam")
+
+    plugin = tmp_path / "mock-plugin"
+    plugin.touch()
+    monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": DEVICE, "preferred": True}])
+    monkeypatch.setattr(capture, "scan_pages", jam)
+    first = sync_api(tmp_path)
+    with pytest.raises(capture.CaptureError, match="simulated jam"):
+        first.scan(PILOT, pilot=True)
+    first.close()
+    monkeypatch.setattr(capture, "list_scanners", forbidden)
+    other = sync_api(tmp_path)
+    with pytest.raises(capture.CaptureError, match="already requested"):
+        other.scan(PILOT | {"pilot_cards": 3}, pilot=True)
+    assert count == [(1, True)]
+    other.close()
+
+
+@pytest.mark.parametrize("changed", [
+    {"pilot_cards": True}, {"pilot_cards": 2}, {"pilot_cards": 20}, {"pilot_cards": 0},
+    {"resolution": 300}, {"full_area": True}, {"single_sided": True}, {"loose_confirmed": 1},
+    {"device": "other"}, {"protected": True}, {"request_id": ""}, {"card_speed": "slow"},
+    {"pilot_cards": 3, "second_look": True},
+])
+def test_pilot_refuses_unsafe_requests_without_fallback(tmp_path, changed):
+    api = sync_api(tmp_path)
+    with pytest.raises(ApiError):
+        api.scan(PILOT | changed, pilot=True)
+    with pytest.raises(ApiError):
+        api.scan(PILOT)
+    assert not (tmp_path / ".scan_requests").exists()
+    api.close()
+
+
+@pytest.mark.parametrize("code,message", [(-9, ""), (7, ""), (5, "out of documents"),
+                                          (7, "jammed\nDocument feeder out of documents")])
+def test_bad_scanimage_exits_never_pass_as_normal_feeder_end(code, message):
+    assert not capture._is_normal_feeder_end(code, message)
+    assert capture._is_normal_feeder_end(7, "sane_start: Document feeder out of documents")
+
+
+def test_pair_hold_survives_copied_catalogue_fields(tmp_path):
+    api = sync_api(tmp_path)
+    row, = capture.import_cards(capture.pair_scans(pages(tmp_path / "in")), tmp_path, "Box")
+    cols, rows = app.read_catalogue(tmp_path)
+    rows[0].update(capture_checks='[{"code":"pair"}]', corners_seen="4", back_corners_seen="4",
+                   condition_grade="10", ai_grade="10")
+    app.write_catalogue(tmp_path, cols, rows)
+    assert not any(api.waiting(rows).values())
+    assert not identify.needs_read(rows[0], redo=True)
+    assert not app_cards.measured_row(tmp_path, rows[0])
+    assert not app_cards.card_view(rows[0])["ai_grade"]
+    with pytest.raises(ApiError):
+        api.measure_card(row["card_id"])
+    with pytest.raises(ApiError):
+        rescan_center.prepare(tmp_path, {"second_look": True, "rescan_target": row["card_id"], "batch": "Box"})
+    assert capture.pair_flagged(row | {"capture_checks": "{bad"})
+    api.close()
+
+
+def test_price_failure_survives_reopen_without_another_capture(tmp_path, monkeypatch):
+    capture.import_cards(capture.pair_scans(pages(tmp_path / "in")), tmp_path, "Box", protected=True)
+    cols, rows = app.read_catalogue(tmp_path)
+    rows[0].update(year="1975", brand="TOPPS BASKETBALL", card_number="276", player="GERALD GOVAN",
+                   card_code="1975-TOPPS-BASKETBALL-276")
+    app.write_catalogue(tmp_path, cols, rows)
+    app_settings.save_settings(tmp_path, {"auto": True, "notify": False})
+    api = sync_api(tmp_path)
+    monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", 10)
+
+    def fail(*a, **kw):
+        raise prices.PriceError("test failure")
+
+    monkeypatch.setattr(prices, "price_library", fail)
+    assert "pending" in api._work_through(Job("price", False))
+    assert api.queue_state()["waiting"]["price"] == 1 and api._retry_at is not None
+    api.close()
+    fresh = sync_api(tmp_path)
+    assert fresh.queue_state()["waiting"]["price"] == 1
+    calls = []
+    monkeypatch.setattr(prices, "price_library", lambda *a, **kw: calls.append(kw) or (1, 1))
+    assert "prices found" in fresh._work_through(Job("price", False))
+    assert len(calls) == 1 and "redo" not in calls[0] and fresh.queue_state()["state"] == "idle"
+    fresh.close()
+
+
+def test_matching_identity_and_selected_target_do_not_prove_a_physical_copy(tmp_path):
+    # Simulate two separately acquired copies whose *working* JPEGs even happen to be identical.
+    inputs = pages(tmp_path / "in")
+    first, = capture.import_cards(capture.pair_scans(inputs), tmp_path, "Box")
+    second, = capture.import_folder(inputs[0].parent, tmp_path, "Box",
+                                    rescan={"second_look": "yes", "rescan_target": first["card_id"]})
+    cols, rows = app.read_catalogue(tmp_path)
+    for row in rows:
+        row.update(year="1975", brand="TOPPS BASKETBALL", card_number="276", player="GERALD GOVAN",
+                   card_code=identify.card_code("1975", "TOPPS BASKETBALL", "276", "GERALD GOVAN"))
+    app.write_catalogue(tmp_path, cols, rows)
+    api = sync_api(tmp_path)
+    rescan_center.join(api, Job("join", False))
+    kept, held = app.read_catalogue(tmp_path)[1]
+    assert not kept.get("measurement_revision") and not kept.get("corners_seen")
+    assert duplicates.pending(held) and held["duplicate"] != duplicates.RESCAN
+    assert "physical" in held["rescan_reason"]
+    rescan_center.resolve(api, {"card_id": second["card_id"], "decision": "separate", "stamp": held["scanned_at"]})
+    assert sum(map(duplicates.original, app.read_catalogue(tmp_path)[1])) == 2
+    api.close()
+
+
+@pytest.mark.parametrize("fault", ["archive", "original", "late_page", "partial", "working", "manifest"])
+def test_files_changed_while_review_was_open_are_not_published_or_discarded(tmp_path, monkeypatch, fault):
+    incoming = []
+
+    def feeder(folder, *a, **kw):
+        incoming.append(folder)
+        return pages(folder)
+
+    def changed(loaded, swaps, mispaired):
+        page = loaded[0][0]
+        if fault == "archive":
+            page.source.unlink()
+        elif fault == "original":
+            (incoming[0] / page.source.name).write_bytes(b"changed in the spool")
+        elif fault == "working":
+            page.path.write_bytes(b"changed crop")
+        elif fault == "manifest":
+            (page.source.parent / "manifest.json").write_text("{}")
+        else:
+            name = "page_0003.tif" if fault == "late_page" else "page_0003.jpg.part"
+            (incoming[0] / name).write_bytes(b"additional data")
+        return {}
+
+    monkeypatch.setattr(capture, "scan_pages", feeder)
+    with pytest.raises(capture.CaptureError):
+        capture.scan_into_library(tmp_path, "Stack", device=DEVICE, on_check=changed)
+    assert not app.read_catalogue(tmp_path)[1] and incoming[0].is_dir()
+    assert (incoming[0] / "page_0001.tif").is_file() and (incoming[0] / "page_0002.tif").is_file()
+
+
+@pytest.mark.parametrize("folder", ["originals", "failed_scans", "images", ".scan_requests"])
+def test_no_feed_if_the_library_output_was_redirected(tmp_path, folder):
+    outside, library = tmp_path / "elsewhere", tmp_path / "library"
+    outside.mkdir()
+    library.mkdir()
+    (library / folder).symlink_to(outside, target_is_directory=True)
+    with pytest.raises(capture.CaptureError, match="outside"):
+        capture.scan_into_library(library, "Stack", device=DEVICE)
+    assert not list(outside.iterdir())
+
+
+@pytest.mark.parametrize("template", ["page_{:04d}.TIF", "page_{:04d}.tiff", "page-{:04d}.tif", "scan{:03d}.tif"])
+def test_saved_scan_must_have_canonical_consecutive_page_numbers(tmp_path, template):
+    source = tmp_path / capture.FAILED_SCANS_DIR / "Stack-20261228-100000"
+    for path, n in zip(pages(source), (1, 4), strict=True):
+        path.rename(source / template.format(n))
+    with pytest.raises(capture.CaptureError):
+        capture.import_folder(source, tmp_path, "Stack")
+    assert len(list(source.iterdir())) == 2 and not app.read_catalogue(tmp_path)[1]
+
+
+def test_recovery_after_abrupt_exit_reuses_the_original_position(tmp_path):
+    """The child dies after installing the working JPEGs, with no Python cleanup or finally."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    source, library = tmp_path / "source", tmp_path / "library"
+    pages(source)
+    script = """
+import os, sys, shutil
+from pathlib import Path
+from card_grading import capture
+def stub(folder, *a, **kw):
+    for page in Path(sys.argv[1]).glob("*.tif"):
+        shutil.copyfile(page, folder / page.name)
+    return sorted(folder.glob("*.tif"))
+def interrupted(*a, **kw):
+    os._exit(83)
+capture.scan_pages = stub
+capture.write_catalogue = interrupted
+capture.scan_into_library(Path(sys.argv[2]), "Stack", device="offline-stub")
+"""
+    done = subprocess.run([sys.executable, "-B", "-c", script, str(source), str(library)], timeout=25)
+    assert done.returncode == 83
+    folder, = (library / capture.FAILED_SCANS_DIR).iterdir()
+    staged = set((library / "images").rglob("*.jpg"))
+    assert len(staged) == 2 and len(list(library.rglob("*.media.json"))) == 1
+    row, = capture.import_folder(folder, library, "Stack")
+    assert row["card_id"] == "Stack-0001"
+    assert set((library / "images").rglob("*.jpg")) == staged and not list(library.rglob("*.media.json"))
+    for moved in (tmp_path / "external", folder.with_name("Other-20261229-111111-111111")):
+        shutil.copytree(folder, moved)
+        assert not capture.import_folder(moved, library, "Other")
+    assert not capture.import_folder(Path(library / row["front_original"]).parent, library, "Other")
+    assert len(app.read_catalogue(library)[1]) == 1
+
+
+def test_pilot_request_stays_with_an_interrupted_pair(tmp_path, monkeypatch):
+    def stop(folder, *a, **kwargs):
+        pages(folder)
+        raise capture.CaptureError("transfer lost")
+    monkeypatch.setattr(capture, "scan_pages", stop)
+    with pytest.raises(capture.CaptureError, match="transfer lost"):
+        capture.scan_into_library(tmp_path, "Stack", device=DEVICE, resolution=600, pilot_cards=3,
+                                  operator_confirmed=True)
+    folder, = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    assert scanner_evidence.read_object(folder / "request.json")["card_count"] == 3
+    external = tmp_path / "elsewhere"
+    shutil.copytree(folder, external)
+    (tmp_path / capture.FAILED_META_FILE).unlink()
+    for source in (external, folder):
+        with pytest.raises(capture.CaptureError, match="settings|count|pages"):
+            capture.import_folder(source, tmp_path, "Stack")
+    assert not app.read_catalogue(tmp_path)[1]
+
+
+def test_both_sides_are_identical_is_a_persistent_repair_hold(tmp_path, monkeypatch):
+    def same(folder, *a, **kw):
+        first, second = pages(folder)
+        shutil.copyfile(first, second)
+        return [first, second]
+    monkeypatch.setattr(capture, "scan_pages", same)
+    capture.scan_into_library(tmp_path, "Stack", device=DEVICE)
+    row, = app.read_catalogue(tmp_path)[1]
+    assert capture.pair_flagged(row) and app_cards.needs_look(row)
+    assert not identify.needs_read(row) and not app_cards.measured_row(tmp_path, row)
+
+
+@pytest.mark.parametrize("size", [12, 15, 30])
+def test_conventional_transport_never_drops_partial_or_extra_rgb_rows(size):
+    from card_grading import sane_client
+    params = sane_client._SaneParameters(format=sane_client.SANE_FRAME_RGB, pixels_per_line=2, bytes_per_line=6,
+                                         lines=3, depth=8)
+    with pytest.raises(RuntimeError, match="Unexpected SANE page length"):
+        sane_client._frame_to_image(params, bytes(size))
+    assert sane_client._frame_to_image(params, bytes(18)).size == (2, 3)

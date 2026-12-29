@@ -5,7 +5,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import io
-import json
+import os
 import re
 import time
 from dataclasses import asdict, dataclass
@@ -26,6 +26,7 @@ SPEEDS = {"fast": 1, "slow": 2}
 DOUBLE_FEED = {"default": 0, "low": 128, "high": 256, "very-low": 512}
 FORMATS = {"JPEG": 1024, "RAW": 2048}
 CALIBRATION_COUNTS = (1, 10)
+PILOT_COUNTS = (1, 3, 4, 5, 10)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
@@ -371,6 +372,7 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
 def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: float, started: float) -> None:
     """Keep the device's side order even if chunks interleave or the back finishes first."""
     from card_grading.sane_client import SANE_STATUS_EOF, SANE_STATUS_GOOD, SANE_STATUS_JAMMED, _strstatus
+    from card_grading.scanner_evidence import atomic_json, digest
 
     buffers = [bytearray(), bytearray()]
     first = [None, None]
@@ -404,23 +406,43 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         if block.dummy >= 0:
             padding[side] = block.dummy
         data = buffers[side]
+        ordinal = offset + side + 1
+        name = f"page_{ordinal:04d}"
+        part = folder / f"{name}.part"
         if block.size:
             if not block.data or not 0 < block.size <= 4 * 1024 * 1024 or len(data) + block.size > MAX_BYTES:
                 raise RuntimeError("Invalid FF-680W transfer size")
             if not data:
                 first[side] = now
-            data.extend(ctypes.string_at(block.data, block.size))
+            # Preserve accepted chunks even if the next read, JPEG decode, or TIFF write fails.
+            chunk = ctypes.string_at(block.data, block.size)
+            with part.open("ab" if data else "xb") as stream:
+                stream.write(chunk)
+                if rc == SANE_STATUS_EOF:
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            data.extend(chunk)
         if rc != SANE_STATUS_EOF:
             continue
         measurements = {}
         image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side],
                         measurements=measurements, paper_window=paper_window)
-        name = f"page_{offset + side + 1:04d}"
-        if block.jpeg:
-            (folder / f"{name}.jpg").write_bytes(data)
-        image.save(folder / f"{name}.tif", compression="raw", dpi=(dpi, dpi))
+        if not data:
+            raise RuntimeError("The FF-680W returned an empty page")
+        original = folder / (name + (".jpg" if block.jpeg else ".raw"))
+        page = folder / f"{name}.tif"
+        if original.exists() or page.exists():
+            raise RuntimeError("The FF-680W output folder already contains this page")
+        part.rename(original)
+        pending = folder / f"{name}.tif.part"
+        with pending.open("xb") as output:
+            image.save(output, format="TIFF", compression="raw", dpi=(dpi, dpi))
+            output.flush()
+            os.fsync(output.fileno())
+        pending.rename(page)
         pages[offset + side] = {
-            **measurements,
+            **measurements, "page": ordinal, "side": "back" if side else "front",
+            "sha256": hashlib.sha256(data).hexdigest(), "tiff_sha256": digest(page),
             "transfer": "JPEG" if block.jpeg else "RGB", "bytes": len(data), "width": block.width,
             "expected_lines": block.height, "received_lines": image.height,
             "start_ms": round(1000 * (started - requested), 1),
@@ -428,4 +450,4 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
             "received_ms": round(1000 * (now - requested), 1),
         }
         data.clear()
-        (folder / "sane.json").write_text(json.dumps(report, indent=2))
+        atomic_json(folder / "sane.json", report)

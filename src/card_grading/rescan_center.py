@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 from collections import Counter, defaultdict
 from http import HTTPStatus
@@ -11,6 +12,8 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    capture,
+    capture_quality,
     defect_evidence,
     duplicates,
     grade_explanation,
@@ -20,6 +23,8 @@ from card_grading import (
     miscut,
     prices,
     protection,
+    scans,
+    specimens,
 )
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
@@ -69,9 +74,14 @@ def prepare(library: Path, options: dict) -> dict | None:
     if not row or row["batch"].casefold() != str(options["batch"]).strip().casefold():
         raise ApiError("That original is no longer available in this box. Select the card again.",
                        HTTPStatus.PRECONDITION_FAILED)
+    if cid in specimens.sent_in(library, rows):
+        raise ApiError("This card was submitted for grading. Keep holders out of the feeder. Use Photos or Import.",
+                       HTTPStatus.PRECONDITION_FAILED)
     if protection.held(row):
         raise ApiError("This card has protected images. Use loose-card images for a grading rescan.",
                        HTTPStatus.PRECONDITION_FAILED)
+    if capture.pair_flagged(row):
+        raise ApiError(capture_quality.PAIR, HTTPStatus.PRECONDITION_FAILED)
     if (options.get("rescan_stamp") and options["rescan_stamp"] != row.get("scanned_at")
             or options.get("rescan_code") and options["rescan_code"] != row.get("card_code")):
         raise ApiError("The selected original changed. Check it before uploading again.",
@@ -110,6 +120,8 @@ def _link(row: dict, first: dict) -> None:
 
     It returns when the link ends (see ``duplicates.take_back``).
     """
+    if capture.pair_flagged(row) or capture.pair_flagged(first):
+        raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
     row.update(same_as=first["card_id"], duplicate=duplicates.RESCAN, second_look="",
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
     moved = []
@@ -177,8 +189,51 @@ def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
     return joined
 
 
+def _replayed_bytes(root: Path, relative: str) -> bytes:
+    """Recognize a single automatic orientation correction, never a stale saved original."""
+    path = (root / relative).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        return b""
+    data = path.read_bytes()
+    with Image.open(io.BytesIO(data)) as present:
+        present.load()
+        if not path.is_relative_to(root / "images"):
+            return data
+        kept = (root / capture.ORIGINALS_DIR / path.relative_to(root / "images")).resolve()
+        if not kept.is_relative_to(root / capture.ORIGINALS_DIR) or not kept.is_file():
+            return data
+        previous = kept.read_bytes()
+        with Image.open(io.BytesIO(previous)) as saved:
+            dpi = saved.info.get("dpi")
+            for degrees in (90, 180, 270):
+                turned = scans.rotated_card(saved, degrees)
+                if turned.size != present.size:
+                    continue
+                encoded = io.BytesIO()
+                turned.save(encoded, format="JPEG", quality=95, comment=turned.info.get("comment", b""),
+                            **({"dpi": dpi} if dpi else {}))
+                if encoded.getvalue() == data:
+                    return previous
+    return data
+
+
+def _exact_replay(library: Path, first: dict, again: dict) -> bool:
+    """Only reuse identical files. Even two perfectly aligned prints can be different copies."""
+    root = library.resolve()
+    if any(r.get("front_original") or r.get("back_original") for r in (first, again)):
+        return False  # A new physical acquisition always requires a copy decision, even for matching crops.
+    try:
+        for key in ("front_file", "back_file"):
+            a, b = (_replayed_bytes(root, r[key]) for r in (first, again))
+            if not a or a != b:
+                return False
+    except (KeyError, OSError, TypeError, ValueError, Image.DecompressionBombError):
+        return False
+    return True
+
+
 def join(app, job: Job, *, only: str = "") -> list[str]:
-    """A unique verified copy can join automatically. Border and feeder matches are suggestions only."""
+    """A fresh capture needs confirmation of the physical copy, even with a prepared target."""
     with app.lock:
         columns, rows = read_catalogue(app.library)
         waiting = [r for r in rows if r.get("second_look") == duplicates.SECOND_LOOK_WAITING and r.get("card_code")
@@ -206,6 +261,8 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
                 reason = "The original was edited after this scan was prepared. Confirm the identity."
             elif len(originals[code]) > 1 or counts[code] > 1:
                 reason = "Several copies could match. Compare both sides and confirm the physical copy."
+            elif capture.pair_flagged(row) or capture.pair_flagged(originals[code][0]):
+                reason = capture_quality.PAIR
             elif any(not (app.library / (r.get(face) or "")).is_file()
                      for r in (row, originals[code][0]) for face in ("front_file", "back_file")):
                 reason = "A scan is missing a side. Compare the available images and confirm the copy."
@@ -213,6 +270,10 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
                 reason = warning
             elif _different_names(row, originals[code][0]) or any(_uncertain(r) for r in (row, originals[code][0])):
                 reason = (row.get("identify_note") or "Check the scan and its identity before combining measurements.")
+            elif not _exact_replay(app.library, originals[code][0], row):
+                row["rescan_suggestion"] = candidates[0]
+                reason = ("The identity matches. Compare both faces, cuts and wear. Confirm the same physical "
+                          "copy only if you kept track of it. Otherwise keep the scans separate.")
             else:
                 _link(row, originals[code][0])
                 joined.add(cid)
@@ -341,14 +402,16 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         record = records.get(cid, {})
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
-        if miscut.held(row) or protection.held(row):
+        if miscut.held(row) or protection.held(row) or capture.pair_flagged(row):
             continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),
                         requested=True)
             grade_explanation.requested_rescan(review, record)
             view["review_summary"].update(recommendation="Rescan recommended", reason=record["reason"])
-        elif review["action"] == "rescan" or (review["action"] == "optional" and view["closer_look"]):
+        elif (review["action"] == "rescan" or (review["action"] == "optional" and view["closer_look"])
+              or (review["action"] != "measure" and any(
+                  count is not None and count < 4 for count in (review["front_corners"], review["back_corners"])))):
             urgent = review["edge_status"] in ("sensitive", "incomplete") or not review["front_corners"]
             item.update(priority=2 if urgent else 3 if review["conflict"] or view["closer_look"] else 5,
                         reason=review["advice"], locations=measurement_review.missing_sites(row))

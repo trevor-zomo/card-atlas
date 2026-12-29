@@ -401,8 +401,7 @@ def decide(app, options: dict) -> dict:
 
 def pair_flagged(row: dict) -> bool:
     """Persisted intake evidence also survives edits made with an older client."""
-    return (capture.MISSING_PAGE in (row.get("note") or "")
-            or bool(row.get("capture_checks") and any(i["code"] == "pair" for i in recorded(row))))
+    return capture.pair_flagged(row)
 
 
 def retain_pair_warning(row: dict) -> None:

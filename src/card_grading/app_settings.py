@@ -15,7 +15,7 @@ import urllib.parse
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices, scans
+from card_grading import assess, capture, condition, confidence, duplicates, grader, identify, prices
 from card_grading.capture import CATALOGUE_FILE
 
 KEPT_APART_COLUMN = "kept_apart"
@@ -226,14 +226,17 @@ def list_failed_scans(library: Path) -> list[dict]:
         try:
             if not capture.is_saved_scan(path):
                 continue
-            pages = [p for p in path.iterdir() if p.is_file() and p.suffix.lower() in scans.SCAN_SUFFIXES]
+            pages = capture.scanner_evidence.page_count(path)
             changed = path.stat().st_mtime
         except (FileNotFoundError, NotADirectoryError):   # removed just now, or a page by itself
             continue
         if pages:
-            meta = capture._load_failed_meta(library, path)
+            try:
+                meta = capture._load_failed_meta(library, path)
+            except capture.CaptureError:
+                meta = {}  # Still list an interrupted scan. A retry will explain the damaged receipt.
             default_batch = capture.failed_batch(path.name)
-            found.append((changed, {"name": path.name, "pages": len(pages), "batch": default_batch,
+            found.append((changed, {"name": path.name, "pages": pages, "batch": default_batch,
                                     "dpi": meta.get("dpi")}))
     return [scan for _, scan in sorted(found, key=lambda entry: entry[0], reverse=True)]
 

@@ -148,6 +148,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         for source in sources:
             relative = source.relative_to(library)
             if (not source.is_file() or relative.parts[0] in SKIPPED_FOLDERS or source.parent in passing
+                    or any(part.startswith((".transfer-", ".receipt-")) for part in relative.parts)
                     or source.name.endswith((".tmp", ".swap", *catalogue_store.DB_TRANSIENT_SUFFIXES))
                     or source.name == LOCK_FILE
                     or relative in (Path(CATALOGUE_FILE), Path(catalogue_store.CATALOGUE_DB_FILE),

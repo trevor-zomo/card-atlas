@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 from PIL import Image
 
-from card_grading import capture, card_driver, sane_client
+from card_grading import capture, card_driver, sane_client, scanner_evidence
 
 # FF-680W Wi-Fi control-mode responses. The idle format is not a supported color transfer.
 CAPTURE_FLAGS = b"#ADFPEDT#ADFDFL1DFL3#ADFLDF #ADFEJCT#ADFRSMSLISTd300d600#JPGRANGd001d100"
@@ -148,9 +148,12 @@ def loopback():
         commands = []
 
         def run(folder=None, mode=None, *, card_speed="default", calibration_cards=1, dpi=300,
-                card_options=card_driver.DEFAULT_OPTIONS, **options):
+                card_options=card_driver.DEFAULT_OPTIONS, pilot_cards=0, **options):
             sim = pool.submit(_simulate, listener, commands, **options)
             try:
+                if pilot_cards:
+                    return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", resolution=600,
+                                              pilot_cards=pilot_cards, operator_confirmed=True)
                 if mode is None:
                     return capture.inspect_scanner("epsonds:net:127.0.0.1")
                 return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True, resolution=dpi,
@@ -716,3 +719,75 @@ def test_decode_checks_strides_and_truncation():
         card_driver._decode(data, 32, 33, True, 0)
     with pytest.raises(RuntimeError, match="page size"):
         card_driver._decode(data, card_driver.MAX_EDGE + 1, 32, True, 0)
+
+
+@pytest.mark.parametrize("count", [1, 3, 4, 5, 10])
+def test_pilot_uses_one_fixed_transfer_and_never_requests_an_extra_page(loopback, tmp_path, count):
+    run, commands = loopback
+    pages = run(tmp_path, pilot_cards=count, speed=CAPTURE_FLAGS, quality=100, pairs=count + 1, idle=IDLE)
+    assert commands.count(b"TRDTx0000000") == 1 and commands.count(b"IMG x0000000") == 4 * count
+    parameters, = [c for c in commands if c.startswith(b"#ADFDPLX")]
+    assert parameters.startswith(b"#ADFDPLXOVSNPEDT#COLC024#FMTJPG #JPGd100")
+    assert b"#RSMd600" in parameters and b"#RSSd600" in parameters
+    assert not any(token in parameters for token in (b"FAST", b"SLOW", b"DFL", b"SKEW", b"CRP "))
+    report = json.loads((tmp_path / "sane.json").read_text())
+    assert report["verified_window_px"][1:] == [0, 2592, 2362]
+    assert len(pages) == 2 * count and scanner_evidence.page_count(tmp_path) == 2 * count
+    for i, (page, receipt) in enumerate(zip(pages, report["pages"], strict=True)):
+        assert receipt["page"] == i + 1
+        assert receipt["side"] == ("front" if i % 2 == 0 else "back")
+        assert receipt["sha256"] == scanner_evidence.digest(page.with_suffix(".jpg"))
+        assert receipt["tiff_sha256"] == scanner_evidence.digest(page)
+    # The default simulator uses undersized 300 dpi payloads. Correct control flags
+    # cannot certify that these files contain the requested frame.
+    with pytest.raises(capture.CaptureError, match="disagrees"):
+        scanner_evidence.archive(tmp_path, tmp_path / "library", {"dpi": 600, "pilot_cards": count})
+
+
+def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):
+    run, commands = loopback
+    folder = tmp_path / "transfer"
+    folder.mkdir()
+    frames = []
+    for face, tail in ((b"A", "backing"), (b"B", "white")):
+        data = _paper_end_jpeg(2592, 2362, 2146, tail)
+        for offset in range(0, len(data), 65536):
+            piece = data[offset:offset + 65536]
+            marker = b"#peni0002592i0002146" if offset + len(piece) == len(data) else b""
+            frames.append((b"#typIMG" + face + marker, piece))
+    run(folder, pilot_cards=1, speed=CAPTURE_FLAGS, quality=100, frames=frames, idle=IDLE)
+    assert commands.count(b"TRDTx0000000") == 1
+    transfer = scanner_evidence.archive(folder, tmp_path / "catalogue", {"dpi": 600, "pilot_cards": 1})
+    assert transfer.private and transfer.verified_transfer and transfer.dpi == 600
+    for path, height in zip(transfer.pages, (2362, 2146), strict=True):
+        with Image.open(path) as page, Image.open(path.with_suffix(".jpg")) as raw:
+            assert page.size == (2592, height) and raw.size == (2592, 2362)
+            assert page.tobytes() == raw.crop((0, 0, *page.size)).tobytes()
+    with pytest.raises(capture.CaptureError, match="Expected 6 pages"):
+        scanner_evidence.archive(folder, tmp_path / "missing", {"dpi": 600, "pilot_cards": 3})
+
+
+def test_jpeg_cut_short_is_kept_verbatim_without_a_second_start(loopback, tmp_path):
+    run, commands = loopback
+    chunk = b"\xff\xd8incomplete source"
+    with pytest.raises(capture.CaptureError, match="Incomplete JPEG"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, quality=100, idle=IDLE,
+            frames=[(b"#typIMG" + b"A#peni0002592i0002146", chunk)])
+    assert (tmp_path / "page_0001.part").read_bytes() == chunk
+    assert not list(tmp_path.glob("*.tif"))
+    assert commands.count(b"TRDTx0000000") == 1
+
+
+@pytest.mark.parametrize("options", [
+    {"operator_confirmed": False}, {"resolution": 300}, {"duplex": False}, {"calibration": True},
+    {"driver_crop": True}, {"card_speed": "fast"}, {"pilot_cards": True}, {"pilot_cards": 20},
+    {"extra_options": ("--mode=Gray",)}, {"device": None}, {"scan_area_mm": None},
+])
+def test_invalid_pilot_never_looks_for_a_feeder(tmp_path, monkeypatch, options):
+    def forbidden(*a, **kw):
+        pytest.fail("Do not discover a scanner or issue a command.")
+    monkeypatch.setattr(capture, "find_scanner", forbidden)
+    monkeypatch.setattr(capture.subprocess, "run", forbidden)
+    params = {"pilot_cards": 1, "operator_confirmed": True, "resolution": 600, "device": "epsonds:net:127.0.0.1"}
+    with pytest.raises(capture.CaptureError):
+        capture.scan_pages(tmp_path, **(params | options))
