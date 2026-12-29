@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 from PIL import Image, ImageEnhance
 
@@ -409,6 +410,84 @@ def _native_strokes(rgb, colour, side, start, end, scale):
     return any(abs(a - b) <= span for a in uprights for b in stems)
 
 
+def _crossings(shape):
+    """Count distinct ink runs across a shape near its midpoint."""
+    span = centering.MIN_BORDER_LINES
+    mid = (len(shape) - span) // 2
+    across = shape[mid:mid + span]
+    tracks = (across[:, 0] != 0) + (across[:, 1:] > across[:, :-1]).sum(axis=1)
+    return int(np.median(tracks))
+
+
+def _open_marks(pixels, colour, border, end):
+    """Check whether a row of detached, open shapes accounts for the measured picture onset."""
+    span = centering.MIN_BORDER_LINES
+    width = pixels.shape[1]
+    middle = slice(int(.2 * width), int(.8 * width))
+    ink = outside_mask(pixels, colour, centering.COLOR_TOLERANCE)
+    mark = centering._plain_border((ink[:, middle] != 0).mean(axis=1))
+    tolerance = .006 * min(pixels.shape[:2])  # Same registration tolerance as _compare.
+    if not mark or abs(mark[0] - border) > tolerance or mark[1] >= end:
+        return False
+    start = mark[1]
+    remaining = ink[start].copy()
+    # Fill enclosed holes so that hollow boxes count as closed panels.
+    contours, _ = cv2.findContours(ink[:end], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    marks = []
+    sections = set()
+    depth = max(span, round(len(pixels) * centering.MIN_BORDER_FRACTION))
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if (x >= middle.stop or x + w <= middle.start or not y <= start < y + h
+                or x == 0 or x + w == width or y < span or y + h + span > end
+                or min(w, h) < depth):
+            continue
+        # Require an opening larger than the allowed noise fraction of the outline.
+        hull = cv2.contourArea(cv2.convexHull(contour))
+        if cv2.contourArea(contour) >= hull * (1 - centering.MAX_BORDER_NOISE):
+            continue
+        shape = np.zeros((h, w), np.uint8)
+        cv2.drawContours(shape, [contour], -1, 255, cv2.FILLED, offset=(-x, -y))
+        lo, hi = max(x, middle.start), min(x + w, middle.stop)
+        line = shape[start - y, lo - x:hi - x]
+        if not (line & ink[start, lo:hi]).any():
+            continue
+        remaining[lo:hi] &= ~line
+        sections.add((_crossings(shape), _crossings(shape.T)))
+        marks.append((y, y + h, w))
+    # Require three distinct open shapes. Alternating trim can have two.
+    if len(sections) < 3 or not any(1 in section for section in sections):
+        return False
+    # Require aligned marks whose widths differ beyond registration noise.
+    tops, bottoms, widths = zip(*marks, strict=True)
+    if np.ptp(tops) > span or np.ptp(bottoms) > span or np.ptp(widths) <= tolerance:
+        return False
+    before, after = min(tops), max(bottoms)
+    if ((ink[before - span:before, middle] != 0).mean(axis=1).max() > centering.MAX_BORDER_NOISE
+            or (ink[after:after + span, middle] != 0).mean(axis=1).max() > centering.MAX_BORDER_NOISE):
+        return False
+    # With those marks excluded, even the chosen row must look like stock.
+    return bool((remaining[middle] != 0).mean() <= centering.MAX_BORDER_NOISE)
+
+
+def _detached_line(rgb, colour, side, border, end):
+    """Check the marks themselves for stability, without selecting a deeper frame."""
+    pixels = rgb if side in ("top", "bottom") else rgb.swapaxes(0, 1)
+    if side in ("right", "bottom"):
+        pixels = pixels[::-1]
+    if not _open_marks(pixels, colour, border, end):
+        return False
+    for name, trial, _ in _variants(Image.fromarray(pixels), ()):
+        values = np.asarray(trial)
+        if name == "inverted":
+            values = values[::-1]
+        factor = len(values) / len(pixels)
+        sample, plain = centering.BorderAnalysis(values).sample
+        if not plain or not _open_marks(values, sample, border * factor, round(end * factor)):
+            return False
+    return True
+
+
 def stock_landmark_conflict(rgb, reference, colour):
     """Check a plain reading against long ink transitions, including fine or dim rules."""
     h, w = rgb.shape[:2]
@@ -447,6 +526,10 @@ def stock_landmark_conflict(rgb, reference, colour):
     # An uninterrupted outer line may be the genuine edge of a multi-panel design.
     onset = paper[start:start + span].min()
     if colour.max() >= centering.CARD_DARK:
+        # An unstable inner rectangle cannot supply a ratio. Independently
+        # check if detached ink alone accounts for the original border.
+        if _detached_line(rgb, colour, side, getattr(reference, side), end):
+            return True
         # On pale stock the top of a multi-panel design may have gaps.
         # Look for an upright mark flanked by distinct ink on both sides.
         length = h if side in ("left", "right") else w
