@@ -1422,6 +1422,12 @@ function reviewPossibleCopies() {
 function renderDuplicateCompare(card) {
   const panel = $("dup-compare");
   if (!panel) return false;
+  if (positionConflict(card)) {
+    panel.hidden = false;
+    panel.replaceChildren(h("strong",{},"Check feeder positions"),centerText(card.rescan_blocked),
+      centerButton("Review copies", () => showPositions(card),"primary"));
+    return true;
+  }
   const other = card.same_as && centerCards().get(card.same_as);
   if (!other) { panel.hidden = true; panel.replaceChildren(); return false; }
   panel.hidden = false;

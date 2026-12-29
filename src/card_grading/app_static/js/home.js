@@ -24,6 +24,10 @@ function renderHome(kept = state.cards?.filter(card => !isRescan(card))) {
   if (!state.home?.inbox || !state.home.storage) return;
   const priced = kept.filter(valued).length;
   collectionOverview(host, kept, priced, confirmedTotals(kept));
+  const conflicts = positionGroups();
+  if (conflicts.length) host.prepend(homeLink("compare","Check feeder positions",
+    "Conflicting copy links · " + conflicts.length + ". Grading is paused on these scans.",
+    () => openCenter("matches")));
 }
 
 function topSets() {

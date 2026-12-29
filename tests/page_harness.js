@@ -4223,6 +4223,100 @@ function checkGuideTitles(run) {
     run("state=beforeGrade;selected=null");
     page.fetch = ordinary;
     report.replayHint = {compared:4,staleIgnored:true,target:"design"};
+
+    // A previous link can contain two distinct positions from one feed and
+    // another pass that belongs to neither position with any certainty.
+    const center = $("scan-center"), content = $("center-content");
+    const previousConnection = run("({libraryChanged,refreshPending})");
+    run("libraryChanged=refreshPending=false");
+    const centerAction = title => allHistory(content).find(n => n.tagName === "BUTTON" && words(n) === title);
+    const plan = {members:["again","design","files"],counted:["design","files"],unassigned:["again"]};
+    const members = [first,earlier,copy].map(c => ({...c,position_conflict:true,position_review:plan,
+      rescan_blocked:"Positions 1 and 2 were fed separately."}));
+    const activeGroup = rows => {
+      page.reviewRows = rows;
+      run("state={...beforeGrade,home:{source:{key:'private-positions'}},rescan_center:[],cards:reviewRows}; openCenter('matches')");
+    };
+    center.showModal = () => { center.open = true; };
+    center.close = () => { center.open = false; };
+    const refused = [
+      members.slice(1),
+      [...members, members[1]],
+      members.map((c,i) => i ? c : {...c,edit_version:" "}),
+      members.map((c,i) => i ? c : {...c,position_review:{...plan,members:"broken"}}),
+      members.map(c => ({...c,position_review:null})),
+      members.map(c => ({...c,position_review:{...plan,unassigned:["design"]}})),
+      [...members, {...copy,card_id:"other",position_review:{...plan,members:["files","other"]}}],
+    ];
+    for (const rows of refused) {
+      activeGroup(rows);
+      centerAction("Check positions").onclick();
+      assert.ok(!centerAction("Review separation"));
+      assert.match(words(content),/Check Activity and the saved catalogue/);
+    }
+    const moves = [], checks = [];
+    let change = "";
+    const prompt = () => {
+      activeGroup(members);
+      assert.equal(allHistory(content).filter(n => n.tagName === "BUTTON" && words(n)==="Check positions").length,1);
+      centerAction("Check positions").onclick();
+      assert.match(words(content), /Counted separately · 2.*design.*Storage.*files.*Unassigned.*again.*Excluded from totals/);
+      assert.ok(!centerAction("Confirm separation"));
+      centerAction("Review separation").onclick();
+      return centerAction("Confirm separation");
+    };
+    page.fetch = async (path,options) => {
+      if (path === "/api/state") {
+        if (change === "offline") throw new Error("Lost refresh");
+        return response({...page.beforeGrade,home:{...page.beforeGrade.home,source:{key:"private-positions"}},
+          rescan_center:[],cards:[first,earlier,copy]});
+      }
+      if (path !== "/api/ping" && path !== "/api/rescans/reopen") return ordinary(path,options);
+      assert.equal(options.redirect,"error");
+      assert.equal(options.headers["X-Card-Library"],"private-positions");
+      if (path === "/api/ping") {
+        checks.push(options.cache);
+        if (change === "close") center.close();
+        if (change === "revision") run("state.cards=reviewRows.map(c => ({...c,edit_version:'edited'}))");
+        if (change === "edit") run("cardEdits.set('files',{})");
+        if (change === "order") run("state.cards=reviewRows.map(c => ({...c,position_review:{...c.position_review,counted:['files','design']}}))");
+        return response({ok:true,version:1,app:"card-grading",rescan_positions_v1:change !== "old",
+          library_key:change === "library" ? "another" : "private-positions"});
+      }
+      assert.equal(options.method,"POST");
+      moves.push(JSON.parse(options.body));
+      if (change === "rejected") return {ok:false,status:409,json:async () => ({error:"Copies changed"})};
+      if (change === "unknown") return response({});
+      return response({counted:plan.counted,unassigned:plan.unassigned,activity_id:"receipt"});
+    };
+    for (change of ["old","library","close","edit","order","revision"]) {
+      await prompt().onclick();
+      run("cardEdits.delete('files')");
+      assert.equal(moves.length,0);
+    }
+    assert.deepEqual(checks,Array(6).fill("no-store"));
+    const pendingSeparation = prompt();
+    run("libraryChanged=true");
+    await pendingSeparation.onclick();
+    assert.equal(moves.length,0);
+    assert.equal(checks.length,6);
+    run("libraryChanged=false");
+    for (const [what,message] of [["rejected",/Copies changed/],["unknown",/No receipt arrived/],
+        ["offline",/Copies separated.*Reload/],["ok",/Separated.*design, files.*Still to match.*again/]]) {
+      change = what;
+      const submit = prompt(), count = moves.length;
+      await Promise.all([submit.onclick(),submit.onclick()]);
+      assert.equal(moves.length,count+1);
+      assert.match($("center-message").textContent,message);
+      assert.deepEqual(moves.at(-1),{library_key:"private-positions",card_ids:plan.members,
+        _versions:{again:"v3",design:"v1",files:"v2"},position_review:plan});
+      assert.ok(!centerAction("Confirm separation"));
+    }
+    center.close();
+    page.previousConnection = previousConnection;
+    run("state=beforeGrade;selected=null;({libraryChanged,refreshPending}=previousConnection)");
+    page.fetch = ordinary;
+    report.positionReview = {held:refused.length,aborted:7,requests:moves.length};
   }
   if (flags.includes("--local-reader") && !errors.length) {
     const run = script => vm.runInContext(script, page), $ = getElementById;

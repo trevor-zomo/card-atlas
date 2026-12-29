@@ -465,6 +465,7 @@ $("compare-close").onclick = () => $("compare-dialog").close();
 let setupCard = null, setupLibrary = "";
 $("rescan-card").onclick = () => showRescanSetup(current());
 function showRescanSetup(card) {
+  if (positionConflict(card)) return showPositions(card);
   if (!card || isRescan(card)) return;
   setupCard = card;
   setupLibrary = state.home?.source?.key;
@@ -486,6 +487,7 @@ function showRescanSetup(card) {
 }
 function prepareRescan(source, sessionCard, step) {
   const card = sessionCard || setupCard || current();
+  if (positionConflict(card)) return showPositions(card);
   if (!card || !sources.includes(source) || submitting || feedPosting || feedReview || preparedRescan?.job) return;
   const target = {...rescanTarget(card, step), source};
   if (!sessionCard && setupCard) target.library = setupLibrary;
