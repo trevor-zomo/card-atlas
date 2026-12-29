@@ -135,14 +135,16 @@ def _repeated(front: bytes, back: bytes) -> bool:
 def _wrong_sport(reading: dict) -> bool:
     """A clear position can contradict a checklist. Never infer a product from a position."""
     # As with sets.product_warning, unqualified checklist brands denote baseball.
-    brand = (reading.get("brand") or "").lower().split()
-    if not brand:
+    brand = (reading.get("brand") or "").lower().replace("-", " ").split()
+    if not brand or brand[-1] == "sports" or {"soccer", "multi", "multisport", "multisports"}.intersection(brand):
         return False
     sport = brand[-1] if brand[-1] in pricedb.SPORTS else "baseball"
     position = " ".join((reading.get("player_position") or "").split()).title()
     if position in {"Point Guard", "Shooting Guard", "Small Forward", "Power Forward"}:
         return sport != "basketball"
-    if position in identify.OTHER_POSITIONS - {"Center"}:
+    if position in {"Goaltender", "Goalie", "Defenseman", "Defenceman", "Left Wing", "Right Wing"}:
+        return sport != "hockey"
+    if position in (identify.OTHER_POSITIONS | {"Kicker", "Offensive Tackle"}) - {"Center"}:
         return sport != "football"
     return sport != "baseball" and position in set(identify.POSITIONS.values()) - {"Coach", "Manager"}
 

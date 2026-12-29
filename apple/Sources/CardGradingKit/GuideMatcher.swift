@@ -491,6 +491,26 @@ public struct GuideMatcher: Sendable {
         return String(value)
     }
 
+    /// A second marked label is a veto only. Plain figures, ranks, uniform
+    /// numbers in a story and table headings must not become competing cards.
+    static func markedLabel(_ text: String, player: String = "", heading: Bool = true) -> String? {
+        let upper = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard upper.hasPrefix("CARD") || (heading && (upper.hasPrefix("#") || upper.hasPrefix("NO"))),
+              let mark = upper.range(of: #"^(?:CARD\s*(?:NUMBER|NO\.?|#)|NO\.?|#)\s*[:#]?\s*"#,
+                                     options: .regularExpression) else { return nil }
+        var label = String(upper[mark.upperBound...])
+        // Don't turn a batting average or a signed statistic into an integer.
+        guard let start = label.first, start.isASCII && (start.isNumber || start.isLetter) else { return nil }
+        if let size = label.range(of: #"\s+OF\s+[0-9]{1,5}$"#, options: .regularExpression) {
+            label.removeSubrange(size)
+        }
+        if let number = loneNumber("#" + label) { return number }
+        let parts = label.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard parts.count == 2, !player.isEmpty, !parts[1].contains(where: \.isNumber),
+              words(String(parts[1])) == words(player) else { return nil }
+        return loneNumber("#" + parts[0])
+    }
+
     /// The card number that a line begins with, when more follows it: "409 ROBERT EUGENE ROBERTSON".
     static func leadingNumber(_ text: String) -> String? {
         let parts = text.trimmingCharacters(in: .whitespaces).split(separator: " ", maxSplits: 1)
@@ -987,7 +1007,7 @@ public struct GuideMatcher: Sendable {
         return words.contains(brand.uppercased())
     }
 
-    private static func publisher(_ brand: String) -> String {
+    static func publisher(_ brand: String) -> String {
         let tokens = words(brand)
         return compoundMaker(tokens) ?? tokens.first ?? ""
     }
@@ -1014,24 +1034,29 @@ public struct GuideMatcher: Sendable {
 
     /// An exact position label can challenge a product. It must never
     /// choose a product or extend the printed team or player evidence.
-    func conflictingSport(front: [ReadLine], year: String, brand: String, number: String) -> Bool {
-        let labels = Set(front.compactMap { line -> String? in
-            switch line.text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
-            case "QUARTERBACK", "RUNNING BACK", "WIDE RECEIVER", "TIGHT END", "LINEBACKER",
-                 "DEFENSIVE END", "DEFENSIVE TACKLE", "CORNERBACK", "PUNTER", "OFFENSIVE TACKLE": "FOOTBALL"
-            case "POINT GUARD", "SHOOTING GUARD", "SMALL FORWARD", "POWER FORWARD": "BASKETBALL"
-            case "DEFENSEMAN", "DEFENCEMAN", "GOALTENDER": "HOCKEY"
-            case "PITCHER", "SHORTSTOP", "CATCHER", "FIRST BASEMAN", "SECOND BASEMAN", "THIRD BASEMAN",
-                 "OUTFIELDER", "DESIGNATED HITTER": "BASEBALL"
-            default: nil
+    static func conflictingSport(positions: [String], brand: String) -> Bool {
+        let product = words(brand)
+        guard let last = product.last,
+              !product.contains("SOCCER"), !product.contains("MULTI"), !product.contains("MULTISPORT"),
+              !product.contains("MULTISPORTS"), last != "SPORTS" else { return false }
+        // Unqualified catalogue brands are baseball, even without another
+        // guide row for this number. Ambiguous roles like Center provide no veto.
+        let sport = sports.contains(last) ? last : "BASEBALL"
+        return positions.contains { position in
+            switch position {
+            case "Quarterback", "Running Back", "Wide Receiver", "Tight End", "Linebacker",
+                 "Defensive End", "Defensive Tackle", "Cornerback", "Punter", "Tackle", "Safety", "Kicker":
+                sport != "FOOTBALL"
+            case "Point Guard", "Shooting Guard", "Small Forward", "Power Forward":
+                sport != "BASKETBALL"
+            case "Defenseman", "Goaltender", "Goalie", "Left Wing", "Right Wing":
+                sport != "HOCKEY"
+            case "Pitcher", "Shortstop", "Catcher", "First Base", "Second Base", "Third Base",
+                 "Outfield", "Infield", "Designated Hitter":
+                sport != "BASEBALL"
+            default: false
             }
-        })
-        guard labels.count == 1, let label = labels.first else { return false }
-        if let sport = Self.words(brand).last, Self.sports.contains(sport) || sport == "BASEBALL" {
-            return sport != label
         }
-        let other = GuideSet.id(year: year, brand: brand + " " + label)
-        return (byNumber[GuideSet.numberKey(number)] ?? []).contains { entries[$0].setId == other }
     }
 
     /// A one-digit difference can pick a real card of the same player

@@ -280,6 +280,60 @@ struct OnDeviceCardReaderTests {
         #expect(check("A #321 draft pick").isIdentifiable)
     }
 
+    @Test("Competing card labels on either face outweigh a matching checklist and player")
+    func explicitNumberConflicts() throws {
+        let lists = GuideMatcher(guide: Self.makeGuide())
+        func read(_ text: String, frontLabel: Bool) -> DeviceCardReading {
+            var front = SideOCRResult(lines: [ReadLine("PETE ROSE")])
+            var back = Self.back("PETE ROSE", number: "320")
+            let line = ReadLine(text, x: 0.06, y: text.hasPrefix("CARD") ? 0.81 : 0.19,
+                                width: 0.20, height: 0.04)
+            if frontLabel { front.lines.append(line) } else { back.lines.append(line) }
+            return OnDeviceCardReader.interpret(front: front, back: back, matcher: lists)
+        }
+        for face in [true, false] {
+            for tag in ["CARD NO. 321", "Card No. 321 of 660", "CARD #321", "CARD NUMBER: 321",
+                        "#321", "No. 321 PETE ROSE", "#321 PETE ROSE"] {
+                let r = read(tag, frontLabel: face)
+                #expect(!r.isIdentifiable && r.evidence?.sure == false, "\(tag)")
+                #expect(r.cardNumber.isEmpty && r.evidence?.number == "")
+                #expect(r.identifyNote.contains("numbers"))
+                #expect(r.suggestions.first?.card.number == "320")
+                #if os(macOS)
+                #expect(try APIClient.localPairReading(r, identicalFaces: false).decision != "identify")
+                #endif
+            }
+            for safe in ["CARD NO. 320", "NO. 320", "#320", "#1 DRAFT PICK", "# 2B 3B HR",
+                         "NO. 7 IN THE LEAGUE", "Wears No. 3 for his soccer team", "321", ".321",
+                         "# .321", "No. .321", "No. -2", "11-7", "AVG .321", "120 RBI"] {
+                #expect(read(safe, frontLabel: face).isIdentifiable, "\(safe)")
+            }
+        }
+    }
+
+    @Test("Competing dated publishers on either face are independent of the order or year")
+    func competingIssuers() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        func check(_ first: String, _ second: String, bothOnBack: Bool = false) -> DeviceCardReading {
+            var front = SideOCRResult(lines: [ReadLine("PETE ROSE")])
+            var back = Self.back("PETE ROSE", number: "320", copyright: nil)
+            if bothOnBack { back.lines.append(ReadLine(first)) } else { front.lines.append(ReadLine(first)) }
+            back.lines.append(ReadLine(second))
+            return OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+        }
+        let fleer = "© 1975 FLEER CORP.", topps = "© 1975 TOPPS CHEWING GUM, INC."
+        for reading in [check(fleer, topps), check(topps, fleer), check(fleer, topps, bothOnBack: true),
+                        check(topps, fleer, bothOnBack: true), check("", fleer + " • " + topps),
+                        check("", "Printed in USA " + fleer + " • " + topps),
+                        check("", "(C) 1975 FLEER • COPYRIGHT 1975 TOPPS")] {
+            #expect(!reading.isIdentifiable && reading.evidence?.sure == false)
+            #expect(reading.brand.isEmpty && reading.identifyNote.contains("publishers"))
+        }
+        for other in [topps, "© 1970 MLB logos", "Played baseball and soccer in 1972"] {
+            #expect(check(other, topps).isIdentifiable)
+        }
+    }
+
     @Test("Only two crop reads of the same neighbouring checklist number challenge a sure read")
     func rivalCardNumbers() {
         let lists = GuideMatcher(guide: OfflineGuide(version: "numbers", sets: [
@@ -377,7 +431,23 @@ struct OnDeviceCardReaderTests {
         #expect(read("OUTFIELD", matcher: lists).isIdentifiable)
         #expect(read("CENTER", matcher: lists).isIdentifiable)
         #expect(read("HE PLAYED QUARTERBACK AT SCHOOL", matcher: lists).isIdentifiable)
-        #expect(read("QUARTERBACK", matcher: GuideMatcher(guide: Self.makeGuide())).isIdentifiable)
+        let onlyBaseball = GuideMatcher(guide: Self.makeGuide())
+        for position in ["QUARTERBACK", "KICKER", "DEFENCEMAN", "DEFENSEMAN", "GOALTENDER",
+                         "GOALIE", "LEFT WING", "RIGHT WING", "POINT GUARD", "PITCHER • GOALTENDER",
+                         "BRUINS - GOALTENDER"] {
+            let r = read(position, matcher: onlyBaseball)
+            #expect(!r.isIdentifiable && r.evidence?.sure == false, "\(position)")
+            #expect(r.identifyNote.contains("sport"))
+        }
+        for text in ["CENTER", "COACH", "GUARD", "FORWARD", "HE PLAYED QUARTERBACK AT SCHOOL",
+                     "HE ALSO PLAYED SOCCER", "MULTISPORT STAR"] {
+            #expect(read(text, matcher: onlyBaseball).isIdentifiable)
+        }
+        for product in ["OPC HOCKEY", "TOPPS SOCCER", "TOPPS MULTI-SPORT", "TOPPS MULTISPORT"] {
+            #expect(!GuideMatcher.conflictingSport(positions: ["Left Wing"], brand: product))
+        }
+        #expect(!GuideMatcher.conflictingSport(positions: ["Quarterback"], brand: "TOPPS FOOTBALL"))
+        #expect(GuideMatcher.conflictingSport(positions: ["Quarterback"], brand: "TOPPS HOCKEY"))
     }
 
     @Test("Local number proof requires two complete literal readings without a conflict")
@@ -410,6 +480,8 @@ struct OnDeviceCardReaderTests {
         #expect(verify(["320"], [], native: [["320"], ["319"]]) == nil)
         #expect(verify([], [], native: [["321"]]) == nil)
         #expect(verify(["#320"], ["320"], native: [["#320"]]) == nil)
+        #expect(verify(["320", "CARD NO. 321"], ["320"]) == nil)
+        #expect(verify(["320"], ["320", "CARD #321"]) == nil)
         #expect(verify(["320"], ["320"], number: "0320") == nil)
         #expect(verify(["320"], ["320"], number: "٣٢٠") == nil)
         #expect(verify(["320"], ["320"], number: "") == nil)

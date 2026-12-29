@@ -387,6 +387,7 @@ public enum OnDeviceCardReader {
                 return readDetail(source, region: region, scale: scale, gray: gray)
             }
             confirmSportHeading(&reading, back: backOut.result, matcher: matcher, imprintYear: initialYear)
+            checkSport(&reading, front: frontOut.result, back: backOut.result)
         }
         return verified(reading, back: backOut.result)
     }
@@ -438,6 +439,10 @@ public enum OnDeviceCardReader {
                                    native: (CGRect) -> [String]) -> String? {
         guard (1...3).contains(expected.count), expected.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         func number(_ lines: [String]) -> String? {
+            if lines.contains(where: { line in
+                guard let marked = GuideMatcher.markedLabel(line) else { return false }
+                return GuideSet.numberKey(marked) != GuideSet.numberKey(expected)
+            }) { return nil }
             let candidates = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
                 GuideMatcher.loneNumber($0) != nil || (!$0.isEmpty && $0.allSatisfy(\.isNumber))
             }
@@ -620,10 +625,13 @@ public enum OnDeviceCardReader {
     /// Vision sometimes returns a league notice and a publisher imprint
     /// together. Separate only explicitly marked clauses with one dated
     /// publisher. Conflicting dates must be reviewed even on an exact name.
-    private static func datedImprints(_ side: SideOCRResult, dates: inout Set<Int>) -> SideOCRResult {
-        func publisher(_ text: String) -> Bool {
+    private static func datedImprints(_ side: SideOCRResult, dates: inout Set<Int>,
+                                      publishers: inout Set<String>) -> SideOCRResult {
+        func recordPublisher(_ text: String) -> Bool {
             let maker = OnDeviceVisionEngine.parseCardText(lines: [text]).brand
-            return GuideMatcher.publisherLine(text, maker: maker)
+            guard GuideMatcher.publisherLine(text, maker: maker) else { return false }
+            publishers.insert(GuideMatcher.publisher(maker))
+            return true
         }
         var result = side
         for (index, line) in side.lines.enumerated() {
@@ -633,19 +641,19 @@ public enum OnDeviceCardReader {
             let words = GuideMatcher.words(text)
             guard text.contains("©") || text.contains("(C)") || words.contains("COPYRIGHT")
                 || ["O", "Q", "C"].contains(words.first ?? "") else { continue }
-            if years.count > 1, !words.contains("REPRINT") {
-                let parts = line.text.components(separatedBy: "©")
-                if parts.count > 2, !parts[0].contains(where: { $0.isLetter || $0.isNumber }) {
-                    let clauses = parts.dropFirst()
-                    let marked = clauses.map { "©" + $0 }.filter(publisher)
-                    if marked.count == 1, let stamp = marked.first, GuideMatcher.years(in: stamp).count == 1 {
-                        result.lines[index].text = stamp
-                        dates.formUnion(GuideMatcher.years(in: stamp))
-                        continue
-                    }
+            let parts = text.replacingOccurrences(of: "(C)", with: "©")
+                .replacingOccurrences(of: "COPYRIGHT", with: "©").components(separatedBy: "©")
+            if parts.count > 2 {
+                let marked = parts.dropFirst().map { "©" + $0 }.filter(recordPublisher)
+                if !parts[0].contains(where: { $0.isLetter || $0.isNumber }),
+                   marked.count == 1, let stamp = marked.first, !words.contains("REPRINT"),
+                   GuideMatcher.years(in: stamp).count == 1 {
+                    result.lines[index].text = stamp
+                    dates.formUnion(GuideMatcher.years(in: stamp))
+                    continue
                 }
             }
-            if publisher(text) { dates.formUnion(years) }
+            if recordPublisher(text) { dates.formUnion(years) }
         }
         return result
     }
@@ -659,9 +667,9 @@ public enum OnDeviceCardReader {
         ownedSets: Set<String> = [],
         deviceName: String = "iPhone"
     ) -> DeviceCardReading {
-        var dates = Set<Int>()
-        let front = datedImprints(front, dates: &dates)
-        let back = datedImprints(back, dates: &dates)
+        var dates = Set<Int>(), publishers = Set<String>()
+        let front = datedImprints(front, dates: &dates, publishers: &publishers)
+        let back = datedImprints(back, dates: &dates, publishers: &publishers)
         var reading = interpretFaces(front: front, back: back, likeness: likeness, matcher: matcher,
                                      ownedSets: ownedSets, deviceName: deviceName)
         // Two distinct scans of a back can corroborate the name and number
@@ -673,22 +681,26 @@ public enum OnDeviceCardReader {
             reading.identifyNote = "The front appears to show a card back. Check both images."
             return reading
         }
-        // A second number explicitly marked in the heading cannot be
-        // resolved by picking the number that happens to fit a checklist.
+        // A corroborated label cannot resolve another explicit label on either face.
         if reading.isIdentifiable, !reading.disputesPair,
-           let number = reading.evidence?.number, !number.isEmpty,
-           backHeader(back.lines).contains(where: { line in
-               let text = line.text.trimmingCharacters(in: .whitespaces).uppercased()
-               guard text.hasPrefix("#") || text.hasPrefix("NO"),
-                     let marked = GuideMatcher.loneNumber(text) else { return false }
-               return GuideSet.numberKey(marked) != GuideSet.numberKey(number)
+           (front.lines + back.lines).contains(where: { line in
+               guard let marked = GuideMatcher.markedLabel(line.text, player: reading.player,
+                                                           heading: line.y <= 0.25) else { return false }
+               return GuideSet.numberKey(marked) != GuideSet.numberKey(reading.cardNumber)
            }) {
             reading.confidence = .unreadable
-            reading.identifyNote = "Different card numbers appear in the back heading. Check the printed number."
+            reading.identifyNote = "Different card numbers appear on this card. Check both faces."
             reading.evidence?.warning = reading.identifyNote
             reading.evidence?.sure = false
             reading.cardNumber = ""
             reading.evidence?.number = ""
+        }
+        if reading.isIdentifiable, publishers.count > 1 {
+            reading.brand = ""
+            reading.confidence = .unreadable
+            reading.identifyNote = "Different publishers appear on this card. Check both faces and the set."
+            reading.evidence?.warning = reading.identifyNote
+            reading.evidence?.sure = false
         }
         if reading.isIdentifiable, !dates.isEmpty,
            dates.count > 1 || !dates.contains(where: { String($0) == reading.year }) {
@@ -705,18 +717,25 @@ public enum OnDeviceCardReader {
             if matcher.conflictingClubs(front: front.lines, header: backHeader(back.lines)) {
                 reading.team = ""
                 reading.identifyNote = "The clubs on the two faces disagree. Check the scan pair."
-            } else if matcher.conflictingSport(front: front.lines, year: reading.year,
-                                               brand: reading.brand, number: reading.cardNumber) {
-                reading.brand = ""
-                reading.identifyNote = "The position on the front suggests a different sport. Check the set."
+                reading.confidence = .unreadable
+                reading.evidence?.warning = reading.identifyNote
+                reading.evidence?.sure = false
             } else {
-                return reading
+                checkSport(&reading, front: front, back: back)
             }
-            reading.confidence = .unreadable
-            reading.evidence?.warning = reading.identifyNote
-            reading.evidence?.sure = false
         }
         return reading
+    }
+
+    private static func checkSport(_ reading: inout DeviceCardReading, front: SideOCRResult, back: SideOCRResult) {
+        guard reading.confidence == .sure,
+              GuideMatcher.conflictingSport(positions: positions(front: front, back: back), brand: reading.brand)
+        else { return }
+        reading.brand = ""
+        reading.identifyNote = "The printed position does not match the sport. Check the set and both faces."
+        reading.confidence = .unreadable
+        reading.evidence?.warning = reading.identifyNote
+        reading.evidence?.sure = false
     }
 
     private static func interpretFaces(front: SideOCRResult, back: SideOCRResult, likeness: [String: Double],
@@ -730,7 +749,7 @@ public enum OnDeviceCardReader {
         let allTexts = frontTexts + backTexts
         let paired = !front.lines.isEmpty && !back.lines.isEmpty
         let team = extractTeam(from: frontTexts, backLines: backTexts)
-        let position = extractPosition(from: frontTexts + backTexts)
+        let position = positions(front: front, back: back).first ?? ""
         let frontParsed = OnDeviceVisionEngine.parseCardText(lines: frontTexts)
         let heading = playerHeading(back: back.lines, frontName: frontParsed.player)
         if let heading, !sameName(heading.name, frontParsed.player) {
@@ -1110,7 +1129,7 @@ public enum OnDeviceCardReader {
         ("WIDE RECEIVER", "Wide Receiver"), ("TIGHT END", "Tight End"), ("LINEBACKER", "Linebacker"),
         ("DEFENSIVE END", "Defensive End"), ("DEFENSIVE TACKLE", "Defensive Tackle"),
         ("CORNERBACK", "Cornerback"), ("SAFETY", "Safety"), ("PUNTER", "Punter"),
-        ("TACKLE", "Tackle"), ("CENTER", "Center"),
+        ("TACKLE", "Tackle"), ("OFFENSIVE TACKLE", "Tackle"), ("KICKER", "Kicker"), ("CENTER", "Center"),
         ("POINT GUARD", "Point Guard"), ("SHOOTING GUARD", "Shooting Guard"),
         ("SMALL FORWARD", "Small Forward"), ("POWER FORWARD", "Power Forward"),
         ("FORWARD", "Forward"), ("GUARD", "Guard"),
@@ -1134,15 +1153,15 @@ public enum OnDeviceCardReader {
         return ""
     }
 
-    private static func extractPosition(from lines: [String]) -> String {
-        for line in lines {
-            let upper = line.uppercased()
-            for (token, label) in positionLabels {
-                if upper.range(of: "\\b\(NSRegularExpression.escapedPattern(for: token))\\b", options: .regularExpression) != nil {
-                    return label
-                }
+    /// Restrict position evidence to captions. A school sport or a player's
+    /// second career mentioned in a biography is not this card's position.
+    private static func positions(front: SideOCRResult, back: SideOCRResult) -> [String] {
+        let labels = CharacterSet(charactersIn: "•·|/–—-")
+        return (front.lines + backHeader(back.lines)).flatMap { line in
+            line.text.uppercased().components(separatedBy: labels).compactMap { text in
+                let caption = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return positionLabels.first { $0.token == caption }?.label
             }
         }
-        return ""
     }
 }

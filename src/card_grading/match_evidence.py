@@ -226,6 +226,9 @@ PAIR_WARNINGS = {
     SIZE_WARNING, SIZE_MISMATCH,
     CLUB_UNCONFIRMED,
     "Different names appear on the two faces. Check the scan pair.",
+    "Different card numbers appear on this card. Check both faces.",
+    "Different publishers appear on this card. Check both faces and the set.",
+    "Different publisher dates appear on this card. Check the issue year.",
     "The names on the front and back differ. Check both images.",
 }
 

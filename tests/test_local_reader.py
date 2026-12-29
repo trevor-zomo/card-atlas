@@ -526,6 +526,48 @@ def test_stop_before_guide_finishes_keeps_the_entire_selection_unread(enabled, m
     assert plan(enabled) == body
 
 
+@pytest.mark.parametrize("position", ["Goaltender", "Goalie", "Defenseman", "Defenceman", "Left Wing", "Right Wing"])
+def test_hockey_captions_do_not_match_baseball_or_football(position):
+    for brand in ("Topps", "Topps Football", "Topps Basketball", "Sports Illustrated Football"):
+        assert local_reader._wrong_sport({"brand": brand, "player_position": position})
+    for brand in ("O-Pee-Chee Hockey", "Topps Soccer", "Fleer Multi-Sport", "Panini Multisport"):
+        assert not local_reader._wrong_sport({"brand": brand, "player_position": position})
+
+
+@pytest.mark.parametrize("position", ["Center", "Forward", "Guard", "Coach", "Played quarterback in school"])
+def test_ambiguous_positions_and_captions_do_not_veto_a_set(position):
+    assert not local_reader._wrong_sport({"brand": "Topps", "player_position": position})
+
+
+@pytest.mark.parametrize("problem", ["hockey", "number", "publisher", "date"])
+def test_mac_reader_keeps_conflicting_labels_for_review(enabled, monkeypatch, problem):
+    reading = copy.deepcopy(READ)
+    decision = "identify"
+    if problem == "hockey":
+        reading["player_position"] = "Goaltender"
+        warning = match_evidence.SPORT_CONFLICT
+    else:
+        decision = "review"
+        field, warning = {
+            "number": ("card_number", "Different card numbers appear on this card. Check both faces."),
+            "publisher": ("brand", "Different publishers appear on this card. Check both faces and the set."),
+            "date": ("year", "Different publisher dates appear on this card. Check the issue year."),
+        }[problem]
+        reading[field] = ""
+        reading["identify_note"] = warning
+        reading["evidence"].update(warning=warning, sure=False)
+        if problem == "number":
+            reading["evidence"]["number"] = ""
+    answer(monkeypatch, decision, PAIR | {"reading": reading})
+    assert post(enabled)[0] == 200
+    assert wait(enabled).state == "done"
+    row = rows(enabled)[0]
+    assert not row.get("card_code") and not row.get("price_ungraded")
+    detail = identity_review.detail(enabled, "A")
+    assert detail["status"] == "review" and detail["check_pair"] and not detail["quick"]
+    assert detail["warning"] == warning
+
+
 @pytest.mark.parametrize("mode", ["bare-name", "alias", "price-only", "other-year", "wrong-sport", "wrong-team",
                                   "disputed", "missing-back", "unknown-maker", "unrelated", "exact-team"])
 def test_mac_reader_checks_other_issuers_both_face_names_and_the_sport(enabled, monkeypatch, mode):
