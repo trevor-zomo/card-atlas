@@ -1438,6 +1438,79 @@ async function verifyPilotComparison({stopped, valid, setStopped, row, inspect, 
 
 // Keep the saved, aligned result independent of the raw scanner direction,
 // the open crop and the extra rows in a single original JPEG.
+async function verifyCalibrationCorners() {
+  const run = expression => vm.runInContext(expression, page);
+  const create = page.document.createElement, image = page.Image;
+  const previous = run("({calibrationData, calShown, calPosition})");
+  const draws = [];
+  page.document.createElement = tag => tag === "canvas" ? element("", {
+    getContext: () => ({drawImage: (source, ...box) => draws.push(box)})
+  }) : create(tag);
+  page.Image = class { naturalWidth = 1000; naturalHeight = 800; async decode() {} };
+  const origins = {tl:[0,0], tr:[858,0], bl:[0,658], br:[858,658]};
+  const frame = {width:1000, height:800, size:142, origins};
+  const inspect = async overrides => {
+    page.cornerFixture = {number:1, feed:"short", corners:2, reasons:{tl:"leading_edge", tr:"leading_edge"},
+      corner_views:frame, ...overrides};
+    const panel = run('calibrationCorners("/sample/", cornerFixture)');
+    panel.open = panel.isConnected = true;
+    await panel.ontoggle();
+    return panel.children[1];
+  };
+  try {
+    const first = await inspect({});
+    assert.deepEqual(first.children.map(button => button.ariaLabel), [
+      "Page 1 · Leading left · Feed edge excluded", "Page 1 · Leading right · Feed edge excluded",
+      "Page 1 · Trailing left · Measured", "Page 1 · Trailing right · Measured"
+    ]);
+    const turned = await inspect({feed:"long", reasons:{tr:"leading_edge", br:"leading_edge"}});
+    assert.deepEqual(turned.children.map(button => button.ariaLabel), first.children.map(button => button.ariaLabel));
+    const boxes = Object.values(origins).map(([x,y]) => [x,y,142,142,0,0,142,142]);
+    assert.deepEqual(draws, [...boxes,...boxes]);
+    for (const change of [{feed:"unknown"}, {corners:4}, {protection:"manual"}, {pair_issue:"Recheck pair"},
+      {reasons:{tl:"", tr:"unknown"}}]) {
+      assert.ok((await inspect(change)).children.every(button => button.ariaLabel.endsWith("Check manually")));
+    }
+    for (const bad of [{width:999}, {size:0}, {origins:{...origins,tl:[-1,0]}}, {origins:{...origins,br:[859,658]}}]) {
+      assert.match(words(await inspect({corner_views:{...frame,...bad}})), /Could not verify the source view/);
+    }
+    const surround = {target_mm:10, target_px:237, available_px:{leading:9,trailing:244,left:265,right:300},
+      edges:{leading:"short",trailing:"textured",left:"textured",right:"textured"}};
+    const face = {number:1, feed:"short", corners:2, reasons:{tl:"leading_edge",tr:"leading_edge"},
+      surround, tight_mm:{leading:0.38}, status:"thin", detail:"Narrow"};
+    const saved = {id:"pass", session:"one", profile:"600-card", edge:"A", feed:"short", card_count:1,
+      driver:{overscan_requested:true}, dpi:600, issues:[], captured:"2026-12-28T08:00:00Z",
+      pages:[face, {...face,number:2,corners:4,reasons:{}}]};
+    page.sampleCalibration = {runs:[saved], profiles:[{id:saved.profile,dpi:600}]};
+    const render = () => {
+      run('calibrationData = sampleCalibration; calShown = "pass"; calPosition = 1; renderCalibrationReport()');
+      return words(getElementById("cal-report"));
+    };
+    assert.match(render(), /6 of 8 corners measured/);
+    assert.match(render(), /Both leading gaps are short/);
+    assert.match(render(), /9 px · Short/);
+    assert.match(render(), /244 px · Texture/);
+    saved.pages[1].reasons = {bl:"outside"};
+    surround.edges.leading = "textured";
+    assert.match(render(), /Corner count incomplete/);
+    assert.match(render(), /0 of 2 faces/);
+    assert.doesNotMatch(render(), /9 px · Texture/);
+    saved.sourceFailed = true;
+    saved.channels = [{leading:{measured:1}}];
+    assert.match(render(), /Treat the report as historical/);
+    assert.doesNotMatch(render(), /corners measured|Smallest leading gap|Duplex channels|View wider frame/);
+    return {sides:2, orientations:2, checked:draws.length};
+  } finally {
+    page.previousCalibration = previous;
+    run("({calibrationData, calShown, calPosition} = previousCalibration)");
+    page.document.createElement = create;
+    page.Image = image;
+    delete page.cornerFixture;
+    delete page.previousCalibration;
+    delete page.sampleCalibration;
+  }
+}
+
 async function verifyPaperGuides() {
   const run = expression => vm.runInContext(expression, page), $ = getElementById;
   const {backingCoverage, scanBacking, paperGuides, incomingReadings, renderInspection, renderCardReview,
@@ -2918,6 +2991,7 @@ async function verifyPaperGuides() {
   report.tiles = getElementById("grid").children.length;
   if (testFeeder && !errors.length) report.feeder = await verifyFeeder(html);
   if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.paper = await verifyPaperGuides();
+  if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.cornerViews = await verifyCalibrationCorners();
   if ((flags.includes("--grade-holds") || sample && !flags.length) && !errors.length) {
     const run = expression => vm.runInContext(expression, page), $ = getElementById;
     const {aiGradingPaused, gradeSummary, renderCardReview, renderGradeReview, renderAiPanel,

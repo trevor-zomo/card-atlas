@@ -1102,6 +1102,10 @@ kbd { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; border: 1px sol
 .cal-margins tbody th { font-weight: 500; }
 #cal-report { font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 #cal-report a { font-size: 13px; text-underline-offset: 3px; }
+.cal-corners { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.cal-corners button { display: block; min-width: 0; padding: 6px; font-size: 13px; text-align: center; cursor: zoom-in; }
+.cal-corners canvas { display: block; width: 100%; height: auto; margin-bottom: 6px; border-radius: 3px; }
+.cal-corners small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
 .cal-faces { margin: 12px 0; }
 .cal-face { border: 1px solid var(--line-strong); padding: 14px; border-radius: var(--radius-sm); }
 .cal-face .cal-head { margin: 0 0 12px; text-transform: capitalize; }

@@ -15,6 +15,10 @@ const calCurrent = r => (r.feed || "long") === calFeed() && !!r.flipped === calF
   !!r.capture_options?.detail === calOptions().detail && (r.capture_options?.double_feed || "default") === calOptions().double_feed;
 const calDirection = r => (r.feed === "short" ? "Vertical" : "Horizontal") + (r.flipped ? " · Flipped" : "");
 const calLabels = { clear: "Clear", contact: "At page start", thin: "Narrow margin", crop: "Tight crop", unknown: "Check scan" };
+const calClear = page => page.status === "clear" && page.corners === 4 && !page.pair_issue && !page.protection &&
+  (!page.reasons || Object.keys(page.reasons).length === 0);
+const calFaceLabel = page => page.pair_issue ? "Check pair" : page.protection ? "Protected" :
+  page.status === "clear" && !calClear(page) ? "Check corners" : calLabels[page.status] || "Check scan";
 const calDate = iso => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 const calProfile = id => calibrationData.profiles.find(p => p.id === id);
 const calSpeeds = { default: "Device default", fast: "Fast", slow: "Slow" };
@@ -260,10 +264,11 @@ function renderCalibration() {
     grid.append(h("div", {}, h("strong", {}, profile.dpi + " dpi"), h("small", {}, calSetting(profile))));
     for (const edge of ["A", "B"]) {
       const slot = calKey(profile.id, edge), r = latest.get(slot);
-      const clear = r?.pages.every(p => p.status === "clear");
+      const clear = r?.pages.length === 2 * calCount() && r.pages.every(calClear);
       const empty = profile.card_mode ? "Select " + edge : "Pass " + (slots.indexOf(slot) + 1);
       const label = !r ? empty : !r.usable ? "Review" :
-        clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" : "Narrow";
+        clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" :
+        r.pages.some(p => p.corners !== 4) ? "Review" : "Narrow";
       const button = h("button", { type: "button", ariaLabel: calName(profile.id) + ", edge " + edge + ", " + label,
         className: !r ? "" : clear && r.usable ? "cal-clear" : "cal-warn", onclick: () => {
           calSlot = slot;
@@ -386,6 +391,66 @@ function renderChannelMargins(box, channels) {
     ...signs.flatMap(t => [h("br"), t])));
 }
 
+const calibrationLabels = { tl: "Leading left", tr: "Leading right", bl: "Trailing left", br: "Trailing right" };
+
+function calibrationEvidence(page) {
+  return !page.pair_issue && !page.protection && Number.isInteger(page.corners) && page.reasons &&
+    typeof page.reasons === "object" && !Array.isArray(page.reasons) && ["short", "long"].includes(page.feed) &&
+    Object.keys(page.reasons).length + page.corners === 4 &&
+    Object.entries(page.reasons).every(([key, reason]) => Object.hasOwn(calibrationLabels, key) &&
+      typeof reason === "string" && reason.trim());
+}
+
+function calibrationStrip(page, side, dpi) {
+  const { edges, available_px: margins, target_px: target, target_mm: mm } = page.surround || {};
+  const px = margins?.[side];
+  if (!Number.isInteger(px) || px < 0 || mm !== 10 || ![300, 600].includes(dpi) ||
+      target !== Math.ceil(mm * dpi / 25.4)) return "unknown";
+  if (edges?.[side] === "short" && px < target) return "short";
+  return edges?.[side] === "textured" && px >= target ? "textured" : "unknown";
+}
+
+function calibrationCorners(base, page) {
+  const grid = h("div", { className: "cal-corners" });
+  const panel = h("details", { className: "more" }, h("summary", {}, "Inspect original corners"), grid);
+  let loading = false;
+  panel.ontoggle = async () => {
+    if (!panel.open || loading) return;
+    loading = true;
+    grid.replaceChildren("Loading corners…");
+    const image = new Image();
+    image.src = base + "source_" + page.number + ".png";
+    try {
+      await image.decode();
+      if (!panel.isConnected) return;
+      const { width, height, size, origins } = page.corner_views;
+      if (image.naturalWidth !== width || image.naturalHeight !== height ||
+          !Number.isInteger(size) || size <= 0 || size > 512) throw Error("Source changed");
+      const turned = { tl: "tr", tr: "br", bl: "tl", br: "bl" };
+      const known = calibrationEvidence(page);
+      grid.replaceChildren(...Object.entries(calibrationLabels).map(([key, label]) => {
+        if (!Array.isArray(origins[key]) || origins[key].length !== 2) throw Error("Corner missing");
+        const [x, y] = origins[key];
+        if (![x, y].every(Number.isInteger) || x < 0 || y < 0 || x + size > width || y + size > height)
+          throw Error("Corner outside source");
+        const canvas = h("canvas", { width: size, height: size, ariaHidden: "true" });
+        canvas.getContext("2d").drawImage(image, x, y, size, size, 0, 0, size, size);
+        const reason = known && page.reasons[page.feed === "long" ? turned[key] : key];
+        const status = !known ? "Check manually" : !reason ? "Measured" :
+          ({ leading_edge: "Feed edge excluded", no_backing: "Backing missing", outside: "Outside image",
+            unstable: "Uncertain edge", no_outline: "Outline unclear", no_fit: "Fit unclear" })[reason] || "Unmeasured";
+        const title = "Page " + page.number + " · " + label + " · " + status;
+        return h("button", { type: "button", ariaLabel: title, onclick: () => openLightbox(canvas.toDataURL(), title) },
+          canvas, label, h("small", {}, status));
+      }));
+    } catch {
+      grid.replaceChildren("Could not verify the source view. Check the original TIFF.");
+      loading = false;
+    }
+  };
+  return panel;
+}
+
 function renderCalibrationReport() {
   const box = $("cal-report"), runs = calibrationData.runs;
   const r = runs.find(run => run.id === calShown);
@@ -400,7 +465,7 @@ function renderCalibrationReport() {
   list.value = r.id;
   box.append(h("div", { className: "cal-head" }, h("h3", {}, "Saved pass"),
     h("a", { href: base + "report.json" }, "Download report")), list);
-  if (r.driver?.overscan_requested) {
+  if (!r.sourceFailed && r.driver?.overscan_requested) {
     const area = r.driver.verified_window_px;
     const confirmation = area ? "Epson confirmed " + calModes[r.driver.mode] + " and a " +
       area[2] + " × " + area[3] + " px window." : "Overscan was requested. This pass has no saved confirmation.";
@@ -413,14 +478,14 @@ function renderCalibrationReport() {
   }
   if (r.notice) box.append(h("div", { className: "notice" }, r.notice));
   for (const issue of r.issues) box.append(h("div", { className: "notice warn" }, issue));
-  if (r.driver?.verified_dpi && r.capture_options) {
+  if (!r.sourceFailed && r.driver?.verified_dpi && r.capture_options) {
     const d = r.capture_options.double_feed;
     box.append(h("p", {}, "Epson confirmed " + r.driver.verified_dpi + " dpi on both axes, " +
       r.driver.verified_color_bits + "-bit color" + (r.capture_options.detail ? ", JPEG 100" : "") +
       (d !== "default" ? " and " + calDetection[d].toLowerCase() + " double-feed sensitivity" : "") + "."));
   }
-  renderChannelMargins(box, r.channels);
-  if (r.pages.some(p => p.tight_mm && !p.fit_overhang_px)) {
+  if (!r.sourceFailed) renderChannelMargins(box, r.channels);
+  if (r.pages.some(p => p.tight_mm)) {
     const review = h("button", { type: "button", className: "ghost small", disabled: !!r.checkingEdges,
       onclick: async () => {
         if (r.checkingEdges) return;
@@ -429,9 +494,13 @@ function renderCalibrationReport() {
         review.textContent = "Checking saved pages…";
         try {
           const data = await api(base + "edges.json");
+          if (!Array.isArray(data.pages) || data.pages.length !== r.pages.length ||
+              data.pages.some((p, i) => p?.number !== r.pages[i].number)) throw Error("Check the saved pass.");
           r.pages = data.pages;
           r.channels = data.channels;
+          r.sourceFailed = false;
         } catch (error) {
+          r.sourceFailed = true;
           toast(error.message);
         } finally {
           r.checkingEdges = false;
@@ -440,6 +509,10 @@ function renderCalibrationReport() {
       } }, r.checkingEdges ? "Checking saved pages…" : "Check saved edges");
     box.append(review, h("p", { className: "hint" },
       "Look for shadows and missing pixels in the saved TIFFs. The scanner stays idle and the report stays unchanged."));
+  }
+  if (r.sourceFailed) {
+    box.append(h("div", {className:"notice warn"}, "Couldn’t verify the original pages. Treat the report as historical. Check the saved TIFFs before using any measurements."));
+    return;
   }
   if (r.card_count === 10) {
     const positions = h("select", { id: "cal-position", onchange: event => {
@@ -450,7 +523,7 @@ function renderCalibrationReport() {
     for (let n = 1; n <= r.card_count; n++) {
       const pair = r.pages.slice(2 * n - 2, 2 * n);
       const label = pair[0]?.pair_issue ? "Check pair" : pair[0]?.miscut ? "Possible miscut" :
-        pair.map(p => calLabels[p.status]).join(" / ");
+        pair.map(calFaceLabel).join(" / ");
       const match = pair[0]?.card && pair[0].card !== n ? " · Card " + pair[0].card : "";
       positions.append(h("option", { value: String(n) }, "Position " + n + match + " · " + label));
     }
@@ -462,10 +535,21 @@ function renderCalibrationReport() {
   const cut = r.pages[start]?.miscut;
   if (cut) box.append(h("div", { className: "notice warn" }, r.pages[start].review_note ||
     "Possible miscut. Ink appears beyond the paper border on both sides. Check the physical card for adjacent artwork."));
-  for (const p of r.pages.slice(start, start + 2)) {
+  const pair = r.pages.slice(start, start + 2);
+  if (pair.length === 2 && pair.every(p => p.surround)) {
+    const wide = pair.filter(p => ["leading", "trailing", "left", "right"]
+      .every(side => calibrationStrip(p, side, r.dpi) === "textured")).length;
+    const count = pair.every(calibrationEvidence) ?
+      pair[0].corners + pair[1].corners + " of 8 corners measured" : "Corner count incomplete";
+    box.append(h("p", {}, h("strong", {}, count), h("br"),
+      wide + " of 2 faces show backing texture for 10 mm on every edge.",
+      pair.every(p => calibrationStrip(p, "leading", r.dpi) === "short") &&
+        " Both leading gaps are short. Extra rows at the end can’t restore the start."));
+  }
+  for (const p of pair) {
     const face = h("div", { className: "cal-face" }, h("div", { className: "cal-head" },
       h("strong", {}, "Page " + p.number + (p.side ? " · " + p.side : "")),
-      h("span", { className: "pill " + (p.status === "clear" ? "good" : "warn") }, calLabels[p.status])));
+      h("span", { className: "pill " + (calClear(p) ? "good" : "warn") }, calFaceLabel(p))));
     if (cut && p.flagged !== undefined) {
       const src = base + "crop_" + p.number + ".jpg";
       const alt = "Full saved crop · Page " + p.number;
@@ -497,15 +581,25 @@ function renderCalibrationReport() {
         ". Straightening can add black triangles there. View as scanned to check the original pixels."));
     }
     if (p.tight_mm) {
-      const mm = v => v == null ? "—" : v.toFixed(2);
+      const mm = v => Number.isFinite(v) ? v.toFixed(2) : "—";
       const table = h("table", { className: "cal-margins", ariaLabel: "Backing in millimetres on page " + p.number });
       const body = h("tbody");
       for (const side of ["leading", "trailing", "left", "right"]) {
-        body.append(h("tr", {}, h("th", { scope: "row" }, side[0].toUpperCase() + side.slice(1)),
-          h("td", {}, mm(p.tight_mm[side])), h("td", {}, mm(p.saved_mm?.[side]))));
+        const row = h("tr", {}, h("th", { scope: "row" }, side[0].toUpperCase() + side.slice(1)),
+          h("td", {}, mm(p.tight_mm[side])), h("td", {}, mm(p.saved_mm?.[side])));
+        if (p.surround) {
+          const status = calibrationStrip(p, side, r.dpi), px = p.surround.available_px?.[side];
+          row.append(h("td", {}, status === "short" ? px + " px · Short" :
+            status === "textured" ? px + " px · Texture" : "Check"));
+        }
+        body.append(row);
       }
-      table.append(h("thead", {}, h("tr", {}, ...["Edge (mm)", "Raw", "Saved"].map(s => h("th", { scope: "col" }, s)))), body);
+      const labels = ["Edge (mm)", "Raw", "Saved"];
+      if (p.surround) labels.push("10 mm target");
+      table.append(h("thead", {}, h("tr", {}, ...labels.map(s => h("th", { scope: "col" }, s)))), body);
       face.append(table);
+      if (p.surround) face.append(h("p", { className: "hint" },
+        "The 10 mm target needs " + Math.ceil(10 * r.dpi / 25.4) + " px per edge. We use the smaller gap at the paper edge or fitted corners. Texture means the strip resembles scanner backing. This check doesn’t change the 0.5 mm grading threshold."));
     } else if (p.margins_mm) {
       const mm = value => value == null ? "—" : value.toFixed(2);
       const m = p.margins_mm;
@@ -530,13 +624,17 @@ function renderCalibrationReport() {
       face.append(skew);
     }
     if (p.corners != null) face.append(h("strong", {}, p.corners + " of 4 corners measured"));
+    if (p.corner_views) face.append(calibrationCorners(base, p));
     const pageFile = base + "page_" + String(p.number).padStart(4, "0");
     const links = h("div", { className: "cal-links" },
       h("a", { href: pageFile + ".tif" }, "Raw TIFF"));
     if (p.raw) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
       openLightbox(base + "source_" + p.number + ".png", "Page " + p.number + " · As scanned · Original angle and pixels")
     }, "View as scanned"));
-    const transfer = r.driver?.pages[p.number - 1];
+    if (p.surround) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
+      openLightbox(base + "surround_" + p.number + ".png", "Page " + p.number + " · Up to 10 mm · Original pixels")
+    }, "View wider frame"));
+    const transfer = r.driver?.pages?.[p.number - 1];
     if (transfer?.transfer === "JPEG") {
       links.append(h("a", { href: pageFile + ".jpg" }, "Scanner JPEG"));
       if ("jpeg_table_match" in transfer) face.append(h("p", { className: "hint" },
@@ -556,7 +654,9 @@ function renderCalibrationReport() {
       "Legacy gaps estimate backing across 95% of the leading edge. ") + "Front and back labels are inferred."));
   const technical = h("details", { className: "more" }, h("summary", {}, "Scan details and timing"),
     h("p", {}, r.device + " · " + r.scan_seconds + " s total · " + r.crop_margin_mm + " mm crop margin"),
-    h("p", {}, "Page dimensions · " + [...new Set(r.pages.map(p => p.pixels.join(" × ")))].join(", ") + " px"));
+    h("p", {}, "Page dimensions · " + [...new Set(r.pages.map(p =>
+      Array.isArray(p.pixels) && p.pixels.length === 2 && p.pixels.every(n => Number.isInteger(n) && n > 0)
+        ? p.pixels.join(" × ") + " px" : "Unavailable"))].join(", ")));
   if (r.driver) {
     if (r.driver.backend === "epsonds-card-v1") {
       const area = r.driver.verified_window_px;
@@ -564,8 +664,10 @@ function renderCalibrationReport() {
         " · Speed request · " + calSpeeds[r.driver.speed || "default"] +
         (area ? " · Confirmed origin · " + area[0] + " px across, " + area[1] + " px down" : "")));
     }
-    for (const [index, p] of r.driver.pages.entries()) technical.append(h("p", {},
-      "Page " + (index + 1) + " · " + p.first_bytes_ms + " ms to first data · " + p.received_ms + " ms to receive"));
+    if (Array.isArray(r.driver.pages)) r.driver.pages.forEach((p, index) => {
+      if (Number.isFinite(p?.first_bytes_ms) && Number.isFinite(p.received_ms)) technical.append(h("p", {},
+        "Page " + (index + 1) + " · " + p.first_bytes_ms + " ms to first data · " + p.received_ms + " ms to receive"));
+    });
     technical.append(h("p", { className: "hint" }, "These times measure driver calls on the computer. The scanner’s physical trigger time is unknown."));
   }
   box.append(technical);

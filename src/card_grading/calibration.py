@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import io
 import json
+import math
 import re
 import time
 import uuid
@@ -35,6 +36,7 @@ CARD_MODES = {f"{dpi}-{mode}": mode for dpi in (300, 600) for mode in card_drive
 CARD_SPEEDS = {f"{key}-{speed}": speed for key in CARD_MODES for speed in card_driver.SPEEDS}
 CARD_MODES.update({key: CARD_MODES[key.rsplit("-", 1)[0]] for key in CARD_SPEEDS})
 PROFILES.update({key: (int(key.split("-")[0]), capture.DEFAULT_SCAN_AREA_MM) for key in CARD_MODES})
+SURROUND_MM = 10  # Source diagnostics only. The crop and grading criteria are independent.
 EDGES = ("A", "B")
 FEEDS = ("long", "short")
 ID = re.compile("[0-9a-f]{32}")
@@ -121,6 +123,82 @@ def _margins(edges, key="tight_mm"):
     return {name: reading[key] if reading else None for name, reading in edges.items()}
 
 
+def _textured_strip(band: np.ndarray, backing: np.ndarray, target: int, dpi: int) -> bool:
+    """Require a continuous backing strip. A thin edge shadow may use only surplus space."""
+    if not band.size or len(band) < target:
+        return False
+    # The first contrast outlier ends the clean strip. Never count through an
+    # interruption, even if the rest looks like the feeder. Check the entire
+    # band for flat or repeated fill, including the part nearest the card.
+    _, y, _, h = cv2.boundingRect(rgb.outside_mask(band, backing, capture.BACKING_MIN_CONTRAST))
+    return not (h and y < target) and _strip_texture(band, dpi)
+
+
+def _strip_texture(band: np.ndarray, dpi: int) -> bool:
+    """Check original pixels for saturation, flat patches and repeated rows."""
+    if (not band.size or band.max() >= 250 or band.min() <= 8
+            or not card_driver.textured_rows(Image.fromarray(band))):
+        return False
+    block = max(1, round(0.5 * dpi / 25.4))
+    if min(band.shape[:2]) < block:
+        return False
+    gray = cv2.cvtColor(band, cv2.COLOR_RGB2GRAY)
+    span = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((block, block), np.uint8), anchor=(0, 0))
+    return cv2.minMaxLoc(span[:len(band) - block + 1, :band.shape[1] - block + 1])[0] >= 4
+
+
+def _view_box(pixels, corners, dpi, *, surround=False):
+    x, y, width, height = cv2.boundingRect(corners)
+    margin = math.ceil(SURROUND_MM * dpi / 25.4) if surround else round(2 * dpi / 25.4)
+    return (max(0, x - margin), max(0, y - margin), min(pixels.shape[1], x + width + margin),
+            min(pixels.shape[0], y + height + margin))
+
+
+def _corner_views(pixels, corners, dpi):
+    """Locate 12 mm squares in the unrotated source view, clamping at the last real pixel."""
+    left, top, right, bottom = _view_box(pixels, corners, dpi)
+    width, height = right - left, bottom - top
+    size = min(round(12 * dpi / 25.4), width, height)
+    origins = {}
+    for key, (x, y) in zip(("tl", "tr", "br", "bl"), corners, strict=True):
+        origins[key] = [max(0, min(width - size, round(float(x)) - left - size // 2)),
+                        max(0, min(height - size, round(float(y)) - top - size // 2))]
+    return {"width": width, "height": height, "size": size, "origins": origins}
+
+
+def _surround(pixels, corners, dpi, backing, edges):
+    """Inspect native strips outside the tilted tips. Texture alone cannot establish provenance.
+
+    A fitted rectangle can reach outside the page. A worn tip can also be
+    closer than the fit. Use the smaller clearance and require whole pixels.
+    """
+    height, width = pixels.shape[:2]
+    target = math.ceil(SURROUND_MM * dpi / 25.4)
+    left, top = np.floor(corners.min(axis=0)).astype(int)
+    right, bottom = np.ceil(corners.max(axis=0)).astype(int)
+    across = pixels.swapaxes(0, 1)
+    distances, checks = {}, {}
+    for edge, view, limit, start, stop in (
+        ("leading", pixels, top, left, right), ("trailing", pixels[::-1], height - 1 - bottom, left, right),
+        ("left", across, left, top, bottom), ("right", across[::-1], width - 1 - right, top, bottom),
+    ):
+        reading = edges.get(edge)
+        if not reading:
+            distances[edge], checks[edge] = None, "unknown"
+            continue
+        gap = max(0, min(int(limit), reading["tight_px"]))
+        distances[edge] = gap
+        if gap < target:
+            checks[edge] = "short"
+            continue
+        # A geometrically large gap can contain painted borders, padding,
+        # repeated lines or the start of a second sheet. Keep it unverified.
+        begin = max(0, gap - target - math.ceil(dpi / 25.4))
+        band = view[begin:gap, max(0, start):stop + 1]
+        checks[edge] = "textured" if _textured_strip(band, backing, target, dpi) else "unknown"
+    return {"target_mm": SURROUND_MM, "target_px": target, "available_px": distances, "edges": checks}
+
+
 def _contact_detail(page):
     if page.get("shadows", {}).get("leading"):
         return "A dark band reaches the first row and may be a shadow. Check both corners on the incoming page."
@@ -198,6 +276,8 @@ def _page(source: Path, number: int, dpi: int) -> tuple[dict, float | None]:
             return result | {"detail": "Could not distinguish the leading border from the backing."}, None
         end = "left" if gap["left_mm"] <= gap["right_mm"] else "right"
         result.update(raw=gap, end=end, margins_mm=_margins(incoming, "mm"), tight_mm=_margins(incoming))
+        result["surround"] = _surround(head[:stop], corners, dpi, backing, incoming)
+        result["corner_views"] = _corner_views(head[:stop], corners, dpi)
         result.update(feeder_diagnostics.inspect(head[:stop], corners, dpi, result["tight_mm"]))
         # Keep the incoming page axes and origin. The JPEG crop rotates the card,
         # discards the origin and can add a compression halo of its own.
@@ -407,50 +487,136 @@ def artifact(library: Path, session: str, run: str, name: str) -> Path | None:
     if name != "report.json":
         number = int(next(group for group in matched.groups() if group))
         try:
-            data = json.loads(report.read_text())
+            data = scanner_evidence.read_object(report)
             if not any(page["number"] == number for page in data["pages"]):
                 return None
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError, capture.CaptureError):
             return None
     return path
 
 
-def _source_pixels(library: Path, session: str, run: str, number: int) -> tuple[np.ndarray, np.ndarray, int] | None:
-    """Reopen only a completed calibration page and exclude the white filler."""
+def _source_pixels(page: Image.Image, *, review: dict | None = None) -> tuple[np.ndarray, np.ndarray, int] | None:
+    """Exclude white filler and check any historical margins in the original feed axes."""
+    dpi = round(scans.stated_dpi(page) or 0)
+    if dpi not in (300, 600) or page.width > 9 * dpi or page.mode != "RGB":
+        return None
+    analysis = _head(page, dpi)
+    found = analysis.backing
+    if (found is None or found.padding_rows[0] or found.colour.min() < capture.FEEDER_BACKING_MIN
+            or len(analysis.feeder_rectangles) != 1):
+        return None
+    stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
+    corners = scans.ordered_corners(analysis.feeder_rectangles[0])
+    pixels = analysis.pixels[:stop]
+    if review is not None:
+        gaps = review["tight_mm"]
+        # A shorter scan can be padded back to its old dimensions. Check the last real
+        # row as in _page. Never supply a gap that the original report left unknown.
+        complete = stop == page.height or stop < len(analysis.pixels)
+        incoming = _edges(pixels, found.colour, dpi, corners, complete=complete)
+        current = _margins(incoming, "tight_px")
+        for edge, mm in gaps.items():
+            if mm is None:
+                continue
+            # Old reports can round millimetres differently. Compare the observed row or column.
+            if (type(mm) not in (int, float) or mm < 0 or current.get(edge) != round(mm * dpi / 25.4)
+                    or (mm == 0) != (current[edge] == 0)):
+                return None
+        observed = {edge: reading for edge, reading in incoming.items() if gaps.get(edge) is not None}
+        review["surround"] = _surround(pixels, corners, dpi, found.colour, observed)
+        review["corner_views"] = _corner_views(pixels, corners, dpi)
+    return pixels, corners, dpi
+
+
+def _receipts(report: dict, session: str, run: str, *, preview: bool = False) -> list[dict] | None:
+    """The image preview and the diagnostics must refer to the same ordered pass."""
+    pages = report.get("pages")
+    if not isinstance(pages, list) or any(
+            not isinstance(p, dict) or type(p.get("number")) is not int or p["number"] != i
+            for i, p in enumerate(pages, 1)):
+        return None
+    # Older image-only manifests identify the TIFFs without asserting a complete pass.
+    if preview and set(report) == {"pages"} and all(set(p) == {"number"} for p in pages):
+        return [{} for _ in pages]
+    count = len(pages)
+    cards = report.get("card_count", count // 2)
+    driver = report.get("driver", {})
+    if (report.get("session") != session or report.get("id") != run or count not in (2, 20)
+            or type(cards) is not int or cards * 2 != count or not isinstance(driver, dict)
+            or type(report.get("dpi")) is not int or report["dpi"] not in (300, 600)):
+        return None
+    receipts = driver.get("pages", [{} for _ in pages])
+    if (not isinstance(receipts, list) or len(receipts) != count or any(
+            not isinstance(p, dict) or type(p.get("page", i)) is not int or p.get("page", i) != i
+            for i, p in enumerate(receipts, 1))):
+        return None
+    return receipts
+
+
+def source_view(library: Path, session: str, run: str, number: int, *, surround: bool = False) -> bytes | None:
+    """Keep up to 2 mm or 10 mm around the tilted card without rotation, interpolation or fill."""
     path = artifact(library, session, run, f"page_{number:04d}.tif")
     if not path:
         return None
     try:
+        manifest = path.parent / "report.json"
+        before = scanner_evidence.file_stamp(path), scanner_evidence.file_stamp(manifest)
+        report = scanner_evidence.read_object(manifest)
+        receipts = _receipts(report, session, run, preview=True)
+        if receipts is None or not all(before):
+            return None
+        face = report["pages"][number - 1]
+        receipt = receipts[number - 1]
+        gaps = face.get("tight_mm", {})
+        if not isinstance(gaps, dict):
+            return None
         with Image.open(path, formats=["TIFF"]) as page:
-            dpi = round(scans.stated_dpi(page) or 0)
-            if dpi not in (300, 600) or page.width > 9 * dpi or page.mode != "RGB":
+            if not _matches_face(path, page, face, receipt):
                 return None
-            analysis = _head(page, dpi)
-            found = analysis.backing
-            if (found is None or found.padding_rows[0] or found.colour.min() < capture.FEEDER_BACKING_MIN
-                    or len(analysis.feeder_rectangles) != 1):
-                return None
-            stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
-            corners = scans.ordered_corners(analysis.feeder_rectangles[0])
-            return analysis.pixels[:stop], corners, dpi
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return None
-
-
-def source_view(library: Path, session: str, run: str, number: int) -> bytes | None:
-    """Keep up to 2 mm around the tilted card without rotation, interpolation or fill."""
-    source = _source_pixels(library, session, run, number)
-    if source is None:
+            source = _source_pixels(page, review=face if gaps else None)
+        if (not source or report.get("dpi", source[2]) != source[2]
+                or before != (scanner_evidence.file_stamp(path), scanner_evidence.file_stamp(manifest))):
+            return None
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError,
+            Image.DecompressionBombError, capture.CaptureError):
         return None
     pixels, corners, dpi = source
-    x, y, width, height = cv2.boundingRect(corners)
-    margin = round(2 * dpi / 25.4)
-    left, top = max(0, x - margin), max(0, y - margin)
-    # Array slicing stops at the last available sensor row and column.
-    view = Image.fromarray(pixels[top:y + height + margin, left:x + width + margin])
+    left, top, right, bottom = _view_box(pixels, corners, dpi, surround=surround)
+    view = Image.fromarray(pixels[top:bottom, left:right])
     buf = io.BytesIO()
     view.save(buf, "PNG", dpi=(dpi, dpi), compress_level=1)
     return buf.getvalue()
+
+
+def _matches_face(path: Path, page: Image.Image, face: dict, receipt: dict) -> bool:
+    """Use the retained height. The paper marker and full JPEG can each have another height."""
+    if "tiff_sha256" in receipt and not scanner_evidence.matches(path, receipt["tiff_sha256"]):
+        return False
+    return (page.n_frames == 1 and face.get("pixels", list(page.size)) == list(page.size)
+            and receipt.get("page", face["number"]) == face["number"]
+            and receipt.get("width", page.width) == page.width
+            and receipt.get("received_lines", page.height) == page.height)
+
+
+def _review_page(path: Path, face: dict, receipt: dict, dpi: int) -> bool:
+    """Check the complete TIFF against the saved pass before combining old and new readings."""
+    with Image.open(path, formats=["TIFF"]) as page:
+        if not _matches_face(path, page, face, receipt) or round(scans.stated_dpi(page) or 0) != dpi:
+            return False
+        gaps = face.get("tight_mm", {})
+        if not isinstance(gaps, dict):
+            return False
+        if not gaps:
+            face.pop("surround", None)
+            face.pop("corner_views", None)
+            return True
+        source = _source_pixels(page, review=face)
+        if source is None or source[2] != dpi:
+            return False
+        face.update(feeder_diagnostics.inspect(*source, gaps))
+        if face.get("status") == "contact":
+            face["detail"] = _contact_detail(face)
+        return True
 
 
 def review_edges(library: Path, session: str, run: str) -> dict | None:
@@ -459,26 +625,23 @@ def review_edges(library: Path, session: str, run: str) -> dict | None:
     if not path:
         return None
     try:
-        report = json.loads(path.read_text())
-        pages = report["pages"]
-        if (report["session"] != session or report["id"] != run or len(pages) not in (2, 20)
-                or any(type(p["number"]) is not int for p in pages)
-                or [p["number"] for p in pages] != list(range(1, len(pages) + 1))):
-            return None
-        for p in pages:
-            if not p.get("tight_mm"):
-                continue
-            if not isinstance(p["tight_mm"], dict):
-                return None
-            source = _source_pixels(library, session, run, p["number"])
-            if source is None or source[2] != report["dpi"]:
-                return None
-            p.update(feeder_diagnostics.inspect(*source, p["tight_mm"]))
-            if p.get("status") == "contact":
-                p["detail"] = _contact_detail(p)
+        stamps = {path: scanner_evidence.file_stamp(path)}
+        report = scanner_evidence.read_object(path)
+        receipts = _receipts(report, session, run)
         target = report.get("crop_margin_mm", capture.EXTRACT_SURROUND_MM)
+        if receipts is None or type(target) not in (int, float) or target <= 0:
+            return None
+        pages = report["pages"]
+        for face, receipt in zip(pages, receipts, strict=True):
+            source = path.parent / f"page_{face['number']:04d}.tif"
+            stamps[source] = scanner_evidence.file_stamp(source)
+            if not stamps[source] or not _review_page(source, face, receipt, report["dpi"]):
+                return None
+        if any(not stamp or scanner_evidence.file_stamp(file) != stamp for file, stamp in stamps.items()):
+            return None
         return {"pages": pages, "channels": feeder_diagnostics.channels(pages, target)}
-    except (OSError, KeyError, ValueError, TypeError):
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, IndexError, OverflowError, capture.CaptureError,
+            Image.DecompressionBombError):
         return None
 
 

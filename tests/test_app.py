@@ -995,6 +995,13 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
             assert 1050 < view.width < 1296 and 750 < view.height < 1181
     assert call(base + "source_3.png")[0] == 404
     assert call(base + "source_01.png")[0] == 404
+    with urllib.request.urlopen(base + "surround_1.png") as response:
+        assert response.headers["Content-Type"] == "image/png"
+        assert response.headers["Cache-Control"] == "private, no-store"
+        with Image.open(io.BytesIO(response.read())) as wide:
+            assert view.width < wide.width <= 1296 and view.height < wide.height <= 1181
+    assert call(base + "surround_3.png")[0] == 404
+    assert call(base + "surround_01.png")[0] == 404
     status, review = call(base + "edges.json")
     assert status == 200 and review["channels"] == report["channels"]
     assert call(base + "report.json")[1] == report
@@ -1007,6 +1014,7 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     tiff.unlink()
     tiff.symlink_to(sample.with_name("page_0002.tif"))
     assert call(base + "source_1.png")[0] == 404
+    assert call(base + "surround_1.png")[0] == 404
     assert call(base + "edges.json")[0] == 404
 
 

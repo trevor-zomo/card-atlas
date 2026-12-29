@@ -197,8 +197,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                     raise ApiError("Could not verify the original calibration pages", HTTPStatus.NOT_FOUND)
                 self._json(review)
                 return
-            if view := re.fullmatch(r"source_([1-9]|1\d|20)\.png", name):
-                image = calibration.source_view(app.library, session, run, int(view[1]))
+            if view := re.fullmatch(r"(source|surround)_([1-9]|1\d|20)\.png", name):
+                image = calibration.source_view(app.library, session, run, int(view[2]), surround=view[1] == "surround")
                 if image is None:
                     raise ApiError("No such source view", HTTPStatus.NOT_FOUND)
                 self._send(image, "image/png", headers={"Cache-Control": "private, no-store"})
