@@ -252,12 +252,12 @@ struct MeasurementRunView: View {
                     Text(card?.rescanTitle ?? CardLogic.nice(change.player)).font(.item.weight(.semibold))
                     Text("\(change.cardID) · \(change.state.title)").font(.fine).foregroundStyle(AppColors.muted)
                     Text(change.limits).font(.item.weight(.semibold)).foregroundStyle(AppColors.accent)
-                    if !result.reason.isEmpty { Text(result.reason).font(.note) }
+                    if !result.reason.isEmpty { Text(FeederReview.displayAdvice(result.reason)).font(.note) }
                     Text(result.facts).font(.fine).foregroundStyle(AppColors.muted)
                     if !result.more.isEmpty {
                         DisclosureGroup(result.label) {
                             ForEach(result.more.indices, id: \.self) { index in
-                                Text(result.more[index]).font(.note)
+                                Text(FeederReview.displayAdvice(result.more[index])).font(.note)
                             }
                         }.font(.note)
                     }

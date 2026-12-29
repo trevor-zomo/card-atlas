@@ -130,7 +130,7 @@ struct CleanupView: View {
                     RepairFaceView(scan: scan, side: side, height: 255, showReadAs: true)
                 }
             }
-            Text(step.reason).font(.reading).fixedSize(horizontal: false, vertical: true)
+            Text(FeederReview.displayAdvice(step.reason)).font(.reading).fixedSize(horizontal: false, vertical: true)
             if step.kind == .pair {
                 Text("Compare both sides with the physical card.")
                     .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)

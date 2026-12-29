@@ -123,7 +123,8 @@ struct InboxCardView: View {
         } else if let warning = detail?.warning, !warning.isEmpty {
             Text(warning).font(.reading.weight(.medium))
         } else {
-            Text(quick != nil ? "The printed name and number match the local checklist." : item.reason).font(.reading)
+            Text(quick != nil ? "The printed name and number match the local checklist." : FeederReview.displayAdvice(item.reason))
+                .font(.reading)
         }
         if item.kind == "pair" {
             Text("Check that both sides belong to this physical card before confirming.")
@@ -136,7 +137,7 @@ struct InboxCardView: View {
 
     @ViewBuilder private var comparison: some View {
         Text(item.title).font(.title2.bold())
-        Text(match?.reason ?? item.reason).font(.reading)
+        Text(FeederReview.displayAdvice(match?.reason ?? item.reason)).font(.reading)
         let available = choices
         if available.count > 1 {
             Picker("Earlier copy", selection: Binding(get: { original?.id ?? "" }, set: { chosen = $0 })) {

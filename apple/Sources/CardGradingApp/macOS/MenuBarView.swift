@@ -95,9 +95,9 @@ struct MenuBarView: View {
 
             HStack(spacing: 8) {
                 Button {
-                    Task { await store.startScan() }
+                    confirmFeederFromMenu(store)
                 } label: {
-                    Label("Scan feeder", systemImage: "scanner")
+                    Label("Review scan…", systemImage: "scanner")
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.primary)

@@ -98,7 +98,7 @@ struct GradingRow: View {
                     Text(GradeDecision.title(item.group) + (item.queued ? " · Queued" : ""))
                         .font(.note.bold()).foregroundStyle(AppColors.accent)
                     if item.group != "ready" {
-                        Text(reason).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
+                        Text(FeederReview.displayAdvice(reason)).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
                     }
                     if let card, card.editVersion == item.editVersion,
                        !["hold", "rescan", "recorded"].contains(item.group),
@@ -140,7 +140,7 @@ struct GradingDecisionView: View {
             Text(CardLogic.displayTitle(card)).font(.title2.bold())
             Text(CardLogic.displaySubtitle(card) + " · " + card.physicalLocation)
                 .font(.note).foregroundStyle(AppColors.muted)
-            NoticeBanner(text: item.reason, tone: .accent)
+            NoticeBanner(text: FeederReview.displayAdvice(item.reason), tone: .accent)
             GradeFacts([("Your grade", card.ownGrade.isEmpty ? "—" : card.ownGrade),
                         ("AI estimate", card.gradeReview?.prediction.map(String.init) ?? "—"),
                         ("Scan limit", card.gradeReview?.ceiling.map(String.init) ?? "—"),

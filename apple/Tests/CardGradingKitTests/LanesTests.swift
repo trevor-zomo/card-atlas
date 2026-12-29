@@ -540,6 +540,320 @@ struct LanesTests {
         try await test(store)
     }
 
+    @MainActor
+    private func prepareFeeder(_ store: AppStore) async throws {
+        store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: nil, queue: nil).utf8))
+        store.connectionStatus = .online
+        store.scanBatch = "box03"
+        LaneServer.handler = { method, path, _ in
+            switch (method, path) {
+            case ("GET", "/api/scanners"):
+                return (200, """
+                {"installed":true,"scanners":[
+                  {"device":"epsonds:net:pretend","label":"Epson","preferred":true},
+                  {"device":"epsonds:libusb:001:002","label":"USB","preferred":false},
+                  {"device":"other:flatbed","label":"Other","preferred":false}]}
+                """)
+            case ("GET", "/api/ping"):
+                return (200, """
+                {"ff680w_pilot":true,"guided_rescans":true,"targeted_rescans":true,
+                 "protected_cards":true,"library":"/data/my_cards"}
+                """)
+            case ("POST", "/api/scan"), ("POST", "/api/scan/ff680w"), ("POST", "/api/import"),
+                 ("POST", "/api/failed_scans/retry"), ("POST", "/api/upload"):
+                return (200, job(42, "Test", lane: "scan", kind: "scan", state: "done"))
+            case ("POST", "/api/rescans/session"): return (200, "{}")
+            default: return (404, "{}")
+            }
+        }
+        await store.loadScanners(notify: false)
+    }
+
+    @Test("A feeder review is required, bound to the displayed pass and consumed even on failure")
+    @MainActor func feederConfirmation() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            await store.startScan()
+            await store.startCloserLookScan()
+            let abandoned = try #require(store.reviewFeeder())
+            for word in ["flat", "inexpensive", "undamaged", "loose", "plain", "uncoated", "paper", "loaded",
+                         "valuable", "protected", "sleeves", "top loaders", "slabs"] {
+                #expect(abandoned.message.contains(word))
+            }
+            store.scanFlip.toggle()
+            await store.startScan(confirmed: abandoned)
+            store.scanFlip.toggle()
+            await store.startScan(confirmed: abandoned)
+            let wrongAction = try #require(store.reviewFeeder())
+            await store.startCloserLookScan(confirmed: wrongAction)
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+
+            LaneServer.handler = { _, _, _ in (503, #"{"error":"No response"}"#) }
+            let pass = try #require(store.reviewFeeder())
+            await store.startScan(confirmed: pass)
+            await store.startScan(confirmed: pass)
+            #expect(LaneServer.requests(to: "/api/scan").count == 1)
+            let closer = try #require(store.reviewFeeder(.closerLook))
+            await store.startCloserLookScan(confirmed: closer)
+            let posts = LaneServer.requests(to: "/api/scan")
+            #expect(posts.count == 2 && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            let ids = posts.compactMap { ($0["request_id"] as? String).flatMap(UUID.init(uuidString:)) }
+            #expect(Set(ids).count == 2)
+            for post in posts {
+                #expect(post["loose_confirmed"] as? Bool == true && post["check_before_add"] as? Bool == true)
+                #expect(post["pilot_cards"] == nil && post["device"] == nil)
+            }
+            #expect(posts.first?["resolution"] as? Int == 300 && posts.first?["second_look"] as? Bool == false)
+            #expect(posts.last?["resolution"] as? Int == 600 && posts.last?["second_look"] as? Bool == true)
+            #expect(store.scanResolution == 300 && !store.scanSecondLook)
+        }
+    }
+
+    @Test("The pilot requires a discovered device and separate confirmations, including two passes of ten")
+    @MainActor func feederPilot() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            store.feederProfile = .ff680w
+            store.scanSingleSided = true
+            store.scanFullArea = true
+            store.scanFlip = true
+            #expect(store.ff680wPilotAvailable && store.pilotScanners.count == 2)
+            #expect(store.nextScanResolution == 600 && store.canTakeCardsIn)
+            for device in ["", "other:flatbed", "epsonds:net:missing", "epsonds:libusb:"] {
+                store.pilotDevice = device
+                #expect(!store.canScan && store.reviewFeeder() == nil)
+            }
+            store.pilotDevice = "epsonds:net:pretend"
+            for count in [-1, 0, 2, 6, 9, 11, 20] {
+                store.pilotCards = count
+                #expect(!store.canScan)
+            }
+            let counts = [1, 3, 4, 5, 10, 10]
+            for count in counts {
+                store.pilotCards = count
+                let pass = try #require(store.reviewFeeder())
+                #expect(pass.message.contains("Exactly \(Activity.cards(count))"))
+                await store.startScan(confirmed: pass)
+                await store.startScan(confirmed: pass)
+            }
+            let posts = LaneServer.requests(to: "/api/scan/ff680w")
+            #expect(posts.compactMap { $0["pilot_cards"] as? Int } == counts)
+            #expect(Set(posts.compactMap { ($0["request_id"] as? String).flatMap(UUID.init(uuidString:)) }).count == counts.count)
+            for post in posts {
+                #expect(post["device"] as? String == "epsonds:net:pretend" && post["batch"] as? String == "box03")
+                #expect(post["resolution"] as? Int == 600 && post["flip"] as? Bool == true)
+                #expect(post["full_area"] as? Bool == false && post["single_sided"] as? Bool == false)
+                #expect(post["loose_confirmed"] as? Bool == true && post["check_before_add"] as? Bool == true)
+            }
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(store.scanSingleSided && store.scanFullArea && store.scanResolution == 300)
+        }
+    }
+
+    @Test("Both untargeted Second look actions confirm exactly one card in the pilot")
+    @MainActor func feederUntargetedSecondLook() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            store.feederProfile = .ff680w
+            store.pilotDevice = "epsonds:net:pretend"
+            store.pilotCards = 10
+            let closer = try #require(store.reviewFeeder(.closerLook))
+            #expect(closer.message.contains("Exactly 1 card is loaded"))
+            await store.startCloserLookScan(confirmed: closer)
+            store.scanSecondLook = true
+            let stack = try #require(store.reviewFeeder())
+            #expect(stack.message.contains("Exactly 1 card is loaded"))
+            await store.startScan(confirmed: stack)
+            let api = try #require(store.client)
+            do {
+                _ = try await api.startScan(batch: "box03", resolution: 600, device: store.pilotDevice,
+                    fullArea: false, flip: false, singleSided: false, secondLook: true,
+                    requestID: UUID(), pilotCards: 3)
+                Issue.record("A multi-card Second look reached the pilot endpoint")
+            } catch APIError.httpError(412, _) {}
+            let posts = LaneServer.requests(to: "/api/scan/ff680w")
+            #expect(posts.count == 2)
+            #expect(posts.allSatisfy { $0["pilot_cards"] as? Int == 1 && $0["second_look"] as? Bool == true })
+            #expect(store.pilotCards == 10)
+        }
+    }
+
+    @Test("The client rejects unconfirmed or malformed requests before either feeder endpoint")
+    @MainActor func feederWireValidation() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let api = try #require(store.client)
+            func send(_ device: String?, _ count: Int?, confirmed: Bool = true) async throws {
+                _ = try await api.startScan(batch: "box03", resolution: 300, device: device,
+                    fullArea: true, flip: true, singleSided: true, secondLook: false,
+                    requestID: confirmed ? UUID() : nil, pilotCards: count)
+            }
+            let valid = "epsonds:libusb:001:002"
+            for count in [nil, 1] {
+                do {
+                    try await send(valid, count, confirmed: false)
+                    Issue.record("A scan was submitted without a confirmed pass")
+                } catch APIError.httpError(412, _) {}
+            }
+            for device in [nil, "", "epsonds:net:", "epsonds:usb:1", "epsonds:net:a b", "epsonds:libusb:1\n"] {
+                do {
+                    try await send(device, 1)
+                    Issue.record("A pilot request used an invalid or automatic device")
+                } catch APIError.httpError(412, _) {}
+            }
+            do {
+                try await send(valid, 20)
+                Issue.record("A 20-card pass was submitted")
+            } catch APIError.httpError(412, _) {}
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            try await send(valid, 3)
+            let body = try #require(LaneServer.requests(to: "/api/scan/ff680w").first)
+            #expect(body["resolution"] as? Int == 600 && body["pilot_cards"] as? Int == 3)
+            #expect(body["single_sided"] as? Bool == false && body["full_area"] as? Bool == false)
+        }
+    }
+
+    @Test("A stale capability, changed pass, lost device or missing pilot endpoint never falls back")
+    @MainActor func feederPilotRefusal() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            store.feederProfile = .ff680w
+            store.pilotDevice = "epsonds:libusb:001:002"
+            let first = try #require(store.reviewFeeder())
+            var ping = LaneServer.delayNext("/api/ping").makeAsyncIterator()
+            let sending = Task { await store.startScan(confirmed: first) }
+            let answer = try #require(await ping.next())
+            #expect(store.isSubmittingFeeder && !store.canScan && !store.canTakeCardsIn)
+            store.pilotCards = 5
+            answer(200, #"{"ff680w_pilot":true}"#)
+            await sending.value
+            #expect(!store.isSubmittingFeeder)
+            for value in ["{}", #"{"ff680w_pilot":false}"#, #"{"ff680w_pilot":"true"}"#, #"{"ff680w_pilot":1}"#] {
+                LaneServer.handler = { _, _, _ in (200, value) }
+                let review = try #require(store.reviewFeeder())
+                await store.startScan(confirmed: review)
+            }
+            #expect(LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            LaneServer.handler = { _, path, _ in path == "/api/ping" ? (200, #"{"ff680w_pilot":true}"#) : (404, "{}") }
+            let failed = try #require(store.reviewFeeder())
+            await store.startScan(confirmed: failed)
+            await store.startScan(confirmed: failed)
+            #expect(LaneServer.requests(to: "/api/scan/ff680w").count == 1)
+            await store.loadScanners(notify: false)
+            #expect(store.feederProfile == .ff680w && !store.canScan && store.pilotDevice.isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+        }
+    }
+
+    @Test("Prepared and guided passes use one card, both sides and the exact current target")
+    @MainActor func feederDirectedPass() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            store.feederProfile = .ff680w
+            store.pilotDevice = "epsonds:libusb:001:002"
+            store.pilotCards = 10
+            store.scanSingleSided = true
+            var card = try #require(store.state.cards.first)
+            card.scannedAt = "first-copy"
+            card.cardCode = "1975_310"
+            store.state.cards[0] = card
+            store.prepareRescan(for: card)
+            let prepared = try #require(store.reviewFeeder())
+            #expect(prepared.message.contains("Exactly 1 card is loaded"))
+            #expect(!store.canReviewFeeder(.closerLook))
+            await store.startScan(confirmed: prepared)
+            #expect(store.preparedTarget == nil && store.scanSingleSided && store.pilotCards == 10)
+            store.scanBatch = "box04"
+            let session = """
+            {"step":"once","version":"v1","total":1,"done":0,"accepted":0,"aside":0,"skipped":0,"retries":0,
+             "outcomes":[],"current":{"card_id":"box03-0001","phase":"ready","reason":"Corner","message":"Both sides",
+             "old_front":"2","old_back":"","locations":[]}}
+            """
+            store.state.rescanSession = try JSONDecoder().decode(RescanSession.self, from: Data(session.utf8))
+            let target = RescanTarget(card, library: store.state.library, step: "once")
+            let guided = try #require(store.reviewFeeder(.guided(target)))
+            try await store.scanSessionCard(card, step: "once", confirmed: guided)
+            #expect(store.scanBatch == "box04" && store.scanSingleSided && !store.scanSecondLook)
+            let stale = try #require(store.reviewFeeder(.guided(target)))
+            store.state.rescanSession = nil
+            do {
+                try await store.scanSessionCard(card, step: "once", confirmed: stale)
+                Issue.record("An expired guided pass was submitted")
+            } catch APIError.httpError(409, _) {}
+            let posts = LaneServer.requests(to: "/api/scan/ff680w")
+            #expect(posts.count == 2 && LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(posts.first?["rescan_step"] == nil && posts.last?["rescan_step"] as? String == "once")
+            for post in posts {
+                #expect(post["pilot_cards"] as? Int == 1 && post["device"] as? String == store.pilotDevice)
+                #expect(post["second_look"] as? Bool == true && post["single_sided"] as? Bool == false)
+                #expect(post["rescan_target"] as? String == card.cardId && post["batch"] as? String == card.batch)
+                #expect(post["rescan_stamp"] as? String == card.scannedAt && post["rescan_code"] as? String == card.cardCode)
+            }
+        }
+    }
+
+    @Test("Known protected, valuable and replaced originals cannot be fed, even after opening a review")
+    @MainActor func feederExcludedOriginals() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let original = try #require(store.state.cards.first)
+            store.prepareRescan(for: original)
+            let pass = try #require(store.reviewFeeder())
+            store.state.cards[0].protection = "manual"
+            #expect(!store.canScan && store.reviewFeeder() == nil)
+            await store.startScan(confirmed: pass)
+            store.state.cards[0] = original
+            store.state.cards[0].priceUngraded = "25.00"
+            #expect(!store.canScan)
+            store.state.cards[0] = original
+            store.state.cards[0].gradingStatus = "returned"
+            #expect(!store.canScan)
+            store.state.cards[0] = original
+            store.state.cards[0].scannedAt = "different-copy"
+            #expect(!store.canScan)
+            store.scanSecondLook = false
+            store.state.cards[0].closerLook = "Corner"
+            store.state.cards[0].setAside = "Worth grading"
+            #expect(!store.canReviewFeeder(.closerLook))
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+        }
+    }
+
+    @Test("Protected folders stay checked across failure and second looks. Imports, uploads and retries never feed")
+    @MainActor func feederIndependentIntake() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let pass = try #require(store.reviewFeeder())
+            store.protectedFolder = true
+            #expect(store.canImportFolder && !store.canScan)
+            await store.startScan(confirmed: pass)
+            var held = LaneServer.delayNext("/api/import").makeAsyncIterator()
+            let failed = Task { await store.startImportFolder("/server/folder") }
+            let reply = try #require(await held.next())
+            reply(422, #"{"error":"Missing page"}"#)
+            await failed.value
+            #expect(store.protectedFolder && store.canImportFolder)
+            store.scanSecondLook = true
+            #expect(!store.canImportFolder && !store.canScan)
+            await store.startImportFolder()
+            #expect(LaneServer.requests(to: "/api/import").count == 1)
+            store.scanSecondLook = false
+            await store.startImportFolder()
+            let imports = LaneServer.requests(to: "/api/import")
+            #expect(store.protectedFolder && imports.count == 2)
+            #expect(imports.allSatisfy { $0["protected"] as? Bool == true && $0["second_look"] as? Bool == false })
+            let api = try #require(store.client)
+            _ = try await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))], uploadId: "photo")
+            await store.retryFailedScan(FailedScan(name: "saved", pages: 2, batch: "box03"))
+            _ = try await api.changeSession(.retry, version: "v1")
+            for path in ["/api/import", "/api/upload", "/api/failed_scans/retry", "/api/rescans/session"] {
+                let request = try #require(LaneServer.requests(to: path).last)
+                #expect(request["loose_confirmed"] == nil && request["request_id"] == nil && request["pilot_cards"] == nil)
+            }
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+        }
+    }
+
     @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
     @MainActor func overlappingRefreshes() async throws {
         try await withStore { store in
@@ -563,7 +877,7 @@ struct LanesTests {
             func serve(_ key: String) {
                 let source = """
                 "home":{"source":{"key":"\(key)","label":"Mac","host":"local","name":"my_cards"},
-                         "tasks":[],"boxes":[],"batch":"box03","recent":[]},"scanner":false
+                         "tasks":[],"boxes":[],"batch":"box03","recent":[]},"scanner":true
                 """
                 let snapshot = state(jobs: nil, queue: nil).replacingOccurrences(of: #""scanner": true"#, with: source)
                 LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, snapshot) : (404, "{}") }
@@ -579,7 +893,8 @@ struct LanesTests {
             let finishTriage = try #require(await triaged.next())
             store.scanBatch = "box03"
             var scanned = LaneServer.delayNext("/api/scan").makeAsyncIterator()
-            let scan = Task { await store.startScan() }
+            let review = try #require(store.reviewFeeder())
+            let scan = Task { await store.startScan(confirmed: review) }
             let finishScan = try #require(await scanned.next())
 
             // The URL, library path and card IDs all match. Only the verified key changes.
@@ -1214,7 +1529,8 @@ struct LanesTests {
 
         // the next stack goes in meanwhile: both lanes are busy then
         store.scanBatch = "box03"
-        await store.startScan()
+        let review = try #require(store.reviewFeeder())
+        await store.startScan(confirmed: review)
         #expect(store.isScanLaneBusy && store.isWorkLaneBusy && !store.canScan)
         #expect(store.scannerRow?.title == "Scanning into box03")
         #expect(LaneServer.requests(to: "/api/scan").last?["batch"] as? String == "box03")

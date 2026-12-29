@@ -139,7 +139,7 @@ struct GuidedSessionView: View {
                         }
                     }
                 } else { Text(item.cardID).font(.heading) }
-                Text(item.reason).font(.reading)
+                Text(FeederReview.displayAdvice(item.reason)).font(.reading)
                 if !item.locations.isEmpty {
                     Text(RescanItem.locationSummary(item.locations)).font(.item.weight(.medium)).foregroundStyle(AppColors.accent)
                 }
@@ -150,7 +150,12 @@ struct GuidedSessionView: View {
             }
             SectionCard(padding: 16) {
                 Text(phaseTitle(item)).font(.heading)
-                Text(item.message).font(.reading)
+                if item.phase == .ready {
+                    Text("Include both sides. Use photos or files for protected, valuable, damaged or coated cards.")
+                        .font(.reading)
+                } else {
+                    Text(FeederReview.displayAdvice(item.message)).font(.reading)
+                }
                 if item.ok == false, let missing = item.missing, !missing.isEmpty {
                     Text("Still missing · " + RescanItem.locationSummary(missing)).font(.note).foregroundStyle(AppColors.muted)
                 }
@@ -188,7 +193,7 @@ struct GuidedSessionView: View {
                         Button("Check matches") { navigate(.matches) }.buttonStyle(.primary)
                     }
                     if item.phase != .ready && item.phase != .changed {
-                        Button("Scan again") { decide(.retry) }
+                        Button("Choose another capture") { decide(.retry) }
                             .buttonStyle(item.ok == false ? AppButtonStyle.primary : .tonal).disabled(!canSave)
                     }
                     if busy { ProgressView().controlSize(.small) }
@@ -208,19 +213,21 @@ struct GuidedSessionView: View {
     private func capture(_ card: Card) -> some View {
         let target = RescanTarget(card, library: store.state.library, step: session.step)
         return FlowLayout(spacing: 8) {
-            if store.scannerAvailable {
-                Button("Scan at 600 dpi") {
+            if store.scannerAvailable && !store.requiresNonFeederCapture(card) && !store.protectedFolder {
+                FeederButton(purpose: .guided(target)) { pass in
                     perform {
-                        try await store.scanSessionCard(card, step: session.step)
+                        try await store.scanSessionCard(card, step: session.step, confirmed: pass)
                         startedJob = store.jobs.scan?.number
                     }
-                }.buttonStyle(.primary).disabled(!canSave)
+                } label: {
+                    Text(store.feederProfile == .ff680w ? "Review one-card FF-680W pilot…" : "Review 600 dpi feeder pass…")
+                }.buttonStyle(.tonal).disabled(!canSave)
             }
             #if os(iOS)
             Button("Camera or Photos") { photoTarget = target }
-                .buttonStyle(store.scannerAvailable ? AppButtonStyle.tonal : .primary)
+                .buttonStyle(.primary)
             #else
-            Button("Choose photos") { photoTarget = target }.buttonStyle(.tonal)
+            Button("Choose photos") { photoTarget = target }.buttonStyle(.primary)
             Button("Import folder") {
                 if let path = pickFolderMac(title: "Select the front and back of \(card.rescanTitle)") {
                     perform {
@@ -230,9 +237,9 @@ struct GuidedSessionView: View {
                         startedJob = store.jobs.scan?.number
                     }
                 }
-            }.buttonStyle(.tonal)
+            }.buttonStyle(.tonal).disabled(store.protectedFolder)
             #endif
-        }.disabled(busy || store.isScanLaneBusy || store.isPreparingFolder)
+        }.disabled(busy || store.isScanLaneBusy || store.isPreparingFolder || store.isSubmittingFeeder)
     }
 
     private func coverage(_ label: String, _ limit: Int?, _ front: String?, _ back: String?) -> some View {
@@ -247,7 +254,7 @@ struct GuidedSessionView: View {
 
     private func phaseTitle(_ item: RescanSession.Request) -> String {
         switch item.phase {
-        case .ready: "Load this card only"
+        case .ready: "Capture this card only"
         case .identify: "Check the new scan"
         case .compare: "Confirm the copy"
         case .changed: "Original changed"

@@ -10,7 +10,7 @@ struct CaptureIssuesView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text([CardLogic.nice(issue.side), issue.title].filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.item.weight(.semibold))
-                    Text(issue.advice).font(.reading).foregroundStyle(AppColors.muted)
+                    Text(FeederReview.displayAdvice(issue.advice)).font(.reading).foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }

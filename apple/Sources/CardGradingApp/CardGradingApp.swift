@@ -60,7 +60,7 @@ struct CardGradingApp: App {
                 Button("Tools") { store.selectedTab = .tools }
                     .keyboardShortcut("5", modifiers: .command)
                 Divider()
-                Button("Scan feeder now") { Task { await store.startScan() } }
+                Button("Review feeder pass…") { confirmFeederFromMenu(store) }
                     .keyboardShortcut("s", modifiers: [.command, .shift])
                     .disabled(!store.canScan)
                 Button("Refresh the library") { Task { await store.refresh() } }

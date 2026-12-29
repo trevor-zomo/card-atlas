@@ -1,5 +1,61 @@
 import Foundation
 
+public enum FeederPurpose: Equatable, Sendable {
+    case stack, closerLook, guided(RescanTarget)
+}
+
+/// The settings the operator actually saw, including the connected library and last scan.
+private struct FeederPass: Equatable {
+    let purpose: FeederPurpose
+    let connection: UUID
+    let lastScan: Int?
+    let batch: String
+    let device: String
+    let resolution: Int
+    let fullArea, flip, singleSided, secondLook: Bool
+    let target: RescanTarget?
+    let pilotCards: Int?
+}
+
+/// This object lives only while a single confirmation is on screen. It is consumed before
+/// the first await, even if the server rejects the pass or the connection drops.
+@MainActor
+public final class FeederReview {
+    fileprivate let pass: FeederPass
+    fileprivate var used = false
+    fileprivate init(_ pass: FeederPass) { self.pass = pass }
+
+    public static let safetyNote = "Never feed valuable or protected cards. Keep sleeves, top loaders, magnetic holders, slabs and all other plastic out of the feeder. Use photos or existing files instead."
+
+    /// Older servers can give feeder instructions in results shown outside the scan screen.
+    /// Keep the original evidence and change only the advice displayed to the operator.
+    public static func displayAdvice(_ advice: String) -> String {
+        guard advice.localizedCaseInsensitiveContains("opposite edge first")
+                || advice.localizedCaseInsensitiveContains("feed this card flat") else { return advice }
+        return "Capture both sides with all edges visible. Use photos or files for valuable or protected cards."
+    }
+
+    public var title: String {
+        if let count = pass.pilotCards { return "Confirm FF-680W pilot · \(Activity.cards(count))" }
+        return pass.target == nil ? "Confirm standard feeder pass" : "Confirm standard rescan · 1 card"
+    }
+    public var message: String {
+        let count = pass.pilotCards ?? (pass.target == nil ? nil : 1)
+        let load = count.map { "Exactly \(Activity.cards($0))" } ?? "Only the cards for this pass"
+        let details = [
+            pass.device.isEmpty ? "Automatic scanner" : pass.device,
+            pass.batch,
+            pass.target?.cardID,
+            "\(pass.resolution) dpi",
+            pass.singleSided ? "Fronts only" : "Both sides",
+            pass.fullArea ? "Full area" : nil,
+            pass.flip ? "Flip fronts" : nil,
+            pass.secondLook ? "Second look" : nil,
+        ].compactMap { $0 }.joined(separator: " · ")
+        return "\(load) \(count == 1 ? "is" : "are") loaded. Every card is flat, inexpensive, undamaged, loose and made of plain, uncoated paper.\n\n\(Self.safetyNote)\n\n\(details)"
+    }
+}
+
 extension AppStore {
     // MARK: - Lane State & Activity Strip
 
@@ -26,17 +82,27 @@ extension AppStore {
     /// Cards can be taken in from a folder, an upload or a saved scan: the server is in reach and
     /// nothing else is coming in.
     public var canTakeCardsIn: Bool {
-        connectionStatus.isOnline && !isScanLaneBusy && !isPreparingFolder
+        connectionStatus.isOnline && !isScanLaneBusy && !isPreparingFolder && !isSubmittingFeeder
     }
 
     /// SANE being installed does not imply a feeder was found. A non-Epson scanner must be selected.
     public var scannerAvailable: Bool {
-        state.scanner && ((!scannersLoaded && !isLoadingScanners)
+        if feederProfile == .ff680w { return state.scanner && !pilotScanners.isEmpty }
+        return state.scanner && ((!scannersLoaded && !isLoadingScanners)
             || scanners.contains { $0.preferred || $0.device == selectedDevice })
     }
 
     public var canScan: Bool {
-        canTakeCardsIn && scannerAvailable && CardLogic.boxNameError(scanBatch) == nil
+        canReviewFeeder(.stack)
+    }
+
+    public var pilotScanners: [ScannerInfo] {
+        scanners.filter { FeederProfile.acceptsPilotDevice($0.device) }
+    }
+
+    public var canImportFolder: Bool {
+        canTakeCardsIn && CardLogic.boxNameError(scanBatch) == nil
+            && !(protectedFolder && (scanSecondLook || preparedTarget != nil))
     }
 
     /// A tool of the Tools view can be started: the server is in reach and the work lane is free.
@@ -259,8 +325,13 @@ extension AppStore {
         do {
             let res = try await client.fetchScanners()
             guard isCurrent(client) else { return }
+            let hasPilotDevice = res.scanners.contains { FeederProfile.acceptsPilotDevice($0.device) }
+            let pilot = hasPilotDevice ? try? await client.ping().ff680wPilot : nil
+            guard isCurrent(client) else { return }
             scanners = res.scanners
             scannersLoaded = true
+            ff680wPilotAvailable = pilot == true
+            if !pilotScanners.contains(where: { $0.device == pilotDevice }) { pilotDevice = "" }
             if !selectedDevice.isEmpty && !scanners.contains(where: { $0.device == selectedDevice }) {
                 selectedDevice = ""
             }
@@ -273,6 +344,8 @@ extension AppStore {
             guard isCurrent(client) else { return }
             scanners = []
             scannersLoaded = true
+            ff680wPilotAvailable = false
+            pilotDevice = ""
             if notify { showToast(error.localizedDescription) }
         }
     }
@@ -289,21 +362,96 @@ extension AppStore {
         selectedTab = .scan
     }
 
-    /// The one scan in the session does not change the next stack's resolution or box.
-    public func scanSessionCard(_ card: Card, step: String) async throws {
-        guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
-        guard !card.isProtected, !isScanLaneBusy, state.rescanSession?.step == step,
-              state.rescanSession?.current?.cardID == card.cardId,
-              state.rescanSession?.current?.phase == .ready else {
-            throw APIError.httpError(409, "Refresh the session to check the current card.")
+    /// Never propose the feeder for a known protected, set-aside or valuable copy. A missing
+    /// price is not evidence that the card is inexpensive, so the operator must still confirm.
+    public func requiresNonFeederCapture(_ card: Card) -> Bool {
+        if card.automaticGradingPaused || card.gradingStatus?.isEmpty == false || !card.setAside.isEmpty
+            || card.worthGrading || CardLogic.triageStatus(of: card) == .submit { return true }
+        let threshold = state.settings.keepValue > 0 ? state.settings.keepValue : LibrarySettings.defaults.keepValue
+        return [card.value, card.worth, card.priceUngraded, card.priceDearest].compactMap(CardLogic.amount)
+            .contains { $0 >= threshold }
+    }
+
+    private func feederPass(_ purpose: FeederPurpose) -> FeederPass? {
+        guard connectionStatus.isOnline, !isScanLaneBusy, !isPreparingFolder, !isLoadingScanners,
+              !protectedFolder, let client else { return nil }
+        let target: RescanTarget?
+        let batch: String
+        switch purpose {
+        case .stack, .closerLook:
+            if purpose == .closerLook {
+                guard preparedTarget == nil, !closerLookCards.contains(where: requiresNonFeederCapture) else { return nil }
+            }
+            target = preparedTarget
+            batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .guided(let selected):
+            guard selected.step != nil else { return nil }
+            target = selected
+            batch = selected.batch
         }
+        guard CardLogic.boxNameError(batch) == nil else { return nil }
+        if let target {
+            guard let card = card(withId: target.cardID), !requiresNonFeederCapture(card),
+                  target == RescanTarget(card, library: state.library, step: target.step),
+                  target.batch == batch else { return nil }
+            if let step = target.step {
+                guard step == state.rescanSession?.step, state.rescanSession?.current?.cardID == target.cardID,
+                      state.rescanSession?.current?.phase == .ready else { return nil }
+            }
+        }
+        let pilot = feederProfile == .ff680w
+        let directed = target != nil || purpose == .closerLook
+        let secondLook = directed || scanSecondLook
+        let count = secondLook ? 1 : pilotCards
+        if pilot {
+            guard state.scanner, scannersLoaded, ff680wPilotAvailable,
+                  pilotScanners.contains(where: { $0.device == pilotDevice }),
+                  FeederProfile.pilotCounts.contains(count) else { return nil }
+        } else if !scannerAvailable { return nil }
+        return FeederPass(purpose: purpose, connection: client.instanceID, lastScan: jobs.scan?.number,
+                          batch: batch, device: pilot ? pilotDevice : selectedDevice,
+                          resolution: pilot || directed ? Self.closerLookResolution : scanResolution,
+                          fullArea: !pilot && scanFullArea, flip: scanFlip,
+                          singleSided: !pilot && !directed && scanSingleSided,
+                          secondLook: secondLook, target: target, pilotCards: pilot ? count : nil)
+    }
+
+    public func canReviewFeeder(_ purpose: FeederPurpose) -> Bool {
+        !isSubmittingFeeder && feederPass(purpose) != nil
+    }
+
+    public func reviewFeeder(_ purpose: FeederPurpose = .stack) -> FeederReview? {
+        guard !isSubmittingFeeder, let pass = feederPass(purpose) else { return nil }
+        return FeederReview(pass)
+    }
+
+    private func submitFeeder(_ review: FeederReview?, for purpose: FeederPurpose) async throws {
+        guard let review, !review.used else {
+            throw APIError.httpError(412, "Confirm the cards loaded for this pass first.")
+        }
+        review.used = true
+        let pass = review.pass
+        let changed = APIError.httpError(409, "The scanner, library or selection changed. Check the cards and confirm again.")
+        guard !isSubmittingFeeder, let client, pass == feederPass(purpose) else { throw changed }
+        isSubmittingFeeder = true
+        defer { isSubmittingFeeder = false }
         let job = try await client.startScan(
-            batch: card.batch, resolution: Self.closerLookResolution, device: selectedDevice,
-            fullArea: scanFullArea, flip: scanFlip, singleSided: false, secondLook: true,
-            target: RescanTarget(card, library: state.library, step: step)
-        )
+            batch: pass.batch, resolution: pass.resolution, device: pass.device,
+            fullArea: pass.fullArea, flip: pass.flip, singleSided: pass.singleSided,
+            secondLook: pass.secondLook, target: pass.target, requestID: UUID(), pilotCards: pass.pilotCards
+        ) {
+            // A capability check may have suspended while the operator or another device moved on.
+            guard pass == self.feederPass(purpose) else { throw changed }
+        }
         guard isCurrent(client) else { throw CancellationError() }
-        started(job, in: .scan)
+        if purpose == .stack { submittedScan(job, secondLook: pass.secondLook, target: pass.target) }
+        else { started(job, in: .scan) }
+    }
+
+    /// The one scan in the session does not change the next stack's resolution or box.
+    public func scanSessionCard(_ card: Card, step: String, confirmed review: FeederReview? = nil) async throws {
+        let target = RescanTarget(card, library: state.library, step: step)
+        try await submitFeeder(review, for: .guided(target))
     }
 
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
@@ -314,6 +462,9 @@ extension AppStore {
     }
 
     public func importSessionFolder(_ path: String, target: RescanTarget, review: PhotoReviewer? = nil) async throws {
+        guard !protectedFolder else {
+            throw APIError.httpError(412, "Import protected cards separately from second looks.")
+        }
         guard !isPreparingFolder else { return }
         isPreparingFolder = true
         defer { isPreparingFolder = false }
@@ -368,63 +519,34 @@ extension AppStore {
             scanSecondLook = false
         } else if !job.isRunning {
             preparedRescan?.job = nil
-            showToast("The scan failed. The same card is ready to retry.")
+            showToast("The scan failed. Check for saved pages first. A new feeder pass needs a new confirmation.")
         }
     }
 
-    public func startScan() async {
+    public func startScan(confirmed review: FeederReview? = nil) async {
         guard let client else { showToast("Not connected to server"); return }
-        let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let error = CardLogic.boxNameError(batch) { showToast(error); return }
-        let wasSecond = scanSecondLook
-        let target = preparedTarget
-        do {
-            let started = try await client.startScan(
-                batch: batch,
-                resolution: nextScanResolution,
-                device: selectedDevice.isEmpty ? nil : selectedDevice,
-                fullArea: scanFullArea,
-                flip: scanFlip,
-                singleSided: target == nil && scanSingleSided,
-                secondLook: wasSecond, target: target
-            )
-            guard isCurrent(client) else { return }
-            submittedScan(started, secondLook: wasSecond, target: target)
-        } catch {
-            showError(error, from: client)
-        }
+        do { try await submitFeeder(review, for: .stack) }
+        catch { showError(error, from: client) }
     }
 
     /// The resolution of a closer look. It is asked for that one scan and saved nowhere.
     public static let closerLookResolution = 600
 
-    /// Feeds the closer-look cards through once more at 600 dpi as a second look. The resolution
-    /// saved for ordinary scans and the second-look switch stay as they are.
-    public func startCloserLookScan() async {
-        if preparedTarget != nil { await startScan(); return }
+    /// The normal resolution and second-look switch stay as they are.
+    public func startCloserLookScan(confirmed review: FeederReview? = nil) async {
         guard let client else { showToast("Not connected to server"); return }
-        let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let error = CardLogic.boxNameError(batch) { showToast(error); return }
-        do {
-            let started = try await client.startScan(
-                batch: batch,
-                resolution: Self.closerLookResolution,
-                device: selectedDevice.isEmpty ? nil : selectedDevice,
-                fullArea: scanFullArea,
-                flip: scanFlip,
-                singleSided: false,
-                secondLook: true
-            )
-            guard isCurrent(client) else { return }
-            self.started(started, in: .scan)
-        } catch {
-            showError(error, from: client)
-        }
+        do { try await submitFeeder(review, for: .closerLook) }
+        catch { showError(error, from: client) }
     }
 
     public func startImportFolder(_ folderOverride: String? = nil, protectedCards: Bool = false,
                                   review: PhotoReviewer? = nil) async {
-        guard !isPreparingFolder else { return }
+        guard !isPreparingFolder, !isSubmittingFeeder else { return }
+        let protectedCards = protectedCards || protectedFolder
+        guard !(protectedCards && (scanSecondLook || preparedTarget != nil)) else {
+            showToast("Import protected cards separately from second looks.")
+            return
+        }
         guard let client else { showToast("Not connected to server"); return }
         let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
         if let error = CardLogic.boxNameError(batch) { showToast(error); return }
@@ -488,7 +610,7 @@ extension AppStore {
             guard let checked = await review(cards, secondLook, target) else { return }
             approved = checked
         }
-        guard preparedTarget == target, source == collectionSource else {
+        guard preparedTarget == target, source == collectionSource, protectedCards || !protectedFolder else {
             showToast("The library or selected card changed. Choose the folder again.")
             return
         }

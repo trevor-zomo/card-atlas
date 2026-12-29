@@ -121,6 +121,8 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var scanners: [ScannerInfo] = []
     @Published public internal(set) var scannersLoaded: Bool = false
     @Published public internal(set) var isLoadingScanners: Bool = false
+    @Published public internal(set) var ff680wPilotAvailable = false
+    @Published public internal(set) var isSubmittingFeeder = false
     @Published public internal(set) var isPreparingFolder = false
     @Published public internal(set) var isCheckingReader: Bool = false
     @Published public internal(set) var isCheckingGrader: Bool = false
@@ -176,6 +178,16 @@ public final class AppStore: ObservableObject {
     @Published public var selectedDevice: String {
         didSet { defaults.set(selectedDevice, forKey: Keys.selectedDevice) }
     }
+    // Remember the operator's profile even when the pilot becomes unavailable. A new connection
+    // still needs an explicit pilot device, and every pass needs a new confirmation.
+    @Published public var feederProfile: FeederProfile {
+        didSet { defaults.set(feederProfile.rawValue, forKey: Keys.feederProfile) }
+    }
+    @Published public var pilotDevice = ""
+    @Published public var pilotCards = 1
+    @Published public var protectedFolder: Bool {
+        didSet { defaults.set(protectedFolder, forKey: Keys.protectedFolder) }
+    }
     @Published public var scanFullArea: Bool = false
     @Published public var scanFlip: Bool = false
     @Published public var scanSecondLook: Bool = false {
@@ -189,7 +201,9 @@ public final class AppStore: ObservableObject {
     @Published var preparedRescan: (target: RescanTarget, previousSingleSided: Bool, job: Int?)?
     public var preparedRescanID: String? { preparedRescan?.target.cardID }
     public var preparedTarget: RescanTarget? { preparedRescan?.target }
-    public var nextScanResolution: Int { preparedRescanID == nil ? scanResolution : Self.closerLookResolution }
+    public var nextScanResolution: Int {
+        preparedRescanID == nil && feederProfile == .standard ? scanResolution : Self.closerLookResolution
+    }
     @Published public var scanSingleSided: Bool = false
     @Published public var importFolder: String {
         didSet { defaults.set(importFolder, forKey: Keys.importFolder) }
@@ -280,6 +294,8 @@ public final class AppStore: ObservableObject {
         static let scanBatch = "cardgrading.scanBatch"
         static let scanResolution = "cardgrading.scanResolution"
         static let selectedDevice = "cardgrading.selectedDevice"
+        static let feederProfile = "cardgrading.feederProfile"
+        static let protectedFolder = "cardgrading.protectedFolder"
         static let importFolder = "cardgrading.importFolder"
         static let backupFolder = "cardgrading.backupFolder"
         static let lookingThroughSet = "cardgrading.lookingThroughSet"
@@ -319,6 +335,8 @@ public final class AppStore: ObservableObject {
         let storedRes = userDefaults.integer(forKey: Keys.scanResolution)
         self.scanResolution = storedRes > 0 ? storedRes : 300
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
+        self.feederProfile = FeederProfile(rawValue: userDefaults.string(forKey: Keys.feederProfile) ?? "") ?? .standard
+        self.protectedFolder = userDefaults.bool(forKey: Keys.protectedFolder)
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
         self.backupFolder = userDefaults.string(forKey: Keys.backupFolder) ?? ""
         self.appearance = userDefaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init(rawValue:)) ?? .system
@@ -429,6 +447,8 @@ public final class AppStore: ObservableObject {
         scanners = []
         scannersLoaded = false
         isLoadingScanners = false
+        ff680wPilotAvailable = false
+        pilotDevice = ""
         isCheckingReader = false
         isCheckingGrader = false
         cancelPrefetch()
