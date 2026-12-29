@@ -589,30 +589,30 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
     rows = differs[:, int(width * 0.2):int(width * 0.8)].mean(axis=1)
     profiles = {"left": columns, "right": columns[::-1], "top": rows, "bottom": rows[::-1]}
     marks = {side: _plain_border(profile) for side, profile in profiles.items()}
-    borders = {side: mark[0] for side, mark in marks.items() if mark}
-    missing = [side for side in profiles if side not in borders]
-    if not missing:
-        result = Centering(**borders)
-        if _backing_counted(pixels, border_color, marks):
-            return replace(result, landmark_conflict=True)
-        # On light stock, skip the full frame check unless the picture gives
-        # way to another band of paper inside the existing frame search.
-        if border_color.max() < CARD_DARK or any(
-            (p[marks[s][1] + MIN_BORDER_LINES:int(len(p) * FRAME_SEARCH_FRACTION)] <= MAX_BORDER_NOISE).any()
-            for s, p in profiles.items()
-        ):
-            return face.check_landmarks(result)
-        return result
-    # A white border can land just below the width cutoff after deskewing.
-    # Only reconsider a single side, away from the uncertain leading edge.
-    if (len(missing) != 1 or start in missing or min(border_color) < WHITE_MIN
-            or np.ptp(border_color) > WHITE_SPREAD or border_color[2] - border_color[0] > WHITE_BLUE):
-        return None
-    side = missing[0]
-    inset = boundary.backed_inset(pixels, side)
-    if inset is None:
-        return None
-    if mark := _plain_border(profiles[side], inset):
-        borders[side] = mark[0]
-        return Centering(**borders)
-    return None
+    missing = [side for side, mark in marks.items() if not mark]
+    if missing:
+        # A white border can land just below the width cutoff after deskewing.
+        # Only reconsider a single side, away from the uncertain leading edge.
+        if (len(missing) != 1 or start in missing or min(border_color) < WHITE_MIN
+                or np.ptp(border_color) > WHITE_SPREAD or border_color[2] - border_color[0] > WHITE_BLUE):
+            return None
+        side = missing[0]
+        inset = boundary.backed_inset(pixels, side)
+        if inset is None:
+            return None
+        marks[side] = _plain_border(profiles[side], inset)
+        if not marks[side]:
+            return None
+
+    # Recovering one narrow strip says nothing about backing or print on the other sides.
+    result = Centering(**{side: mark[0] for side, mark in marks.items()})
+    if _backing_counted(pixels, border_color, marks):
+        return replace(result, landmark_conflict=True)
+    # On light stock, skip the full frame check unless the picture gives
+    # way to another band of paper inside the existing frame search.
+    if border_color.max() < CARD_DARK or any(
+        (p[marks[s][1] + MIN_BORDER_LINES:int(len(p) * FRAME_SEARCH_FRACTION)] <= MAX_BORDER_NOISE).any()
+        for s, p in profiles.items()
+    ):
+        return face.check_landmarks(result)
+    return result

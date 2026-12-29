@@ -175,7 +175,8 @@ def _measurement_tokens(source: str, row: dict, readings: dict) -> tuple[str, ..
     elif row.get("scan_pairing") == "direct":
         key = "direct-perimeter-v2:" + key
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest()
-                 for version in ("stock-frame-v8:", "stock-frame-v7:", "stock-frame-v6:", "stock-frame-v5:", ""))
+                 for version in ("stock-frame-v9:", "stock-frame-v8:", "stock-frame-v7:", "stock-frame-v6:",
+                                 "stock-frame-v5:", ""))
 
 
 def measurement_seal(source: str, row: dict, readings: dict) -> str:

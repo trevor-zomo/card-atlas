@@ -1,6 +1,5 @@
 """An edge warning belongs to the face that supplied it, independently of grading trials."""
 
-import hashlib
 import json
 
 import pytest
@@ -213,26 +212,8 @@ def test_orientation_of_the_hold_follows_the_actual_aligned_grid():
         assert row["corner_tip_review"] == f"front {expected[1]} corner"
 
 
-def test_realignment_of_a_linked_jpeg_preserves_the_group_hold_and_its_location(tmp_path, monkeypatch):
-    # Stand in for transfer admission only. Open actual JPEGs with their own digest, feed marker and DPI.
-    def verified(folder, row):
-        return all(hashlib.sha256((folder / row[s + "_file"]).read_bytes()).hexdigest() == row[s + "_crop_sha256"]
-                   for s in ("front", "back"))
-
-    monkeypatch.setattr(app_cards, "intact_sources", verified)
-    first, again = source(), source()
-    again.update(card_id="A-0002", duplicate="rescan", same_as=first["card_id"])
-    for row, degrees in ((first, 0), (again, 180)):
-        for side in ("front", "back"):
-            face = scan(300, "middle" if degrees and side == "front" else "")
-            # Give both faces identifiable asymmetric artwork for registration.
-            face.paste((180, 68, 41), (204, 176, 459, 455 if side == "back" else 575))
-            face.paste((241, 208, 32), (317, 616, 590, 819))
-            face = scans.rotated_card(face, degrees)
-            filename = f"{row['card_id']}-{side}.jpg"
-            face.save(tmp_path / filename, quality=96, dpi=(300, 300), comment=face.info["comment"])
-            row[side + "_file"] = filename
-            row[side + "_crop_sha256"] = hashlib.sha256((tmp_path / filename).read_bytes()).hexdigest()
+def test_realignment_of_a_linked_jpeg_preserves_the_group_hold_and_its_location(tmp_path):
+    first, again = _archived_group(tmp_path, "middle", "front", False, turn_second=True)
     assert not app_cards.measured_row(tmp_path, first).get("edge_review")
     rows = [again, first]
     for _ in range(2):
@@ -254,7 +235,7 @@ def test_a_hold_at_the_saved_scale_cannot_project_trial_ceilings_at_another_scal
     assert report["ceiling"] is report["severity"]["baseline"] is None
 
 
-def _archived_group(library, pattern, face, opposite_cut, *, repeat_exposure=0):
+def _archived_group(library, pattern, face, opposite_cut, *, repeat_exposure=0, turn_second=False):
     """Two checked JPEG pairs with real crop, original page and receipt checksums."""
     from card_grading import scanner_evidence
 
@@ -264,12 +245,13 @@ def _archived_group(library, pattern, face, opposite_cut, *, repeat_exposure=0):
         cid = f"A-{number:04d}"
         row = source() | dict(card_id=cid, batch="A", position=str(number), scanned_at="2026-01-03", status="ok",
                               card_code="1991-TOPPS-1", player="TEST PLAYER", year="1991", brand="TOPPS",
-                              card_number="1", load_id=str(number)*32, source_digest=str(number)*64,
-                              price_product=prices.BY_HAND, price_ungraded="4", price_psa9="100", own_grade="9")
+                              card_number="1", price_product=prices.BY_HAND, price_ungraded="4", price_psa9="100",
+                              own_grade="9")
         if number == 2:
             row.update(duplicate="rescan", same_as=rows[0]["card_id"])
-        archive = library / scanner_evidence.ARCHIVES / row["load_id"]
-        archive.mkdir(parents=True)
+        folder = library / f"pass-{number}"
+        folder.mkdir()
+        pages = []
         for page, side in enumerate(("front", "back"), 1):
             image = scan(300, pattern if number == 2 and side == face else "")
             image.paste((180, 68, 41), (204, 176, 459, 455 if side == "back" else 575))
@@ -277,25 +259,49 @@ def _archived_group(library, pattern, face, opposite_cut, *, repeat_exposure=0):
             if number == 2 and repeat_exposure:
                 # An independent pass has new samples on both faces, even when the print is unchanged.
                 image = image.point(lambda value: value + repeat_exposure)
+            if number == 2 and turn_second:
+                image = scans.rotated_card(image, 180)
             crop = library / "images" / f"{cid}-{side}.jpg"
             image.save(crop, quality=96, dpi=(300, 300), comment=image.info["comment"])
-            original = archive / f"page_{page:04d}.tif"
-            original.with_suffix(".jpg").write_bytes(crop.read_bytes())
-            image.save(original, dpi=(300, 300))
             row[side + "_file"] = str(crop.relative_to(library))
-            row[side + "_original"] = str(original.relative_to(library))
-            row[side + "_input_sha256"] = scanner_evidence.digest(original)
             row[side + "_crop_sha256"] = scanner_evidence.digest(crop)
             if opposite_cut and number == 2 and side != face:
                 row[side + "_backing"] = json.dumps(scan_backing.read(row, side) | {"cut": True})
+
+            # Preserve the original stream and exactly its decoded pixels.
+            raw = Image.new("RGB", (1296, 1181), MAT)
+            # The two pristine passes have identical crops but different
+            # placement on the full page. Preserve the intentionally shared
+            # original in the mismatched-partner tests.
+            x = (raw.width - image.width) // 2
+            raw.paste(image, (x + 8 if number == 2 and not pattern else x, 0))
+            jpeg = folder / f"page_{page:04d}.jpg"
+            tiff = jpeg.with_suffix(".tif")
+            raw.save(jpeg, quality=100)
+            with Image.open(jpeg) as saved:
+                saved.save(tiff, dpi=(300, 300))
+            pages.append(dict(page=page, side=side, transfer="JPEG", expected_lines=1181,
+                              received_lines=1181, width=1296, bytes=jpeg.stat().st_size,
+                              sha256=scanner_evidence.digest(jpeg), tiff_sha256=scanner_evidence.digest(tiff)))
+
+        # These archived 300 dpi pairs use the saved duplex readback route.
+        driver = dict(backend="epsonds-card-v1", mode="overscan-end", speed="default",
+                      advertised_modes=["native", "overscan-end"], overscan_requested=True,
+                      verified_window_px=[625, 0, 1296, 1181], verified_dpi=300, verified_color_bits=24,
+                      settings={"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100,
+                                "resolution": 300, "adf-crp": 0, "adf-skew": 0}, pages=pages)
+        scanner_evidence.atomic_json(folder / "sane.json", driver)
+        load = scanner_evidence.archive(folder, library, {})
+        assert load.supports_margins()
+        row.update(load_id=load.key, source_digest=load.record["source_digest"],
+                   manifest_sha256=scanner_evidence.digest(load.pages[0].parent / "manifest.json"))
+        for side, page in zip(("front", "back"), load.pages, strict=True):
+            row[side + "_original"] = str(page.relative_to(library))
+            row[side + "_input_sha256"] = load.record["files"][page.name]
             row[side + "_backing_sha256"] = scan_backing.page_checksum(row, side)
-        scanner_evidence.atomic_json(archive / "sane.json", {"pages": []})
-        files = {p.name: scanner_evidence.digest(p) for p in archive.iterdir()}
-        scanner_evidence.atomic_json(archive / "manifest.json", dict(load_id=row["load_id"], files=files,
-                                                                    source_digest=row["source_digest"]))
-        row["manifest_sha256"] = scanner_evidence.digest(archive / "manifest.json")
         assert app_cards.intact_sources(library, row)
         rows.append(row)
+    assert rows[0]["load_id"] != rows[1]["load_id"]
     return rows
 
 
