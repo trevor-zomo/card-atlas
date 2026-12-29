@@ -601,6 +601,7 @@ function renderGrid() {
     storage: (a,b) => (physicalOrder.get(a.card_id) ?? Infinity) - (physicalOrder.get(b.card_id) ?? Infinity),
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
+    raw: (a, b) => (rawQuote(b) || 0) - (rawQuote(a) || 0),
     psa10: (a, b) => (gainTier(b) - gainTier(a)) || (gainScore(b) - gainScore(a)),
     net: (a, b) => netOf(b) - netOf(a),
     player: (a, b) => {
@@ -650,10 +651,16 @@ function renderGrid() {
   const sub = state.submission || { cards: 0 };
   $("submitbar").hidden = filter !== "submit" || !sub.cards;
   if (!$("submitbar").hidden) {
+    const queued = state.cards.filter(card => card.triage === "submit" && !isRescan(card) && !card.grading_status);
+    const comparable = queued.filter(card => gain(card) !== null).length;
+    const excluded = sub.cards - comparable;
     $("submitbar").replaceChildren(
-      h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} to send in for grading`),
-      ` \u00b7 fees ${money(sub.fees)} \u00b7 ungraded ${money(sub.raw_value)} \u00b7 graded, as each is judged, ${money(sub.graded_value)} \u00b7 `,
-      h("b", {}, `${amount(sub.net) < 0 ? "loses" : "earns"} ${money(Math.abs(amount(sub.net)))}`), " ",
+      h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} in the PSA queue`),
+      ` · Fees ${money(sub.fees)} · Known raw prices ${money(sub.raw_value)} · `,
+      h("b", {}, comparable > 0 && excluded >= 0
+        ? `Estimated change from raw after fees ${amount(sub.net) < 0 ? "−" : "+"}${money(Math.abs(amount(sub.net)))}`
+        : "No supported gain estimate"),
+      excluded > 0 ? ` · ${excluded} awaiting evidence or prices. Only fees count for these cards. ` : " ",
       h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));
   }
 
@@ -744,7 +751,7 @@ function renderTable(slice, viewIds) {
       h("th", {}, sortHdr("Card", "player")),
       h("th", {}, sortHdr("Grade", "grade")),
       h("th", {}, sortHdr("Centering", "centering_best")),
-      h("th", { className: "tbl-num" }, sortHdr("Raw", "value")),
+      h("th", { className: "tbl-num" }, sortHdr("Raw", "raw")),
       h("th", { className: "tbl-num" }, "PSA 9 / 10"),
       h("th", { className: "tbl-num" }, sortHdr("Est. Net", "net")),
       h("th", {}, "Triage")));
@@ -772,7 +779,7 @@ function renderTable(slice, viewIds) {
       ? [card.centering_left_right, card.centering_top_bottom].filter(Boolean).join(" \u00b7 ")
       : "\u2014";
 
-    const raw = worth(card);
+    const raw = rawQuote(card);
     const p9 = amount(card.price_psa9), p10 = amount(card.price_psa10);
     const psaText = (p9 || p10)
       ? `${p9 ? moneyShort(p9) : "\u2014"} / ${p10 ? moneyShort(p10) : "\u2014"}`
@@ -858,7 +865,7 @@ function tile(card, listIds, selectable = true, face = "front") {
   const badges = [];
   const net = expectedNet(card);
   if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: card.set_aside }, "Set aside"));
-  else if (!paused && card.ai_ev && !card.ai_ev.above_limit && card.ai_ev.expected_net > 0) badges.push(h("span", { className: "badge emerald", title: `AI expected gain after fee: +${money(card.ai_ev.expected_net)}` }, `+${moneyShort(card.ai_ev.expected_net)} EV`));
+  else if (!card.own_grade && card.ai_ev && net > 0) badges.push(h("span", { className: "badge emerald", title: `AI estimate vs. raw after fees +${money(net)}` }, `+${moneyShort(net)} EV`));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));

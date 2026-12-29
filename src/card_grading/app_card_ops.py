@@ -480,8 +480,8 @@ class CardOpsMixin:
                 limit += f" AI grading paused. {issue.advice}"
                 scanned = None
             paused = miscut.held(row) or protection.held(row)
-            outlook = prices.GradingOutlook(row, fee)
-            judged, gain = outlook.judged, outlook.gain
+            judged = prices.submission_quote(row)
+            gain = prices._quoted_gain(row, judged, fee)
             basis = ""
             if judged:
                 basis = ("Owner grade" if prices.own_grade(row) else

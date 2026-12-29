@@ -5,6 +5,29 @@ import pytest
 from card_grading import app_cards, grader, prices
 
 
+def test_a_personal_valuation_does_not_supply_a_missing_raw_quote():
+    row = dict(value="30", price_psa8="150", own_grade="8", triage="submit")
+    assert grader.expected_grading_ev({8: 1}, row) is None
+    assert grader.expected_grading_ev({8: 1}, row | {"price_ungraded": "10"})["expected_net"] == 95
+    guide = row | {"price_ungraded": "10", "price_psa8": "", "price_psa7": "125"}
+    assert prices.judged_grade(guide) == (7, 125)
+    assert prices.submission_quote(guide) is None
+    assert app_cards.submission([guide], 25)["net"] == "-25.00"
+
+
+def test_owner_can_check_an_exact_quote_while_the_pair_awaits_measurement():
+    row = dict(card_id="B-1", card_code="KNOWN", front_file="f.jpg", back_file="b.jpg", dpi="300",
+               price_ungraded="10", price_psa9="120", own_grade="9", triage="submit")
+    view = app_cards.card_view(row)
+    assert (view["judged_grade"], view["judged_price"]) == ("9", "120.00")
+    assert not view["grading_gain"] and not view["worth_grading"] and view["grade_review"]["ai_paused"]
+    assert app_cards.submission([row], 25)["net"] == "-25.00"
+    assert not app_cards.card_view(row | {"protection": "manual"})["judged_grade"]
+    assert not app_cards.card_view(row | {"back_file": ""})["judged_grade"]
+    assert not app_cards.card_view(row | {"corners_seen": "2"})["judged_grade"]
+    assert prices.own_grade({"own_grade": "²"}) is None
+
+
 @pytest.mark.parametrize("raw", ["", "0", "unavailable"])
 def test_submission_never_treats_a_missing_raw_quote_as_a_free_card(raw):
     row = dict(card_id="A-1", card_code="CODE", year="1975", front_file="f.jpg", back_file="b.jpg",

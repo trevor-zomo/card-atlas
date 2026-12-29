@@ -413,7 +413,7 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
     raw_val = prices._price(row, "price_ungraded")
     own_val = prices._price(row, "value")
     baseline = own_val if own_val > 0 else raw_val
-    if not baseline:
+    if not raw_val:
         return None
 
     # Build monotonic conservative fallback downward: if PSA 8 exists and PSA 6 doesn't, keep <= known price

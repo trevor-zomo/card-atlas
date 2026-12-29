@@ -312,10 +312,30 @@ const amount = text => text === "" || text == null ? null : Number(text);
 const worth = card => amount(card.worth) || 0;
 const valued = card => [card.worth, card.value, card.price_ungraded].some(field => amount(field) !== null);
 const hasPrices = card => (card.ladder || []).some(rung => rung.price !== "");
-const gain = card => aiGradingPaused(card) ? null : amount(card.grading_gain);
-const worthGrading = card => !!card.worth_grading && !aiGradingPaused(card);
-const gain10 = card => aiGradingPaused(card) ? null : amount(card.long_gain);
-const longShot = card => !!card.long_shot && !aiGradingPaused(card);
+const rawQuote = card => {
+  const raw = amount(card.price_ungraded);
+  return Number.isFinite(raw) && raw > 0 ? raw : null;
+};
+function supportedGain(card, higher) {
+  if (aiGradingPaused(card) || !rawQuote(card)) return null;
+  const result = amount(higher ? card.long_gain : card.grading_gain);
+  if (!Number.isFinite(result)) return null;
+  const explicit = card.own_grade || card.ai_grade;
+  if (explicit) {
+    const target = Number(explicit) + Number(higher);
+    if (!Number.isInteger(target) || target < 1 + Number(higher) || target > 10 ||
+        target !== Number(higher ? card.long_grade : card.judged_grade) ||
+        (card.grade_review?.ceiling != null && target > card.grade_review.ceiling)) return null;
+    const quote = amount(card["price_psa" + target]);
+    if (!Number.isFinite(quote) || quote <= 0 || quote !== amount(higher ? card.long_price : card.judged_price))
+      return null;
+  }
+  return result;
+}
+const gain = card => supportedGain(card, false);
+const worthGrading = card => !!card.worth_grading && gain(card) !== null;
+const gain10 = card => supportedGain(card, true);
+const longShot = card => !!card.long_shot && gain10(card) !== null;
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
 const needsAttention = card => needsLook(card) || undecided(card);
@@ -346,8 +366,19 @@ const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA queue", pass: "
 const closerLook = card => !!card.closer_look;
 // what grading the card could earn: as it is judged when that is enough, else as its long shot
 const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
-const expectedNet = card => aiGradingPaused(card) || card.ai_ev?.above_limit ? null :
-  card.ai_ev?.expected_net != null ? Number(card.ai_ev.expected_net) : amount(card.grading_gain);
+function expectedNet(card) {
+  const raw = rawQuote(card), ev = card.ai_ev;
+  if (!raw || aiGradingPaused(card)) return null;
+  if (card.own_grade || !ev) return gain(card);
+  if (ev.above_limit || !Number.isFinite(ev.expected_net) || !Number.isFinite(ev.p_covered) ||
+      ev.p_covered < .9995 || ev.p_covered > 1 || !card.ai_grade) return null;
+  // The table compares with raw. A personal valuation can be used in the
+  // labelled model scenario in detail, but must never appear as a raw price.
+  if (ev.raw_value === raw) return ev.expected_net;
+  if (ev.raw_value === amount(card.value) && Number.isFinite(ev.expected_value) && Number.isFinite(ev.fee))
+    return (Math.round(ev.expected_value * 100) - Math.round(ev.fee * 100) - Math.round(raw * 100)) / 100;
+  return null;
+}
 const hasAIGrade = card => !!card.ai_grade && !aiGradingPaused(card);
 const canBatchAIGrade = card => !!card?.front_file && !isRescan(card) && !aiGradingPaused(card);
 const primaryGrade = card => Number(card.own_grade || (!aiGradingPaused(card) && (card.ai_grade || card.scan_grade)) || 0);

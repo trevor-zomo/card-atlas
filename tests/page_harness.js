@@ -3016,6 +3016,35 @@ async function verifyPaperGuides() {
     renderAiPanel(hypothetical);
     assert.match(words($("ai-panel")), /above the scan limit.*hypothetical.*excluded/);
     assert.doesNotMatch(words(tile(hypothetical)), /379|\bEV\b/);
+    const visible = {...card, scan_grade:"6", dpi:"600",
+      backing_sites:"front bottom-left|front bottom-right|back top-left|back top-right",
+      grade_review:{...review, front_corners:2, back_corners:2, ai_paused:true, prediction:null,
+        dpi:600, ceiling:6, evidence_limit:6, conflict:false, action:"rescan"}};
+    renderGradeReview(visible);
+    assert.match(words($("grade-review")), /Confirmed backing 4\/8.*At most 6 from visible areas/);
+    assert.equal(run("primaryGrade")(visible),0);
+    assert.equal(expectedNet(visible),null);
+    for (const bad of [{backing_sites:""}, {backing_sites:"missing"}, {backing_sites:"back top-left|back top-left"},
+        {backing_sites:"front top-left|front top-right|front bottom-left"}, {backing_review:"front bottom-left"},
+        {back_file:"f.jpg"}, {scan_grade:"8"}, {dpi:"300"}, {edge_review:"back top"},
+        {grade_review:{...visible.grade_review, evidence_limit:null}}, {grade_review:{...visible.grade_review, conflict:true}},
+        {grade_review:{...visible.grade_review,prediction:7}}, {grade_review:{...visible.grade_review,action:"verify"}}]) {
+      renderGradeReview({...visible,...bad});
+      assert.doesNotMatch(words($("grade-review")), /At most 6 from visible areas/);
+    }
+    const priced = {...allowed, own_grade:"8", judged_grade:"8", judged_price:"150", grading_gain:"115", worth_grading:true,
+      price_psa8:"150", price_psa7:"125", ai_grade:"7", value:"30", price_ungraded:"10", worth:"30",
+      ai_ev:{raw_value:30,expected_net:70,expected_value:125,fee:25,p_covered:1,p_profitable:1}};
+    assert.equal(expectedNet(priced),115);
+    assert.doesNotMatch(words(tile(priced)), /\bEV\b/);
+    assert.equal(expectedNet({...priced, own_grade:""}),90);
+    assert.equal(expectedNet({...priced, own_grade:"", ai_ev:{...priced.ai_ev,p_covered:.7}}),null);
+    assert.equal(expectedNet({...priced, price_ungraded:""}),null);
+    assert.equal(expectedNet({...priced, judged_grade:"7",judged_price:"125"}),null);
+    assert.equal(expectedNet({...priced, price_psa8:""}),null);
+    renderTable([priced],[priced.card_id]);
+    assert.match(words($("tablewrap")), /\$10\b/);
+    assert.doesNotMatch(words($("tablewrap")), /\$30\b/);
     assert.equal(aiGradingPaused({...allowed,grade_review:{...allowed.grade_review,action:"verify"}}), true);
     assert.equal(aiGradingPaused({...allowed,backing_sites:"none"}), true);
     assert.equal(aiGradingPaused({...allowed,miscut:"review"}), true);

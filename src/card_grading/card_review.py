@@ -79,6 +79,8 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Review the scan", "Check both sides and any cropped edges before relying on the grade."
     if hold := confidence.capture_issue(card):
         return "Review the scan", hold.advice
+    if own and (problem := confidence.owner_issue(card)):
+        return "Review the scan", problem
     if own is None and review["action"] == "measure":
         return "Check saved scans", "Choose Measure scans to update the corner and edge checks using your saved images."
     if own is None and review["ai_paused"]:
@@ -136,6 +138,10 @@ def summary(card: dict, settings: dict, probabilities: dict[int, float]) -> dict
     source = "owner" if own else "ai" if prediction else "scan" if ceiling else "none"
     interval = _interval(prediction, probabilities)
     comparison = _comparison(card, own or prediction, settings["fee"])
+    if (comparison and confidence.has_capture(card)
+            and (comparison["above_limit"] or (own and confidence.owner_issue(card)))):
+        # Preserve the requested quote and the reason it cannot fund grading.
+        comparison.update(gain=None, net=None)
     recommendation, reason = _recommendation(card, settings, own, comparison, interval)
     return {"source": source, "grade": own or prediction or ceiling,
             "interval": interval, "comparison": comparison, "recommendation": recommendation, "reason": reason}

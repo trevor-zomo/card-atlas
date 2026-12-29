@@ -68,6 +68,61 @@ def change(api, cid, **fields):
     app.write_catalogue(api.library, columns, rows)
 
 
+@pytest.mark.parametrize("fields", [
+    {"centering_cropped": "top"}, {"centering_inferred": "bottom"},
+    {"corners_seen": "2"}, {"back_corners_seen": "3"}, {"condition_grade": "6"},
+])
+def test_owner_grade_cannot_restore_a_blocked_draft_gain(api, fields):
+    change(api, "a", **fields)
+    saved = inspect(api, act(api))
+    saved = act(api, saved, "costs", budget=3000, shipping=0, insurance=0)
+    entry = item(saved)
+    assert entry["group"] in {"rescan", "inspect"} and entry["reason"]
+    assert entry["gain"] is None and "a" not in saved["plan"]["proposed"]
+    draft = act(api, saved, "add", card_id="a")
+    assert draft["plan"]["gain"] is None and not draft["plan"]["can_queue"]
+    with pytest.raises(app.ApiError):
+        act(api, draft, "queue", confirmed=True, card_ids=["a"])
+    reopened = act(app.CardApp(api.library))
+    assert reopened["plan"] == draft["plan"]
+    view = next(c for c in api.state()["cards"] if c["card_id"] == "a")
+    assert view["own_grade"] == "8"
+    assert not view["grading_gain"] and not view["worth_grading"]
+    assert view["review_summary"]["comparison"]["gain"] is None
+    assert view["review_summary"]["recommendation"] != "Consider grading"
+
+
+@pytest.mark.parametrize("basis", ["owner", "model"])
+def test_submission_never_labels_a_lower_quote_as_the_actual_grade(api, basis):
+    import csv
+    import io
+
+    change(api, "a", own_grade="8" if basis == "owner" else "", triage="submit", price_psa8="",
+           price_psa7="125", ai_grade="8", ai_probs=grader.format_probs({8: 1}))
+    state = api.state()
+    card = next(c for c in state["cards"] if c["card_id"] == "a")
+    assert card["review_summary"]["grade"] == 8 and card["review_summary"]["comparison"]["price"] is None
+    assert card["price_psa7"] == "125" and not card["judged_grade"] and not card["grading_gain"]
+    assert item(act(api))["gain"] is None
+    line = next(r for r in csv.DictReader(io.StringIO(api.submission_csv().decode())) if r["card_id"] == "a")
+    assert not any(line[k] for k in ("judged_grade", "judged_price", "est_net_gain", "judged_basis"))
+    # A retains the recorded $10 raw value, while D still has its genuine $75 quote.
+    assert state["submission"]["graded_value"] == "85.00"
+
+
+def test_review_limit_is_labelled_only_for_both_visible_faces(api):
+    change(api, "a", corners_seen="2", back_corners_seen="2", condition_grade="6", own_grade="",
+           ai_grade="", ai_probs="")
+    def review():
+        return next(c for c in api.state()["cards"] if c["card_id"] == "a")["grade_review"]
+    result = review()
+    assert result["ai_paused"] and result["prediction"] is None
+    assert result["ceiling"] == result["evidence_limit"] == 6
+    for updates in ({"back_corners_seen": ""}, {"protection": "manual", "back_corners_seen": "2"}):
+        change(api, "a", **updates)
+        assert not review().get("evidence_limit")
+
+
 def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
     before = act(api)
     first = item(before)

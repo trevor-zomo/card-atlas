@@ -283,6 +283,14 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     outlook = prices.GradingOutlook(valuation, fee)
     view["worth"] = money(outlook.worth or None)
     judged, centring = outlook.judged, prices.centring_grade(row)
+    # While a first measurement is pending, keep the exact quote next to
+    # the owner's entry. It supplies no gain, recommendation or CSV projection.
+    if (not judged and (own := prices.own_grade(valuation))
+            and not any(valuation.get(k) for k in ("corners_seen", "back_corners_seen", "condition_grade",
+                                                   "centering_worst", "scan_grade"))
+            and not confidence.pair_issue(valuation)
+            and (amount := prices._price(valuation, prices.GRADED_FIELDS[own]))):
+        judged = (own, amount)
     view["judged_grade"], view["judged_price"] = (str(judged[0]), f"{judged[1]:.2f}") if judged else ("", "")
     view["centring_grade"] = "" if centring is None else str(centring)
     # the highest grade that nothing seen on the scans rules out: by the centring, the corners and the border
@@ -298,6 +306,16 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["grading_note"] = outlook.note()
     view["ladder"] = _ladder(outlook)
     view["set_aside"] = "; ".join(outlook.set_aside(min_gain, effective_settings["keep_value"]))
+    # Keep the physical pull alert for a valuable copy already in the owner's queue.
+    # A price at the owner's grade can justify separate handling without earning a gain.
+    if (view.get(TRIAGE_COLUMN) == "submit" and gain is None and outlook.raw and scanned
+            and (own := prices.own_grade(valuation)) and own <= scanned and not confidence.pair_issue(valuation)
+            and confidence.ai_issue(valuation) and (column := prices.GRADED_FIELDS.get(own))
+            and (quote := prices._price(valuation, column)) >= outlook.raw + fee + min_gain):
+        view["worth_grading"] = True
+        notice = (f"could be worth grading: about ${quote:,.2f} is quoted for your grade of {own}. "
+                  "The scan is incomplete. Check the physical card first.")
+        view["set_aside"] = "; ".join(filter(None, (view["set_aside"], notice)))
     dpi = (finest or {}).get(row.get("card_id"), _dpi(row))
     view["closer_look"] = _closer_look(outlook, min_gain, dpi)
     view["load_place"], view["load_size"] = (places or {}).get(row.get("card_id"), ("", ""))
@@ -336,7 +354,7 @@ def submission(rows: list[dict], fee: float, holds: dict[str, str] | None = None
     for row in cards:
         ungraded = prices._price(row, "price_ungraded")
         raw += ungraded
-        judged = prices.judged_grade(row) if ungraded else None
+        judged = prices.submission_quote(row) if ungraded else None
         graded += judged[1] if judged else ungraded
     return {"cards": len(cards), "fees": money(len(cards) * fee), "raw_value": money(raw),
             "graded_value": money(graded), "net": money(graded - raw - len(cards) * fee)}

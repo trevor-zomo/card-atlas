@@ -479,7 +479,7 @@ def scan_grade(row: dict) -> int | None:
 def own_grade(row: dict) -> int | None:
     """The owner's manual PSA grade override (1 to 10); ``None`` when not set."""
     text = str(row.get("own_grade") or "").strip()
-    if text.isdigit():
+    if text.isdecimal() and len(text) <= 2:
         value = int(text)
         if 1 <= value <= 10:
             return value
@@ -538,8 +538,8 @@ def _grading_hold(row: dict) -> str:
         return protection.PAUSED
     if issue := confidence.capture_issue(row):
         return issue.advice
-    if not own_grade(row) and confidence.scan_record(row):
-        return confidence.projection_issue(row)
+    if confidence.scan_record(row):
+        return confidence.owner_issue(row) if own_grade(row) else confidence.projection_issue(row)
     return ""
 
 
@@ -548,16 +548,29 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
 
     Uses the owner's manual grade first, then the AI grader's predicted grade; when neither is
     set yet, falls back to the scan ceiling (PSA 9 at most, or 8 before 1980, capped by what was
-    measured on its scans). Returns ``None`` when the guide has no price at or below that grade.
+    measured on its scans). A recorded scan with an explicit grade needs an exact quote.
     """
     if _grading_hold(row):
         return None
     explicit = own_grade(row) or ai_grade(row)
+    if explicit is not None:
+        from card_grading import confidence
+
+        if confidence.has_capture(row):
+            column = GRADED_FIELDS.get(explicit)
+            return (explicit, amount) if column and (amount := _price(row, column)) else None
     reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
     for grade, column in GRADED_FIELDS.items():
         if grade <= reachable and (amount := _price(row, column)) > 0:
             return grade, amount
     return None
+
+
+def submission_quote(row: dict) -> tuple[int, float] | None:
+    """A lower grade in a guide-only comparison cannot stand in for a submitted grade."""
+    judged = judged_grade(row)
+    requested = own_grade(row) or ai_grade(row)
+    return None if judged and requested and judged[0] != requested else judged
 
 
 def long_shot(row: dict) -> tuple[int, float] | None:
@@ -619,6 +632,10 @@ class GradingOutlook:
             return ""
         if best_grade(row) is None:
             return "the guide has only an ungraded price for this card"
+        from card_grading import confidence
+
+        if (explicit := own_grade(row) or ai_grade(row)) and confidence.has_capture(row):
+            return f"the guide has no quote at grade {explicit}. Other prices appear in the ladder"
         if (own := own_grade(row)) is not None:
             return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
         if (ai := ai_grade(row)) is not None:

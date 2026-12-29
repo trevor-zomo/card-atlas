@@ -7,7 +7,7 @@ import re
 import uuid
 from decimal import ROUND_HALF_UP, Decimal
 
-from card_grading import prices, protection
+from card_grading import confidence, prices, protection
 
 GROUPS = ("ready", "inspect", "rescan", "price", "raw", "hold", "recorded")
 CHECKS = ("corners", "edges", "surface", "scratches", "creases", "gloss")
@@ -50,9 +50,13 @@ def _incomplete(review):
 
 def _outlook(card, fee, raw):
     review = card["grade_review"]
-    if raw is None or protection.held(card) or review["action"] == "verify":
+    if (raw is None or protection.held(card) or review["action"] in ("verify", "measure", "rescan")
+            or _incomplete(review) or review.get("ai_paused") or review["conflict"]
+            or review["ceiling"] is None or review["level"] == "low" or card.get("needs_look")):
         return None
     if own := prices.own_grade(card):
+        if own > review["ceiling"]:
+            return None
         price = quote(card, prices.GRADED_FIELDS[own]) if own in prices.GRADED_FIELDS else None
     elif (not _incomplete(review) and review["level"] in ("high", "moderate") and review["prediction"]
           and card["ai_ev"] and not card["ai_ev"].get("above_limit") and card["ai_ev"]["p_covered"] >= 0.9995):
@@ -80,6 +84,8 @@ def _group(card, issue, check, gain, target, copies):
         return "raw", "You marked this copy to keep raw."
     if review["action"] == "rescan" or not card.get("back_file"):
         return "rescan", review["advice"]
+    if prices.own_grade(card) and (problem := confidence.owner_issue(card)):
+        return "inspect", problem
     if review["action"] == "measure" or _incomplete(review):
         return "inspect", review["advice"]
     if card["needs_look"] or review["conflict"] or review["ceiling"] is None or review["level"] == "low":
@@ -110,7 +116,7 @@ def _group(card, issue, check, gain, target, copies):
 
 def decision(card, issue, check, copies, fee, target, in_focus):
     raw = quote(card, "price_ungraded")
-    gain = _outlook(card, fee, raw)
+    gain = None if issue or card.get("grading_status") else _outlook(card, fee, raw)
     group, reason = _group(card, issue, check, gain, target, copies)
     return dict(card_id=card["card_id"], edit_version=card["edit_version"], group=group, reason=reason,
                 in_focus=in_focus or group == "ready", raw=raw, gain=gain, inspection=check,
@@ -185,7 +191,7 @@ def estimate(plan, items, cards, fee, target):
     known, gain = True, 0
     for cid in ids:
         item = items.get(cid)
-        if not item or item["gain"] is None:
+        if not item or item["gain"] is None or item["group"] != "ready":
             known = False
         else:
             gain += item["gain"] - shares[cid]

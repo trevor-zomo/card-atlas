@@ -1065,6 +1065,32 @@ function renderCenteringBars(card) {
   if (frame) panel.append(frameSummary(frame));
 }
 
+// A bound is a supported upper limit for the visible areas only. Never
+// promote a generic ceiling from an older response to a paused grade.
+function partialEvidence(card) {
+  const r = card.grade_review, coverage = backingCoverage(card);
+  if (!coverage?.supported || coverage.inconsistent || coverage.conflicts?.length ||
+      card.protection || card.miscut || card.centering_conflict || card.measurement_hold ||
+      card.capture_source === "photo" || hasRimChecks(card) ||
+      !card.front_file || !card.back_file || card.front_file === card.back_file ||
+      r?.ai_paused !== true || r.prediction !== null || r.conflict !== false ||
+      !["rescan","inspect","optional"].includes(r.action) ||
+      !Number.isFinite(r.dpi) || r.dpi <= 0 || Number(card.dpi) !== r.dpi ||
+      !Number.isInteger(r.evidence_limit) || r.evidence_limit < 1 || r.evidence_limit >= 10 ||
+      r.evidence_limit !== r.ceiling || Number(card.scan_grade) !== r.ceiling) return null;
+  const {supported, front, back} = coverage;
+  if ([front, back].some(page => page && (page.issue || page.paired !== true))) return null;
+  for (const field of [card.backing_sites, card.backing_review]) {
+    if (field && field !== "none" && new Set(field.split("|")).size !== field.split("|").length) return null;
+  }
+  for (const side of ["front","back"]) {
+    const count = r[side + "_corners"];
+    if (!Number.isInteger(count) || count < 1 || count > 4 ||
+        supported.filter(site => site.startsWith(side + " ")).length > count) return null;
+  }
+  return {bound:r.evidence_limit, count:supported.length};
+}
+
 function renderGradeReview(card) {
   const panel = $("grade-review"), r = card.grade_review;
   $("grade-details").hidden = !!card.protection;
@@ -1079,9 +1105,13 @@ function renderGradeReview(card) {
   const count = n => n == null ? "—" : n + "/4";
   if (aiGradingPaused(card)) {
     const factors = why?.factors || [];
+    const partial = partialEvidence(card);
     panel.append(h("h3", {}, "Review scan evidence"), h("p", {}, gradeSummary(card).reason),
       h("dl", {className:"review-metrics"}, metric("Front tips", count(r.front_corners)),
-        metric("Back tips", count(r.back_corners)), metric("Resolution", r.dpi ? Math.round(r.dpi) + " dpi" : null)),
+        metric("Back tips", count(r.back_corners)), metric("Resolution", r.dpi ? Math.round(r.dpi) + " dpi" : null),
+        partial && metric("Confirmed backing", partial.count + "/8")),
+      ...(partial ? [h("p", {className:"review-warning"}, "At most " + partial.bound +
+        " from visible areas. Unseen damage could lower this limit. Automatic grading is paused.")] : []),
       h("div", {className:"grade-factors"}, ...factors.map(factor => gradeFactor(card, factor))));
     const next = gradeActionButton(card, true);
     if (next) panel.append(next);
@@ -1190,17 +1220,19 @@ function renderAiPanel(card) {
       h("span", { className: "ai-g" }, String(g)));
   }));
 
-  const ev = card.ai_ev;
-  const evNode = ev?.above_limit && amount(card.price_ungraded) > 0 ?
+  const ev = card.ai_ev, personal = amount(card.value), raw = amount(card.price_ungraded);
+  const basis = personal > 0 && ev?.raw_value === personal ? "your value" :
+    ev?.raw_value == null || ev.raw_value === raw ? "raw" : null;
+  const evNode = ev?.above_limit && raw > 0 ?
     h("div", {className:"review-warning"}, "The model includes grades above the scan limit. Its hypothetical gain of ",
       ev.expected_net < 0 ? "−" : "", money(Math.abs(ev.expected_net)),
       " after fees is excluded from submission recommendations.") :
-    ev && amount(card.price_ungraded) > 0 ? h("div", { className: "ai-ev" },
+    ev && raw > 0 && basis ? h("div", { className: "ai-ev" },
     h("div", { className: "ai-ev-item" },
       h("div", { className: "k" }, "Expected graded value"),
       h("div", { className: "v" }, money(ev.expected_value))),
     h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, `Expected gain after the ${moneyShort(ev.fee)} fee`),
+      h("div", { className: "k" }, `${ev.p_covered >= .9995 ? "Expected" : "Hypothetical"} gain vs. ${basis} after the ${moneyShort(ev.fee)} fee`),
       h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
         `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
     h("div", { className: "ai-ev-item" },

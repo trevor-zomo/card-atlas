@@ -223,6 +223,30 @@ def fine_scale(row: dict) -> bool:
     return _dpi(row.get("dpi")) >= condition.FINE_DPI and row.get("capture_source") != "photo"
 
 
+def has_capture(row: dict) -> bool:
+    """Empty image columns also occur on manual price comparisons without any scans."""
+    return any(row.get(key) for key in ("front_file", "back_file", "capture_source", "source_digest",
+                                        "folder_originals", "front_backing", "back_backing", "measured_sites"))
+
+
+def owner_issue(row: dict) -> str:
+    """An in-hand opinion stays visible, even when the pictures cannot support a payout."""
+    if not has_capture(row):
+        return ""
+    if issue := pair_issue(row):
+        return issue.advice
+    if any(_count(row.get(k)) != 4 for k in ("corners_seen", "back_corners_seen")) or coarse_corners(row):
+        return "Check all four corners on each face before comparing gains."
+    limit = prices.scan_grade(row)
+    if limit is None:
+        return "Check centering and condition on both images before comparing gains."
+    if (own := prices.own_grade(row)) and own > limit:
+        return f"Your grade of {own} is above the measured limit of {limit}."
+    if _edge_results(row.get(EDGE_COLUMN), limit)[0] in ("sensitive", "incomplete"):
+        return "Check the feed edge before comparing gains."
+    return ""
+
+
 def projection_issue(row: dict) -> str:
     """Do not let a saved prediction earn a payout from missing evidence."""
     if issue := ai_issue(row):
@@ -410,6 +434,14 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
               "within_one": within, "limiter": limiter, "warnings": warnings, "action": action, "advice": advice,
               "edge_status": edge, "edge_ceilings": options, "conflict": conflict,
               "front_corners": front, "back_corners": back, "dpi": dpi or None}
+    # A partial limit can explain visible wear in the evidence panel. Older responses
+    # without this field must not cause a paused prediction to reappear as a grade.
+    if (paused and ceiling and ceiling < 10 and dpi and front and back and not photo
+            and not (missing_face or repeated or invalid_scale or linked_issue or _measurement_issue(row))
+            and action in ("rescan", "optional", "inspect") and not scan_backing.unverified(row)
+            and not scan_backing.issue(row) and not row.get(scan_backing.CONFLICT)
+            and not (issue and issue.action == "verify")):
+        result["evidence_limit"] = ceiling
     result["explanation"] = grade_explanation.explain(row, result, probabilities, factors, issue=issue,
                                                        coarse=coarse, missing_face=missing_face)
     return result
