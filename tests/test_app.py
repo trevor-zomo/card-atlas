@@ -2576,7 +2576,7 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
         year="1975", brand="TOPPS MINI", card_number="228", player="GEORGE BRETT",
         card_code="1975-TOPPSMINI-228-BRETT",
         centering_left_right="48/52", centering_top_bottom="50/50", centering_worst="52",
-        condition_grade="8", price_ungraded="75.00", price_psa8="1150.00",
+        condition_grade="8", own_grade="8", price_ungraded="75.00", price_psa8="1150.00",
         triage="submit", note="clean corners",
     )
     rows[1].update(
@@ -2601,6 +2601,7 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
     assert parsed[0]["player"] == "GEORGE BRETT"
     assert parsed[0]["scan_grade"] == "8"
     assert parsed[0]["judged_grade"] == "8"
+    assert parsed[0]["judged_basis"] == "Owner grade" and not parsed[0]["submission_note"]
     assert parsed[0]["judged_price"] == "1150.00"
     assert parsed[0]["est_fee"] == "25.00"
     assert parsed[0]["est_net_gain"] == "1050.00"
@@ -2678,7 +2679,7 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     # a card of 1981, centred well and with sharp corners as far as its scan showed
     rows[0].update(year="1981", brand="FLEER", card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN",
                    centering_worst="55", condition_grade="10", corners_seen="4", price_ungraded="12.00",
-                   price_psa8="30.00", price_psa9="120.00", price_psa10="500.00", triage="submit")
+                   own_grade="9", price_psa8="30.00", price_psa9="120.00", price_psa10="500.00", triage="submit")
     # a card of before 1980 that the guide only has a grade 9 price for, and one that was read without a code
     rows[1].update(year="1975", brand="TOPPS MINI", card_number="590", player="CESAR CEDENO",
                    card_code="1975-TOPPSMINI-590-CEDENO", price_ungraded="2.38", price_psa9="1495.00", value="4")
@@ -2707,9 +2708,13 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
         {"grade": "10", "price": "500.00", "net": "463.00", "mark": "long", "ruled_out": False}]
 
     assert (cedeno["worth"], cedeno["grading_gain"], cedeno["worth_grading"]) == ("4.00", "", False)
-    assert (cedeno["long_grade"], cedeno["long_gain"], cedeno["long_shot"]) == ("9", "1467.62", True)
-    assert cedeno["grading_note"] == "the guide has no PSA 8 price, the grade a card of before 1980 is judged by"
-    assert [rung["mark"] for rung in cedeno["ladder"]] == ["", "", "", "", "long", ""]
+    # The guide scenario remains available. It has no selected grade on this physical copy.
+    standalone = app_cards.prices.GradingOutlook(rows[1], 25)
+    assert standalone.shot == (9, 1495) and standalone.long_gain == 1467.62
+    assert standalone.note() == "the guide has no PSA 8 price, the grade a card of before 1980 is judged by"
+    assert [rung["mark"] for rung in app_cards._ladder(standalone)] == ["", "", "", "", "long", ""]
+    assert (cedeno["long_grade"], cedeno["long_gain"], cedeno["long_shot"]) == ("", "", False)
+    assert not cedeno["submission_eligible"] and not any(r["mark"] for r in cedeno["ladder"])
     rows[1]["value"] = "0"   # given by its owner, whatever the guide says
     app.write_catalogue(library, columns, rows)
     assert call(server + "/api/state")[1]["cards"][1]["worth"] == ""
@@ -2727,10 +2732,14 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     assert (ryan["grading_gain"], ryan["worth_grading"], ryan["long_shot"]) == ("58.00", False, True)
     assert ryan["ladder"][4]["net"] == "58.00" and state["submission"]["net"] == "58.00"
 
-    # what was measured on its scans rules grades out: the card is judged by the highest that is left
+    # The scan can rule grades out. A lower price is usable only with a new supported selection.
     columns, rows = app.read_catalogue(library)
     rows[0].update(condition_grade="8", condition_note="front top-left corner worn back 0.15 mm")
     shared_fixture_readings(library, rows[0], rows[2])
+    app.write_catalogue(library, columns, rows)
+    held = call(server + "/api/state")[1]
+    assert held["submission"]["net"] == "-50.00" and not held["cards"][0]["grading_gain"]
+    rows[0]["own_grade"] = "8"
     app.write_catalogue(library, columns, rows)
     ryan = call(server + "/api/state")[1]["cards"][0]
     assert (ryan["scan_grade"], ryan["judged_grade"], ryan["grading_gain"]) == ("8", "8", "-32.00")
@@ -2776,9 +2785,10 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
                   condition_grade="9", back_corners_seen="4", feed_edge_ceilings="[]")
     rows[0].update(common, card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN", corners_seen="2",
                    price_psa9="320.00")
-    rows[1].update(common, card_number="200", player="TOM SEAVER", card_code="1981-FLEER-200-SEAVER", corners_seen="4")
+    rows[1].update(common, card_number="200", player="TOM SEAVER", card_code="1981-FLEER-200-SEAVER",
+                   corners_seen="4", own_grade="9")
     rows[2].update(common, card_number="6", player="STEVE CARLTON", card_code="1981-FLEER-6-CARLTON", corners_seen="4",
-                   price_psa9="30.00")
+                   price_psa9="30.00", own_grade="9")
     app.write_catalogue(library, columns, rows)
     cards = call(server + "/api/state")[1]["cards"]
     assert [card["closer_look"] for card in cards] == [

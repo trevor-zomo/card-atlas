@@ -19,11 +19,22 @@ function gradeSummary(card) {
       reason: captureAdvice(typeof card.grade_review?.advice === "string" && card.grade_review.advice ||
         "Review both images and check the saved measurements.")};
   }
-  return card.review_summary || {
+  const saved = card.review_summary;
+  if (card.grading_status && saved) return {...saved, comparison:null};
+  const fallback = {
     source: card.own_grade ? "owner" : card.ai_grade ? "ai" : card.scan_grade ? "scan" : "none",
     grade: card.own_grade || card.ai_grade || card.scan_grade || null,
     recommendation: "Review before grading", reason: "Check the scans and available prices before deciding."
   };
+  if (priceUnconfirmed(card)) return {...fallback, recommendation:"Check identity",
+    reason:"The guide matched only the card number. Verify the player and set before using these prices."};
+  if ((saved?.comparison?.gain != null || saved?.recommendation === "Consider grading") && !quotedGrade(card)) {
+    const reason = "This scenario is excluded from submission totals. Check the grade, scan evidence and exact quote.";
+    if (saved.comparison && ["owner","ai"].includes(saved.source) && saved.grade === saved.comparison.grade)
+      return {...saved, hypothetical:true, recommendation:"Hypothetical comparison", reason};
+    return {...fallback, recommendation:"Grade needed", reason};
+  }
+  return saved || fallback;
 }
 function scanLimitReason(card) {
   return aiGradingPaused(card) ? gradeSummary(card).reason : card.grade_review?.limiter || card.condition_note;
@@ -127,7 +138,7 @@ function renderReviewPrices(card, summary, held) {
   }
   const comparison = !card.miscut && summary.comparison;
   const personal = amount(card.value) > 0 ? "Your value " + money(card.value) : "";
-  const quotes = [["Raw", card.price_ungraded], ...[8,9,10].map(g => ["PSA " + g, card["price_psa" + g]])];
+  const quotes = [["Raw", rawQuote(card)], ...[8,9,10].map(g => ["PSA " + g, priceAt(card, g)])];
   const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
   const large = quotes.some(([, value]) => reviewPrice(value).length > 7);
   const footer = comparison ? "Before shipping and selling fees" :
@@ -143,7 +154,7 @@ function renderReviewPrices(card, summary, held) {
   const data = comparison && comparison.grade != null && comparison.price != null;
   const metric = (label, value) => h("span", {}, h("span", {}, label), h("strong", {}, value));
   preview.append(h("button", {className:"value-link", type:"button", onclick:() => revealReview("price-details")},
-    data ? [metric("If PSA " + comparison.grade, gradeCash(comparison.price)),
+    data ? [summary.hypothetical && h("span", {}, "Hypothetical"), metric("If PSA " + comparison.grade, gradeCash(comparison.price)),
       metric("After " + gradeCash(comparison.fee) + " fee", gradeCash(comparison.net)),
       metric("vs. raw", gradeGain(comparison.gain))] :
       h("span", {}, personal || (hasQuotes ? "View prices by grade" : "Add prices")), collectionIcon("next")));
@@ -275,7 +286,7 @@ function renderCardReview(card) {
     card.miscut && !grade ? "Cut review" : gradeNames[source];
   const confidence = paused ? "Review scans" : r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
   const hero = $("review-summary");
-  const raw = summary.comparison ? gradeCash(summary.comparison.raw) : reviewPrice(card.price_ungraded);
+  const raw = summary.comparison ? gradeCash(summary.comparison.raw) : reviewPrice(rawQuote(card));
   const heading = h("div", {className:"review-headline"},
     grade ? score(title, grade) : h("h2", {}, title),
     grade && !paused && source === "owner" && card.ai_grade && score("AI estimate", card.ai_grade),
@@ -395,7 +406,7 @@ function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed
       h("tbody", {}, row("Your grade", c => c.own_grade), row("AI estimate", c => aiGradingPaused(c) ? "Paused" : c.ai_grade),
         row("Scan limit", c => aiGradingPaused(c) ? "" : c.scan_grade), row("Left / right", c => c.centering_left_right),
         row("Top / bottom", c => c.centering_top_bottom), row("Max wear", c => c.corner_wear && c.corner_wear + " mm"),
-        row("Raw", c => reviewPrice(c.price_ungraded)), ...[8,9,10].map(g => row("PSA " + g, c => reviewPrice(c["price_psa" + g]))))));
+        row("Raw", c => reviewPrice(rawQuote(c))), ...[8,9,10].map(g => row("PSA " + g, c => reviewPrice(priceAt(c,g)))))));
 }
 function compareChoices() {
   const card = current(), query = $("compare-search").value.trim().toLowerCase().split(/\s+/);

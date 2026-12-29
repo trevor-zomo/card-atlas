@@ -250,7 +250,7 @@ function loadGroups(load,items) {
     captured:{title:"Captures", cards:captures, count:load.captured},
     added:{title:"Cards added", cards:added},
     identified:{title:"Identified", cards:added.filter(c => !pending.has(c.card_id))},
-    priced:{title:"Priced", cards:added.filter(c => c.worth)},
+    priced:{title:"Priced", cards:added.filter(c => worth(c) > 0)},
     held:{title:"Held for review", cards:added.filter(c => {
       const check = checks.get(c.card_id);
       return c.needs_look || c.miscut || c.grade_review?.action === "verify" || c.grade_review?.conflict ||
@@ -396,7 +396,7 @@ function drawLoadCards(body,actions,load,items,filter) {
     const reason = card.duplicate === "rescan" ? "Linked to " + card.same_as : awaitingMatch(card) ? "Awaiting match" :
       filter === "copies" ? "Compare with " + card.same_as :
       ["backing","unverified","inspect","rescan"].includes(filter) && review?.advice ? captureAdvice(review.advice) :
-      filter === "priced" ? money(card.worth) :
+      filter === "priced" ? money(worth(card)) :
       check ? reviewName(check.kind) : card.protection ? "Protected" : card.miscut ? "Check the cut" :
       review?.conflict ? "Conflicting estimates" : aiGradingPaused(card) ? "Review scans" : card.needs_look ? "Check the scan" : card.card_code;
     const supported = load.coverage?.backing[cid];

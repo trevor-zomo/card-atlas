@@ -3487,9 +3487,22 @@ struct LanesTests {
             let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
             return try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
         }
-        let ordinary = try decoded("")
+        let stale = try decoded("")
+        #expect(stale.gradeReview?.aiPaused == nil && stale.hasAIGrade && stale.review.grade == 10)
+        #expect(stale.review.comparison == nil && stale.gradingGainAmount == nil)
+        let supported = #"""
+        {"card_id":"complete","front_file":"f.jpg","back_file":"b.jpg","ai_grade":"10","scan_grade":"10",
+         "submission_eligible":true,"price_unconfirmed":false,"price_ungraded":"8","price_psa10":"118",
+         "judged_grade":"10","judged_price":"118","grading_gain":"90",
+         "review_summary":{"source":"ai","grade":10,"recommendation":"Consider grading","reason":"Complete",
+           "comparison":{"grade":10,"price":11800,"raw":800,"fee":2000,"above_limit":false,"gain":9000}},
+         "grade_review":{"action":"inspect","edge_status":"clear","front_corners":4,"back_corners":4}}
+        """#
+        let complete = try JSONDecoder().decode(Card.self, from: Data(supported.utf8))
+        let ordinary = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(complete))
         #expect(ordinary.gradeReview?.aiPaused == nil && ordinary.hasAIGrade && ordinary.review.grade == 10)
         #expect(ordinary.review.comparison?.gain == 9000)
+        #expect(ordinary.submissionGainAmount == 90)
         let permitted = try decoded(#","ai_paused":false"#)
         #expect(permitted.gradeReview?.aiPaused == false && permitted.canRequestAIGrade)
         let verify = try decoded(#","ai_paused":false"#, action: "verify")

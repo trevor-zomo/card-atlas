@@ -480,12 +480,16 @@ class CardOpsMixin:
                 limit += f" AI grading paused. {issue.advice}"
                 scanned = None
             paused = miscut.held(row) or protection.held(row)
-            judged = prices.submission_quote(row)
+            judged = prices.judged_grade(row)
+            reason = prices.submission_hold(row, judged)
+            if reason:
+                judged = None
+            elif not prices._price(row, "price_ungraded"):
+                reason = "An ungraded price is needed to compare the gain after fees."
             gain = prices._quoted_gain(row, judged, fee)
             basis = ""
             if judged:
-                basis = ("Owner grade" if prices.own_grade(row) else
-                         "AI estimate" if prices.ai_grade(row) else "Scan ceiling")
+                basis = "Owner grade" if prices.own_grade(row) else "AI estimate"
             writer.writerow({
                 "card_id": row.get("card_id", ""),
                 "batch": row.get("batch", ""),
@@ -498,7 +502,8 @@ class CardOpsMixin:
                 "judged_basis": basis,
                 "centering_left_right": "" if paused else row.get("centering_left_right", ""),
                 "centering_top_bottom": "" if paused else row.get("centering_top_bottom", ""),
-                "price_ungraded": row.get("price_ungraded", ""),
+                "price_ungraded": row.get("price_ungraded", "") if prices._price(row, "price_ungraded") else "",
+                "submission_note": reason,
                 "judged_grade": str(judged[0]) if judged else "",
                 "judged_price": f"{judged[1]:.2f}" if judged else "",
                 "est_fee": f"{fee:.2f}",

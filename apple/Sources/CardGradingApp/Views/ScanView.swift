@@ -1510,13 +1510,13 @@ struct ScanView: View {
     /// The gain the list is ordered by: the grading gain, else the gain one grade higher.
     @ViewBuilder
     private func closerLookGain(_ card: Card) -> some View {
-        if let gain = card.gradingGainAmount {
+        if let gain = card.submissionGainAmount {
             PillBadge(
                 text: "\(CollectorStyle.signedMoney(gain, compact: true)) vs. raw",
                 tone: gain >= 0 ? .good : .alert,
                 compact: true
             )
-        } else if let longGain = card.longGainAmount {
+        } else if !card.guideScenarioOnly, let longGain = card.longGainAmount {
             PillBadge(
                 text: "\(CollectorStyle.signedMoney(longGain, compact: true)) a grade up",
                 tone: .gold,

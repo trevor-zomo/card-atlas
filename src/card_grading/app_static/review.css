@@ -424,7 +424,7 @@
 .review-quotes > div:first-child { padding-left: 0; border: none; }
 .review-quotes > div:last-child { padding-right: 0; }
 .review-quotes dt { color: var(--muted); font-size: 13px; font-weight: 520; }
-.review-quotes dd { font-size: 19px; font-weight: 650; margin: 2px 0 0; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
+.review-quotes dd { font-size: clamp(14px, 4.7cqw, 19px); font-weight: 650; margin: 2px 0 0; font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 #detail .review-comparison {
   display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 13px 10px;
   margin: 16px 0 8px; font-variant-numeric: tabular-nums;

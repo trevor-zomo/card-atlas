@@ -490,7 +490,8 @@ extension AppStore {
     public func requiresNonFeederCapture(_ card: Card) -> Bool {
         if let current = state.rescanSession?.current, current.cardID == card.cardId,
            current.feederAllowed != true { return true }
-        if card.feederHold?.isEmpty == false || card.automaticGradingPaused || card.gradeReview?.action == "verify"
+        if card.feederHold?.isEmpty == false || card.hasUnconfirmedPrice || card.automaticGradingPaused
+            || card.gradeReview?.action == "verify"
             || card.gradingStatus?.isEmpty == false || !card.setAside.isEmpty
             || card.keptApart == "yes" || card.worthGrading || CardLogic.triageStatus(of: card) == .submit { return true }
         let threshold = state.settings.keepValue > 0 ? state.settings.keepValue : LibrarySettings.defaults.keepValue

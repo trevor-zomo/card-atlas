@@ -500,6 +500,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var priceDearest: String
     public var priceProduct: String
     public var priceNote: String
+    /// Computed from the complete row before compact summaries omit individual evidence fields.
+    public var priceUnconfirmed: Bool?
+    public var submissionEligible: Bool?
     public var pricedAt: String
 
     // User fields
@@ -626,6 +629,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case priceDearest = "price_dearest"
         case priceProduct = "price_product"
         case priceNote = "price_note"
+        case priceUnconfirmed = "price_unconfirmed", submissionEligible = "submission_eligible"
         case pricedAt = "priced_at"
         case ownGrade = "own_grade"
         case keptApart = "kept_apart"
@@ -733,8 +737,12 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         aiExpected: String = "",
         aiModel: String = "",
         aiProbMap: [String: Double] = [:],
-        aiEV: AIGradeValue? = nil
+        aiEV: AIGradeValue? = nil,
+        priceUnconfirmed: Bool? = nil,
+        submissionEligible: Bool? = nil
     ) {
+        self.priceUnconfirmed = priceUnconfirmed
+        self.submissionEligible = submissionEligible
         self.aiGrade = aiGrade
         self.aiExpected = aiExpected
         self.aiModel = aiModel
@@ -816,6 +824,46 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         self.cornersSeen = cornersSeen
         self.closerLook = closerLook
         self.ladder = ladder
+        excludeUnverifiedProjections()
+    }
+
+    /// Old servers included the other player's quotes in snapshots and editable price fields.
+    /// Keep the matching explanation, product and personal value, never turn a candidate into a hand quote.
+    private mutating func excludeUnverifiedProjections() {
+        // Old pull notices can repeat a disputed payout. Keep the physical hold itself.
+        if !setAside.isEmpty {
+            if hasUnconfirmedPrice {
+                setAside = "Set aside and confirm the player and printing before relying on prices."
+            } else if setAside.localizedCaseInsensitiveContains("worth grading") && submissionGainAmount == nil {
+                setAside = "Set aside for inspection. There is no verified submission estimate."
+            }
+        }
+        guard hasUnconfirmedPrice else { return }
+        priceUngraded = ""
+        pricePsa1 = ""
+        pricePsa2 = ""
+        pricePsa3 = ""
+        pricePsa4 = ""
+        pricePsa5 = ""
+        pricePsa6 = ""
+        pricePsa7 = ""
+        pricePsa8 = ""
+        pricePsa9 = ""
+        pricePsa10 = ""
+        priceDearest = ""
+        worth = value
+        judgedGrade = ""
+        judgedPrice = ""
+        gradingGain = ""
+        worthGrading = false
+        longGrade = ""
+        longPrice = ""
+        longGain = ""
+        longShot = false
+        gradingNote = ""
+        ladder = []
+        aiEV = nil
+        reviewSummary = nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -876,6 +924,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         priceDearest = c.decodeFlexibleString(.priceDearest)
         priceProduct = c.decodeFlexibleString(.priceProduct)
         priceNote = c.decodeFlexibleString(.priceNote)
+        // A malformed signal cannot release a hold. Absence selects the legacy evidence checks.
+        priceUnconfirmed = c.contains(.priceUnconfirmed) ? ((try? c.decode(Bool.self, forKey: .priceUnconfirmed)) ?? true) : nil
+        submissionEligible = c.contains(.submissionEligible) ? ((try? c.decode(Bool.self, forKey: .submissionEligible)) ?? false) : nil
         pricedAt = c.decodeFlexibleString(.pricedAt)
         ownGrade = c.decodeFlexibleString(.ownGrade)
         value = c.decodeFlexibleString(.value)
@@ -922,5 +973,6 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         aiModel = c.decodeFlexibleString(.aiModel)
         aiProbMap = (try? c.decode([String: Double].self, forKey: .aiProbMap)) ?? [:]
         aiEV = try? c.decodeIfPresent(AIGradeValue.self, forKey: .aiEV)
+        excludeUnverifiedProjections()
     }
 }

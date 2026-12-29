@@ -438,7 +438,7 @@ struct CardAIGradeSectionView: View {
                     )
                 } else if let value = card.aiEV, let basis = card.modelPriceBasis {
                     NoticeBanner(
-                        text: "The model’s average gain is \(CollectorStyle.signedMoney(value.expectedNet)) after the \(CardLogic.formatMoney(value.fee)) fee "
+                        text: "The model’s hypothetical average gain is \(CollectorStyle.signedMoney(value.expectedNet)) after the \(CardLogic.formatMoney(value.fee)) fee "
                             + "against \(basis) of \(CardLogic.formatMoney(value.rawValue)). Exact prices cover \(percent(value.pCovered)) of outcomes."
                             + (value.profitChance.map { " Estimated chance of profit is \(percent($0))." }
                                 ?? " Profit chance is unknown. The average uses the nearest lower grade with a price, or the raw price."),
@@ -535,7 +535,7 @@ struct CardValueLadderSectionView: View {
 
     var body: some View {
         // Every row, its price, its net and its marks come from the server as they are.
-        let rows = card.ladder
+        let rows = card.hasUnconfirmedPrice ? [] : card.ladder
         let query = [card.year, card.brand, card.cardNumber.isEmpty ? nil : "#\(card.cardNumber)", card.player]
             .compactMap { ($0?.isEmpty == false) ? $0 : nil }
             .joined(separator: " ")
@@ -545,8 +545,10 @@ struct CardValueLadderSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Price by grade")
                         .font(.heading)
-                    Text(card.aiGradingPaused ? "Guide prices only. Grading is paused." :
-                         "Net vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
+                    Text(card.hasUnconfirmedPrice ? "Confirm the player and printing before using prices." :
+                         card.personalGradeScenario != nil ? "Your grade is hypothetical and excluded from submission estimates." :
+                         card.aiGradingPaused ? "Guide prices only. Grading is paused." :
+                         "Hypothetical gain vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -554,7 +556,8 @@ struct CardValueLadderSectionView: View {
             }
 
             if rows.isEmpty {
-                Text("No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
+                Text(card.hasUnconfirmedPrice ? "The guide matched the number alone. Check both scans." :
+                     "No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
                     .font(.reading)
                     .foregroundStyle(AppColors.muted)
             } else {
@@ -565,7 +568,9 @@ struct CardValueLadderSectionView: View {
                 }
             }
 
-            if !card.aiGradingPaused && card.reviewSummary == nil { gradingVerdict(card) }
+            if !card.aiGradingPaused && !card.hasUnconfirmedPrice && card.reviewSummary == nil && !card.guideScenarioOnly {
+                gradingVerdict(card)
+            }
 
             if !query.isEmpty,
                let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
@@ -597,19 +602,19 @@ struct CardValueLadderSectionView: View {
     /// What the server concludes about grading this card, in its own figures.
     @ViewBuilder
     private func gradingVerdict(_ card: Card) -> some View {
-        if card.worthGrading, let gain = card.gradingGainAmount {
+        if card.meetsGradingTarget, let gain = card.submissionGainAmount {
             NoticeBanner(
                 text: "Worth grading: \(CollectorStyle.signedMoney(gain)) after the fee"
                     + (card.judgedGrade.isEmpty ? "" : " at PSA \(card.judgedGrade)"),
                 tone: .good
             )
-        } else if card.longShot, let gain = card.longGainAmount {
+        } else if card.meetsHigherTarget, let gain = card.longGainAmount {
             NoticeBanner(
                 text: "Pays only in a top grade: \(CollectorStyle.signedMoney(gain)) after the fee"
                     + (card.longGrade.isEmpty ? "" : " at PSA \(card.longGrade)"),
                 tone: .gold
             )
-        } else if !card.gradingNote.isEmpty {
+        } else if card.hasSubmissionQuote && !card.gradingNote.isEmpty {
             NoticeBanner(text: "Grading: \(card.gradingNote)", tone: .neutral)
         }
     }
@@ -619,8 +624,7 @@ struct CardValueLadderSectionView: View {
         let above = row.aboveLimit(for: card)
         let highlight = !above && source != nil
         let price = row.isRaw ? card.rawQuoteAmount : CardLogic.amount(row.price).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
-        let net = !card.aiGradingPaused && !row.isRaw && card.rawQuoteAmount != nil && price != nil
-            ? CardLogic.amount(row.net) : nil
+        let net = row.scenarioGain(for: card)
         let amounts = Group {
             Text(price.map(CardLogic.formatMoney) ?? "\u{2014}")
                 .font(.item.weight(.semibold).monospacedDigit())
@@ -646,7 +650,7 @@ struct CardValueLadderSectionView: View {
                     .foregroundStyle(above ? AppColors.muted : AppColors.ink)
                 if let source {
                     PillBadge(text: source.title, tone: .accent, compact: true)
-                } else if !card.aiGradingPaused && row.isLong && !above {
+                } else if card.meetsHigherTarget && row.isLong && !above && !card.guideScenarioOnly {
                     PillBadge(text: "Long shot", tone: .neutral, compact: true)
                 }
                 if above {

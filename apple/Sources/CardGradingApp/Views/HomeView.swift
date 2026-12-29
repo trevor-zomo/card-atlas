@@ -232,7 +232,8 @@ struct HomeView: View {
                     title: "To send to PSA",
                     value: "\(queuedCount)",
                     subtitle: queuedCount > 0
-                        ? (queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
+                        ? (store.submissionValuesHeld ? "Review the queue" :
+                            queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
                         : "Nothing queued yet",
                     systemImage: "checkmark.seal.fill",
                     tint: AppColors.accent

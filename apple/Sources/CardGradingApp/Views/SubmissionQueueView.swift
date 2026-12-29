@@ -17,7 +17,7 @@ struct SubmissionQueueView: View {
     @State private var exportFailed: Bool = false
 
     private var submissionCards: [Card] { store.submissionQueueCards }
-    private var submissionKey: String { submissionCards.map(\.cardId).joined(separator: ",") }
+    @State private var exportedCards: [Card] = []
 
     var body: some View {
         NavigationStack {
@@ -53,7 +53,7 @@ struct SubmissionQueueView: View {
             #endif
             .toolbar {
                 ToolbarItemGroup(placement: .automatic) {
-                    if !submissionCards.isEmpty {
+                    if !submissionCards.isEmpty && !store.submissionValuesHeld {
                         exportButton
                     }
                 }
@@ -62,12 +62,12 @@ struct SubmissionQueueView: View {
                         .keyboardShortcut(.escape, modifiers: [])
                 }
             }
-            .task(id: submissionKey) {
+            .task(id: submissionCards) {
                 cachedCSV = ""
                 exportFailed = false
                 #if os(iOS)
                 // The share sheet needs the file in hand before it opens.
-                if !submissionCards.isEmpty {
+                if !submissionCards.isEmpty && !store.submissionValuesHeld {
                     await loadCSV(notify: false)
                 }
                 #endif
@@ -87,6 +87,7 @@ struct SubmissionQueueView: View {
     private var submissionSummaryStrip: some View {
         // Every figure here is the server's own sum for the cards marked to submit.
         let s = store.state.submission
+        let held = store.submissionValuesHeld
         let net = store.submissionNet
 
         return SectionCard {
@@ -99,7 +100,7 @@ struct SubmissionQueueView: View {
                         .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                if !submissionCards.isEmpty {
+                if !submissionCards.isEmpty && !store.submissionValuesHeld {
                     exportButton
                 }
             }
@@ -117,12 +118,12 @@ struct SubmissionQueueView: View {
                 )
                 summaryMetric(
                     label: "As they are",
-                    value: moneyText(s?.rawValue),
+                    value: held ? "—" : moneyText(s?.rawValue),
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Graded",
-                    value: moneyText(s?.gradedValue),
+                    value: held ? "—" : moneyText(s?.gradedValue),
                     tint: .primary
                 )
                 summaryMetric(
@@ -133,7 +134,19 @@ struct SubmissionQueueView: View {
                 )
             }
 
-            if exportFailed {
+            if held {
+                NoticeBanner(
+                    text: "Update the library server and refresh the queue. Some estimates cannot be verified, so payouts and CSV export are unavailable.",
+                    tone: .warn
+                )
+            } else if submissionCards.contains(where: { $0.submissionGainAmount == nil }) {
+                NoticeBanner(
+                    text: "Cards without an eligible grade and both exact quotes count only toward fees.",
+                    tone: .neutral
+                )
+            }
+
+            if exportFailed && !held {
                 NoticeBanner(
                     text: "The PSA CSV could not be exported. Check the connection to the server and try again.",
                     tone: .warn
@@ -177,7 +190,7 @@ struct SubmissionQueueView: View {
         .controlSize(.small)
         .disabled(isExporting || submissionCards.isEmpty)
         #else
-        if cachedCSV.isEmpty {
+        if cachedCSV.isEmpty || exportedCards != submissionCards {
             // No file from the server yet: fetch it, and say so if that fails.
             Button {
                 Task { await loadCSV(notify: true) }
@@ -238,7 +251,7 @@ struct SubmissionQueueView: View {
     // MARK: - Card Row
 
     private func queueCardRow(card: Card, allIds: [String]) -> some View {
-        let netGain = card.gradingGainAmount
+        let netGain = card.submissionGainAmount
 
         return HStack(spacing: 12) {
             Button {
@@ -279,12 +292,16 @@ struct SubmissionQueueView: View {
                                 PillBadge(text: est.capitalized, tone: .neutral, compact: true)
                             }
 
-                            if let g = netGain {
+                            if card.hasUnconfirmedPrice {
+                                PillBadge(text: "Check identity", tone: .warn, compact: true)
+                            } else if let g = netGain {
                                 PillBadge(
                                     text: "\(CollectorStyle.signedMoney(g, compact: true)) vs. raw",
                                     tone: g >= 0 ? .good : .alert,
                                     compact: true
                                 )
+                            } else if !store.submissionValuesHeld {
+                                PillBadge(text: "Fee only", tone: .neutral, compact: true)
                             }
                         }
                     }
@@ -314,7 +331,11 @@ struct SubmissionQueueView: View {
     private func loadCSV(notify: Bool) async {
         isExporting = true
         defer { isExporting = false }
-        if let csv = await store.exportSubmissionCSV(notify: notify), !csv.isEmpty {
+        let cards = submissionCards
+        let csv = await store.exportSubmissionCSV(notify: notify)
+        guard !Task.isCancelled, cards == submissionCards, !store.submissionValuesHeld else { return }
+        if let csv, !csv.isEmpty {
+            exportedCards = cards
             cachedCSV = csv
             exportFailed = false
         } else {
@@ -326,7 +347,7 @@ struct SubmissionQueueView: View {
     #if os(macOS)
     private func exportCSVMac() async {
         await loadCSV(notify: true)
-        guard !cachedCSV.isEmpty else { return }
+        guard !cachedCSV.isEmpty, exportedCards == submissionCards, !store.submissionValuesHeld else { return }
         let csv = cachedCSV
 
         let panel = NSSavePanel()

@@ -151,13 +151,41 @@ public extension Card {
                                      recommendation: miscut == "review" ? "Check for a miscut" : "Marked as a miscut",
                                      reason: "Inspect both faces for a strip of a neighboring design.")
         }
+        if hasUnconfirmedPrice {
+            let grade = owner ?? aiGradeNumber
+            return CardReviewSummary(source: owner != nil ? .owner : grade != nil ? .ai : .none, grade: grade,
+                                     interval: nil, recommendation: "Check identity",
+                                     reason: "The guide matched only the card number. Confirm the player and printing before using prices.")
+        }
         if aiGradingPaused {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
                                      recommendation: "AI grading paused", reason: gradeReviewAdvice)
         }
         // A cached AI comparison must not stand in for a newly saved personal grade.
         let model = Int(aiGrade), limit = Int(scanGrade)
+        if submissionEligible != nil || !frontFile.isEmpty || !backFile.isEmpty || gradeReview != nil {
+            let source: CardReviewSummary.Source = owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none
+            if pendingPriceEvidence {
+                return CardReviewSummary(source: source, grade: owner ?? model ?? limit, interval: nil,
+                                         recommendation: "Review the scan",
+                                         reason: "Check the corners and edges before relying on a submission estimate.")
+            }
+            if selectedPriceGrade == nil {
+                return CardReviewSummary(source: source, grade: limit, interval: nil, recommendation: "Grade needed",
+                                         reason: "A scan limit alone cannot select a submission grade.")
+            }
+            if !hasSubmissionQuote || rawQuoteAmount == nil || !comparisonAgrees {
+                return CardReviewSummary(source: source, grade: owner ?? model, interval: nil,
+                                         recommendation: "Check the grade and quotes",
+                                         reason: "A gain needs an eligible grade, its exact price and a separate raw quote.")
+            }
+        }
         if let summary = reviewSummary {
+            if guideScenarioOnly, summary.comparison?.gain != nil {
+                return CardReviewSummary(comparison: summary.comparison, source: summary.source, grade: summary.grade,
+                                         interval: summary.interval, recommendation: "Hypothetical guide comparison",
+                                         reason: "Select a grade before using this card in submission estimates.")
+            }
             let selected = owner ?? model
             if selected == nil || (summary.grade == selected && summary.source == (owner != nil ? .owner : .ai) &&
                                     (summary.comparison?.grade == nil || summary.comparison?.grade == selected)) {
@@ -169,6 +197,45 @@ public extension Card {
             grade: owner ?? model ?? limit, interval: nil, recommendation: "Review before grading",
             reason: "Check the scans and available prices before deciding."
         )
+    }
+
+    /// Compare cents, never a rounded headline, and use only the selected grade's own quote.
+    private func matchesQuote(_ quote: CardReviewSummary.Comparison, at grade: Int) -> Bool {
+        guard (1...10).contains(grade), quote.grade == grade, !quote.aboveLimit, quote.fee >= 0,
+              let raw = rawQuoteAmount, let price = CardLogic.amount(gradeQuotes[grade - 1]), price.isFinite, price > 0,
+              let rawCents = quote.raw, Double(rawCents) == (raw * 100).rounded(),
+              let cents = quote.price, Double(cents) == (price * 100).rounded() else { return false }
+        if let amount = quote.breakEven, Double(amount) != Double(rawCents) + Double(quote.fee) { return false }
+        if let net = quote.net, Double(net) != Double(cents) - Double(quote.fee) { return false }
+        if let gain = quote.gain, Double(gain) != Double(cents) - Double(quote.fee) - Double(rawCents) { return false }
+        return true
+    }
+
+    internal var comparisonAgrees: Bool {
+        guard let grade = selectedPriceGrade, let quote = reviewSummary?.comparison, quote.grade == grade else { return true }
+        guard matchesQuote(quote, at: grade), let gain = quote.gain else { return false }
+        return gradingGain.isEmpty || CardLogic.amount(gradingGain).map { ($0 * 100).rounded() == Double(gain) } == true
+    }
+
+    /// Keep an explicitly chosen personal scenario separate from a submitted grade and its totals.
+    var personalGradeScenario: CardReviewSummary.Comparison? {
+        guard !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
+              !CardLogic.isRescan(self), gradeReview?.action != "verify", !frontFile.isEmpty,
+              !backFile.isEmpty, frontFile != backFile,
+              let owner = Int(ownGrade), (1...10).contains(owner), owner <= (priceCeiling ?? 10),
+              let summary = reviewSummary, summary.source == .owner, summary.grade == owner,
+              let quote = summary.comparison, matchesQuote(quote, at: owner) else { return nil }
+        if quote.gain != nil { return quote }
+        // A paused card may retain only a hypothetical gain on the exact ladder rung.
+        // Require an independently matching amount and never infer missing proceeds.
+        let rows = ladder.filter { Int($0.grade) == owner }
+        guard rows.count == 1, let row = rows.first, !row.ruledOut,
+              let price = quote.price, let raw = quote.raw,
+              let sale = CardLogic.amount(row.price), (sale * 100).rounded() == Double(price),
+              let amount = CardLogic.amount(row.net), let gain = Int(exactly: (amount * 100).rounded()),
+              Double(gain) == Double(price) - Double(quote.fee) - Double(raw) else { return nil }
+        return .init(grade: owner, raw: raw, price: price, net: nil, gain: gain,
+                     breakEven: quote.breakEven, fee: quote.fee, aboveLimit: false)
     }
 
     /// The server's supported sites can be fewer than the tips measured in the cropped images.
@@ -245,13 +312,23 @@ public extension Card {
 public extension LadderRow {
     /// A lower-priced fallback is a quote for its own grade, never the grade shown on the card.
     func source(for card: Card) -> CardReviewSummary.Source? {
-        guard !card.aiGradingPaused, let number = Int(grade), number == card.review.grade else { return nil }
+        guard !card.hasUnconfirmedPrice, !card.aiGradingPaused,
+              let number = Int(grade), number == card.review.grade else { return nil }
         return card.review.source
+    }
+
+    /// A guide ladder describes hypothetical outcomes. Exclude grades beyond the scan limit.
+    func scenarioGain(for card: Card) -> Double? {
+        guard !isRaw, !card.hasUnconfirmedPrice, !card.pendingPriceEvidence, !aboveLimit(for: card),
+              card.rawQuoteAmount != nil, let grade = Int(grade), (1...10).contains(grade),
+              let exact = CardLogic.amount(card.gradeQuotes[grade - 1]), exact.isFinite, exact > 0,
+              CardLogic.amount(price) == exact, let amount = CardLogic.amount(net), amount.isFinite else { return nil }
+        return amount
     }
 
     func aboveLimit(for card: Card) -> Bool {
         guard !card.aiGradingPaused else { return false }
-        guard let number = Int(grade), let limit = Int(card.scanGrade), limit > 0 else { return ruledOut }
+        guard let number = Int(grade), let limit = card.priceCeiling, limit > 0 else { return ruledOut }
         return ruledOut || number > limit
     }
 }

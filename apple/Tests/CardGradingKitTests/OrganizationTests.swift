@@ -256,3 +256,182 @@ struct OrganizationTests {
         #expect(draft.issue(count: 3) == nil)
     }
 }
+
+@Suite("Evidence and identity checks on submission amounts")
+struct SubmissionEligibilityTests {
+    private static let numberNote = "looked up by its card number alone: the card's name was not read with certainty"
+    private static let sites = ["front", "back"].flatMap { side in
+        ["top-left", "top-right", "bottom-left", "bottom-right"].map { side + " " + $0 }
+    }.joined(separator: "|")
+
+    private func card(_ extra: [String: Any] = [:], edge: String = "clear", legacy: Bool = false) throws -> Card {
+        let comparison: [String: Any] = ["grade": 8, "raw": 1000, "price": 15000, "fee": 2500, "net": 12500,
+                                           "gain": 11500, "break_even": 3500, "above_limit": false]
+        let summary: [String: Any] = ["source": "owner", "grade": 8, "recommendation": "Consider grading",
+                                      "reason": "An old snapshot", "comparison": comparison]
+        let review: [String: Any] = ["front_corners": 4, "back_corners": 4, "ceiling": 9, "ai_paused": false,
+                                     "action": "inspect", "edge_status": edge]
+        var row: [String: Any] = [
+            "card_id": "scan", "year": "1976", "front_file": "front.jpg", "back_file": "back.jpg",
+            "own_grade": "8", "scan_grade": "9", "triage": "submit", "price_ungraded": "10",
+            "price_psa8": "150", "price_psa9": "210", "price_psa10": "500", "worth": "10",
+            "judged_grade": "8", "judged_price": "150", "grading_gain": "115", "worth_grading": true,
+            "long_grade": "9", "long_price": "210", "long_gain": "175", "long_shot": true,
+            "review_summary": summary, "grade_review": review, "set_aside": "worth grading: about $115",
+            "ladder": [["grade": "8", "price": "150", "net": "115"]]
+        ]
+        if !legacy {
+            row["submission_eligible"] = true
+            row["price_unconfirmed"] = false
+        }
+        row.merge(extra) { _, new in new }
+        return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    @Test("Number-only candidates never become another player's raw price or editable quotes")
+    func numberOnly() throws {
+        for note in [Self.numberNote, "no sales; " + Self.numberNote + "; check printing"] {
+            let legacy = try card(["price_note": note, "price_product": "Other player", "value": "30"], legacy: true)
+            #expect(legacy.hasUnconfirmedPrice && legacy.rawQuoteAmount == nil && legacy.worthAmount == 30)
+            #expect(legacy.gradingGainAmount == nil && !legacy.meetsHigherTarget && !legacy.meetsGradingTarget)
+            #expect(!CardLogic.hasAnyPrice(legacy) && CardLogic.bestPricedGrade(legacy) == nil)
+            #expect(legacy.review.recommendation == "Check identity" && legacy.review.comparison == nil)
+            #expect(!legacy.setAside.isEmpty && !legacy.setAside.contains("$"))
+            #expect(legacy.priceProduct == "Other player" && legacy.ownGrade == "8" && legacy.priceNote == note)
+            #expect(legacy.ladder.isEmpty && legacy.judgedPrice.isEmpty && legacy.longPrice.isEmpty)
+            #expect(CardEditDraft(legacy).values.pricePsa8.isEmpty)
+            let manual = try card(["price_note": note, "price_product": "entered by hand"])
+            #expect(!manual.hasUnconfirmedPrice && manual.submissionGainAmount == 115)
+        }
+        for flag: Any in [true, "false", NSNull()] {
+            let candidate = try card(["price_unconfirmed": flag])
+            #expect(candidate.rawQuoteAmount == nil && candidate.submissionGainAmount == nil)
+            #expect(candidate.worthAmount == 0 && candidate.personalGradeScenario == nil)
+        }
+    }
+
+    @Test("A complete compact receipt can omit sites. Incomplete legacy evidence cannot fund a submission.")
+    func summaryReceipts() throws {
+        let clear = try card()
+        #expect(clear.submissionGainAmount == 115 && clear.hasSubmissionQuote && clear.meetsGradingTarget)
+        #expect(clear.review.comparison?.gain == 11500)
+        let restored = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(clear))
+        #expect(restored.submissionEligible == true && restored.priceUnconfirmed == false)
+        #expect(restored.submissionGainAmount == 115)
+        let verified = try card(["backing_sites": Self.sites], legacy: true)
+        #expect(verified.submissionGainAmount == 115)
+        for fields: [String: Any] in [[:], ["backing_sites": ""], ["backing_sites": "front top-left"],
+                                      ["backing_sites": "bad"], ["backing_sites": Self.sites, "measurement_hold": "yes"]] {
+            let held = try card(fields, legacy: true)
+            #expect(held.submissionGainAmount == nil && !held.meetsGradingTarget && held.longGainAmount == nil)
+            #expect(held.review.comparison == nil && held.review.recommendation != "Consider grading")
+        }
+        for flag: Any in [false, "true", NSNull()] {
+            let blocked = try card(["submission_eligible": flag])
+            #expect(blocked.gradingGainAmount == nil && blocked.longGainAmount == nil)
+        }
+        let noRaw = try card(["price_ungraded": ""])
+        #expect(noRaw.hasSubmissionQuote && noRaw.submissionGainAmount == nil)
+        #expect(noRaw.review.comparison == nil && noRaw.personalGradeScenario == nil)
+    }
+
+    @Test("Unverified backing can retain a labelled personal scenario without any payout")
+    func personalScenario() throws {
+        for edge in ["pending", "incomplete", "sensitive"] {
+            let held = try card(["submission_eligible": false, "grading_gain": "", "judged_price": ""], edge: edge)
+            #expect(held.submissionGainAmount == nil && held.longGainAmount == nil && !held.meetsGradingTarget)
+            #expect(held.review.comparison == nil && held.personalGradeScenario?.gain == 11500)
+            #expect(!held.setAside.isEmpty && !held.setAside.contains("$"))
+        }
+        for fields in [["protection": "manual"], ["own_grade": "9"], ["price_psa8": "20"],
+                       ["price_ungraded": "8"], ["measurement_hold": "yes"]] {
+            let held = try card(fields, edge: "pending")
+            #expect(held.personalGradeScenario == nil && held.submissionGainAmount == nil)
+        }
+    }
+
+    @Test("A paused owner comparison can use only the matching hypothetical ladder amount")
+    func personalLadder() throws {
+        let comparison: [String: Any] = ["grade": 8, "raw": 1000, "price": 15000, "fee": 2500,
+                                          "break_even": 3500, "above_limit": false]
+        let summary: [String: Any] = ["source": "owner", "grade": 8, "recommendation": "Check saved scans",
+                                      "reason": "Review the edges", "comparison": comparison]
+        let row = ["grade": "8", "price": "150", "net": "115"]
+        var data: [String: Any] = ["grading_gain": "", "submission_eligible": false, "review_summary": summary]
+        let held = try card(data, edge: "pending")
+        #expect(held.personalGradeScenario?.gain == 11500 && held.personalGradeScenario?.net == nil)
+        #expect(held.submissionGainAmount == nil && held.review.comparison == nil && !held.meetsGradingTarget)
+        for rows in [[], [row, row], [["grade": "7", "price": "150", "net": "115"]],
+                     [["grade": "8", "price": "155", "net": "115"]], [["grade": "8", "price": "150", "net": "125"]]] {
+            data["ladder"] = rows
+            #expect(try card(data, edge: "pending").personalGradeScenario == nil)
+        }
+        let stale = try card(["price_ungraded": "11"])
+        #expect(stale.submissionGainAmount == nil && stale.review.comparison == nil)
+    }
+
+    @Test("A pre-1980 limit is not a grade. Keep only explicitly hypothetical guide ladder outcomes.")
+    func ceilingOnly() throws {
+        for grade in ["7", "8"] {
+            let scan = try card(["own_grade": "", "ai_grade": "", "judged_grade": grade,
+                                 "price_psa" + grade: "125", "judged_price": "125", "grading_gain": "90",
+                                 "submission_eligible": false])
+            #expect(scan.review.grade == 9 && scan.review.source == .scan && scan.review.comparison == nil)
+            #expect(scan.review.recommendation == "Grade needed")
+            #expect(scan.gradingGainAmount == nil && scan.longGainAmount == nil && !scan.meetsGradingTarget)
+            let rung = LadderRow(grade: grade, price: "125", net: "90")
+            #expect(rung.scenarioGain(for: scan) == 90 && rung.source(for: scan) == nil)
+        }
+        let guide = Card(cardId: "guide", scanGrade: "9", gradingGain: "90")
+        #expect(guide.guideScenarioOnly && guide.gradingGainAmount == 90 && guide.submissionGainAmount == nil)
+    }
+
+    @Test("The next grade must be a supported, exact quote within both limits")
+    func higherGrade() throws {
+        func filtered(_ card: Card) -> [Card] {
+            CardLogic.filterAndSort(cards: [card], search: "", batch: "", filter: .longshot, sort: .scan, activeSet: nil)
+        }
+        let allowed = try card()
+        #expect(allowed.longGainAmount == 175 && filtered(allowed).count == 1)
+        for source in ["own_grade", "ai_grade"] {
+            var fields = ["own_grade": "", "judged_grade": "9", "judged_price": "210", "long_grade": "10",
+                          "long_price": "500", "long_gain": "465", "grading_gain": "175"]
+            fields[source] = "9"
+            let limited = try card(fields)
+            #expect(limited.gradingGainAmount == 175 && limited.longGainAmount == nil)
+            #expect(!limited.meetsHigherTarget && filtered(limited).isEmpty)
+            let rung = LadderRow(grade: "10", price: "500", net: "465", mark: "long")
+            #expect(rung.aboveLimit(for: limited) && rung.scenarioGain(for: limited) == nil)
+        }
+        let stale = try card(["long_price": "500"])
+        #expect(stale.longGainAmount == nil && filtered(stale).isEmpty)
+    }
+
+    @MainActor @Test("Mixed queues trust an eligible receipt, never an older paid-out hold")
+    func mixedQueue() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let name = "CardGradingKitTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = AppStore(defaultServerURL: "", cache: OfflineCache(directory: temp),
+                             guideStore: OfflineGuideStore(directory: temp), uploadQueue: UploadQueue(directory: temp),
+                             userDefaults: defaults)
+        let clear = try card()
+        let pending = try card(["card_id": "held", "submission_eligible": false, "grading_gain": ""], edge: "pending")
+        store.state.cards = [clear, pending]
+        store.state.submission = SubmissionTotals(cards: 2, fees: "50", rawValue: "20", gradedValue: "160", net: "90")
+        #expect(store.submissionNet == 90 && !store.submissionValuesHeld && store.worthGradingCount == 1)
+        store.state.submission?.cards = 3
+        #expect(store.submissionNet == nil && store.submissionValuesHeld)
+        store.state.submission?.cards = 2
+        store.state.cards[1] = try card(["card_id": "old"], edge: "pending", legacy: true)
+        store.state.submission?.net = "230"
+        #expect(store.submissionNet == nil && store.submissionValuesHeld && store.submissionCount == 2)
+        store.state.cards[1] = try card(["card_id": "unknown", "price_note": Self.numberNote], legacy: true)
+        store.state.totals = LibraryTotals(cards: 2, value: "20")
+        #expect(store.libraryValue == nil && store.valuedCardCount == 1 && store.submissionNet == nil)
+        let unconfirmed = Card(cardId: "held", priceUngraded: "100", priceNote: Self.numberNote)
+        #expect(unconfirmed.priceUngraded.isEmpty && store.requiresNonFeederCapture(unconfirmed))
+    }
+}

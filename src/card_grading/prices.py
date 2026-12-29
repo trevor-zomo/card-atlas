@@ -392,8 +392,15 @@ def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = Tru
             price_row(row, library)
 
 
+def unconfirmed_price(row: dict) -> bool:
+    """A number-only listing can remain a search lead without pricing the displayed player."""
+    return row.get("price_product") != BY_HAND and (
+        row.get("price_unconfirmed") is True or NOTE_BY_NUMBER in (row.get("price_note") or ""))
+
+
 def _price(row: dict, column: str) -> float:
-    if column != "value" and miscut.held(row) and row.get("price_product") != BY_HAND:
+    if column != "value" and ((miscut.held(row) and row.get("price_product") != BY_HAND)
+                              or unconfirmed_price(row)):
         return 0
     return float(_amount(row.get(column) or "") or 0)
 
@@ -536,6 +543,8 @@ def _grading_hold(row: dict) -> str:
         return miscut.PRICE_NOTE
     if protection.held(row):
         return protection.PAUSED
+    if unconfirmed_price(row):
+        return "Check the player and printing. The guide matched only the card number."
     if issue := confidence.capture_issue(row):
         return issue.advice
     if confidence.scan_record(row):
@@ -566,11 +575,29 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     return None
 
 
-def submission_quote(row: dict) -> tuple[int, float] | None:
-    """A lower grade in a guide-only comparison cannot stand in for a submitted grade."""
-    judged = judged_grade(row)
+def submission_hold(row: dict, judged: tuple[int, float] | None) -> str:
+    """A possible grade in a price ladder cannot set the value of a physical submission."""
+    from card_grading import confidence
+
+    if reason := _grading_hold(row):
+        return reason
+    if confidence.has_capture(row):
+        if issue := confidence.ai_issue(row):
+            return issue.advice
     requested = own_grade(row) or ai_grade(row)
-    return None if judged and requested and judged[0] != requested else judged
+    if not requested:
+        return "Choose an owner grade or a current estimate. A measured limit alone cannot price a submission."
+    if confidence.has_capture(row) and requested > ruled_out_above(row):
+        return f"Grade {requested} is above the measured limit."
+    if not judged or judged[0] != requested:
+        return f"Check the price at grade {requested}. A price for another grade cannot be used."
+    return ""
+
+
+def submission_quote(row: dict) -> tuple[int, float] | None:
+    """Use only a supported, selected grade with its own price."""
+    judged = judged_grade(row)
+    return None if submission_hold(row, judged) else judged
 
 
 def long_shot(row: dict) -> tuple[int, float] | None:
@@ -585,11 +612,10 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     explicit = own_grade(row) or ai_grade(row)
     if explicit is not None:
         next_grade = explicit + 1
-        if not own_grade(row):
-            from card_grading import confidence
+        from card_grading import confidence
 
-            if confidence.scan_record(row) and next_grade > ruled_out_above(row):
-                return None
+        if confidence.scan_record(row) and next_grade > ruled_out_above(row):
+            return None
         column = GRADED_FIELDS.get(next_grade)
         if column and (amount := _price(row, column)) > 0:
             return next_grade, amount
@@ -658,7 +684,10 @@ class GradingOutlook:
         if worth >= keep_value > 0:
             reasons.append(f"sells for about ${worth:,.0f} as it is")
         gain = self.gain
-        if self.judged and gain is not None and gain >= min_gain:
+        from card_grading import confidence
+
+        if (self.judged and gain is not None and gain >= min_gain
+                and (not confidence.has_capture(row) or not submission_hold(row, self.judged))):
             caveat = ""
             if primary_grade(row) is None:
                 caveat = ", but its scan says nothing of its condition"
@@ -890,7 +919,7 @@ def main(argv: list[str] | None = None) -> None:
     except (PriceError, pricedb.PriceDbError, OSError) as error:
         raise SystemExit(str(error)) from error
 
-    from card_grading import app_cards, evidence_checks, specimens
+    from card_grading import app_cards, confidence, evidence_checks, specimens
 
     with catalogue_lock(args.library):
         _, catalogue_rows = read_catalogue(args.library / CATALOGUE_FILE)
@@ -902,7 +931,8 @@ def main(argv: list[str] | None = None) -> None:
                 if duplicates.original(r) and r["card_id"] not in sent]
 
     def listed(title: str, gain, grade) -> None:
-        gains = [(gain(row), row) for row in rows if _price(row, "price_ungraded") > 0]
+        gains = [(gain(row), row) for row in rows if _price(row, "price_ungraded") > 0
+                 and (not confidence.has_capture(row) or submission_quote(row))]
         worth = sorted(((earned, row) for earned, row in gains if earned is not None and earned >= args.min_gain),
                        key=lambda pair: -pair[0])
         if worth:

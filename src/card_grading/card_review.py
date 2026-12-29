@@ -28,7 +28,7 @@ def _interval(prediction: int | None, probabilities: dict[int, float]) -> dict |
 def _comparison(card: dict, grade: int | None, fee: float) -> dict | None:
     """A single grade's proceeds and the sale price needed to match raw, before shipping."""
     if (protection.held(card) or miscut.held(card) or not duplicates.original(card) or not card.get("card_code")
-            or card.get("price_note") == prices.NOTE_BY_NUMBER):
+            or prices.unconfirmed_price(card)):
         return None
     raw = grading_plan.quote(card, "price_ungraded")
     cost = grading_plan.cents(fee)
@@ -65,7 +65,7 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Check the original", "Use the original physical copy for the grading decision."
     if not card.get("card_code"):
         return "Check identity", "Confirm the player, year, set and number before comparing prices."
-    if card.get("price_note") == prices.NOTE_BY_NUMBER:
+    if prices.unconfirmed_price(card):
         return "Check identity", "The guide matched only the card number. Confirm the player and printing."
     if protection.held(card):
         return "Protected card", protection.ADVICE
@@ -81,6 +81,8 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Review the scan", hold.advice
     if own and (problem := confidence.owner_issue(card)):
         return "Review the scan", problem
+    if own and review["ai_paused"] and confidence.has_capture(card):
+        return "Check saved scans", review["advice"]
     if own is None and review["action"] == "measure":
         return "Check saved scans", "Choose Measure scans to update the corner and edge checks using your saved images."
     if own is None and review["ai_paused"]:
@@ -139,7 +141,7 @@ def summary(card: dict, settings: dict, probabilities: dict[int, float]) -> dict
     interval = _interval(prediction, probabilities)
     comparison = _comparison(card, own or prediction, settings["fee"])
     if (comparison and confidence.has_capture(card)
-            and (comparison["above_limit"] or (own and confidence.owner_issue(card)))):
+            and (comparison["above_limit"] or review["ai_paused"] or (own and confidence.owner_issue(card)))):
         # Preserve the requested quote and the reason it cannot fund grading.
         comparison.update(gain=None, net=None)
     recommendation, reason = _recommendation(card, settings, own, comparison, interval)

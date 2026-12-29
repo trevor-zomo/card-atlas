@@ -239,8 +239,8 @@ struct GradingDecisionView: View {
                         GridRow {
                             Text("\(row.grade)" + (row.aboveLimit ? "*" : ""))
                             Text(gradeCash(row.price))
-                            Text(gradeCash(row.net))
-                            Text(gradeCash(row.gain, signed: true)).fontWeight(.semibold)
+                            Text(gradeCash(row.aboveLimit ? nil : row.net))
+                            Text(gradeCash(row.aboveLimit ? nil : row.gain, signed: true)).fontWeight(.semibold)
                         }.font(.item.monospacedDigit()).foregroundStyle(row.aboveLimit ? AppColors.muted : AppColors.ink)
                           .accessibilityElement(children: .combine)
                     }

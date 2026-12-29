@@ -23,7 +23,7 @@ function renderHome(kept = state.cards?.filter(card => !isRescan(card))) {
   }
   if (!state.home?.inbox || !state.home.storage) return;
   const priced = kept.filter(valued).length;
-  collectionOverview(host, kept, priced, state.totals);
+  collectionOverview(host, kept, priced, confirmedTotals(kept));
 }
 
 function topSets() {

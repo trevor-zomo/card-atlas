@@ -706,6 +706,8 @@ def test_folder_glare_survives_link_and_edit_until_the_copy_is_separated(api):
         api.update_card(cid, dict(year="1991", brand="TOPPS", card_number="1", player="TEST PLAYER",
                                   price_ungraded="4", price_psa9="100", triage="" if repeat else "submit"))
         if not repeat:
+            assert not api.measure_card(cid)["grading_gain"]
+            api.update_card(cid, {"own_grade": "9"})
             assert not row.get("capture_checks") and api.measure_card(cid)["grading_gain"] == "71.00"
     first, peer = app.read_catalogue(api.library)[1]
     assert json.loads(peer["capture_checks"]) == [{"code": "glare", "side": "back"}]

@@ -3126,6 +3126,194 @@ async function verifyScanPolling() {
   if (testFeeder && !errors.length) report.feeder = await verifyFeeder(html);
   if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.paper = await verifyPaperGuides();
   if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.cornerViews = await verifyCalibrationCorners();
+  // --pricing-handling exercises only in-memory eligibility, without dispatching any requests.
+  if (flags.includes("--pricing-handling") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const old = run("({cards:state.cards, home:state.home, settings:state.settings, rescan_session:state.rescan_session})");
+    const card = {card_id:"handled", batch:"A", scanned_at:"test", edit_version:"edit", image_revision:"image",
+      year:"1976", closer_look:"Check the corners", price_ungraded:"0.50", price_psa10:"500", scan_grade:"9"};
+    const note = "looked up by its card number alone: the card's name was not read with certainty";
+    const pulls = (kind, state = "waiting") => [{card_id:card.card_id, kinds:[kind], state}];
+    const drafts = run("cardEdits");
+    const check = (fields, held, list = []) => {
+      page.handlingCard = {...card, ...fields};
+      page.handlingPulls = list;
+      run("state.cards=[handlingCard]; state.home.storage.pulls=handlingPulls");
+      assert.equal(run("requiresNonFeeder(handlingCard)"), held, JSON.stringify(fields));
+      assert.equal(run("closerAllowed()"), !held);
+      assert.equal(run('targetProblem({...rescanTarget(handlingCard),source:"feeder"}) === fileAdvice'),held);
+      for (const source of ["photos", "folder"]) {
+        const target = run("rescanTarget(handlingCard)");
+        assert.equal(run("targetProblem")({...target, source}), "");
+      }
+    };
+    try {
+      run('state.home={...state.home,storage:{pulls:[]}}; state.settings={fee:25,min_gain:50,keep_value:5}; state.rescan_session=null');
+      check({},false);
+      check({price_unconfirmed:true,price_ungraded:"",worth:"",submission_eligible:false},true);
+      check({price_note:"Additional check; " + note},true);
+      check({price_note:note,price_product:"entered by hand"},false);
+      check({price_unconfirmed:"false"},true);
+      for (const fields of [{feeder_hold:"Same-copy hold"}, {worth_grading:true}, {set_aside:"Pull"},
+          {kept_apart:"yes"}, {triage:"submit"}, {price_dearest:"5"}, {value:"7"}, {price_ungraded:"10",value:"0.01"},
+          {price_ungraded:"unknown"}, {worth:"-1"}, {price_dearest:"NaN"},
+          {own_grade:"8",price_psa8:"75.50",submission_eligible:false}, {ai_grade:"8",price_psa8:"150"},
+          {grade_review:{ai_paused:true}, price_psa8:"150"}, {price_psa7:"80"}, {judged_price:"150"}])
+        check(fields,true);
+      check({price_psa8:"75.49",price_psa7:"150"},false);
+      check({price_psa9:"150"},false); // Pre-1980 scenario stops at eight.
+      check({year:"1980",price_psa9:"150"},true);
+      check({year:"1980",price_psa9:"150",scan_grade:"8"},false);
+      check({year:"1980",own_grade:"9",price_psa9:"35",scan_grade:"10",long_shot:true,long_price:"500"},false);
+      for (const kind of ["review","personal","rescan"]) check({},false,pulls(kind));
+      for (const kind of ["aside","submit"]) {
+        check({},true,pulls(kind));
+        check({},true,pulls(kind,"pulled"));
+        check({},false,pulls(kind,"returned"));
+      }
+      for (const draft of [{pending:[{price_psa8:"100"}],failed:{}}, {pending:[],failed:{own_grade:{value:"8"}}}]) {
+        drafts.set(card.card_id, draft);
+        check({},true);
+        drafts.delete(card.card_id);
+      }
+      check({},false);
+      report.pricingHandling = {candidateHeld:true, retainedPulls:true, highFallbackHeld:true, ordinaryAllowed:true};
+    } finally {
+      drafts.delete(card.card_id);
+      page.previousHandling = old;
+      run("Object.assign(state,previousHandling)");
+    }
+  }
+  // --pricing-evidence checks the manual PSA queue against stale and current library responses.
+  if (flags.includes("--pricing-evidence") && !errors.length) {
+    const run = script => vm.runInContext(script, page), $ = getElementById;
+    const previous = run("({cards:state.cards, submission:state.submission})");
+    const filter = $("filter").value, selectedOptions = $("filter").selectedOptions;
+    const {gain, gain10, worthGrading, longShot, expectedNet, rawQuote, gradedPrice, gradeSummary, setAsideReason,
+      confirmedTotals, editValue, renderCardReview, renderLadder, renderTable, tile} =
+      run("({gain,gain10,worthGrading,longShot,expectedNet,rawQuote,gradedPrice,gradeSummary,setAsideReason," +
+        "confirmedTotals,editValue,renderCardReview,renderLadder,renderTable,tile})");
+    const exact = {card_id:"exact", batch:"A", year:"1976", player:"Fixture", front_file:"f.jpg",back_file:"b.jpg",
+      triage:"submit", scan_grade:"9", grade_review:{ai_paused:false, ceiling:9, action:"inspect", level:"high", warnings:[]},
+      own_grade:"8", price_product:"price guide: Fixture", price_ungraded:"10.00", price_psa8:"150.00", worth:"10",
+      judged_grade:"8", judged_price:"150", grading_gain:"115", worth_grading:true,
+      set_aside:"sells for about $10 as it is; worth grading: about $115 after the fee as a PSA 8; on the watchlist",
+      review_summary:{source:"owner", grade:8, recommendation:"Consider grading",
+        comparison:{grade:8, price:15000, raw:1000, gain:11500, net:12500, fee:2500, break_even:3500}},
+      ladder:[{grade:"raw", price:"10"}, {grade:"8", price:"150", net:"115", mark:"judged"}]};
+    const queue = (cards, staleNet = "115.00") => {
+      page.pricingRows = cards;
+      page.pricingTotal = {cards:cards.length, fees:String(cards.length * 25), raw_value:"10", net:staleNet};
+      $("filter").value = "submit";
+      $("filter").selectedOptions = [{textContent:"PSA queue"}];
+      run("state.cards=pricingRows; state.submission=pricingTotal; renderGrid()");
+      return words($("submitbar"));
+    };
+    const table = card => { renderTable([card],[card.card_id]); return words($("tablewrap")); };
+    const withheld = card => {
+      for (const fn of [gain, gain10, expectedNet, gradedPrice]) assert.equal(fn(card), null, fn.name);
+      assert.ok(!worthGrading(card) && !longShot(card));
+      assert.doesNotMatch(table(card), /\+\$/);
+      assert.doesNotMatch(words(tile(card)), /\+\$/);
+      assert.doesNotMatch(setAsideReason(card), /worth grading/);
+    };
+    const note = "looked up by its card number alone: the card's name was not read with certainty";
+    const numberOnly = {...exact, card_id:"legacy", price_note:"Other note; " + note, price_psa9:"222"};
+    for (const c of [numberOnly, {...exact, price_unconfirmed:true}, {...exact, price_unconfirmed:"false"}]) {
+      withheld(c);
+      assert.equal(rawQuote(c),null);
+      assert.equal(Number(gradeSummary(c).grade),8);
+      assert.equal(editValue(c,"price_psa8"),"");
+      assert.equal(editValue(c,"own_grade"),"8");
+      assert.match(table(c), /Check identity/);
+      assert.doesNotMatch(table(c), /\$/);
+      assert.equal(setAsideReason(c),"on the watchlist");
+      renderCardReview(c);
+      renderLadder(c);
+      for (const part of ["review-summary","price-summary","ladder-panel","value-preview"])
+        assert.doesNotMatch(words($(part)), /\$[0-9]/);
+      assert.match(queue([c]), /Known raw prices \$0.00.*No supported gain/);
+    }
+    assert.equal(confirmedTotals([exact, numberOnly]).value,10);
+    run('cardEdits.set("legacy",{pending:[{price_psa8:"80"}]})');
+    assert.equal(editValue(numberOnly, "price_psa8"),"80");
+    run('cardEdits.delete("legacy")');
+    const valuedCopy = {...numberOnly, value:"30"};
+    assert.equal(confirmedTotals([exact, valuedCopy]).value,40);
+    renderCardReview(valuedCopy);
+    assert.match(words($("price-summary")), /Your value \$30.00/);
+    const byHand = {...numberOnly, price_product:"entered by hand", price_ungraded:"5", price_psa8:"80",
+      judged_price:"80", grading_gain:"50", worth:"5", review_summary:null};
+    assert.equal(editValue(byHand,"price_psa8"),"80");
+    assert.match(queue([byHand]), /Known raw prices \$5.00.*\+\$50.00/);
+    const model = {...exact, own_grade:"", ai_grade:"8", submission_eligible:true, price_unconfirmed:false};
+    for (const c of [exact, model]) {
+      assert.equal(gain(c),115);
+      assert.equal(expectedNet(c),115);
+      assert.ok(worthGrading(c));
+      assert.match(queue([c]), /\+\$115.00/);
+      withheld({...c, price_psa8:"", price_psa7:"150", judged_grade:"7"});
+      withheld({...c, submission_eligible:false});
+    }
+    const quoteOnly = {...exact, submission_eligible:true, price_ungraded:"", value:"12"};
+    assert.equal(gain(quoteOnly),null);
+    assert.equal(Number(gradedPrice(quoteOnly).price),150);
+    const returned = {...exact, grading_status:"returned", review_summary:{...exact.review_summary, recommendation:"PSA 8"}};
+    assert.match(queue([returned]), /\+\$115.00/);
+    assert.equal(gradeSummary(returned).recommendation,"PSA 8");
+    assert.equal(worthGrading(returned),false);
+    assert.equal(expectedNet(returned),null);
+    assert.equal(gain({...returned, triage:""}),null);
+    const submitted = {...exact, grading_status:"submitted"};
+    withheld(submitted);
+    assert.match(queue([submitted]), /No supported gain/);
+    assert.match(queue([{...exact, price_unconfirmed:false, submission_eligible:true}]), /\+\$115.00/);
+    const pending = {...exact, card_id:"pending", grade_review:{...exact.grade_review, ai_paused:true}};
+    for (const c of [pending, {...exact, submission_eligible:"true"}, {...exact, grade_review:undefined},
+        {...exact, backing_sites:"none"}, {...exact, grade_review:{...exact.grade_review, ai_paused:"false"}}])
+      withheld(c);
+    withheld({...exact, scan_grade:"unknown"});
+    withheld({...exact, grade_review:{...exact.grade_review, ceiling:"unknown"}});
+    const personal = {...exact, submission_eligible:false};
+    renderCardReview(personal);
+    assert.match(words($("price-summary")), /Hypothetical.*excluded from submission/);
+    assert.match(words($("value-preview")), /Hypothetical/);
+    assert.match(queue([exact, pending], "230.00"), /Fees \$50.00.*Known raw prices \$20.00.*\+\$90.00.*1 awaiting/);
+    assert.match(queue([{...exact, price_ungraded:"10.01", price_psa8:"150.04", judged_price:"150.04",
+      grading_gain:"115.03"}, pending]), /\+\$90.03/);
+    for (const grade of ["8","7"]) {
+      const limit = {...exact, own_grade:"", price_psa8:"", ["price_psa" + grade]:"125", judged_grade:grade,
+        judged_price:"125", grading_gain:"90", review_summary:{source:"scan", grade:9, recommendation:"Grade needed"},
+        ladder:[{grade, mark:"judged", price:"125", net:"90"}]};
+      withheld(limit);
+      withheld({...limit, front_file:"", back_file:""});
+      assert.match(table(limit), /≤9/);
+      assert.match(queue([limit], "90.00"), /No supported gain/);
+      renderLadder(limit);
+      assert.match(words($("ladder-panel")), /\$125.00.*hypothetical/);
+    }
+    const next = {...exact, own_grade:"9", price_psa9:"35", price_psa10:"500", judged_grade:"9", judged_price:"35",
+      grading_gain:"0", worth_grading:false, long_gain:"465", long_shot:true, long_grade:"10", long_price:"500",
+      ladder:[{grade:"10", price:"500", net:"465", mark:"long"}]};
+    for (const c of [next, {...next, own_grade:"", ai_grade:"9"}]) {
+      assert.equal(gain(c),0);
+      assert.equal(gain10(c),null);
+      assert.ok(!longShot(c));
+      renderLadder(c);
+      assert.doesNotMatch(words($("ladder-panel")), /Long shot/);
+      assert.match(words($("ladder-panel")), /Above limit.*\$500.00.*hypothetical/);
+      assert.equal(gain10({...c, grade_review:{...c.grade_review, ceiling:10}}),null);
+      assert.equal(gain10({...c, scan_grade:"10"}),null);
+      const possible = {...c, scan_grade:"10", grade_review:{...c.grade_review, ceiling:10}};
+      assert.equal(gain10(possible),465);
+      assert.ok(longShot(possible));
+    }
+    report.pricingEvidence = {legacyHeld:true, manualGain:gain(byHand), mixed:queue([exact,pending],"230.00"),
+      ceilingHeld:true, higherHeld:true};
+    Object.assign($("filter"), {value:filter, selectedOptions});
+    page.priorPricing = previous;
+    run("Object.assign(state, priorPricing); renderGrid()");
+  }
   if ((flags.includes("--grade-holds") || sample && !flags.length) && !errors.length) {
     const run = expression => vm.runInContext(expression, page), $ = getElementById;
     const {aiGradingPaused, gradeSummary, renderCardReview, renderGradeReview, renderAiPanel,

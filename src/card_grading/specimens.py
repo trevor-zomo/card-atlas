@@ -139,10 +139,13 @@ def _handling_reason(row, settings):
         return "This copy has protected images."
     if row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row):
         return "This copy was flagged for separate handling."
+    if prices.unconfirmed_price(row):
+        return "Confirm the player, printing and value first. The guide matched only the card number."
     threshold = settings.get("keep_value") or DEFAULT_SETTINGS["keep_value"]
     fee, minimum = settings["fee"], settings["min_gain"]
     raw = prices._price(row, "price_ungraded")
-    if raw >= threshold or prices.set_aside_reasons(row, fee, minimum, threshold):
+    if (raw >= threshold or prices.set_aside_reasons(row, fee, minimum, threshold)
+            or (raw and (gain := prices.grading_gain(row, fee)) is not None and gain >= minimum)):
         return "Check this copy’s value or set-aside instructions."
     # A disputed estimate cannot justify a payout. It can still warn against
     # feeding an expensive card while its supporting scans are under review.
@@ -212,7 +215,8 @@ def _not_raw(view, day, graded):
                 review_summary=view["review_summary"] | {"recommendation": place, "reason": reason})
     if graded:
         view["set_aside"] = "; ".join(why for why in view["set_aside"].split("; ")
-                                      if not why.removeprefix("could be ").startswith("worth grading: about "))
+                                      if not why.removeprefix("could be ").startswith(
+                                          ("worth grading: about ", "Check the physical card. The quote of ")))
     else:
         view.update(set_aside="", triage="" if view["triage"] == "submit" else view["triage"])
 

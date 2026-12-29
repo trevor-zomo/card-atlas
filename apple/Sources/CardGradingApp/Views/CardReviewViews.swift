@@ -78,7 +78,7 @@ struct CardReviewOverview: View {
         if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
         if card.aiGradingPaused { return "Review both images before relying on a grade." }
         return switch card.review.source {
-        case .owner: "Used for the price comparison."
+        case .owner: comparison == nil ? "Your recorded grade." : "Used for the price comparison."
         case .ai: card.review.interval?.label ?? "Grade probabilities unavailable."
         case .scan: "Highest grade the scan supports."
         case .none: "Start with a condition check."
@@ -86,7 +86,8 @@ struct CardReviewOverview: View {
     }
 
     private var comparison: CardReviewSummary.Comparison? {
-        guard !card.aiGradingPaused else { return nil }
+        if let scenario = card.personalGradeScenario { return scenario }
+        guard !card.aiGradingPaused, !card.hasUnconfirmedPrice else { return nil }
         return card.review.comparison
     }
 
@@ -94,8 +95,8 @@ struct CardReviewOverview: View {
         var facts = [("Raw", gradeCash(quote.raw))]
         if let grade = quote.grade { facts.append(("If grade \(grade)", gradeCash(quote.price))) }
         facts.append(("Grading fee", gradeCash(quote.fee)))
-        if quote.grade != nil {
-            facts.append(("After fee", gradeCash(quote.net)))
+        if quote.grade != nil && !quote.aboveLimit {
+            if quote.net != nil { facts.append(("After fee", gradeCash(quote.net))) }
             facts.append(("Gain vs. raw", gradeCash(quote.gain, signed: true)))
         }
         facts.append(("Break-even sale", gradeCash(quote.breakEven)))
@@ -104,6 +105,9 @@ struct CardReviewOverview: View {
 
     private func priceNote(hasQuotes: Bool, missing: Bool) -> String {
         let personal = (CardLogic.amount(card.value) ?? 0) > 0 ? "Your value \(quote(card.value))" : ""
+        if card.hasUnconfirmedPrice {
+            return [personal, "Confirm identity before using the guide"].filter { !$0.isEmpty }.joined(separator: " · ")
+        }
         if comparison != nil {
             return [personal, "Before shipping and selling fees"].filter { !$0.isEmpty }.joined(separator: " · ")
         }
@@ -178,6 +182,10 @@ struct CardReviewOverview: View {
             let columns = values.contains(where: { $0.count > 7 }) ? 2 : 4
             let hasQuotes = values.contains { $0 != "—" }
             if let comparison {
+                if card.personalGradeScenario != nil || card.guideScenarioOnly {
+                    Text("Hypothetical comparison only. Excluded from submission estimates.")
+                        .font(.note.weight(.semibold)).foregroundStyle(AppColors.muted)
+                }
                 GradeFacts(amounts(comparison))
             } else if card.gradeReview?.action != "verify" && (!card.hasCutFlag || hasQuotes) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {

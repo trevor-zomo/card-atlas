@@ -1220,7 +1220,7 @@ function renderAiPanel(card) {
       h("span", { className: "ai-g" }, String(g)));
   }));
 
-  const ev = card.ai_ev, personal = amount(card.value), raw = amount(card.price_ungraded);
+  const ev = card.ai_ev, personal = amount(card.value), raw = rawQuote(card);
   const basis = personal > 0 && ev?.raw_value === personal ? "your value" :
     ev?.raw_value == null || ev.raw_value === raw ? "raw" : null;
   const evNode = ev?.above_limit && raw > 0 ?
@@ -1232,7 +1232,7 @@ function renderAiPanel(card) {
       h("div", { className: "k" }, "Expected graded value"),
       h("div", { className: "v" }, money(ev.expected_value))),
     h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, `${ev.p_covered >= .9995 ? "Expected" : "Hypothetical"} gain vs. ${basis} after the ${moneyShort(ev.fee)} fee`),
+      h("div", { className: "k" }, `${ev.p_covered >= .9995 && quotedGrade(card) ? "Expected" : "Hypothetical"} gain vs. ${basis} after the ${moneyShort(ev.fee)} fee`),
       h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
         `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
     h("div", { className: "ai-ev-item" },
@@ -1248,20 +1248,21 @@ function renderAiPanel(card) {
 function renderLadder(card) {
   // Quotes and net amounts come from the server. Its fallback price may be for a lower
   // grade, so label only the actual grade and keep higher sales visible for comparison.
-  const ladder = card.ladder || [];
+  const unconfirmed = priceUnconfirmed(card), ladder = unconfirmed ? [] : card.ladder || [];
   const settings = state.settings || {};
-  const summary = gradeSummary(card);
+  const summary = gradeSummary(card), selectedGrade = quotedGrade(card);
   const maxPrice = Math.max(...ladder.map(rung => amount(rung.price) || 0), 0);
   const rungs = ladder.map(rung => {
     const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
-    const above = rung.ruled_out || (Number(card.scan_grade) > 0 && Number(rung.grade) > Number(card.scan_grade));
+    const above = !raw && (rung.ruled_out || aboveScanLimit(card, rung.grade));
     const matched = !raw && String(summary.grade) === rung.grade;
-    const upside = !aiGradingPaused(card) && !above && !matched && rung.mark === "long";
+    const upside = !above && !matched && rung.mark === "long" && longShot(card) && Number(rung.grade) === quotedGrade(card, true);
     let netText = "\u2014", netCls = "";
     if (raw) netText = price ? "Baseline" : "No raw price";
-    else if (price > 0 && net !== null && amount(card.price_ungraded) > 0) {
+    else if (price > 0 && net !== null && rawQuote(card)) {
       netText = (net > 0 ? "+" : net < 0 ? "−" : "") + money(Math.abs(net)) + " net";
-      if (!above) netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
+      if (above || !selectedGrade) netText += " · hypothetical";
+      else netCls = net >= (settings.min_gain || 0) ? "pos" : net < 0 ? "neg" : "";
     }
     const barW = maxPrice > 0 && price ? Math.max(8, Math.round((price / maxPrice) * 100)) : 0;
     return h("div", { className: "rung" + (above ? " out" : matched ? " judged" : upside ? " upside" : ""),
@@ -1290,12 +1291,13 @@ function renderLadder(card) {
   $("ladder-panel").replaceChildren(
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Price by grade"),
-      h("span", { className: "muted num", style: "font-size:12px" }, `Net vs raw after ${money(settings.fee || 0)} fee`)),
+      h("span", { className: "muted num", style: "font-size:12px" }, unconfirmed ? "Check the guide match first" :
+        `Net vs raw after ${money(settings.fee || 0)} fee`)),
     h("div", { className: "ladder-grid" + (maxPrice >= 1000 ? " large" : "") }, rungs),
     lookup, reviewButton("Edit prices", () => {
       selectReviewPanel("details");
       $("edit-details").open = true;
-      const field = $("f_price_" + (amount(card.price_ungraded) > 0 ? "psa8" : "ungraded"));
+      const field = $("f_price_" + (rawQuote(card) ? "psa8" : "ungraded"));
       field.scrollIntoView({block: "center"});
       field.focus({preventScroll: true});
     }));
@@ -1365,7 +1367,7 @@ function fillDetail(fields) {
     pairForCard(card.card_id) ? h("div", {className:"notice warn"},
       "The front and back may belong to different cards. ",
       h("button", {type:"button", className:"small", onclick:() => reviewDraft(card.card_id)}, "Review both scans")) : "",
-    card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + card.set_aside + " ",
+    card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + setAsideReason(card) + " ",
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
     (aiGradingPaused(card) || card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
@@ -1512,7 +1514,7 @@ function saveInput(input) {
 function editValue(card, field) {
   const edits = cardEdits.get(card.card_id);
   return edits?.pending.findLast(change => field in change)?.[field] ?? edits?.failed[field]?.value ??
-    card[field] ?? (field === "status" ? "ok" : "");
+    (field.startsWith("price_") && priceUnconfirmed(card) ? "" : card[field]) ?? (field === "status" ? "ok" : "");
 }
 const pairForCard = id => identityQueue().items.find(item => item.card_id === id && item.check_pair);
 const needsIdentityCheck = (id, changes) => [...identityFields, "team", "player_position"]

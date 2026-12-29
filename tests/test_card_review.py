@@ -75,7 +75,11 @@ def test_recommendation_uses_fees_missing_quotes_and_model_coverage():
     assert weighted["recommendation"] == "Consider grading" and "$52.50" in weighted["reason"]
     assert report(own_grade="8", status="needs_review")["recommendation"] == "Review the scan"
     assert report(feed_edge_ceilings="")["recommendation"] == "Check saved scans"
-    assert report(own_grade="8", feed_edge_ceilings="")["recommendation"] == "Consider grading"
+    pending = report(own_grade="8", feed_edge_ceilings="")
+    assert pending["recommendation"] == "Check saved scans"
+    assert pending["source"] == "owner" and pending["comparison"]["price"] == 10000
+    assert pending["comparison"]["gain"] is pending["comparison"]["net"] is None
+    assert report(own_grade="8", feed_edge_ceilings="[8,8]")["recommendation"] == "Consider grading"
 
 
 def test_comparison_prices_the_selected_grade_in_cents_and_keeps_the_limit_separate():

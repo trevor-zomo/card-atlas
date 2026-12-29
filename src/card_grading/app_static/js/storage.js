@@ -328,7 +328,7 @@ function storageWalk(body,actions,data,options) {
   const reason = state.home.inbox.items.find(i => i.card_id === pull.card_id);
   body.append(h("div", {className:"shelf-label"},cardLocation(card)),
     physicalHeading(card),scanPair(card),
-    centerText([reason && reviewName(reason.kind),card.set_aside && card.kept_apart !== "yes" && card.set_aside,
+    centerText([reason && reviewName(reason.kind),card.set_aside && card.kept_apart !== "yes" && setAsideReason(card),
       pull.kinds.includes("rescan") && "Rescan",pull.kinds.includes("submit") && "PSA queue",
       pull.kinds.includes("personal") && "My pick"].filter(Boolean).join(" · ") || "Return to storage"),
     centerButton("Nearby cards & location", () => storagePage("card",{cid:card.card_id})));

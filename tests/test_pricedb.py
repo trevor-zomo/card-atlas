@@ -403,7 +403,13 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
             assert not state["cards"][0]["judged_grade"]
             assert "Soft detail" in state["cards"][0]["grade_review"]["advice"]
         else:
+            card = state["cards"][0]
+            assert not card["judged_grade"] and not card["submission_eligible"] and not card["grading_gain"]
+            status, chosen = call("/api/card/box01-0001", {"own_grade": "8", "_version": card["edit_version"]})
+            assert status == 200 and chosen["own_grade"] == "8"
+            state = call("/api/state")[1]
             assert state["cards"][0]["judged_grade"] == "8"
+            assert state["cards"][0]["judged_price"] == "1100.00" and state["cards"][0]["submission_eligible"]
 
         # PriceCharting API endpoint (mocked fetch)
         monkeypatch.setattr(pricedb, "SECONDS_BETWEEN_CALLS", 0)

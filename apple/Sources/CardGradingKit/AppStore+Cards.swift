@@ -92,7 +92,8 @@ extension AppStore {
 
     /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        guard let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
+        guard !keptCards.contains(where: { $0.priceUnconfirmed == nil && $0.hasUnconfirmedPrice }),
+              let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
         return value == 0 && valuedCardCount == 0 ? nil : value
     }
 
@@ -116,9 +117,17 @@ extension AppStore {
         state.submission?.cards ?? submissionQueueCards.count
     }
 
+    /// An old aggregate may include ineligible payouts. Preserve its count and fees, never reconstruct a net.
+    public var submissionValuesHeld: Bool {
+        let queued = submissionQueueCards
+        if let count = state.submission?.cards, count != queued.count { return true }
+        return queued.contains(where: \.unreliableSubmission)
+    }
+
     /// What the queued submission nets after fees, by the server's sums; `nil` when the server does not say.
     public var submissionNet: Double? {
-        state.submission.flatMap { CardLogic.amount($0.net) }
+        guard !submissionValuesHeld else { return nil }
+        return state.submission.flatMap { CardLogic.amount($0.net) }
     }
 
     public var needsLookCount: Int {
@@ -173,13 +182,18 @@ extension AppStore {
     /// The submission CSV as the server writes it; `nil` when it could not be fetched.
     /// There is no CSV made on the device to fall back on: a failed export is said.
     public func exportSubmissionCSV(notify: Bool = true) async -> String? {
+        guard !submissionValuesHeld else {
+            if notify { showToast("Update the library server and refresh the queue before exporting.") }
+            return nil
+        }
+        let queued = submissionQueueCards
         guard let client else {
             if notify { showToast("Offline — connect to the server to export the CSV") }
             return nil
         }
         do {
             let csv = try await client.fetchSubmissionCSV()
-            return isCurrent(client) ? csv : nil
+            return isCurrent(client) && !submissionValuesHeld && queued == submissionQueueCards ? csv : nil
         } catch {
             if notify && isCurrent(client) { showToast("Could not export the PSA CSV: \(error.localizedDescription)") }
             return nil

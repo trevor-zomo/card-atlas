@@ -201,19 +201,59 @@ function validateBox() {
   return ok;
 }
 
-// Match the collector's set-aside threshold. A missing price still requires
-// the operator to confirm that the physical copy is inexpensive.
+// A quote can be a reason to protect a physical card even when it cannot support a payout.
+function handlingAmount(value) {
+  if (value == null || value === "") return 0;
+  if (typeof value === "number" && value >= 0) return value;
+  if (typeof value === "string" && /^(?:\d+\.?\d*|\.\d+)$/.test(value.trim())) return Number(value);
+  return Infinity; // Treat a malformed amount as a handling warning.
+}
+function handlingPriceHold(card) {
+  if (priceUnconfirmed(card)) return true;
+  const {keep_value = 5, fee = 25, min_gain = 50} = state.settings || {};
+  const raw = handlingAmount(card.price_ungraded), threshold = handlingAmount(keep_value) || 5;
+  if (!Number.isFinite(threshold) || [raw, card.value, card.worth, card.price_dearest]
+      .some(value => handlingAmount(value) >= threshold)) return true;
+  const cost = handlingAmount(fee), minimum = handlingAmount(min_gain);
+  const cents = value => Math.round(value * 100);
+  const high = quote => quote > 0 && (!Number.isFinite(cost + minimum) ||
+    cents(quote) - cents(raw) - cents(cost) >= cents(minimum));
+  if (high(handlingAmount(card.judged_price))) return true;
+  const price = grade => handlingAmount(card["price_psa" + grade]);
+  if (card.own_grade || card.ai_grade)
+    return [card.own_grade, card.ai_grade].some(grade => grade && high(price(Number(grade))));
+  // Retain the old ceiling scenario for handling only. A higher, unselected quote is not a pull.
+  let limit = Number(card.year) > 0 && Number(card.year) < 1980 ? 8 : 9;
+  for (const grade of [card.scan_grade, card.grade_review?.ceiling, card.centring_grade, card.condition_grade])
+    if (Number(grade) > 0 && Number.isInteger(Number(grade))) limit = Math.min(limit, Number(grade));
+  for (let grade = limit; grade >= 1; grade--) {
+    const quote = price(grade);
+    if (quote) return high(quote);
+  }
+  return false;
+}
+// Pulls are replaced with each library snapshot. Do not rescan the full list per selected card.
+let handlingList, handlingIds = new Set();
+function mandatoryPull(card) {
+  const list = state.home?.storage?.pulls;
+  if (list !== handlingList) {
+    handlingList = list;
+    handlingIds = new Set((list || []).filter(p => p.state !== "returned" &&
+      (p.kinds?.includes("aside") || p.kinds?.includes("submit"))).map(p => p.card_id));
+  }
+  return handlingIds.has(card.card_id);
+}
 function requiresNonFeeder(card) {
-  const keep = Number(state.settings?.keep_value), current = state.rescan_session?.current;
+  const current = state.rescan_session?.current;
   // A pending or failed safety edit still describes the copy in the collector’s hands.
   const edits = cardEdits.get(card.card_id);
-  if (edits && [...edits.pending, edits.failed].some(change =>
-    ["protection", "miscut", "triage", "kept_apart", "value", "price_ungraded", "price_dearest"].some(k => k in change)))
+  if (edits && [...(edits.pending || []), edits.failed].some(change => Object.keys(change || {}).some(key =>
+    ["protection", "miscut", "triage", "kept_apart", "value", "own_grade"].includes(key) || key.startsWith("price_"))))
     return true;
   if (current?.card_id === card.card_id && current.feeder_allowed !== true) return true;
   return !!(card.feeder_hold || card.protection || card.grading_status || card.miscut || card.set_aside || card.kept_apart === "yes" ||
     card.worth_grading || card.triage === "submit" || card.grade_review?.action === "verify" ||
-    [card.value, card.worth, card.price_ungraded, card.price_dearest].some(v => amount(v) >= (keep > 0 ? keep : 5)));
+    mandatoryPull(card) || handlingPriceHold(card));
 }
 const fileAdvice = "Keep this card out of the feeder. Use Photos or Folder for existing images.";
 // Replace only handling instructions. Keep counts, margins and advice about the saved originals.

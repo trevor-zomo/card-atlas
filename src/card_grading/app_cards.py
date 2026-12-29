@@ -50,7 +50,7 @@ CORNER_CROP_FRACTION = 0.22
 SUBMISSION_COLUMNS = [
     "card_id", "batch", "year", "brand", "card_number", "player", "scan_grade",
     "centering_left_right", "centering_top_bottom", "price_ungraded",
-    "judged_grade", "judged_price", "est_fee", "est_net_gain", "note", "scan_limit", "judged_basis",
+    "judged_grade", "judged_price", "est_fee", "est_net_gain", "note", "scan_limit", "judged_basis", "submission_note",
 ]
 CODE_FIELDS = identify.CODE_FIELDS
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
@@ -116,13 +116,15 @@ def ladder(row: dict, fee: float) -> list[dict]:
 def _ladder(outlook: prices.GradingOutlook) -> list[dict]:
     row, ungraded, fee = outlook.row, outlook.raw, outlook.fee
     judged, shot = outlook.judged, outlook.shot
-    allowed = 10 if prices.own_grade(row) or prices.ai_grade(row) else prices.ruled_out_above(row)
+    allowed = (10 if not confidence.scan_record(row) and (prices.own_grade(row) or prices.ai_grade(row))
+               else prices.ruled_out_above(row))
     rungs = [{"grade": "raw", "price": money(ungraded or None), "net": "", "mark": "", "ruled_out": False}]
     for grade in prices.display_grades(row):
         price = prices._price(row, prices.GRADED_FIELDS[grade])
         mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
         rungs.append({"grade": str(grade), "price": money(price or None),
-                      "net": money(price - ungraded - fee) if price and ungraded else "", "mark": mark,
+                      "net": money(price - ungraded - fee) if price and ungraded and grade <= allowed else "",
+                      "mark": mark,
                       "ruled_out": grade > allowed})
     return rungs
 
@@ -262,6 +264,10 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
         # A personal grade belongs to the collector and remains labelled as such.
         view.update(dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), ""))
     valuation = row | {"capture_source": "photo"} if has_photo else row
+    view["price_unconfirmed"] = prices.unconfirmed_price(valuation)
+    if view["price_unconfirmed"]:
+        # Retain the listing's name and explanation. It belongs to an unconfirmed identity.
+        view.update(dict.fromkeys((*prices.PRICE_FIELDS, "price_dearest"), ""))
     if not prices.ai_grade(valuation):
         view.update(dict.fromkeys(grader.AI_GRADE_COLUMNS, ""))
     if not prices.condition_grade(valuation):
@@ -281,6 +287,11 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     fee, min_gain = effective_settings["fee"], effective_settings["min_gain"]
     view["unread"], view["needs_look"] = is_unread(row), needs_look(row)
     outlook = prices.GradingOutlook(valuation, fee)
+    reason = prices.submission_hold(valuation, outlook.judged)
+    view["submission_eligible"] = not reason
+    if reason and confidence.has_capture(valuation):
+        # The price ladder remains available, without treating a ceiling as a prediction.
+        outlook.judged = outlook.shot = outlook.gain = outlook.long_gain = None
     view["worth"] = money(outlook.worth or None)
     judged, centring = outlook.judged, prices.centring_grade(row)
     # While a first measurement is pending, keep the exact quote next to
@@ -303,7 +314,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
     view["worth_grading"] = gain is not None and gain >= min_gain
     view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
-    view["grading_note"] = outlook.note()
+    view["grading_note"] = (reason if reason and confidence.has_capture(valuation) else outlook.note())
     view["ladder"] = _ladder(outlook)
     view["set_aside"] = "; ".join(outlook.set_aside(min_gain, effective_settings["keep_value"]))
     # Keep the physical pull alert for a valuable copy already in the owner's queue.
@@ -312,9 +323,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
             and (own := prices.own_grade(valuation)) and own <= scanned and not confidence.pair_issue(valuation)
             and confidence.ai_issue(valuation) and (column := prices.GRADED_FIELDS.get(own))
             and (quote := prices._price(valuation, column)) >= outlook.raw + fee + min_gain):
-        view["worth_grading"] = True
-        notice = (f"could be worth grading: about ${quote:,.2f} is quoted for your grade of {own}. "
-                  "The scan is incomplete. Check the physical card first.")
+        notice = (f"Check the physical card. The quote of ${quote:,.2f} at your grade of {own} is hypothetical. "
+                  "The incomplete scan cannot support a submission estimate.")
         view["set_aside"] = "; ".join(filter(None, (view["set_aside"], notice)))
     dpi = (finest or {}).get(row.get("card_id"), _dpi(row))
     view["closer_look"] = _closer_look(outlook, min_gain, dpi)
@@ -334,7 +344,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view["grade_review"] = confidence.review(row, dpi, ai_probs, has_photo=has_photo)
     view.pop(grader.AI_MEDIA, None)
     view.pop(grader.AI_EVIDENCE, None)
-    view["review_summary"] = card_review.summary(view, effective_settings, ai_probs)
+    # Use the complete record for site and edge evidence. These fields stay out of the response.
+    view["review_summary"] = card_review.summary(valuation | view, effective_settings, ai_probs)
     return view
 
 

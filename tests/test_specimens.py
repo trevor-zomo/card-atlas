@@ -177,7 +177,9 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
         catalogue.upsert_card(api.library, {   # three corners of its front do not show
             "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
             "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
-    assert card()["worth_grading"] and "worth grading: about" in card()["set_aside"] and "c0" in pulled()
+    assert not card()["worth_grading"] and "worth grading" not in card()["set_aside"]
+    assert "hypothetical" in card()["set_aside"] and "c0" in pulled()
+    assert not card()["grading_gain"] and not card()["submission_eligible"]
     assert to_rescan() == ["c0", "c2"]
     asked = {"stamp": "2026-01-01", "reason": "A corner is hidden.", "priority": 0}
     catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, "c0", asked))

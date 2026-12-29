@@ -31,6 +31,7 @@ struct CardTileView: View {
         if triage != .none {
             return (triage.shortLabel, CollectorStyle.triageTone(triage))
         }
+        if card.hasUnconfirmedPrice { return ("Check identity", .warn) }
         if card.gradeReview?.edgeStatus == "sensitive" { return ("Check edges", .warn) }
         if card.gradeReview?.conflict == true { return ("Check grade", .warn) }
         if CardLogic.isToSetAside(card) {
@@ -38,7 +39,7 @@ struct CardTileView: View {
         }
         if card.aiGradingPaused && !card.isProtected { return ("Check scans", .warn) }
         if card.meetsGradingTarget {
-            return ("Grade ROI", .good)
+            return card.guideScenarioOnly ? ("Guide scenario", .neutral) : ("Grade ROI", .good)
         }
         if CardLogic.isUndecidedDuplicate(card) {
             return ("Duplicate?", .warn)

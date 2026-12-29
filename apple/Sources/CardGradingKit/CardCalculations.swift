@@ -181,7 +181,8 @@ public enum CardLogic {
     }
 
     public static func bestPricedGrade(_ card: Card) -> Int? {
-        card.gradeQuotes.lastIndex { (Double($0) ?? 0) > 0 }.map { $0 + 1 }
+        guard !card.hasUnconfirmedPrice else { return nil }
+        return card.gradeQuotes.lastIndex { (Double($0) ?? 0) > 0 }.map { $0 + 1 }
     }
 
     public static func triageStatus(of card: Card) -> TriageStatus {
@@ -208,7 +209,7 @@ public enum CardLogic {
     }
 
     public static func hasAnyPrice(_ card: Card) -> Bool {
-        bestPricedGrade(card) != nil || (Double(card.priceUngraded) ?? 0) > 0
+        bestPricedGrade(card) != nil || card.rawQuoteAmount != nil
     }
 
     public static func isToSetAside(_ card: Card) -> Bool {
@@ -517,16 +518,22 @@ public enum CardLogic {
 
 public extension Card {
     /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
-    var worthAmount: Double { CardLogic.amount(worth) ?? 0 }
+    var worthAmount: Double { CardLogic.amount(hasUnconfirmedPrice ? value : worth) ?? 0 }
 
-    fileprivate var gradeQuotes: [String] {
+    /// A number can match a different player's card. Older notes sometimes combine several warnings.
+    var hasUnconfirmedPrice: Bool {
+        priceUnconfirmed == true || (priceProduct != "entered by hand" &&
+            priceNote.localizedCaseInsensitiveContains("looked up by its card number alone"))
+    }
+
+    internal var gradeQuotes: [String] {
         [pricePsa1, pricePsa2, pricePsa3, pricePsa4, pricePsa5,
          pricePsa6, pricePsa7, pricePsa8, pricePsa9, pricePsa10]
     }
 
     /// A personal valuation belongs in collection totals, never in a field labelled Raw.
     var rawQuoteAmount: Double? {
-        guard let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 else { return nil }
+        guard !hasUnconfirmedPrice, let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 else { return nil }
         return raw
     }
 
@@ -537,27 +544,82 @@ public extension Card {
         return raw == basis ? "the raw quote" : nil
     }
 
-    /// Older servers could price a lower grade when the requested grade had no quote.
-    /// Keep the guide ladder visible, without attributing that fallback to the owner or model.
-    private func supportedGain(higher: Bool) -> Double? {
-        guard !aiGradingPaused, let amount = CardLogic.amount(higher ? longGain : gradingGain),
-              amount.isFinite else { return nil }
-        if frontFile.isEmpty && backFile.isEmpty && gradeReview == nil { return amount }
-        guard rawQuoteAmount != nil else { return nil }
-        if let explicit = Int(ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)) ?? aiGradeNumber {
-            guard (1...10).contains(explicit) else { return nil }
-            let target = explicit + (higher ? 1 : 0)
-            guard target <= 10, Int(higher ? longGrade : judgedGrade) == target,
-                  let price = CardLogic.amount(gradeQuotes[target - 1]), price.isFinite, price > 0,
-                  CardLogic.amount(higher ? longPrice : judgedPrice) == price else { return nil }
+    /// Legacy guide-only examples contain precomputed scenarios, sometimes without a selected grade.
+    /// They may inform a hypothetical comparison, never an individual submission payout.
+    var guideScenarioOnly: Bool {
+        submissionEligible == nil && frontFile.isEmpty && backFile.isEmpty && gradeReview == nil &&
+            ownGrade.isEmpty && aiGrade.isEmpty && backingSites == nil && backingReview == nil
+    }
+
+    internal var selectedPriceGrade: Int? {
+        let own = ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let n = own.isEmpty ? aiGradeNumber : Int(own), (1...10).contains(n) else { return nil }
+        return n
+    }
+
+    internal var priceCeiling: Int? {
+        [Int(scanGrade), gradeReview?.ceiling].compactMap { $0 }.min()
+    }
+
+    internal var pendingPriceEvidence: Bool {
+        if aiGradingPaused || CardLogic.isRescan(self) { return true }
+        if let review = gradeReview {
+            if !["clear", "stable"].contains(review.edgeStatus) { return true }
+            if let front = review.frontCorners, front != 4 { return true }
+            if let back = review.backCorners, back != 4 { return true }
         }
+        if backingSites != nil && measuredBackingCount != 8 { return true }
+        // Only a new server can validate an omitted list of named sites on a measured scan.
+        if submissionEligible == nil && (!frontFile.isEmpty || !backFile.isEmpty) &&
+            (gradeReview != nil || !scanGrade.isEmpty || !cornersSeen.isEmpty || backingSites != nil) {
+            return measuredBackingCount != 8 || gradeReview?.frontCorners != 4 || gradeReview?.backCorners != 4
+        }
+        return false
+    }
+
+    private func exactQuote(at grade: Int, higher: Bool) -> Bool {
+        guard (1...10).contains(grade), grade <= (priceCeiling ?? 10),
+              Int(higher ? longGrade : judgedGrade) == grade,
+              let price = CardLogic.amount(gradeQuotes[grade - 1]), price.isFinite, price > 0 else { return false }
+        return CardLogic.amount(higher ? longPrice : judgedPrice) == price
+    }
+
+    /// Eligibility is independent of a raw comparison. A priced owner grade can still lack a raw quote.
+    var hasSubmissionQuote: Bool {
+        guard !hasUnconfirmedPrice, submissionEligible != false, !pendingPriceEvidence,
+              let grade = selectedPriceGrade else { return false }
+        return exactQuote(at: grade, higher: false)
+    }
+
+    private func supportedGain(higher: Bool) -> Double? {
+        guard !hasUnconfirmedPrice, !aiGradingPaused,
+              let amount = CardLogic.amount(higher ? longGain : gradingGain), amount.isFinite else { return nil }
+        if guideScenarioOnly { return amount }
+        guard hasSubmissionQuote, rawQuoteAmount != nil, comparisonAgrees, let selected = selectedPriceGrade else { return nil }
+        if higher && !exactQuote(at: selected + 1, higher: true) { return nil }
         return amount
     }
 
     var gradingGainAmount: Double? { supportedGain(higher: false) }
     var longGainAmount: Double? { supportedGain(higher: true) }
+    var submissionGainAmount: Double? { guideScenarioOnly ? nil : gradingGainAmount }
     var meetsGradingTarget: Bool { worthGrading && gradingGainAmount != nil }
-    var meetsHigherTarget: Bool { longShot && longGainAmount != nil }
+    var meetsHigherTarget: Bool {
+        guard longShot, longGainAmount != nil else { return false }
+        if let limit = priceCeiling { return Int(longGrade).map { $0 <= limit } == true }
+        return true
+    }
+
+    /// An older aggregate can include a ceiling price, another player's estimate or a paused scan.
+    internal var unreliableSubmission: Bool {
+        if submissionEligible != nil && priceUnconfirmed != nil {
+            return (submissionEligible == true && !hasSubmissionQuote) ||
+                (!gradingGain.isEmpty && submissionGainAmount == nil)
+        }
+        if hasUnconfirmedPrice { return true }
+        if guideScenarioOnly { return !scanGrade.isEmpty }
+        return !hasSubmissionQuote || rawQuoteAmount == nil || !comparisonAgrees
+    }
 
     /// The AI grader has graded the card.
     var hasAIGrade: Bool { !aiGradingPaused && !aiGrade.isEmpty }

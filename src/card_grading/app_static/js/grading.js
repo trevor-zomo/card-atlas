@@ -106,7 +106,7 @@ function gradeRow(item, cards = centerCards()) {
   const id = item.card_id, card = cards.get(id);
   const label = [card && cardTitle(card),card?.year,card && nice(card.brand)].filter(Boolean).join(" · ");
   const summary = card && gradeSummary(card), quote = summary?.comparison;
-  const showQuote = quote?.grade != null && !["hold", "recorded", "rescan"].includes(item.group) &&
+  const showQuote = quote?.grade != null && !summary.hypothetical && !["hold", "recorded", "rescan"].includes(item.group) &&
     card.edit_version === item.edit_version;
   return h("button",{type:"button",className:"change-row grade-row",onclick:() => gradeGo("card",id)},
     card?.front_file ? h("img",{src:imageUrl(card,"front",140),alt:"",loading:"lazy"}) : collectionIcon("library"),
@@ -196,6 +196,7 @@ function gradeCard(id) {
     return;
   }
   const plan = grading.data.plan, review = card.grade_review, included = plan.ids.includes(id);
+  const unconfirmed = priceUnconfirmed(card);
   const tools = h("div",{className:"continue-links"});
   const show = (label, action, preferred = false) =>
     tools.append(centerButton(label,() => gradeNavigate(action),preferred ? "primary" : ""));
@@ -233,7 +234,7 @@ function gradeCard(id) {
     h("strong",{},gradeGroups[item.group])),
     centerText(cardLocation(card)),h("div",{className:"grade-advice"},item.reason),
     gradeFacts([["Your grade",card.own_grade || "—"],["AI estimate",aiGradingPaused(card) ? "Paused" : review.prediction ?? "—"],
-      ["Scan limit",aiGradingPaused(card) ? "—" : review.ceiling ?? "—"],["Raw price",gradeCash(item.raw)]]),
+      ["Scan limit",aiGradingPaused(card) ? "—" : review.ceiling ?? "—"],["Raw price",gradeCash(unconfirmed ? null : item.raw)]]),
     centerText(scanLimitReason(card)), ...[rimNotice(card)].filter(Boolean), tools);
   if (item.copies) {
     const group = {...item.copies, leaders:comparableLeaders(item.copies)};
@@ -248,8 +249,9 @@ function gradeCard(id) {
     gradingBody.append(compare);
   }
   const context = included ? " including its share of shipping and insurance" : " before shipping and insurance";
-  gradingBody.append(scanPair(card),h("h3",{},"Grading vs. raw"),
-    centerText(gradeCash(item.cost) + " in costs" + context + ". The table uses the local ungraded price."),
+  gradingBody.append(scanPair(card),h("h3",{},"Grading vs. raw"));
+  if (unconfirmed) gradingBody.append(centerText("Verify the player and set before using the guide match."));
+  else gradingBody.append(centerText(gradeCash(item.cost) + " in costs" + context + ". The table uses the local ungraded price."),
     gradeLadder(item),
     centerText(["First quoted break-even grade · " + (item.break_even || "None in range"),
       gradeCash(grading.data.target) + " gain target · " + (item.target_grade || "None in range")].join("   /   ")),

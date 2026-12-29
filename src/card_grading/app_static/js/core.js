@@ -310,37 +310,69 @@ const undecided = card => !!card.same_as && !card.duplicate;
 // What a card is worth, what grading it earns and whether that is enough are worked out by the server, once
 // (see card_view in app.py): the page only shows them. An amount comes as text, and as "" when there is none
 const amount = text => text === "" || text == null ? null : Number(text);
-const worth = card => amount(card.worth) || 0;
-const valued = card => [card.worth, card.value, card.price_ungraded].some(field => amount(field) !== null);
-const hasPrices = card => (card.ladder || []).some(rung => rung.price !== "");
-const rawQuote = card => {
-  const raw = amount(card.price_ungraded);
-  return Number.isFinite(raw) && raw > 0 ? raw : null;
-};
+// Older snapshots can include a different player's quote alongside a number-only match.
+function priceUnconfirmed(card) {
+  if (Object.hasOwn(card, "price_unconfirmed")) return card.price_unconfirmed !== false;
+  return card.price_product !== "entered by hand" && typeof card.price_note === "string" &&
+    /looked up by its card number alone/i.test(card.price_note);
+}
+const worth = card => amount(priceUnconfirmed(card) ? card.value : card.worth) || 0;
+const valued = card => priceUnconfirmed(card) ? amount(card.value) !== null :
+  [card.worth, card.value, card.price_ungraded].some(field => amount(field) !== null);
+function confirmedTotals(kept) {
+  const totals = state.totals || {cards:kept.length, value:""};
+  return kept.some(priceUnconfirmed) ? {...totals, value:kept.reduce((sum, card) => sum + worth(card), 0)} : totals;
+}
+const hasPrices = card => !priceUnconfirmed(card) && (card.ladder || []).some(rung => rung.price !== "");
+function priceAt(card, grade) {
+  const value = card[grade === "raw" ? "price_ungraded" : "price_psa" + grade];
+  if ((typeof value !== "number" && typeof value !== "string") || priceUnconfirmed(card)) return null;
+  const price = amount(value);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+const rawQuote = card => priceAt(card, "raw");
+const aboveScanLimit = (card, grade) => [card.grade_review?.ceiling, card.scan_grade].some(limit =>
+  limit != null && limit !== "" && Number(grade) > Number(limit));
+// A measured ceiling sets a limit. Only an owner grade or an estimate selects a quote.
+function quotedGrade(card, higher = false) {
+  if (aiGradingPaused(card)) return null;
+  // The manual queue can contain a returned copy. A copy still at PSA is never eligible.
+  if (card.grading_status && (higher || card.grading_status !== "returned" || card.triage !== "submit")) return null;
+  if (Object.hasOwn(card, "submission_eligible") ? card.submission_eligible !== true :
+      (card.front_file || card.back_file) && card.grade_review?.ai_paused !== false) return null;
+  const selected = card.own_grade || card.ai_grade;
+  if ((typeof selected !== "number" && typeof selected !== "string") || !/^(?:[1-9]|10)$/.test(selected)) return null;
+  const target = Number(selected) + Number(higher);
+  if ([card.scan_grade, card.grade_review?.ceiling].some(limit =>
+    limit != null && limit !== "" && !/^(?:[1-9]|10)$/.test(limit))) return null;
+  if (target > 10 || aboveScanLimit(card, target) || !priceAt(card, selected) || (higher && !priceAt(card, target)))
+    return null;
+  return target;
+}
 function supportedGain(card, higher) {
-  if (aiGradingPaused(card) || !rawQuote(card)) return null;
+  const target = quotedGrade(card, higher);
+  if (!target || !rawQuote(card) || (higher && gain(card) === null) || target !== Number(higher ? card.long_grade : card.judged_grade) ||
+      priceAt(card, target) !== amount(higher ? card.long_price : card.judged_price)) return null;
   const result = amount(higher ? card.long_gain : card.grading_gain);
-  if (!Number.isFinite(result)) return null;
-  const explicit = card.own_grade || card.ai_grade;
-  if (explicit) {
-    const target = Number(explicit) + Number(higher);
-    if (!Number.isInteger(target) || target < 1 + Number(higher) || target > 10 ||
-        target !== Number(higher ? card.long_grade : card.judged_grade) ||
-        (card.grade_review?.ceiling != null && target > card.grade_review.ceiling)) return null;
-    const quote = amount(card["price_psa" + target]);
-    if (!Number.isFinite(quote) || quote <= 0 || quote !== amount(higher ? card.long_price : card.judged_price))
-      return null;
-  }
-  return result;
+  return Number.isFinite(result) ? result : null;
 }
 const gain = card => supportedGain(card, false);
-const worthGrading = card => !!card.worth_grading && gain(card) !== null;
+const worthGrading = card => !card.grading_status && !!card.worth_grading && gain(card) !== null;
 const gain10 = card => supportedGain(card, true);
 const longShot = card => !!card.long_shot && gain10(card) !== null;
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
 const needsAttention = card => needsLook(card) || undecided(card);
 const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isRescan(card);
+// Keep the physical pull and handling instructions. Older notices can contain stale price advice.
+function setAsideReason(card) {
+  const uncertain = priceUnconfirmed(card);
+  if (!uncertain && gain(card) !== null) return card.set_aside;
+  const reasons = (card.set_aside || "").split("; ").filter(text =>
+    !/^(?:could be )?worth grading:/i.test(text) &&
+    !(uncertain && /^(?:sells for about|a variation of this card sells for) \$/i.test(text)));
+  return reasons.join("; ") || (uncertain ? "Verify the guide match first." : "Check the grade and scan evidence.");
+}
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
 // A name as it is written: the catalogue keeps players, makers and teams in capitals ("JOHN O'DONOGHUE")
 const nice = text => String(text || "").toLowerCase()
@@ -361,7 +393,15 @@ const WELL_KNOWN = "well-known player: check what this card sells for";
 const watched = card => (card.alert || "").split("; ").filter(reason => reason && (reason !== WELL_KNOWN || !card.price_product)).join("; ");
 
 // the graded price that says most about a card without an ungraded one: the grade it is judged by, else its long shot
-const gradedPrice = card => aiGradingPaused(card) ? null : (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
+function gradedPrice(card) {
+  for (const higher of [false, true]) {
+    const grade = quotedGrade(card, higher);
+    const quote = grade && (card.ladder || []).find(r => Number(r.grade) === grade &&
+      r.mark === (higher ? "long" : "judged") && amount(r.price) === priceAt(card, grade));
+    if (quote) return quote;
+  }
+  return null;
+}
 const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA queue", pass: "Pass" }[val] || "");
 // the cards to scan once more for a closer look: the server says which, and why (closer_look in app.py)
 const closerLook = card => !!card.closer_look;
@@ -369,8 +409,9 @@ const closerLook = card => !!card.closer_look;
 const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
 function expectedNet(card) {
   const raw = rawQuote(card), ev = card.ai_ev;
-  if (!raw || aiGradingPaused(card)) return null;
+  if (!raw || card.grading_status) return null;
   if (card.own_grade || !ev) return gain(card);
+  if (!quotedGrade(card)) return null;
   if (ev.above_limit || !Number.isFinite(ev.expected_net) || !Number.isFinite(ev.p_covered) ||
       ev.p_covered < .9995 || ev.p_covered > 1 || !card.ai_grade) return null;
   // The table compares with raw. A personal valuation can be used in the

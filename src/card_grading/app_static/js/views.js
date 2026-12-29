@@ -49,7 +49,7 @@ function drawPage() {
 }
 
 function renderSummary(kept) {
-  const totals = state.totals || { cards: kept.length, value: "" };
+  const totals = confirmedTotals(kept);
   const priced = kept.filter(valued).length;
   $("summary").textContent = totals.cards ? cardsOf(totals.cards) + (priced ? " · " + money(totals.value) : "") : "No cards yet";
   $("summary").title = priced < totals.cards ? `${priced} of ${totals.cards} cards have a value` : "";
@@ -331,7 +331,7 @@ function renderAside() {
       h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
       h("div", {},
         h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, asideIds); } }, (nice(card.player) || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
-        h("div", { className: "why" }, card.set_aside),
+        h("div", { className: "why" }, setAsideReason(card)),
         h("small", {}, [[card.year, nice(card.brand)].filter(Boolean).join(" "), card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
       h("button", { className: "small", onclick: () => keptApart([card], "yes") }, "Done")));
   });
@@ -361,6 +361,7 @@ function renderCloser() {
       h("small", {}, [`${card.batch}, stack scanned ${scannedAt(card)}`, [card.year, nice(card.brand)].filter(Boolean).join(" "),
         card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
     aiGradingPaused(card) ? h("div", {className:"gain"}, "Review scans") :
+    couldEarn(card) === null ? h("div", {className:"gain"}, "Check grade and prices") :
     h("div", { className: "gain" }, "+" + moneyShort(couldEarn(card)),
       h("small", {}, worthGrading(card) ? `as a PSA ${card.judged_grade}` : `only as a PSA ${card.long_grade}`))));
   stackList("closer", cards, rows);
@@ -651,14 +652,24 @@ function renderGrid() {
   const sub = state.submission || { cards: 0 };
   $("submitbar").hidden = filter !== "submit" || !sub.cards;
   if (!$("submitbar").hidden) {
-    const queued = state.cards.filter(card => card.triage === "submit" && !isRescan(card) && !card.grading_status);
-    const comparable = queued.filter(card => gain(card) !== null).length;
-    const excluded = sub.cards - comparable;
+    const queued = state.cards.filter(card => card.triage === "submit" && !isRescan(card) && card.grading_status !== "submitted");
+    // Use the same cards for the displayed gain and the evidence count, including on older servers.
+    let raw = 0, increase = 0, comparable = 0;
+    for (const card of queued) {
+      const base = Math.round((rawQuote(card) || 0) * 100);
+      raw += base;
+      if (gain(card) === null) continue;
+      comparable++;
+      increase += Math.round(amount(card.judged_price) * 100) - base;
+    }
+    const fees = amount(sub.fees), net = increase - Math.round(fees * 100);
+    const current = queued.length === sub.cards && Number.isFinite(fees) && fees >= 0;
+    const excluded = current ? queued.length - comparable : 0;
     $("submitbar").replaceChildren(
       h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} in the PSA queue`),
-      ` · Fees ${money(sub.fees)} · Known raw prices ${money(sub.raw_value)} · `,
-      h("b", {}, comparable > 0 && excluded >= 0
-        ? `Estimated change from raw after fees ${amount(sub.net) < 0 ? "−" : "+"}${money(Math.abs(amount(sub.net)))}`
+      ` · Fees ${money(sub.fees)} · Known raw prices ${current ? gradeCash(raw) : "—"} · `,
+      h("b", {}, current && comparable
+        ? `Estimated change from raw after fees ${gradeGain(net)}`
         : "No supported gain estimate"),
       excluded > 0 ? ` · ${excluded} awaiting evidence or prices. Only fees count for these cards. ` : " ",
       h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));
@@ -780,7 +791,7 @@ function renderTable(slice, viewIds) {
       : "\u2014";
 
     const raw = rawQuote(card);
-    const p9 = amount(card.price_psa9), p10 = amount(card.price_psa10);
+    const p9 = priceAt(card, 9), p10 = priceAt(card, 10);
     const psaText = (p9 || p10)
       ? `${p9 ? moneyShort(p9) : "\u2014"} / ${p10 ? moneyShort(p10) : "\u2014"}`
       : "\u2014";
@@ -814,7 +825,8 @@ function renderTable(slice, viewIds) {
         h("div", {},
           h("button", { type: "button", className: "tbl-title" }, nice(card.player) || card.card_id),
           h("div", { className: "tbl-sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number, card.batch].filter(Boolean).join(" \u00b7 "))))),
-    h("td", {}, gradeCell, review && !card.own_grade
+    h("td", {}, gradeCell, priceUnconfirmed(card) ? h("span", {className:"grade-hint low"}, "Check identity") :
+      paused && card.own_grade ? h("span", {className:"grade-hint low"}, "Review scans") : review && !card.own_grade
       ? h("span", { className: "grade-hint " + review.level, title: captureAdvice(review.advice) },
           review.edge_status === "sensitive" ? "Check edges" : review.level === "unrated"
             ? "Unrated" : nice(review.level) + " confidence") : null),
@@ -864,7 +876,7 @@ function tile(card, listIds, selectable = true, face = "front") {
   // at most two badges: what most needs saying (no redundant PSA label if floatLeft already shows PSA), and value
   const badges = [];
   const net = expectedNet(card);
-  if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: card.set_aside }, "Set aside"));
+  if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: setAsideReason(card) }, "Set aside"));
   else if (!card.own_grade && card.ai_ev && net > 0) badges.push(h("span", { className: "badge emerald", title: `AI estimate vs. raw after fees +${money(net)}` }, `+${moneyShort(net)} EV`));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
