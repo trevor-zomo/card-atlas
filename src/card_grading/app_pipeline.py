@@ -36,7 +36,6 @@ from card_grading import (
     scanner_evidence,
     scanner_guard,
     sets,
-    specimens,
     strict_jpeg,
 )
 from card_grading.app_cards import (
@@ -381,26 +380,16 @@ class PipelineMixin:
         revisions = {row["card_id"]: grader.grade_revision(self.library, row) for row in todo}
         pending: dict[str, dict] = {}
         problems: list[str] = []
-        group_revision, peers = None, {}
+        snapshot_revision, snapshot = None, []
 
-        def still_current(row: dict | None) -> bool:
-            nonlocal group_revision, peers
-            if row is None or not grader.batch_eligible(row):
-                return False
-            # Cache membership only. Recheck staged identities and every linked file before
-            # sending an image and again before saving a prediction, even if the DB didn't change.
-            latest = catalogue.revision(self.library)
-            if latest != group_revision:
-                peers = {}
-                for cid, root in specimens.original_cards(read_catalogue(self.library)[1]).items():
-                    if cid != root["card_id"]:
-                        peers.setdefault(root["card_id"], []).append(cid)
-                group_revision = latest
-            key = row["card_id"]
-            linked = [catalogue.get_card(self.library, cid) for cid in peers.get(key, ())]
-            return (all(linked) and key not in photo_groups([row, *linked])
-                    and not evidence_checks.holds(self.library, [row, *linked], grading=True)
-                    and revisions[key][2] and grader.grade_revision(self.library, row) == revisions[key])
+        def excluded(rows: list[dict], keys: set[str]) -> set[str]:
+            # An unlinked capture can restore a disputed partner or a protected
+            # original. Restrict the detailed checks, never the set of possible donors.
+            return photo_groups(rows) | evidence_checks.holds(self.library, rows, keys, grading=True).keys()
+
+        def still_current(key: str, row: dict | None, held: set[str]) -> bool:
+            return bool(row and key not in held and grader.batch_eligible(row)
+                        and revisions[key][2] and grader.grade_revision(self.library, row) == revisions[key])
 
         def save() -> None:
             nonlocal graded
@@ -410,10 +399,11 @@ class PipelineMixin:
                 columns, rows = read_catalogue(self.library)
                 current = {row["card_id"]: row for row in rows}
                 same_grader = self.settings()[GRADER_URL] == state["url"]
+                held = excluded(rows, set(pending)) if same_grader else set(pending)
                 accepted = 0
                 for key, result in pending.items():
                     row = current.get(key)
-                    if not same_grader or not still_current(row):
+                    if not still_current(key, row, held):
                         problems.append(f"{key}: card, review status or grader changed, discarded stale grade")
                         continue
                     grader.apply_grade_to_row(row, result, media=revisions[key][2])
@@ -428,14 +418,18 @@ class PipelineMixin:
             for index, key in enumerate(revisions, start=1):
                 if job.stop.is_set() or give_way():
                     break
-                # A scan or review can arrive during the previous prediction. Recheck just the
-                # queued card, then release the library lock before processing pixels or sending.
+                # Cache catalogue rows only. Recheck files and review holds before
+                # each dispatch even if no catalogue edit occurred during prediction.
                 with self.lock:
                     if self.settings()[GRADER_URL] != state["url"]:
                         problems.append("The grader changed. Further requests were stopped.")
                         break
                     current = catalogue.get_card(self.library, key)
-                    if not still_current(current):
+                    latest = catalogue.revision(self.library)
+                    if not latest or latest != snapshot_revision:
+                        snapshot = read_catalogue(self.library)[1]
+                        snapshot_revision = latest
+                    if not still_current(key, current, excluded(snapshot, {key})):
                         problems.append(f"{key}: card or review status changed, skipped before grading")
                         job.at(STEP_GRADE, index, total)
                         continue
