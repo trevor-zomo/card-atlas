@@ -114,6 +114,8 @@ function renderProcessing() {
 
 function gateIntake() {
   const busyNow = submitting || feedPosting || busy("scan") || disconnected();
+  for (const control of document.querySelectorAll("#failedlist button, #failedlist input"))
+    control.disabled = busyNow || !!feedReview;
   const blocked = protectedDraft(), conflict = incompatibleImport();
   const reason = blocked ? protectedDraftNote(blocked) : preparedRescan && targetProblem(preparedRescan);
   const scanBlocked = busyNow || !!reason || !!feedReview || !!feedRecovery || !scannerReady() || !state.home?.source?.key;
@@ -127,7 +129,8 @@ function gateIntake() {
       blocked === "photos" ? "Review photos" : "Review folder") : "");
   $("protection-conflict").hidden = !conflict;
   $("import").disabled = busyNow || conflict;
-  $("upload").disabled = busyNow || conflict || !photos.length;
+  const needsPair = preparedRescan?.source === "photos" && (photos.length !== 1 || !photos[0].back);
+  $("upload").disabled = busyNow || conflict || !photos.length || needsPair;
   $("upload").textContent = checkingPhotos ? "Checking photos…" : submitting && addSource === "photos" ?
     "Uploading…" : photoApproval ? "Add anyway" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
@@ -142,10 +145,11 @@ function gateIntake() {
     !$("second").checked ? "Select this only for a known copy that needs another pass." :
     pilotMode ? "One eligible card only. Keep the same face up and rotate the card 180°." :
     "For eligible cards, keep the same face up and rotate each card 180°. If a long edge led, the other long edge goes in first.";
-  $("single-choice").hidden = pilotMode && addSource === "feeder";
+  $("single-choice").hidden = !!preparedRescan || (pilotMode && addSource === "feeder");
   $("single").disabled = !!locked || !!preparedRescan || (pilotMode && addSource === "feeder");
   $("resolution").disabled = !!locked || preparedRescan?.source === "feeder";
-  for (const id of ["device", "pilot-device", "feed-standard", "flip", "fullarea"]) $(id).disabled = !!locked;
+  for (const id of ["feed-standard", "flip", "fullarea"]) $(id).disabled = !!locked;
+  for (const id of ["device", "pilot-device"]) $(id).disabled = !!locked || !scannersLoaded || $("refreshscanners").disabled;
   $("feed-pilot").disabled = !!locked || !pilotAvailable;
   $("pilot-cards").disabled = !!locked || $("second").checked;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
@@ -196,14 +200,26 @@ function validateBox() {
 // Match the collector's set-aside threshold. A missing price still requires
 // the operator to confirm that the physical copy is inexpensive.
 function requiresNonFeeder(card) {
-  const keep = Number(state.settings?.keep_value);
-  return !!(card.protection || card.grading_status || card.miscut || card.set_aside ||
+  const keep = Number(state.settings?.keep_value), current = state.rescan_session?.current;
+  // A pending or failed safety edit still describes the copy in the collector’s hands.
+  const edits = cardEdits.get(card.card_id);
+  if (edits && [...edits.pending, edits.failed].some(change =>
+    ["protection", "miscut", "triage", "kept_apart", "value", "price_ungraded", "price_dearest"].some(k => k in change)))
+    return true;
+  if (current?.card_id === card.card_id && current.feeder_allowed !== true) return true;
+  return !!(card.protection || card.grading_status || card.miscut || card.set_aside || card.kept_apart === "yes" ||
     card.worth_grading || card.triage === "submit" || card.grade_review?.action === "verify" ||
     [card.value, card.worth, card.price_ungraded, card.price_dearest].some(v => amount(v) >= (keep > 0 ? keep : 5)));
 }
 const fileAdvice = "Keep this card out of the feeder. Use Photos or Folder for existing images.";
-const captureAdvice = text => /opposite (?:long |short )?edge(?: first)?|feed this card flat/i.test(text) ?
-  "Capture both sides with all four edges visible. Use photos or files for protected or valuable cards." : text;
+// Replace only handling instructions. Keep counts, margins and advice about the saved originals.
+function captureAdvice(text) {
+  if (!text) return text;
+  const handling = /opposite (?:long |short )?edge|feed this card flat/i;
+  if (!handling.test(text)) return text;
+  const findings = text.split(/(?<=[.!?])\s+/).filter(sentence => !handling.test(sentence));
+  return [...findings, "Capture both sides with all four edges visible. Use photos or files for protected or valuable cards."].join(" ");
+}
 const protectedDraftNote = source => "Your " + (source === "photos" ? "photos are" : "folder is") +
   " marked as protected. Finish or clear that selection before using the feeder.";
 const closerCards = () => state.cards.filter(card => !isRescan(card) && closerLook(card));
@@ -232,32 +248,34 @@ function targetProblem(target) {
 // A legacy server might ignore protection or attach a scan to the wrong copy.
 // Only rely on capabilities advertised by this library.
 async function captureCapabilities() {
-  const key = state.home?.source?.key;
+  const key = state.home?.source?.key, root = state.library;
   const info = await requestJSON("/api/ping", {cache:"no-store", redirect:"error"});
-  if (!key || info?.library_key !== key || (info.library && info.library !== state.library))
-    throw new Error("Couldn’t verify the original library. Check the connection and server version.");
+  if (info?.ok !== true || info.app !== "card-grading")
+    throw new Error("Couldn’t verify the CardAtlas server. Check the address and update the server if needed.");
+  if (!key || key !== state.home?.source?.key || info.library_key !== key || !root || root !== state.library || info.library !== root)
+    throw new Error("Couldn’t verify the original library. Reconnect to the same library before continuing.");
   return info;
 }
-async function checkCaptureSupport(body, feeder = false) {
+async function checkCaptureSupport(body, feeder = false, privateDriver = false) {
   if (!feeder && !body.pilot_cards && !body.protected && !body.rescan_target) return;
   const info = await captureCapabilities();
+  if (feeder && info.scanner !== true)
+    throw new Error("The server can’t use a scanner. Check the scanner software or use Photos or Folder.");
   if (feeder && info.feeder_confirmation !== true)
-    throw new Error("Update this library server before using the feeder. No pass was sent.");
-  if (body.pilot_cards && info.ff680w_pilot !== true) {
-    pilotAvailable = false;
-    updateScanMode();
-    throw new Error("The FF-680W pilot is unavailable. No pass was sent.");
-  }
+    throw new Error("Update CardAtlas on the library computer to confirm feeder passes. You can still use Photos or Folder.");
+  if (feeder && body.second_look && info.reviewed_rescans !== true)
+    throw new Error("Update CardAtlas on the library computer to recheck the original cards before a feeder rescan.");
+  if ((body.pilot_cards || privateDriver) && info.ff680w_pilot !== true) throw new Error(driverHelp);
   if (body.protected && info.protected_cards !== true)
     throw new Error("Update the library server to import protected cards. Your selection is still here.");
   if ((body.rescan_target && info.targeted_rescans !== true) || (body.rescan_step && info.guided_rescans !== true))
     throw new Error("Update the library server to use a prepared rescan.");
+  return info;
 }
 
-// Guided sessions can open directly from Home, before scanner setup has
-// ever been visited. Only standard mode can use automatic selection.
+// A guided session can open from Home before the collector visits scanner setup.
 function guidedScannerReady() {
-  return scannerReady() || (!pilotMode && !scannersLoaded && !$("device").value && !$("refreshscanners").disabled);
+  return !preparedRescan && scannerReady();
 }
 // Keep a description of the exact pass being reviewed. Rebuild it from live
 // controls and library data again after any asynchronous preflight work.
@@ -267,11 +285,16 @@ function scannerPass(purpose, target) {
     if (!target?.step || !centerDialog.open || centerState.page !== "session" || centerState.busy || preparedRescan) return;
   } else if ($("view-scan").hidden || preparedRescan !== target || (!closer && addSource !== "feeder")) return;
   if (closer && (target || !$("closer").open || !closerAllowed())) return;
-  if (target && (target.source !== "feeder" || targetProblem(target) || target.job || (!guided && !$("second").checked))) return;
-  if (!(guided ? guidedScannerReady() : scannerReady())) return;
+  if (target && (target.source !== "feeder" || targetProblem(target) || target.job ||
+      (!guided && (!$("second").checked || $("single").checked)))) return;
+  const scanner = selectedScanner();
+  if (!scanner) return;
   const batch = guided ? target.batch : $("batch").value.trim();
   if (boxError(batch) || (target && target.batch !== batch)) return;
   const directed = !!target || closer, second = directed || $("second").checked;
+  const revision = second && state.jobs?.revision;
+  if (second && (typeof revision !== "string" || !revision.trim())) return;
+  const list = closer && closerCards().map(card => rescanTarget(card));
   const count = pilotMode ? (second ? 1 : Number($("pilot-cards").value)) : target ? 1 : null;
   if (pilotMode && !pilotCounts.includes(count)) return;
   const scanSettings = directed ? {resolution: 600, single_sided: false, second_look: true} : {
@@ -280,9 +303,10 @@ function scannerPass(purpose, target) {
   };
   const body = {
     batch, ...scanSettings,
-    device: $(pilotMode ? "pilot-device" : "device").value || undefined,
+    device: scanner.device,
     full_area: !pilotMode && $("fullarea").checked, flip: $("flip").checked,
     check_before_add: state.scan_repairs ? true : undefined,
+    ...(second && {rescan_revision:revision}), ...(closer && {closer_ids:list.map(item => item.id)}),
     ...(pilotMode && {pilot_cards:count}), ...rescanFields(second, target)
   };
   if (![300, 600].includes(body.resolution)) return;
@@ -293,16 +317,16 @@ function scannerPass(purpose, target) {
       body.flip && "Flip fronts", second && "Second look"].filter(Boolean).join(" · "),
     target:target ? centerCardLabel(centerCards().get(target.id)) : closer && "Closer look",
     session:target?.step && state.rescan_session.version,
-    list:closer && closerCards().map(c => rescanTarget(c)), revision:directed && state.jobs?.revision};
+    list, revision};
 }
 const scanStamp = job => job ? [job.number, job.started_at, job.kind, job.state] : null;
 function currentPass(build) {
   const library = state.home?.source?.key;
-  if (!library || !state.scanner || disconnected() || signingIn || document.hidden || submitting || calSubmitting ||
+  if (!library || state.scanner !== true || disconnected() || signingIn || document.hidden || submitting || calSubmitting ||
       busy("scan") || feedRecovery || protectedDraft() || $("refreshscanners").disabled) return;
   const pass = build();
-  return pass && {...pass, library, root:state.library, source:addSource, discovery:scannerDiscovery,
-    last:scanStamp(lanes.scan), saved:state.failed_scans?.map(s => [s.name,s.pages])};
+  return pass && listedScanner(pass.body.device) && {...pass, library, root:state.library, source:addSource, discovery:scannerDiscovery,
+    last:scanStamp(lanes.scan), saved:state.failed_scans?.map(s => [s.name,s.pages,s.incomplete,s.unassigned])};
 }
 
 function requestUUID() {
@@ -340,7 +364,7 @@ function reviewFeed(build) {
   $("feed-title").textContent = title;
   $("feed-settings").replaceChildren(
     h("strong", {}, [state.home.source.name || state.library, body.batch && "Box " + body.batch, target].filter(Boolean).join(" · ")),
-    h("span", {}, detail), h("small", {}, body.device || "Automatic Epson selection"),
+    h("span", {}, detail), h("small", {}, "Scanner · " + body.device),
     body.second_look ? h("small", {}, "Keep the same face up. Rotate the same copy 180° so the opposite edge goes first.") : "");
   $("feed-load").textContent = count ? "I’ve loaded exactly " + cardsOf(count) + " for this pass." :
     "I’ve loaded only the cards for this pass.";
@@ -370,10 +394,13 @@ async function submitFeed(review) {
   const {pass, build} = review, {body, path, purpose} = pass;
   const current = () => feedReview === review && feedDialog.open && Date.now() < review.expires &&
     JSON.stringify(currentPass(build)) === JSON.stringify(pass);
-  let posted = false;
+  let verified = false, posted = false;
   try {
     if (!current()) return cancelFeedReview(changedPass);
-    await checkCaptureSupport(body, true);
+    await checkCaptureSupport(body, true, pass.privateDriver);
+    if (feedReview !== review) return;
+    if (!current()) return cancelFeedReview(changedPass);
+    verified = true;
     const jobs = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
     if (feedReview !== review) return;
     if (!current() || !jobs || !("scan" in jobs) || JSON.stringify(scanStamp(jobs.scan)) !== JSON.stringify(pass.last) ||
@@ -394,7 +421,6 @@ async function submitFeed(review) {
       throw new Error("Missing scan receipt.");
     if (purpose === "stack") {
       if (!preparedRescan && !body.pilot_cards) store("resolution", String(body.resolution));
-      if (!body.pilot_cards) store("device", body.device || "");
       store("batch", body.batch);
       store("source", "feeder");
       finishSecondLook(job, body);
@@ -414,8 +440,13 @@ async function submitFeed(review) {
       refreshPending = true;
       tick(true); // Reads only. Never re-issue the POST, even after sign-in.
     } else if (feedReview === review) {
-      cancelFeedReview(error.status || error instanceof TypeError ?
-        "Couldn’t verify the library and current job. No pass was sent." : error.message);
+      const reason = error.status || error instanceof TypeError ?
+        "Couldn’t verify the server. Check the connection and the CardAtlas version." : error.message;
+      if (!verified) {
+        resetScanners(reason);
+        updateScanMode();
+      }
+      cancelFeedReview(reason + " No pass was sent.");
       if (error.status === 401) tick(true);
     }
   } finally {
@@ -541,12 +572,20 @@ function rescanFields(second, target = preparedRescan) {
   return {rescan_target: id, rescan_stamp: stamp, rescan_code: code, ...(step && {rescan_step:step})};
 }
 
+// Keep protected files and their declaration together on the verified server.
+// After sign-in, only a new user action can check the destination and submit again.
+const sendImport = (path, body) => requestJSON(path, {method:"POST", redirect:"error",
+  headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+
 // A photo upload may already have a box before the library fills in the
 // controls. Keep that destination and reject changes while files are read.
 function guardImport(source, batch, second, protectedImages) {
   const displayedBox = $("batch").value.trim(), target = preparedRescan, library = state.home?.source?.key;
+  const root = state.library, single = $("single").checked;
   function check() {
-    if (source !== addSource || protectedImages !== protectedImport(source) || displayedBox !== $("batch").value.trim() ||
+    if (disconnected() || signingIn || busy("scan") || root !== state.library ||
+        (source === "folder" && single !== $("single").checked) || source !== addSource ||
+        protectedImages !== protectedImport(source) || displayedBox !== $("batch").value.trim() ||
         target !== preparedRescan || library !== state.home?.source?.key ||
         second !== $(source === "photos" ? "photo-second" : "second").checked)
       throw new Error("The selection changed. Check the images and protection setting.");
@@ -554,6 +593,8 @@ function guardImport(source, batch, second, protectedImages) {
     if (target) {
       if (source !== target.source || batch !== target.batch || !second)
         throw new Error("Keep Second look on and use the original box and source.");
+      if (source === "folder" && $("single").checked)
+        throw new Error("A prepared rescan needs both sides of one card.");
       const reason = targetProblem(target);
       if (reason) throw new Error(reason);
     }
@@ -574,7 +615,7 @@ async function uploadPhotos(batch) {
   const check = guardImport("photos", batch, second, throughPlastic);
   if (target.rescan_target && photos.length !== 1)
     throw new Error("Rescan one card at a time. Pair the front and back or remove extra cards.");
-  if (target.rescan_step && !photos[0]?.back) throw new Error("Include both sides of the card for this session.");
+  if (target.rescan_target && !photos[0]?.back) throw new Error("Include both sides of one card for this rescan.");
   if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second || uploadKey.throughPlastic !== throughPlastic ||
       uploadKey.target !== target.rescan_target || uploadKey.step !== target.rescan_step) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
@@ -593,7 +634,7 @@ async function uploadPhotos(batch) {
       checkingPhotos = true;
       gateIntake();
       try {
-        const report = await api("/api/capture/check", body);
+        const report = await sendImport("/api/capture/check", body);
         const flagged = report.items.filter(item => item.issues.length);
         if (flagged.length) {
           photoApproval = body.upload_id;
@@ -601,6 +642,7 @@ async function uploadPhotos(batch) {
           return null;
         }
       } catch (error) {
+        if (error.status === 401 || disconnected()) throw error;
         // A failed advisory check must leave the selection and the ordinary upload path available.
         photoApproval = body.upload_id;
         addError("Couldn’t check these photos. " + error.message + " You can still try adding them.");
@@ -613,7 +655,7 @@ async function uploadPhotos(batch) {
   }
   if (body.upload_id !== uploadKey?.id) return null;
   check();
-  return api("/api/upload", body);
+  return sendImport("/api/upload", body);
 }
 
 function finishPhotos(job) {
@@ -679,7 +721,7 @@ async function addCards(source) {
       await checkCaptureSupport(options);
       check();
       if (folder !== $("folder").value.trim()) throw new Error("Check the selected folder before importing.");
-      job = await api("/api/import", options);
+      job = await sendImport("/api/import", options);
       // A job receipt is not an import success. The folder remains selected
       // on failure, on a stopped quality check, and when importing it again.
       store("folder", folder);
@@ -701,7 +743,10 @@ async function addCards(source) {
       followGuidedJob(job);
     }
   } catch (error) {
-    if (source === "folder" && error.message.startsWith("Not a folder")) {
+    if (error.status === 401) {
+      addError("Sign in, then review and submit the same selection. Your images are still selected.");
+      tick(true);
+    } else if (source === "folder" && error.message.startsWith("Not a folder")) {
       addError("Folder not found on the library computer. Check the path or choose Photos for files on this device.");
       $("folder").setAttribute("aria-invalid", "true");
       $("folder").focus();

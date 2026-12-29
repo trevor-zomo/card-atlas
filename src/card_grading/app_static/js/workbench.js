@@ -11,6 +11,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
   let data;
   try {
     data = await api(path + "?side=" + side + "&defects=1");
+    if (data.scale_warning) throw new Error(data.scale_warning);
     source.src = imageUrl(card, side) + "&sha256=" + data.image_sha256;
     await source.decode();
     if (source.naturalWidth !== data.width || source.naturalHeight !== data.height) throw new Error("Image size changed.");

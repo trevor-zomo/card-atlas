@@ -215,9 +215,11 @@ function savedLoads(body) {
   if (stopped) block.append(centerText((stopped.step === "stopped" ? "Stopped" : "Failed") + " · " +
     (jobMessage(stopped) || stopped.name)));
   if (saved.length) {
-    const pages = saved.reduce((sum,item) => sum + item.pages,0);
+    const total = field => saved.reduce((sum, item) => sum + (item[field] || 0), 0);
+    const counts = savedScanCounts({pages:total("pages"), incomplete:total("incomplete"), unassigned:total("unassigned")});
     block.append(centerText(saved.length + (saved.length === 1 ? " saved load" : " saved loads") + " · " +
-      pages + (pages === 1 ? " page" : " pages") + ". Retry saved pages without feeding the cards again."),
+      counts + (saved.some(interruptedTransfer) ? ". Transfer interrupted. Keep the files for review. Don’t feed these cards again." :
+        ". Retry saved pages without feeding the cards again.")),
       centerButton("Open saved scans", () => {
         inboxDialog.close();
         showTab("scan");

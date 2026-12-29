@@ -235,7 +235,7 @@
           <details class="more" id="scanoptions">
             <summary>Scanner settings</summary>
             <label for="device">Scanner</label>
-            <select id="device"><option value="">Auto (first Epson card scanner)</option></select>
+            <select id="device" autocomplete="off"><option value="">Choose a scanner</option></select>
             <label for="resolution">Resolution</label>
             <select id="resolution"><option value="300">300 dpi (faster, less corner detail)</option><option value="600">600 dpi (finer detail, slower)</option></select>
             <label class="check"><input type="checkbox" id="fullarea"> Full scan area for tall cards</label>
@@ -277,7 +277,7 @@
           <div>
             <label for="cal-device">Scanner</label>
             <div class="cal-inline">
-              <select id="cal-device" disabled><option value="">Looking for scanners…</option></select>
+              <select id="cal-device" autocomplete="off" disabled><option value="">Select Refresh to find scanners</option></select>
               <button class="small" id="cal-refresh" type="button">Refresh</button>
             </div>
           </div>
@@ -359,8 +359,8 @@
       </details>
 
       <section class="panel" id="failedscans" hidden>
-        <div class="head"><h2>Saved scans waiting to retry</h2><span class="grow" id="failedcount"></span></div>
-        <p>These pages were scanned earlier but could not be added at the time. Retry them here without feeding the cards again.</p>
+        <div class="head"><h2>Saved scans</h2><span class="grow" id="failedcount"></span></div>
+        <p>Don’t feed these cards again. <span id="failed-import-help">Retry complete loads from the saved files. Mark images taken through sleeves or holders to pause automatic grading.</span></p>
         <div id="failedlist"></div>
       </section>
 
@@ -710,6 +710,7 @@
         <div class="stage-bar" id="stage-bar" hidden></div>
         <section id="findings-panel" aria-label="Scan findings" hidden></section>
         <div id="boundary-info" role="status" hidden></div>
+        <div id="scan-backing" class="scan-backing" hidden></div>
         <section id="loupe-panel" aria-label="Magnified corners" hidden>
           <div class="icard-head">
             <h3 id="loupe-title"></h3>
@@ -1097,10 +1098,11 @@
   </footer>
 </dialog>
 
-<dialog id="lightbox">
+<dialog id="lightbox" aria-labelledby="lightboxcap">
   <div class="lightbox-stage" id="lightboxstage">
     <div id="lightbox-media"><img id="lightboximg" alt="" draggable="false"></div>
   </div>
+  <div id="original-data" aria-live="polite" hidden></div>
   <div class="bar">
     <span id="lightboxcap"></span>
     <div class="lightbox-tools">

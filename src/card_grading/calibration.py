@@ -727,6 +727,7 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
     pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
                                scan_area_mm=area, calibration=True, calibration_cards=card_count,
                                operator_confirmed=operator_confirmed,
+                               before_start=lambda: capture.check_recovery(library),
                                card_mode=mode, card_speed=speed, card_options=card_options,
                                on_pages=(lambda n: on_progress("scan", n // 2, card_count)) if on_progress else None,
                                on_process=on_process, stop_event=stop_event)
@@ -749,7 +750,8 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     if (pages != expected or sorted(folder.glob("page_*.tif")) != expected
             or any(p.is_symlink() or not p.is_file() for p in expected)):
         label = "one card" if count == 1 else "ten cards"
-        raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. Reload {label}.")
+        raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. "
+                                   "Stop and check the saved pages and the physical load before another pass.")
     if (folder / "sane.json").is_file():
         report["driver"] = json.loads((folder / "sane.json").read_text())
     if mode and not card_driver.confirmed(report.get("driver", {}), mode, speed, dpi, count,

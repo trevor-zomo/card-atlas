@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -56,6 +56,7 @@ function element(id, given) {
     setAttribute(name, value) { kept[name] = String(value); },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
     replaceChildren(...nodes) { kept.children = nodes; }, append(...nodes) { kept.children.push(...nodes); },
+    prepend(...nodes) { kept.children.unshift(...nodes); },
   }, given);
   return new Proxy(kept, {
     get: (target, name) => name in target ? target[name] : typeof name === "symbol" || name === "then" ? undefined : () => undefined,
@@ -70,7 +71,7 @@ dialog.showModal = () => { dialog.open = true; };
 dialog.close = () => { dialog.open = false; };
 getElementById("pilot-cards").value = "1";
 // Exercise the real checkbox and source handlers when simulating the feeder.
-if (testFeeder) for (const id of ["protected-input", "second", "photo-second", "flip", "batch"]) {
+if (testFeeder) for (const id of ["protected-input", "second", "photo-second", "flip", "batch", "device"]) {
   const control = getElementById(id), events = {};
   control.addEventListener = (type, fn) => (events[type] ??= []).push(fn);
   control.fire = type => { for (const fn of events[type] || []) fn({target:control}); };
@@ -87,8 +88,9 @@ const timers = [];
 const keyHandlers = [];
 let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
-  : pathname === "/api/ping" ? {library_key:state.home?.source?.key, library:state.library,
-    protected_cards:true, targeted_rescans:true, guided_rescans:true, feeder_confirmation:true}
+  : pathname === "/api/ping" ? {ok:true, app:"card-grading", scanner:state.scanner, library_key:state.home?.source?.key,
+    library:state.library, protected_cards:true, protected_retries:true, ff680w_pilot:true,
+    targeted_rescans:true, guided_rescans:true, feeder_confirmation:true, reviewed_rescans:true}
   : pathname === "/api/capture/check" ? {items:[]}
   : pathname === "/api/jobs" ? { ...state.jobs, queue: state.queue }
   : pathname === "/api/reader" ? state.reader || {}
@@ -141,6 +143,12 @@ function feedSettings(url, options) {
   assert.equal(options.redirect, "error");
   assert.equal(options.headers["X-Card-Library"], state.home.source.key);
   assert.equal(body.loose_confirmed, true);
+  assert.equal(typeof body.device, "string");
+  assert.ok(body.device.trim() && words(getElementById("feed-settings")).includes("Scanner · " + body.device),
+    "Every pass must send the exact reviewed endpoint");
+  if (body.rescan_target) assert.equal(body.single_sided, false);
+  if (body.second_look) assert.equal(body.rescan_revision, state.jobs.revision);
+  else assert.ok(!("rescan_revision" in body) && !("closer_ids" in body));
   assert.match(body.request_id, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i);
   assert.ok(!feedRequests.some(r => r.body.request_id === body.request_id), "Each pass needs a new UUID");
   feedRequests.push({url, body});
@@ -157,6 +165,23 @@ function confirmFeed() {
   return Promise.all([confirm(), confirm()]);
 }
 
+// Use the actual discovery controls for the rescan and calibration fixtures.
+// Supplying a scanner array alone must never make a page ready to feed.
+async function discoverFixture(scanners) {
+  const previous = page.fetch;
+  state.scanner = true;
+  vm.runInContext("state.scanner = true", page);
+  page.fetch = async (url, opts) => {
+    if (url === "/api/scanners") return {ok:true, json:async () => ({installed:true, scanners})};
+    if (url === "/api/ping") return {ok:true, json:async () => answers(url)};
+    return previous(url, opts);
+  };
+  try {
+    await getElementById("refreshscanners").onclick();
+    assert.equal(vm.runInContext("scannersLoaded", page), true);
+  } finally { page.fetch = previous; }
+}
+
 // No server or device. Drive the actual production handlers, including the
 // capability check and authentication path, with a deliberately changing LAN.
 async function verifyFeeder(html) {
@@ -168,6 +193,7 @@ async function verifyFeeder(html) {
     "other:flatbed"].map(device => ({device, preferred:true, label:"Test scanner"}));
   devices.push({device:"epsonds:net:unlisted", preferred:false, label:"Other scanner"});
   let available = devices, capability = true, legacy = false, failure = "", delayPing, whilePosting, authReads = 0;
+  let ping = {}, discovery = {}, refreshes = 0, discoveryReads = 0, delayDiscovery;
   const calibration = {session:"new", sessions:[], runs:[], inspections:{}, card_driver:false,
     profiles:[{id:"300-card", dpi:300, area_mm:[110,100]}], comparison:{pairs:[]}};
   const lane = (number, kind = "scan") => ({lane:"scan", number, kind, name:"Test pass", state:"running", log:[]});
@@ -177,6 +203,13 @@ async function verifyFeeder(html) {
     run("adopt(" + JSON.stringify(state.jobs) + ")");
   };
   const open = () => $("scan").onclick();
+  const selectDevice = name => { $("device").value = name; $("device").fire("change"); };
+  const discover = async (id = "refreshscanners") => {
+    refreshes++;
+    const before = discoveryReads;
+    await $(id).onclick();
+    assert.equal(discoveryReads, before + 1, "A deliberate refresh must issue one discovery request");
+  };
   const change = (id, checked) => { $(id).checked = checked; $(id).fire("change"); };
   const expectNoPass = async action => {
     const before = attempts.length;
@@ -209,13 +242,22 @@ async function verifyFeeder(html) {
     if (!options.method) {
       reads.push(url);
       if (url === "/api/scanners") {
+        discoveryReads++;
+        assert.equal(discoveryReads, refreshes, "Discovery outside an explicit refresh");
+        assert.equal(options.redirect, "error");
+        assert.equal(options.cache, "no-store");
+        assert.equal(options.headers["X-Card-Library"], state.home.source.key);
+        if (delayDiscovery) await delayDiscovery;
+        if (failure === "discovery auth") return reply({error:"Sign in"}, 401);
         if (!available) throw new TypeError("Discovery interrupted");
-        return reply({scanners:available});
+        return reply({installed:true, scanners:available, ...discovery});
       }
       if (url === "/api/ping") {
+        assert.equal(options.redirect, "error");
+        assert.equal(options.cache, "no-store");
         if (delayPing) await delayPing;
         return reply(legacy ? {library_key:state.home.source.key} :
-          {...answers(url), ff680w_pilot:capability});
+          {...answers(url), ff680w_pilot:capability, ...ping});
       }
       if (url.startsWith("/api/calibration")) return reply(calibration);
       if (url === "/api/state" && authReads) { authReads--; return reply({error:"Sign in"}, 401); }
@@ -223,6 +265,7 @@ async function verifyFeeder(html) {
     }
     if (url === "/api/session") return reply({});
     if (["/api/upload","/api/import","/api/capture/check","/api/failed_scans/retry"].includes(url)) {
+      assert.equal(options.redirect, "error");
       const body = JSON.parse(options.body);
       imports.push({url, body});
       if (url === "/api/capture/check") return reply({items:[]});
@@ -250,13 +293,106 @@ async function verifyFeeder(html) {
   state.jobs.scan = null;
   await run("refresh()");
   await run('showTab("scan", false)');
-  assert.ok(!reads.includes("/api/scanners"), "Restoring the scanner tab must not contact devices");
-  await run("loadScanners(false)");
   run('showTab("scan"); chooseSource("feeder"); $("batch").value = "box03"; $("resolution").value = "300"');
+  assert.ok(!run("scannerReady() || guidedScannerReady()"));
+  await expectNoPass(open);
+  await run('$("calibration").open = true; loadCalibration("new")');
+  assert.ok($("cal-start").disabled && $("cal-inspect").disabled);
+  $("calibration").open = false;
+  assert.ok(!reads.includes("/api/scanners"), "Restoring a tab or opening calibration must not contact devices");
+  assert.doesNotMatch(html, /first Epson|automatic Epson selection/i);
+  ping = {feeder_confirmation:false};
+  await $("refreshscanners").onclick();
+  assert.match($("noscanner").textContent, /Update CardAtlas/);
+  assert.equal(discoveryReads, 0, "An old server cannot start discovery");
+  ping = {};
+  failure = "discovery auth";
+  await discover();
+  assert.match($("noscanner").textContent, /Sign in/);
+  failure = "";
+  for (discovery of [{installed:false}, {scanners:null}, {scanners:[]}, {scanners:[devices[0],devices[0]]}]) {
+    await discover();
+    assert.ok(!run("scannerReady()") && $("scan").disabled && !$("device").value);
+    await expectNoPass(open);
+  }
+  discovery = {};
+  await discover();
+  assert.ok(!$("device").value && $("scan").disabled && $("scanoptions").open);
+  assert.match($("noscanner").textContent, /Choose one scanner/);
+  assert.ok(!run("guidedScannerReady()"));
+  assert.notEqual(words($("device").children[1]), words($("device").children[2]), "The same model can have two addresses");
+  await expectNoPass(open);
+  for (const name of ["", "missing", "epsonds:net:bad name", "epsonds:net:", "epsonds:libusb:2\n"]) {
+    selectDevice(name);
+    await expectNoPass(open);
+  }
+  selectDevice(usb);
+  await send();
+  assert.equal(pass().device, usb);
+  finish();
+  await expectNoPass(async () => { await open(); selectDevice(net); await confirmFeed(); });
+  selectDevice(usb);
+  available = [devices[0],devices.at(-1)];
+  await expectNoPass(async () => { await open(); await discover(); });
+  assert.ok(!$("device").value && $("scan").disabled, "The previous device disappeared, do not switch to the sole remaining Epson");
+  await expectNoPass(open);
+  selectDevice(devices.at(-1).device);
+  await send();
+  assert.equal(pass().device, devices.at(-1).device, "A listed nonpreferred device needs an explicit choice");
+  finish();
+  run("resetScanners()");
+  await discover();
+  assert.equal($("device").value, net, "Preselect the sole preferred address, never send an unspecified device");
+  let releaseDiscovery;
+  delayDiscovery = new Promise(done => { releaseDiscovery = done; });
+  const pendingDiscovery = discover();
+  await settled();
+  assert.ok($("refreshscanners").disabled && $("scan").disabled && !run("guidedScannerReady()"));
+  run("pollErrors = 3; renderConnection(); pollErrors = 0; renderConnection()");
+  releaseDiscovery();
+  await pendingDiscovery;
+  delayDiscovery = null;
+  assert.ok(!run("scannersLoaded || scannerReady()"), "An old discovery must not revive a disconnected scanner");
+  await discover();
+  state.scanner = false;
+  await run("refresh()");
+  state.scanner = true;
+  await run("refresh()");
+  assert.ok(!run("scannersLoaded || scannerReady()"), "A returning server requires deliberate discovery");
+  await discover();
+  await expectNoPass(async () => { await open(); run("detectedScanners = []"); await confirmFeed(); });
+  await discover();
+  await expectNoPass(async () => { await open(); run("detectedScanners.push(detectedScanners[0])"); await confirmFeed(); });
+  await discover();
+  await expectNoPass(async () => { await open(); run("scannersLoaded = false"); await confirmFeed(); });
+  await discover();
+  await expectNoPass(async () => {
+    let release;
+    delayPing = new Promise(done => { release = done; });
+    await open();
+    const pending = confirmFeed();
+    selectDevice(devices.at(-1).device);
+    release();
+    await pending;
+    delayPing = null;
+  });
+  selectDevice(net);
+  // A delayed ping must not revive a cancelled pass or dismiss its replacement.
+  let releasePing;
+  delayPing = new Promise(done => { releasePing = done; });
   await open();
-  const first = $("feed-start").onclick;
+  const stalePass = confirmFeed(), beforeStale = attempts.length;
+  $("feed-cancel").onclick();
+  await open();
+  releasePing();
+  await stalePass;
+  delayPing = null;
+  assert.ok(dialog.open && !$("feed-check").checked && attempts.length === beforeStale);
+  $("feed-cancel").onclick();
+  await open();
+  const first = $("feed-start").onclick, beforeReview = attempts.length;
   await first();
-  assert.equal(attempts.length, 0);
+  assert.equal(attempts.length, beforeReview);
   await open();
   assert.equal($("feed-start").onclick, first, "Double-click replaced an open confirmation");
   $("feed-cancel").onclick();
@@ -276,7 +412,7 @@ async function verifyFeeder(html) {
   await expectNoPass(async () => { await open(); $("batch").value = "box04"; await confirmFeed(); });
   await expectNoPass(async () => { await open(); run('state.home.source.key = "changed"'); await confirmFeed(); });
   await run("refresh()");
-  await run("loadScanners(false)");
+  await discover();
   await expectNoPass(async () => {
     await open();
     state.jobs.scan = lane(69);
@@ -295,19 +431,34 @@ async function verifyFeeder(html) {
   await send();
   assert.equal(pass().resolution, 300);
   assert.equal(pass().flip, true);
-  assert.ok(!("pilot_cards" in pass()) && !("device" in pass()));
+  assert.ok(!("pilot_cards" in pass()) && pass().device === net);
   await expectNoPass(open);
   finish();
 
+  // Revalidate the original app, library, scanner and support at confirmation.
+  // A verification failure invalidates the discovery without probing again.
+  for (const bad of [{ok:false}, {ok:1}, {ok:undefined}, {app:"other"}, {app:undefined},
+    {library_key:"other"}, {library:"/changed"}, {library:undefined}, {scanner:false}, {scanner:"true"},
+    {scanner:undefined}, {feeder_confirmation:false}, {feeder_confirmation:1}, {feeder_confirmation:undefined}]) {
+    const before = discoveryReads;
+    await expectNoPass(async () => { await open(); ping = bad; await confirmFeed(); });
+    assert.ok($("scan").disabled && !run("guidedScannerReady()"));
+    assert.equal(discoveryReads, before);
+    assert.match($("toast").textContent, /No pass was sent/);
+    ping = {};
+    await discover();
+  }
   // Only a strict boolean and a selected endpoint from this discovery count.
+  available = devices;
   for (const flag of [false, undefined, "true", 1]) {
     capability = flag;
-    await run("loadScanners(false)");
+    await discover();
     $("feed-pilot").onclick();
     assert.ok($("feed-modes").hidden && !run("pilotMode"));
+    assert.match($("noscanner").textContent, /private driver/);
   }
   capability = true;
-  await run("loadScanners(false)");
+  await discover();
   $("feed-pilot").onclick();
   assert.deepEqual($("pilot-device").children.map(o => o.value), ["",net,usb]);
   for (const value of ["", "epsonds:net:missing", "other:flatbed", "epsonds:net:bad name"]) {
@@ -348,15 +499,25 @@ async function verifyFeeder(html) {
   await expectNoPass(async () => { await open(); capability = false; await confirmFeed(); });
   assert.ok(run("pilotMode") && $("scan").disabled && !$("feed-modes").hidden);
   available = null;
-  await run("loadScanners(false)");
+  await discover();
   assert.ok(run("pilotMode") && !$("pilot-device").value && $("scan").disabled);
   available = devices;
   capability = true;
-  await run("loadScanners(false)");
+  await discover();
+  selectDevice(net);
   $("pilot-device").value = net;
   $("pilot-cards").value = "10";
   change("second", true);
+  await expectNoPass(async () => { await open(); ping = {reviewed_rescans:false}; await confirmFeed(); });
+  ping = {};
+  await discover();
+  selectDevice(net);
+  $("pilot-device").value = net;
+  const previousRevision = state.jobs.revision;
+  await expectNoPass(async () => { await open(); state.jobs.revision = "changed"; await confirmFeed(); });
+  state.jobs.revision = previousRevision;
   await send(open, pilotPath);
+  assert.ok(!("closer_ids" in pass()));
   assert.equal(pass().pilot_cards, 1);
   assert.ok(pass().second_look && !pass().single_sided && !pass().rescan_target);
   finish();
@@ -367,18 +528,20 @@ async function verifyFeeder(html) {
   // captured by a click handler. A guided step can move on another device.
   run('state.cards.forEach(c => c.closer_look = ""); state.cards[0].closer_look = "Check corners"; $("closer").open = true; renderCloser()');
   await send($("closerscan").onclick, pilotPath);
+  assert.deepEqual(pass().closer_ids, [state.cards[0].card_id]);
   assert.equal(pass().pilot_cards, 1);
   assert.ok(pass().second_look && !pass().single_sided && pass().resolution === 600);
   finish();
   $("feed-standard").onclick();
   await send($("closerscan").onclick);
+  assert.deepEqual(pass().closer_ids, [state.cards[0].card_id]);
   assert.ok(pass().second_look && !pass().single_sided && pass().resolution === 600);
   finish();
   $("feed-pilot").onclick();
   const original = run("state.cards[0]"), id = original.card_id;
   const setup = () => run('prepareRescan("feeder", state.cards[0])');
   for (const [property, value] of Object.entries({protection:"manual",grading_status:"submitted",value:"35",worth:"5",
-    price_ungraded:"5", price_dearest:"5", triage:"submit", miscut:"yes", set_aside:"Flagged", worth_grading:true})) {
+    price_ungraded:"5", price_dearest:"5", triage:"submit", miscut:"yes", kept_apart:"yes", set_aside:"Flagged", worth_grading:true})) {
     const previous = original[property];
     original[property] = value;
     setup();
@@ -386,12 +549,22 @@ async function verifyFeeder(html) {
     await expectNoPass($("closerscan").onclick);
     original[property] = previous;
   }
+  const drafts = run("cardEdits");
+  for (const change of [{pending:[{protection:"manual"}], failed:{}},
+    {pending:[], failed:{protection:{value:"manual"}}}, {pending:[], failed:{value:{value:"100.00"}}}]) {
+    drafts.set(id, change);
+    setup();
+    assert.equal(run("preparedRescan"), null);
+    await expectNoPass($("closerscan").onclick);
+    drafts.delete(id);
+  }
   original.grading_status = "returned";
   run('showRescanSetup(state.cards[0])');
   assert.ok($("rescan-feeder").hidden && $("rescan-folder").disabled && $("rescan-photos").disabled);
   $("rescan-close").onclick();
   original.grading_status = "";
   setup();
+  assert.ok($("single-choice").hidden && $("single").disabled && !$("single").checked);
   const stamp = original.scanned_at;
   await expectNoPass(async () => { await open(); original.scanned_at = "replaced"; await confirmFeed(); });
   original.scanned_at = stamp;
@@ -403,9 +576,52 @@ async function verifyFeeder(html) {
   assert.equal(pass().rescan_stamp, stamp);
   finish();
   run(`state.rescan_session = {step:"one", version:"v1", total:1, done:0, accepted:0, skipped:0, aside:0,
-    current:{card_id:state.cards[0].card_id, phase:"ready", message:"Feed the opposite edge first.", reason:"Corner"}};
+    current:{card_id:state.cards[0].card_id, phase:"ready", feeder_allowed:true, message:"Feed the opposite edge first.", reason:"Corner"}};
     openCenter("session")`);
   const guided = () => run('scanSession(state.cards[0], "one")');
+  $("feed-standard").onclick();
+  run("resetScanners(); drawSession()");
+  assert.match(words($("center-content")), /Scanner settings/);
+  assert.doesNotMatch(words($("center-content")), /Review 600 dpi pass/);
+  await expectNoPass(guided);
+  await discover();
+  await expectNoPass(guided);
+  selectDevice(net);
+  const currentStep = run("state.rescan_session.current");
+  for (const phase of ["compare", "identify", "multiple", "changed"]) {
+    currentStep.phase = phase;
+    run("drawSession()");
+    assert.doesNotMatch(words($("center-content")), /Scan again|Prepare another capture|Review 600 dpi pass/);
+  }
+  Object.assign(currentStep, {phase:"result", backed:6, jpeg_review:["back bottom-left","back bottom-right"], ok:false});
+  run("drawSession()");
+  assert.match(words($("center-content")), /6 of 8 corners have confirmed 0.5 mm backing/);
+  assert.match(words($("center-content")), /original Epson JPEG.*bottom-left, bottom-right/);
+  assert.doesNotMatch(words($("center-content")), /Prepare another capture|Review 600 dpi pass/);
+  for (const k of ["backed","jpeg_review","ok"]) delete currentStep[k];
+  currentStep.phase = "ready";
+  for (const permission of [false, undefined, "true"]) {
+    currentStep.feeder_allowed = permission;
+    run("drawSession()");
+    assert.doesNotMatch(words($("center-content")), /Review 600 dpi pass|Scanner settings/);
+    assert.match(words($("center-content")), /Choose photos/);
+    await expectNoPass(guided);
+    setup();
+    assert.equal(run("preparedRescan"), null);
+  }
+  currentStep.feeder_allowed = true;
+  await expectNoPass(async () => {
+    await guided();
+    currentStep.feeder_allowed = false;
+    await confirmFeed();
+  });
+  currentStep.feeder_allowed = true;
+  await send(guided);
+  assert.equal(pass().device, net);
+  assert.equal(pass().rescan_step, "one");
+  finish();
+  $("feed-pilot").onclick();
+  $("pilot-device").value = net;
   await expectNoPass(async () => { await guided(); run('state.rescan_session.step = "two"'); await confirmFeed(); });
   run('state.rescan_session.step = "one"');
   whilePosting = async () => {
@@ -420,12 +636,14 @@ async function verifyFeeder(html) {
   finish();
   run('centerDialog.close(); state.rescan_session = null');
   assert.ok(!run('captureAdvice("Feed the opposite edge first.")').includes("edge first"));
+  const findings = run('captureAdvice("3 of 8 have 0.5 mm backing. Check the original pages. For a suitable loose card, use the opposite edge.")');
+  assert.ok(findings.startsWith("3 of 8 have 0.5 mm backing. Check the original pages.") && !findings.includes("opposite edge"));
   assert.ok(!run('jobMessage({kind:"scan",message:"Check USB, and press Scan feeder again."})').includes("again"));
   assert.doesNotMatch(run('jobMessage({kind:"calibration",message:"Lost connection. Try again."})'), /try again/i);
 
   // Neither a 401 followed by successful sign-in, nor a missing endpoint,
   // redirect, dropped body or lost connection may repeat or switch the POST.
-  for (failure of [401,404,"redirect","offline","broken","missing","unrelated","legacy"]) {
+  for (failure of [400,401,404,409,"redirect","offline","broken","missing","unrelated","legacy"]) {
     if (failure === 401) authReads = 1;
     const start = attempts.length;
     await send(open, pilotPath);
@@ -450,8 +668,14 @@ async function verifyFeeder(html) {
   await expectNoPass(async () => { await open(); await confirmFeed(); });
   assert.ok(run("preparedRescan") && !run("pilotMode"));
   run("clearPreparedRescan()");
+  legacy = false;
+  await discover();
+  selectDevice(net);
+  legacy = true;
   await expectNoPass(async () => { await open(); await confirmFeed(); });
   legacy = false;
+  await discover();
+  selectDevice(net);
   const webCrypto = page.crypto;
   page.crypto = {getRandomValues:array => webCrypto.getRandomValues(array)};
   await send();
@@ -462,6 +686,13 @@ async function verifyFeeder(html) {
 
   // Calibration and repeats use the same guard, preserving their own setup.
   await run('$("calibration").open = true; $("device").value = "epsonds:net:pretend"; loadCalibration("new-stack")');
+  await expectNoPass(async () => { $("cal-start").onclick(); ping = {scanner:false}; await confirmFeed(); });
+  assert.ok($("cal-start").disabled);
+  ping = {};
+  await discover("cal-refresh");
+  assert.ok(!$("cal-device").value && $("cal-start").disabled);
+  $("cal-device").value = net;
+  $("cal-device").onchange();
   await expectNoPass(async () => { $("cal-start").onclick(); $("cal-face").value = "flipped"; await confirmFeed(); });
   await send($("cal-start").onclick, "/api/calibration");
   assert.equal(pass().card_count, 10);
@@ -481,6 +712,22 @@ async function verifyFeeder(html) {
   await $("feed-inspect").onclick();
   assert.ok($("feed-recovery").hidden && !authReads);
   failure = "";
+
+  // A targeted second look always requires one complete pair, including
+  // saved images. Bypassing a disabled button still cannot submit just a front.
+  run('prepareRescan("folder", state.cards[0])');
+  assert.ok($("single-choice").hidden && $("single").disabled && !$("single").checked);
+  $("folder").value = "/fixture";
+  $("single").checked = true;
+  await $("import").onclick();
+  assert.ok(!imports.length);
+  assert.match($("add-error").textContent, /both sides/);
+  run('clearPreparedRescan(); prepareRescan("photos", state.cards[0]); addFronts([{type:"image/jpeg", size:100, name:"front"}])');
+  assert.ok($("upload").disabled);
+  await $("upload").onclick();
+  assert.ok(!imports.length);
+  assert.match($("add-error").textContent, /both sides/);
+  run("setPhotos([])");
 
   // Independently retain each protection declaration through changes, lost
   // replies, failed jobs, protected second-look conflicts and source switches.
@@ -538,9 +785,245 @@ async function verifyFeeder(html) {
   await expectNoPass($("failedlist").children[0].children[1].onclick);
   assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry",
     body:{name:"saved", batch:"oldbox", check_before_add:true}});
+  finish();
+  legacy = false;
+  run('state.failed_scans.push({name:"different", batch:"other", pages:2}, {name:"already", batch:"other", pages:4, protected:true}); renderFailedScans()');
+  const row = index => $("failedlist").children[index];
+  const retry = index => row(index).children[1].onclick();
+  const checkbox = index => row(index).children[0].children[2].children[0];
+  const protect = (index, checked) => {
+    const input = checkbox(index);
+    input.checked = checked;
+    input.onchange({currentTarget:input});
+  };
+  protect(0, true);
+  run("renderFailedScans()");
+  assert.ok(checkbox(0).checked && !checkbox(1).checked);
+  const beforeProtectedRetry = imports.length;
+  for (const unsupported of [{protected_cards:false}, {protected_retries:false}, {protected_retries:undefined},
+    {protected_retries:"true"}, {app:"different"}, {library_key:"different"}]) {
+    ping = unsupported;
+    await expectNoPass(() => retry(0));
+    assert.ok(checkbox(0).checked && imports.length === beforeProtectedRetry);
+  }
+  // This file-only operation is also safe without a scanner or a private driver.
+  ping = {scanner:false, ff680w_pilot:false};
+  delayPing = new Promise(done => { releasePing = done; });
+  const pendingRetry = retry(0);
+  protect(0, false);
+  releasePing();
+  await pendingRetry;
+  delayPing = null;
+  assert.equal(imports.length, beforeProtectedRetry);
+  protect(0, true);
+  failure = "lost import";
+  await expectNoPass(() => Promise.all([retry(0), retry(0)]));
+  assert.equal(imports.length, beforeProtectedRetry + 1);
+  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry",
+    body:{name:"saved", batch:"oldbox", check_before_add:true, protected:true}});
+  failure = "";
+  run("renderFailedScans()");
+  assert.ok(checkbox(0).checked);
+  await expectNoPass(() => retry(1));
+  assert.ok(!("protected" in imports.at(-1).body), "Do not override an archived declaration or copy one from another row");
+  finish();
+  await expectNoPass(() => retry(2));
+  assert.ok(imports.at(-1).body.protected);
+  finish();
+  await expectNoPass(() => retry(0));
+  assert.ok(imports.at(-1).body.protected);
+  finish();
+  // Unassigned data is a diagnostic fragment, never a page or a card. A
+  // partial numbered page contributes to the page total exactly once.
+  const history = () => words(run('(() => { const body = h("div"); savedLoads(body); return body; })()'));
+  assert.match(history(), /3 saved loads · 8 pages\. Retry saved pages/);
+  const staleRetry = row(0).children[1].onclick;
+  const beforeFragments = imports.length;
+  run(`state.failed_scans = [{name:"fragment", pages:0, unassigned:1}]; renderFailedScans()`);
+  assert.ok(!$("failedscans").hidden && $("failed-import-help").hidden);
+  assert.match(words(row(0)), /0 pages · 1 unassigned fragment/);
+  assert.match(history(), /1 saved load · 0 pages · 1 unassigned fragment\. Transfer interrupted/);
+  assert.doesNotMatch(words(row(0)) + history(), /Retry import|Retry saved pages/);
+  run(`state.failed_scans.push({name:"saved", batch:"oldbox", pages:2, incomplete:1, unassigned:2},
+    {name:"complete", pages:2, incomplete:0, unassigned:0}); renderFailedScans()`);
+  assert.match(words(row(1)), /2 pages \(1 incomplete\) · 2 unassigned fragments/);
+  assert.match(words(row(1)), /Keep the files together/);
+  assert.doesNotMatch(words(row(1)), /Retry import/);
+  assert.match(words(row(2)), /Retry import/);
+  assert.ok(!$("failed-import-help").hidden);
+  assert.match(history(), /3 saved loads · 4 pages \(1 incomplete\) · 3 unassigned fragments/);
+  assert.match(history(), /Don’t feed these cards again/);
+  await expectNoPass(staleRetry);
+  assert.equal(imports.length, beforeFragments, "A stale retry cannot import an incomplete load");
+  run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"protected"}])');
+  change("protected-input", true);
+  const captureFetch = page.fetch;
+  let uploads = 0;
+  for (const fault of ["redirect", "auth", "changed"]) {
+    const prior = uploads;
+    page.fetch = async (url, options) => {
+      if (url === "/api/capture/check" && fault === "changed") run("holdLibrary()");
+      if (url !== "/api/upload") return captureFetch(url, options);
+      uploads++;
+      const data = {already_added:true, upload_id:JSON.parse(options.body).upload_id};
+      if (fault === "auth") return reply({error:"Sign in"}, 401);
+      return {...reply(data), redirected:fault === "redirect"};
+    };
+    await expectNoPass($("upload").onclick);
+    await settled();
+    assert.equal(uploads - prior, fault === "changed" ? 0 : 1);
+    assert.ok(run('photos.length === 1 && protectedDraft() === "photos"'));
+  }
+  run("setPhotos([])");
+  await run("refresh()");
+  assert.equal(discoveryReads, refreshes);
   page.fetch = fixtureFetch;
   return {confirmed:attempts.length, pilot:attempts.filter(path => path === pilotPath).length,
     calibration:attempts.filter(path => path === "/api/calibration").length, protected:protectedCount};
+}
+
+// Keep the saved, aligned result independent of the raw scanner direction,
+// the open crop and the extra rows in a single original JPEG.
+async function verifyPaperGuides() {
+  const run = expression => vm.runInContext(expression, page), $ = getElementById;
+  const {backingCoverage, scanBacking, paperGuides, incomingReadings, renderInspection, renderCardReview,
+    renderAiPanel, aiGradeCurrentCard, openLightbox, openOriginal} = run(`({backingCoverage, scanBacking,
+      paperGuides, incomingReadings, renderInspection, renderCardReview, renderAiPanel, aiGradeCurrentCard,
+      openLightbox, openOriginal})`);
+  const back = {paired:true, dpi:600, cut:true, raw:{leading:0, trailing:7, left:510, right:513},
+    saved:{leading:0, trailing:3, left:14, right:13}, overhang:{leading:9, trailing:1},
+    shadows:["leading"], paper_end:2151, retained:2151, extra:211};
+  const front = {...back, extra:0, retained:2362};
+  const supported = "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right";
+  const review = "back bottom-left|back bottom-right";
+  const card = {card_id:"pass 2", duplicate:"rescan", same_as:"copy-A", front_file:"f.jpg", back_file:"b.jpg",
+    dpi:"600", front_original:"f.tif", back_original:"b.tif", front_backing:JSON.stringify(front),
+    back_backing:JSON.stringify(back), backing_sites:supported, backing_review:review,
+    grade_review:{action:"inspect", front_corners:4, back_corners:4}};
+  const changed = edits => ({...card, ...edits});
+  const summary = edits => words(scanBacking(changed(edits)));
+  const all = changed({backing_sites:supported + "|" + review, backing_review:""});
+  const saved = run("({cards:state.cards, selected, stageMode, reviewPanel, loupeSide})");
+  page.paperCards = [changed({card_id:"copy-A", duplicate:"", same_as:"other"}), card,
+    changed({card_id:"other", duplicate:"", same_as:"copy-A"})];
+  run('state.cards = paperCards; selected = "pass 2"; stageMode = "card"; reviewPanel = "review"; loupeSide = "back"');
+  const dialog = $("lightbox"), image = $("lightboximg"), media = $("lightbox-media"), panel = $("original-data");
+  dialog.showModal = () => { dialog.open = true; };
+  media.style.setProperty = (name, value) => { media.style[name] = value; };
+  media.querySelector = selector => {
+    const found = media.children.find(node => "." + node.className === selector);
+    if (found) found.remove = () => { media.children = media.children.filter(n => n !== found); };
+    return found;
+  };
+  page.getComputedStyle = () => ({width:"324px", height:"295.25px"});
+  $("lightboxstage").getBoundingClientRect = () => ({width:350, height:400});
+  $("lb-guides").getAttribute = name => $("lb-guides")[name];
+  Object.assign(image, {src:"", naturalWidth:2592, naturalHeight:2362, decode:async () => {}});
+  const find = (node, tag) => !node?.children ? [] : [node, ...node.children.flatMap(n => find(n, tag))]
+    .filter(n => n.tagName === tag);
+  const before = requests;
+  renderInspection(card);
+  renderCardReview(card);
+  renderAiPanel(card);
+  await aiGradeCurrentCard();
+  assert.equal(requests, before);
+  assert.equal(image.src, "", "No originals on initial card render");
+  const text = words($("scan-backing"));
+  for (const label of ["8/8 measured", "6/8 supported", "primary copy-A", "Back bottom-left, bottom-right",
+    "AI grading paused", "211 unverified rows"]) assert.ok(text.includes(label), label);
+  assert.ok(!words($("review-summary")).includes("Get AI grade") && $("ai-panel").hidden);
+  assert.ok(!words($("loupe-grid")).includes("Unsupported"), "No primary-axis labels on unaligned crops");
+  assert.equal(scanBacking({}), null);
+  assert.equal(scanBacking({backing_conflicts:"none", backing_review:"none"}), null);
+  assert.equal(scanBacking(changed({protection:"detected"})), null);
+  assert.equal(scanBacking(changed({grade_review:{action:"verify"}})), null);
+  assert.match(summary({backing_sites:"none"}), /0\/8 supported/);
+  assert.match(summary({backing_sites:"missing"}), /Restore the missing/);
+  assert.match(summary({backing_sites:"scale"}), /resolution of both faces/);
+  assert.equal(run('tipCoverage({side:"front",corners_seen:4,dpi:300,scale_warning:"DPI conflict"},4,true)'), "DPI conflict");
+  run('drawOverlay({measured:true,width:750,height:1050,left:1,right:99,top:30,bottom:70,left_ratio:1,top_ratio:30,framed:true,inferred_edge:"top"}, {})');
+  assert.match($("overlay-hud").textContent, /Adjusted for the printed frame.*Estimated top margin.*L\/R 1\/99.*T\/B 30\/70/);
+  assert.match(summary({backing_sites:"unverified"}), /Support unknown.*original Epson/);
+  assert.match(summary({backing_sites:"", backing_review:""}), /Measure the saved scans/);
+  assert.match(summary({back_backing:JSON.stringify(front)}), /extra JPEG rows in the linked originals/);
+  assert.match(summary({front_original:"", back_original:""}), /No originals available/);
+  assert.match(summary({backing_sites:"back leftish"}), /Support unknown.*check the saved corner/i);
+  assert.match(summary({backing_sites:supported + "|front top-left"}), /6\/8 supported/);
+  assert.match(summary({backing_review:"front top-left"}), /Support unknown.*check the saved corner/i);
+  assert.match(summary({grade_review:{front_corners:0}}), /0\/4 front measured/);
+  assert.match(summary({backing_conflicts:"back top-left|front centering|back left"}), /Front centering.*Back top-left, left/);
+  assert.equal(backingCoverage(all).held, false);
+  assert.ok(backingCoverage({...all, backing_conflicts:"back top-left"}).held);
+  assert.ok(backingCoverage({...all, grade_review:{advice:"AI grading stays paused because this pair is incomplete."}}).held);
+  for (const broken of ["[", "null", "{}", "[]", "false"]) assert.match(summary({front_backing:broken}), /could not be read/);
+  for (const [record, problem] of [[{dpi:300}, /resolution/], [{issue:"outline"}, /single outline/],
+    [{issue:"padding"}, /padding/], [{paired:false}, /original Epson/]])
+    assert.match(summary({front_backing:JSON.stringify({...front, ...record})}), problem);
+  assert.match(words(incomingReadings({raw:{leading:0, trailing:null, left:-1, right:"99"}})), /0 px.*—/);
+  assert.doesNotMatch(words(incomingReadings({raw:{left:-1, right:"99"}})), /-1|99|undefined|NaN/);
+
+  for (const invalid of [{paired:false}, {paired:"true"}, {extra:-1}, {extra:212}, {extra:"211"}, {retained:0},
+    {paper_end:0}, {paper_end:2152}, {paper_end:1.5}, {retained:undefined}])
+    assert.equal(paperGuides({...back, ...invalid}, 2362), null);
+  assert.equal(paperGuides({...back, paper_end:null}, 2362).end, null);
+  assert.equal(paperGuides({paired:true, paper_end:2151, extra:0}, 2362).end, 2151);
+  assert.equal(paperGuides(front, 2362).extra, 0);
+  const original = find($("scan-backing"), "BUTTON").find(b => words(b).includes("Original back"));
+  await original.onclick();
+  assert.equal(image.src, "/image/original/pass%202/back");
+  assert.equal(find(panel, "A")[0].href, image.src);
+  assert.equal(find(panel,"OPTION").length, 4, "A possible duplicate is a different physical card");
+  assert.match(words(panel), /Paper and TIFF end · 2151 rows.*211 extra JPEG rows · unverified/);
+  assert.match(words(panel), /Leading 0 px 0 px 9 px Trailing 7 px 3 px 1 px/);
+  assert.match(words(panel), /Possible shadow/);
+  const guide = () => media.querySelector(".paper-guide");
+  assert.equal(guide().children.length, 2);
+  assert.equal(guide().children[0].style.height, 211 / 2362 * 100 + "%");
+  assert.equal(guide().children[1].style.top, 2151 / 2362 * 100 + "%");
+  $("lb-guides").onclick();
+  assert.equal($("lb-guides")["aria-pressed"], "false");
+  find(panel, "BUTTON").find(b => words(b).includes("Trailing")).onclick();
+  assert.equal($("lb-zoom").textContent, "100%");
+  assert.match(media.style.transform, /scale\(8\)/);
+  await openOriginal(card, "front", front);
+  assert.match(words(panel), /Paper end · 2151 rows.*TIFF end · 2362 rows/);
+  assert.ok(guide().children.every(n => n.className !== "paper-tail"));
+  await openOriginal(card, "back", {...back, extra:1});
+  assert.ok(!guide() && $("lb-guides").hidden && words(panel).includes("disagree"));
+  await openOriginal(card, "back", {...back, paired:false});
+  assert.ok(!guide() && !words(panel).includes("Leading 1:1") && words(panel).includes("No matching Epson transfer"));
+  image.decode = async () => { throw Error("Missing original"); };
+  await openOriginal(card, "back", back);
+  assert.match(words(panel), /Couldn’t load.*Retry/);
+  assert.ok(!guide());
+  let release;
+  image.decode = () => new Promise(resolve => { release = resolve; });
+  const late = openOriginal(card, "back", back);
+  openLightbox("/image/corner/p/face/tl", "A different scan");
+  release();
+  await late;
+  assert.ok(panel.hidden && !guide() && $("lb-guides").hidden);
+  assert.equal(image.src, "/image/corner/p/face/tl");
+  const fetch = page.fetch, repair = $("repair-dialog");
+  const entry = {card_id:"copy-A", front_file:"f.jpg", back_file:"b.jpg", image_revision:"", place:1, total:1};
+  page.fetch = async url => {
+    assert.equal(url, "/api/repairs?card_id=copy-A");
+    return {ok:true, json:async () => ({card:entry, issues:[], neighbors:[]})};
+  };
+  repair.open = true;
+  await run('showRepair("copy-A")');
+  assert.match(words($("repair-body")), /6\/8 supported.*Original front.*Original back/);
+  entry.image_revision = "new";
+  await run('showRepair("copy-A")');
+  assert.doesNotMatch(words($("repair-body")), /supported|Original front|Original back/);
+  assert.match(words($("repair-body")), /Replace front/);
+  repair.open = false;
+  page.fetch = fetch;
+  renderInspection({front_file:"legacy.jpg", grade_review:{front_corners:2}});
+  assert.ok($("scan-backing").hidden && !$("scan-backing").children.length);
+  page.savedPaperState = saved;
+  run("state.cards = savedPaperState.cards; ({selected, stageMode, reviewPanel, loupeSide} = savedPaperState)");
+  return {measured:8, supported:6, unverified:211};
 }
 
 (async () => {
@@ -656,12 +1139,8 @@ async function verifyFeeder(html) {
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
   }
-  if (flags.some(f => ["--rescan","--workspace","--stack","--borders"].includes(f)) && !errors.length) {
-    state.scanner = true;
-    vm.runInContext(`state.scanner = scannersLoaded = true;
-      detectedScanners = [{device:"epsonds:net:pretend", label:"Test Epson", preferred:true}];
-      updateScanMode();`, page);
-  }
+  if (flags.some(f => ["--rescan","--workspace"].includes(f)) && !errors.length)
+    await discoverFixture([{device:"epsonds:net:pretend", label:"Test Epson", preferred:true}]);
   if (flags.includes("--browse") && !errors.length) {
     report.browse = vm.runInContext(`(() => {
       const result = {};
@@ -1556,7 +2035,7 @@ async function verifyFeeder(html) {
     const entry = {card_id:id, status:"suggested", read:true, can_read:true, version:"photo-revision"};
     state.identity_queue = {items:[entry], confirmed:0};
     state.rescan_session = {step:"one-use", version:"v1", current:{card_id:id, old:6, old_front:"2", old_back:"3",
-      phase:"ready", message:"Feed the opposite long edge.", locations:["front top-left corner"], reason:"Check corner"},
+      phase:"ready", feeder_allowed:true, message:"Feed the opposite long edge.", locations:["front top-left corner"], reason:"Check corner"},
       total:1, done:0, accepted:0, aside:0, skipped:0};
     const reply = json => ({ok:true, json:async () => json});
     page.fetch = async (url, options) => {
@@ -1683,8 +2162,8 @@ async function verifyFeeder(html) {
       }
       return { ok: true, json: async () => data };
     };
-    page.scanner = { device: data.test_device, preferred: true, label: "Test scanner" };
-    await vm.runInContext('showTab("scan"); chooseSource("feeder"); detectedScanners = [scanner]; $("calibration").open = true; loadCalibration("new-stack")', page);
+    await discoverFixture([{device:data.test_device, preferred:true, label:"Test scanner"}]);
+    await vm.runInContext('showTab("scan"); chooseSource("feeder"); $("calibration").open = true; loadCalibration("new-stack")', page);
     const feed = getElementById("cal-feed").value, face = getElementById("cal-face");
     face.value = "flipped";
     face.onchange();
@@ -1709,8 +2188,7 @@ async function verifyFeeder(html) {
     await vm.runInContext('detectedScanners = []; $("calibration").open = true; loadCalibration()', page);
     const offline = button.disabled;
     await button.onclick();
-    page.scanner = { device: Object.keys(data.inspections)[0], preferred: true, label: "Test scanner" };
-    vm.runInContext('detectedScanners = [scanner]; showCalibrationDevices()', page);
+    await discoverFixture([{device:Object.keys(data.inspections)[0], preferred:true, label:"Test scanner"}]);
     const speed = getElementById("cal-speed");
     const choices = speed.children.map(item => item.value);
     await button.onclick();
@@ -1732,7 +2210,8 @@ async function verifyFeeder(html) {
       return { ok: true, json: async () => data };
     };
     page.devices = Object.keys(data.inspections).map(device => ({ device, preferred: true, label: "Test Epson" }));
-    await vm.runInContext('showTab("scan"); chooseSource("feeder"); detectedScanners = devices; $("calibration").open = true; loadCalibration()', page);
+    await discoverFixture(page.devices);
+    await vm.runInContext('showTab("scan"); chooseSource("feeder"); $("calibration").open = true; loadCalibration()', page);
     const start = getElementById("cal-start"), picker = getElementById("cal-device");
     const select = label => getElementById("cal-grid").children.find(b =>
       b.tagName === "BUTTON" && b.ariaLabel.startsWith("300 dpi · " + label + ", edge A"));
@@ -1803,6 +2282,7 @@ async function verifyFeeder(html) {
   if (moment && !errors.length) report.wrong = await moment();
   report.tiles = getElementById("grid").children.length;
   if (testFeeder && !errors.length) report.feeder = await verifyFeeder(html);
+  if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.paper = await verifyPaperGuides();
   if (flags.length && feedRequests.length) report.feedRequests = feedRequests;
   report.errors = errors;
   if (errors.length) process.exitCode = 1;

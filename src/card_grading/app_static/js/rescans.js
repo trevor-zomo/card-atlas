@@ -275,11 +275,11 @@ function scanReadings(original, scan, face, turned, region, requests) {
       try {
         if (!requests.has(key)) requests.set(key, inspectCache[key] || requestBoundary(card, key, face));
         const data = await requests.get(key);
-        title.append(" · " + data.corners_seen + "/4");
+        title.append(data.scale_warning ? " · Check resolution" : " · " + data.corners_seen + "/4");
         cells.forEach((cell, i) => {
           const code = comparisonCorner(CORNERS[i][0], index === 1 && turned);
           const tip = data.corners[code];
-          cell.textContent = tipReading(tip, calibratedScan(card)) || "—";
+          cell.textContent = data.scale_warning ? "Unverified" : tipReading(tip, calibratedScan(card)) || "—";
           cell.classList.toggle("muted", !tip?.point);
           if (tip?.reason) cell.title = BOUNDARY_REASONS[tip.reason]?.[1] || "";
         });

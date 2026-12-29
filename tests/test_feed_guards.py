@@ -120,6 +120,21 @@ def test_server_closure_and_pending_recovery_block_scan_and_calibration(api):
         api.close()
 
 
+def test_pending_adjustment_during_calibration_setup_blocks_launch(api, monkeypatch):
+    @contextlib.contextmanager
+    def recovery(**kwargs):
+        marker = api.library / "calibration/lead-trials/pending.json"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("{}")
+        yield {}
+
+    monkeypatch.setattr(capture, "scan_pages", STOCK)
+    monkeypatch.setattr(capture, "_epsonds_sane_env", recovery)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [dict(device=ENDPOINT, preferred=True)])
+    with pytest.raises(capture.CaptureError, match="pending"):
+        api.calibrate(OPTIONS | {"profile": "300-card", "edge": "A"})
+
+
 def test_direct_request_is_one_use_even_if_previous_attempt_jammed(tmp_path, monkeypatch):
     attempts = []
 
@@ -236,3 +251,106 @@ def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch
     assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT,
                              "--output-dir", str(tmp_path), "--one-card"]) == 0
     assert len(starts) == 2 and scanner_evidence.page_count(tmp_path) == 2
+
+
+@pytest.mark.parametrize("pilot", [False, True])
+@pytest.mark.parametrize("phase", ["initial", "queued", "discovery", "launch", "validation", "eligible"])
+def test_closer_rechecks_the_reviewed_copy_before_every_feed(api, monkeypatch, phase, pilot):
+    row = {"card_id": "Box-0001", "batch": "Box", "kept_apart": "", "protection": "", "value": "1"}
+    app.write_catalogue(api.library, list(row), [row])
+    options = OPTIONS | dict(second_look=True, rescan_revision=api.library_revision(), closer_ids=[row["card_id"]])
+    if pilot:
+        options["pilot_cards"] = 1
+    events = []
+
+    def mark(when):
+        if phase == when:
+            change = {"value": "2"} if when == "initial" else {"protection": "manual"}
+            app.write_catalogue(api.library, list(row), [row | change])
+
+    def start(name, work, **kw):
+        events.append("queued")
+        mark("queued")
+        return work(Job(name, **kw))
+
+    def discover():
+        events.append("discovery")
+        mark("discovery")
+        return [{"device": ENDPOINT, "preferred": True}]
+
+    def launch(*a, **kw):
+        events.append("launch")
+        mark("launch")
+        original = app.evidence_checks.holds
+
+        def changing(*args, **kwargs):
+            result = original(*args, **kwargs)
+            mark("validation")
+            return result
+
+        monkeypatch.setattr(app.evidence_checks, "holds", changing)
+        kw["before_start"]()
+        events.append("started")
+        raise capture.CaptureError("stub stopped")
+
+    monkeypatch.setattr(api, "start", start)
+    monkeypatch.setattr(capture, "list_scanners", discover)
+    monkeypatch.setattr(capture, "scan_pages", launch)
+    mark("initial")
+    if phase == "eligible":
+        with pytest.raises(capture.CaptureError, match="stub stopped"):
+            api.scan(options, pilot=pilot)
+    else:
+        with pytest.raises(ApiError, match="library changed|Closer look"):
+            api.scan(options, pilot=pilot)
+    stages = ["initial", "queued", "discovery", "launch", "eligible"]
+    stop = "launch" if phase == "validation" else phase
+    assert events == ["queued", "discovery", "launch", "started"][:stages.index(stop)]
+
+
+def test_untargeted_feeder_rescan_requires_fresh_review_and_eligible_originals(api):
+    row = {"card_id": "Box-0001", "batch": "Box", "kept_apart": "yes"}
+    app.write_catalogue(api.library, list(row), [row])
+    manual = OPTIONS | dict(second_look=True)
+    with pytest.raises(ApiError, match="missing its review"):
+        api.scan(manual)
+    reviewed = manual | dict(rescan_revision=api.library_revision())
+    for ids in ([], None, ["unknown"], [row["card_id"]], [row["card_id"]] * 2, [{}]):
+        with pytest.raises(ApiError, match="Closer look"):
+            api.scan(reviewed | dict(closer_ids=ids))
+    assert not (api.library / ".scan_requests").exists()
+
+
+@pytest.mark.parametrize("value", [
+    {"single_sided": "false"}, {"flip": 1}, {"resolution": True}, {"resolution": 0}, {"resolution": 600.1},
+    {"check_before_add": ""}, {"full_area": []}, {"protected": 0}, {"second_look": None}, {"rescan_target": []},
+    {"rescan_step": 0}, {"rescan_revision": {}}, {"device": False},
+])
+def test_malformed_feeder_choices_cannot_change_a_confirmation(api, value):
+    for pilot in (True, False):
+        request = OPTIONS | ({"pilot_cards": 1} if pilot else {}) | value
+        with pytest.raises(ApiError):
+            api.scan(request, pilot=pilot)
+    assert not (api.library / ".scan_requests").exists()
+
+
+def test_queued_scan_uses_the_confirmed_form_even_if_reused(api, monkeypatch):
+    options = OPTIONS | {"batch": "First", "flip": False}
+    calls = []
+
+    def start(name, work, **kw):
+        options.update(request_id="later-request", batch="Second", flip=True, single_sided=True)
+        return work(Job(name, **kw))
+
+    def run_stub(library, box, dpi, device, **kw):
+        kw["before_feed"]()
+        calls.append((box, dpi, device, kw["request_id"], kw["flip"], kw["single_sided"]))
+        raise capture.CaptureError("stub stopped")
+
+    monkeypatch.setattr(api, "start", start)
+    monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": ENDPOINT, "preferred": True}])
+    monkeypatch.setattr(capture, "scan_into_library", run_stub)
+    with pytest.raises(capture.CaptureError, match="stub stopped"):
+        api.scan(options)
+    assert calls == [("First", 600, ENDPOINT, OPTIONS["request_id"], False, False)]
+    assert not scanner_evidence._request_path(api.library, "later-request").exists()

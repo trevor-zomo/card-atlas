@@ -118,7 +118,7 @@ def _current(library, rows, session) -> dict:
         return current | {"phase": "compare", "scan_id": scan["card_id"],
                           "message": scan.get("rescan_reason") or "Check both sides before combining scans."}
     if not paired or not paired[0].get("rescan_run"):
-        return current | {"phase": "separate", "message": "No link to this copy. Scan again or set it aside."}
+        return current | {"phase": "separate", "message": "No link to this copy. Check the images or set it aside."}
     scan = paired[0]
     unavailable = current | {"phase": "changed", "message": "This comparison is unavailable or changed. "
                              "Skip this step and check the saved images in Measurement history."}
@@ -138,8 +138,14 @@ def _current(library, rows, session) -> dict:
     state = change["state"]
     seen = measurement_review.supported_sites(change["after"])
     missing = [site for site in current["locations"] if site not in seen]
-    if change["after"].get(scan_backing.COLUMN):
+    coverage = {}
+    if sites := change["after"].get(scan_backing.COLUMN):
         missing = list(dict.fromkeys([*missing, *measurement_review.missing_sites(change["after"])]))
+        names = set(sites.split("|"))
+        if sites == "none" or names <= scan_backing.SITES:
+            review = set((change["after"].get(scan_backing.EXTRA) or "").split("|"))
+            coverage = {"backed": len(names & scan_backing.SITES),
+                        "jpeg_review": sorted((review & scan_backing.SITES) - names)}
     ok = state in ("saved", "pending") and not missing
     message = change["reason"]
     if ok:
@@ -147,7 +153,7 @@ def _current(library, rows, session) -> dict:
     elif state in ("undone", "dismissed", "superseded"):
         message = "The earlier proposal is no longer active. Check History before another scan."
     return current | {"phase": "result", "scan_id": scan["card_id"], "run_id": run["id"], "state": state,
-                      "ok": ok, "message": message, "missing": missing or change["locations"],
+                      "ok": ok, "message": message, "missing": missing or change["locations"], **coverage,
                       **{k: change[k] for k in ("old", "new", "old_front", "old_back", "front", "back", "level")}}
 
 

@@ -129,10 +129,9 @@ function renderActivity(force) {
 
 // which buttons can be pressed: the scanner's while no stack is coming in, the tools' while no tool is at work
 function gate() {
-  const scanBusy = busy("scan") || disconnected(), workBusy = busy("work") || disconnected();
+  const workBusy = busy("work") || disconnected();
   gateCalibration();
   gateIntake();
-  for (const button of document.querySelectorAll("#failedlist button")) button.disabled = scanBusy;
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
   for (const id of ["auto", "auto2", "notify"]) $(id).disabled = disconnected();
   renderPipeline();
@@ -163,6 +162,11 @@ function adopt(jobs) {
   return mark() !== before || (changed && !busy("scan") && !busy("work"));
 }
 function renderConnection() {
+  if (disconnected() && (scannersLoaded || $("refreshscanners").disabled)) {
+    cancelFeedReview();
+    resetScanners();
+    updateScanMode();
+  }
   $("connection-notice").hidden = !disconnected() && !opening;
   $("connection-notice").classList.toggle("initial", awaitingState);
   $("connection-notice").classList.toggle("opening", opening);
@@ -331,7 +335,7 @@ $("closerscan").onclick = () => {
 };
 $("refreshscanners").onclick = () => loadScanners(true);
 for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"])
-  $(id).addEventListener("change", () => { if (id === "device") store("device", $("device").value); updateScanMode(); });
+  $(id).addEventListener("change", updateScanMode);
 $("tool-add").onclick = () => showTab("scan");
 $("process").onclick = () => run("/api/process", { batch: $("tbatch").value });
 $("identify").onclick = () => run("/api/identify", { batch: $("tbatch").value });
@@ -523,7 +527,7 @@ window.addEventListener("hashchange", () => {
 });
 window.addEventListener("beforeunload", event => {
   activeField()?.blur();
-  if (photos.length || cardEdits.size) {
+  if (photos.length || cardEdits.size || protectedRetries.size) {
     event.preventDefault();
     event.returnValue = true;
   }

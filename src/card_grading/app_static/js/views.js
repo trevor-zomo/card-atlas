@@ -71,18 +71,68 @@ function renderSummary(kept) {
 }
 
 // ---- Scan tab lists ----
+// An incomplete numbered page is already in the page total. An unassigned
+// fragment may be the only data saved and must never count as another page.
+const interruptedTransfer = scan => !scan.pages || scan.incomplete > 0 || scan.unassigned > 0;
+function savedScanCounts({pages, incomplete, unassigned}) {
+  const count = pages + (pages === 1 ? " page" : " pages");
+  return count + (incomplete ? " (" + incomplete + " incomplete)" : "") +
+    (unassigned ? " · " + unassigned + " unassigned " + (unassigned === 1 ? "fragment" : "fragments") : "");
+}
+
+// A saved load has its own declaration. Keep it through refreshes and failed
+// imports, without transferring a photo or folder draft to unrelated pages.
+const protectedRetries = new Set();
+const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
+  item.batch, item.dpi, item.protected === true]);
+async function retrySavedScan(item, key) {
+  const available = () => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
+    state.failed_scans?.some(scan => savedLoadKey(scan) === key && !interruptedTransfer(scan));
+  if (submitting || !available()) return;
+  const batch = item.batch || $("batch").value;
+  const throughPlastic = item.protected === true || protectedRetries.has(key);
+  const body = {name:item.name, batch, check_before_add:state.scan_repairs ? true : undefined,
+    ...(throughPlastic && {protected:true})};
+  submitting = true;
+  gate();
+  try {
+    if (throughPlastic && (await checkCaptureSupport(body)).protected_retries !== true)
+      throw new Error("Update CardAtlas on the library computer to protect saved scans. These pages haven’t been imported.");
+    if (!available() || batch !== (item.batch || $("batch").value) ||
+        throughPlastic !== (item.protected === true || protectedRetries.has(key)))
+      throw new Error("The saved load changed. Check its pages and protection setting.");
+    trackJob(await requestJSON("/api/failed_scans/retry", {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)}));
+  } catch (error) {
+    toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : error.message);
+  } finally {
+    submitting = false;
+    gate();
+  }
+}
 function renderFailedScans() {
   const items = state.failed_scans || [];
+  const keys = new Set(items.map(savedLoadKey));
+  for (const key of protectedRetries) if (!keys.has(key)) protectedRetries.delete(key);
   $("failedscans").hidden = !items.length;
+  $("failed-import-help").hidden = items.every(interruptedTransfer);
   $("failedcount").textContent = items.length === 1 ? "1 saved load" : `${items.length} saved loads`;
-  $("failedlist").replaceChildren(...items.map(item =>
-    h("div", { className: "failrow" },
+  $("failedlist").replaceChildren(...items.map(item => {
+    const key = savedLoadKey(item), interrupted = interruptedTransfer(item);
+    const protection = interrupted ? h("p", {className:"transfer-note"},
+      h("strong", {}, "Transfer interrupted. "), "Keep the files together for review. This load can’t be imported as saved.") :
+      item.protected === true ? h("small", {}, "Protected · Automatic grading paused") :
+      h("label", {className:"check"}, h("input", {type:"checkbox", autocomplete:"off",
+        checked:protectedRetries.has(key), onchange:event => {
+          if (event.currentTarget.checked) protectedRetries.add(key);
+          else protectedRetries.delete(key);
+        }}), "All cards in this load are in sleeves or holders");
+    return h("div", { className: "failrow" },
       h("div", { className: "grow" },
         h("b", {}, item.name),
-        h("small", {}, [`${item.pages} ${item.pages === 1 ? "page" : "pages"}`, item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" \u00b7 "))),
-      h("button", { className: "small primary", onclick: () => run("/api/failed_scans/retry", {
-        name: item.name, batch: item.batch || $("batch").value, check_before_add:state.scan_repairs ? true : undefined
-      }) }, "Retry import"),
+        h("small", {}, [savedScanCounts(item), item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" · ")),
+        protection),
+      !interrupted && h("button", { className: "small primary", onclick: () => retrySavedScan(item, key) }, "Retry import"),
       h("button", { className: "small danger", onclick: event => {
         const btn = event.currentTarget;
         if (btn.dataset.confirm !== "1") {
@@ -91,7 +141,8 @@ function renderFailedScans() {
           return;
         }
         api("/api/failed_scans/delete", { name: item.name }).then(() => { toast("Saved scan discarded"); return refresh(); }).catch(e => toast(e.message));
-      } }, "Discard"))));
+      } }, "Discard"));
+  }));
 }
 
 const STACK_PREVIEW = 6;

@@ -68,6 +68,23 @@ def keep_out_of_feeder(row: dict, settings: dict) -> bool:
                 or app_cards.set_aside(row, settings | {"keep_value": threshold}))
 
 
+def check_closer(library: Path, options: dict, settings: dict) -> None:
+    """A Closer look load can span boxes. Check every displayed copy without assigning scan partners."""
+    ids = options["closer_ids"]
+    if (options.get("second_look") is not True or options.get("rescan_target") or options.get("single_sided")
+            or not isinstance(ids, list) or not ids or not all(isinstance(cid, str) and cid for cid in ids)
+            or len(set(ids)) != len(ids)):
+        raise ApiError("Review the complete Closer look list before confirming a duplex pass.")
+    _, rows = read_catalogue(library)
+    selected = set(ids)
+    cards = [r for r in rows if r["card_id"] in selected and duplicates.original(r)]
+    if (len(cards) != len(ids) or any(keep_out_of_feeder(card, settings) for card in cards)
+            or selected & specimens.sent_in(library, rows) or selected & capture.saved_targets(library, rows)
+            or evidence_checks.holds(library, rows, selected)):
+        raise ApiError("Keep this load out of the feeder. Check the Closer look list and use Photos or Folder.",
+                       HTTPStatus.PRECONDITION_FAILED)
+
+
 def prepare(library: Path, options: dict, *, feeder_settings: dict | None = None) -> dict | None:
     target = options.get("rescan_target")
     if options.get("rescan_step") and not target:

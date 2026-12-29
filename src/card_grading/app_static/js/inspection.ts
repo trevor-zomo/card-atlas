@@ -7,10 +7,17 @@ type ConditionArea = "centering" | "corners" | "edges" | "surface" | "findings";
 interface InspectionCard {
   front_file: string;
   back_file: string;
+  dpi?: string | number;
+  front_backing?: string;
+  back_backing?: string;
+  backing_sites?: string;
+  backing_review?: string;
+  backing_conflicts?: string;
   miscut?: string;
   protection?: string;
   grade_review?: {
     action: string;
+    advice?: string;
     front_corners: number | null;
     back_corners: number | null;
     explanation?: {
@@ -19,6 +26,86 @@ interface InspectionCard {
       }[];
     };
   };
+}
+
+// The page record is in incoming scanner axes. Only the server's aligned
+// site list describes support on the primary card, possibly across passes.
+const paperEdges = ["leading", "trailing", "left", "right"] as const;
+const paperSites = ["front", "back"].flatMap(side =>
+  ["top-left", "top-right", "bottom-left", "bottom-right"].map(corner => side + " " + corner));
+type PaperEdge = typeof paperEdges[number];
+type EdgeReadings = Partial<Record<PaperEdge, number | null>>;
+interface IncomingPage {
+  issue?: string;
+  paired?: boolean;
+  dpi?: number;
+  cut?: boolean;
+  raw?: EdgeReadings;
+  saved?: EdgeReadings;
+  overhang?: EdgeReadings;
+  shadows?: PaperEdge[];
+  paper_end?: number | null;
+  retained?: number;
+  extra?: number;
+}
+
+function pixelCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function incomingPage(card: InspectionCard, side: ScanFace): IncomingPage | null {
+  const record = side === "front" ? card.front_backing : card.back_backing;
+  if (!record) return null;
+  let page: IncomingPage;
+  try {
+    page = JSON.parse(record);
+    if (!page || typeof page !== "object" || Array.isArray(page) || !Object.keys(page).length)
+      return {issue: "record"};
+  } catch { return {issue: "record"}; }
+  if (!page.issue && (page.dpi !== 300 && page.dpi !== 600 || card.dpi && String(page.dpi) !== String(card.dpi)))
+    page.issue = "dpi";
+  return page;
+}
+
+function extraRows(page?: IncomingPage | null) {
+  return page?.paired === true && pixelCount(page.extra) ? page.extra : 0;
+}
+
+function backingCoverage(card: InspectionCard) {
+  if (!card || card.protection || card.grade_review?.action === "verify") return null;
+  if (!card.front_backing && !card.back_backing && !card.backing_sites &&
+      ![card.backing_review, card.backing_conflicts].some(value => value && value !== "none"))
+    return null;
+  const front = incomingPage(card, "front"), back = incomingPage(card, "back");
+  const locations = (raw: string | undefined, conflicts = false) => {
+    if (!raw || raw === "none") return [];
+    if (typeof raw !== "string") return null;
+    const names = [...new Set(raw.split("|"))];
+    return names.every(name => paperSites.includes(name) ||
+      conflicts && /^(front|back) (top|bottom|left|right|centering)$/.test(name)) ? names : null;
+  };
+  const listed = card.backing_sites ? locations(card.backing_sites) : null;
+  const review = locations(card.backing_review), conflicts = locations(card.backing_conflicts, true);
+  // A review-only corner cannot simultaneously earn backing credit.
+  const overlapping = review?.some(site => listed?.includes(site));
+  const supported = overlapping ? null : listed;
+  const unsupported = supported && paperSites.filter(site => !supported.includes(site));
+  const inconsistent = !review || !conflicts || !!overlapping;
+  const held = !supported || !!unsupported?.length || inconsistent || !!conflicts?.length ||
+    [front, back].some(page => page && (page.issue || page.paired !== true)) ||
+    /grading stays paused/i.test(card.grade_review?.advice || "");
+  return {front, back, supported, unsupported, review, conflicts, inconsistent, held};
+}
+
+// Row counts mark boundaries between pixels. Never stretch the saved TIFF
+// to cover the full JPEG, or infer a paper end from the size of either file.
+function paperGuides(page: IncomingPage, height: number) {
+  const {retained, extra, paper_end: end} = page;
+  if (page.paired !== true || !pixelCount(height) || !height) return null;
+  if (retained != null && (!pixelCount(retained) || !retained || retained > height) ||
+      extra != null && (!pixelCount(extra) || (retained == null ? extra > 0 : retained + extra !== height)) ||
+      end != null && (!pixelCount(end) || !end || end > (retained ?? height))) return null;
+  return {retained, extra, end};
 }
 
 function limitingTip(card: InspectionCard) {
@@ -49,10 +136,12 @@ interface TipMeasurements {
   side: ScanFace;
   corners_seen: number;
   dpi: number;
+  scale_warning?: string;
 }
 
 function tipCoverage(data: TipMeasurements | undefined, saved: number | null, calibrated: boolean): string {
   if (!data) return saved === null ? "Select a corner to enlarge" : `Saved · ${saved} of 4 measured`;
+  if (data.scale_warning) return data.scale_warning;
   const dpi = calibrated ? " · " + Math.round(data.dpi) + " dpi" : "";
   const count = data.corners_seen;
   if (saved !== null && saved !== count)

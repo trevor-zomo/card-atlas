@@ -282,6 +282,7 @@ def test_guided_never_counts_an_unsupported_tip_as_a_resolved_request(library, m
     result = shown["current"]
     assert result["state"] == "protected" and result["missing"] == [SITE] and not result["ok"]
     assert "original Epson JPEG" in result["message"]
+    assert result["backed"] == 7 and result["jpeg_review"] == [target]
     with pytest.raises(app.ApiError, match="missing evidence"):
         act(library, shown, "accept")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 import traceback
@@ -474,7 +475,7 @@ class PipelineMixin:
     @staticmethod
     def _confirmed_request(options: dict) -> str:
         key = options.get("request_id")
-        if (options.get("loose_confirmed") is not True or options.get("protected")
+        if (options.get("loose_confirmed") is not True or options.get("protected", False) is not False
                 or not isinstance(key, str) or not key):
             raise ApiError("Confirm a fresh load of suitable loose paper cards in the updated app. No feed started.")
         return key
@@ -484,6 +485,7 @@ class PipelineMixin:
         key = self._confirmed_request(options)
         receipt = {k: options[k] for k in ("batch", "device", "resolution", "pilot_cards", "card_count",
                                            "profile", "edge", "rescan_target", "rescan_step", "single_sided",
+                                           "second_look", "rescan_revision", "closer_ids",
                                            "full_area", "flip", "flipped", "feed", "loose_confirmed") if k in options}
         return scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
 
@@ -493,8 +495,16 @@ class PipelineMixin:
         capture.check_recovery(self.library)
 
     def scan(self, options: dict, *, pilot: bool = False) -> dict:
+        # The worker keeps this exact reviewed request even if a caller reuses its form.
+        options = copy.deepcopy(options)
         if options.get("protected"):
             raise ApiError("Use Photos or Import folder to add images of protected cards.")
+        if (any(type(options.get(k, False)) is not bool for k in
+                ("single_sided", "second_look", "full_area", "flip", "check_before_add"))
+                or any(not isinstance(options.get(k, ""), str) for k in
+                       ("device", "rescan_target", "rescan_stamp", "rescan_code", "rescan_step", "rescan_revision"))
+                or type(options.get("resolution", capture.DEFAULT_RESOLUTION)) is not int):
+            raise ApiError("Check the scanner, resolution and load settings again. No feed started.")
         count = options.get("pilot_cards", 0)
         if pilot:
             if (type(count) is not int or count not in card_driver.PILOT_COUNTS
@@ -513,11 +523,26 @@ class PipelineMixin:
             raise ApiError("Use the dedicated FF-680W pilot action. No feed started.")
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
+
+        # Older targeted requests still identify one specific card. Pin its current revision
+        # on arrival. A general second look must supply the revision the operator saw.
+        reviewed = options.get("rescan_revision")
+        if options.get("second_look") and options.get("rescan_target") and "rescan_revision" not in options:
+            reviewed = self.library_revision()
+
         def selection():
-            return rescan_center.prepare(self.library, options | {"batch": batch}, feeder_settings=self.settings())
+            settings = self.settings()
+            if "closer_ids" in options:
+                rescan_center.check_closer(self.library, options, settings)
+            prepared = rescan_center.prepare(self.library, options | {"batch": batch}, feeder_settings=settings)
+            # Evidence checks can take time. Catch changes committed while the files were being checked.
+            if prepared and reviewed != self.library_revision():
+                raise ApiError("The library changed or this second look is missing its review. "
+                               "Review the cards again before feeding.", HTTPStatus.PRECONDITION_FAILED)
+            return prepared
 
         rescan = selection()
-        resolution = int(options.get("resolution") or capture.DEFAULT_RESOLUTION)
+        resolution = options.get("resolution", capture.DEFAULT_RESOLUTION)
         if not 1 <= resolution <= capture.MAX_FEEDER_RESOLUTION:
             raise ApiError(f"resolution: from 1 to {capture.MAX_FEEDER_RESOLUTION} dpi")
         chosen_device = str(options.get("device") or "").strip() or None
@@ -526,9 +551,15 @@ class PipelineMixin:
         self._confirmed_request(options)
 
         def work(job: Job) -> str:
+            def check_selection():
+                if rescan and selection() != rescan:
+                    raise ApiError("The selected copy changed. Check it before confirming a new pass.")
+                self._check_feed(job)
+
             job.stoppable = True
             self._check_feed(job)
             reservation = self._reserve_feed(options, "ff680w" if pilot else "scan")
+            check_selection()
             if pilot:
                 device = self._calibration_device(chosen_device)
             elif chosen_device:
@@ -543,11 +574,6 @@ class PipelineMixin:
                 if device is None:
                     raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
                                    "or USB, and press Scan feeder again.")
-            def check_selection():
-                self._check_feed(job)
-                if rescan and selection() != rescan:
-                    raise ApiError("The selected copy changed. Check it before confirming a new pass.")
-
             check_selection()
             job.at("scan", 0, count)
             job.say(f"Scanning the feeder at {resolution} dpi"
@@ -595,6 +621,7 @@ class PipelineMixin:
 
     def calibrate(self, options: dict) -> dict:
         """Use the scanner lane without scheduling any library or grading work."""
+        options = copy.deepcopy(options)
         profile, edge = str(options.get("profile", "")), str(options.get("edge", ""))
         session = str(options.get("session", "new"))
         selected = str(options.get("device") or "")

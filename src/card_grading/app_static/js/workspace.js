@@ -157,15 +157,23 @@ function drawSession() {
     result:item.ok ? "Requested areas visible" : "Keep the saved measurements"}[item.phase];
   const instructions = h("section", {className:"session-instructions"}, h("strong", {}, title),
     h("p", {}, captureAdvice(item.message)));
+  if (result && Number.isInteger(item.backed))
+    instructions.append(h("p", {}, item.backed + " of 8 corners have confirmed 0.5 mm backing across these scans."));
   if (result && !item.ok && item.missing?.length)
-    instructions.append(h("small", {}, "Still missing · " + locationText(item.missing)));
+    instructions.append(h("small", {}, "Still unconfirmed · " + locationText(item.missing)));
+  if (result && item.jpeg_review?.length) {
+    instructions.append(h("p", {}, "Check the original Epson JPEG before another pass · " + locationText(item.jpeg_review)));
+    if (card) actions.append(centerButton("Review originals", () => centerDetail(card), "primary"));
+  }
   if (item.phase === "ready" && card) {
     const blocked = targetProblem(rescanTarget(card, session.step));
     const scanner = state.scanner && !blocked && !requiresNonFeeder(card) && !protectedDraft() && !feedRecovery;
     if (blocked || requiresNonFeeder(card)) instructions.append(centerText(blocked || fileAdvice));
     if (scanner) {
-      if (!preparedRescan && guidedScannerReady())
+      if (guidedScannerReady())
         actions.append(button(pilotMode ? "Review pilot · 1 card" : "Review 600 dpi pass", () => scanSession(card, session.step), true));
+      else if (!preparedRescan && !photos.length)
+        instructions.append(centerText("Open Scanner settings to find and choose a scanner before reviewing a pass."));
       if (!photos.length) actions.append(button("Scanner settings", () => prepareRescan("feeder", card, session.step)));
     } else if (protectedDraft()) instructions.append(centerText(protectedDraftNote(protectedDraft())));
     if (submitting || photos.length) instructions.append(centerText("Finish or clear your current photo selection in Add cards."));
@@ -177,7 +185,8 @@ function drawSession() {
   } else if (item.phase === "multiple") actions.append(centerButton("Check matches", () => openCenter("matches"), "primary"));
   if (item.ok) actions.append(commit("Accept & continue", "accept", true));
   if (scan) actions.append(centerButton("Compare scans", () => showPair(scan), item.phase === "compare" ? "primary" : ""));
-  if (!["ready","changed"].includes(item.phase)) actions.append(commit("Scan again", "retry", result && !item.ok));
+  if (item.phase === "separate" || (result && !item.ok && !item.jpeg_review?.length))
+    actions.append(commit("Prepare another capture", "retry", result));
   aside.append(commit("Skip", "skip"), commit("Set aside", "aside"));
   const finish = button("End session", () => {
     if (finish.dataset.sure) return changeSession("end");
