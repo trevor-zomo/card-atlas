@@ -231,7 +231,7 @@ def for_review(row: dict, hold: str = "") -> dict:
 
 
 def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
-              finest: dict[str, float] | None = None, *, has_photo: bool = False, hold: str = "") -> dict:
+              finest: dict[str, float] | None = None, *, has_photo: bool = False, hold: str | None = None) -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
@@ -242,7 +242,12 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
     version = activity.version(row)
-    row = for_review(row, hold)
+    # Only an explicit, current all-clear can supersede the former shared-DPI
+    # check. Keep the saved result untouched and withhold its measurements.
+    if (hold == "" and row.get(scan_backing.COLUMN) == "missing" and scan_backing._mixed_photo(row)
+            and not protection.held(row) and not scan_backing.issue(row)):
+        row = row | dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
+    row = for_review(row, hold or "")
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items()
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,

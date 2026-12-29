@@ -28,6 +28,8 @@ ALIGNMENT_ADVICE = "The artwork does not align. Verify both faces and the physic
 PRINT_ADVICE = ("Printed details disagree. Check both faces, the card number and the scan order before linking. "
                 "Use separate copies if the cards differ.")
 SCALE_ADVICE = "Check the scan resolution, both DPI axes and the card size before measuring."
+POSITION_ADVICE = ("These scans do not match the recovered position. Check both faces in Scan repair. "
+                   "Automatic grading requires the original pair.")
 PRINT_CONFLICT = "centering_conflict"
 FRAME_ADVICE = "The printed header and measured borders disagree. Check the orientation before grading."
 REVIEW_SIGNALS = {
@@ -376,6 +378,20 @@ def read(row: dict, side: str) -> dict:
     return {"issue": "record"}
 
 
+def moved_pair(row: dict) -> bool:
+    if not row.get("recovery_position"):
+        return False
+    from card_grading import recovery_reservations
+    return recovery_reservations.moved_pair(row)
+
+
+def _mixed_photo(row: dict) -> bool:
+    """One retained pilot page has its own DPI. A phone retake has no shared physical scale."""
+    return bool(row.get("recovery_position") and row.get("capture_source") == "photo"
+                and not row.get("dpi") and not row.get("card_size")
+                and bool(row.get("front_backing")) != bool(row.get("back_backing")))
+
+
 def issue(row: dict) -> str:
     """Reject incompatible scale or a damaged reading before any millimetre measurement."""
     for side in ("front", "back"):
@@ -386,8 +402,10 @@ def issue(row: dict) -> str:
             continue
         if data.get("issue") == "record":
             return "record"
-        if (data.get("issue") == "dpi" or type(data.get("dpi")) is not int
-                or str(data["dpi"]) != str(row.get("dpi"))):
+        if data.get("issue") == "dpi" or type(data.get("dpi")) is not int:
+            return "dpi"
+        if str(data["dpi"]) != str(row.get("dpi")) and not (
+                _mixed_photo(row) and data.get("paired") is True and data["dpi"] == 600):
             return "dpi"
     if _assessment_present(row) and row.get(COLUMN) not in HOLDS:
         keys = str(row.get(ASSESSMENT) or "").split("|")
@@ -398,7 +416,7 @@ def issue(row: dict) -> str:
 
 def unverified(row: dict) -> bool:
     """Withhold numeric scan limits for missing or inconsistent scanner originals."""
-    if row.get(COLUMN) in (*HOLDS, "unverified"):
+    if row.get(COLUMN) in (*HOLDS, "unverified") or _mixed_photo(row) or moved_pair(row):
         return True
     if not row.get("front_backing") and not row.get("back_backing"):
         return bool(row.get(ASSESSMENT) or row.get("front_backing_sha256") or row.get("back_backing_sha256"))
@@ -445,6 +463,8 @@ def pair_supported(row: dict) -> bool:
     """Merged coverage cannot supply a missing corner in the actual pair requested by the model."""
     if not row.get("front_backing") and not row.get("back_backing"):
         return True
+    if moved_pair(row):
+        return False
     # A rotation only permutes the four corners. All four must be supported on each page.
     return all(len(_supported(read(row, side), "top")) == len(condition.CORNERS) for side in ("front", "back"))
 
@@ -468,6 +488,8 @@ def coverage(rows: list[dict], images: list[tuple], observations: tuple) -> dict
     """A corner and both adjoining clearances must come from the same face of one pass."""
     if not any(row.get("front_backing") or row.get("back_backing") for row in rows):
         return {}
+    if len(rows) > 1 and any(moved_pair(row) for row in rows):
+        return {COLUMN: "pair"}
     covered, review = set(), set()
     paired = False
     for row, pair, seen in zip(rows, images, observations, strict=True):
@@ -515,6 +537,10 @@ def advice(row: dict) -> tuple[str, str] | None:
         return "inspect", "The scanner did not establish a single paper outline. Check both original pages."
     if any(read(row, side).get("issue") == "orientation" for side in ("front", "back")):
         return "inspect", "The full page was turned. Check the original scan before measuring feeder margins."
+    if _mixed_photo(row):
+        return "inspect", "This card has one photo and one scan. Automatic grading needs two calibrated scans."
+    if moved_pair(row):
+        return "verify", POSITION_ADVICE
     if sites == "unverified" or unverified(row):
         return "inspect", "No matching original Epson transfer. Check the page and its source before grading."
     if not sites:

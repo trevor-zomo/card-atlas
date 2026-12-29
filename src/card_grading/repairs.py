@@ -34,7 +34,7 @@ from card_grading import (
     scans,
     specimens,
 )
-from card_grading.app_cards import MEASURE_COLUMNS, intact_originals, load_places, remeasure_groups
+from card_grading.app_cards import MEASURE_COLUMNS, intact_originals, intact_sources, load_places, remeasure_groups
 from card_grading.app_settings import READER_MODEL, READER_URL, ApiError, _safe_card_id, read_catalogue
 from card_grading.loads import load_key
 
@@ -69,6 +69,8 @@ def queue(rows, identities, *, holds=None):
             kind, reason = "pair", conflicts.get(cid) or "Check both sides"
         elif reason := _hold_reason(row, (holds or {}).get(cid)):
             kind = "pair" if (holds or {}).get(cid) == "pair" else "quality"
+        elif scan_backing.moved_pair(row):
+            kind, reason = "pair", scan_backing.POSITION_ADVICE
         elif not row.get("front_file") or not row.get("back_file"):
             kind, reason = "missing", "Missing " + ("front" if not row.get("front_file") else "back")
         elif checks:
@@ -174,6 +176,8 @@ def detail(app, card_id, around="") -> dict:
             issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))
         elif reason:
             issues.insert(0, capture_quality.issue("pair" if hold == "pair" else "missing", advice=reason))
+        elif scan_backing.moved_pair(row):
+            issues.insert(0, capture_quality.issue("pair", advice=scan_backing.POSITION_ADVICE))
         suggestion = None
     if hold != "missing" and (focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues)
                               or not focus["back_file"]):
@@ -267,8 +271,10 @@ def _check_partners(library, rows, selected, sources, side, replacement):
             scanner_evidence.check_saved_pages(library, {digest})
         except capture.CaptureError as error:
             raise ApiError(str(error), HTTPStatus.CONFLICT) from error
-        if any(row.get("source_digest") and digest == row.get(face + "_crop_sha256")
-               for row in rows for face in SIDES):
+        target = next(cid for cid, donor in sources.items() if donor is None)
+        if (any(row.get("source_digest") and digest == row.get(face + "_crop_sha256")
+                for row in rows for face in SIDES)
+                or evidence_checks.historical_copies(library, ((target, side, digest),))):
             raise ApiError("Choose an independent photo instead of a saved crop.", HTTPStatus.CONFLICT)
     if any(row.get("recovery_position") and not intact_originals(library, row) for row in selected):
         raise ApiError("Restore the original recovery evidence before changing the pair.", HTTPStatus.CONFLICT)
@@ -318,6 +324,7 @@ def _prepare(app, options) -> Proposal:
             raise ApiError("Both cards need this side to exchange scans. Replace the missing photo first.")
         photos[key][side] = payload
     known = capture_quality.index(app.library, rows, photos, drafts=records)
+    copied = evidence_checks.reused_photos(app.library, rows)
     checks = []
     digest = hashlib.sha256()
     digest.update(str(side).encode())
@@ -335,6 +342,12 @@ def _prepare(app, options) -> Proposal:
         _merge_warnings(issues, (i for i in capture_quality.recorded(row) if i["side"] != side))
         if other := sources[cid]:
             _merge_warnings(issues, (i for i in capture_quality.recorded(other) if i["side"] == side))
+        # Older releases could save a retired crop as a new photo. Only a
+        # replacement of that face resolves the conflict, including after an exchange.
+        for face in SIDES:
+            source = sources[cid] if face == side else row
+            if source and (source["card_id"], face) in copied:
+                issues.append(capture_quality.issue("reuse", face))
         evidence = _evidence(app.library, row, side, sources[cid], records)
         if _different_faces(evidence) and not any(i["code"] == "pair" for i in issues):
             issues.append(capture_quality.issue("pair", advice="The names still differ. Check the proposed pairing."))
@@ -478,7 +491,29 @@ def _repair_sources(library, selected, proposal):
     return writes
 
 
-def _refresh(row, proposal, issues):
+def _recovered_capture(library: Path, row: dict, pictures: dict[str, bytes]) -> None:
+    """Classify the two current faces independently of the cards they came from."""
+    row.update(capture_source="photo", dpi="", card_size="")
+    if not intact_sources(library, row):
+        raise ApiError("Restore the saved images and their originals before exchanging faces.", HTTPStatus.CONFLICT)
+    if not all(scanner_evidence.recovered_page(Path(row.get(s + "_original") or ""), row["load_id"]) for s in SIDES):
+        return
+    sizes = set()
+    for side in SIDES:
+        backing = scan_backing.read(row, side)
+        with Image.open(io.BytesIO(pictures[side])) as image:
+            if (backing.get("paired") is not True or backing.get("dpi") != 600 or not scans.feed_edge(image)
+                    or scans.stated_dpi(image) != 600 or scans.conflicting_dpi(image, 600)):
+                raise ApiError("Check the original scans and their resolution before exchanging faces.",
+                               HTTPStatus.CONFLICT)
+            if size := capture.size_of(image, 600):
+                sizes.add(size)
+    if len(sizes) > 1:
+        raise ApiError("The scans show different card sizes. Check both faces.", HTTPStatus.CONFLICT)
+    row.update(capture_source="scanner", dpi="600", card_size=next(iter(sizes), ""))
+
+
+def _refresh(library, row, proposal, issues):
     # Hand-entered grades, value, identity and prices are collector data and survive a retake.
     manual = row.get("read_by") == identify.BY_HAND
     if not manual:
@@ -492,7 +527,9 @@ def _refresh(row, proposal, issues):
     row.update(measurement_revision=uuid.uuid4().hex, image_revision=uuid.uuid4().hex,
                sides=capture.SIDES_BY_HAND, fingerprint="")
     donor = proposal.sources[row["card_id"]]
-    if not donor or donor.get("capture_source") == "photo" or donor.get("dpi") != row.get("dpi"):
+    if row.get("recovery_position"):
+        _recovered_capture(library, row, proposal.pictures[row["card_id"]])
+    elif not donor or donor.get("capture_source") == "photo" or donor.get("dpi") != row.get("dpi"):
         row.update(capture_source="photo", dpi="", card_size="")
     if row.get("duplicate") != duplicates.COPY:
         row["same_as"] = ""
@@ -558,7 +595,7 @@ def apply(app, options) -> dict:
                     capture.keep_original(app.library, rel)
                 activity.write_image(activity._path(app.library, rel), proposal.pictures[cid][side])
                 scanner_evidence.record_crop(app.library, row, side)
-                _refresh(row, proposal, checked["issues"])
+                _refresh(app.library, row, proposal, checked["issues"])
                 if row.get("read_by") == identify.BY_HAND:
                     retained.append(cid)
                     continue

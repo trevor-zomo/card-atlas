@@ -90,6 +90,84 @@ def joint_measurement(library: Path, members: list[dict]) -> bool:
     return covered and len({scan_backing.assessment_key(first, row) for row in members}) == 1
 
 
+def historical_copies(library: Path, photos: tuple[tuple[str, str, str], ...], *,
+                      existing=False) -> frozenset[tuple[str, str]]:
+    """A journaled source upload is not necessarily a crop. Check exact matches only."""
+    if not photos:
+        return frozenset()
+    db = library / catalogue.CATALOGUE_DB_FILE
+    stamps = tuple(scanner_evidence.file_stamp(db.with_name(db.name + suffix))
+                   for suffix in ("", "-wal", "-journal"))
+    return _historical_copies(library, stamps, photos, existing)
+
+
+@lru_cache(maxsize=16)
+def _historical_copies(library: Path, stamps: tuple, photos: tuple, existing: bool) -> frozenset[tuple[str, str]]:
+    """Cache only the face decisions for this database snapshot, never the saved images."""
+    found = set()
+    candidates = tuple({digest for _, _, digest in photos})
+    for start in range(0, len(candidates), 400):
+        block = candidates[start:start + 400]
+        query = "SELECT digest FROM activity_images WHERE digest IN (" + ",".join("?" for _ in block) + ")"
+        found.update(digest for digest, in catalogue.review_data(library, query, block))
+    if not found:
+        return frozenset()
+
+    # The first use as a working image determines whether this was a genuine
+    # upload saved byte-for-byte or a crop of different source material.
+    owners = {}
+    search = next(iter(found)) if len(found) == 1 else '"images/'
+    query = "SELECT payload FROM activity WHERE instr(payload, ?) ORDER BY seq"
+    for (payload,) in catalogue.review_data(library, query, (search,)):
+        try:
+            event = json.loads(payload)
+            if not event.get("images") and not event.get("originals"):
+                continue
+            for path, digest in event.get("originals", {}).items():
+                if path.startswith("images/") and digest in found:
+                    owners.setdefault(digest, set())
+            crops = {digest for path, digest in event.get("images", {}).items()
+                     if path.startswith("images/") and digest in found}
+            before, after, uploaded = {}, {}, {}
+            for cid, change in event.get("cards", {}).items():
+                for side in ("front", "back"):
+                    old, new = change["values"].get(side + "_input_sha256", ("", ""))
+                    if old in found:
+                        before[old] = (cid, side)
+                    if new in found:
+                        after[new] = (cid, side)
+                        if change["values"].get(side + "_crop_sha256", ("", ""))[1] == new:
+                            uploaded[new] = (cid, side)
+            for digest in crops:
+                owners.setdefault(digest, {uploaded[digest]} if digest in uploaded else set())
+            # A verified exchange or reversal transfers the same raw input.
+            # A later unrelated upload never grants ownership of an old crop.
+            for digest in before.keys() & after.keys():
+                if existing and before[digest] in owners.get(digest, ()):
+                    owners[digest].add(after[digest])
+        except (AttributeError, TypeError, ValueError, KeyError, IndexError, RecursionError):
+            return frozenset((cid, side) for cid, side, raw in photos if raw in found)
+    return frozenset((cid, side) for cid, side, raw in photos if raw in owners and (cid, side) not in owners[raw])
+
+
+def reused_photos(library: Path, rows: list[dict]) -> set[tuple[str, str]]:
+    """Find a retake made from another working crop, including a crop restored by Undo.
+
+    Index each archived capture once. A photo can be byte-identical to its own
+    working image. Its own crop and saved original never establish a second use.
+    """
+    photos = [(r["card_id"], side, r.get(side + "_input_sha256"))
+              for r in rows if r.get("recovery_position") and r.get("capture_source") == "photo"
+              for side in ("front", "back") if not r.get(side + "_backing")]
+    if not photos:
+        return set()
+    crops = {digest for r in rows if r.get("source_digest") for side in ("front", "back")
+             if (digest := r.get(side + "_crop_sha256")) and digest != r.get(side + "_input_sha256")}
+    copied = {(cid, face) for cid, face, raw in photos if raw in crops}
+    pending = tuple(item for item in photos if item[2] and item[2] not in crops)
+    return copied | historical_copies(library, pending, existing=True)
+
+
 def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
@@ -103,6 +181,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     unresolved = [r["card_id"] for r in rows if not r.get("card_code")
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
+    copied = {cid for cid, _ in reused_photos(library, rows)}
     groups, blocked = {}, {}
     expected, present, members = {}, {}, {}
     for row in rows:
@@ -114,7 +193,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         # Plastic rules out measuring a photo. A dispute about which faces belong
         # together still applies to every linked scan of the physical card.
         if (root != _root(row) or (root == cid and row.get("duplicate") == duplicates.RESCAN)
-                or capture.pair_flagged(row) or confidence.repeated_image(row)
+                or cid in copied or capture.pair_flagged(row) or confidence.repeated_image(row)
                 or confidence.capture_issue(row) == confidence.PAIR_ISSUE
                 or identity_review.needs_pair_check(library, row, records=records)):
             blocked[root] = "pair"
@@ -141,7 +220,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
             blocked.setdefault(root, "scale")
     for root, group in members.items():
-        if len(group) > 1 and match_evidence.copy_conflict(library, group):
+        if len(group) > 1 and (any(scan_backing.moved_pair(r) for r in group)
+                               or match_evidence.copy_conflict(library, group)):
             blocked[root] = "pair"
     for root, checksums in expected.items():
         if checksums != present[root]:

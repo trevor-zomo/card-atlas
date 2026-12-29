@@ -367,6 +367,24 @@ def historical(library: Path, item: Reservation) -> recovery_archive.RecoveryArc
         raise CaptureError(_INVALID) from error
 
 
+def moved_pair(row: dict) -> bool:
+    """Only the two original pages of a published position share its physical review.
+
+    Turning or reversing those faces preserves the pair. The ordinary source
+    checks verify each page, even when an exchange has moved it to another card.
+    """
+    if not row.get("recovery_position") or not (row.get("front_backing") or row.get("back_backing")):
+        return False
+    try:
+        n = 2 * int(row["recovery_position"])
+        root = recovery_archive.RECOVERIES / row["load_id"]
+        expected = {str(root / f"page_{page:04d}.tif.evidence") for page in (n - 1, n)}
+        pages = [row.get(s + "_original") for s in ("front", "back") if row.get(s + "_backing")]
+        return len(set(pages)) != len(pages) or not expected.issuperset(pages)
+    except (TypeError, ValueError, KeyError):
+        return True
+
+
 def original(library: Path, row: dict, side: str, *, jpeg: bool = False,
              pins: dict[str, Reservation] | None = None) -> Path:
     """Ordinary retakes have a working image only. Never serve their old scanner page."""
