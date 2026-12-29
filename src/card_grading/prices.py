@@ -83,6 +83,7 @@ NOTE_NO_GUIDE = "the price guide does not cover this set yet"
 NOTE_BY_NUMBER = "looked up by its card number alone: the card's name was not read with certainty"
 NOTE_COMPARISON = "Comparison only. Confirm the complete title and printing before using this price."
 CHECK_QUOTE = "Confirm the player and printing, then refresh the local price or enter your own."
+STALE_QUOTE = "The guide listing has changed or is no longer available. Refresh the price or enter your own."
 PAIR_QUOTE = "Confirm that the two images belong to this card before using the guide price."
 NEEDS_RAW = "Add the ungraded price before comparing gains."
 
@@ -889,11 +890,63 @@ def _disputed_pair(row: dict) -> bool:
                 or confidence.repeated_image(row) or scan_backing.moved_pair(row))
 
 
-def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None) -> dict[str, str]:
+def _from_guide(row: dict) -> bool:
+    """The owner can identify the set without supplying the price."""
+    product = row.get("price_product")
+    return isinstance(product, str) and product.startswith(("price guide: ", "PriceCharting API: "))
+
+
+def _same_quote(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
+    """An old binding detects edits to a row. Only a current lookup detects a changed or withdrawn listing."""
+    if fresh["price_binding"] in ("", "review"):
+        return False
+    note = fresh["price_note"]
+    if row["price_product"].startswith("PriceCharting API: "):
+        # The adapter writes a different label. Check the matching local cache, never contact the provider.
+        console, sep, product = row["price_product"].removeprefix("PriceCharting API: ").partition(" — ")
+        matches, _ = _match_printing(row, guide.cards.get(_key(row), []))
+        if (not sep or len(matches) != 1 or matches[0]["source"] != "PriceCharting API"
+                or matches[0]["as_of"] != row.get("priced_at")
+                or not pricedb.is_api_match(row, {"console-name": console, "product-name": product})):
+            return False
+        # The adapter describes the same outlier rule in its own words.
+        if note:
+            note = pricedb._leave_out_freak_sale(guide.library, _key(row)[:2], matches[0].copy())
+            if not note:
+                return False
+    elif row.get("price_binding"):
+        return fresh["price_binding"] == row["price_binding"]
+    elif row["price_product"] != fresh["price_product"]:
+        return False
+    return ((row.get("price_note") or "") == note
+            and all(_amount(row.get(k) or "") == fresh[k] for k in (*PRICE_FIELDS, "price_dearest")))
+
+
+def _can_restore_quote(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
+    """Only Undo may replace a bound quote, and only for the sole exact printed title and number."""
+    lines = guide.cards.get(_key(row), [])
+    if (not row.get("price_binding") or fresh["price_binding"] in ("", "review") or len(lines) != 1
+            or any(lines[0][k] != row[k] for k in identify.CODE_FIELDS)):
+        return False
+    title = f"price guide: {row['player']} #{row['card_number']}"
+    return all(product == title or (product.startswith(title) and re.fullmatch(
+        r" \([^()#\r\n]+(?:\([^()#\r\n]+\)[^()#\r\n]*)?\)", product[len(title):]))
+        for product in (row["price_product"], fresh["price_product"]))
+
+
+@lru_cache(maxsize=4)
+def _set_multiples(library: Path, signature: tuple) -> dict:
+    """Share only completed set medians for one revision. Recheck every individual listing and identity."""
+    return {}
+
+
+def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None,
+                 replacements: dict[str, dict] | None = None) -> dict[str, str]:
     """Recheck saved automatic quotes against the current local lists, independent of when they were restored.
 
     This projection does not change a row's edit version. A stale catalogue, undo or interrupted price import
     can each leave a perfectly bound price for a series the current evidence no longer establishes.
+    Undo can request exact replacements. Never publish one until the guide revision has been checked again.
     """
     from card_grading import offline, page_identity
 
@@ -906,20 +959,37 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
                 else {cid for cid, reason in holds.items() if reason == "pair"})
     withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
-                  and r.get(identify.READ_BY_COLUMN) != identify.BY_HAND]
+                  and (r.get(identify.READ_BY_COLUMN) != identify.BY_HAND or _from_guide(r))]
     if not candidates:
         return withheld
     try:
-        lists_before = offline.signature(library)[:2]
+        before = offline.signature(library)
         if not pricedb.ensure_synced(library):
-            return withheld
-        signature = offline.signature(library)
-        if signature[:2] != lists_before or not signature[2]:
+            if not any(before) and not any(offline.signature(library)):
+                return withheld  # legacy catalogue without local reference files
             raise pricedb.PriceDbError("The local lists changed while checking prices.")
-        with pricedb.SqliteChecklist(library) as checklist:
+        signature = offline.signature(library)
+        if signature[:2] != before[:2] or not signature[2]:
+            raise pricedb.PriceDbError("The local lists changed while checking prices.")
+        medians = _set_multiples(library, signature)
+        with pricedb.SqliteChecklist(library) as checklist, pricedb.SqliteGuide(library) as guide:
             checklist.require_guide()
-            issues = {r["card_id"]: issue for r in candidates if (issue := _listing_issue(r, checklist))}
+            guide._cache_multiples.update(medians)
+            issues, current = {}, {}
+            for row in candidates:
+                cid = row["card_id"]
+                if issue := _listing_issue(row, checklist):
+                    issues[cid] = issue
+                elif _from_guide(row) and not unconfirmed_price(row):
+                    fresh = guide_prices(row, guide)
+                    if not _same_quote(row, fresh, guide):
+                        issues[cid] = STALE_QUOTE
+                        if replacements is not None and _can_restore_quote(row, fresh, guide):
+                            current[cid] = fresh
         if signature == offline.signature(library):
+            medians.update(guide._cache_multiples)
+            if replacements is not None:
+                replacements.update(current)
             return withheld | issues
     except (OSError, sqlite3.Error, pricedb.PriceDbError):
         pass

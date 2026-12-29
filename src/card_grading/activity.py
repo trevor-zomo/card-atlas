@@ -223,12 +223,24 @@ def _as_left(library, event, change, row, records, links) -> bool:
     return any(change["expected"] == _guard(library, row, records, links, whole=whole) for whole in (False, True))
 
 
+def _quote_version(row: dict) -> str:
+    return _hash([row.get(k) or "" for k in (*identify.CODE_FIELDS, "card_code", *prices.PRICE_COLUMNS)])
+
+
 def _before_refreshes(library, seq, rows: dict) -> dict:
     """Cards as they were before the price refreshes that came after an entry: nobody edited them."""
     rows = {cid: dict(row) for cid, row in rows.items()}
-    for (raw,) in catalogue.review_data(library, "SELECT payload FROM activity WHERE kind='prices' AND undone_by='' "
-                                                 "AND seq>? ORDER BY seq DESC", (seq,)):
-        for cid, change in json.loads(raw)["cards"].items():
+    for kind, raw in catalogue.review_data(library, "SELECT kind,payload FROM activity "
+                                                   "WHERE kind IN ('prices','undo') AND undone_by='' "
+                                                   "AND seq>? ORDER BY seq DESC", (seq,)):
+        payload = json.loads(raw)
+        if kind == "undo":
+            # Reconstruct the earlier guard only for the exact price replacement recorded by Undo.
+            for cid, check in payload.get("quote_checks", {}).items():
+                if cid in rows and _quote_version(rows[cid]) == check["expected"]:
+                    rows[cid].update({k: check["previous"][k] for k in prices.PRICE_COLUMNS})
+            continue
+        for cid, change in payload["cards"].items():
             for key, (old, new) in change["values"].items():
                 if cid in rows and (rows[cid].get(key) or "") == new:
                     rows[cid][key] = old
@@ -596,10 +608,18 @@ def undo(app, options: dict) -> dict:
             terms = {*identify.CODE_FIELDS, "read_by", *prices.PRICE_COLUMNS}
             changed = {cid for cid, item in cards.items() if "index" in item or item["values"].keys() & terms}
             quotes = {row["card_id"]: row for row in rows if row["card_id"] in changed}
-            for cid, warning in prices.price_issues(library, list(quotes.values())).items():
+            replacements = {}
+            for cid, warning in prices.price_issues(library, list(quotes.values()), replacements=replacements).items():
                 if warning == prices.CHECK_QUOTE:
                     raise ApiError("Check the local price guide before undoing this decision.", HTTPStatus.CONFLICT)
-                if warning.startswith(prices.NOTE_PRODUCT):
+                if warning == prices.STALE_QUOTE:
+                    row = quotes[cid]
+                    previous = {k: row.get(k) or "" for k in prices.PRICE_COLUMNS}
+                    prices.forget_prices(row)
+                    row.update(replacements.get(cid, {"price_binding": "review", "price_note": warning}))
+                    check = {"previous": previous, "expected": _quote_version(row)}
+                    undo_record.setdefault("quote_checks", {})[cid] = check
+                elif warning.startswith(prices.NOTE_PRODUCT):
                     pricedb._withhold_product(quotes[cid], warning)
                 else:
                     quotes[cid].update(price_binding="review", price_note=warning)
