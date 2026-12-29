@@ -1,10 +1,11 @@
-"""A loose pair of external inputs gets a byte archive without scanner or replay authority."""
+"""Loose external inputs get a byte archive without scanner or replay authority."""
 
 import csv
 import io
 from contextlib import closing
 
 import pytest
+from PIL import Image
 
 from card_grading import (
     app,
@@ -111,19 +112,24 @@ def test_retained_pages_do_not_grant_a_direct_import_a_folder_replay(tmp_path, p
     assert not app_cards.intact_sources(library, direct | {"folder_originals": "yes"})
 
 
-@pytest.mark.parametrize("kind", ["local", "single", "photo", "benchmark", "protected", "folder"])
+@pytest.mark.parametrize("kind", ["local", "local-single", "photo", "benchmark", "protected", "protected-single",
+                                  "protected-mixed", "folder"])
 def test_other_owners_do_not_gain_an_extra_archive(tmp_path, pages, kind):
-    library = tmp_path if kind == "local" else tmp_path / "library"
-    mode = {"photo": kind == "photo", "protected": kind == "protected"}
+    library = tmp_path if kind.startswith("local") else tmp_path / "library"
+    mode = {"photo": kind == "photo", "protected": kind.startswith("protected")}
+    if kind == "protected-mixed":
+        pages = mixed_sources(library, pages, "front")
     if kind == "benchmark":
         mode["receipt"] = capture.ImportSession(library, "benchmark", pages[0].parent)
     if kind == "folder":
         row, = capture.import_folder(pages[0].parent, library, "Box")
     else:
-        card = capture.CardScan(pages[0], None if kind == "single" else pages[1])
+        card = capture.CardScan(pages[0], None if kind.endswith("-single") else pages[1])
         row, = capture.import_cards([card], library, "Box", **mode)
     assert row.get("scan_pairing") != "direct"
-    assert len(list((library / "originals").rglob("*.jpg"))) == (2 if kind in ("protected", "folder") else 0)
+    assert not row.get("direct_front_only")
+    expected = {"protected": 2, "protected-single": 1, "protected-mixed": 2, "folder": 2}
+    assert len(list((library / "originals").rglob("*.jpg"))) == expected.get(kind, 0)
 
 
 def test_automatic_side_correction_moves_the_source_with_its_file(tmp_path, pages, monkeypatch):
@@ -232,10 +238,113 @@ def test_swap_requires_both_working_images_before_moving_either(tmp_path, pages,
         assert app_cards.intact_sources(library, swapped)
 
 
-@pytest.mark.parametrize("damaged", ["front", "back"])
-def test_a_damaged_direct_pair_keeps_both_inputs_through_backup_and_repair(tmp_path, pages, damaged):
+def mixed_sources(library, pages, local):
+    folder = library / "drop"
+    folder.mkdir(parents=True)
+    return tuple(path.rename(folder / path.name) if side == local else path
+                 for path, side in zip(pages, ("front", "back"), strict=True))
+
+
+@pytest.mark.parametrize("kind", ["jpg", "tif"])
+@pytest.mark.parametrize("local", ["front", "back", None])
+def test_direct_import_freezes_both_mixed_sources_or_the_only_front(tmp_path, pages, kind, local):
     library, copies = tmp_path / "library", tmp_path / "copies"
     copies.mkdir()
+    if kind == "tif":
+        for path in pages:
+            with Image.open(path) as image:
+                image.save(path.with_suffix(".tif"), dpi=(300, 300))
+        pages = tuple(p.with_suffix(".tif") for p in pages)
+    inputs = mixed_sources(library, pages, local) if local else pages[:1]
+    before = [p.read_bytes() for p in inputs]
+
+    def review(loaded, swaps, mispaired):
+        for source, staged in zip(inputs, loaded[0][:len(inputs)], strict=True):
+            assert staged.source != source and staged.source.read_bytes() == source.read_bytes()
+            source.unlink()
+        return {}
+
+    scan = capture.CardScan(inputs[0], inputs[1] if local else None)
+    row, = capture.import_cards([scan], library, "Box", preserve_sides=True, on_check=review)
+    assert row["scan_pairing"] == "direct" and bool(row.get("direct_front_only")) == (not local)
+    assert not any(row.get(k) for k in ("capture_source", "source_digest", "manifest_sha256", "folder_originals"))
+    assert not grader.archived_pair(row) and not rescan_center._exact_replay(library, row, row)
+    with closing(app.CardApp(library, "", "")) as api:
+        assert api.original_image(row["card_id"], "front")
+    backup.back_up(library, copies)
+    for root in (library, copies / library.name):
+        current, = app.read_catalogue(root)[1]
+        assert app_cards.intact_sources(root, current)
+        assert len(list((root / "originals").rglob(f"*.{kind}"))) == len(inputs)
+        for side, original in zip(("front", "back")[:len(inputs)], before, strict=True):
+            assert (root / current[side + "_original"]).read_bytes() == original
+    if not local:
+        assert not row.get("back_file") and not row.get("back_original")
+        assert not app_cards.intact_sources(library, row | {"direct_front_only": ""})
+    (library / row["front_original"]).unlink()
+    assert not app_cards.intact_sources(library, row)
+
+
+def test_single_marker_does_not_release_a_pair_that_lost_its_back(tmp_path, pages):
+    library = tmp_path / "library"
+    single, pair = capture.import_cards([capture.CardScan(pages[0], None), capture.CardScan(*pages)],
+                                        library, "Box", preserve_sides=True)
+    assert app_cards.intact_originals(library, single | {"note": "Personal note"})
+    for key in ("original", "input_sha256", "crop_sha256", "backing", "backing_sha256", "fragment", "fragment_sha256"):
+        assert not app_cards.intact_originals(library, single | {"back_" + key: "stale"})
+    damaged = pair | {"back_file": "", "direct_front_only": single["direct_front_only"], "note": "no back image"}
+    assert not app_cards.intact_originals(library, damaged)
+    assert not app_cards.intact_originals(library, damaged | {"back_original": "", "back_input_sha256": ""})
+
+
+def test_odd_page_is_archived_but_never_assumed_to_be_an_intentional_single(tmp_path, pages):
+    library = tmp_path / "library"
+    row, = capture.import_cards([capture.CardScan(pages[0], None)], library, "Box", odd_pages=True, by_order=True)
+    assert (library / row["front_original"]).read_bytes() == pages[0].read_bytes()
+    assert not row.get("direct_front_only") and not app_cards.intact_originals(library, row)
+
+
+@pytest.mark.parametrize("broken", [0, 1, 2])
+def test_repair_keeps_the_direct_single_or_the_unreadable_fragments(tmp_path, pages, broken):
+    library = tmp_path / "library"
+    for path in pages[:broken]:
+        path.write_bytes(path.read_bytes()[:80])
+    sources = pages if broken == 2 else pages[:1]
+    original = [path.read_bytes() for path in sources]
+    scan = capture.CardScan(sources[0], sources[1] if broken == 2 else None)
+    row, = capture.import_cards([scan], library, "Box", preserve_sides=True)
+    assert row["scan_pairing"] == "direct" and capture.unreadable_side(row) == bool(broken)
+    assert app_cards.intact_sources(library, row) == (not broken)
+    names = [row[side + ("_fragment" if broken else "_original")] for side in ("front", "back")[:len(sources)]]
+    with closing(app.CardApp(library, "", "")) as api:
+        api.reader_state = lambda **kwargs: {"reachable": False}
+        for side in (("front", "back") if broken else ("back",)):
+            cid = row["card_id"]
+            options = dict(card_id=cid, side=side, photo=encoded(card(17 if side == "front" else 27)),
+                           version=repairs.detail(api, cid)["card"]["version"])
+            preview = repairs.preview(api, options)
+            repairs.apply(api, options | dict(preview=preview["preview"], verified=True))
+    copies = tmp_path / "copies"
+    copies.mkdir()
+    backup.back_up(library, copies)
+    for root in (library, copies / library.name):
+        repaired, = app.read_catalogue(root)[1]
+        assert repaired["capture_source"] == "photo" and not grader.archived_pair(repaired)
+        assert app_cards.intact_sources(root, repaired)
+        assert all((root / repaired[s + "_original"]).is_file() for s in ("front", "back"))
+        assert [(root / path).read_bytes() for path in names] == original
+        assert not repaired.get("direct_front_only")
+        assert not app_cards.intact_sources(root, repaired | {"back_file": "", "back_original": "",
+                                                              "back_input_sha256": ""})
+
+
+@pytest.mark.parametrize("local", [None, "front", "back"])
+@pytest.mark.parametrize("damaged", ["front", "back"])
+def test_a_damaged_direct_pair_keeps_both_inputs_through_backup_and_repair(tmp_path, pages, damaged, local):
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    if local:
+        pages = mixed_sources(library, pages, local)
     sides = dict(zip(("front", "back"), pages, strict=True))
     good = "back" if damaged == "front" else "front"
     exact = sides[good].read_bytes()

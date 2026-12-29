@@ -601,8 +601,16 @@ def intact_originals(library: Path, row: dict) -> bool:
         from card_grading import recovery_reservations
         return recovery_reservations.intact(library, row)
     direct = row.get("scan_pairing") == "direct"
-    if direct and (row.get("folder_originals") or not row.get("front_file") or not row.get("back_file")):
+    if direct and (row.get("folder_originals") or not row.get("front_file")):
         return False
+    if direct and not row.get("back_file"):
+        # The marker belongs to one card in one upload. Never infer intent from an
+        # editable note or release a damaged pair that still has evidence of a back.
+        if (not row.get("load_id") or not row.get("card_id")
+                or row.get("direct_front_only") != f"{row['load_id']}/{row['card_id']}"
+                or any(row.get("back_" + key) for key in ("original", "input_sha256", "crop_sha256", "backing",
+                                                           "backing_sha256", "fragment", "fragment_sha256"))):
+            return False
     if capture.keeps_uploads(row) and row.get("source_digest"):
         return False
     if not row.get("source_digest"):

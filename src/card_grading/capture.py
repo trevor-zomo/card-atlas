@@ -2135,7 +2135,7 @@ SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "
 
 
 def keeps_uploads(row: dict) -> bool:
-    """Source files associated with ordinary folder and direct pair imports, including later retakes."""
+    """Source files associated with ordinary folder and direct imports, including later retakes."""
     return bool(row.get("folder_originals") or row.get("scan_pairing") == "direct")
 
 
@@ -2325,21 +2325,20 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     archived = recovery is not None or bool(load_id and card_scans and all(
         page.parent == library / scanner_evidence.ARCHIVES / load_id for _, _, page in pages if page))
     folder_upload = any(card.pairing for card in card_scans)
-    # The public Python importer also accepts loose pairs without a folder or scanner receipt.
-    # Freeze external files only. These remain editable working images with no acquisition claim.
+    # A loose upload is independent of scanner receipts and folder replay. Freeze the
+    # whole submission before review when either input belongs to an external caller.
     direct, direct_pairs = set(), set()
     if receipt.channel == "pages" and not (archived or transfer or folder_upload or photo or protected):
         root = library.resolve()
         for i, scan in enumerate(card_scans):
             sides = loaded[i]
-            if not scan.back or scan.replacement or any(not p or p.camera or p.protected for p in sides):
+            if scan.replacement or any(p and (p.camera or p.protected) for p in sides):
                 continue
-            if all(p.path for p in sides):
+            if scan.back and all(p and p.path for p in sides):
                 direct_pairs.add(i)
-            # An unreadable side has a temporary fragment as its source. Use the
-            # submitted paths to decide ownership and keep the readable original.
-            if any(p.path for p in sides) and not any(
-                    path.resolve().is_relative_to(root) for path in (scan.front, scan.back)):
+            # Unreadable sides are already frozen fragments. Determine ownership
+            # from the submitted paths, never the temporary fragment locations.
+            if any(path and not path.resolve().is_relative_to(root) for path in (scan.front, scan.back)):
                 direct.add(i)
     for index, sides in enumerate(loaded):
         if not archived and (folder_upload or index in direct or protected or any(p and p.protected for p in sides)):
@@ -2446,6 +2445,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     row["folder_originals"] = "yes"
                 elif index in direct:
                     row["scan_pairing"] = "direct"
+                    if card_scans[index].back is None and not (odd_pages or by_order):
+                        # A missing back on a previously complete pair is never an intentional single.
+                        row["direct_front_only"] = f"{load_id}/{card_id}"
             if transfer:
                 row["source_digest"] = transfer.record["source_digest"]
                 row["manifest_sha256"] = manifest_digest

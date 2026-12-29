@@ -462,6 +462,8 @@ def _repair_sources(library, selected, proposal):
     writes = {}
     key = proposal.side + "_original"
     for row in selected:
+        if proposal.side == "back" and row.get("direct_front_only"):
+            row["direct_front_only"] = ""
         donor = proposal.sources[row["card_id"]]
         for field in ("_backing", "_backing_sha256"):
             backing = proposal.side + field

@@ -991,6 +991,8 @@ def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeyp
     source = tmp_path / "legacy.png"
     save(photo_card(0), source)
     (row,) = capture.import_cards([capture.CardScan(source, None)], library, "box01")
+    archived = library / row["front_original"]
+    assert archived.read_bytes() == source.read_bytes()
 
     def cut_short(source, target):
         Path(target).write_bytes(b"half")
@@ -1000,7 +1002,8 @@ def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeyp
         patched.setattr(capture.shutil, "copy2", cut_short)
         with pytest.raises(OSError):
             capture.keep_original(library, row["front_file"])
-    assert not [path for path in (library / capture.ORIGINALS_DIR).rglob("*") if path.is_file()]
+    assert [path for path in (library / capture.ORIGINALS_DIR).rglob("*") if path.is_file()] == [archived]
+    assert archived.read_bytes() == source.read_bytes()
     capture.keep_original(library, row["front_file"])
     kept = library / capture.ORIGINALS_DIR / "box01" / "box01-0001_front.jpg"
     assert kept.read_bytes() == (library / row["front_file"]).read_bytes()
