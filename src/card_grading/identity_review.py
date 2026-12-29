@@ -43,16 +43,16 @@ READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_f
                "read_warning")
 
 
-def _eligible(row: dict) -> bool:
+def _eligible(library, row: dict) -> bool:
     return duplicates.original(row) and (
         not row.get("card_code") or capture_quality.pair_flagged(row)
-        or bool(match_evidence.pair_hold(row)) or bool(_saved_conflict(row)))
+        or bool(match_evidence.pair_hold(row)) or bool(_saved_conflict(library, row)))
 
 
-def _saved_conflict(row: dict) -> str:
+def _saved_conflict(library, row: dict) -> str:
     """A code or a second reading cannot silently clear a dispute on the recorded faces."""
     if row.get("read_by") != identify.BY_HAND and row.get("card_code"):
-        return _pair_problem(row)
+        return _pair_problem(row) or reader_images.previous_pair_issue(library, row)
     return ""
 
 
@@ -77,9 +77,9 @@ def _reading(row: dict, record: dict) -> dict:
 
 def needs_pair_check(library, row: dict, *, records=None) -> bool:
     """Check before the first field edit, while staged evidence still matches the original row."""
-    if _saved_conflict(row):
+    if _saved_conflict(library, row):
         return True
-    if not _eligible(row) and not (row.get("duplicate") == duplicates.RESCAN and not row.get("card_code")):
+    if not _eligible(library, row) and not (row.get("duplicate") == duplicates.RESCAN and not row.get("card_code")):
         return False
     record = identity_drafts.current(library, row, identity_drafts.records(library) if records is None else records)
     return bool(_pair_problem(_reading(row, record), match_evidence.scan_size(library, row)))
@@ -106,8 +106,11 @@ def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
     elif (record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND
           or match_evidence.pair_hold(row)):
         status = "suggested" if record.get("suggestions") and not _warning(reading) else "review"
+    check = _saved_conflict(library, row)
+    if check and status == "waiting":
+        status = "review"
     return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
-            "check_pair": bool(_saved_conflict(row) or _pair_problem(reading, size or "")),
+            "check_pair": bool(check or _pair_problem(reading, size or "")),
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
@@ -116,7 +119,7 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
     items, confirmed = [], 0
     checklist = None
     for row, view in zip(rows, views, strict=True):
-        if not _eligible(row):
+        if not _eligible(library, row):
             rec = saved.get(row["card_id"], {})
             if rec.get("confirmed") and rec["confirmed"] == row.get("card_code") and (
                     rec.get("stamp") == row.get("scanned_at") and duplicates.original(row)):
@@ -132,6 +135,9 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
         if guide and item["check_pair"]:
             if clue := checklist_conflict(guide, _reading(row, record)):
                 item["pair_hint"] = clue
+        if issue := reader_images.previous_pair_issue(library, row):
+            item["pair_hint"] = issue
+            view["identify_note"] = issue
         items.append(item)
         if record or item["check_pair"]:
             view.update(unread=False, needs_look=True)
@@ -139,7 +145,7 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
 
 
 def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tuple[dict, dict]:
-    row = next((r for r in rows if r["card_id"] == cid and _eligible(r)), None)
+    row = next((r for r in rows if r["card_id"] == cid and _eligible(app.library, r)), None)
     if not row:
         raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
     record = identity_drafts.current(app.library, row, identity_drafts.records(app.library))
@@ -256,7 +262,8 @@ def describe(app, rows, row, record, query: str = "") -> dict:
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
     index = checklist_search.index(app.guide()[0])
     options = checklist_search.candidates(index, row, record, hint, size, query.strip()[:120])
-    warning = checklist_conflict(app.guide, reading) or _warning(reading)
+    warning = (reader_images.previous_pair_issue(app.library, row)
+               or checklist_conflict(app.guide, reading) or _warning(reading))
     if not warning and record.get("reading"):
         warning = sets.product_warning(row | reading, sets.load_checklist(app.library))
     if size == "conflict":
@@ -475,7 +482,7 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
 
     Caller holds the writer lock and has already protected manual entries and active drafts.
     """
-    if row.get("card_code") or not _eligible(row):
+    if row.get("card_code") or not _eligible(app.library, row):
         return
     cid = row["card_id"]
     record = _stage(app, {"reading": reading, **{key + "_rotation": n for key, n in rotations.items()}}, row)
@@ -494,7 +501,9 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
 def apply_identity(app, row, record, fields, *, checked_pair=False):
     """Change a validated row in memory. The caller reconciles copy links and commits once."""
     size = match_evidence.scan_size(app.library, row)
-    if (_saved_conflict(row) or _pair_problem(_reading(row, record), size)) and checked_pair is not True:
+    if issue := reader_images.previous_pair_issue(app.library, row):
+        raise ApiError(issue + " Correct the images in Scan repair before confirming.")
+    if (_saved_conflict(app.library, row) or _pair_problem(_reading(row, record), size)) and checked_pair is not True:
         raise ApiError("Check that both scans belong to this physical card before confirming.")
     if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
         raise ApiError("Enter year, maker, number and player.")
@@ -573,7 +582,8 @@ def read_missing(app, options: dict) -> dict:
             if ((cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
                     or row.get("read_by") == identify.BY_HAND or row.get("card_code")):
                 continue
-            if not _eligible(row) and not (cid and duplicates.pending(row) and not match_evidence.pair_hold(row)):
+            if not _eligible(app.library, row) and not (
+                    cid and duplicates.pending(row) and not match_evidence.pair_hold(row)):
                 continue
             record = identity_drafts.current(app.library, row, saved)
             if not cid and (record or row.get("identify_note")) and not record.get("needs_read"):

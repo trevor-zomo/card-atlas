@@ -56,7 +56,7 @@ def _item_version(library, row, saved):
 
 def _candidate(app, rows, row, records):
     cid = row["card_id"]
-    if (not records.get(cid, {}).get("suggestions") or not identity_review._eligible(row) or
+    if (not records.get(cid, {}).get("suggestions") or not identity_review._eligible(app.library, row) or
             row.get("read_by") == identify.BY_HAND or row.get("price_product") == prices.BY_HAND or
             any(c["code"] != "duplicate" for c in capture_quality.recorded(row))):
         return None

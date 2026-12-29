@@ -6,8 +6,12 @@ import hashlib
 import io
 import json
 from collections.abc import Callable
+from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
+
+import cv2
+from PIL import Image
 
 from card_grading import activity, capture, scanner_evidence
 from card_grading.app_settings import ApiError
@@ -15,6 +19,44 @@ from card_grading.app_settings import ApiError
 _CHANGED = "The saved pair changed during reading. Check both images in Identification."
 MEDIA = "read_media_sha256"
 REVIEW = "The images for this reading changed. Restore the original pair or correct the card in Scan repair."
+
+
+@lru_cache(maxsize=2048)
+def _prior_pair(root: Path, files: tuple, stamps: tuple) -> str:
+    """Keep a verdict, never decoded images. File stamps invalidate the cache after replacement."""
+    from card_grading import local_reader, match_evidence
+
+    row = {side + "_file": path for side, (path, _) in zip(("front", "back"), files, strict=True)}
+    images = local_reader._files(root, row)
+    if any(hashlib.sha256(data).hexdigest() != expected for data, (_, expected) in zip(images, files, strict=True)):
+        return REVIEW
+    return match_evidence.REPEATED_FACE if local_reader._repeated(*images) else ""
+
+
+def previous_pair_issue(library: Path, row: dict) -> str:
+    """Older archived Mac reads predate the full-panel check and the media receipt.
+
+    Reconsider the actual pair, never other copies with the same printed identity.
+    A negative test cannot identify a card or authorize a rescan link.
+    """
+    if (row.get(MEDIA) or row.get("read_source") != "device" or row.get("read_by") != "Mac"
+            or not row.get("card_code") or not (row.get("folder_originals") or row.get("source_digest")
+                                                or row.get("scan_pairing") == "direct")):
+        return ""
+    from card_grading import app_cards
+
+    try:
+        root = library.resolve()
+        files = tuple((row[side + "_file"], row[side + "_crop_sha256"]) for side in ("front", "back"))
+        if not app_cards.intact_sources(root, row):
+            return REVIEW
+        stamps = tuple(scanner_evidence.file_stamp(root / path) for path, _ in files)
+        answer = _prior_pair(root, files, stamps)
+        if stamps == tuple(scanner_evidence.file_stamp(root / path) for path, _ in files):
+            return answer
+    except (ApiError, Image.DecompressionBombError, KeyError, OSError, RuntimeError, TypeError, ValueError, cv2.error):
+        pass
+    return REVIEW
 
 
 def _media_key(library: Path, row: dict) -> str:

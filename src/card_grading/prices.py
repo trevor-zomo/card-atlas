@@ -837,8 +837,8 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None) -> bool:
     if (row.get("read_by") != identify.BY_HAND and row.get("card_code")
             and (row.get("read_media_sha256") or row.get("read_source") in ("reader", "device")
                  and (row.get("source_digest") or row.get("folder_originals")))):
-        from card_grading import app_cards
-        if not app_cards.intact_sources(library, row):
+        from card_grading import app_cards, reader_images
+        if not app_cards.intact_sources(library, row) or reader_images.previous_pair_issue(library, row):
             forget_prices(row)
             return True
 

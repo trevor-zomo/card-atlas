@@ -102,6 +102,9 @@ def describe(app, row, records, places):
     reading = identity_review._reading(row, draft)
     place, total = places[row["card_id"]]
     problem = identity_review._pair_problem(reading, match_evidence.scan_size(app.library, row))
+    if not problem:
+        from card_grading import reader_images
+        problem = reader_images.previous_pair_issue(app.library, row)
     if problem and problem != identity_review.SIZE_WARNING:
         problem = identity_review.checklist_conflict(app.guide_at_hand, reading) or problem
     return {"card_id": row["card_id"], "place": place, "total": total,
