@@ -2414,6 +2414,14 @@ def test_inspector_only_consults_confirmed_and_independent_rescans(server, libra
     for row in [second, third]:
         row.update(duplicate="copy", same_as=first["card_id"])
 
+    # A direct duplex receipt cannot become a single face by dropping the back.
+    assert all(r["scan_pairing"] == "direct" and r["back_original"] for r in rows)
+    app.write_catalogue(library, columns, rows)
+    assert call(server + "/api/card/" + first["card_id"] + "/boundary?defects=1")[0] == 409
+    # Exercise the original inspection contract on pre-archive, editable single faces.
+    for row in rows:
+        row.update(scan_pairing="", front_original="", back_original="", back_input_sha256="")
+
     def inspect():
         app.write_catalogue(library, columns, rows)
         status, result = call(server + "/api/card/" + first["card_id"] + "/boundary?defects=1")

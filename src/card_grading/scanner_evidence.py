@@ -1322,7 +1322,7 @@ def companion(tiff: Path, key: str) -> Path:
 
 
 @lru_cache(maxsize=8192)
-def requires_backing(path: Path, stamp: tuple) -> bool:
+def requires_backing(path: Path, stamp: tuple, *, copies_only: bool = False) -> bool:
     """Deleting a clearance reading and its checksum cannot turn a scanner page into an ordinary photo."""
     from card_grading import scan_backing
 
@@ -1332,7 +1332,8 @@ def requires_backing(path: Path, stamp: tuple) -> bool:
         with Image.open(path) as page:
             return bool(scans.conflicting_dpi(page) or scan_backing.window(page.size)
                         or scan_backing.window(page.size[::-1])
-                        or scan_backing.export_hold(page, scans.stated_dpi(page)) or stamp != file_stamp(path))
+                        or scan_backing.export_hold(page, scans.stated_dpi(page), copies_only=copies_only)
+                        or stamp != file_stamp(path))
     except (OSError, RuntimeError, ValueError, Image.DecompressionBombError):
         return True
 

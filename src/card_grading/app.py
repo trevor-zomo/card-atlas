@@ -521,7 +521,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             ids = {r["card_id"] for group in candidates.values() for r in group}
             holds = evidence_checks.holds(self.library, rows, ids, grading=True) if ids else {}
         return pending | {k: [r for r in group if r["card_id"] not in holds
-                              or (k != STEP_GRADE and holds[r["card_id"]] == scan_backing.RECHECK)]
+                              or (k != STEP_GRADE and holds[r["card_id"]] in scan_backing.PROJECTION_HOLDS)]
                           for k, group in candidates.items()}
 
     def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None,

@@ -468,14 +468,14 @@ def _repair_sources(library, selected, proposal):
             if row.get(backing) or (donor and donor.get(backing)):
                 row[backing] = donor.get(backing, "") if donor else ""
         digest = proposal.side + "_input_sha256"
-        if row.get(digest) or row.get("folder_originals") or (donor and donor.get(digest)):
+        if row.get(digest) or capture.keeps_uploads(row) or (donor and donor.get(digest)):
             row[digest] = donor.get(digest, "") if donor else hashlib.sha256(proposal.replacement).hexdigest()
         if donor:
             if row.get(key) or donor.get(key):
                 row[key] = donor.get(key) or ""
             if protection.held(donor) and not protection.held(row):
                 row["protection"] = donor["protection"]
-        elif proposal.protected or protection.held(row) or row.get("folder_originals"):
+        elif proposal.protected or protection.held(row) or capture.keeps_uploads(row):
             if proposal.protected or protection.held(row):
                 row["protection"] = row.get("protection") or protection.DETECTED
             with Image.open(io.BytesIO(proposal.replacement)) as image:

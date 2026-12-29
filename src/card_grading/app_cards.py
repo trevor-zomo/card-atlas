@@ -223,8 +223,8 @@ def for_review(row: dict, hold: str = "") -> dict:
         row = row | {"front_file": "", "back_file": ""}
     if not hold:
         return row
-    if hold == scan_backing.RECHECK:
-        return row | {scan_backing.RECHECK: "yes"}
+    if hold in scan_backing.PROJECTION_HOLDS:
+        return row | {hold: "yes"}
     fields = dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
     fields[scan_backing.COLUMN] = hold
     return row | fields
@@ -576,12 +576,15 @@ def intact_originals(library: Path, row: dict) -> bool:
             Path(row.get(side + "_original") or "").suffix == ".evidence" for side in ("front", "back")):
         from card_grading import recovery_reservations
         return recovery_reservations.intact(library, row)
-    if row.get("folder_originals") and row.get("source_digest"):
+    direct = row.get("scan_pairing") == "direct"
+    if direct and (row.get("folder_originals") or not row.get("front_file") or not row.get("back_file")):
+        return False
+    if capture.keeps_uploads(row) and row.get("source_digest"):
         return False
     if not row.get("source_digest"):
-        if row.get("folder_originals") == "yes":
+        if row.get("folder_originals") == "yes" or direct:
             # These are the bytes the client supplied. They do not establish a private Epson transfer.
-            if (row.get("scan_pairing") not in ("named", "alternating", "split_odd", "fronts")
+            if (row.get("scan_pairing") not in ("named", "alternating", "split_odd", "fronts", "direct")
                     or (row.get("scan_pairing") == "fronts" and row.get("back_file")
                         and row.get("capture_source") != "photo")
                     or row.get("manifest_sha256")):
@@ -598,12 +601,12 @@ def intact_originals(library: Path, row: dict) -> bool:
                         or scanner_evidence.archived_page(relative, row.get("load_id") or "")):
                     return False
                 source = capture.archived_source(library, row, side)
-                if (not source or not row.get(side + "_crop_sha256")
+                if (not source or (not direct and not row.get(side + "_crop_sha256"))
                         or not scanner_evidence.matches(source, row.get(side + "_input_sha256"))):
                     return False
                 if (not row.get(side + "_backing") and row.get("capture_source") != "photo"
                         and not protection.held(row) and scanner_evidence.requires_backing(
-                            source, scanner_evidence.file_stamp(source))):
+                            source, scanner_evidence.file_stamp(source), copies_only=direct)):
                     return False
             return True
         return not (row.get("manifest_sha256") or any(

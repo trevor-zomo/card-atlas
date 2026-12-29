@@ -2124,6 +2124,11 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
 SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "WEBP": "webp"}
 
 
+def keeps_uploads(row: dict) -> bool:
+    """Source files associated with ordinary folder and direct pair imports, including later retakes."""
+    return bool(row.get("folder_originals") or row.get("scan_pairing") == "direct")
+
+
 def archived_source(library: Path, row: dict, side: str) -> Path | None:
     """A current source may have followed a face from another card in the same load during repair."""
     relative = Path(row.get(side + "_original") or "")
@@ -2310,8 +2315,16 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     archived = recovery is not None or bool(load_id and card_scans and all(
         page.parent == library / scanner_evidence.ARCHIVES / load_id for _, _, page in pages if page))
     folder_upload = any(card.pairing for card in card_scans)
-    for sides in loaded:
-        if not archived and (folder_upload or protected or any(p and p.protected for p in sides)):
+    # The public Python importer also accepts loose pairs without a folder or scanner receipt.
+    # Freeze external files only. These remain editable working images with no acquisition claim.
+    direct = set()
+    if receipt.channel == "pages" and not (archived or transfer or folder_upload or photo or protected):
+        root = library.resolve()
+        direct = {i for i, sides in enumerate(loaded) if not card_scans[i].replacement
+                  and all(p and p.path and p.source and not p.camera and not p.protected
+                          and not p.source.resolve().is_relative_to(root) for p in sides)}
+    for index, sides in enumerate(loaded):
+        if not archived and (folder_upload or index in direct or protected or any(p and p.protected for p in sides)):
             _stage_sources(sides)
     if on_check:
         stamps = {p.path: _source_stamp(p.path) for pair in loaded for p in pair if p and p.path}
@@ -2397,10 +2410,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                    "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             if protected or any(p and p.protected for p in sides):
                 row["protection"] = protection.MANUAL if protected else protection.DETECTED
-            if not archived and (folder_upload or row.get("protection")):
+            if not archived and (folder_upload or index in direct or row.get("protection")):
                 _keep_sources(library, row, loaded[index], swaps[index], publish)
                 if folder_upload:
                     row["folder_originals"] = "yes"
+                elif index in direct:
+                    row["scan_pairing"] = "direct"
             if transfer:
                 row["source_digest"] = transfer.record["source_digest"]
                 row["manifest_sha256"] = manifest_digest

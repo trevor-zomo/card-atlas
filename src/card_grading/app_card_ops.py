@@ -112,7 +112,7 @@ class CardOpsMixin:
         row = next((r for r in rows if r["card_id"] == cid), None)
         if row and side in ("front", "back"):
             paired = scan_backing.read(row, side).get("paired") is True
-            if (paired or row.get("recovery_position") or row.get("folder_originals")) and not intact_originals(
+            if (paired or row.get("recovery_position") or capture.keeps_uploads(row)) and not intact_originals(
                     self.library, row):
                 raise ApiError("The original transfer changed. Check the saved files.", HTTPStatus.CONFLICT)
             if path := capture.archived_source(self.library, row, side):
@@ -944,6 +944,8 @@ class CardOpsMixin:
             if issue := confidence.ai_issue(row, has_photo=card_id in photo_groups(rows)):
                 raise ApiError(issue.advice, HTTPStatus.CONFLICT)
             if problem := evidence_checks.problem(self.library, rows, card_id, grading=True):
+                if problem == scan_backing.REPEATED_MARGIN:
+                    raise ApiError(scan_backing.REPEATED_ADVICE, HTTPStatus.CONFLICT)
                 if problem == scan_backing.RECHECK:
                     raise ApiError(scan_backing.RECHECK_ADVICE, HTTPStatus.CONFLICT)
                 if problem == "pair":

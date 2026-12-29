@@ -46,6 +46,41 @@ def _scale_reading(path: Path, stamp: tuple, dpi: str, card_size: str) -> tuple[
         return False, ""
 
 
+@lru_cache(maxsize=8192)
+def _repeated_margin(path: Path, stamp: tuple) -> str:
+    """Look for repeated outer rows on the current JPEG. Never infer the original clearance."""
+    try:
+        if not stamp or path.resolve() != path:
+            return "missing"
+        with Image.open(path) as image:
+            dpi = scans.stated_dpi(image)
+            repeated = (image.format == "JPEG" and dpi and not scans.feed_edge(image)
+                        and scan_backing.export_hold(image, dpi, copies_only=True))
+        if scanner_evidence.file_stamp(path) != stamp:
+            return scan_backing.RECHECK
+        return scan_backing.REPEATED_MARGIN if repeated else ""
+    except (OSError, RuntimeError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return "missing"
+
+
+def _editable_margin(library: Path, row: dict) -> str:
+    """Direct imports can have archived inputs but still lack receipts for the editable crops."""
+    direct = row.get("scan_pairing") == "direct"
+    if (row.get("capture_source") or row.get("folder_originals") or row.get("source_digest")
+            or (row.get("scan_pairing") and not direct)
+            or any(bool(row.get(side + "_original")) != direct or row.get(side + "_backing")
+                   or row.get(side + "_crop_sha256") or not row.get(side + "_input_sha256")
+                   for side in ("front", "back"))):
+        return ""
+    for side in ("front", "back"):
+        relative = Path(row.get(side + "_file") or "")
+        if relative.is_relative_to("images") and ".." not in relative.parts:
+            path = library.resolve() / relative
+            if issue := _repeated_margin(path, scanner_evidence.file_stamp(path)):
+                return issue
+    return ""
+
+
 def inconsistent_scale(library: Path, row: dict) -> bool:
     """A changed working image can invalidate older measurements even without a scanner receipt."""
     if row.get("capture_source") == "photo":
@@ -258,6 +293,12 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                     blocked[root] = issue
                 elif not joint_measurement(library, members):
                     blocked[root] = scan_backing.RECHECK
+            if root not in blocked:
+                for row in members:
+                    if ((row.get(scan_backing.MEASURE_MEDIA) or row.get(grader.AI_MEDIA))
+                            and (issue := _editable_margin(library, row))):
+                        blocked[root] = issue
+                        break
     return {cid: blocked[root] for cid, root in groups.items() if root in blocked}
 
 
@@ -272,7 +313,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
         row = json.loads(data)
-        if not row.get("source_digest") and not row.get("folder_originals") and row.get("capture_source") == "photo":
+        if not row.get("source_digest") and not capture.keeps_uploads(row) and row.get("capture_source") == "photo":
             continue
         # The published position still depends on the archive after two retakes.
         if row.get("recovery_position") and re.fullmatch("[0-9a-f]{32}", row.get("load_id") or ""):
@@ -287,7 +328,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
             elif scanner_evidence.archived_page(page, row.get("load_id") or ""):
                 archives.add(library / page.parent / "manifest.json")
                 names.add(library / page)
-            elif ((row.get("folder_originals") or row.get("recovery_position"))
+            elif ((capture.keeps_uploads(row) or row.get("recovery_position"))
                   and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts):
                 names.add(library / page)
     return tuple(sorted(names)), tuple(sorted(archives))

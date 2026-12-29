@@ -41,6 +41,9 @@ MEASURE_MEDIA = "measurement_media_sha256"
 MERGED_TIPS = "merged_corner_sites"
 OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS)
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
+REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
+PROJECTION_HOLDS = (RECHECK, REPEATED_MARGIN)
+REPEATED_ADVICE = "The saved image shows a repeating pattern at the border. Check the original scan before grading."
 RECHECK_ADVICE = "The current scans do not confirm the saved measurements. Check the findings and measure again."
 _READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", "centering_top_bottom",
              "centering_worst", "feed_edge_ceilings", *condition.CONDITION_COLUMNS)
@@ -50,6 +53,8 @@ def review_advice(row: dict) -> str:
     """Keep physical observations visible while a disputed result has no numeric projection."""
     if row.get(RECHECK):
         return RECHECK_ADVICE
+    if row.get(REPEATED_MARGIN):
+        return REPEATED_ADVICE
     return next((why for field, why in REVIEW_SIGNALS.items() if row.get(field)), "")
 
 
@@ -310,7 +315,7 @@ def export_hold(image: Image.Image, dpi: float | None, *, copies_only: bool = Fa
 
     if not dpi:
         return {"issue": "dpi"} if scans.feed_edge(image) else None
-    # Unmarked direct imports have no archive. Only veto an observed two-row copy here.
+    # Direct imports have no folder or acquisition receipt. Only veto an observed two-row copy here.
     if copies_only and not scans.feed_edge(image):
         return {"dpi": round(dpi)} if _thin_surround(image, dpi, copies_only=True) else None
     short, long = sorted(image.size)
