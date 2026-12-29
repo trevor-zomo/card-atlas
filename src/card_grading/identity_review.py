@@ -44,10 +44,11 @@ READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_f
                "read_warning")
 
 
-def _eligible(library, row: dict) -> bool:
+def _eligible(library, row: dict, *, checklist=None) -> bool:
     return duplicates.original(row) and (
         not row.get("card_code") or capture_quality.pair_flagged(row)
-        or bool(match_evidence.pair_hold(row)) or bool(_saved_conflict(library, row)))
+        or bool(match_evidence.pair_hold(row)) or bool(_saved_conflict(library, row))
+        or bool(row.get("inherited_set") and sets.product_warning(row, checklist or sets.load_checklist(library))))
 
 
 def _saved_conflict(library, row: dict) -> str:
@@ -120,7 +121,10 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
     items, confirmed = [], 0
     checklist = None
     for row, view in zip(rows, views, strict=True):
-        if not _eligible(library, row):
+        # A later checklist can reveal a rival series even after a successful price lookup.
+        if checklist is None and row.get("inherited_set") and row.get("card_code"):
+            checklist = sets.load_checklist(library)
+        if not _eligible(library, row, checklist=checklist):
             rec = saved.get(row["card_id"], {})
             if rec.get("confirmed") and rec["confirmed"] == row.get("card_code") and (
                     rec.get("stamp") == row.get("scanned_at") and duplicates.original(row)):
@@ -265,7 +269,7 @@ def describe(app, rows, row, record, query: str = "") -> dict:
     options = checklist_search.candidates(index, row, record, hint, size, query.strip()[:120])
     warning = (reader_images.previous_pair_issue(app.library, row)
                or checklist_conflict(app.guide, reading) or _warning(reading))
-    if not warning and record.get("reading"):
+    if not warning and (record.get("reading") or row.get("inherited_set")):
         warning = sets.product_warning(row | reading, sets.load_checklist(app.library))
     if size == "conflict":
         warning = SIZE_WARNING
@@ -519,6 +523,8 @@ def apply_identity(app, row, record, fields, *, checked_pair=False):
     if identify.paired_name(reading | cleaned):
         row.update({field: reading[field] for field in ("read_front", "read_back", "read_number")})
     row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="", read_warning="")
+    if row.get("inherited_set"):
+        row["inherited_set"] = ""
     if capture.MISSING_PAGE in (row.get("note") or ""):
         row["note"] = "; ".join(part for part in row["note"].split("; ")
                                  if not part.startswith(capture.MISSING_PAGE))

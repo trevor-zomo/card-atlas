@@ -281,7 +281,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               "front_page_pixels", "back_page_pixels", "protected_input_sha256", "prior_pages",
                               "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
                               scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, reader_images.MEDIA,
-                              duplicates.MOVED_COLUMN)}
+                              "inherited_set", duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = version
     if protection.held(row) or capture.pair_flagged(row):

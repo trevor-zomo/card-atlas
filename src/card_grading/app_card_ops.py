@@ -663,6 +663,12 @@ class CardOpsMixin:
             if any(field in cleaned for field in CODE_FIELDS):
                 # it is another card now: the prices that were looked up were of the card it was taken for
                 prices.forget_prices(row)
+                # Both editors send only changed fields. Correcting a name or number
+                # protects it from future reads without selecting the reader's set.
+                if "brand" not in cleaned and row.get("brand") and not sets.chosen_set(row):
+                    row["inherited_set"] = "yes"
+                elif row.get("inherited_set"):
+                    row["inherited_set"] = ""
                 # ... and reading the cards again leaves alone what you put right
                 row[identify.READ_BY_COLUMN] = identify.BY_HAND
                 if row.get(reader_images.MEDIA):
@@ -670,6 +676,11 @@ class CardOpsMixin:
                 row["card_code"] = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
                 # the card has been looked at: what the model could not read no longer needs a look
                 row["identify_note"] = "" if row["card_code"] else "year, maker, card number or player is missing"
+                if (row.get("read_warning") or "").startswith(prices.NOTE_PRODUCT):
+                    row["read_warning"] = ""
+                if row["card_code"] and row.get("inherited_set"):
+                    if warning := sets.product_warning(row, sets.load_checklist(self.library)):
+                        row.update(card_code="", identify_note=warning)
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
                                               if row.get("player") else "")
                 # Immediately look up the corrected card in the local price guide if present

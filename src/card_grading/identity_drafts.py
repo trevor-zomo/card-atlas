@@ -26,6 +26,8 @@ def _digest(path: Path, changes: tuple) -> str:
 
 def signature(library: Path, row: dict) -> str:
     fields = [str(row.get(k) or "") for k in FIELDS]
+    if row.get("inherited_set"):
+        fields.append(row["inherited_set"])
     root = library.resolve()
     for key in ("front_file", "back_file"):
         path = (root / (row.get(key) or "")).resolve()

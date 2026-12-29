@@ -1089,18 +1089,18 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
     can each leave a perfectly bound price for a series the current evidence no longer establishes.
     Undo can request exact replacements. Never publish one until the guide revision has been checked again.
     """
-    from card_grading import offline, page_identity
+    from card_grading import offline, page_identity, sets
 
     quoted = [r for r in rows if r.get("card_id") and r.get("price_product") and r["price_product"] != BY_HAND]
     if not quoted:
         return {}
-    # An owner may select the edition. An automatically sourced amount
+    # Only an explicit selection settles the edition. An automatically sourced amount
     # still depends on having the correct physical front and back.
     disputed = (page_identity.disputed(library, rows) if holds is None
                 else {cid for cid, reason in holds.items() if reason == "pair"})
     withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
-                  and (r.get(identify.READ_BY_COLUMN) != identify.BY_HAND or _from_guide(r))]
+                  and (not sets.chosen_set(r) or _from_guide(r))]
     if not candidates:
         return withheld
     try:

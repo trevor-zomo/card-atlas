@@ -665,6 +665,11 @@ def weaker_printing(known: dict, proposal: dict) -> bool:
     return any(_in_full(new_maker) == pricedb._brand_key(" ".join(words[:i])) for i in range(1, len(words)))
 
 
+def chosen_set(row: dict) -> bool:
+    """A hand correction protects the text. Only a chosen set resolves competing series."""
+    return row.get(identify.READ_BY_COLUMN) == identify.BY_HAND and not row.get("inherited_set")
+
+
 def product_warning(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> str:
     """A publisher and a sport can identify several series with the same printed name and number.
 
@@ -672,8 +677,7 @@ def product_warning(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -
     A collector's explicit set choice takes precedence. Prices and box contents are not evidence.
     """
     year, maker, number = prices._key(row)
-    if (not year or not number or _is_mini(row) or maker.endswith(MINI_SET)
-            or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND):
+    if not year or not number or _is_mini(row) or maker.endswith(MINI_SET) or chosen_set(row):
         return ""
     name = identify._words(row.get("player") or "")
     if not name:

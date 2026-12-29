@@ -228,6 +228,8 @@ def check_spreadsheet(library, old, new, changes):
             preserve(cid, "Review copy links and transferred details in the app.")
         if before.get("protection") and {"protection", "protected_input_sha256"} & delta.keys():
             preserve(cid, "Check the protected image before changing its handling.")
+        if before.get("inherited_set") and after and "inherited_set" in delta:
+            preserve(cid, "Choose the set in Identify cards before changing this record.")
         if before and acquisition_positions.claims_position(before) and (not after or sources & delta.keys()):
             preserve(cid, "A saved feeder record is missing or its source changed.")
     if changes:

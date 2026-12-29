@@ -37,7 +37,7 @@ PAGE_SIZE = 25
 SUMMARY = "a.seq, a.id, a.created, a.kind, a.title, a.card_id, a.player, a.quantity, a.run_id, a.undone_by"
 REVIEWS = ("identity_reviews", "rescan_queue", "grading_checks")
 INTERNAL = {page_history.COLUMN, "fingerprint", "measurement_revision", "measured_sites", "feed_edge_ceilings",
-            "rescan_step",
+            "inherited_set", "rescan_step",
             "rescan_run", "rescan_sites", "rescan_stamp", "rescan_moved", "card_id", "image_revision", "capture_checks",
             "load_id", grader.AI_MEDIA, grader.AI_EVIDENCE, "measurement_media_sha256", "read_media_sha256"}
 ORDER = ("player", "year", "brand", "card_number", "price_ungraded", "value", "own_grade", "scan_grade",
