@@ -588,6 +588,29 @@ public extension Card {
         }
     }
 
+    /// Free-form list credits are optional. An explicit publication or adapter category must match the set.
+    private func matchesPriceSource(_ source: String, adapter: Bool = false) -> Bool {
+        let separator = #"(?:^|; )PSA [0-9/]+: |(?:^| · )(?:ungraded|PSA [0-9]+)(?:, PSA [0-9]+)* \("#
+        let parts = source.replacingOccurrences(of: #", [0-9]{4}-[0-9]{2}-[0-9]{2}\z"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: separator, with: "\n", options: [.caseInsensitive, .regularExpression])
+        let sports: Set<String> = ["baseball", "football", "basketball", "hockey", "soccer",
+                                   "racing", "golf", "wrestling", "ufc", "mma"]
+        func categories(_ text: String) -> Set<String> {
+            sports.intersection(text.split { !$0.isASCII || (!$0.isLetter && !$0.isNumber) }.map(String.init))
+        }
+        let printed = categories(brand.lowercased())
+        return parts.split(separator: "\n").allSatisfy { part in
+            let label = part.replacingOccurrences(of: #", [0-9]{4}-[0-9]{2}-[0-9]{2}\)\z"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !adapter {
+                let money = #"\A[+-]?(?:(?:(?:us|ca|au)?\$|usd|cad|aud|eur|gbp|€|£)\s*[+-]?\s*[0-9][0-9.,]*|[0-9]*[.,][0-9]+|[0-9][0-9.,]*\s*(?:usd|cad|aud|eur|gbp))\z"#
+                if label.range(of: money, options: .regularExpression) != nil { return false }
+            }
+            let stated = categories(label)
+            return stated.isEmpty || (stated.count == 1 && (printed.isEmpty ? ["baseball"] : printed) == stated)
+        }
+    }
+
     /// The last two fields must reproduce the complete publication credit, including a real calendar date.
     private func matchesRawCredit(source: String, date: String) -> Bool {
         let issue = #"\A(?:[A-Z]+ )?(?:price guide|issue) #[1-9][0-9]{0,5}(?: revised)?\z"#
@@ -598,11 +621,7 @@ public extension Card {
               source.utf8.allSatisfy({ $0 < 128 }),
               source.range(of: issue, options: [.caseInsensitive, .regularExpression]) != nil,
               date.range(of: #"\A[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}\z"#, options: .regularExpression) != nil else { return false }
-        let sports: Set<String> = ["BASEBALL", "FOOTBALL", "BASKETBALL", "HOCKEY"]
-        if let label = source.uppercased().split(separator: " ").first.map(String.init), sports.contains(label) {
-            let printed = sports.intersection(brand.uppercased().split(whereSeparator: \.isWhitespace).map(String.init))
-            guard (printed.isEmpty ? ["BASEBALL"] : printed) == [label] else { return false }
-        }
+        guard matchesPriceSource(source) else { return false }
         let format = Date.ISO8601FormatStyle().year().month().day()
         guard let day = try? format.parse(date), day <= Date(), format.format(day) == date else { return false }
         let product = "price guide: \(player) #\(cardNumber) (\(source), \(date))"
@@ -641,7 +660,8 @@ public extension Card {
         guard priceProduct.hasPrefix(prefix), let split = priceProduct.range(of: " #\(cardNumber) (") else { return false }
         let caption = String(priceProduct[..<split.lowerBound].dropFirst(prefix.count))
         let credit = String(priceProduct[split.upperBound...])
-        guard credit.range(of: #"\A[^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)\z"#,
+        guard matchesPriceSource(String(credit.dropLast())),
+              credit.range(of: #"\A[^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)\z"#,
                            options: .regularExpression) != nil else { return false }
         switch proof.role {
         case "single_caption":
@@ -705,6 +725,8 @@ public extension Card {
             product = priceProduct.dropFirst(prefix.count)
         } else if !binding.isEmpty, priceProduct.hasPrefix("PriceCharting API: "),
                   let separator = priceProduct.range(of: " — ") {
+            let console = priceProduct[..<separator.lowerBound].dropFirst("PriceCharting API: ".count)
+            guard matchesPriceSource(String(console), adapter: true) else { return true }
             product = priceProduct[separator.upperBound...]
         } else { return true }
         // Some printed titles include their own number, such as "TEAM CARD #1".
@@ -721,6 +743,7 @@ public extension Card {
             let source = #"\A \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|(?i:catalog(?:ue)?) #[0-9]+)\)\z"#
             guard number.range(of: #"\A[^#()\s]+\z"#, options: .regularExpression) != nil,
                   credit.isEmpty || (!credit.dropFirst(2).dropLast().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                    matchesPriceSource(String(credit.dropFirst(2).dropLast())) &&
                                     credit.range(of: source, options: .regularExpression) != nil) else { return true }
         }
         let title = String(product[..<split.lowerBound])

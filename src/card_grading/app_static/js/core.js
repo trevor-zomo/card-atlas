@@ -384,8 +384,25 @@ const OMITTED_NOTE = new RegExp("^the guide's grade 9 price of " + OMITTED_PRICE
   " times the ungraded price \\(" + OMITTED_PRICE + "\\), where a card of this set sells for " +
   OMITTED_COUNT + " times in the middle$");
 
-function validGuideCredit(credit) {
-  return !credit || (!!credit.slice(2, -1).trim() &&
+// Only explicit publication labels and adapter set names state a sport. Preserve other free-form credits.
+function matchesPriceSource(brand, source, adapter = false) {
+  const sports = ["baseball","football","basketball","hockey","soccer","racing","golf","wrestling","ufc","mma"];
+  const printed = String(brand || "").toLowerCase().split(/[^a-z0-9]+/).filter(word => sports.includes(word));
+  const parts = source.replace(/, [0-9]{4}-[0-9]{2}-[0-9]{2}$/, "")
+    .split(/(?:^|; )PSA [0-9/]+: |(?:^| · )(?:ungraded|PSA [0-9]+)(?:, PSA [0-9]+)* \(/i);
+  return parts.every(part => {
+    const label = part.replace(/, [0-9]{4}-[0-9]{2}-[0-9]{2}\)$/, "").trim().toLowerCase();
+    if (!adapter) {
+      const amount = /^[+-]?(?:(?:(?:us|ca|au)?\$|usd|cad|aud|eur|gbp|€|£)\s*[+-]?\s*[0-9][0-9.,]*|[0-9]*[.,][0-9]+|[0-9][0-9.,]*\s*(?:usd|cad|aud|eur|gbp))$/;
+      if (amount.test(label)) return false;
+    }
+    const stated = label.split(/[^a-z0-9]+/).filter(word => sports.includes(word));
+    return stated.every(s => printed.length ? printed.every(word => word === s) : s === "baseball");
+  });
+}
+
+function validGuideCredit(card, credit) {
+  return !credit || (!!credit.slice(2, -1).trim() && matchesPriceSource(card.brand, credit.slice(2, -1)) &&
     /^ \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|catalog(?:ue)? #[0-9]+)\)$/i.test(credit));
 }
 
@@ -397,11 +414,7 @@ function confirmedRawCredit(card, source, date) {
       !/^[A-Z][A-Z.'-]*(?: [A-Z][A-Z.'-]*)*$/.test(card.player) || /[^A-Z]'|'(?![A-Z])/.test(card.player) ||
       !/^(?:[A-Z]+ )?(?:price guide|issue) #[1-9][0-9]{0,5}(?: revised)?$/i.test(source) ||
       !/^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$/.test(date)) return false;
-  const sports = ["BASEBALL","FOOTBALL","BASKETBALL","HOCKEY"];
-  const label = source.split(" ")[0].toUpperCase();
-  const printed = card.brand.toUpperCase().split(/\s+/).filter(word => sports.includes(word));
-  if (sports.includes(label) && (printed.length ? printed.some(word => word !== label) : label !== "BASEBALL"))
-    return false;
+  if (!matchesPriceSource(card.brand, source)) return false;
   const day = Date.parse(date + "T00:00:00Z");
   return Number.isFinite(day) && day <= Date.now() && new Date(day).toISOString().slice(0, 10) === date &&
     card.price_product === "price guide: " + card.player + " #" + card.card_number + " (" + source + ", " + date + ")";
@@ -442,8 +455,9 @@ function confirmedCaption(card) {
   const end = product.indexOf(separator);
   if (!product.startsWith(prefix) || end < prefix.length) return false;
   const label = product.slice(prefix.length, end), credit = product.slice(end + separator.length);
+  if (!validGuideCredit(card, credit)) return false;
   if (!attested)
-    return !note && !dearest && ["(ROOKIE CARD)", "(IN ACTION)"].includes(label) && validGuideCredit(credit);
+    return !note && !dearest && ["(ROOKIE CARD)", "(IN ACTION)"].includes(label);
   if (!/^ \([^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)$/.test(credit)) return false;
   switch (proof.role) {
     case "single_caption":
@@ -486,7 +500,7 @@ function conflictingGuide(card) {
   const number = /^[^#()\s]+/.exec(tail)?.[0];
   if (!number) return true;
   const credit = tail.slice(number.length);
-  if (!validGuideCredit(credit)) return true;
+  if (!validGuideCredit(card, credit)) return true;
   if (title !== exact && / \((ROOKIE CARD|IN ACTION)\)$/.test(title)) return !confirmedCaption(card);
   const product = /^(\d{4})-([A-Z0-9]+)-/i.exec(card.card_code);
   if (product && card.year && card.brand) {
@@ -514,6 +528,10 @@ function priceUnconfirmed(card) {
   // A cached false flag cannot clear an explicit warning or a missing identity.
   if (!String(card.price_product || "").trim() && card.card_id && PRICE_FIELDS.some(key => Number(card[key]) > 0))
     return true;
+  if (card.price_binding && !/^price guide:/i.test(card.price_product)) {
+    const api = /^PriceCharting API: (.+?) — (.+)$/.exec(card.price_product);
+    if (!api || !matchesPriceSource(card.brand, api[1], true)) return true;
+  }
   return numberOnlyPrice(card) || productConflict(card) || card.price_binding === "review" ||
     /^price guide:/i.test(card.price_product) && conflictingGuide(card);
 }

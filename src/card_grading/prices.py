@@ -145,13 +145,16 @@ class PriceGuide:
                     matches = _named(matches, name)
                 if matches and not _needs_printing(name, matches, listed):
                     quote = _quote(self, set_key, matches)
+                    # Format 1 drops the source. It cannot convey the catalogue-only
+                    # confirmation for a numbered publication or resolve an ambiguous credit.
+                    if not _transferable_credit(quote.entry):
+                        return None
                     if len(matches) == 1 and pricedb.NAMES_SEPARATOR in player and not label:
                         # Preserve the format-1 comparison for explicitly listed alternate names.
                         names = [printing_label(alias)[0] for alias in player.split(pricedb.NAMES_SEPARATOR)]
                         variants = [e for e in listed if pricedb.guide_label(e)[0] in names]
-                        other = max(variants, key=lambda e: _price(e, "price_ungraded"))
-                        if quote.amounts and _price(other, "price_ungraded") > _price(quote.entry, "price_ungraded"):
-                            quote = quote._replace(dearest=other)
+                        if quote.amounts:
+                            quote = quote._replace(dearest=_dearest(variants, quote.entry))
                     return quote
         return None
 
@@ -242,7 +245,7 @@ def _needs_printing(player: str, matches: list[dict], listed: list[dict], *, com
     credit = _words(label.removeprefix("(PHOTO ").removesuffix(" PHOTO)"))
     for other in listed:
         alternate = pricedb.guide_label(other)[0]
-        if alternate == name or not alternate or not name:
+        if alternate == name or not alternate or not name or not pricedb.has_price(other):
             continue
         if label.startswith("(PHOTO ") or label.endswith(" PHOTO)"):
             if credit == alternate:
@@ -295,17 +298,28 @@ def _match_printing(row: dict, listed: list[dict]) -> tuple[list[dict], str]:
                 "the card number or the name was misread, so no prices were filled in")
 
 
+def _transferable_credit(entry: dict) -> bool:
+    """Check the full label before offering a source-free price or alternate amount."""
+    source = ", ".join(part for part in (entry.get("source"), entry.get("as_of")) if part)
+    return _source_credit(entry["brand"], f" ({source})" if source else "")
+
+
+def _dearest(variants: list[dict], entry: dict) -> dict | None:
+    """A conflicting printing's price cannot supply an alternate valuation."""
+    credible = (e for e in variants if _transferable_credit(e))
+    other = max(credible, key=lambda e: _price(e, "price_ungraded"), default=None)
+    if other and _price(other, "price_ungraded") > _price(entry, "price_ungraded"):
+        return other
+    return None
+
+
 def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], listed: list[dict]) -> GuideQuote:
     """Use one printing and the same outlier rule for the catalogue and the phone."""
     # A lower price on a parallel is not evidence of that printing.
     entry = _cheapest([line for line in listed if _base(line)] or listed)
     amounts = {column: amount for column in PRICE_FIELDS
                if (value := entry.get(column)) and (amount := _amount(value)) and float(amount) > 0}
-    dearest = None
-    if amounts and len(listed) > 1:
-        other = max(listed, key=lambda row: _price(row, "price_ungraded"))
-        if _price(other, "price_ungraded") > _price(entry, "price_ungraded"):
-            dearest = other
+    dearest = _dearest(listed, entry) if amounts and len(listed) > 1 else None
 
     omitted = ""
     if "price_psa9" in amounts and "price_ungraded" in amounts:
@@ -542,7 +556,10 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
     if omitted:
         notes.append(omitted)
     resolved = _resolved_printing(row, entry, listed, candidates)
-    if not resolved and not identity_note and row.get("card_code"):
+    if not _credit_matches(entry["brand"], entry["source"]):
+        resolved = False
+        notes.append(CHECK_QUOTE)
+    elif not resolved and not identity_note and row.get("card_code"):
         notes.append(NOTE_COMPARISON)
     result["price_note"] = "; ".join(notes)
     result["price_binding"] = _binding(row | result) if resolved else "review"
@@ -578,9 +595,35 @@ def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = Tru
             price_row(row, library)
 
 
-def _source_credit(suffix: str) -> bool:
+_PRICE_SPORTS = frozenset((*pricedb.SPORTS, "soccer", "racing", "golf", "wrestling", "ufc", "mma"))
+_AMOUNT_AS_SOURCE = re.compile(
+    r"[+-]?(?:(?:(?:us|ca|au)?\$|usd|cad|aud|eur|gbp|€|£)\s*[+-]?\s*[0-9][0-9.,]*"
+    r"|[0-9]*[.,][0-9]+|[0-9][0-9.,]*\s*(?:usd|cad|aud|eur|gbp))")
+
+
+@lru_cache(maxsize=1024)
+def _credit_matches(brand: str, source: str) -> bool:
+    """A list credit is optional. Hold a misplaced price or an explicitly conflicting publication."""
+    # Short replacements and --fill-prices carry earlier grades and credits alongside the new list.
+    source = re.sub(r", [0-9]{4}-[0-9]{2}-[0-9]{2}$", "", source)
+    separator = r"(?:^|; )PSA [0-9/]+: |(?:^| · )(?:ungraded|PSA [0-9]+)(?:, PSA [0-9]+)* \("
+    parts = re.split(separator, source, flags=re.I)
+    # Bare makers denote baseball. A year, publisher or volume can surround the sport in a credit.
+    printed = _PRICE_SPORTS.intersection(re.findall("[a-z0-9]+", brand.lower())) or {"baseball"}
+    for part in parts:
+        label = re.sub(r", [0-9]{4}-[0-9]{2}-[0-9]{2}\)$", "", part).strip().lower()
+        if _AMOUNT_AS_SOURCE.fullmatch(label):
+            return False
+        stated = _PRICE_SPORTS.intersection(re.findall("[a-z0-9]+", label))
+        if stated and (len(stated) != 1 or printed != stated):
+            return False
+    return True
+
+
+@lru_cache(maxsize=1024)
+def _source_credit(brand: str, suffix: str) -> bool:
     """Only one complete source follows the number. A catalogue reference belongs inside it."""
-    return not suffix or bool(suffix[2:-1].strip() and re.fullmatch(
+    return not suffix or bool(suffix[2:-1].strip() and _credit_matches(brand, suffix[2:-1]) and re.fullmatch(
         r" \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|catalog(?:ue)? #[0-9]+)\)", suffix, re.I))
 
 
@@ -589,14 +632,17 @@ def _guide_suffix(row: dict, product: str) -> bool:
     # such as TEAM CARD #1 before looking for the listing's own number.
     label = product.casefold()
     if not label.startswith("price guide:"):
-        return True
+        # A restored catalogue may have no current database to recheck an old adapter response.
+        console, sep, listing = product.removeprefix("PriceCharting API: ").partition(" — ")
+        return bool(product.startswith("PriceCharting API: ") and sep and pricedb.is_api_match(
+            row, {"console-name": console, "product-name": listing}))
     title = f"price guide: {row.get('player')} #".casefold()
     tail = label[len(title):] if label.startswith(title) else label.partition(" #")[2]
     number = tail.partition(" (")[0]
     printed = row.get("card_number")
     if isinstance(printed, str) and printed.isdecimal() and number != printed:
         return False
-    return bool(re.fullmatch(r"[^#()\s]+", number)) and _source_credit(tail[len(number):])
+    return bool(re.fullmatch(r"[^#()\s]+", number)) and _source_credit(row.get("brand", ""), tail[len(number):])
 
 
 def _legacy_match(row: dict, product: str) -> bool:
@@ -608,7 +654,7 @@ def _legacy_match(row: dict, product: str) -> bool:
         return False
     prefix = f"price guide: {player} #{number}".casefold()
     product = product.casefold()
-    return product.startswith(prefix) and _source_credit(product[len(prefix):])
+    return product.startswith(prefix) and _source_credit(maker, product[len(prefix):])
 
 
 def unconfirmed_price(row: dict) -> bool:
@@ -1073,12 +1119,8 @@ def _publication(row: dict, source: str, guide: pricedb.SqliteGuide, checklist: 
     if not (issue := _ISSUE_SOURCE.fullmatch(source)):
         return bool(_REGIONAL_SOURCE.fullmatch(source))
     title, number = issue.groups()
-    sport = title.split()[0].lower()
-    if sport in pricedb.SPORTS:
-        # The set importer stores baseball sets under the bare maker.
-        stated = {word.lower() for word in row["brand"].split()} & set(pricedb.SPORTS)
-        if (stated or {"baseball"}) != {sport}:
-            return False
+    if not _credit_matches(row["brand"], source):
+        return False
     key = _key(row | {"card_number": number})
     entries = [checklist.cards.get(key, {}), *guide.cards.get(key, [])]
     return not any(name.partition(" (")[0].casefold() == title.casefold() for entry in entries

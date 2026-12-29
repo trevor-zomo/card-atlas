@@ -733,6 +733,12 @@ struct VerifiedPricingTests {
         let key = ["1981", "FLEER", "574", "RICKEY HENDERSON", "1981-FLEER-574-HENDERSON"]
         for (suffix, valid) in [
             ("", true), (" (Catalogue #7)", true), (" (fixture (PSA 8/9), 2026-12-18)", true),
+            (" (My football guide, 2024-02-29)", false), (" ($12.45, 2024-02-29)", false),
+            (" (2025 Football Guide, 2024-02-29)", false), (" (List; PSA 8: Pro Hockey Monthly, 2024-02-29)", false),
+            (" (USD 125.50, 2024-02-29)", false), (" (125 USD, 2024-02-29)", false),
+            (" (-4.25, 2024-02-29)", false), (" (2025 Baseball Guide, 2024-02-29)", true),
+            (" (List; PSA 8: Hockey issue, 2024-02-29)", false), (" (List; PSA 8: Sold listings, 2024-02-29)", true),
+            (" (Baseball annual, 2024-02-29)", true), (" (2024-02-29)", true),
             (" (credit) #575", false), (" (credit) #575 (second)", false), (" #575", false),
             (" (credit) (second)", false), (" (credit #575)", false), (" (#575)", false),
             (" (credit", false), (" ()", false), (" ( )", false), (" (credit)\n", false), ("/575", false), ("A", false),
@@ -751,6 +757,25 @@ struct VerifiedPricingTests {
                     #expect((card.rawQuoteAmount == 10) == valid)
                     #expect((card.submissionGainAmount == 115) == valid)
                 }
+            }
+        }
+    }
+
+    @Test("A cached adapter listing for another sport cannot fund a submission")
+    func adapterSport() throws {
+        // Saved responses from the local price adapter, including its original binding.
+        for (sport, binding, valid) in [
+            ("Baseball", "16dd7b16ca00f5c28be0ceb1468176ac63c44f92a7e7d1fcae067f12daad6449", true),
+            ("Soccer", "5022d76867759c416f06bce8e745ab62e03905619085c521b777dae47dd28fc6", false)
+        ] {
+            let first = try state(["year": "1975", "brand": "TOPPS", "card_number": "7", "player": "TEST PLAYER",
+                                   "card_code": "1975-TOPPS-7-PLAYER", "price_binding": binding,
+                                   "price_product": "PriceCharting API: \(sport) Cards 1975 Topps — Test Player #7"]).cards[0]
+            let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(first))
+            for card in [first, cached] {
+                #expect(card.hasUnconfirmedPrice != valid)
+                #expect((card.submissionGainAmount == 115) == valid)
+                #expect((card.rawQuoteAmount == 10) == valid)
             }
         }
     }

@@ -60,6 +60,7 @@ GUIDE_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "price_ungraded",
 # Use the same ordered fields for every import and query, including migrated databases
 # whose physical columns may be in a different order.
 _GUIDE_FIELDS = ", ".join(GUIDE_COLUMNS)
+_HAS_PRICE = " OR ".join(f"{field} != ''" for field in PRICE_FIELDS)
 _INSERT_COLUMNS = [*GUIDE_COLUMNS, "brand_key", "number_key", "origin"]
 _INSERT_GUIDE = (f"INSERT INTO guide ({', '.join(_INSERT_COLUMNS)}) "
                  f"VALUES ({', '.join(':' + name for name in _INSERT_COLUMNS)})")
@@ -257,9 +258,8 @@ def parse_amount(text: str, allow_zero: bool = True) -> str:
         return ""
     if not (0 <= amount < 1e9):
         return ""
-    if not allow_zero and amount == 0:
-        return ""
-    return f"{amount:.2f}"
+    shown = f"{amount:.2f}"
+    return shown if allow_zero or shown not in ("0.00", "-0.00") else ""
 
 
 def grade9_multiple(entries: list[dict]) -> float | None:
@@ -474,7 +474,7 @@ def _same_printing(line: dict, other: dict, *, alone: bool) -> bool:
         return False
     if label == other_label:
         return True
-    if not alone or (label and other_label):
+    if not alone or (label and other_label) or not has_price(line) or not has_price(other):
         return False
     return subset_caption(player, label or other_label)
 
@@ -995,12 +995,38 @@ def all_lines(library: Path) -> tuple[list[dict], list[dict]]:
     return checklist, guide
 
 
+def _guide_coverage(conn: sqlite3.Connection) -> dict:
+    """Count priced numbers. Only a blank overlapping another source can hide an entire older quote."""
+    summary = {
+        (row["year"], row["brand_key"]): dict(row)
+        for row in conn.execute(
+            f"""SELECT year, brand_key, MAX(brand) AS brand,
+                       COUNT(DISTINCT CASE WHEN {_HAS_PRICE} THEN number_key END) AS guide_rows,
+                       COUNT(DISTINCT CASE WHEN price_psa8 != '' THEN number_key END) AS psa8_rows
+                FROM guide GROUP BY year, brand_key""")
+    }
+    # Keep this bounded to one card number. Use the lookup's actual dates and printing rules.
+    for key in conn.execute(f"""
+            SELECT DISTINCT year, brand_key, number_key FROM guide AS g
+            WHERE NOT ({_HAS_PRICE}) AND EXISTS (
+                SELECT 1 FROM guide WHERE year=g.year AND brand_key=g.brand_key AND number_key=g.number_key
+                AND origin != g.origin AND ({_HAS_PRICE}))"""):
+        listed = [dict(row) for row in conn.execute(
+            "SELECT * FROM guide WHERE year=? AND brand_key=? AND number_key=? ORDER BY id", tuple(key))]
+        chosen = _newest_lines(listed)
+        counts = summary[key[:2]]
+        if not any(map(has_price, chosen)):
+            counts["guide_rows"] -= 1
+        if any(row["price_psa8"] for row in listed) and not any(row["price_psa8"] for row in chosen):
+            counts["psa8_rows"] -= 1
+    return summary
+
+
 def _counts(conn: sqlite3.Connection) -> dict:
-    # (two lists may name the same card)
-    guide_rows, psa8_rows = (conn.execute(
-        f"SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key, number_key FROM guide {those})").fetchone()[0]
-        for those in ("", "WHERE price_psa8 != ''"))
-    guide_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM guide)").fetchone()[0]
+    coverage = _guide_coverage(conn)
+    guide_sets = len(coverage)
+    guide_rows = sum(row["guide_rows"] for row in coverage.values())
+    psa8_rows = sum(row["psa8_rows"] for row in coverage.values())
     checklist_rows = conn.execute("SELECT COUNT(*) FROM checklist").fetchone()[0]
     checklist_sets = conn.execute("SELECT COUNT(*) FROM (SELECT DISTINCT year, brand_key FROM checklist)").fetchone()[0]
     return {"sets": max(guide_sets, checklist_sets), "guide_rows": guide_rows, "checklist_rows": checklist_rows,
@@ -1042,14 +1068,8 @@ def set_breakdown(library: Path) -> list[dict]:
     if not ensure_synced(library, sync_guide=True, sync_checklist=True):
         return []
     with contextlib.closing(_connect(library)) as conn:
-        guide = {
-            (row["year"], row["brand_key"]): dict(row)
-            for row in conn.execute(
-                """SELECT year, brand_key, MAX(brand) AS brand, COUNT(DISTINCT number_key) AS guide_rows,
-                          COUNT(DISTINCT CASE WHEN price_psa8 != '' THEN number_key END) AS psa8_rows
-                   FROM guide GROUP BY year, brand_key"""
-            )
-        }
+        conn.execute("BEGIN")
+        guide = _guide_coverage(conn)
         checklist = {
             (row["year"], row["brand_key"]): dict(row)
             for row in conn.execute(
@@ -1115,9 +1135,9 @@ def has_price(entry: dict) -> bool:
 
 
 def guide_printings(entries: list[dict]) -> list[dict]:
-    """Keep unpriced alternatives to a priced title without introducing other players as evidence."""
+    """Keep distinct printings even if another list will supply the first price for this title."""
     priced = [entry for entry in entries if has_price(entry)]
-    if not priced or len(priced) == len(entries):
+    if len(priced) == len(entries):
         return priced
 
     def printing(entry):
@@ -1125,9 +1145,13 @@ def guide_printings(entries: list[dict]) -> list[dict]:
         return (entry["card_number"], tuple(name)), label
 
     labels: dict[tuple[str, tuple[str, ...]], set[str]] = {}
-    for entry in priced:
+    for entry in entries:
         title, label = printing(entry)
-        labels.setdefault(title, set()).add(label)
+        if has_price(entry):
+            labels.setdefault(title, set()).add(label)
+        elif label:
+            # A bare name alone is already on the checklist. A printing would be lost there.
+            labels.setdefault(title, set())
     for entry in entries:
         if has_price(entry):
             continue
@@ -1375,8 +1399,8 @@ def import_pricecharting_csv(
                             continue
                         options = incoming.get(number, [])
                         alone = len(prior[number]) == len(options) == 1
-                        if old["origin"] != "csv" or any(
-                                has_price(new) and _same_printing(old, new, alone=alone) for new in options):
+                        if old["origin"] != "csv" or (has_price(old) and any(
+                                has_price(new) and _same_printing(old, new, alone=alone) for new in options)):
                             remove.append((old["id"],))
                     conn.executemany("DELETE FROM guide WHERE id = ?", remove)
                     for num_key, entry in entries:
@@ -1452,12 +1476,13 @@ def is_api_match(row: dict, product: dict) -> bool:
     set_words = [w.lower() for w in _words(set_name)]
     year = (row.get("year") or "").strip()
     brand_words = [w.lower() for w in _words(row.get("brand") or "")]
-    if any(s in set_words and s not in brand_words for s in QUALIFIED_SPORTS):
-        return False
     if not year or year not in set_words or not brand_words or not all(w in set_words for w in brand_words):
         return False
     # A parallel set has the plain set's numbers and players at other prices: 1984 Topps Tiffany is not 1984 Topps
-    named = {year, *brand_words, "baseball", "card", "cards", "mini", *_OTHER_CATEGORIES}
+    named = {year, *brand_words, "card", "cards", "mini"}
+    # Only baseball omits its sport from the stored maker. Other categories are never filler words.
+    if not any(s in brand_words for s in QUALIFIED_SPORTS):
+        named.add("baseball")
     if re.search("[A-Za-z]", row.get("card_number") or ""):   # 11T and U-5 are of the Traded and Update sets only
         named |= {"traded", "update"}
     if set(set_words) - named:

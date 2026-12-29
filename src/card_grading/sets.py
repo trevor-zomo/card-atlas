@@ -129,6 +129,9 @@ def parse_list(lines: list[str]) -> list[dict]:
 
     Lines without a card number (a complete set, a box) are left out.
     """
+    def amount(text: str) -> str:
+        return pricedb.parse_amount(text, allow_zero=False)
+
     cards = []
     for line in lines:
         title, *amounts = (part.strip() for part in line.split("|"))
@@ -136,8 +139,8 @@ def parse_list(lines: list[str]) -> list[dict]:
         if not match:
             continue
         fields = amounts + [""] * 12
-        ungraded, grade9, psa10, psa8, psa7, psa6 = map(prices._amount, fields[:6])
-        lower = {prices.GRADED_FIELDS[g]: prices._amount(fields[12 - g]) for g in range(1, 6)}
+        ungraded, grade9, psa10, psa8, psa7, psa6 = map(amount, fields[:6])
+        lower = {prices.GRADED_FIELDS[g]: amount(fields[12 - g]) for g in range(1, 6)}
         if psa10 and (not grade9 or float(psa10) > MAX_PSA10_FACTOR * float(grade9)):
             psa10 = ""
         remarks = [" ".join(remark.upper().split()) for remark in re.findall(r"\[([^\]]*)\]",
