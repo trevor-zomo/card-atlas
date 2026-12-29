@@ -688,8 +688,8 @@ class PipelineMixin:
         # can then wait for a quality decision without holding the catalogue lock.
         with self.lock:
             folder = self._failed_scan_folder(options.get("name") or "")
-            default_batch = capture.failed_batch(folder.name)
-            batch = str(options.get("batch") or default_batch).strip()
+            meta = capture._load_failed_meta(self.library, folder)
+            batch = str(meta.get("batch") or options.get("batch") or capture.failed_batch(folder.name)).strip()
             _check_batch(batch)
             rescan = rescan_center.prepare(self.library, options | {"batch": batch})
             return self.start(f"Retry {folder.name}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")

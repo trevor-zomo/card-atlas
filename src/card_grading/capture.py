@@ -209,7 +209,7 @@ def _natural_key(path: Path) -> list:
 
 def _said_side(path: Path) -> tuple[str, str] | None:
     """Which side of a card the name of a file says that it shows, and the rest of the name: that of the card."""
-    said = re.fullmatch(r"(.*)(front|back)((?:side)?(?![a-z]).*)", path.stem.lower())   # (not Frontier or Backman)
+    said = re.fullmatch(r"(.*)(front|back)((?:side)?(?![a-z]).*)", path.stem.casefold())  # not Frontier or Backman
     return (said[2], said[1] + said[3]) if said else None
 
 
@@ -223,12 +223,16 @@ def _sides_by_name(ordered: list[Path]) -> list[tuple[Path | None, Path | None]]
     sides: dict[str, dict[str, Path]] = {"front": {}, "back": {}}
     for path in ordered:
         side, card = _said_side(path) or ("", "")
-        if not side or card in sides[side]:
+        if not side:
             return None
+        if card in sides[side]:
+            raise CaptureError(f"More than one {side} for {path.name}. Keep one file per side before pairing.")
         sides[side][card] = path
     fronts, backs = sides["front"], sides["back"]
     if not fronts or (backs and not fronts.keys() & backs.keys()):
         return None
+    if fronts.keys() - backs.keys() and backs.keys() - fronts.keys():
+        raise CaptureError("Mixed front and back names. Check the missing sides and page numbers before pairing.")
     cards = sorted(fronts | backs, key=lambda card: _natural_key(Path(f"{card}.jpg")))
     return [(fronts.get(card), backs.get(card)) for card in cards]
 
@@ -240,45 +244,57 @@ def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
     (and ``name_a.jpg`` is an enhanced copy that is not needed), names that say front and back
     themselves, and a plain sequence of pages in which fronts and backs alternate, as a duplex scan produces.
     """
-    by_stem: dict[str, list[Path]] = {}
-    for path in sorted(paths, key=_natural_key):
-        by_stem.setdefault(path.stem, []).append(path)
-    backs = {stem for stem in by_stem if stem.endswith(BACK_SUFFIX) and stem[:-len(BACK_SUFFIX)] in by_stem}
-    enhanced = {stem for stem in by_stem
-                if stem.endswith(ENHANCED_SUFFIX) and stem[:-len(ENHANCED_SUFFIX)] in by_stem}
-    if backs or enhanced:
-        fronts = sorted(
-            (path for stem, group in by_stem.items() if stem not in backs | enhanced for path in group),
-            key=_natural_key,
-        )
-        if single_sided:
-            return [CardScan(front, None) for front in fronts]
-        pairs = []
-        for front in fronts:
-            candidates = by_stem.get(front.stem + BACK_SUFFIX, [])
-            back = next((p for p in candidates if p.suffix.lower() == front.suffix.lower()),
-                        candidates[0] if candidates else None)
-            pairs.append(CardScan(front, back))
-        return pairs
+    return _pair_files(paths, single_sided)[0]
 
+
+def _pair_files(paths: list[Path], single_sided: bool) -> tuple[list[CardScan], bool]:
+    """Return the pairs and whether names, rather than page order, established the grouping."""
     ordered = sorted(paths, key=_natural_key)
+    by_stem: dict[str, Path] = {}
+    for path in ordered:
+        stem = path.stem.casefold()
+        if stem in by_stem:
+            raise CaptureError(f"Ambiguous scans {by_stem[stem].name} and {path.name}. Keep one file per side.")
+        by_stem[stem] = path
+    numbered = [match for path in ordered if path.suffix.lower() in (".jpg", ".jpeg", ".tif", ".tiff")
+                and (match := re.fullmatch(r"(page[-_])(\d+)", path.stem.casefold()))]
+    if numbered and (len({m[1] for m in numbered}) != 1
+                     or [int(m[2]) for m in numbered] != list(range(1, len(ordered) + 1))):
+        raise CaptureError("Mixed or missing page numbers. Check the complete sequence before pairing.")
+    roles = {stem: stem[:-len(suffix)] for stem in by_stem for suffix in (BACK_SUFFIX, ENHANCED_SUFFIX)
+             if stem.endswith(suffix)}
     said = [side[0] if (side := _said_side(path)) else "" for path in ordered]
+    if roles:
+        if (any(base not in by_stem or base in roles for base in roles.values())
+                or ("front" in said and "back" in said)):
+            raise CaptureError("Ambiguous FastFoto sides. Keep each original with its own back and enhanced copy.")
+        pairs = [CardScan(path, None if single_sided else by_stem.get(stem + BACK_SUFFIX))
+                 for stem, path in by_stem.items() if stem not in roles]
+        return pairs, True
+    if "front" in said and "back" in said and "" in said:
+        raise CaptureError("Mixed named and unnamed sides. Separate the page sequences before pairing.")
     known = "front" in said and "" not in said   # whether the names say which side each picture shows
+    cards = _sides_by_name(ordered)
+    if known and not cards:
+        for i in range(0, len(ordered) - 1, 2):
+            if said[i] == said[i + 1]:
+                raise CaptureError(
+                    f"{ordered[i].name} and {ordered[i + 1].name} would be put together as one card, "
+                    f"and both names say {said[i]}. Add the picture that is missing, or give the two sides "
+                    "of a card the same name (front1.jpg and back1.jpg). Nothing was added")
+        # No shared card names. Only a single consecutive run such as scan_1_front, scan_2_back is safe.
+        sequence = [re.fullmatch(r"(.*?)(\d+)(\D*)", _said_side(path)[1]) for path in ordered]
+        if (not all(sequence) or len({(m[1], m[3]) for m in sequence}) != 1
+                or any(a == b for a, b in itertools.pairwise(said))
+                or any(int(b[2]) != int(a[2]) + 1 for a, b in itertools.pairwise(sequence))):
+            raise CaptureError("The front and back names do not match. Check page numbers before pairing.")
     if single_sided:
         return [CardScan(path, None) for path, side in zip(ordered, said, strict=True)
-                if side == "front" or not known]
-    cards = _sides_by_name(ordered)
-    if cards:   # (a back without its front is a card of its own, as with FastFoto's names)
-        return [CardScan(front, back) if front else CardScan(back, None) for front, back in cards]
-    pairs = [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
-             for i in range(0, len(ordered), 2)]
-    for pair, one, other in zip(pairs, said[::2], said[1::2], strict=False):
-        if known and one == other:
-            raise CaptureError(
-                f"{pair.front.name} and {pair.back.name} would be put together as one card, and both names say "
-                f"{one}. Add the picture that is missing, or give the two sides of a card the same name "
-                "(front1.jpg and back1.jpg). Nothing was added")
-    return pairs
+                if side == "front" or not known], bool(cards)
+    if cards:   # A back without its front is a card of its own.
+        return [CardScan(front, back) if front else CardScan(back, None) for front, back in cards], True
+    return [CardScan(ordered[i], ordered[i + 1] if i + 1 < len(ordered) else None)
+            for i in range(0, len(ordered), 2)], False
 
 
 def _is_one_card(width: int, height: int, dpi: float | None) -> bool:
@@ -1373,7 +1389,7 @@ def _keep_page(library: Path, page: Path, name: str) -> None:
         pass   # the note of the card says that the page could not be read
 
 
-FAILED_META_FILE = ".failed_scans_meta.json"
+FAILED_META_FILE = scanner_evidence.FAILED_META_FILE
 # In the folder of a scan for as long as it runs, and locked: without the lock, what is there was left behind
 RUNNING_SCAN_FILE = ".scanning"
 # How many pages of a load are cropped at a time. Cropping is what a scan still has to do once the feeder
@@ -1396,7 +1412,7 @@ def _save_failed_meta(library: Path, folder_name: str, meta: dict | None) -> Non
 
 
 def _load_id_of(folder: Path) -> str:
-    """The load of a scan in ``failed_scans``: the same however often its pages are added, so that they are once."""
+    """Legacy spools have only their original folder name to identify them."""
     return uuid.uuid5(uuid.NAMESPACE_URL, folder.name).hex
 
 
@@ -1459,12 +1475,36 @@ def failed_batch(name: str) -> str:
 
 
 def _load_failed_meta(library: Path, folder: Path) -> dict:
-    """Read saved scan metadata for ``folder`` when re-importing a ``failed_scans`` load."""
-    path = library / FAILED_META_FILE
-    if not path.is_file() or folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR:
+    """Follow a portable receipt first. Only legacy saved scans use a folder name for lookup."""
+    saved = folder.resolve().parent == library.resolve() / FAILED_SCANS_DIR
+    meta = scanner_evidence.acquisition_settings(library, folder)
+    if not saved and not meta:
         return {}
-    value = scanner_evidence.read_object(path).get(folder.name, {})
+    if folder.is_symlink():
+        raise CaptureError("Select the original scan folder. Links cannot identify a saved scan.")
+    if meta:
+        check_batch_name(meta["batch"])
+        original = library / FAILED_SCANS_DIR / meta["spool"]
+        if original != folder and original.is_dir() and not is_saved_scan(original):
+            raise CaptureError("This acquisition is still in progress. Wait for the saved pages.")
+        return meta
+    path = library / FAILED_META_FILE
+    stored = scanner_evidence.read_object(path) if path.exists() or path.is_symlink() else {}
+    return _legacy_scan_settings(stored.get(folder.name, {}))
+
+
+def _rescan_settings(meta: dict) -> dict | None:
+    selected = {k: meta[k] for k in scanner_evidence.RESCAN_FIELDS if k in meta}
+    if selected and (selected.get("second_look") != duplicates.SECOND_LOOK_WAITING
+                     or any(not isinstance(value, str) for value in selected.values())):
+        raise CaptureError("Unexpected rescan settings. Check the original selection.")
+    return selected or None
+
+
+def _legacy_scan_settings(value: dict) -> dict:
     if (not isinstance(value, dict)
+            or set(value) - {*scanner_evidence.CAPTURE_FIELDS, *scanner_evidence.RESCAN_FIELDS, "request_id"}
+            or ("request_id" in value and not isinstance(value["request_id"], str))
             or ("single_sided" in value and type(value["single_sided"]) is not bool)
             or ("dpi" in value and (type(value["dpi"]) is not int or not 1 <= value["dpi"] <= MAX_FEEDER_RESOLUTION))
             or ("pilot_cards" in value and (type(value["pilot_cards"]) is not int
@@ -1472,6 +1512,31 @@ def _load_failed_meta(library: Path, folder: Path) -> dict:
             or ("turned_sides" in value and value["turned_sides"] not in ([], ["front"], ["back"]))):
         raise CaptureError("The saved scan metadata is unreadable. Keep the pages for review.")
     return value
+
+
+def _recovery_intent(library: Path, folder: Path, *, saved: bool, numbered: bool) -> tuple[str, dict, bool]:
+    """Return the archive key, settings and whether the library confirms this specific physical pass."""
+    meta = _load_failed_meta(library, folder)
+    if "load_id" in meta:
+        return meta["load_id"], meta, True
+    if saved:
+        key = _load_id_of(folder)
+    elif numbered and (folder / "manifest.json").is_file():
+        # A pre-portable archive carries an ID. Only a matching local receipt establishes a confirmed pass.
+        original = scanner_evidence.read_object(folder / "manifest.json")
+        key, meta = original.get("load_id"), original.get("settings")
+    else:
+        return "", {}, False
+    intent = scanner_evidence.intent_path(library, key)
+    if intent.exists() or intent.is_symlink():
+        if not scanner_evidence.same_settings(scanner_evidence.read_object(intent), meta):
+            raise CaptureError("This saved scan lost its settings or they changed. Check the original load receipt.")
+        return key, _legacy_scan_settings(meta), True
+    if not saved:
+        return "", {}, False
+    if any(k in meta for k in scanner_evidence.RESCAN_FIELDS):
+        raise CaptureError("Cannot restore a rescan target without its original confirmation in this library.")
+    return key, meta, False
 
 
 def import_cards(card_scans: list[CardScan], library: Path, batch: str, dpi: float | None = None,
@@ -2025,32 +2090,37 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     saved = folder.resolve().parent == library.resolve() / FAILED_SCANS_DIR
     if saved and (folder.is_symlink() or not is_saved_scan(folder)):
         raise CaptureError("This scan is still in progress. Wait for the saved pages.")
-    load_id = _load_id_of(folder) if saved else ""
-    meta = _load_failed_meta(library, folder)
+    numbered = scanner_evidence.numbered(paths)
+    load_id, meta, confirmed = _recovery_intent(library, folder, saved=saved, numbered=numbered)
+    if not confirmed and rescan and (saved or (folder / scanner_evidence.ACQUISITION).exists()
+                                     or rescan.get("rescan_target") and (folder / "manifest.json").exists()):
+        raise CaptureError("Cannot restore a rescan target without its original confirmation in this library.")
+    if confirmed:
+        batch = meta.get("batch", batch)
+        intended = _rescan_settings(meta)
+        if rescan and rescan != intended:
+            raise CaptureError("The rescan target differs from the original request. Check the saved load.")
+        rescan = intended
     if meta:
-        if meta.get("second_look"):
-            rescan = {k: meta[k] for k in ("second_look", "rescan_target", "rescan_stamp", "rescan_code",
-                                           "rescan_step", "rescan_sites")
-                      if k in meta}
         dpi = meta.get("dpi")
         turned_sides = tuple(meta.get("turned_sides") or ())
         single_sided = bool(meta.get("single_sided"))
         if meta.get("single_sided") is not None:
             photo, preserve_sides = False, False
     transfer = None
-    if saved or scanner_evidence.numbered(paths) or (folder / "sane.json").exists():
-        intent = library / ".scan_requests/loads" / f"{load_id}.json"
-        if saved and intent.exists() and scanner_evidence.read_object(intent) != meta:
-            raise CaptureError("This saved scan lost its settings or they changed. Check the original load receipt.")
-        if not saved and single_sided and not (folder / "sane.json").exists():
-            meta = {"single_sided": True}
-        if not saved and protected:
-            meta["protected"] = True
-        if not saved and photo:
-            meta["photo"] = True
+    if (saved or confirmed or numbered
+            or any((folder / name).exists() for name in ("sane.json", scanner_evidence.ACQUISITION))):
+        if not saved and not confirmed:
+            if single_sided and not (folder / "sane.json").exists():
+                meta = {"single_sided": True}
+            if protected:
+                meta["protected"] = True
+            if photo:
+                meta["photo"] = True
         # An interrupted physical acquisition has its own durable key. Equal input bytes
         # from a different confirmed load must not consume this load or its rescan target.
-        transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=not (saved and intent.exists()))
+        transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=saved and not confirmed,
+                                            catalogue_rows=lambda: read_catalogue(library / CATALOGUE_FILE)[1])
         paths, load_id, dpi = list(transfer.pages), transfer.key, transfer.dpi
         settings = transfer.record["settings"]
         protected = transfer.protected_import(library, protected or settings.get("protected", False))
@@ -2063,23 +2133,33 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
             single_sided = False
             photo, preserve_sides = False, False
     # FastFoto's names say which images belong together; pages that only alternate must come in twos
-    stems = {path.stem for path in paths}
-    named = (any(stem.endswith(suffix) and stem[:-len(suffix)] in stems
-                 for stem in stems for suffix in (BACK_SUFFIX, ENHANCED_SUFFIX))
-             or _sides_by_name(sorted(paths, key=_natural_key)) is not None)
-    return import_cards(pair_scans(paths, single_sided), library, batch, dpi=dpi, turned_sides=turned_sides,
+    pairs, named = _pair_files(paths, single_sided)
+    rows = import_cards(pairs, library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
                         by_order=not single_sided and not named and not (transfer and transfer.verified_transfer),
                         stop_event=stop_event, on_progress=on_progress, upload_id=upload_id,
                         preserve_sides=preserve_sides, rescan=rescan, photo=photo, on_check=on_check,
-                        protected=protected,
-                        load_id=load_id, transfer=transfer)
+                        protected=protected, load_id=load_id, transfer=transfer)
+    if not rows and confirmed:
+        with catalogue_lock(library):
+            scanner_evidence.confirm_publication(library, transfer.record, read_catalogue(library / CATALOGUE_FILE)[1])
+    return rows
 
 
 def retire_saved_scan(library: Path, folder: Path) -> None:
     """Delete a temporary spool only after verifying the archive and the current source again."""
-    scanner_evidence.verify_before_removal(folder, library, _load_id_of(folder))
-    discard_saved_scan(library, folder)
+    with catalogue_lock(library):
+        if folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR:
+            raise CaptureError("Cannot retire files outside this library's saved scans.")
+        key, meta, confirmed = _recovery_intent(library, folder, saved=True, numbered=True)
+        manifest = scanner_evidence.verify_before_removal(folder, library, key)
+        if confirmed:
+            if not scanner_evidence.same_settings(meta, manifest.get("settings")):
+                raise CaptureError("The saved settings and archived scan disagree. Keep the original pages.")
+            scanner_evidence.confirm_publication(library, manifest, read_catalogue(library / CATALOGUE_FILE)[1])
+        discard_saved_scan(library, folder)
+        if "load_id" in meta and meta["spool"] != folder.name and not (folder.parent / meta["spool"]).exists():
+            _save_failed_meta(library, meta["spool"], None)
 
 
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
@@ -2106,6 +2186,17 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     """
     check_batch_name(batch)   # before the scan, so that a typo does not cost a feeder load
     confirm_pass(operator_confirmed)
+    if type(resolution) is not int or not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
+        raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
+    if type(single_sided) is not bool or type(flip) is not bool:
+        raise CaptureError("Check the side count and orientation before starting a scan.")
+    if (type(pilot_cards) is not int or pilot_cards not in (0, *card_driver.PILOT_COUNTS)
+            or pilot_cards and (resolution != 600 or single_sided or driver_crop or extra_options
+                                or scan_area_mm != DEFAULT_SCAN_AREA_MM or rescan and pilot_cards != 1)):
+        raise CaptureError("Use the fixed duplex 600 dpi pilot profile and a supported card count.")
+    if rescan and (not isinstance(rescan, dict) or set(rescan) - set(scanner_evidence.RESCAN_FIELDS)):
+        raise CaptureError("Unexpected rescan settings. Check the original selection before feeding.")
+    rescan = _rescan_settings(rescan or {})
     if stop_event is not None and stop_event.is_set():
         raise CaptureError("Stopped before starting the feeder.")
     check_recovery(library)
@@ -2113,37 +2204,42 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     if targeted and (single_sided or pilot_cards not in (0, 1)):
         raise CaptureError("Scan exactly one loose card in duplex for a targeted second look.")
     if request_id or reservation is not None:
-        scanner_evidence.claim_feed(library, request_id, batch, device, reservation)
+        scanner_evidence.claim_feed(library, request_id, batch, device, reservation, pilot=bool(pilot_cards))
     scanner_evidence.storage_ready(library, batch, pilot_cards)
     turned_sides = ("back",) if flip else ("front",)
     folder = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
     folder.mkdir(parents=True)
-    meta = {"dpi": resolution, "turned_sides": list(turned_sides), "single_sided": single_sided, **(rescan or {})}
+    load_id = uuid.uuid4().hex
+    meta = {"load_id": load_id, "batch": batch, "spool": folder.name, "dpi": resolution,
+            "turned_sides": list(turned_sides), "single_sided": single_sided, **(rescan or {})}
     if pilot_cards:
         meta["pilot_cards"] = pilot_cards
     if request_id:
         meta["request_id"] = request_id
-    scanner_evidence.atomic_json(library / ".scan_requests/loads" / f"{_load_id_of(folder)}.json", meta)
-    _save_failed_meta(library, folder.name, meta)
     pages = rows = None
     with _running_scan(folder):
         try:
             if stop_event is not None and stop_event.is_set():
                 raise CaptureError("Stopped before starting the feeder.")
+            with catalogue_lock(library):
+                meta = scanner_evidence.start_acquisition(library, folder, meta)
+                _save_failed_meta(library, folder.name, meta)
             if pilot_cards:
-                scanner_evidence.atomic_json(folder / "request.json", {
-                    "model": "FF-680W", "profile": "600-overscan-end", "dpi": resolution, "card_count": pilot_cards,
-                    "pilot_cards": pilot_cards, "readback_required": True, "flipped": flip,
-                    **card_driver.Options(detail=True).fields()})
+                scanner_evidence.atomic_json(folder / "request.json", scanner_evidence.pilot_request(meta))
             if before_feed:
                 before_feed()
+            if (not scanner_evidence.same_settings(_load_failed_meta(library, folder), meta)
+                    or pilot_cards and not scanner_evidence.same_settings(
+                        scanner_evidence.read_object(folder / "request.json"), scanner_evidence.pilot_request(meta))):
+                raise CaptureError("The saved acquisition settings changed. No feed started.")
             pages = scan_pages(folder, resolution, device, duplex=not single_sided,
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
                                on_process=on_process, stop_event=stop_event,
                                pilot_cards=pilot_cards, operator_confirmed=operator_confirmed,
                                before_start=before_feed, one_card=targeted and not pilot_cards,
                                **({"on_pages": on_pages} if on_pages is not None else {}))
-            transfer = scanner_evidence.archive(folder, library, meta, _load_id_of(folder))
+            scanner_evidence.record_transfer(library, folder, meta, pages)
+            transfer = scanner_evidence.archive(folder, library, meta, load_id)
             if [p.name for p in pages] != [p.name for p in transfer.pages]:
                 raise CaptureError("Unexpected pages in the feeder load. Check the transfer before pairing.")
             rows = import_cards(pair_scans(list(transfer.pages), single_sided), library, batch, dpi=resolution,
@@ -2151,13 +2247,20 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                                 odd_pages=not single_sided and len(pages) % 2 == 1,
                                 by_order=not single_sided and not transfer.verified_transfer,
                                 stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check,
-                                load_id=_load_id_of(folder), transfer=transfer)
+                                load_id=load_id, transfer=transfer)
         except Exception as error:
-            count = scanner_evidence.page_count(folder)
-            if not count:
+            count, incomplete, unassigned = scanner_evidence.page_inventory(folder)
+            if not count and not unassigned:
                 raise
+            if pages is None:
+                with contextlib.suppress(OSError, CaptureError):
+                    scanner_evidence.record_transfer(library, folder, meta, None)
             if on_saved:
                 on_saved(folder.name)
+            if unassigned or incomplete:
+                raise CaptureError(f"{error}. The scanner returned {count} assigned page(s), {incomplete} incomplete, "
+                                   f"and {unassigned} unassigned fragment(s). Files were kept in {folder}. "
+                                   "Stop and reconcile the load. Keep the files for inspection.") from error
             if pages is None:
                 raise CaptureError(f"{error}. The {count} page(s) scanned so far were kept in {folder}.") from error
             if isinstance(error, ReviewStopped):
@@ -2175,7 +2278,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                         on_saved(folder.name)
                     raise CaptureError(f"Cards were added. The transfer changed or could not be removed ({error}). "
                                        "Reconcile the saved scan without feeding again.") from error
-            elif not any(p.name not in (RUNNING_SCAN_FILE, "request.json") for p in folder.iterdir()):
+            elif not any(p.name not in (RUNNING_SCAN_FILE, "request.json", scanner_evidence.ACQUISITION)
+                         for p in folder.iterdir()):
                 with contextlib.suppress(OSError, CaptureError):
                     discard_saved_scan(library, folder)
     return rows

@@ -201,11 +201,12 @@ def pause_load(library, key, color, monkeypatch):
     def pause(*args):
         raise capture.ReviewStopped("Keep the pages")
 
-    scanner_evidence.reserve_request(library, key, {"kind": "scan", "batch": "Box", "resolution": 300,
-                                                    "single_sided": False})
+    receipt = scanner_evidence.reserve_request(library, key, {
+        "kind": "scan", "batch": "Box", "resolution": 300, "single_sided": False})
     with monkeypatch.context() as patch, pytest.raises(capture.ReviewStopped):
         patch.setattr(capture, "scan_pages", pages)
-        capture.scan_into_library(library, "Box", 300, "stub", operator_confirmed=True, request_id=key, on_check=pause)
+        capture.scan_into_library(library, "Box", 300, "stub", operator_confirmed=True, request_id=key,
+                                  reservation=receipt, on_check=pause)
     saved, = app.list_failed_scans(library)
     return Path(capture.FAILED_SCANS_DIR) / saved["name"]
 

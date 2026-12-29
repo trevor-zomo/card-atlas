@@ -131,7 +131,8 @@ def test_direct_request_is_one_use_even_if_previous_attempt_jammed(tmp_path, mon
     for expected in ("simulated jam", "already requested"):
         with pytest.raises(capture.CaptureError, match=expected):
             capture.scan_into_library(tmp_path, "Box", device=ENDPOINT, request_id="load-once",
-                                      operator_confirmed=True, rescan={"rescan_target": "Box-0001"})
+                                      operator_confirmed=True,
+                                      rescan={"second_look": "yes", "rescan_target": "Box-0001"})
     assert len(attempts) == 1 and attempts[0]["one_card"] is True
 
 

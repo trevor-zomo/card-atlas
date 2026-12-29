@@ -226,17 +226,19 @@ def list_failed_scans(library: Path) -> list[dict]:
         try:
             if not capture.is_saved_scan(path):
                 continue
-            pages = capture.scanner_evidence.page_count(path)
+            pages, incomplete, unassigned = capture.scanner_evidence.page_inventory(path)
             changed = path.stat().st_mtime
         except (FileNotFoundError, NotADirectoryError):   # removed just now, or a page by itself
             continue
-        if pages:
+        if pages or unassigned:
             try:
                 meta = capture._load_failed_meta(library, path)
             except capture.CaptureError:
                 meta = {}  # Still list an interrupted scan. A retry will explain the damaged receipt.
-            default_batch = capture.failed_batch(path.name)
+            default_batch = meta.get("batch") or capture.failed_batch(path.name)
             found.append((changed, {"name": path.name, "pages": pages, "batch": default_batch,
+                                    **({"unassigned": unassigned, "incomplete": incomplete}
+                                       if unassigned or incomplete else {}),
                                     "dpi": meta.get("dpi")}))
     return [scan for _, scan in sorted(found, key=lambda entry: entry[0], reverse=True)]
 

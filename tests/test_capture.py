@@ -743,7 +743,7 @@ def test_pages_are_kept_when_they_cannot_be_added_to_the_library(tmp_path, monke
     with pytest.raises(capture.CaptureError, match="No space left on device.*were kept in"):
         capture.scan_into_library(tmp_path, "box01", operator_confirmed=True)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
-    assert sorted(page.name for page in kept.iterdir()) == ["page_0001.tif", "page_0002.tif"]
+    assert sorted(page.name for page in kept.iterdir()) == ["acquisition.json", "page_0001.tif", "page_0002.tif"]
 
 
 def feeder(monkeypatch, pages, error=""):

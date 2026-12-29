@@ -13,6 +13,7 @@ import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -24,7 +25,12 @@ from card_grading import card_driver, scans
 ARCHIVES = Path("originals/loads")
 PAGE = re.compile(r"page_(\d+)\.(tiff?|jpe?g)", re.IGNORECASE)
 DIAGNOSTIC = re.compile(r"(?:crop_\d+\.jpg|(?:saved|raw)_\d+\.png)")
-RECEIPTS = ("request.json", "sane.json", "transfer.json", "report.json")
+ACQUISITION = "acquisition.json"
+FAILED_META_FILE = ".failed_scans_meta.json"
+RECEIPTS = (ACQUISITION, "request.json", "sane.json", "transfer.json", "report.json")
+CAPTURE_FIELDS = ("dpi", "single_sided", "turned_sides", "pilot_cards")
+RESCAN_FIELDS = ("second_look", "rescan_target", "rescan_stamp", "rescan_code", "rescan_step", "rescan_sites")
+MEDIA_PATH = re.compile(r"images/([A-Za-z0-9][A-Za-z0-9_.-]*)/\1-\d{4,}_(front|back)\.jpg")
 
 
 class CaptureError(Exception):
@@ -111,12 +117,19 @@ def atomic_json(path: Path, data: dict) -> None:
 
 
 def read_object(path: Path) -> dict:
+    def unique_fields(items):
+        fields = dict(items)
+        if len(fields) != len(items):
+            raise ValueError("duplicate field")
+        return fields
+
     try:
         if not path.is_symlink() and path.is_file():
-            value = json.loads(path.read_text())
+            value = json.loads(path.read_text(), object_pairs_hook=unique_fields)
             if isinstance(value, dict):
+                json.dumps(value, allow_nan=False)
                 return value
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     raise CaptureError(f"Cannot verify {path.name}. Keep the saved files together and check the original receipt.")
 
@@ -127,13 +140,13 @@ def _request_path(library: Path, key: str) -> Path:
     directory = library / ".scan_requests"
     if directory.resolve() != library.resolve() / directory.name:
         raise CaptureError("Cannot write request receipts outside this library.")
-    directory.mkdir(parents=True, exist_ok=True)
     return directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
 
 
 def reserve_request(library: Path, key: str, settings: dict) -> Path:
     """Consume a human confirmation exactly once, even if the server dies during device discovery."""
     receipt = _request_path(library, key)
+    receipt.parent.mkdir(parents=True, exist_ok=True)
     try:
         with receipt.open("x") as stream:
             json.dump(settings, stream, allow_nan=False)
@@ -144,14 +157,17 @@ def reserve_request(library: Path, key: str, settings: dict) -> Path:
     return receipt
 
 
-def claim_feed(library: Path, key: str, batch: str, device: str | None, reservation: Path | None) -> None:
+def claim_feed(library: Path, key: str, batch: str, device: str | None, reservation: Path | None,
+               *, pilot: bool) -> None:
     """Direct and server callers share the same one-use receipt. A retry imports saved pages only."""
+    kind = "ff680w" if pilot else "scan"
     if reservation is None:
-        reservation = reserve_request(library, key, {"kind": "scan", "batch": batch, "device": device})
+        reservation = reserve_request(library, key, {"kind": kind, "batch": batch, "device": device,
+                                                     "loose_confirmed": True})
     if reservation != _request_path(library, key):
         raise CaptureError("This confirmation belongs to a different load. No feed started.")
     details = read_object(reservation)
-    if (details.get("kind") not in ("scan", "ff680w") or details.get("batch", "").strip() != batch
+    if (details.get("kind") != kind or not isinstance(details.get("batch"), str) or details["batch"].strip() != batch
             or (details.get("device") and details["device"] != device)):
         raise CaptureError("This scanner or box changed after confirmation. No feed started.")
     try:
@@ -162,19 +178,204 @@ def claim_feed(library: Path, key: str, batch: str, device: str | None, reservat
         raise CaptureError("This scan was already requested. Check Jobs and saved pages first.") from error
 
 
-def page_count(folder: Path) -> int:
-    """A partial stream, Epson JPEG and decoded TIFF share a single page number."""
-    pages = set()
+def intent_path(library: Path, key: str) -> Path:
+    if not isinstance(key, str) or not re.fullmatch("[a-f0-9]{32}", key):
+        raise CaptureError("Invalid acquisition ID. Keep the saved pages and check the original receipt.")
+    parent = library / ".scan_requests/loads"
+    if parent.resolve() != library.resolve() / ".scan_requests/loads":
+        raise CaptureError("Cannot use scan receipts outside this library.")
+    return parent / f"{key}.json"
+
+
+def pilot_request(meta: dict) -> dict:
+    """What the operator requested. This is never evidence of what the scanner delivered."""
+    return {"model": "FF-680W", "profile": "600-overscan-end", "dpi": 600, "card_count": meta["pilot_cards"],
+            "pilot_cards": meta["pilot_cards"], "readback_required": True, "flipped": meta["turned_sides"] == ["back"],
+            **card_driver.Options(detail=True).fields()}
+
+
+def _settings_digest(settings: dict) -> str:
+    return hashlib.sha256(json.dumps(settings, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _portable(meta: dict) -> dict:
+    # The spool can identify a pass but cannot specify a rescan target or a path in the library.
+    fields = {k: meta[k] for k in ("load_id", "batch", "request_id", *CAPTURE_FIELDS) if k in meta}
+    return {"version": 1, **fields, "intent_sha256": _settings_digest(meta)}
+
+
+def same_settings(first: object, second: object) -> bool:
+    """JSON numbers and booleans must not be interchangeable in receipts."""
+    return json.dumps(first, sort_keys=True) == json.dumps(second, sort_keys=True)
+
+
+def _bind_request(library: Path, meta: dict) -> str:
+    """The app reserves before discovery. Direct confirmed CLI passes arrive here without a reservation."""
+    request = _request_path(library, meta["request_id"])
+    pilot = meta.get("pilot_cards", 0)
+    expected = {"kind": "ff680w" if pilot else "scan", "batch": meta["batch"], "resolution": meta["dpi"],
+                "single_sided": meta["single_sided"], "pilot_cards": pilot, "loose_confirmed": True,
+                "flip": meta["turned_sides"] == ["back"], "flipped": meta["turned_sides"] == ["back"],
+                "rescan_target": meta.get("rescan_target"), "rescan_step": meta.get("rescan_step")}
+    if pilot:
+        expected.update(card_count=pilot, full_area=False)
+    if not request.exists():
+        bound = expected | {"load_id": meta["load_id"]}
+        reserve_request(library, meta["request_id"], bound)
+        return _settings_digest(bound)
+    reserved = read_object(request)
+    if "load_id" in reserved:
+        raise CaptureError("This scan was already requested. Retry its saved pages instead.")
+    # The app trims the batch and accepts a decimal resolution string on its ordinary scan path.
+    normalized = reserved.copy()
+    if isinstance(normalized.get("batch"), str):
+        normalized["batch"] = normalized["batch"].strip()
+    if (not pilot and isinstance(normalized.get("resolution"), str)
+            and normalized["resolution"].strip() == str(meta["dpi"])):
+        normalized["resolution"] = meta["dpi"]
+    # Reservations may contain only the discovery inputs. Any field already present must agree.
+    if (normalized.get("kind") != expected["kind"]
+            or "card_count" in normalized and (type(normalized["card_count"]) is not int
+                                                or normalized["card_count"] < 1)
+            or any(k in normalized and not same_settings(normalized[k], v) for k, v in expected.items())):
+        raise CaptureError("The original confirmation and saved scan settings disagree. Keep the pages for review.")
+    bound = reserved | {"load_id": meta["load_id"]}
+    atomic_json(request, bound)
+    return _settings_digest(bound)
+
+
+def start_acquisition(library: Path, folder: Path, meta: dict) -> dict:
+    """Bind one unique acquisition to a confirmed pass, under the catalogue lock and before feeding."""
+    intent = intent_path(library, meta["load_id"])
+    if intent.exists() or intent.is_symlink():
+        raise CaptureError("This acquisition already exists. Check the saved pages.")
+    if "request_id" in meta:
+        meta = meta | {"request_sha256": _bind_request(library, meta)}
+    atomic_json(intent, meta | {"received": None})
+    atomic_json(folder / ACQUISITION, _portable(meta))
+    return meta
+
+
+def record_transfer(library: Path, folder: Path, meta: dict, pages: list[Path] | None) -> None:
+    """Keep the actual page count and bytes even when a jam or a failed archive interrupts a pass."""
+    intent = intent_path(library, meta["load_id"])
+    files = {p.name: digest(p) for p in folder.iterdir() if (PAGE.fullmatch(p.name) or p.name in RECEIPTS)
+             and not p.is_symlink() and p.is_file()}
+    count, incomplete, unassigned = page_inventory(folder)
+    observed = {"files": files, "page_count": count,
+                "pages": [p.name for p in pages] if pages is not None else None}
+    # Removing a fragment later cannot turn a failed channel assignment into a valid duplex pair.
+    if incomplete or unassigned:
+        observed.update(incomplete=incomplete, unassigned=unassigned)
+    if not same_settings(read_object(intent), meta | {"received": None}):
+        raise CaptureError("The acquisition settings changed during the scan. Keep the saved pages.")
+    atomic_json(intent, meta | {"received": observed})
+
+
+def acquisition_settings(library: Path, folder: Path, *, manifest: dict | None = None) -> dict:
+    """Only a matching independent receipt in this library can restore the identity and private intent."""
+    marker = folder / ACQUISITION
+    if not marker.exists() and not marker.is_symlink():
+        return {}
+    receipt = read_object(marker)
+    key = receipt.get("load_id")
+    intent = intent_path(library, key)
+    if (type(receipt.get("version")) is not int or receipt["version"] != 1
+            or set(receipt) - {"version", "load_id", "intent_sha256", "batch", "request_id", *CAPTURE_FIELDS}
+            or not isinstance(receipt.get("intent_sha256"), str)
+            or not re.fullmatch("[a-f0-9]{64}", receipt["intent_sha256"])
+            or not isinstance(receipt.get("batch"), str) or type(receipt.get("single_sided")) is not bool
+            or receipt.get("turned_sides") not in (["front"], ["back"])
+            or type(receipt.get("dpi")) is not int or not 1 <= receipt["dpi"] <= 600
+            or ("pilot_cards" in receipt and (type(receipt["pilot_cards"]) is not int
+                                              or receipt["pilot_cards"] not in card_driver.PILOT_COUNTS
+                                              or receipt["dpi"] != 600 or receipt["single_sided"]))):
+        raise CaptureError("Unknown or invalid acquisition settings. Keep the saved pages for review.")
+    if not intent.exists() and not intent.is_symlink():
+        # A complete archive can be imported into a different library as ordinary numbered files.
+        # archive() checks the manifest and preserves only capture facts in that case.
+        if ((folder / "manifest.json").is_file() and not (library / ARCHIVES / key).exists()
+                and folder.resolve().parent != library.resolve() / "failed_scans"):
+            return {}
+        raise CaptureError("No matching acquisition receipt in this library. Keep the saved pages with their library.")
+    meta = read_object(intent)
+    if "received" not in meta:
+        raise CaptureError("Incomplete acquisition receipt. Keep the saved pages with their library.")
+    received = meta.pop("received")
+    if (meta.get("load_id") != key or not same_settings(receipt, _portable(meta))
+            or not isinstance(meta.get("spool"), str) or Path(meta["spool"]).name != meta["spool"]
+            or not re.fullmatch(re.escape(meta["batch"]) + r"-\d{8}-\d{6}-\d{6}", meta["spool"])
+            or set(meta) - {"load_id", "batch", "spool", "request_id", "request_sha256",
+                            *CAPTURE_FIELDS, *RESCAN_FIELDS}):
+        raise CaptureError("The acquisition and original scan settings disagree. Keep both copies for review.")
+    # Backup may omit an obsolete folder-name index after a rename. An existing entry must still agree.
+    index = library / FAILED_META_FILE
+    if index.exists() or index.is_symlink():
+        stored = read_object(index)
+        names = {meta["spool"]}
+        if folder.resolve().parent == library.resolve() / "failed_scans":
+            names.add(folder.name)
+        if any(name in stored and not same_settings(stored[name], meta) for name in names):
+            raise CaptureError("The saved scan settings and acquisition disagree. Keep the pages for review.")
+    if "request_id" in meta:
+        request = read_object(_request_path(library, meta["request_id"]))
+        if request.get("load_id") != key or _settings_digest(request) != meta.get("request_sha256"):
+            raise CaptureError("The original scan confirmation changed. Keep the saved pages for review.")
+        if (manifest is not None and "card_count" in request
+                and request["card_count"] * (1 if meta["single_sided"] else 2) != len(manifest["pages"])):
+            raise CaptureError("The confirmed count and saved pages disagree. Check both sides before pairing.")
+    if manifest is not None and received is not None:
+        if isinstance(received, dict) and ("incomplete" in received or "unassigned" in received):
+            raise CaptureError("The original transfer had incomplete pages or unassigned fragments. "
+                               "Keep the saved bytes and reconcile the load.")
+        if (not isinstance(received, dict) or set(received) != {"page_count", "files", "pages"}
+                or received.get("files") != manifest["files"] or type(received.get("page_count")) is not int
+                or received["pages"] is not None and received["pages"] != manifest["pages"]
+                or received.get("page_count") != len(manifest["pages"])):
+            raise CaptureError("The saved pages, count or receipts changed after acquisition. Keep both copies.")
+    elif manifest is not None:
+        # A process may die after writing pages but before the scanner call returns. A copy cannot
+        # contradict the surviving spool. Never infer driver readback or create a transfer receipt here.
+        original = library / "failed_scans" / meta["spool"]
+        if original.resolve() != library.resolve() / "failed_scans" / original.name:
+            raise CaptureError("The original spool was redirected. Keep the saved pages.")
+        if original.exists() and original.resolve() != folder.resolve():
+            _check_contents(original, set(manifest["files"]) | {".scanning"})
+            if any(not (original / n).is_file() or digest(original / n) != d for n, d in manifest["files"].items()):
+                raise CaptureError("The copy differs from the interrupted transfer. Keep both copies for review.")
+    return meta
+
+
+def page_inventory(folder: Path) -> tuple[int, int, int]:
+    """Return assigned pages, incomplete assigned pages and fragments of unknown origin.
+
+    A JPEG, TIFF and partial stream can be one side. A fragment with no reliable
+    channel label is diagnostic evidence and cannot establish another page.
+    """
+    pages, numbered, complete, partial = set(), set(), set(), set()
+    unassigned = 0
     for path in folder.iterdir():
         if not path.is_file() or path.name == ".scanning":
             continue
         name = path.name.lower().lstrip(".")
         if match := re.fullmatch(r"page_(\d+)(?:\.(?:jpe?g|tiff?|raw))?(?:\.part|\.tmp)?", name):
-            pages.add(int(match[1]))
-        elif name.startswith("page_") or (path.suffix.lower() in (*scans.SCAN_SUFFIXES, ".raw", ".part")
+            page = int(match[1])
+            pages.add(page)
+            numbered.add(page)
+            if name.endswith((".tif", ".tiff")):
+                complete.add(page)
+            if name.endswith((".part", ".tmp")):
+                partial.add(page)
+        elif name.endswith((".part", ".tmp", ".raw")):
+            unassigned += 1
+        elif name.startswith("page_") or (path.suffix.lower() in scans.SCAN_SUFFIXES
                                         and not DIAGNOSTIC.fullmatch(path.name)):
             pages.add(path.name)
-    return len(pages)
+    return len(pages), len((numbered - complete) | partial), unassigned
+
+
+def page_count(folder: Path) -> int:
+    return page_inventory(folder)[0]
 
 
 @dataclass(frozen=True)
@@ -188,6 +389,8 @@ class Load:
     record: dict
     external: bool
     replay: bool
+    library: Path
+    source_manifest: dict | None
 
     def supports_margins(self) -> bool:
         """Require original JPEGs, matching decoded pages, sensor geometry and density readback."""
@@ -217,11 +420,15 @@ class Load:
     def verify(self) -> None:
         """A review may have paused for minutes. Verify both copies again before publication."""
         archive = self.pages[0].parent
-        if read_object(archive / "manifest.json") != self.record:
+        if not same_settings(read_object(archive / "manifest.json"), self.record):
             raise CaptureError("The scanner manifest changed during review. Keep both copies.")
+        if (self.source_manifest is not None
+                and not same_settings(read_object(self.source / "manifest.json"), self.source_manifest)):
+            raise CaptureError("The source manifest changed during review. Keep both copies.")
         _verify_files(self.source, archive, self.record, strict=not self.external)
+        _verify_acquisition(self.library, self.source, self.record)
 
-    def already_added(self, library: Path, rows: list[dict]) -> bool:
+    def matching_rows(self, rows: list[dict]) -> list[dict]:
         """The same bytes can arrive from a moved saved folder. Never combine two fresh acquisitions."""
         existing = [row for row in rows if row.get("load_id") == self.key]
         if any(r.get("source_digest") and r["source_digest"] != self.record["source_digest"] for r in existing):
@@ -230,6 +437,10 @@ class Load:
             existing = [row for row in rows if row.get("source_digest") == self.record["source_digest"]]
             if len({r.get("load_id") for r in existing}) > 1:
                 raise CaptureError("These files match several acquisitions. Keep the saved pages and check the loads.")
+        return existing
+
+    def already_added(self, library: Path, rows: list[dict]) -> bool:
+        existing = self.matching_rows(rows)
         if not existing:
             return False
         if len(existing) != self.record["cards"]:
@@ -257,7 +468,11 @@ def _verify_files(folder: Path, archive: Path, record: dict, *, strict: bool) ->
             or any(Path(name).name != name or name in (".", "..") for name in files)):
         raise CaptureError("Invalid transfer manifest. Keep the original pages for review.")
     if strict:
-        _check_contents(folder, set(files) | {".scanning"})
+        allowed = set(files) | {".scanning"}
+        copied = folder / "manifest.json"
+        if copied.exists() and same_settings(read_object(copied), record):
+            allowed.add("manifest.json")
+        _check_contents(folder, allowed)
     if {p.name for p in archive.iterdir()} != set(files) | {"manifest.json"}:
         raise CaptureError("The archived scanner files changed during review. Keep both copies.")
     # Discarding a saved folder requires an independent intact archive.
@@ -275,14 +490,37 @@ def _check_contents(folder: Path, allowed: set[str]) -> None:
         raise CaptureError("Unexpected files in the saved scan. Check for incomplete or additional pages.")
 
 
-def verify_before_removal(folder: Path, library: Path, key: str) -> None:
+def _verify_acquisition(library: Path, folder: Path, record: dict) -> None:
+    settings = record.get("settings")
+    if not isinstance(settings, dict):
+        raise CaptureError("Missing scanner settings. Keep both copies for review.")
+    if ACQUISITION in record["files"]:
+        meta = acquisition_settings(library, folder, manifest=record)
+        if (meta or settings.get("load_id")) and not same_settings(meta, settings):
+            raise CaptureError("The original acquisition receipt changed. Keep both copies for review.")
+    elif "load_id" in settings:
+        raise CaptureError("Missing acquisition receipt. Keep the original pages for review.")
+    elif any(k in settings for k in RESCAN_FIELDS):
+        # Legacy rescans have no portable marker. Keep checking their original local receipt until retirement.
+        if not same_settings(read_object(intent_path(library, record["load_id"])), settings):
+            raise CaptureError("The original rescan settings changed. Keep both copies for review.")
+
+
+def verify_before_removal(folder: Path, library: Path, key: str) -> dict:
     archive = library / ARCHIVES / key
     if archive.resolve() != library.resolve() / ARCHIVES / key:
         raise CaptureError("The original archive was moved. Keep the saved scan.")
     record = read_object(archive / "manifest.json")
-    if record.get("load_id") != key:
+    settings = record.get("settings")
+    if (record.get("load_id") != key or type(record.get("version")) is not int or record["version"] != 1
+            or not isinstance(settings, dict) or not isinstance(record.get("pages"), list)
+            or type(record.get("cards")) is not int or not isinstance(record.get("source_digest"), str)
+            or record["cards"] != (len(record["pages"]) if settings.get("single_sided")
+                                    else (len(record["pages"]) + 1) // 2)):
         raise CaptureError("Unexpected scanner archive. Keep the saved scan.")
     _verify_files(folder, archive, record, strict=True)
+    _verify_acquisition(library, folder, record)
+    return record
 
 
 def original_intact(path: Path, key: str) -> bool:
@@ -318,7 +556,7 @@ def _pages(folder: Path) -> tuple[list[str], list[str]]:
     tif, jpg = {}, {}
     for path in folder.iterdir():
         name = path.name
-        if name.lower().endswith((".part", ".raw")):
+        if name.lower().endswith((".part", ".raw", ".tmp")):
             raise CaptureError("Incomplete scanner data. Keep the saved transfer for review.")
         if name.startswith("."):
             continue
@@ -430,14 +668,27 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
         return read_object(folder / name) if name in hashes else {}
 
     report, request, driver = get("report.json"), get("request.json"), get("sane.json")
-    if ("driver" in report and report["driver"] != driver) or any(
-            key in report and report[key] != value for key, value in request.items()):
+    if ("driver" in report and not same_settings(report["driver"], driver)) or any(
+            key in report and not same_settings(report[key], value) for key, value in request.items()):
         raise CaptureError("The calibration report, scanner request and driver receipt disagree. "
                            "Keep the complete original transfer together and check the pairing.")
     pilot = meta.get("pilot_cards", 0) or request.get("pilot_cards", 0) or driver.get("pilot_cards", 0)
     if pilot and (type(pilot) is not int or pilot not in card_driver.PILOT_COUNTS
-                  or any(k.get("pilot_cards", pilot) != pilot for k in (meta, request, driver))):
-        raise CaptureError(f"Expected {2 * pilot} pages. The pilot receipts disagree. Check the load.")
+                  or any(type(k.get("pilot_cards", pilot)) is not int or k.get("pilot_cards", pilot) != pilot
+                         for k in (meta, request, driver))):
+        expected = f"Expected {2 * pilot} pages. " if type(pilot) is int else ""
+        raise CaptureError(expected + "The pilot receipts disagree. Check the load.")
+    if ACQUISITION in hashes:
+        if pilot and ("pilot_cards" not in meta or not same_settings(request, pilot_request(meta))):
+            raise CaptureError("Pilot request disagrees with acquisition settings. Check count and orientation.")
+        if not pilot and ("request.json" in hashes or driver.get("backend") == "epsonds-card-v1"):
+            raise CaptureError("Unexpected pilot or calibration settings for this acquisition.")
+    if pilot and "flipped" in request:
+        if type(request["flipped"]) is not bool:
+            raise CaptureError("Invalid pilot orientation. Check the saved request.")
+        turned = ["back"] if request["flipped"] else ["front"]
+        if meta.setdefault("turned_sides", turned) != turned:
+            raise CaptureError("The pilot orientation disagrees with the saved request.")
     issues = report.get("issues", [])
     # A reversed calibration direction can still be a valid duplex page. Never
     # treat it as proof that the operator actually used the requested edge.
@@ -503,7 +754,7 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
                         raise CaptureError(f"The height in {name} differs from the saved scanner receipt.")
             except (OSError, ValueError, Image.DecompressionBombError) as error:
                 raise CaptureError(f"Cannot read scanner page {name}. Check the original transfer.") from error
-        if "page" in info and info["page"] != i + 1:
+        if "page" in info and (type(info["page"]) is not int or info["page"] != i + 1):
             raise CaptureError("The page number disagrees with the scanner receipt.")
         if "side" in info and info["side"] != ("front" if i % 2 == 0 else "back"):
             raise CaptureError("The duplex side order disagrees with the scanner receipt.")
@@ -530,26 +781,52 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
     return dpi, private, verified
 
 
-def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bool = False) -> Load:
+def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bool = False,
+            catalogue_rows: Callable[[], list[dict]] | None = None) -> Load:
     """Freeze originals before cropping or preview. A retry reuses only a byte-identical snapshot."""
     tifs, jpgs = _pages(folder)
     receipts = [name for name in RECEIPTS if (folder / name).exists() or (folder / name).is_symlink()]
     names = tifs + jpgs + receipts
-    external = not key
     if any((folder / name).is_symlink() or not (folder / name).is_file() for name in names):
         raise CaptureError("The scanner folder must contain regular files.")
-    if (folder / "manifest.json").exists() or (folder / "manifest.json").is_symlink():
+    if ACQUISITION in receipts:
+        bound = acquisition_settings(library, folder)
+        if bound:
+            if (key and bound["load_id"] != key) or (meta and not same_settings(meta, bound)):
+                raise CaptureError("This acquisition has different settings. Keep the original receipt and pages.")
+            key, meta, retry = bound["load_id"], bound, False
+    elif meta.get("load_id"):
+        raise CaptureError("Missing acquisition receipt. Check the saved pages and original scan settings.")
+    manifest = (folder / "manifest.json").exists() or (folder / "manifest.json").is_symlink()
+    external = not key or manifest
+    replay = not key or retry
+    if manifest:
         original = read_object(folder / "manifest.json")
         if (not isinstance(original.get("files"), dict) or set(original["files"]) != set(names)
                 or any(digest(folder / name) != original["files"][name] for name in names)):
             raise CaptureError("The source archive changed. Check its original manifest before importing.")
         settings = original.get("settings")
-        if (original.get("version") != 1 or original.get("pages") != tifs or not isinstance(settings, dict)
+        if (type(original.get("version")) is not int or original["version"] != 1 or original.get("pages") != tifs
+                or not isinstance(settings, dict) or type(original.get("cards")) is not int
+                or not isinstance(original.get("load_id"), str) or not re.fullmatch("[a-f0-9]{32}", original["load_id"])
                 or any(type(settings.get(k, False)) is not bool for k in ("protected", "single_sided", "photo"))
                 or settings.get("turned_sides", []) not in ([], ["front"], ["back"])
                 or original.get("cards") != (len(tifs) if settings.get("single_sided") else (len(tifs) + 1) // 2)
                 or (meta.get("single_sided") and not settings.get("single_sided"))):
             raise CaptureError("The archived page settings disagree. Check the original load and its side order.")
+        if settings.get("load_id"):
+            if (settings["load_id"] != original["load_id"] or ACQUISITION not in receipts
+                    or not same_settings(_portable(settings), read_object(folder / ACQUISITION))):
+                raise CaptureError("The acquisition receipt disagrees with the original manifest.")
+        elif ACQUISITION in receipts:
+            # Reopening a copy previously imported into another library. Its local archive has
+            # a content key and neutral capture facts only. It cannot authorize a new association.
+            receipt = read_object(folder / ACQUISITION)
+            if (set(settings) - {*CAPTURE_FIELDS, "protected", "photo"}
+                    or any(not same_settings(settings.get(k), receipt.get(k)) for k in CAPTURE_FIELDS)):
+                raise CaptureError("The archived capture settings and portable receipt disagree.")
+        if key and (original["load_id"] != key or not same_settings(settings, meta)):
+            raise CaptureError("The supplied manifest and saved acquisition disagree. Check the original load.")
         if (folder.resolve().parent == library.resolve() / ARCHIVES
                 and folder.name == original.get("load_id") and re.fullmatch("[a-f0-9]{32}", folder.name)):
             # An archive opened from this very library already has a unique acquisition ID.
@@ -557,8 +834,7 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
             key = folder.name
             meta = settings | meta
         # Preserve capture facts but never carry a target, previous library ID or authorization across libraries.
-        meta = {k: settings[k] for k in ("single_sided", "turned_sides", "dpi", "pilot_cards",
-                                         "protected", "photo") if k in settings} | meta
+        meta = {k: settings[k] for k in (*CAPTURE_FIELDS, "protected", "photo") if k in settings} | meta
     if not external:
         _check_contents(folder, set(names) | {".scanning"})
     base = library / ARCHIVES
@@ -584,6 +860,9 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
         # Reimporting the same numbered transfer from another folder is a replay.
         # Ordinary feeder loads get their own durable key, including identical test inputs.
         fingerprint = hashlib.sha256("".join(hashes[n] for n in tifs).encode()).hexdigest()
+        if manifest and (original.get("source_digest") != fingerprint or original.get("files") != hashes
+                         or not same_settings(original.get("dpi"), dpi)):
+            raise CaptureError("The source archive changed. Check the original transfer digest and DPI.")
         if not key:
             key = fingerprint[:32]
         if not re.fullmatch("[0-9a-f]{32}", key):
@@ -592,8 +871,13 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
         record = {"version": 1, "load_id": key, "files": hashes, "pages": tifs, "settings": meta, "dpi": dpi,
                   "source_digest": fingerprint,
                   "cards": len(tifs) if meta.get("single_sided") else (len(tifs) + 1) // 2}
+        _verify_acquisition(library, folder, record)
         load = Load(key, tuple(target / n for n in tifs), dpi, private, verified,
-                    folder, record, external, external or retry)
+                    folder, record, external, replay, library, original if manifest else None)
+        if replay and catalogue_rows is not None:
+            # Avoid committing a redundant archive of an ambiguous external copy. The catalogue
+            # can still change during review, so publication repeats this check under the lock.
+            load.matching_rows(catalogue_rows())
         atomic_json(temp / "manifest.json", record)
         if target.is_symlink():
             raise CaptureError("Cannot overwrite a linked scanner archive.")
@@ -606,7 +890,7 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
                     raise
             else:
                 return load
-        if (target.is_symlink() or read_object(target / "manifest.json") != record
+        if (target.is_symlink() or not same_settings(read_object(target / "manifest.json"), record)
                 or any((target / n).is_symlink() or not (target / n).is_file()
                        or digest(target / n) != hashes[n] for n in names)):
             raise CaptureError("The saved transfer changed. Keep both copies and check them before retrying.")
@@ -614,11 +898,33 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
 
 
 def publication(library: Path, transfer: Load) -> Path:
-    parent = library / ".scan_requests/loads"
-    if parent.resolve() != library.resolve() / ".scan_requests/loads":
-        raise CaptureError("Cannot save the scan receipt outside the library.")
-    parent.mkdir(parents=True, exist_ok=True)
-    return parent / f"{transfer.key}.media.json"
+    path = intent_path(library, transfer.key).with_suffix(".media.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def confirm_publication(library: Path, manifest: dict, rows: list[dict]) -> None:
+    """Under the catalogue lock, acknowledge an interrupted commit only when all its media is live."""
+    key = manifest["load_id"]
+    added = [row for row in rows if row.get("load_id") == key]
+    if (len(added) != manifest["cards"]
+            or any(row.get("source_digest") != manifest["source_digest"] for row in added)):
+        raise CaptureError("This acquisition has not been added in full. Keep the saved pages.")
+    journal = intent_path(library, key).with_suffix(".media.json")
+    if not journal.exists() and not journal.is_symlink():
+        return
+    record = read_object(journal)
+    files = record.get("files")
+    live = {r[k] for r in added for k in ("front_file", "back_file") if r.get(k)}
+    if (record.get("source_digest") != manifest["source_digest"] or not isinstance(files, dict)
+            or set(files) != live):
+        raise CaptureError("This transfer has a conflicting recovery receipt. Keep the saved pages.")
+    for relative, checksum in files.items():
+        path = library / relative
+        if (not MEDIA_PATH.fullmatch(relative)
+                or path.resolve() != library.resolve() / relative or not path.is_file() or digest(path) != checksum):
+            raise CaptureError("A committed image changed after interruption. Keep the saved pages for review.")
+    journal.unlink()
 
 
 def recover_publication(library: Path, transfer: Load, rows: list[dict]) -> None:
@@ -638,7 +944,7 @@ def recover_publication(library: Path, transfer: Load, rows: list[dict]) -> None
     removable = []
     for relative, checksum in files.items():
         path = library / relative
-        if (not re.fullmatch(r"images/([A-Za-z0-9][A-Za-z0-9_.-]*)/\1-\d{4,}_(front|back)\.jpg", relative)
+        if (not MEDIA_PATH.fullmatch(relative)
                 or path.resolve() != library.resolve() / relative or relative in live
                 or path.is_symlink() or (path.exists() and digest(path) != checksum)):
             raise CaptureError("A working image changed after interruption. Keep both copies and check the library.")
