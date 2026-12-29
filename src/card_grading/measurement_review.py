@@ -118,6 +118,28 @@ def missing_sites(row: dict) -> list[str]:
             if f"{side} {site} corner" not in seen and (side == "front" or row.get("back_corners_seen"))]
 
 
+def guided_missing(row: dict, requested: list[str]) -> list[str]:
+    """Guided acceptance needs the requested areas and, on scanner frames, all eight backed tips."""
+    seen = supported_sites(row)
+    required = list(requested)
+    if row.get(scan_backing.COLUMN):
+        required.extend(f"{side} {corner} corner" for side in ("front", "back") for corner in condition.CORNERS)
+    return list(dict.fromkeys(site for site in required if site and site not in seen))
+
+
+def backing_issue(before: dict, after: dict) -> str:
+    """A held partial inspection can add detail or lower a limit, but cannot raise one."""
+    sites = after.get(scan_backing.COLUMN)
+    disputed = after.get(scan_backing.EXTRA) or after.get(scan_backing.CONFLICT)
+    if not (sites or disputed or before.get(scan_backing.COLUMN)) or not (old := _limit(before)):
+        return ""
+    if not sites or sites in (*scan_backing.HOLDS, "unverified"):
+        return "Scanner evidence is missing or disputed. Check the original scans and measure again."
+    if (_limit(after) or 0) > old and (disputed or guided_missing(after, [])):
+        return "There is too little verified backing to raise this limit. Measure the saved scans again."
+    return ""
+
+
 def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
@@ -146,7 +168,7 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
         return review["advice"], lost
     if before and after > before and review["level"] in ("low", "unrated"):
         return "There is too little evidence to raise this limit.", lost
-    return "", []
+    return backing_issue(old, new), []
 
 
 def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
@@ -170,10 +192,7 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
     if guided:
-        seen = supported_sites(after)
-        missing = [s for s in (guided.get("rescan_sites") or "").split("|") if s and s not in seen]
-        if after.get(scan_backing.COLUMN):
-            missing = list(dict.fromkeys([*missing, *missing_sites(after)]))
+        missing = guided_missing(after, (guided.get("rescan_sites") or "").split("|"))
         if missing:
             sites = missing
             blocked = ("Check the extra rows of the original Epson JPEG before handling this card again. "
@@ -345,8 +364,16 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 group = groups.get(c["card_id"], [])
                 _check(app.library, c, group, run["id"] if action == "undo" else "", records=records)
                 # Pending proposals can predate the checks used by a new preview.
-                if action == "apply" and (issue := confidence.location_issue(c["after"])):
-                    raise ApiError(issue.advice, HTTPStatus.CONFLICT)
+                if action == "apply":
+                    if issue := confidence.location_issue(c["after"]):
+                        raise ApiError(issue.advice, HTTPStatus.CONFLICT)
+                    # The linked scan retains its original request after the guided session ends.
+                    for scan in group:
+                        if scan.get("rescan_run") == run["id"] and guided_missing(
+                                c["after"], (scan.get("rescan_sites") or "").split("|")):
+                            raise ApiError("A requested area or its backing is still missing.", HTTPStatus.CONFLICT)
+                    if reason := backing_issue(group[0], c["after"]):
+                        raise ApiError(reason, HTTPStatus.CONFLICT)
                 _assign(c, group, run["id"], action == "undo")
             update = columns, rows
         def persist(db):

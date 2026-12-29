@@ -145,12 +145,18 @@ def repeated_image(row: dict) -> bool:
 
 
 def location_issue(row: dict) -> CaptureIssue | None:
-    """A full count cannot override an explicit list that leaves out a corner."""
+    """Check distinct named tips on each face. Older measurements can lack location metadata."""
     sites = row.get("measured_sites")
-    if sites and _count(row.get("corners_seen")) == _count(row.get("back_corners_seen")) == 4:
-        if not isinstance(sites, str) or not {s + " corner" for s in scan_backing.SITES}.issubset(sites.split("|")):
-            return CaptureIssue("measure",
-                                "The corner counts and measured locations disagree. Measure both images again.")
+    if sites in (None, ""):
+        return None
+    issue = CaptureIssue("measure", "The corner counts and measured locations disagree. Measure both images again.")
+    if not isinstance(sites, str):
+        return issue
+    names = set(sites.split("|"))
+    for face, key in (("front", "corners_seen"), ("back", "back_corners_seen")):
+        count = sum(f"{face} {corner} corner" in names for corner in condition.CORNERS)
+        if (count or row.get(key) not in (None, "")) and _count(row.get(key)) != count:
+            return issue
     return None
 
 

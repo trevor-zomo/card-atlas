@@ -140,12 +140,13 @@ def test_matching_one_requested_site_does_not_establish_all_eight(library, monke
     assert (row["corners_seen"], row["back_corners_seen"], row["condition_grade"]) == ("2", "2", "6")
 
 
-def test_old_pending_result_with_conflicting_locations_can_only_be_dismissed(library):
+@pytest.mark.parametrize("front,back", [("4", "4"), ("4", "3"), ("3", "4"), ("2", "2")])
+def test_old_pending_result_with_conflicting_locations_can_only_be_dismissed(library, front, back):
     add(library, start(library, ["1"]))
     shown = join(library)
     run_id = shown["current"]["run_id"]
     run = measurement_review._load(library.library, run_id)
-    run["changes"][0]["after"]["measured_sites"] = SITE
+    run["changes"][0]["after"].update(corners_seen=front, back_corners_seen=back, measured_sites=SITE)
     catalogue.commit_review(library.library, lambda db: measurement_review._store(run, db))
     api = app.CardApp(library.library)
     try:
@@ -160,6 +161,50 @@ def test_old_pending_result_with_conflicting_locations_can_only_be_dismissed(lib
         assert measurement_review.decide(api, dict(action="dismiss", run_id=run_id, card_ids=["1"]))["dismissed"] == 1
     finally:
         api.close()
+
+
+@pytest.mark.parametrize("change", [
+    # The requested front tip is present, but a different corner lacks scanner backing.
+    dict(backing_sites="|".join(sorted(scan_backing.SITES - {"back bottom-right"})),
+         backing_review="back bottom-right"),
+    dict(backing_sites="|".join(sorted(s for s in scan_backing.SITES if "top" in s))),
+    dict(backing_sites="missing"),
+    dict(measured_sites=""),
+    # All seven named tips agree with their counts. The requested one is still missing.
+    dict(corners_seen="3", measured_sites=measured()["measured_sites"].replace(SITE + "|", "")),
+])
+def test_direct_apply_still_checks_the_guided_request_after_close(library, change):
+    add(library, start(library, ["1"]))
+    run = measurement_review._load(library.library, join(library)["current"]["run_id"])
+    run["changes"][0]["after"].update(change, condition_grade="6", scan_grade="6")
+    catalogue.commit_review(library.library, lambda db: measurement_review._store(run, db))
+    api = app.CardApp(library.library)
+    try:
+        before = app.read_catalogue(api.library)
+        shown = current(api)
+        assert not shown["current"]["ok"] and shown["current"]["missing"]
+        with pytest.raises(app.ApiError, match="missing evidence"):
+            act(api, shown, "accept")
+        assert act(api, act(api, shown, "skip"), "close") is None
+        options = dict(run_id=run["id"], card_ids=["1"])
+        with pytest.raises(app.ApiError, match="requested area") as exc:
+            measurement_review.decide(api, options | {"action": "apply"})
+        assert exc.value.status == 409
+        assert app.read_catalogue(api.library) == before
+        assert measurement_review.decide(api, options | {"action": "dismiss"})["dismissed"] == 1
+    finally:
+        api.close()
+
+
+def test_seven_named_tips_include_the_request_and_can_improve_a_partial_measurement(library, monkeypatch):
+    names = measured()["measured_sites"].replace("back bottom-right corner|", "")
+    names += "|front top border|front top-right corner (coarse)"
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(back_corners_seen="3", measured_sites=names))
+    add(library, start(library, ["1"]))
+    shown = join(library)
+    assert shown["current"]["ok"] and act(library, shown, "accept")["accepted"] == 1
+    row = app.read_catalogue(library.library)[1][0]
+    assert (row["scan_grade"], row["corners_seen"], row["back_corners_seen"]) == ("8", "4", "3")
 
 
 def test_guided_protect_missing_target_retry_and_same_limit(library, monkeypatch):

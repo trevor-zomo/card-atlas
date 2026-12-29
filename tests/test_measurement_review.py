@@ -6,7 +6,7 @@ import threading
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, catalogue, condition
+from card_grading import app, capture, catalogue, condition, scan_backing
 from card_grading import measurement_review as review
 
 TWO_SITES = "front top-left corner|back top-left corner"
@@ -229,6 +229,74 @@ def test_complete_counts_with_only_two_named_corners_do_not_replace_an_earlier_r
     with pytest.raises(app.ApiError):
         act(collection, run, ["0"])
     assert all(row["scan_grade"] == "6" for row in app.read_catalogue(collection.library)[1])
+
+
+UNBACKED = {"back bottom-left", "back bottom-right"}
+SIX_BACKED = dict(backing_sites="|".join(sorted(scan_backing.SITES - UNBACKED)),
+                  backing_review="|".join(sorted(UNBACKED)))
+
+
+@pytest.mark.parametrize("evidence", [
+    SIX_BACKED, dict(backing_sites="missing"),
+    dict(backing_sites="|".join(sorted(scan_backing.SITES)), backing_conflicts="front top-right"),
+    # A duplicate does not replace a missing name. Per-face counts must agree even when the total does.
+    dict(measured_sites=ALL_SITES.replace("back bottom-left corner", "front top-left corner")),
+    dict(corners_seen="3", measured_sites=ALL_SITES.replace("|back bottom-left corner", "")),
+])
+def test_stale_raise_rejects_the_batch_but_keeps_selective_dismiss_and_undo(collection, evidence):
+    run = review._load(collection.library, run_review(collection, scope="stale")["id"])
+    run["changes"][1]["after"].update(evidence)
+    catalogue.commit_review(collection.library, lambda db: review._store(run, db))
+    before = app.read_catalogue(collection.library)
+    with pytest.raises(app.ApiError) as exc:
+        act(collection, run, ["0", "1"])
+    assert exc.value.status == 409
+    assert app.read_catalogue(collection.library) == before
+    assert review.history(collection.library, run["id"])["pending"] == 2
+    assert act(collection, run, ["1"], "dismiss")["dismissed"] == 1
+    assert act(collection, run, ["0"])["saved"] == 1
+    assert act(collection, run, ["0"], "undo")["undone"] == 1
+
+
+@pytest.mark.parametrize("prior,grade", [("", "8"), ("6", "6"), ("6", "5")])
+def test_ordinary_review_keeps_partial_scanner_evidence_and_explicit_holds(collection, prior, grade):
+    columns, rows = app.read_catalogue(collection.library)
+    rows[0].update(condition_grade=prior, scan_grade=prior)
+    app.write_catalogue(collection.library, columns, rows)
+    run = review._load(collection.library, run_review(collection, scope="card", card_id="0")["id"])
+    run["changes"][0]["after"].update(SIX_BACKED, scan_grade=grade, condition_grade=grade)
+    catalogue.commit_review(collection.library, lambda db: review._store(run, db))
+    assert act(collection, run, ["0"])["saved"] == 1
+    saved = app.read_catalogue(collection.library)[1][0]
+    assert saved["scan_grade"] == grade and saved["own_grade"] == "7"
+    assert saved["backing_review"] == SIX_BACKED["backing_review"]
+    assert review.missing_sites(saved) == [s + " corner" for s in sorted(UNBACKED)]
+
+
+def test_old_proposal_cannot_drop_existing_scanner_evidence(collection, monkeypatch):
+    columns, rows = app.read_catalogue(collection.library)
+    rows[0].update(SIX_BACKED, corners_seen="4", back_corners_seen="4", measured_sites=ALL_SITES)
+    app.write_catalogue(collection.library, columns, rows)
+    monkeypatch.setattr(app, "measured_row", lambda *args: measured(**SIX_BACKED, condition_grade="6"))
+    run = review._load(collection.library, run_review(collection, scope="card", card_id="0")["id"])
+    assert run["pending"] == 1
+    run["changes"][0]["after"].update(backing_sites="", backing_review="")
+    catalogue.commit_review(collection.library, lambda db: review._store(run, db))
+    with pytest.raises(app.ApiError, match="Scanner evidence"):
+        act(collection, run, ["0"])
+    assert app.read_catalogue(collection.library)[1][0]["backing_review"] == SIX_BACKED["backing_review"]
+
+
+def test_old_result_with_inconsistent_names_is_still_undoable(collection):
+    run = review._load(collection.library, run_review(collection, scope="card", card_id="0")["id"])
+    change = run["changes"][0]
+    change["after"].update(back_corners_seen="3", measured_sites=TWO_SITES)
+    columns, rows = app.read_catalogue(collection.library)
+    review._assign(change, [rows[0]], run["id"])
+    app.write_catalogue(collection.library, columns, rows)
+    catalogue.commit_review(collection.library, lambda db: review._store(run, db))
+    assert act(collection, run, ["0"], "undo")["undone"] == 1
+    assert review._snapshot(app.read_catalogue(collection.library)[1][0]) == change["before"]["0"]
 
 
 def test_a_protection_change_invalidates_a_pending_measurement(collection):

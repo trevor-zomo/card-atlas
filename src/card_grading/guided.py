@@ -141,18 +141,18 @@ def _current(library, rows, session) -> dict:
     except (ApiError, KeyError, TypeError, ValueError):
         return unavailable
     state = change["state"]
-    seen = measurement_review.supported_sites(change["after"])
-    missing = [site for site in current["locations"] if site not in seen]
+    missing = measurement_review.guided_missing(change["after"], current["locations"])
     coverage = {}
     if sites := change["after"].get(scan_backing.COLUMN):
-        missing = list(dict.fromkeys([*missing, *measurement_review.missing_sites(change["after"])]))
         names = set(sites.split("|"))
         if sites == "none" or names <= scan_backing.SITES:
             review = set((change["after"].get(scan_backing.EXTRA) or "").split("|"))
             coverage = {"backed": len(names & scan_backing.SITES),
                         "jpeg_review": sorted((review & scan_backing.SITES) - names)}
-    ok = state in ("saved", "pending") and not missing
-    message = change["reason"]
+    hold = (measurement_review.backing_issue(change["before"][cid], change["after"])
+            if state in ("saved", "pending") else "")
+    ok = state in ("saved", "pending") and not missing and not hold
+    message = hold or change["reason"]
     if ok:
         message = "The requested areas are visible. " + (message or "Check the combined result.")
     elif state in ("undone", "dismissed", "superseded"):
