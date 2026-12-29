@@ -254,7 +254,7 @@ def test_a_hold_at_the_saved_scale_cannot_project_trial_ceilings_at_another_scal
     assert report["ceiling"] is report["severity"]["baseline"] is None
 
 
-def _archived_group(library, pattern, face, opposite_cut):
+def _archived_group(library, pattern, face, opposite_cut, *, repeat_exposure=0):
     """Two checked JPEG pairs with real crop, original page and receipt checksums."""
     from card_grading import scanner_evidence
 
@@ -274,6 +274,9 @@ def _archived_group(library, pattern, face, opposite_cut):
             image = scan(300, pattern if number == 2 and side == face else "")
             image.paste((180, 68, 41), (204, 176, 459, 455 if side == "back" else 575))
             image.paste((241, 208, 32), (317, 616, 590, 819))
+            if number == 2 and repeat_exposure:
+                # An independent pass has new samples on both faces, even when the print is unchanged.
+                image = image.point(lambda value: value + repeat_exposure)
             crop = library / "images" / f"{cid}-{side}.jpg"
             image.save(crop, quality=96, dpi=(300, 300), comment=image.info["comment"])
             original = archive / f"page_{page:04d}.tif"
@@ -296,15 +299,17 @@ def _archived_group(library, pattern, face, opposite_cut):
     return rows
 
 
-@pytest.mark.parametrize("pattern,side,edit", [
-    ("middle", "front", "turn"), ("tip", "back", "turn"), ("", "front", "turn"),
+_INTERRUPTIONS = [
+    ("middle", "front", "turn"), ("tip", "back", "turn"),
     ("tip", "back", "note"), ("near", "front", "note"),
     ("tip", "back", "other"), ("near", "front", "other"),
-])
-def test_linked_observations_survive_a_turn_or_a_cut_on_the_other_page(tmp_path, capsys, pattern, side, edit):
+]
+
+
+def _linked_observations(tmp_path, pattern, side, edit, *, repeat_exposure):
     from threading import RLock
 
-    from card_grading import app_settings, capture, evidence_checks
+    from card_grading import app_settings, capture
     from card_grading.app_card_ops import CardOpsMixin
 
     class Review(CardOpsMixin):
@@ -317,7 +322,7 @@ def test_linked_observations_survive_a_turn_or_a_cut_on_the_other_page(tmp_path,
             return app_settings.DEFAULT_SETTINGS
 
     api = Review()
-    rows = _archived_group(tmp_path, pattern, side, edit == "other")
+    rows = _archived_group(tmp_path, pattern, side, edit == "other", repeat_exposure=repeat_exposure)
     assert app_cards.measure_centering(tmp_path, rows, rows) == 2
     app_settings.write_catalogue(tmp_path, list(rows[0]), rows)
     first, peer = rows
@@ -325,6 +330,16 @@ def test_linked_observations_survive_a_turn_or_a_cut_on_the_other_page(tmp_path,
         api.rotate_card(peer["card_id"], side, 180)
     elif edit == "note":
         api.update_card(peer["card_id"], {"note": capture.NOTE_CUT_OFF})
+    return api, first, peer
+
+
+@pytest.mark.parametrize("pattern,side,edit", [*_INTERRUPTIONS, ("", "front", "turn")])
+def test_linked_observations_survive_a_turn_or_a_cut_on_the_other_page(tmp_path, capsys, pattern, side, edit):
+    from card_grading import app_settings, evidence_checks
+
+    api, first, peer = _linked_observations(tmp_path, pattern, side, edit, repeat_exposure=-1 if pattern else 0)
+    if pattern:
+        assert all(first[s + "_input_sha256"] != peer[s + "_input_sha256"] for s in ("front", "back"))
     for _ in range(2):
         _, current = app_settings.read_catalogue(tmp_path)
         assert all(set(row["backing_sites"].split("|")) == scan_backing.SITES for row in current)
@@ -339,6 +354,46 @@ def test_linked_observations_survive_a_turn_or_a_cut_on_the_other_page(tmp_path,
         assert api.measure_card(first["card_id"])["measurement_run"]["unchanged"] == 1
     prices.main(["--library", str(tmp_path)])
     assert (first["card_id"] in capsys.readouterr().out) == (not pattern)
+
+
+@pytest.mark.parametrize("pattern,side,edit", _INTERRUPTIONS)
+def test_same_original_with_different_partners_preserves_findings_but_holds_both_pairs(
+        tmp_path, monkeypatch, pattern, side, edit):
+    from card_grading import app_settings, evidence_checks, scanner_evidence
+
+    api, first, peer = _linked_observations(tmp_path, pattern, side, edit, repeat_exposure=0)
+    other = "front" if side == "back" else "back"
+    assert first[other + "_input_sha256"] == peer[other + "_input_sha256"]
+    assert first[side + "_input_sha256"] != peer[side + "_input_sha256"]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("An ambiguous pair reached the grader")
+
+    api.grader_state = forbidden
+    monkeypatch.setattr(grader, "grade_for_model", forbidden)
+    monkeypatch.setattr(grader, "_request_grade", forbidden)
+    _, saved = app_settings.read_catalogue(tmp_path)
+    expected = {row["card_id"]: "pair" for row in (first, peer)}
+    assert evidence_checks.holds(tmp_path, saved) == expected
+    assert evidence_checks.holds(tmp_path, saved, grading=True) == expected
+    field = "corner_tip_review" if pattern == "tip" else "edge_review"
+    for row in saved:
+        assert row[field].startswith(side + " ")
+        assert app_cards.intact_sources(tmp_path, row)
+        view = api._card_result(row, saved)
+        assert view["grade_review"]["ai_paused"] and not view["scan_grade"] and not view["grading_gain"]
+        with pytest.raises(app_settings.ApiError):
+            api.ai_grade_card(row["card_id"])
+        with pytest.raises(app_settings.ApiError):
+            api.measure_card(row["card_id"])
+    _, reopened = app_settings.read_catalogue(tmp_path)
+    assert reopened == saved
+    for row in reopened:
+        assert app_cards.intact_sources(tmp_path, row)
+        for face in ("front", "back"):
+            original = tmp_path / row[face + "_original"]
+            assert scanner_evidence.digest(original) == row[face + "_input_sha256"]
+            assert scanner_evidence.digest(tmp_path / row[face + "_file"]) == row[face + "_crop_sha256"]
 
 
 @pytest.mark.parametrize("reader", ["device", "batch"])
