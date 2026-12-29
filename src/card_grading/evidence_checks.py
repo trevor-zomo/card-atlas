@@ -324,7 +324,8 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
         row = json.loads(data)
-        if not row.get("source_digest") and not capture.keeps_uploads(row) and row.get("capture_source") == "photo":
+        if (not row.get("source_digest") and not row.get("read_media_sha256") and not capture.keeps_uploads(row)
+                and row.get("capture_source") == "photo"):
             continue
         # The published position still depends on the archive after two retakes.
         if row.get("recovery_position") and re.fullmatch("[0-9a-f]{32}", row.get("load_id") or ""):
@@ -333,6 +334,8 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
             crop = Path(row.get(side + "_file") or "")
             if crop.is_relative_to("images") and ".." not in crop.parts:
                 names.add(library / crop)
+                if row.get("read_media_sha256"):
+                    names.add(library / capture.ORIGINALS_DIR / crop.relative_to("images"))
             page = Path(row.get(side + "_original") or "")
             if scanner_evidence.recovered_page(page, row.get("load_id") or ""):
                 archives.add(library / page.parent / "recovery.json")

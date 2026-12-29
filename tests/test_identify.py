@@ -70,7 +70,7 @@ def test_what_cannot_be_read_leaves_the_card_without_a_code():
     assert row["identify_note"] == "no team could be read; no player position could be read"
 
 
-def make_library(tmp_path, cards=2, *, legacy=False):
+def make_library(tmp_path, cards=2, *, direct=False, turns=None):
     library = tmp_path / "library"
     folder = tmp_path / "scans"
     folder.mkdir()
@@ -79,9 +79,14 @@ def make_library(tmp_path, cards=2, *, legacy=False):
             # Give the two faces different artwork. An exact repeated face needs duplex repair.
             image = Image.new("RGB", (750, 1050), (145, 60, 40) if suffix else (200, 40, 40))
             image.paste((255, 255, 255), (0, 0, 60, 60))   # the top left corner of the card
+            if direct:
+                # Distinguish these sheets. Reusing the same back for two different fronts needs review.
+                image.paste((60, 120, 220), (50 * number, 165, 50 * number + 30, 195))
+            if turns and number in turns:
+                image = image.rotate(turns[number][int(bool(suffix))], expand=True)
             image.save(folder / f"box_{number:04d}{suffix}.jpg", dpi=(300, 300))
-    if legacy:  # Exercise pre-archive libraries whose JPEGs are deliberately changed after ingestion.
-        capture.import_cards(capture.pair_scans(list(folder.iterdir())), library, "box01")
+    if direct:
+        capture.import_cards(capture.pair_scans(list(folder.iterdir())), library, "box01", preserve_sides=True)
     else:
         capture.import_folder(folder, library, "box01")
     return library, folder
@@ -158,14 +163,29 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
     assert all(row["card_code"] for row in read_catalogue(library))
 
 
+@pytest.mark.parametrize("direct", [True, False])
+def test_unrecorded_turn_needs_restoration_before_read(tmp_path, monkeypatch, direct):
+    library, _ = make_library(tmp_path, cards=1, direct=direct)
+    (row,) = read_catalogue(library)
+    calls = fake_model(monkeypatch, upright_rotation=0)
+    path = library / row["front_file"]
+    original = path.read_bytes()
+    with Image.open(path) as image:
+        image.rotate(180).save(path, dpi=(300, 300))
+    changed = path.read_bytes()
+    with pytest.raises(identify.IdentifyError, match="Restore the original images"):
+        identify.identify_library(library)
+    assert not calls and not read_catalogue(library)[0]["card_code"]
+    assert path.read_bytes() == changed
+    path.write_bytes(original)
+    identify.identify_library(library, redo=True)
+    assert calls and read_catalogue(library)[0]["card_code"]
+
+
 def test_it_does_not_matter_which_way_round_a_card_was_scanned(tmp_path, monkeypatch):
-    library, _ = make_library(tmp_path, cards=3, legacy=True)
-    rows = read_catalogue(library)
     # the first card is upside down, the second lies on its side, the third is the right way up
-    for row, turns in zip(rows, [(180, 180), (90, 270), (0, 0)], strict=True):
-        for name, turn in zip((row["front_file"], row["back_file"]), turns, strict=True):
-            with Image.open(library / name) as image:
-                image.rotate(turn, expand=True).save(library / name, dpi=(300, 300))
+    library, _ = make_library(tmp_path, cards=3, direct=True, turns={1: (180, 180), 2: (90, 270)})
+    rows = read_catalogue(library)
     fake_model(monkeypatch, upright_rotation=0)
 
     def images(row):
@@ -570,10 +590,8 @@ def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_betw
 def test_a_photo_that_the_owner_turned_while_it_was_read_is_left_as_it_is(tmp_path, monkeypatch):
     from card_grading import app
 
-    library, _ = make_library(tmp_path, cards=1, legacy=True)
+    library, _ = make_library(tmp_path, cards=1, direct=True, turns={1: (180, 0)})
     (row,) = read_catalogue(library)
-    with Image.open(library / row["front_file"]) as image:
-        image.rotate(180).save(library / row["front_file"], dpi=(300, 300))   # it was scanned upside down
     fake_model(monkeypatch, upright_rotation=0)
     ask, api = identify._ask, app.CardApp(library)
 
@@ -619,14 +637,16 @@ def test_reading_again_takes_nothing_away_when_nothing_can_be_read(tmp_path, mon
 @pytest.mark.parametrize("unread", [
     ("player", "team", "card_number", "year", "brand"), ("card_number",), ("brand",), ("year", "card_number")])
 def test_reading_less_the_second_time_takes_nothing_away(tmp_path, monkeypatch, unread):
-    library, _ = make_library(tmp_path, legacy=True)
+    from card_grading import app
+
+    library, _ = make_library(tmp_path, direct=True)
     fake_model(monkeypatch)
     identify.identify_library(library)
+    # Use a recorded edit. An out-of-band JPEG replacement must stop a read.
+    app.CardApp(library).rotate_card("box01-0001", "front", 180)
     before = read_catalogue(library)
     for field in unread:
         monkeypatch.setitem(BACK, field, "")
-    with Image.open(library / before[0]["front_file"]) as image:            # (one that would be turned otherwise)
-        image.rotate(180).save(library / before[0]["front_file"], dpi=(300, 300))
     seen = photos(library)
     rows, _ = identify.identify_library(library, redo=True)
     assert read_catalogue(library) == before and photos(library) == seen
@@ -757,12 +777,9 @@ def test_a_run_can_be_stopped_and_an_image_that_cannot_be_opened_is_the_cards_pr
 
 
 def test_later_cards_of_a_load_are_only_asked_whether_they_lie_as_the_first(tmp_path, monkeypatch):
-    library, _ = make_library(tmp_path, cards=8, legacy=True)
-    rows = read_catalogue(library)
     # the sixth card lies the other way round than the rest of the load, the seventh on its side
-    for row, turn in ((rows[5], 180), (rows[6], 90)):
-        with Image.open(library / row["front_file"]) as image:
-            image.rotate(turn, expand=True).save(library / row["front_file"], dpi=(300, 300))
+    library, _ = make_library(tmp_path, cards=8, direct=True, turns={6: (180, 0), 7: (90, 0)})
+    rows = read_catalogue(library)
     questions = []
 
     def corner_is_white(image, rotation):

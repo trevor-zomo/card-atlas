@@ -33,6 +33,7 @@ from test_device_review import api as fixture_api
 
 service = fixture_api
 KEEP_ORIGINAL = capture.keep_original
+ROTATE = capture.rotate_saved
 ROUTE = "/api/identities/local/v1"
 READ = dict(ROSE, team="Reds", player_position="", read_by="Mac", identify_note="",
             evidence=dict(front="Pete Rose", back="Pete Rose", number="320", sure=True, twin=False, warning=""))
@@ -129,6 +130,70 @@ def test_one_process_one_pair_saved_once_and_priced(enabled):
     assert all(not row.get("duplicate") for row in current) and current[2]["rescan_target"] == "B"
     assert snapshot(api)[3] == before[3]
     assert post(api, body=body)[0] == 409 and not plan(api)["targets"]
+
+
+@pytest.mark.parametrize("changed", ["front", "back", "pre-turn", "missing", "extra"])
+def test_saved_mac_read_requires_the_observed_pair_on_reopen_and_price_refresh(enabled, monkeypatch, changed):
+    monkeypatch.setattr(capture, "keep_original", KEEP_ORIGINAL)
+    monkeypatch.setattr(app_card_ops, "remeasure_groups", lambda *a, **kw: None)
+    answer(monkeypatch, payload=PAIR | {"front_rotation": 180 if changed == "pre-turn" else 0})
+    assert post(enabled)[0] == 200 and not wait(enabled).problem
+    row = rows(enabled)[0]
+    assert row[reader_images.MEDIA] and reader_images.current(enabled.library, row)
+    assert row["price_ungraded"] == "2.50"
+    assert enabled.state()["totals"]["value"] == "5.00"
+    root = enabled.library
+    path = root / (row["back_file"] if changed == "back" else row["front_file"])
+    if changed in ("pre-turn", "extra"):
+        path = root / "originals" / path.name
+        path.parent.mkdir(exist_ok=True)
+    original = path.read_bytes() if path.is_file() else None
+    assert (original is None) == (changed == "extra")
+    revision = enabled.library_revision()
+    if changed == "missing":
+        path.unlink()
+    else:
+        Image.new("RGB", (180, 280), "teal").save(path)
+    assert revision != enabled.library_revision()
+    assert not reader_images.current(root, row)
+    with contextlib.closing(app.CardApp(root, "", "")) as reopened:
+        state = reopened.state()
+        item = state["cards"][0]
+        assert not item["card_code"] and item["identify_note"] == reader_images.REVIEW
+        assert item["price_unconfirmed"] and not item.get("price_ungraded")
+        assert not item["submission_eligible"] and state["totals"]["value"] == "2.50"
+        assert item["edit_version"] == activity.version(row)
+        assert reader_images.MEDIA not in item and rows(reopened)[0] == row
+        assert any(i["card_id"] == "A" for i in state["scan_repairs"])
+        with pytest.raises(app.ApiError):
+            reopened.rotate_card("A", "front", 180)
+        prices.price_library(root, redo=True)
+        assert not rows(reopened)[0].get("price_ungraded")
+        assert rows(reopened)[0][reader_images.MEDIA] == row[reader_images.MEDIA]
+    if original is None:
+        path.unlink()
+    else:
+        path.write_bytes(original)
+    assert reader_images.current(root, rows(enabled)[0])
+    prices.price_library(root, redo=True)
+    assert enabled.state()["cards"][0]["price_ungraded"] == "2.50"
+
+
+def test_intentional_turn_rebinds_mac_read_without_hiding_later_outside_changes(enabled, monkeypatch):
+    monkeypatch.setattr(capture, "keep_original", KEEP_ORIGINAL)
+    monkeypatch.setattr(capture, "rotate_saved", ROTATE)
+    monkeypatch.setattr(app_card_ops, "remeasure_groups", lambda *a, **kw: None)
+    answer(monkeypatch)
+    assert post(enabled)[0] == 200 and not wait(enabled).problem
+    previous = rows(enabled)[0][reader_images.MEDIA]
+    turned = enabled.rotate_card("A", "back", 90)
+    current = rows(enabled)[0]
+    assert current[reader_images.MEDIA] != previous and reader_images.current(enabled.library, current)
+    assert turned["price_ungraded"] == "2.50"
+    activity.undo(enabled, {"id": turned["activity_id"]})
+    restored = rows(enabled)[0]
+    assert restored[reader_images.MEDIA] == previous and reader_images.current(enabled.library, restored)
+    assert enabled.state()["cards"][0]["price_ungraded"] == "2.50"
 
 
 @pytest.mark.parametrize("flag", ["protected", "staged", "hand-price", "pending", "manual", "absent", "single",

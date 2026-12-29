@@ -524,6 +524,8 @@ def _refresh(library, row, proposal, issues):
             prices.forget_prices(row)
     row.update(dict.fromkeys(["read_front", "read_back", "read_warning", "read_number", "read_source", "read_size"],
                              ""))
+    if row.get("read_media_sha256"):
+        row["read_media_sha256"] = ""
     grader.clear_grade_from_row(row)
     row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
     row.update(measurement_revision=uuid.uuid4().hex, image_revision=uuid.uuid4().hex,

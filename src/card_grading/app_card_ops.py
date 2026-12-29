@@ -636,6 +636,8 @@ class CardOpsMixin:
                 prices.forget_prices(row)
                 # ... and reading the cards again leaves alone what you put right
                 row[identify.READ_BY_COLUMN] = identify.BY_HAND
+                if row.get(reader_images.MEDIA):
+                    row[reader_images.MEDIA] = ""
                 row["card_code"] = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
                 # the card has been looked at: what the model could not read no longer needs a look
                 row["identify_note"] = "" if row["card_code"] else "year, maker, card number or player is missing"
@@ -832,6 +834,10 @@ class CardOpsMixin:
                     rotated = True
 
                 row.update(identify.tidy(row))
+                if observed and new_code:
+                    observed.record(row)
+                elif row.get(reader_images.MEDIA) and rotated:
+                    reader_images.bind(self.library, row)
                 missing_msg = "year, maker, card number or player is missing"
                 row["identify_note"] = note if note else ("" if new_code else missing_msg)
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
@@ -889,6 +895,8 @@ class CardOpsMixin:
                 path = self.library / row[f"{side}_file"]
                 capture.rotate_saved(path, degrees)
                 scanner_evidence.record_crop(self.library, row, side)
+                if row.get(reader_images.MEDIA):
+                    reader_images.bind(self.library, row)
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
@@ -916,6 +924,8 @@ class CardOpsMixin:
                     raise ApiError(str(error)) from error
                 before = same_card(rows)
                 sides_changed(row, read_again=False)
+                if row.get(reader_images.MEDIA):
+                    reader_images.bind(self.library, row)
                 row["image_revision"] = uuid.uuid4().hex
                 row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
                 duplicates.mark_look_alikes(self.library, rows, again=True)

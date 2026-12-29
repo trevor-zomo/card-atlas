@@ -84,6 +84,7 @@ from card_grading.app_cards import (
     closer_look,
     finest_scans,
     fix_sides,
+    for_review,
     is_stale,
     is_unread,
     ladder,
@@ -418,8 +419,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         groups = load_history._groups(self.library, rows)
         settings, places = self.settings(), load_places(rows, groups=groups)
         kept = [row for row in rows if duplicates.original(row)]
+        holds = evidence_checks.holds(self.library, rows, grading=True)
+        inventory = [for_review(row, holds.get(row["card_id"], "")) for row in rows]
         try:
-            held = sets.inventory(rows, sets.load_checklist(self.library))
+            held = sets.inventory(inventory, sets.load_checklist(self.library))
         except sets.SetError:
             held = []
         try:
@@ -427,7 +430,6 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        holds = evidence_checks.holds(self.library, rows, grading=True)
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds)
         if self.mac_reader is not None:
             local_reader.annotate(self, identities, rows, settings)
@@ -459,7 +461,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "reader": self.reader_state(),
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
-            "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
+            "totals": {"cards": len(kept), "value": money(sum(worth(r) for r in inventory if duplicates.original(r)))},
             "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"], holds,
                                      photos=photo_groups(rows)),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again

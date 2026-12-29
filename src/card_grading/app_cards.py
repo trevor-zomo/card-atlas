@@ -26,6 +26,7 @@ from card_grading import (
     prices,
     print_frame,
     protection,
+    reader_images,
     rescan_print,
     scan_backing,
     scanner_evidence,
@@ -229,6 +230,12 @@ def for_review(row: dict, hold: str = "") -> dict:
         row = row | {"front_file": "", "back_file": ""}
     if not hold:
         return row
+    if (hold in ("missing", "pair") and row.get("card_code") and row.get("read_by") != identify.BY_HAND
+            and (row.get(reader_images.MEDIA) or row.get("read_source") in ("reader", "device"))):
+        # Keep the recorded identity and prices for history. A changed scan
+        # cannot supply the current inventory, price, or submission decision.
+        row = row | {"card_code": "", "identify_note": reader_images.REVIEW,
+                     "status": "needs_review", "price_unconfirmed": True}
     if hold in scan_backing.PROJECTION_HOLDS:
         return row | {hold: "yes"}
     fields = dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
@@ -260,7 +267,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
                               "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
-                              scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, duplicates.MOVED_COLUMN)}
+                              scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, reader_images.MEDIA,
+                              duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = version
     if protection.held(row) or capture.pair_flagged(row):
@@ -587,7 +595,8 @@ def _feed_orientation(front: Image.Image, back: Image.Image | None) -> int | Non
 
 def intact_sources(library: Path, row: dict) -> bool:
     """Verify the working images as well as the original pages backing those images."""
-    return (all(scan_backing.intact_reading(row, side) for side in ("front", "back"))
+    return (reader_images.current(library, row)
+            and all(scan_backing.intact_reading(row, side) for side in ("front", "back"))
             and intact_originals(library, row)
             and all(scanner_evidence.intact_crop(library, row, side) for side in ("front", "back")))
 
@@ -882,6 +891,8 @@ def sides_changed(row: dict, read_again: bool) -> None:
                               *MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS], ""))
     if read_again and (row.get("card_code") or row.get("identify_note")):
         row.update(dict.fromkeys([*identify.IDENTITY_COLUMNS, identify.ALERT_COLUMN], ""))
+        if row.get(reader_images.MEDIA):
+            row[reader_images.MEDIA] = ""
         prices.forget_prices(row)
 
 

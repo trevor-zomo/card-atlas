@@ -834,6 +834,14 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
     from card_grading import match_evidence
 
+    if (row.get("read_by") != identify.BY_HAND and row.get("card_code")
+            and (row.get("read_media_sha256") or row.get("read_source") in ("reader", "device")
+                 and (row.get("source_digest") or row.get("folder_originals")))):
+        from card_grading import app_cards
+        if not app_cards.intact_sources(library, row):
+            forget_prices(row)
+            return True
+
     # A disputed amount from a legacy catalogue might have been entered by hand.
     # Keep it off the current card and out of the totals without deleting the value during refresh.
     unattributed = not row.get("price_product") and row.get("price_binding") == "review"
