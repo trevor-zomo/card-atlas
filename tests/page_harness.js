@@ -232,6 +232,8 @@ async function discoverFixture(scanners) {
 async function verifyFeeder(html) {
   const run = script => vm.runInContext(script, page), $ = getElementById;
   const fixtureFetch = page.fetch, reads = [], imports = [], attempts = [];
+  const inspectionRequests = [];
+  let inspectionReply, inspectionDelay;
   const reply = (data, status = 200) => ({ok:status === 200, status, json:async () => data});
   const net = "epsonds:net:pretend", usb = "epsonds:libusb:001:002";
   const devices = [net, usb, "epsonds:usb:1", "epsonds:net:", "epsonds:net:bad name", "epsonds:libusb:2\n",
@@ -309,6 +311,14 @@ async function verifyFeeder(html) {
       return fixtureFetch(url, options);
     }
     if (url === "/api/session") return reply({});
+    if (url === "/api/failed_scans/inspect") {
+      assert.equal(options.redirect, "error");
+      assert.equal(options.method, "POST");
+      assert.equal(options.headers["X-Card-Library"], state.home.source.key);
+      inspectionRequests.push(JSON.parse(options.body));
+      if (inspectionDelay) await inspectionDelay;
+      return reply(inspectionReply);
+    }
     if (url === "/api/failed_scans/restore" || url === "/api/failed_scans/delete") {
       assert.equal(options.redirect, "error");
       assert.equal(options.headers["X-Card-Library"], state.home.source.key);
@@ -1083,6 +1093,62 @@ async function verifyFeeder(html) {
     body:{id:"9".repeat(32),revision:"d".repeat(64)}}]);
   run('state.set_aside_scans = []; renderFailedScans()');
   assert.ok($("retainedscans").hidden);
+  const stopped = {name:"stopped", pages:4, incomplete:1, missing:2, unassigned:1, review_load_id:"a".repeat(32)};
+  const setStopped = scan => run("state.failed_scans = [" + JSON.stringify(scan) + "]; renderFailedScans()");
+  for (const scan of [{...stopped, revision:"b".repeat(64)}, {...stopped, review_load_id:"x".repeat(32)},
+    {...stopped, review_load_id:null}, {name:"complete", pages:2, review_load_id:stopped.review_load_id}]) {
+    setStopped(scan);
+    assert.doesNotMatch(words(row(0)), /Check positions/);
+  }
+  setStopped(stopped);
+  const inspect = () => row(0).children[1].onclick();
+  const pairFiles = number => [".jpg",".tif"].map(ext => "page_000" + number + ext);
+  const missingPage = page => ({page, status:"missing", reason:"Page not received.", files:[]});
+  const valid = {name:"stopped", load_id:stopped.review_load_id, expected_positions:3, review_only:true,
+    unassigned:1, verified_positions:[1], verified_prefix:1, positions:[
+      {position:1, pages:[{page:1, status:"verified", channel:"front", files:pairFiles(1)},
+        {page:2, status:"verified", channel:"back", files:pairFiles(2)}]},
+      {position:2, pages:[{page:3, status:"blocked", reason:"Check both pages.", files:pairFiles(3)},
+        {page:4, status:"partial", reason:"Unfinished page.", files:["page_0004.part"]}]},
+      {position:3, pages:[missingPage(5), missingPage(6)]}]};
+  inspectionReply = valid;
+  const precheck = imports.length;
+  assert.match(words(row(0)), /Check positions/);
+  await expectNoPass(inspect);
+  assert.deepEqual(inspectionRequests, [{name:"stopped", load_id:stopped.review_load_id}]);
+  assert.match(words(row(0)), /1 of 3 file pairs verified.*Position 1.*Pages 1 and 2 verified.*Page 4 · Incomplete.*Page 6 · Missing/);
+  assert.match(words(row(0)), /Don’t feed them again.*Check both pages\./);
+  assert.doesNotMatch(words(row(0)), /Unfinished page\.|Page not received\./);
+  assert.doesNotMatch(words(row(0)), /Retry import|Discard|Set aside/);
+  for (const fault of [{name:"other"}, {load_id:"b".repeat(32)}, {review_only:false}, {verified_prefix:2},
+    {verified_positions:[1,2]}, {unassigned:0}, {issue:"Receipt mismatch"}, {expected_positions:10},
+    {positions:[valid.positions[0],valid.positions[0],valid.positions[2]]}]) {
+    inspectionReply = {...valid, ...fault};
+    await expectNoPass(inspect);
+    assert.doesNotMatch(words(row(0)), /file pairs verified/);
+    assert.match(words(row(0)), /file counts or receipt changed/);
+  }
+  for (const fault of [{page:2}, {channel:"back"}, {files:["page_0001.jpg"]}, {status:"partial"},
+    {status:"missing", files:[], reason:"Missing."}]) {
+    inspectionReply = JSON.parse(JSON.stringify(valid));
+    Object.assign(inspectionReply.positions[0].pages[0], fault);
+    await expectNoPass(inspect);
+    assert.doesNotMatch(words(row(0)), /file pairs verified/);
+  }
+  inspectionReply = valid;
+  let release;
+  inspectionDelay = new Promise(resolve => {release = resolve;});
+  const pending = inspect();
+  assert.match(words(row(0)), /Checking files/);
+  const sent = inspectionRequests.length;
+  await inspect();
+  assert.equal(inspectionRequests.length, sent);
+  setStopped({...stopped, review_load_id:"f".repeat(32)});
+  release();
+  await pending;
+  assert.doesNotMatch(words(row(0)), /file pairs verified/);
+  assert.equal(imports.length, precheck);
+  run("state.failed_scans = []; renderFailedScans()");
   run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"protected"}])');
   change("protected-input", true);
   const captureFetch = page.fetch;

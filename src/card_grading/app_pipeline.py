@@ -28,6 +28,7 @@ from card_grading import (
     pricedb,
     prices,
     protection,
+    recovery_inventory,
     rescan_center,
     scanner_evidence,
     scanner_guard,
@@ -70,6 +71,7 @@ from card_grading.app_settings import (
     Job,
     _app_attr,
     _check_batch,
+    list_failed_scans,
     notify,
     read_catalogue,
     write_catalogue,
@@ -788,6 +790,39 @@ class PipelineMixin:
         if revision != "" and revision != current:
             raise ApiError("The saved scan changed. Review the current pages before continuing.", HTTPStatus.CONFLICT)
         return folder, meta, current
+
+    def inspect_failed_scan(self, options: dict) -> dict:
+        """Account for an interrupted pilot on disk without reserving the feeder or importing pages."""
+        name, load_id = options.get("name"), options.get("load_id")
+        if not isinstance(name, str) or not name or not isinstance(load_id, str) or not load_id:
+            raise ApiError("Choose an interrupted load to check its saved positions.")
+
+        def check_source(expected):
+            if self.running(SCAN_LANE):
+                raise ApiError("Wait for the scan or import to finish before checking positions.", HTTPStatus.CONFLICT)
+            if (dashboard.source(self.library)["key"] != expected or options.get("library_key", expected) != expected):
+                raise ApiError("The library changed. Reopen the saved load.", HTTPStatus.CONFLICT)
+
+        def check_selection():
+            selected = list_failed_scans(self.library, name=name)
+            if not selected or selected[0].get("review_load_id") != load_id:
+                raise ApiError("The interrupted load changed. Check the saved loads again.", HTTPStatus.CONFLICT)
+
+        if not self._inspection_lock.acquire(blocking=False):
+            raise ApiError("A saved load is already being checked.", HTTPStatus.CONFLICT)
+        try:
+            source = dashboard.source(self.library)["key"]
+            check_source(source)
+            check_selection()
+            # File checks and JPEG decoding run outside the catalogue lock.
+            result = recovery_inventory.inspect_saved_pilot(self.library, name, load_id=load_id)
+            check_selection()
+            check_source(source)
+            return {"name": name, "load_id": load_id, **result}
+        except (capture.CaptureError, OSError, ValueError) as exc:
+            raise ApiError(f"Couldn’t check this saved load. {exc}", HTTPStatus.CONFLICT) from exc
+        finally:
+            self._inspection_lock.release()
 
     def retry_failed_scan(self, options: dict) -> dict:
         protected = capture_quality.protected_import(options)

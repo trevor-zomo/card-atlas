@@ -574,6 +574,17 @@ public struct ScannersResponse: Codable, Sendable, Equatable {
     }
 }
 
+private func validSavedKey(_ value: String?, length: Int) -> Bool {
+    guard let value, value.utf8.count == length else { return false }
+    return value.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+}
+
+private func validSavedName(_ name: String) -> Bool {
+    !name.isEmpty && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+        && !name.hasPrefix(".") && !name.contains("/") && !name.contains("\\")
+        && name.rangeOfCharacter(from: .controlCharacters) == nil
+}
+
 /// A retained load is separate from the import queue. Damaged receipts have only a display name.
 public struct SetAsideScan: Codable, Sendable, Equatable {
     public let name: String
@@ -598,14 +609,8 @@ public struct SetAsideScan: Codable, Sendable, Equatable {
     }
 
     public var canRestore: Bool {
-        func validHex(_ value: String?, length: Int) -> Bool {
-            guard let value, value.utf8.count == length else { return false }
-            return value.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
-        }
-        return !reviewRequired && (pages ?? 0) > 0 && validHex(id, length: 32) && validHex(revision, length: 64)
-            && !name.isEmpty && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
-            && !name.hasPrefix(".") && !name.contains("/") && !name.contains("\\")
-            && name.rangeOfCharacter(from: .controlCharacters) == nil
+        !reviewRequired && (pages ?? 0) > 0 && validSavedName(name)
+            && validSavedKey(id, length: 32) && validSavedKey(revision, length: 64)
     }
 }
 
@@ -621,6 +626,8 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     public var missing: Int?
     /// Some receipt or page assignment errors cannot be reduced to a page count.
     public var reviewRequired: Bool?
+    /// Authorizes a read-only position check for a stopped pilot. Never a file action.
+    public var reviewLoadID: String?
     /// New servers bind both file actions to this exact snapshot and retain set-aside originals.
     public var revision: String?
     public var batch: String
@@ -629,17 +636,19 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case name, pages, incomplete, unassigned, missing, batch, dpi, revision
         case reviewRequired = "review_required"
+        case reviewLoadID = "review_load_id"
     }
 
     public init(name: String, pages: Int, batch: String = "", dpi: Int? = nil,
                 incomplete: Int? = nil, unassigned: Int? = nil, missing: Int? = nil, reviewRequired: Bool? = nil,
-                revision: String? = nil) {
+                revision: String? = nil, reviewLoadID: String? = nil) {
         self.name = name
         self.pages = pages
         self.incomplete = incomplete
         self.unassigned = unassigned
         self.missing = missing
         self.reviewRequired = reviewRequired
+        self.reviewLoadID = reviewLoadID
         self.revision = revision
         self.batch = batch
         self.dpi = dpi
@@ -647,7 +656,7 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        name = c.decodeFlexibleString(.name)
+        name = c.contains(.reviewLoadID) ? (try? c.decode(String.self, forKey: .name)) ?? "" : c.decodeFlexibleString(.name)
         if let text = try? c.decode(String.self, forKey: .pages), let count = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
             pages = count
         } else {
@@ -657,6 +666,8 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
         unassigned = try c.decodeIfPresent(Int.self, forKey: .unassigned)
         missing = try c.decodeIfPresent(Int.self, forKey: .missing)
         reviewRequired = try c.decodeIfPresent(Bool.self, forKey: .reviewRequired)
+        // A malformed review identifier must never downgrade to a legacy, actionable load.
+        reviewLoadID = c.contains(.reviewLoadID) ? (try? c.decode(String.self, forKey: .reviewLoadID)) ?? "" : nil
         revision = c.contains(.revision) ? try c.decode(String.self, forKey: .revision) : nil
         batch = c.decodeFlexibleString(.batch)
         dpi = c.decodeFlexibleInt(.dpi)
@@ -664,6 +675,7 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
 
     var validInventory: Bool {
         if let missing, missing <= 0 { return false }
+        if reviewLoadID != nil && !validSavedKey(reviewLoadID, length: 32) { return false }
         if let revision, revision.utf8.count != 64 || !revision.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
             return false
         }
@@ -675,7 +687,12 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
 
     public var canProcessFiles: Bool {
         validInventory && pages > 0 && (incomplete ?? 0) == 0 && (unassigned ?? 0) == 0
-            && missing == nil && reviewRequired != true
+            && missing == nil && reviewRequired != true && reviewLoadID == nil
+    }
+
+    public var canCheckPositions: Bool {
+        validInventory && reviewLoadID != nil && revision == nil && validSavedName(name)
+            && ((incomplete ?? 0) > 0 || (unassigned ?? 0) > 0 || missing != nil || reviewRequired == true)
     }
 
     public var pageSummary: String { Self.pageSummary(for: [self]) }
@@ -721,5 +738,96 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
         }
         let reason = validInventory ? "Transfer interrupted." : "The saved load couldn’t be verified."
         return "\(reason) Keep the original files and receipt together. Check the card order against Import history. Don’t feed these cards again."
+    }
+}
+
+/// File integrity in scanner transport order. The channel names are never used as physical card sides.
+public struct SavedPilotInspection: Decodable, Sendable, Equatable, Identifiable {
+    public struct Page: Decodable, Sendable, Equatable {
+        public enum Status: String, Decodable, Sendable { case verified, partial, missing, failed, blocked }
+        public let page: Int
+        public let status: Status
+        public let reason: String?
+        let files: [String]
+        let channel: String?
+
+        fileprivate func matches(_ number: Int) -> Bool {
+            guard page == number else { return false }
+            let stem = String(format: "page_%04d", number)
+            let originals: Set = [stem + ".jpg", stem + ".tif"]
+            let parts: Set = [stem + ".part", stem + ".tif.part"]
+            let found = Set(files)
+            guard found.count == files.count, found.isSubset(of: originals.union(parts)) else { return false }
+            if status == .verified {
+                return found == originals && reason == nil && channel == (number.isMultiple(of: 2) ? "back" : "front")
+            }
+            guard channel == nil, let reason, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+            switch status {
+            case .missing: return found.isEmpty
+            case .partial: return !found.isDisjoint(with: parts)
+            case .failed: return !found.isEmpty && found.isSubset(of: originals)
+            case .blocked: return found == originals
+            case .verified: return false
+            }
+        }
+    }
+
+    public struct Position: Decodable, Sendable, Equatable {
+        public let position: Int
+        public let pages: [Page]
+        public var verified: Bool { pages.allSatisfy { $0.status == .verified } }
+    }
+
+    public let name, loadID: String
+    public var id: String { loadID }
+    public let expectedPositions, verifiedPrefix, unassigned: Int
+    public let verifiedPositions: [Int]
+    public let positions: [Position]
+    public let issue: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, positions, unassigned, issue, revision
+        case loadID = "load_id", reviewOnly = "review_only", expectedPositions = "expected_positions"
+        case verifiedPositions = "verified_positions", verifiedPrefix = "verified_prefix"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard try captureSucceeded(decoder), try c.decode(Bool.self, forKey: .reviewOnly), !c.contains(.revision) else {
+            throw APIError.decodeError("Expected a read-only file check.")
+        }
+        name = try c.decode(String.self, forKey: .name)
+        loadID = try c.decode(String.self, forKey: .loadID)
+        expectedPositions = try c.decode(Int.self, forKey: .expectedPositions)
+        verifiedPositions = try c.decode([Int].self, forKey: .verifiedPositions)
+        verifiedPrefix = try c.decode(Int.self, forKey: .verifiedPrefix)
+        unassigned = try c.decode(Int.self, forKey: .unassigned)
+        positions = try c.decode([Position].self, forKey: .positions)
+        issue = try c.decodeIfPresent(String.self, forKey: .issue)
+    }
+
+    /// Missing or corrupt channels must not shift later positions or turn half a pair into a verified pair.
+    func matches(_ scan: FailedScan) -> Bool {
+        guard scan.canCheckPositions, loadID == scan.reviewLoadID, name.utf8.elementsEqual(scan.name.utf8),
+              FeederProfile.pilotCounts.contains(expectedPositions), positions.count == expectedPositions,
+              (0...1).contains(unassigned), unassigned == (scan.unassigned ?? 0) else { return false }
+        for (index, pair) in positions.enumerated() {
+            guard pair.position == index + 1, pair.pages.count == 2,
+                  pair.pages[0].matches(2 * index + 1), pair.pages[1].matches(2 * index + 2),
+                  pair.verified || !pair.pages.contains(where: { $0.status == .verified }) else { return false }
+        }
+        if let issue, !verifiedPositions.isEmpty || issue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        let pages = positions.flatMap(\.pages)
+        let missing = pages.filter { $0.status == .missing }.count
+        let incomplete = scan.incomplete ?? 0
+        return verifiedPositions == positions.filter(\.verified).map(\.position)
+            && verifiedPrefix == positions.prefix(while: \.verified).count
+            && missing == (scan.missing ?? 0) && pages.count - missing == scan.pages
+            && pages.filter { $0.status == .partial }.count <= incomplete
+            && incomplete <= scan.pages - 2 * verifiedPositions.count
     }
 }

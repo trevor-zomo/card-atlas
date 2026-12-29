@@ -202,6 +202,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self._closed = threading.Event()
         self._watcher: threading.Thread | None = None
         self.lock = LibraryLock(library)
+        self._inspection_lock = threading.Lock()
         if (library / catalogue.CATALOGUE_DB_FILE).exists():
             with self.lock:
                 with suppress(capture.CaptureError, OSError):

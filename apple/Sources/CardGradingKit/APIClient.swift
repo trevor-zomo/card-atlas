@@ -1318,6 +1318,20 @@ public struct APIClient: Sendable {
         return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
+    func inspectSavedPilot(_ scan: FailedScan) async throws -> SavedPilotInspection {
+        guard scan.canCheckPositions, let loadID = scan.reviewLoadID else {
+            throw APIError.httpError(412, "This saved load has no pilot check available.")
+        }
+        try Task.checkCancellation()
+        let report: SavedPilotInspection = try await sendEncodable(
+            path: "/api/failed_scans/inspect", body: ["name": scan.name, "load_id": loadID], timeout: 60
+        )
+        guard report.matches(scan) else {
+            throw APIError.decodeError("The position check does not match this saved load.")
+        }
+        return report
+    }
+
     func restoreSetAsideScan(_ scan: SetAsideScan) async throws {
         guard scan.canRestore, let id = scan.id, let revision = scan.revision else {
             throw APIError.httpError(412, "Check the saved pages and receipt in Originals.")

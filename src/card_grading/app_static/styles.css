@@ -365,6 +365,12 @@ a { color: var(--accent); }
 .failrow .check { margin-top: 6px; font-size: 15px; }
 .failrow .transfer-note { margin: 6px 0 0; font-size: 15px; line-height: 1.45; }
 .failrow button { min-height: 42px; }
+.position-check { flex: 1 0 100%; min-width: 0; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+.position-check p { margin: 4px 0 10px; }
+.position-check .checked-pair { padding: 7px 0; border-top: 1px solid var(--line); }
+.position-check .unchecked-pair { padding: 9px 12px; margin-top: 5px; border-radius: 10px; background: var(--accent-soft); }
+.position-check .unchecked-pair > div { margin-top: 5px; }
+.position-check small { display: block; font-size: 14px; color: var(--muted); }
 
 #lastgrid { margin: 12px 0 0; }
 .asideload { margin-top: 14px; padding: 6px 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }

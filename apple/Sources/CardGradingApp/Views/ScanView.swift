@@ -170,6 +170,58 @@ struct FeederCheckPanel: View {
     }
 }
 
+private struct SavedPilotReportView: View {
+    let report: SavedPilotInspection
+
+    var body: some View {
+        VStack(spacing: 0) {
+            CollectionHeader(title: "FF-680W positions")
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 14) {
+                    Text(report.name).font(.heading)
+                    Text("Verified file pairs · \(report.verifiedPositions.count) of \(report.expectedPositions)")
+                        .font(.item.weight(.semibold))
+                    Text("\(report.unassigned) unassigned \(report.unassigned == 1 ? "fragment" : "fragments")")
+                        .font(.note).foregroundStyle(AppColors.muted)
+                    Text("Only the files and receipts were checked. No cards were added. Keep the cards in order and compare both sides by hand.")
+                    Text("Keep the original files and receipt together. Don’t feed these cards again.")
+                        .foregroundStyle(AppColors.warn)
+                    if let issue = report.issue {
+                        SectionCard(tone: .warn) {
+                            Text("Receipt issue").font(.item.bold())
+                            Text(FeederReview.displayAdvice(issue)).font(.note)
+                        }
+                    }
+                    ForEach(report.positions, id: \.position) { pair in
+                        SectionCard(padding: 14) {
+                            FlowLayout(spacing: 8) {
+                                Text("Position \(pair.position)").font(.heading)
+                                if pair.verified { PillBadge(text: "Verified file pair", tone: .accent) }
+                            }
+                            ForEach(pair.pages, id: \.page) { page in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Page \(page.page) · \(page.status.rawValue.capitalized)")
+                                        .font(.item.weight(.medium))
+                                        .foregroundStyle(pair.verified ? AppColors.ink : AppColors.warn)
+                                    if page.status == .failed || page.status == .blocked,
+                                       let reason = page.reason, reason != report.issue {
+                                        Text(FeederReview.displayAdvice(reason)).font(.note).foregroundStyle(AppColors.muted)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .font(.reading).frame(maxWidth: 680).frame(maxWidth: .infinity).padding(16)
+            }
+        }
+        .background(AppColors.pageBackground)
+        #if os(macOS)
+        .frame(minWidth: 460, idealWidth: 560, minHeight: 460, idealHeight: 650)
+        #endif
+    }
+}
+
 struct ScanView: View {
     @EnvironmentObject private var store: AppStore
     @Binding var selectedDetail: CardDetailContext?
@@ -186,6 +238,7 @@ struct ScanView: View {
     @State private var dropError: String?
     #endif
     @State private var confirmingDiscard: (scan: FailedScan, source: String)?
+    @State private var inspection: SavedPilotInspection?
     @State private var isMarkingAside: Bool = false
     @State private var closerLookExpanded: Bool = false
     @State private var asideExpanded = false
@@ -216,8 +269,18 @@ struct ScanView: View {
         }
         .background(AppColors.pageBackground)
         .photoChecks(reviewer)
-        .onChange(of: store.state.failedScans) { confirmingDiscard = nil }
-        .onChange(of: store.collectionSource) { confirmingDiscard = nil }
+        .onChange(of: store.state.failedScans) {
+            confirmingDiscard = nil
+            inspection = nil
+        }
+        .onChange(of: store.collectionSource) {
+            confirmingDiscard = nil
+            inspection = nil
+        }
+        .onChange(of: store.connectionStatus.isOnline) { if !store.connectionStatus.isOnline { inspection = nil } }
+        .onChange(of: store.pollDisconnected) { if store.pollDisconnected { inspection = nil } }
+        .onChange(of: store.isScanLaneBusy) { if store.isScanLaneBusy { inspection = nil } }
+        .sheet(item: $inspection) { SavedPilotReportView(report: $0) }
         .sheet(item: $collectionPage) { $0 }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
@@ -973,7 +1036,19 @@ struct ScanView: View {
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                if item.canProcessFiles {
+                if item.canCheckPositions {
+                    Button(store.inspectingScanID == item.reviewLoadID ? "Checking positions…" : "Check positions") {
+                        Task {
+                            guard let report = await store.inspectSavedPilot(item, source: source),
+                                  source == store.collectionSource, store.canInspectSavedPilot(item) else { return }
+                            inspection = report
+                        }
+                    }
+                    .buttonStyle(.tonal)
+                    .controlSize(.small)
+                    .disabled(!store.canInspectSavedPilot(item))
+                    .accessibilityLabel("Check positions for \(item.name)")
+                } else if item.canProcessFiles {
                     FlowLayout(spacing: 10) {
                         Menu("Process files…") {
                             Button("Protected · pause grading") {

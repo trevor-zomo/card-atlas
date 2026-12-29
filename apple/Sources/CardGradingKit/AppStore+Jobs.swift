@@ -792,6 +792,36 @@ extension AppStore {
         }
     }
 
+    public func canInspectSavedPilot(_ item: FailedScan) -> Bool {
+        item.canCheckPositions && inspectingScanID == nil && canTakeCardsIn && !pollDisconnected
+            && !isCheckingFeeder && !isLoadingScanners && !isUploadingCaptures
+            && state.failedScans.filter { $0.name == item.name || $0.reviewLoadID == item.reviewLoadID } == [item]
+    }
+
+    /// Check files on explicit request. Never convert a report into an import, a job or a feeder acknowledgement.
+    public func inspectSavedPilot(_ item: FailedScan, source: String) async -> SavedPilotInspection? {
+        guard source == collectionSource, canInspectSavedPilot(item), let client else { return nil }
+        let before = jobs
+        inspectingScanID = item.reviewLoadID
+        do {
+            let report = try await client.inspectSavedPilot(item)
+            guard isCurrent(client), source == collectionSource else { return nil }
+            inspectingScanID = nil
+            guard !Task.isCancelled, canInspectSavedPilot(item), jobs.sameFeeder(as: before) else {
+                showToast("The saved load or job changed. Check Saved scans and keep the original files together.")
+                return nil
+            }
+            return report
+        } catch {
+            guard isCurrent(client), source == collectionSource else { return nil }
+            inspectingScanID = nil
+            if !Task.isCancelled {
+                showToast("Couldn’t verify these positions. Keep the original files and receipt together. Check Saved scans.")
+            }
+            return nil
+        }
+    }
+
     public func canRestoreSetAsideScan(_ item: SetAsideScan) -> Bool {
         item.canRestore && canTakeCardsIn && !isCheckingFeeder && !isLoadingScanners && !isUploadingCaptures
             && !pollDisconnected && !state.failedScans.contains { $0.name == item.name }

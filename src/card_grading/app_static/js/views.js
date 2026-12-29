@@ -87,7 +87,8 @@ function savedScanCounts({pages, incomplete, unassigned, missing}) {
 // imports, without transferring a photo or folder draft to unrelated pages.
 const protectedRetries = new Set();
 const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
-  item.batch, item.dpi, item.protected === true, item.revision]);
+  item.batch, item.dpi, item.protected === true, item.revision, item.review_load_id,
+  item.incomplete, item.unassigned, item.missing, item.review_required]);
 const savedLoadAvailable = key => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
   state.failed_scans?.some(scan => savedLoadKey(scan) === key && !interruptedTransfer(scan));
 const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
@@ -114,6 +115,86 @@ async function retrySavedScan(item, key) {
     submitting = false;
     gate();
   }
+}
+let positionCheck;
+const canCheckPositions = item => interruptedTransfer(item) && item.revision === undefined &&
+  typeof item.review_load_id === "string" && /^[a-f0-9]{32}$/.test(item.review_load_id);
+
+// A pair names two scanner channels in transport order, never the card identity or artwork side.
+function matchesSavedPage(page, number) {
+  if (page?.page !== number || !Array.isArray(page.files)) return false;
+  const stem = "page_" + String(number).padStart(4, "0");
+  const files = new Set(page.files), parts = [stem + ".part", stem + ".tif.part"];
+  const originals = [stem + ".jpg", stem + ".tif"];
+  if (files.size !== page.files.length || page.files.some(path => ![...originals, ...parts].includes(path))) return false;
+  const both = files.size === 2 && originals.every(file => files.has(file));
+  if (page.status === "verified") return both && page.reason === undefined &&
+    page.channel === (number % 2 ? "front" : "back");
+  if (page.channel !== undefined || typeof page.reason !== "string" || !page.reason.trim()) return false;
+  if (page.status === "missing") return !files.size;
+  if (page.status === "partial") return parts.some(path => files.has(path));
+  if (page.status === "failed") return files.size > 0 && page.files.every(path => originals.includes(path));
+  return page.status === "blocked" && both;
+}
+function matchesPositions(report, item) {
+  if (!canCheckPositions(item) || report?.review_only !== true || report.name !== item.name ||
+      report.load_id !== item.review_load_id || !pilotCounts.includes(report.expected_positions) ||
+      !Array.isArray(report.positions) || report.positions.length !== report.expected_positions ||
+      ![0, 1].includes(report.unassigned) || report.unassigned !== (item.unassigned ?? 0)) return false;
+  const verified = [];
+  let prefix = 0, missing = 0, partial = 0;
+  for (const [index, pair] of report.positions.entries()) {
+    if (pair?.position !== index + 1 || !Array.isArray(pair.pages) || pair.pages.length !== 2 ||
+        !matchesSavedPage(pair.pages[0], index * 2 + 1) || !matchesSavedPage(pair.pages[1], index * 2 + 2)) return false;
+    const count = pair.pages.filter(page => page.status === "verified").length;
+    if (count === 1) return false;
+    if (count === 2) {
+      verified.push(pair.position);
+      if (prefix === index) prefix++;
+    }
+    missing += pair.pages.filter(page => page.status === "missing").length;
+    partial += pair.pages.filter(page => page.status === "partial").length;
+  }
+  const incomplete = item.incomplete ?? 0;
+  return (report.issue === undefined || (!verified.length && typeof report.issue === "string" && report.issue.trim())) &&
+    report.verified_prefix === prefix && JSON.stringify(verified) === JSON.stringify(report.verified_positions) &&
+    missing === (item.missing ?? 0) && 2 * report.positions.length - missing === item.pages &&
+    Number.isInteger(incomplete) && partial <= incomplete && incomplete <= item.pages - 2 * verified.length;
+}
+async function checkPositions(item, key) {
+  if (positionCheck?.pending || submitting || busy("scan") || disconnected() || feedPosting || feedReview ||
+      !state.failed_scans?.some(s => savedLoadKey(s) === key && canCheckPositions(s))) return;
+  const check = positionCheck = {key, pending:true};
+  renderFailedScans();
+  try {
+    const report = await savedLoadAction("inspect", {name:item.name, load_id:item.review_load_id});
+    if (!matchesPositions(report, item)) throw new Error("The file counts or receipt changed. Refresh the saved loads.");
+    check.report = report;
+  } catch (error) {
+    check.error = error.message || "The saved files could not be checked.";
+  } finally {
+    check.pending = false;
+    if (check === positionCheck) renderFailedScans();
+  }
+}
+function positionSummary(check) {
+  if (check.error) return h("p", {className:"transfer-note", role:"alert"}, check.error);
+  const report = check.report;
+  if (!report) return null;
+  const labels = {partial:"Incomplete", blocked:"Unverified", failed:"Check files", missing:"Missing"};
+  return h("div", {className:"position-check", role:"status"},
+    h("b", {}, report.verified_positions.length + " of " + report.expected_positions + " file pairs verified"),
+    h("p", {}, "Only the files and receipts were checked. No cards were added. Keep the cards in order and compare both sides by hand. Don’t feed them again."),
+    report.issue && h("p", {}, report.issue),
+    !!report.unassigned && h("p", {}, "One fragment has no page number. Keep it with this load."),
+    ...report.positions.map(pair => {
+      const [a,b] = pair.pages;
+      if (a.status === "verified") return h("div", {className:"checked-pair"},
+        "Position " + pair.position + " · Pages " + a.page + " and " + b.page + " verified");
+      return h("div", {className:"unchecked-pair"}, h("strong", {}, "Position " + pair.position),
+        ...pair.pages.map(page => h("div", {}, "Page " + page.page + " · " + labels[page.status],
+          ["failed", "blocked"].includes(page.status) && page.reason !== report.issue && h("small", {}, page.reason))));
+    }));
 }
 function renderFailedScans() {
   const retained = state.set_aside_scans || [];
@@ -147,12 +228,14 @@ function renderFailedScans() {
   }));
   const items = state.failed_scans || [];
   const keys = new Set(items.map(savedLoadKey));
+  if (positionCheck && (!keys.has(positionCheck.key) || busy("scan") || disconnected())) positionCheck = undefined;
   for (const key of protectedRetries) if (!keys.has(key)) protectedRetries.delete(key);
   $("failedscans").hidden = !items.length;
   $("failed-import-help").hidden = items.every(interruptedTransfer);
   $("failedcount").textContent = items.length === 1 ? "1 saved load" : `${items.length} saved loads`;
   $("failedlist").replaceChildren(...items.map(item => {
     const key = savedLoadKey(item), interrupted = interruptedTransfer(item);
+    const checked = positionCheck?.key === key && positionCheck;
     const remove = item.revision ? "Set aside" : "Discard";
     const protection = interrupted ? h("p", {className:"transfer-note"},
       h("strong", {}, item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
@@ -168,6 +251,10 @@ function renderFailedScans() {
         h("b", {}, item.name),
         h("small", {}, [savedScanCounts(item), item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" · ")),
         protection),
+      canCheckPositions(item) && h("button", {type:"button", className:"small",
+        disabled:!!positionCheck?.pending || busy("scan") || disconnected() || feedPosting || !!feedReview,
+        onclick:() => checkPositions(item, key)}, checked ? checked.pending ? "Checking files…" : "Check again" : "Check positions"),
+      checked && positionSummary(checked),
       !interrupted && h("button", { className: "small primary", onclick: () => retrySavedScan(item, key) }, "Retry import"),
       !interrupted && h("button", { className: "small danger", onclick: event => {
         if (submitting || !savedLoadAvailable(key)) return;

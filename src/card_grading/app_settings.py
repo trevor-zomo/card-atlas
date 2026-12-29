@@ -219,12 +219,14 @@ class LibraryLock:
 
 
 
-def list_failed_scans(library: Path) -> list[dict]:
+def list_failed_scans(library: Path, *, name: str | None = None) -> list[dict]:
     """Show interrupted transfers too, even when their settings are unreadable."""
     found = []
     if (library / capture.FAILED_SCANS_DIR).is_symlink():
         return []
     for path in library.glob(f"{capture.FAILED_SCANS_DIR}/*"):
+        if name is not None and path.name != name:
+            continue
         try:
             if path.is_symlink() or not path.is_dir() or not capture.is_saved_scan(path):
                 continue
@@ -245,8 +247,11 @@ def list_failed_scans(library: Path) -> list[dict]:
             continue
         if pages or unassigned or missing or review:
             default_batch = meta.get("batch") or capture.failed_batch(path.name)
+            pilot = (not revision and meta.get("pilot_cards") and isinstance(meta.get("load_id"), str)
+                     and re.fullmatch("[0-9a-f]{32}", meta["load_id"]))
             found.append((changed, {"name": path.name, "pages": pages, "batch": default_batch,
                                     **({"review_required": True} if review else {}),
+                                    **({"review_load_id": meta["load_id"]} if pilot else {}),
                                     **({"revision": revision} if revision else {}),
                                     **({"missing": missing} if missing else {}),
                                     **({"unassigned": unassigned, "incomplete": incomplete}

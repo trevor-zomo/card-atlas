@@ -155,6 +155,7 @@ public final class AppStore: ObservableObject {
 
     @Published public internal(set) var isCheckingFeeder = false
     @Published public internal(set) var restoringScanID: String?
+    @Published public internal(set) var inspectingScanID: String?
     @Published public internal(set) var feederCheckComplete = false
     @Published public internal(set) var isPreparingFolder = false
     @Published public internal(set) var isCheckingReader: Bool = false
@@ -523,6 +524,7 @@ public final class AppStore: ObservableObject {
         resetScanners()
         isCheckingFeeder = false
         restoringScanID = nil
+        inspectingScanID = nil
         feederCheckComplete = false
         isCheckingReader = false
         isCheckingGrader = false

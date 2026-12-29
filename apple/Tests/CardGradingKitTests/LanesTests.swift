@@ -1732,6 +1732,183 @@ struct LanesTests {
         }
     }
 
+    private let inspectionID = String(repeating: "abc1", count: 8)
+    private let inspectPath = "/api/failed_scans/inspect"
+    private var interruptedPilot: String {
+        #"{"name":"stopped","pages":7,"incomplete":1,"missing":1,"unassigned":1,"review_load_id":"\#(inspectionID)"}"#
+    }
+    private var inspectedPositions: String {
+        """
+        {"name":"stopped","load_id":"\(inspectionID)","review_only":true,"expected_positions":4,
+         "verified_positions":[1,4],"verified_prefix":1,"unassigned":1,"positions":[
+          {"position":1,"pages":[
+           {"page":1,"status":"verified","files":["page_0001.jpg","page_0001.tif"],"channel":"front"},
+           {"page":2,"status":"verified","files":["page_0002.jpg","page_0002.tif"],"channel":"back"}]},
+          {"position":2,"pages":[
+           {"page":3,"status":"partial","files":["page_0003.part"],"reason":"Unfinished stream."},
+           {"page":4,"status":"missing","files":[],"reason":"No numbered file."}]},
+          {"position":3,"pages":[
+           {"page":5,"status":"failed","files":["page_0005.jpg","page_0005.tif"],"reason":"File changed."},
+           {"page":6,"status":"blocked","files":["page_0006.jpg","page_0006.tif"],"reason":"Other page failed."}]},
+          {"position":4,"pages":[
+           {"page":7,"status":"verified","files":["page_0007.jpg","page_0007.tif"],"channel":"front"},
+           {"page":8,"status":"verified","files":["page_0008.jpg","page_0008.tif"],"channel":"back"}]}]}
+        """
+    }
+
+    @Test("Only a stopped pilot with a valid review ID offers a position check. It cannot be imported or removed.")
+    @MainActor func inspectSavedPilotEligibility() async throws {
+        try await withStore { store in
+            let payload = #"{"library":"/cards","failed_scans":[\#(interruptedPilot),{"name":"legacy","pages":"3"}]}"#
+            let snapshot = try JSONDecoder().decode(AppState.self, from: Data(payload.utf8))
+            store.state = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(snapshot))
+            store.connectionStatus = .online
+            try #require(store.state.failedScans.count == 2)
+            let selected = store.state.failedScans[0], legacy = store.state.failedScans[1]
+            #expect(selected.reviewLoadID == inspectionID && store.canInspectSavedPilot(selected))
+            #expect(legacy.canProcessFiles && !legacy.canCheckPositions)
+            #expect(!store.canUseSavedScan(selected))
+            await store.retryFailedScan(selected)
+            await store.retryFailedScan(selected, protectedCards: true)
+            await store.deleteFailedScan(selected)
+            let source = store.collectionSource
+            let ordinary = FailedScan(name: "ordinary", pages: 2, revision: String(repeating: "a", count: 64))
+            for unsupported in [
+                legacy, ordinary, FailedScan(name: "old", pages: 1, missing: 1),
+                FailedScan(name: "unexpected", pages: 2, reviewLoadID: inspectionID),
+                FailedScan(name: "invalid", pages: 2, missing: 1, reviewLoadID: inspectionID.uppercased()),
+                FailedScan(name: "invalid", pages: 2, missing: 1, reviewLoadID: "short"),
+                FailedScan(name: "../other", pages: 1, reviewRequired: true, reviewLoadID: inspectionID),
+                FailedScan(name: "conflict", pages: 1, missing: 1, revision: ordinary.revision, reviewLoadID: inspectionID)
+            ] {
+                store.state.failedScans = [unsupported]
+                #expect(!unsupported.canCheckPositions)
+                if unsupported.reviewLoadID != nil { #expect(!unsupported.canProcessFiles) }
+                _ = await store.inspectSavedPilot(unsupported, source: source)
+            }
+            store.state.failedScans = [selected, selected]
+            _ = await store.inspectSavedPilot(selected, source: source)
+            store.state.failedScans = [selected]
+            _ = await store.inspectSavedPilot(selected, source: "other library")
+            let active = job(10, "Import", lane: "scan", kind: "import")
+            store.jobs.scan = try JSONDecoder().decode(JobStatus.self, from: Data(active.utf8))
+            _ = await store.inspectSavedPilot(selected, source: source)
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
+    @Test("The position check preserves gaps and verifies file pairs in place without changing either queue")
+    @MainActor func inspectSavedPilotPositions() async throws {
+        try await withStore { store in
+            let scan = try JSONDecoder().decode(FailedScan.self, from: Data(interruptedPilot.utf8))
+            store.state = try retainedState([retainedRow])
+            store.state.failedScans = [scan]
+            store.connectionStatus = .online
+            store.protectedFolder = true
+            let before = store.state, source = store.collectionSource
+            try #require(store.canInspectSavedPilot(scan))
+            var posted = LaneServer.delayNext(inspectPath).makeAsyncIterator()
+            let operation = Task { await store.inspectSavedPilot(scan, source: source) }
+            let reply = try #require(await posted.next())
+            #expect(!store.canInspectSavedPilot(scan) && store.inspectingScanID == inspectionID)
+            _ = await store.inspectSavedPilot(scan, source: source)
+            reply(200, inspectedPositions)
+            let report = try #require(await operation.value)
+            #expect(report.verifiedPositions == [1, 4] && report.verifiedPrefix == 1)
+            #expect(report.unassigned == 1 && report.positions.map(\.position) == [1, 2, 3, 4])
+            let pages = report.positions.flatMap(\.pages)
+            #expect(pages.map(\.page) == Array(1...8))
+            #expect(pages.map(\.status) == [.verified, .verified, .partial, .missing, .failed, .blocked, .verified, .verified])
+            #expect(store.state == before && store.jobs.scan == nil && store.inspectingScanID == nil)
+            #expect(LaneServer.routes == ["POST \(inspectPath)"] && LaneServer.destinations(for: inspectPath) == ["A"])
+            let body = try #require(LaneServer.requests(to: inspectPath).first as? [String: String])
+            #expect(body == ["name": "stopped", "load_id": inspectionID])
+        }
+    }
+
+    @Test("Receipt issues stay visible and do not imply any verified pages")
+    @MainActor func inspectSavedPilotIssue() async throws {
+        try await withStore { store in
+            let scan = FailedScan(name: "stopped", pages: 2, reviewRequired: true, reviewLoadID: inspectionID)
+            store.state.library = "/cards"
+            store.state.failedScans = [scan]
+            store.connectionStatus = .online
+            let answer = """
+            {"name":"stopped","load_id":"\(inspectionID)","review_only":true,"expected_positions":1,
+             "verified_positions":[],"verified_prefix":0,"unassigned":0,"issue":"No scanner receipt.",
+             "positions":[{"position":1,"pages":[
+              {"page":1,"status":"blocked","files":["page_0001.jpg","page_0001.tif"],"reason":"No scanner receipt."},
+              {"page":2,"status":"blocked","files":["page_0002.jpg","page_0002.tif"],"reason":"No scanner receipt."}]}]}
+            """
+            LaneServer.handler = { _, _, _ in (200, answer) }
+            let report = try #require(await store.inspectSavedPilot(scan, source: store.collectionSource))
+            #expect(report.issue == "No scanner receipt." && report.verifiedPositions.isEmpty)
+            #expect(report.positions.allSatisfy { !$0.verified })
+            #expect(!store.canUseSavedScan(scan) && LaneServer.routes == ["POST \(inspectPath)"])
+        }
+    }
+
+    @Test("A stale, inconsistent or failed file review cannot present partial success")
+    @MainActor func inspectSavedPilotFailures() async throws {
+        try await withStore { store in
+            let scan = try JSONDecoder().decode(FailedScan.self, from: Data(interruptedPilot.utf8))
+            store.state = try retainedState([])
+            store.state.failedScans = [scan]
+            store.connectionStatus = .online
+            let source = store.collectionSource
+            var answers = [(409, #"{"error":"Changed"}"#), (URLError.networkConnectionLost.rawValue, ""), (200, "{}")]
+            let halfPair = inspectedPositions.replacingOccurrences(of: #""status":"blocked""#, with: #""status":"verified""#)
+                .replacingOccurrences(of: #""reason":"Other page failed.""#, with: #""channel":"back""#)
+            answers.append((200, halfPair))
+            for (key, changed) in [
+                ("stopped", "another"), (inspectionID, String(repeating: "d", count: 32)),
+                (#""review_only":true"#, #""review_only":false"#), (#""review_only":true"#, #""review_only":1"#),
+                (#""expected_positions":4"#, #""expected_positions":5"#), ("[1,4]", "[1,2]"),
+                (#""verified_prefix":1"#, #""verified_prefix":2"#), (#""position":2"#, #""position":1"#),
+                (#""page":4"#, #""page":3"#), ("page_0001.jpg", "page_0002.jpg"), ("front", "back"),
+                ("page_0003.part", "page_0003.jpg"), ("partial", "other"),
+                (#""unassigned":1"#, #""unassigned":0"#), (#""name":"stopped""#, #""name":"stopped","ok":false"#),
+                (#""name":"stopped""#, #""name":"stopped","issue":"Missing receipt.""#)
+            ] {
+                let altered = inspectedPositions.replacingOccurrences(of: key, with: changed)
+                try #require(altered != inspectedPositions)
+                answers.append((200, altered))
+            }
+            for (status, answer) in answers {
+                LaneServer.forget()
+                LaneServer.handler = { _, _, _ in (status, answer) }
+                let report = await store.inspectSavedPilot(scan, source: source)
+                #expect(report == nil && store.inspectingScanID == nil)
+                #expect(LaneServer.routes == ["POST \(inspectPath)"])
+            }
+            for changeSource in [false, true] {
+                store.state.failedScans = [scan]
+                try #require(store.canInspectSavedPilot(scan))
+                var posted = LaneServer.delayNext(inspectPath).makeAsyncIterator()
+                let operation = Task { await store.inspectSavedPilot(scan, source: source) }
+                let reply = try #require(await posted.next())
+                if changeSource { store.state.home = nil }
+                else { store.state.failedScans[0].reviewLoadID = String(repeating: "d", count: 32) }
+                reply(200, inspectedPositions)
+                #expect(await operation.value == nil)
+                #expect(store.inspectingScanID == nil)
+            }
+        }
+    }
+
+    @Test("Replacing only the review ID invalidates a pending feeder confirmation")
+    @MainActor func inspectSavedPilotConfirmation() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            store.state.failedScans = [try JSONDecoder().decode(FailedScan.self, from: Data(interruptedPilot.utf8))]
+            let review = try #require(store.reviewFeeder())
+            store.state.failedScans[0].reviewLoadID = String(repeating: "a", count: 32)
+            LaneServer.forget()
+            await store.startScan(confirmed: review)
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
     @Test("Losing contact with a running scan only checks status and never implies a hardware retry")
     @MainActor func feederPollDisconnected() async throws {
         try await withStore { store in
