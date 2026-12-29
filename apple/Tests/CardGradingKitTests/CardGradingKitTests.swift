@@ -249,6 +249,106 @@ struct CardGradingKitTests {
         return card
     }
 
+    private var lateralFixture: String {
+        """
+        {"half_turn":["back"],"lateral_versions":{"target":"version-A","scan":"version-B"},
+         "lateral_print":{"front":{"offset_mm":-0.83,"range_mm":[-0.91,-0.79]},
+                          "back":{"offset_mm":1.39,"range_mm":[1.32,1.42]}}}
+        """
+    }
+
+    @Test("A fresh read shows signed shifts in the displayed reference frame, without approving a link")
+    func lateralPrintRead() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!,
+                            session: URLSession(configuration: config), libraryKey: "abc")
+        let fixture = lateralFixture
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(request.httpMethod == "GET")
+            #expect(url.path == "/api/rescans/alignment" && url.query == "card_id=B&target_id=A")
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            #expect(request.value(forHTTPHeaderField: "X-Card-Library") == "abc")
+            #expect(MockURLProtocol.bodyData(of: request).isEmpty)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(fixture.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        var scan = copyCard("B")
+        scan.secondLook = "review"
+        let pair = CopyReview(scan, earlier: copyCard("A"), client: api, scanVersion: 1, earlierVersion: 1, candidates: ["A"])
+        let result = try await api.compareScans(scan: "B", original: "A")
+        let value = try #require(result.printPlacement(for: pair, current: pair, turnedFaces: ["back"]))
+        #expect(value.target == "A" && value.scan == "B")
+        #expect(value.front.estimate == "≈ −0.8 mm left" && value.front.range == "−0.9 to −0.8 mm")
+        #expect(value.back.estimate == "≈ +1.4 mm right" && value.back.range == "+1.3 to +1.4 mm")
+        #expect(result.printPlacement(for: pair, current: pair, turnedFaces: []) == nil)
+        #expect(result.printPlacement(for: pair, current: pair, turnedFaces: ["front", "back"]) == nil)
+        #expect(pair.linkIssue == nil && CopyReview.Faces().confirm(pair, physicallyVerified: true) == nil)
+    }
+
+    @Test("Both faces and versions must validate together, leaving existing alignment warnings intact")
+    func lateralPrintValidation() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        let pair = CopyReview(copyCard("B"), earlier: copyCard("A"), client: api,
+                              scanVersion: 1, earlierVersion: 1, candidates: [])
+        let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "Inf", negativeInfinity: "-Inf", nan: "NaN")
+        for (key, bad) in [
+            ("lateral_print", "other"), ("lateral_versions", "other"), ("version-A", "new"), ("version-B", "new"),
+            ("target", "other"), ("front", "other"), (#""back":{"offset_mm""#, #""back":{"other""#),
+            ("-0.83", "true"), ("-0.83", #""NaN""#), ("1.42", #""Inf""#), ("-0.91", "1e999"),
+            ("-0.91", "-0.81"), ("1.42", "1.38"), ("1.32,1.42", "1.32"), ("1.32,1.42", "1.42,1.32"),
+            ("1.32,1.42", "1.32,1.39,1.42"), (#"["back"]"#, #"["unknown"]"#), (#"["back"]"#, #"["back","back"]"#),
+            (#"["back"]"#, #"["back"],"print_conflict":["front"]"#), (#"["back"]"#, #"["back"],"unaligned":["back"]"#)
+        ] {
+            let json = lateralFixture.replacingOccurrences(of: key, with: bad)
+            let result = try decoder.decode(APIClient.ScanComparison.self, from: Data(json.utf8))
+            #expect(result.printPlacement(for: pair, current: pair, turnedFaces: result.halfTurn) == nil, "\(key) → \(bad)")
+            if bad.contains("conflict") || bad.contains("unaligned") { #expect(result.warning != nil) }
+        }
+        let legacy = try decoder.decode(APIClient.ScanComparison.self, from: Data(#"{"half_turn":["back"]}"#.utf8))
+        #expect(legacy.halfTurn == ["back"] && legacy.warning == nil)
+        #expect(legacy.printPlacement(for: pair, current: pair, turnedFaces: ["back"]) == nil)
+    }
+
+    @Test("Reversing roles needs a fresh reading, and a changed library, image or selection retires it")
+    func lateralPrintSelection() throws {
+        let url = URL(string: "http://library.test")!
+        let api = APIClient(baseURL: url, libraryKey: "abc")
+        func review(_ scan: Card, _ target: Card, client: APIClient? = nil, revision: Int = 1, choices: [String] = []) -> CopyReview {
+            CopyReview(scan, earlier: target, client: client ?? api, scanVersion: revision, earlierVersion: 1, candidates: choices)
+        }
+        let a = copyCard("A"), b = copyCard("B")
+        let pair = review(b, a), reversed = review(a, b)
+        let result = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(lateralFixture.utf8))
+        for current: CopyReview? in [
+            nil, reversed, review(b, copyCard("C")), review(b, a, revision: 2), review(b, a, choices: ["C"]),
+            review(b, a, client: APIClient(baseURL: url, libraryKey: "other"))
+        ] {
+            #expect(result.printPlacement(for: pair, current: current, turnedFaces: ["back"]) == nil)
+        }
+        #expect(result.printPlacement(for: reversed, current: reversed, turnedFaces: ["back"]) == nil)
+        let fresh = lateralFixture.replacingOccurrences(of: #""target":"version-A","scan":"version-B""#,
+                                                       with: #""target":"version-B","scan":"version-A""#)
+            .replacingOccurrences(of: "-0.83", with: "-0.01").replacingOccurrences(of: "-0.91,-0.79", with: "-0.02,0.01")
+        let rotated = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(fresh.utf8))
+        let value = try #require(rotated.printPlacement(for: reversed, current: reversed, turnedFaces: ["back"]))
+        #expect(value.target == "B" && value.scan == "A")
+        #expect(value.front.estimate == "≈ 0.0 mm" && value.front.range == nil)
+        #expect(value.back.estimate == "≈ +1.4 mm right")
+        for change: (inout Card) -> Void in [
+            { $0.editVersion = nil }, { $0.backFile = "" }, { $0.frontFile = a.frontFile }, { $0.cardCode = "other" },
+            { $0.positionConflict = true }, { $0.rescanBlocked = "Blocked" }, { $0.protection = "manual" },
+            { $0.secondLook = "review" }, { $0.duplicate = "rescan"; $0.sameAs = "C" }
+        ] {
+            var scan = b
+            change(&scan)
+            let invalid = review(scan, a)
+            #expect(result.printPlacement(for: invalid, current: invalid, turnedFaces: ["back"]) == nil)
+        }
+    }
+
     @Test("Only four distinct, currently displayed faces and explicit physical verification permit a link")
     func copyReviewEvidence() throws {
         let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")

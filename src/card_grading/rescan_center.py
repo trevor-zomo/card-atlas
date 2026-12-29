@@ -24,6 +24,7 @@ from card_grading import (
     grader,
     identify,
     identity_drafts,
+    lateral_print,
     match_evidence,
     measurement_review,
     miscut,
@@ -46,11 +47,22 @@ def alignment(app, card_id: str, target_id: str) -> dict:
     """Display hint for the opposite-edge feeder pass. Each face can arrive a different way up."""
     ids = [_safe_card_id(value) for value in (target_id, card_id)]
     with app.lock:
-        _, rows = read_catalogue(app.library)
+        library = app.library
+        _, rows = read_catalogue(library)
         pair = {row["card_id"]: row for row in rows if row["card_id"] in ids}
-    if len(pair) != 2:
-        raise ApiError("Choose two available scans to compare.", HTTPStatus.NOT_FOUND)
-    return _compare_sources(app.library, pair[ids[0]], pair[ids[1]])
+        if len(pair) != 2:
+            raise ApiError("Choose two available scans to compare.", HTTPStatus.NOT_FOUND)
+        target, scan = pair[ids[0]], pair[ids[1]]
+        before = lateral_print.snapshot(library, rows, target, scan)
+    result = _compare_sources(library, target, scan)
+    # Keep this optional inspection out of group checks, pairing and measurement.
+    if before and not result.get("unaligned") and not result.get("print_conflict"):
+        if hint := lateral_print.opened(library, rows, target, scan, result["half_turn"]):
+            with app.lock:
+                if library == app.library and before == lateral_print.snapshot(library, rows, target, scan):
+                    result["lateral_print"] = hint
+                    result["lateral_versions"] = {"target": activity.version(target), "scan": activity.version(scan)}
+    return result
 
 
 @lru_cache(maxsize=8192)

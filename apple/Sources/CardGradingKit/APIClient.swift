@@ -193,7 +193,7 @@ public struct APIClient: Sendable {
         let url = try makeURL(path: path, query: query)
         var req = URLRequest(url: url)
         req.httpMethod = method
-        if path == "/api/ping" || path == "/api/scanners/v1" {
+        if path == "/api/ping" || path == "/api/scanners/v1" || path == "/api/rescans/alignment" {
             req.cachePolicy = .reloadIgnoringLocalCacheData
             req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         }
@@ -968,7 +968,85 @@ public struct APIClient: Sendable {
         public let halfTurn: Set<String>
         public let printConflict: Set<String>?
         public let unaligned: Set<String>?
-        enum CodingKeys: String, CodingKey { case halfTurn = "half_turn", printConflict = "print_conflict", unaligned }
+
+        // Both measurements are optional as a unit. A bad hint must not obscure a real alignment warning.
+        private struct Reading: Decodable, Sendable {
+            let offset: Double
+            let range: [Double]
+            enum CodingKeys: String, CodingKey { case offset = "offset_mm", range = "range_mm" }
+
+            var display: PrintPlacement.Shift? {
+                guard range.count == 2, range[0] <= offset, offset <= range[1],
+                      let value = Int(exactly: (offset * 10).rounded()),
+                      let low = Int(exactly: (range[0] * 10).rounded()),
+                      let high = Int(exactly: (range[1] * 10).rounded()) else { return nil }
+                func signed(_ n: Int) -> String {
+                    let sign = n < 0 ? "−" : n > 0 ? "+" : ""
+                    return "\(sign)\(n.magnitude / 10).\(n.magnitude % 10)"
+                }
+                let direction = value < 0 ? " left" : value > 0 ? " right" : ""
+                return .init(estimate: "≈ \(signed(value)) mm\(direction)",
+                             range: low == high ? nil : "\(signed(low)) to \(signed(high)) mm")
+            }
+        }
+
+        private let readings: [String: Reading]?
+        private let versions: [String: String]?
+        enum CodingKeys: String, CodingKey {
+            case halfTurn = "half_turn", printConflict = "print_conflict", unaligned
+            case readings = "lateral_print", versions = "lateral_versions"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let turns = try c.decode([String].self, forKey: .halfTurn)
+            halfTurn = Set(turns)
+            printConflict = try c.decodeIfPresent(Set<String>.self, forKey: .printConflict)
+            unaligned = try c.decodeIfPresent(Set<String>.self, forKey: .unaligned)
+            guard turns.count == halfTurn.count, halfTurn.isSubset(of: ["front", "back"]),
+                  !c.contains(.printConflict) || printConflict?.isEmpty == true,
+                  !c.contains(.unaligned) || unaligned?.isEmpty == true else {
+                readings = nil
+                versions = nil
+                return
+            }
+            readings = try? c.decode([String: Reading].self, forKey: .readings)
+            versions = try? c.decode([String: String].self, forKey: .versions)
+        }
+
+        public struct PrintPlacement: Equatable, Sendable {
+            public struct Shift: Equatable, Sendable {
+                public let estimate: String
+                public let range: String?
+            }
+
+            public let target, scan: String
+            public let front, back: Shift
+        }
+
+        /// The server signs each face in the displayed target's orientation. Never reuse it for a reversed pair.
+        public func printPlacement(for checked: CopyReview, current: CopyReview?,
+                                   turnedFaces: Set<String>) -> PrintPlacement? {
+            let a = checked.earlier, b = checked.scan
+            guard checked == current, turnedFaces == halfTurn, !checked.libraryKey.isEmpty,
+                  let versions, versions.count == 2, let readings, readings.count == 2,
+                  let target = versions["target"], !target.isEmpty, target == a.editVersion,
+                  let scan = versions["scan"], !scan.isEmpty, scan == b.editVersion,
+                  !a.id.isEmpty, !b.id.isEmpty, a.id != b.id, !CardLogic.isRescan(a),
+                  !b.pendingMatch || checked.candidates.contains(a.id),
+                  b.duplicate != "rescan" || b.sameAs == a.id,
+                  !a.cardCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, a.cardCode == b.cardCode,
+                  let front = readings["front"]?.display, let back = readings["back"]?.display else { return nil }
+            for card in [a, b] {
+                guard card.status == "ok", !card.hasPositionConflict, !card.isProtected,
+                      card.gradeReview?.action != "verify", (card.rescanBlocked ?? "").isEmpty else { return nil }
+            }
+            let paths = Set([a.frontFile, a.backFile, b.frontFile, b.backFile].map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            })
+            guard paths.count == 4, !paths.contains("") else { return nil }
+            return PrintPlacement(target: a.id, scan: b.id, front: front, back: back)
+        }
 
         public var warning: String? {
             let order = ["front", "back"]

@@ -19,6 +19,7 @@ struct RescanPairView: View {
     @State private var manuallyTurned = Set<String>()
     @State private var printWarning: String?
     @State private var checked: CopyReview?
+    @State private var alignment: APIClient.ScanComparison?
 
     private var linked: Bool { scan.duplicate == "rescan" }
     private var side: String { back ? "back" : "front" }
@@ -84,6 +85,10 @@ struct RescanPairView: View {
                 face(original, label: compareCopies ? original?.copyLabel ?? "Copy" : "Original")
                 face(scan, label: compareCopies ? scan.copyLabel : "New scan")
             }
+            if linked || compareCopies || eligible, let checked,
+               let placement = alignment?.printPlacement(for: checked, current: pair, turnedFaces: turnedFaces) {
+                printPanel(placement)
+            }
             if let printWarning { NoticeBanner(text: printWarning, tone: .warn) }
             if let errorMessage { NoticeBanner(text: errorMessage, tone: .alert) }
             if !linked && !compareCopies {
@@ -110,18 +115,21 @@ struct RescanPairView: View {
         }
         .task(id: pair) {
             checked = nil
+            alignment = nil
             turnedFaces.removeAll()
             manuallyTurned.removeAll()
             printWarning = nil
             errorMessage = nil
-            guard let original, let client = store.client, store.connectionStatus.isOnline else { return }
+            guard let original, let pair, let client = store.client, store.connectionStatus.isOnline else { return }
             let comparison = try? await client.compareScans(scan: scan.cardId, original: original.cardId)
-            guard !Task.isCancelled, store.isCurrent(client) else { return }
+            guard !Task.isCancelled, store.isCurrent(client),
+                  store.copyReview(scan, earlier: original) == pair else { return }
             guard let comparison else {
                 if scan.pendingMatch { printWarning = "Couldn’t compare these scans. Refresh to check them again." }
                 return
             }
             checked = pair
+            alignment = comparison
             printWarning = comparison.warning
             turnedFaces.formUnion(comparison.halfTurn.subtracting(manuallyTurned))
         }
@@ -130,6 +138,31 @@ struct RescanPairView: View {
                                version: store.imageVersions[card.cardId] ?? 0, geometry: nil, initialShowOverlay: false,
                                rotation: card.cardId == scan.cardId && turnedFaces.contains(side) ? 180 : 0)
         }
+    }
+
+    private func printPanel(_ placement: APIClient.ScanComparison.PrintPlacement) -> some View {
+        SectionCard(padding: 14, spacing: 8) {
+            Text("Aligned print shift").font(.heading)
+            Text("Scan \(placement.scan) relative to reference \(placement.target)")
+                .font(.note).foregroundStyle(AppColors.muted).textSelection(.enabled)
+            shiftRow("Front", placement.front)
+            shiftRow("Back", placement.back)
+            if placement.front.range != nil || placement.back.range != nil {
+                Text("Ranges show the middle 80% of shifts across measured areas of the artwork.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
+            Text("Print placement alone can’t identify a physical copy.")
+                .font(.note).foregroundStyle(AppColors.muted)
+        }
+    }
+
+    private func shiftRow(_ face: String, _ shift: APIClient.ScanComparison.PrintPlacement.Shift) -> some View {
+        FlowLayout(spacing: 8) {
+            Text("\(face) · \(shift.estimate)").font(.reading.weight(.medium))
+            if let range = shift.range {
+                Text("Range \(range)").font(.note).foregroundStyle(AppColors.muted)
+            }
+        }.monospacedDigit()
     }
 
     private func face(_ card: Card?, label: String) -> some View {
