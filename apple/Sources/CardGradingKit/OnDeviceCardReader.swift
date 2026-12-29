@@ -701,6 +701,19 @@ public enum OnDeviceCardReader {
             reading.evidence?.warning = reading.identifyNote
             reading.evidence?.sure = false
         }
+        // Older designs can reappear. Only a later year beside the complete
+        // set name on the front challenges an independently dated publisher.
+        let trustedNumber = reading.confidence == .sure && reading.isIdentifiable && !reading.disputesPair
+            && reading.evidence?.number == reading.cardNumber && reading.evidence?.warning.isEmpty == true
+        if trustedNumber, let issue = Int(reading.year),
+           dates == [issue], publishers == [GuideMatcher.publisher(reading.brand)] {
+            let product = reading.brand.uppercased()
+            for line in front.lines {
+                guard let year = GuideMatcher.years(in: line.text).first, year > issue else { continue }
+                let label = line.text.uppercased().split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                if label == "\(year) \(product)" || label == "\(product) \(year)" { dates.insert(year) }
+            }
+        }
         if reading.isIdentifiable, !dates.isEmpty,
            dates.count > 1 || !dates.contains(where: { String($0) == reading.year }) {
             reading.year = ""
@@ -713,7 +726,10 @@ public enum OnDeviceCardReader {
         }
         if let matcher, reading.confidence == .sure, reading.isIdentifiable, !reading.disputesPair,
            !front.lines.isEmpty, !back.lines.isEmpty {
-            if matcher.conflictingClubs(front: front.lines, header: backHeader(back.lines)) {
+            let header = backHeader(back.lines)
+            let left = trustedNumber ? positionCaptions(front.lines) : []
+            let right = trustedNumber ? positionCaptions(header) : []
+            if matcher.conflictingClubs(front: front.lines, header: header, frontCaptions: left, backCaptions: right) {
                 reading.team = ""
                 reading.identifyNote = "The clubs on the two faces disagree. Check the scan pair."
                 reading.confidence = .unreadable
@@ -721,17 +737,26 @@ public enum OnDeviceCardReader {
                 reading.evidence?.sure = false
             } else {
                 checkSport(&reading, front: front, back: back)
+                if reading.confidence == .sure, let top = reading.suggestions.first,
+                   matcher.conflictingPlayer(left + right, with: top) {
+                    reading = reviewPair(reading)
+                    reading.identifyNote = "Another player appears beside a position. Check both faces."
+                    reading.evidence?.warning = reading.identifyNote
+                }
             }
         }
         return reading
     }
 
     private static func checkSport(_ reading: inout DeviceCardReading, front: SideOCRResult, back: SideOCRResult) {
-        guard reading.confidence == .sure,
-              GuideMatcher.conflictingSport(positions: positions(front: front, back: back), brand: reading.brand)
-        else { return }
+        guard reading.confidence == .sure else { return }
+        if GuideMatcher.conflictingSport(positions: positions(front: front, back: back), brand: reading.brand) {
+            reading.identifyNote = "The printed position does not match the sport. Check the set and both faces."
+        } else if reading.evidence?.number == reading.cardNumber, reading.evidence?.warning.isEmpty == true,
+                  GuideMatcher.conflictingSport(positions: [], brand: reading.brand, front: front.lines) {
+            reading.identifyNote = "The sport on the front disagrees with the set. Check both faces."
+        } else { return }
         reading.brand = ""
-        reading.identifyNote = "The printed position does not match the sport. Check the set and both faces."
         reading.confidence = .unreadable
         reading.evidence?.warning = reading.identifyNote
         reading.evidence?.sure = false
@@ -1150,6 +1175,21 @@ public enum OnDeviceCardReader {
             }
         }
         return ""
+    }
+
+    /// A player or club printed beside an explicit position can be a separate
+    /// heading. Keep the entire other field, never a name from inside a story.
+    private static func positionCaptions(_ lines: [ReadLine]) -> [ReadLine] {
+        lines.compactMap { line in
+            let fields = line.text.uppercased().components(separatedBy: CharacterSet(charactersIn: "•·|–—"))
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard fields.count == 2, !line.text.contains(where: \.isNumber),
+                  let role = fields.firstIndex(where: { field in positionLabels.contains { $0.token == field } })
+            else { return nil }
+            var caption = line
+            caption.text = fields[1 - role]
+            return caption
+        }
     }
 
     /// Restrict position evidence to captions. A school sport or a player's

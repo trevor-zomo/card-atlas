@@ -444,6 +444,69 @@ struct OnDeviceCardReaderTests {
         #expect(read("© 1974 League logos").isIdentifiable)
     }
 
+    @Test("A trusted number cannot resolve conflicting player, club, set or sport captions")
+    func conflictingPrintedCaptions() throws {
+        let guide = GuideMatcher(guide: OfflineGuide(version: "captions", sets: [
+            GuideSet(year: "1989", brand: "UPPER DECK", cards: [
+                GuideCard(number: "216", player: "FRANK MORGAN"), GuideCard(number: "407", player: "LAURA HAYES"),
+                GuideCard(number: "512", player: "NEW YORK YANKEES"), GuideCard(number: "513", player: "ATLANTA BRAVES")
+            ]),
+            GuideSet(year: "1994", brand: "UPPER DECK", cards: [GuideCard(number: "218", player: "FRANK MORGAN")]),
+            GuideSet(year: "1988", brand: "TOPPS", cards: [GuideCard(number: "616", player: "JOE WAYNE")])
+        ]))
+        func read(_ face: String = "", _ heading: String = "", team: String = "YANKEES",
+                  club: String = "YANKEES", body: String = "") -> DeviceCardReading {
+            let front = SideOCRResult(lines: [ReadLine(team), ReadLine(face), ReadLine("FRANK MORGAN"),
+                                              ReadLine("SHORTSTOP")], rotationDegreesCW: 90)
+            let back = SideOCRResult(lines: [
+                ReadLine("#216", x: 0.88, y: 0.04, width: 0.08, height: 0.05),
+                ReadLine("FRANK MORGAN", x: 0.06, y: 0.07, width: 0.45, height: 0.04),
+                ReadLine(club, x: 0.07, y: 0.12, width: 0.3, height: 0.04),
+                ReadLine(heading, x: 0.1, y: 0.21, width: 0.65, height: 0.04),
+                ReadLine(body, x: 0.1, y: 0.73, width: 0.65, height: 0.04),
+                ReadLine("© 1989 UPPER DECK", x: 0.12, y: 0.94, width: 0.63, height: 0.03)
+            ], rotationDegreesCW: 270)
+            let reading = OnDeviceCardReader.interpret(front: front, back: back, matcher: guide)
+            return OnDeviceCardReader.checkRivalNumber(reading, back: back, matcher: guide, confirm: { _ in },
+                                                      native: { _ in ["216"] }) { _ in ["216"] }
+        }
+        let conflicts = [
+            ("year", read("1994 UPPER DECK")), ("year", read("Upper  Deck 1994")),
+            ("player", read("LAURA HAYES · SHORTSTOP")), ("player", read("", "JOE WAYNE | FIRST BASEMAN")),
+            ("player", read("", "SHORTSTOP • JOE WAYNE")),
+            ("clubs", read(team: "BRAVES • SHORTSTOP")), ("clubs", read(club: "SHORTSTOP | ATLANTA BRAVES")),
+            ("sport", read("PRO HOCKEY")), ("sport", read("UPPER DECK FOOTBALL"))
+        ]
+        for (field, result) in conflicts {
+            #expect(!result.isIdentifiable && result.confidence == .unreadable && result.evidence?.sure == false,
+                    "\(field)")
+            #expect(result.identifyNote.contains(field) && result.identifyNote == result.evidence?.warning, "\(field)")
+            #expect(result.cardNumber == "216" && result.evidence?.number == "216")
+            #expect(result.suggestions.first?.card.number == "216")
+            #expect(result.frontRotationCW == 90 && result.backRotationCW == 270)
+            #if os(macOS)
+            #expect(try APIClient.localPairReading(result, identicalFaces: false).decision == "review")
+            #endif
+        }
+        let controls = [
+            read("1989 UPPER DECK"), read("1983 UPPER DECK"), read("1994"), read("1994 UPPER DECK ALL STARS"),
+            read("FRANK MORGAN • SHORTSTOP"), read("", "FRANK MORGAN #218"), read("NEW YORK • SHORTSTOP"),
+            read("SCOUTING REPORT • SHORTSTOP"), read("", "FACING JOE WAYNE • SHORTSTOP"),
+            read(team: "YANKEES / BRAVES"), read(team: "NEW YORK YANKEES • SHORTSTOP"),
+            read("BRAVES • SHORTSTOP", team: "YANKEES / BRAVES"), read("", "BRAVES • SHORTSTOP", club: "YANKEES / BRAVES"),
+            read("PRO BASEBALL", team: "PRO HOCKEY"),
+            read(body: "JOE WAYNE • FIRST BASEMAN"), read(body: "ATLANTA BRAVES | SHORTSTOP"),
+            read("PRO BASEBALL"), read("HOCKEY"), read("HIS DAD PLAYED PRO HOCKEY"), read("PRO BASEBALL / PRO HOCKEY")
+        ]
+        for result in controls {
+            #expect(result.confidence == .sure && result.year == "1989" && result.cardNumber == "216")
+            #expect(result.player == "FRANK MORGAN" && result.brand == "UPPER DECK")
+            #if os(macOS)
+            #expect(try APIClient.localPairReading(result, identicalFaces: false).decision == "identify")
+            #endif
+        }
+    }
+
     @Test("Opposing club headings with the same player and number wait for review")
     func contraryClubHeadings() {
         let lists = GuideMatcher(guide: OfflineGuide(version: "clubs", sets: [

@@ -1036,7 +1036,8 @@ public struct GuideMatcher: Sendable {
 
     /// Compare a stand-alone club label or a complete team name from
     /// the lists. A club mentioned in a story or a stat row is inconclusive.
-    func conflictingClubs(front: [ReadLine], header: [ReadLine]) -> Bool {
+    func conflictingClubs(front: [ReadLine], header: [ReadLine],
+                          frontCaptions: [ReadLine] = [], backCaptions: [ReadLine] = []) -> Bool {
         func club(_ line: ReadLine) -> String? {
             guard !line.text.contains(where: \.isNumber) else { return nil }
             let words = Self.words(line.text)
@@ -1048,15 +1049,41 @@ public struct GuideMatcher: Sendable {
             }) else { return nil }
             return last == "SOX" ? words.suffix(2).joined(separator: " ") : last
         }
-        let first = Set(front.compactMap(club))
-        guard first.count == 1 else { return false }
-        let second = Set(header.compactMap(club))
-        return second.count == 1 && first != second
+        var first = Set(front.compactMap(club)), second = Set(header.compactMap(club))
+        if first.count == 1, second.count == 1, first != second { return true }
+        guard !frontCaptions.isEmpty || !backCaptions.isEmpty else { return false }
+        // A position may repeat one of two clubs printed together on a trade card.
+        // Preserve the original check above even when additional captions disagree.
+        for side in [front, header] {
+            let names = Set(side.flatMap { Self.words($0.text) }).intersection(Self.clubs).subtracting(["BLUE", "AS"])
+            if names.count > 1 { return false }
+        }
+        first.formUnion(frontCaptions.compactMap(club))
+        second.formUnion(backCaptions.compactMap(club))
+        return first.count == 1 && second.count == 1 && first != second
+    }
+
+    /// Only another named player beside a position can challenge a single-player
+    /// card here. Places and phrases can also look like two-word names.
+    func conflictingPlayer(_ captions: [ReadLine], with candidate: GuideCandidate) -> Bool {
+        let title = candidate.card.player
+        guard !captions.isEmpty, candidate.evidence.name == .exact, candidate.card.names.count == 1,
+              entryIsPerson(candidate), !Self.isTeam(title), !title.contains(where: { "/&:".contains($0) })
+        else { return false }
+        return captions.contains { line in
+            let name = Self.words(line.text)
+            guard Self.isPersonName(name), Self.clubs.isDisjoint(with: name),
+                  !Self.title(title, names: line.text) else { return false }
+            return (byName[name.joined()] ?? []).contains { index in
+                let entry = entries[index]
+                return entry.isPerson && guide.sets[entry.set].cards[entry.card].names.contains { Self.words($0) == name }
+            }
+        }
     }
 
     /// An exact position label can challenge a product. It must never
     /// choose a product or extend the printed team or player evidence.
-    static func conflictingSport(positions: [String], brand: String) -> Bool {
+    static func conflictingSport(positions: [String], brand: String, front: [ReadLine] = []) -> Bool {
         let product = words(brand)
         guard let last = product.last,
               !product.contains("SOCCER"), !product.contains("MULTI"), !product.contains("MULTISPORT"),
@@ -1064,6 +1091,17 @@ public struct GuideMatcher: Sendable {
         // Unqualified catalogue brands are baseball, even without another
         // guide row for this number. Ambiguous roles like Center provide no veto.
         let sport = sports.contains(last) ? last : "BASEBALL"
+        // Require a complete front label. A sport alone or mentioned in a story
+        // is not a set logo. A dual-sport design gives no unique label.
+        let base = last == sport ? Array(product.dropLast()) : product
+        let labels = Set(front.compactMap { line -> String? in
+            guard !line.text.contains(where: \.isNumber) else { return nil }
+            let fields = words(line.text)
+            guard let label = fields.last, sports.contains(label) || label == "BASEBALL",
+                  (!base.isEmpty && fields.dropLast().elementsEqual(base)) || fields == ["PRO", label] else { return nil }
+            return label
+        })
+        if labels.count == 1, !labels.contains(sport) { return true }
         return positions.contains { position in
             switch position {
             case "Quarterback", "Running Back", "Wide Receiver", "Tight End", "Linebacker",
