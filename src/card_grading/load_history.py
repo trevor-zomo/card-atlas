@@ -5,7 +5,43 @@ from __future__ import annotations
 import json
 from decimal import Decimal
 
-from card_grading import catalogue, duplicates, loads
+from card_grading import activity, catalogue, duplicates, finding_reviews, identity_drafts, loads
+from card_grading.app_settings import ApiError
+
+
+def _artifact_reviews(library, cards):
+    """Report a collector's scan flags only for the exact image reviewed.
+
+    No entry means unknown. A false entry means findings were reviewed on
+    that face and none were marked as scan artifacts. Never inspect pixels
+    or hash the rest of the collection just to open Home.
+    """
+    folder = library / "finding-reviews"
+    if folder.is_symlink() or not folder.is_dir():
+        return {}
+    try:
+        reviewed = {tuple(path.stem.rsplit("-", 2)[:2]) for path in folder.glob("*.json")
+                    if not path.is_symlink() and path.is_file()}
+    except OSError:
+        return {}
+    result = {}
+    for card in cards:
+        cid = card["card_id"]
+        for side in ("front", "back"):
+            rel = card.get(side + "_file") or ""
+            if (cid, side) not in reviewed or not rel.startswith("images/") or card.get("protection"):
+                continue
+            try:
+                path = activity._path(library, rel)
+                st = path.stat()
+                version = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                digest = identity_drafts._digest(path, version)
+                decisions = finding_reviews.load(library, cid, side, digest)["decisions"]
+            except (ApiError, OSError, ValueError):
+                continue  # A damaged or unavailable review cannot establish a negative.
+            if decisions:
+                result.setdefault(cid, {})[side] = "scan" in decisions.values()
+    return result
 
 
 def _groups(library, cards):
@@ -29,6 +65,7 @@ def history(library, cards, identities, waiting) -> list[dict]:
     """Derive progress from current evidence, so another device, Undo or a relink updates the receipt."""
     needs_id = {item["card_id"] for item in identities["items"]}
     stages = {step: {row["card_id"] for row in rows} for step, rows in waiting.items()}
+    reviews = _artifact_reviews(library, cards)
     result = []
     for key, (receipt, created, group) in _groups(library, cards).items():
         first = group[0] if group else {}
@@ -43,6 +80,7 @@ def history(library, cards, identities, waiting) -> list[dict]:
             "card_ids": ids, "captured": seen, "added": added, "removed": seen - len(ids),
             "linked": sum(c.get("duplicate") == duplicates.RESCAN for c in group),
             "matches": sum(duplicates.pending(c) for c in group),
+            "artifact_reviews": {cid: reviews[cid] for cid in ids if cid in reviews},
             "identified": sum(c["card_id"] not in needs_id for c in kept),
             "measured": sum(bool(c.get("corners_seen") or c.get("scan_grade")) for c in kept),
             "graded": sum(bool(c.get("ai_grade")) for c in kept),

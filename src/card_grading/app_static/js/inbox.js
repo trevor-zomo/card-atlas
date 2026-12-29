@@ -11,7 +11,7 @@ const itemsInLoad = load => {
 const receiptLine = load => {
   const left = itemsInLoad(load).length;
   return [cardsOf(load.added) + " added", load.linked && load.linked + " linked", load.removed && load.removed + " removed",
-    left ? left + " to review" : "Reviewed"].filter(Boolean).join(" · ");
+    load.identified + " identified", load.priced + " priced", left && left + " to review"].filter(Boolean).join(" · ");
 };
 const reviewNames = {pair:"Check scan pair", match:"Match rescan", quality:"Check scan quality", identity:"Check identity",
   duplicate:"Compare copies", rescan:"Rescan this copy", suggested:"Confirm suggestion", waiting:"Identify card",
@@ -136,19 +136,23 @@ function refreshInbox() {
   const key = JSON.stringify([scope,page,filter,disconnected(),state.rescan_session?.version,
     page === "review" && current ? [current.version, list.length, first?.image_revision,
       current.target_id && centerCards().get(current.target_id)?.edit_version] : state.jobs?.revision,
-    load, state.queue?.state]);
+    load, state.queue?.state, page === "history" && [state.failed_scans,state.jobs?.scan?.number,state.jobs?.scan?.state]]);
   if (reviewFlow.displayed === key) return;
+  const keepPosition = reviewFlow.displayed && page === "evidence";
+  const scroll = keepPosition ? body.scrollTop : 0;
+  const focus = keepPosition && document.activeElement?.id;
   reviewFlow.displayed = key;
   const serial = ++reviewFlow.serial;
   body.replaceChildren();
   actions.replaceChildren();
   body.scrollTop = 0;
-  $("inbox-title").textContent = {history:"Import history",receipt:"Import summary",groups:"Review inbox",
+  $("inbox-title").textContent = {history:"Import history",receipt:"Import summary",evidence:"Import details",groups:"Review inbox",
     review:filter ? groupNames[filter] : load ? "Review import" : "Review inbox"}[page];
   $("inbox-close").textContent = page === "review" && current && !disconnected() ? "Pause" : "Done";
   if (scope && !load) {
     body.append(centerText("This import is no longer available."), centerButton("Import history", () => openInbox("history")));
   } else if (page === "history") {
+    savedLoads(body);
     const cards = centerCards();
     for (const entry of state.home.loads) {
       const first = cards.get(entry.card_ids[0]);
@@ -158,6 +162,11 @@ function refreshInbox() {
         collectionIcon("next")));
     }
     if (!state.home.loads.length) body.append(centerText("New scans and photos will appear here."));
+  } else if (page === "evidence" && load) {
+    drawLoadCards(body,actions,load,items,filter);
+    body.scrollTop = scroll;
+    if (focus && $(focus)) $(focus).focus({preventScroll:true});
+    else holdFocus(inboxDialog);
   } else if (page === "groups") {
     reviewGroups(body,actions,load,items);
   } else if (page === "receipt" || !current || !first) {
@@ -192,43 +201,202 @@ function reviewGroups(body,actions,load,items) {
   if (available.length) actions.append(centerButton("Continue reviewing", () => openInbox("review",load?.id), "primary"));
 }
 
+// A saved folder has pages, not a verified card count or a receipt. Box names
+// and timestamps can repeat, so never attach a failed attempt to a nearby load.
+function interruptedImport() {
+  const job = state.jobs?.scan;
+  return ["scan","upload","import"].includes(job?.kind) && (job.state === "failed" || job.step === "stopped") ? job : null;
+}
+
+function savedLoads(body) {
+  const saved = state.failed_scans || [], stopped = interruptedImport();
+  if (!saved.length && !stopped) return;
+  const block = h("section", {className:"load-recovery"}, h("h3", {}, "Failed or interrupted imports"));
+  if (stopped) block.append(centerText((stopped.step === "stopped" ? "Stopped" : "Failed") + " · " +
+    (stopped.message || stopped.name)));
+  if (saved.length) {
+    const pages = saved.reduce((sum,item) => sum + item.pages,0);
+    block.append(centerText(saved.length + (saved.length === 1 ? " saved load" : " saved loads") + " · " +
+      pages + (pages === 1 ? " page" : " pages") + ". Retry saved pages without feeding the cards again."),
+      centerButton("Open saved scans", () => {
+        inboxDialog.close();
+        showTab("scan");
+        const section = $("failedscans");
+        section.tabIndex = -1;
+        section.focus({preventScroll:true});
+        section.scrollIntoView({block:"start"});
+      }));
+  }
+  body.append(block);
+}
+
+// Keep the rows behind each count in receipt order. Only Captures includes
+// linked passes and unresolved matches. Unknown coverage is never 0 of 4.
+function loadGroups(load,items) {
+  const captures = cardsFor(load.card_ids), added = captures.filter(c => !isRescan(c));
+  const pending = new Set((state.identity_queue?.items || []).map(i => i.card_id));
+  const checks = new Map(items.map(i => [i.card_id,i]));
+  const loose = added.filter(c => !c.protection);
+  const reviewed = loose.filter(c => load.artifact_reviews?.[c.card_id]);
+  const flagged = reviewed.filter(c => Object.values(load.artifact_reviews[c.card_id]).some(Boolean));
+  const groups = {
+    captured:{title:"Captures", cards:captures, count:load.captured},
+    added:{title:"Cards added", cards:added},
+    identified:{title:"Identified", cards:added.filter(c => !pending.has(c.card_id))},
+    priced:{title:"Priced", cards:added.filter(c => c.worth)},
+    held:{title:"Held for review", cards:added.filter(c => {
+      const check = checks.get(c.card_id);
+      return c.needs_look || c.miscut || c.grade_review?.action === "verify" || c.grade_review?.conflict ||
+        check && (check.later || !["waiting","rescan"].includes(check.kind));
+    })},
+    rescan:{title:"Rescan needed", cards:loose.filter(c => !c.grading_status && !c.miscut && c.grade_review?.action === "rescan")},
+    protected:{title:"Protected", cards:added.filter(c => c.protection)},
+    artifacts:{title:"Scan artifacts", cards:flagged.length ? flagged : loose, count:reviewed.length ? flagged.length : "—",
+      note:reviewed.length ? "Findings reviewed on " + cardsOf(reviewed.length) + ". " +
+        (flagged.length ? "Showing cards with marks labeled as scan artifacts." : "No artifacts marked. Select a card to check findings.") :
+        "No findings reviewed. Select a card to check its scan for artifacts."}
+  };
+  for (const side of ["front","back"]) {
+    const measured = c => savedTips(c,side);
+    for (const [name,label,test] of [
+      ["all","All four corners", n => n === 4],
+      ["missing","Missing corners", n => n !== null && n < 4],
+      ["unknown","Unknown coverage", n => n === null]
+    ]) groups[side + "-" + name] = {title:nice(side) + " · " + label, side, cards:loose.filter(c => test(measured(c)))};
+  }
+  return groups;
+}
+
+function drawLoadSummary(body,load,items,later) {
+  const groups = loadGroups(load,items);
+  function metric(key, compact = false) {
+    const {title,cards,count = cards.length} = groups[key];
+    const button = h("button", {type:"button", disabled:!cards.length,
+      ariaLabel:title + ", " + (count === "—" ? "no findings reviewed" : count),
+      onclick:() => openInbox("evidence",load.id,key)}, h("strong", {}, String(count)),
+      !compact && h("span", {}, title));
+    button.dataset.metric = key;
+    button.id = "load-metric-" + key;
+    return button;
+  }
+  body.append(h("div", {className:"flow-bar"},h("h3", {}, loadName(load)),centerButton("All imports", () => openInbox("history"))),
+    centerText([load.priced ? money(load.value) + " value added" : "No prices yet",
+      load.linked && load.linked + (load.linked === 1 ? " linked rescan" : " linked rescans"),
+      load.matches && load.matches + " to match", load.removed && load.removed + " removed",
+      items.length + " open checks", later && later + " saved for later"].filter(Boolean).join(" · ")),
+    h("div", {className:"load-metrics"}, ["captured","added","identified","priced","held","rescan","protected","artifacts"]
+      .map(key => metric(key))));
+  if (load.added > groups.protected.cards.length) {
+    body.append(h("table", {className:"load-corners",ariaLabel:"Cards by measured corners on each face"},
+      h("thead", {}, h("tr", {}, ["Corners","All 4","Missing","Unknown"].map(label => h("th", {scope:"col"}, label)))),
+      h("tbody", {}, ["front","back"].map(side => h("tr", {}, h("th", {scope:"row"}, nice(side)),
+        ["all","missing","unknown"].map(name => h("td", {}, metric(side + "-" + name,true))))))),
+      centerText("Missing means 0–3 measured. Unknown means no count." +
+        (groups.protected.cards.length ? " Protected cards are excluded." : "")));
+  }
+  const {measure,read,grade} = load.waiting;
+  const waiting = [measure && measure + " to measure", read && read + " to read", grade && grade + " for AI estimates"].filter(Boolean);
+  if (waiting.length || load.graded) {
+    const status = {paused:"Processing paused",waiting:"Waiting for a model"}[state.queue?.state] || "In queue";
+    body.append(centerText([load.graded && load.graded + " with AI estimates",waiting.length && status,...waiting].filter(Boolean).join(" · ")));
+  }
+}
+
+function drawLoadCards(body,actions,load,items,filter) {
+  const group = loadGroups(load,items)[filter];
+  const back = centerButton("Import summary", () => {
+    openInbox("receipt",load.id);
+    $("load-metric-" + filter)?.focus();
+  });
+  actions.append(back);
+  if (!group) return;
+  const {cards,side,title,note} = group, ids = cards.map(c => c.card_id);
+  const checks = new Map(items.map(i => [i.card_id,i]));
+  $("inbox-title").textContent = title;
+  body.append(h("h3", {}, loadName(load)), centerText([
+    filter === "captured" ? cards.length + " saved · " + load.removed + " removed" : cardsOf(cards.length),
+    note || (filter === "protected" ? "Use photos or existing files. Keep sleeves and holders out of the feeder." :
+      "Select a face to inspect its corners. For Edge recovery, open Front and choose Inspect defects when available.")
+  ].join(" · ")));
+  if (filter === "captured" && load.removed) actions.append(centerButton("Recover cards", () => openActivity("","",true)));
+  function inspect(card,face,mode) {
+    const scroll = body.scrollTop, focus = document.activeElement?.id;
+    inboxDialog.close();
+    centerState.returnTo = () => {
+      openInbox("evidence",load.id,filter);
+      body.scrollTop = scroll;
+      if (focus) $(focus)?.focus({preventScroll:true});
+      // Finding decisions are stored separately from the catalogue revision.
+      if (!disconnected()) refresh().catch(() => flowNote(reviewFlow,"Reload to update the saved findings."));
+    };
+    openDetail(card.card_id,ids,face);
+    if (mode === "prices") selectReviewPanel("prices");
+    else if (mode && !card.protection && card[face + "_file"]) {
+      selectReviewPanel("inspect");
+      inspectArea(mode,"all",face);
+    }
+  }
+  const list = h("div", {className:"load-cards"});
+  for (const card of cards) {
+    const cid = card.card_id, check = checks.get(cid), review = card.grade_review;
+    const flags = load.artifact_reviews?.[cid] || {};
+    const face = side || (filter === "artifacts" && flags.back && !flags.front ? "back" : card.front_file ? "front" : "back");
+    const missing = !card[face + "_file"];
+    const repair = () => openRepairs(cid);
+    const open = () => side && missing ? repair() : inspect(card,face,
+      side ? "boundary" : filter === "artifacts" ? "findings" : filter === "priced" ? "prices" : "");
+    const label = cardTitle(card);
+    const reason = card.duplicate === "rescan" ? "Linked to " + card.same_as : awaitingMatch(card) ? "Awaiting match" :
+      filter === "rescan" ? review.advice : filter === "priced" ? money(card.worth) :
+      check ? reviewName(check.kind) : card.protection ? "Protected" : card.miscut ? "Check the cut" :
+      review?.conflict ? "Conflicting estimates" : card.needs_look ? "Check the scan" : card.card_code;
+    const row = h("div", {className:"load-card"},
+      h("button", {type:"button",className:"load-card-title",id:"load-card-" + cid,onclick:open},
+        h("span", {ariaLabel:"Position " + card.load_place}, String(card.load_place)),
+        !missing && h("img", {src:imageUrl(card,face,96),alt:"",loading:"lazy"}),
+        h("span", {className:"change-copy"}, h("strong", {}, label),
+          h("small", {}, [reason, label !== cid && cid].filter(Boolean).join(" · ")))));
+    const links = h("div", {className:"load-faces"});
+    for (const name of ["front","back"]) {
+      const available = !!card[name + "_file"], tips = savedTips(card,name);
+      const text = nice(name) + (available ? card.protection ? " image" : tips === null ? " unknown" : " " + tips + "/4" : " missing");
+      const button = centerButton(text, available ? () => inspect(card,name,card.protection ? "" : "boundary") : repair);
+      button.id = "load-" + name + "-" + cid;
+      button.disabled = !available && isRescan(card);
+      button.setAttribute("aria-label", (available ? "Inspect " : "Repair ") + label + " · " + text);
+      links.append(button);
+    }
+    for (const name of ["front","back"]) {
+      if (!flags[name]) continue;
+      const button = centerButton(nice(name) + " artifact", () => inspect(card,name,"findings"));
+      button.id = "load-flag-" + name + "-" + cid;
+      button.setAttribute("aria-label","Inspect " + label + " · " + name + " artifact");
+      links.append(button);
+    }
+    if (check) links.append(centerButton(reviewName(check.kind), () =>
+      openInbox("review",load.id,check.later ? "later" : check.kind,cid)));
+    row.append(links);
+    list.append(row);
+  }
+  body.append(list);
+}
+
 function drawReceipt(body,actions,load,items) {
   const later = items.filter(i => i.later).length, left = items.length - later;
-  const heading = left ? cardsOf(left) + " to review" : later ? cardsOf(later) + " saved for later" :
-    load ? "Review complete" : "You’re caught up";
-  body.append(h("div", {className:"receipt-title"}, collectionIcon("check"), h("h3", {}, heading)));
   if (!load) {
-    body.append(centerText(later ? "Your other checks are complete. Return to the saved cards whenever you’re ready." :
+    body.append(h("div", {className:"receipt-title"}, collectionIcon("check"),
+      h("h3", {}, later ? cardsOf(later) + " saved for later" : "You’re caught up")),
+      centerText(later ? "Your other checks are complete. Return to the saved cards whenever you’re ready." :
       "There are no scan, identity or copy checks left."), centerButton("Import history", () => openInbox("history")));
   } else {
     $("inbox-title").textContent = "Import summary";
-    body.append(centerText(loadName(load)), h("div", {className:"recent-photos"},
-      recentPhotos(cardsFor(load.card_ids),load.card_ids)),
-      h("div", {className:"receipt-facts"}, [
-        [String(load.added), "Cards added"], [load.priced ? money(load.value) : "—", "Value added"],
-        [String(load.aside), "To set aside"], [String(items.length), "Open checks"]
-      ].map(([value,label]) => h("div", {}, h("strong", {}, value), h("small", {}, label)))),
-      centerText([cardsOf(load.captured) + " captured", load.linked && load.linked + (load.linked === 1 ? " linked rescan" : " linked rescans"),
-        load.matches && load.matches + (load.matches === 1 ? " unmatched scan" : " unmatched scans"), load.removed && load.removed + " removed",
-        load.priced + " priced", later && later + " saved for later"].filter(Boolean).join(" · ")));
-    if (load.added) {
-      const status = state.queue?.state;
-      const pending = Object.values(load.waiting).some(n => n);
-      const label = !pending ? "Processing complete" : status === "paused" ? "Automatic processing paused" :
-        status === "waiting" ? "Waiting for a model" : "Processing this import";
-      body.append(h("div", {className:"receipt-progress"}, h("strong", {}, label),
-        [["Measured",load.measured],["Identified",load.identified],["Priced",load.priced],["AI graded",load.graded]].map(([name,n]) =>
-          h("div", {className:"stage-count"}, name, h("progress", {max:load.added,value:n,ariaLabel:name}),
-            h("span", {}, n + " / " + load.added))),
-        pending && centerText("Still waiting · " + [load.waiting.measure && load.waiting.measure + " to measure",
-          load.waiting.read && load.waiting.read + " to read", load.waiting.grade && load.waiting.grade + " to grade"].filter(Boolean).join(" · "))));
-    }
+    drawLoadSummary(body,load,items,later);
     const quick = quickLink(load, items);
     if (quick) body.append(quick);
     const ids = cardsFor(load.card_ids).filter(c => !isRescan(c)).map(c => c.card_id);
-    body.append(h("div", {className:"continue-links"}, centerButton("All imports", () => openInbox("history")),
+    body.append(h("div", {className:"continue-links"},
       !!ids.length && centerButton("View cards", () => showCardGroup(ids,loadName(load))),
-      !!load.aside && centerButton("Set aside", () => openStorage("pulls", {scope:load.id,kind:"aside"})),
+      !!load.aside && centerButton("Set aside · " + load.aside, () => openStorage("pulls", {scope:load.id,kind:"aside"})),
       !!load.removed && centerButton("Recover cards", () => openActivity("","",true))));
   }
   if (items.length) actions.append(centerButton("See list", () => openInbox("groups",load?.id)),

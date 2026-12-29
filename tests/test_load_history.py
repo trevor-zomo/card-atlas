@@ -1,8 +1,13 @@
 """Intake is scoped to immutable loads even when a box is reused."""
 
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+
 import pytest
 
-from card_grading import activity, app, capture, repairs
+from card_grading import activity, app, capture, finding_reviews, load_history, repairs
 
 
 @pytest.fixture
@@ -55,3 +60,103 @@ def test_deletion_undo_and_relaunch_recompute_without_losing_receipt(library):
         latest = next(a for a in activity.recent(library.library)["items"] if a["can_undo"])
         activity.undo(library, {"id": latest["id"]})
     assert first() == before
+
+
+def mark(library, card, side, decision):
+    digest = hashlib.sha256((library / card[side + "_file"]).read_bytes()).hexdigest()
+    finding = "a" * 24
+    report = dict(side=side, image_sha256=digest, findings=[{"id": finding}])
+    body = dict(side=side, image_sha256=digest, revision="", finding_id=finding, decision=decision)
+    finding_reviews.save(library, card["card_id"], digest, report, body)
+
+
+def test_only_current_reviewed_images_can_report_artifacts(tmp_path):
+    images = tmp_path / "images"
+    images.mkdir()
+    card = dict(card_id="box-a-0001", front_file="images/f.jpg", back_file="images/b.jpg")
+    front, back = images / "f.jpg", images / "b.jpg"
+    front.write_bytes(b"front")
+    back.write_bytes(b"back")
+
+    def reviews():
+        return load_history._artifact_reviews(tmp_path, [card])
+
+    assert reviews() == {}
+    mark(tmp_path, card, "front", "scan")
+    mark(tmp_path, card, "back", "clear")
+    assert reviews() == {"box-a-0001": {"front": True, "back": False}}
+    front.write_bytes(b"other")
+    assert reviews() == {"box-a-0001": {"back": False}}
+    card["protection"] = "manual"
+    assert reviews() == {}
+    card["protection"] = ""
+    review, = (tmp_path / "finding-reviews").glob("*-back-*.json")
+    review.write_text("damaged")
+    assert reviews() == {}
+    front.unlink()
+    original = tmp_path / "original.jpg"
+    original.write_bytes(b"front")
+    front.symlink_to(original)
+    assert reviews() == {}
+
+
+def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_path, monkeypatch, js_runtime):
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "f.jpg").write_bytes(b"front")
+    (images / "b.jpg").write_bytes(b"back")
+    rows = [dict(card_id=f"card-{i}", batch="Box", load_id="twenty", scanned_at="2026-11-01T12:00:00",
+                 status="ok", front_file="images/f.jpg", back_file="images/b.jpg", position=i, card_code=f"A{i}",
+                 corners_seen="4", back_corners_seen="4", condition_grade="8", feed_edge_ceilings="[]", dpi="600")
+            for i in range(1, 23)]
+    rows[0].update(corners_seen="0", back_corners_seen="1", value="7")
+    rows[1].update(corners_seen="", back_corners_seen="0")
+    rows[2].update(corners_seen="invalid", back_corners_seen="", back_file="")
+    rows[3].update(corners_seen="0", back_corners_seen="0", protection="manual")
+    rows[4].update(card_code="", identify_note="Check the name", status="needs_review")
+    rows[20].update(duplicate="rescan", same_as="card-1", card_code="A1", value="400", corners_seen="0")
+    rows[21].update(second_look="review", value="800", corners_seen="0")
+    other = rows[0] | dict(card_id="other", load_id="separate")
+    app.write_catalogue(tmp_path, [], [other, *reversed(rows)])
+    activity.added(tmp_path, rows)
+    for side in ("front", "back"):
+        mark(tmp_path, rows[0], side, "scan")
+    mark(tmp_path, other, "front", "scan")
+    saved = tmp_path / "failed_scans" / "Box-20261101-120000"
+    saved.mkdir(parents=True)
+    for page in range(3):
+        (saved / f"page_{page}.jpg").write_bytes(b"saved")
+    api = app.CardApp(tmp_path)
+    try:
+        state = api.state()
+    finally:
+        api.close()
+    load = next(item for item in state["home"]["loads"] if item["id"] == "twenty")
+    assert (load["captured"], load["added"], load["identified"], load["value"]) == (22, 20, 19, "7.00")
+    assert load["artifact_reviews"] == {"card-1": {"front": True, "back": True}}
+    snapshot = tmp_path / "state.json"
+    snapshot.write_text(json.dumps(state))
+    result = subprocess.run([js_runtime, Path(__file__).with_name("page_harness.js"), app.STATIC_DIR, snapshot,
+                             "--loads"], capture_output=True, text=True, timeout=30, check=True)
+    report = json.loads(result.stdout)
+    assert report["errors"] == []
+    loads = report["loads"]
+    assert loads["counts"] == {
+        "captured": "22", "added": "20", "identified": "19", "priced": "1", "held": "2",
+        "rescan": "1", "protected": "1", "artifacts": "1",
+        "front-all": "16", "front-missing": "1", "front-unknown": "2",
+        "back-all": "16", "back-missing": "2", "back-unknown": "1",
+    }
+    assert loads["back"] == ["card-1", "card-2"]
+    assert "Back 0/4" in loads["coverage"] and "Front unknown" in loads["coverage"]
+    assert loads["inspection"] == ["card-2", ["card-1", "card-2"], "back", "boundary"]
+    assert loads["returnTo"] == ["evidence", "twenty", "back-missing"]
+    assert loads["repair"] == "card-3" and loads["artifacts"] == ["card-1"]
+    assert loads["finding"] == ["card-1", ["card-1"], "front", "findings"]
+    assert "out of the feeder" in loads["protected"] and "Inspect defects" not in loads["protected"]
+    assert loads["protectedPhoto"] == ["card-4", ["card-4"], "front"]
+    assert loads["unknown"] == "—" and loads["clear"] == "0"
+    assert "1 saved load · 3 pages" in loads["history"] and loads["recovery"] == ["scan"]
+    assert "Review stopped" in loads["stopped"] and "Open saved scans" not in loads["stopped"]
+    assert "Failed or interrupted imports" not in loads["calibration"]
