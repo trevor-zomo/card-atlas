@@ -140,23 +140,25 @@ function showCalibrationDevices(preferSession = false) {
 }
 
 function gateCalibration() {
-  const job = lanes.scan, busyNow = job?.state === "running" || calSubmitting;
+  const job = lanes.scan, busyNow = job?.state === "running" || !!calSubmitting || feedPosting || submitting;
   const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
   const unavailable = calCardDriver() && !calibrationData?.card_driver;
   const mode = calSlot && calProfile(calSlot.split("/")[0])?.card_mode;
   const unsupported = !calSupports(mode);
-  const needsEpson = calCount() === 10 && !/^epsonds:(net|libusb):.+/.test($("cal-device").value);
+  const device = detectedScanners.find(item => item.preferred && item.device === $("cal-device").value);
+  const needsEpson = calCount() === 10 && (!device || !pilotDevice(device));
   const noSpeed = calCardDriver() && $("cal-speed").value !== "default" &&
     !calCheck()?.speeds.includes($("cal-speed").value);
   const opts = calOptions(), check = calCheck();
   const noDetail = opts.detail && check?.formats && check.jpeg_range?.[1] !== 100;
   const noDetection = opts.double_feed !== "default" && check?.double_feed && !check.double_feed.includes(opts.double_feed);
   const checking = calSubmitting === "inspection" || (job?.state === "running" && job.kind === "inspection");
-  $("cal-inspect").disabled = busyNow || calLoading || !calibrationData?.card_driver ||
-    !/^epsonds:(net|libusb):.+/.test($("cal-device").value);
+  $("cal-inspect").disabled = busyNow || calLoading || !!feedReview || !calibrationData?.card_driver || disconnected() ||
+    !device || !pilotDevice(device) || !!feedRecovery;
   $("cal-inspect").textContent = checking ? "Checking…" : "Check scanner";
-  $("cal-start").disabled = busyNow || calLoading || !calSlot || !$("cal-device").value || !!wrongDevice ||
+  $("cal-start").disabled = busyNow || disconnected() || !state.scanner || !state.home?.source?.key || !!feedRecovery ||
+    !!protectedDraft() || $("refreshscanners").disabled || calLoading || !calSlot || !device || !!wrongDevice ||
     unavailable || !!unsupported || noSpeed || needsEpson || !!noDetail || !!noDetection;
   $("cal-speed").disabled = busyNow || calLoading;
   $("cal-quality").disabled = busyNow || calLoading;
@@ -167,8 +169,11 @@ function gateCalibration() {
   $("cal-face").disabled = busyNow || calLoading;
   $("cal-device").disabled = busyNow || calLoading || !calibrationData || !detectedScanners.some(s => s.preferred);
   $("cal-refresh").disabled = busyNow || !state.scanner || $("refreshscanners").disabled;
+  $("cal-review-draft").hidden = location.search !== "?calibration=1" || !protectedDraft();
   $("cal-hint").textContent = checking ? "Reading settings only. Leave the feeder empty."
     : busyNow ? "Wait for the feeder to finish before loading another card."
+    : feedRecovery ? "Check jobs and saved pages before continuing."
+    : protectedDraft() ? protectedDraftNote(protectedDraft())
     : unavailable ? "Saved card driver tests are available for review. The driver is missing on this computer."
     : !$("cal-device").value ? "Switch on the Epson, connect it by Wi-Fi or USB, then refresh the scanner list."
     : wrongDevice ? "Choose the original scanner or start a new session."
@@ -181,7 +186,7 @@ function gateCalibration() {
     : mode === "overscan-end" ? "Requests overscan with paper end detection. Check both the leading and trailing edges."
     : mode === "overscan" ? "The driver checks overscan and the scan area before feeding. Measure the actual gap on both faces."
     : calCardDriver() ? "Card native keeps the rows reported by the scanner. Use Check scanner with the feeder empty to find overscan options."
-    : "One pass per press. Full area tests are optional and can use over " +
+    : "Confirm each pass separately. Full area tests are optional and can use over " +
       (calCount() === 10 ? "2 GB" : "200 MB") + " at 600 dpi.";
   if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && job.number !== calLastJob) {
     calLastJob = job.number;
@@ -245,7 +250,7 @@ function renderCalibration() {
       const slot = calKey(profile.id, edge), r = latest.get(slot);
       const clear = r?.pages.every(p => p.status === "clear");
       const empty = profile.card_mode ? "Select " + edge : "Pass " + (slots.indexOf(slot) + 1);
-      const label = !r ? empty : !r.usable ? "Retry" :
+      const label = !r ? empty : !r.usable ? "Review" :
         clear ? "Clear" : r.pages.some(p => p.status === "contact") ? "No gap" : "Narrow";
       const button = h("button", { type: "button", ariaLabel: calName(profile.id) + ", edge " + edge + ", " + label,
         className: !r ? "" : clear && r.usable ? "cal-clear" : "cal-warn", onclick: () => {
@@ -281,7 +286,7 @@ function renderCalibration() {
   $("cal-guide").textContent = !calSlot ? "Select a result to inspect or repeat it." :
     (edge === "B" ? "Turn 180° from A. Feed the opposite " : "Feed the same ") + calFeed() +
     " edge first, " + (calFlipped() ? "opposite face up." : "original face up.");
-  $("cal-start").textContent = latest.has(calSlot) ? "Repeat this pass" : stack ? "Scan 10 cards" : "Scan one test card";
+  $("cal-start").textContent = latest.has(calSlot) ? "Review repeat pass" : stack ? "Review 10-card pass" : "Review one-card pass";
   const verdict = $("cal-verdict");
   verdict.replaceChildren();
   const completed = [...new Map(runs.map(r => [calRunLabel(r), r])).values()].filter(r => r.summary);
@@ -570,7 +575,7 @@ $("cal-speed").onchange = $("cal-feed").onchange = $("cal-face").onchange = () =
 };
 $("cal-session").onchange = () => loadCalibration($("cal-session").value);
 $("cal-inspect").onclick = async () => {
-  if ($("cal-inspect").disabled) return;
+  if ($("cal-inspect").disabled || feedReview || feedPosting) return;
   calSubmitting = "inspection";
   gateCalibration();
   try {
@@ -580,21 +585,21 @@ $("cal-inspect").onclick = async () => {
     gateCalibration();
   }
 };
-$("cal-start").onclick = async () => {
-  if ($("cal-start").disabled || !calSlot) return;
+function calibrationPass() {
+  gateCalibration();
+  if ($("view-scan").hidden || $("calibration").hidden || !$("calibration").open ||
+      $("cal-start").disabled || !calSlot || ![1, 10].includes(calCount())) return;
   const [profile, edge] = calSlot.split("/");
   const options = calOptions();
-  calSubmitting = true;
-  gateCalibration();
-  try {
-    await run("/api/calibration", { session: calibrationData.session, profile, edge, device: $("cal-device").value,
-      card_count: calCount(), feed: calFeed(), flipped: calFlipped(),
-      ...(options.detail || options.double_feed !== "default" ? { capture_options: options } : {}) });
-  } finally {
-    calSubmitting = false;
-    gateCalibration();
-  }
-};
+  const body = {session:calibrationData.session, profile, edge, device:$("cal-device").value,
+    card_count:calCount(), feed:calFeed(), flipped:calFlipped(),
+    ...(options.detail || options.double_feed !== "default" ? {capture_options:options} : {})};
+  return {purpose:"calibration", path:"/api/calibration", body, count:body.card_count, title:"Calibration pass",
+    selection:$("cal-session").value, request:calRequest,
+    detail:calName(profile) + calExtra(options) + " · Duplex · " + nice(body.feed) + " edge " + edge +
+      " first · " + (body.flipped ? "Flipped" : "Original face up")};
+}
+$("cal-start").onclick = () => { if (!$("cal-start").disabled) reviewFeed(calibrationPass); };
 if (location.search === "?calibration=1") {
   document.body.classList.add("cal-only");
   document.title = "Scanner calibration · CardAtlas";

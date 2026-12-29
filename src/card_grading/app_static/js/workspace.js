@@ -43,7 +43,7 @@ function sessionLaunch(list) {
 }
 
 async function changeSession(action, cardIds, cleanupVersion) {
-  if (centerState.busy) return;
+  if (centerState.busy || feedPosting || feedReview) return;
   centerState.busy = true;
   const before = state.rescan_session, version = centerState.version;
   try {
@@ -73,30 +73,24 @@ function workspaceProgress() {
         centerButton("Review scans", () => showLoadCheck(working.quality_review)));
     }
     else if (job && job.state !== "running") {
-      centerMessage(job.problem || (job.state !== "done" ? job.message : ""));
+      centerMessage(job.problem ? jobMessage(job, job.problem) : job.state !== "done" ? jobMessage(job) : "");
       if (guidedJob.scanID) turns[guidedJob.scanID] = (turns[guidedJob.scanID] || 0) + 1;
       guidedJob = null;
     } else if (centerState.activity) centerMessage();
     centerState.activity = !!working;
     for (const control of centerContent.querySelectorAll("[data-session-action]"))
-      control.disabled = !!working || disconnected();
+      control.disabled = !!working || disconnected() || feedPosting;
   }
   if (identityDialog.open) identityProgress();
 }
 
-async function scanSession(card, step) {
-  if (centerState.busy || busy("scan") || submitting) return;
-  centerState.busy = true;
-  centerMessage("Starting the feeder…");
-  try {
-    const job = await api("/api/scan", {batch:card.batch, resolution:600, single_sided:false, second_look:true,
-      check_before_add:state.scan_repairs ? true : undefined,
-      rescan_target:card.card_id, rescan_stamp:card.scanned_at, rescan_code:card.card_code, rescan_step:step,
-      device:$("device").value || undefined, full_area:$("fullarea").checked, flip:$("flip").checked});
-    trackJob(job);
-    followGuidedJob(job);
-  } catch (error) { centerMessage(error.message); }
-  finally { centerState.busy = false; }
+function scanSession(card, step) {
+  if (!card || !step || centerState.busy || busy("scan") || submitting) return;
+  const target = {...rescanTarget(card, step), source:"feeder"};
+  const reason = targetProblem(target) || (requiresNonFeeder(card) && fileAdvice) ||
+    (protectedDraft() && protectedDraftNote(protectedDraft()));
+  if (reason) return centerMessage(reason);
+  reviewFeed(() => scannerPass("guided", target));
 }
 
 async function readSessionScan(scan) {
@@ -157,19 +151,26 @@ function drawSession() {
   main.append(card ? centerPhoto(card) : "", h("div", {},
     h("h3", {}, card ? cardTitle(card) : item.card_id),
     card && h("small", {}, [card.year, nice(card.brand), locateCard(card)].filter(Boolean).join(" · ")),
-    h("p", {}, item.reason), item.locations?.length > 0 && h("div", {className:"center-sites"}, locationText(item.locations))));
-  const title = {ready:"Load this card only", identify:"Check the new scan", compare:"Confirm the copy",
+    h("p", {}, captureAdvice(item.reason)), item.locations?.length > 0 && h("div", {className:"center-sites"}, locationText(item.locations))));
+  const title = {ready:"Capture this card only", identify:"Check the new scan", compare:"Confirm the copy",
     changed:"Original changed", separate:"Scans kept separate", multiple:"More than one card arrived",
     result:item.ok ? "Requested areas visible" : "Keep the saved measurements"}[item.phase];
   const instructions = h("section", {className:"session-instructions"}, h("strong", {}, title),
-    h("p", {}, item.message));
+    h("p", {}, captureAdvice(item.message)));
   if (result && !item.ok && item.missing?.length)
     instructions.append(h("small", {}, "Still missing · " + locationText(item.missing)));
   if (item.phase === "ready" && card) {
-    if (state.scanner) actions.append(button("Scan at 600 dpi", () => scanSession(card, session.step), true));
+    const blocked = targetProblem(rescanTarget(card, session.step));
+    const scanner = state.scanner && !blocked && !requiresNonFeeder(card) && !protectedDraft() && !feedRecovery;
+    if (blocked || requiresNonFeeder(card)) instructions.append(centerText(blocked || fileAdvice));
+    if (scanner) {
+      if (!preparedRescan && guidedScannerReady())
+        actions.append(button(pilotMode ? "Review pilot · 1 card" : "Review 600 dpi pass", () => scanSession(card, session.step), true));
+      if (!photos.length) actions.append(button("Scanner settings", () => prepareRescan("feeder", card, session.step)));
+    } else if (protectedDraft()) instructions.append(centerText(protectedDraftNote(protectedDraft())));
     if (submitting || photos.length) instructions.append(centerText("Finish or clear your current photo selection in Add cards."));
-    else for (const [source, label] of [["photos","Choose photos"], ["folder","Import folder"]])
-      actions.append(button(label, () => prepareRescan(source, card, session.step), !state.scanner && source === "photos"));
+    else if (!blocked) for (const [source, label] of [["photos","Choose photos"], ["folder","Import folder"]])
+      if (!protectedImport(source)) actions.append(button(label, () => prepareRescan(source, card, session.step), !scanner && source === "photos"));
   } else if (item.phase === "identify" && scan) {
     actions.append(button("Identify this scan", () => readSessionScan(scan), true),
       centerButton("Enter details", () => centerDetail(scan, true)));

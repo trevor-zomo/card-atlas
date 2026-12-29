@@ -201,7 +201,7 @@ function renderCardReview(card) {
     tip && reason ? h("button", {type:"button", className:"limiting-link", onclick:() => openSavedTip(tip),
       title:"Enlarge the " + tip.side + " corner"}, h("span", {}, reason), collectionIcon("search")) :
       reason && h("p", {}, reason),
-    card.protection && !needsPair && !card.miscut && h("p", {className:"review-note"}, r.advice), immediate));
+    card.protection && !needsPair && !card.miscut && h("p", {className:"review-note"}, captureAdvice(r.advice)), immediate));
   renderReviewPrices(card, summary, needsPair);
   const area = (key, label, value) => {
     const {side, available, limit, limitSide} = inspectionTarget(card, key, loupeSide);
@@ -233,14 +233,14 @@ function renderCardReview(card) {
   if (card.protection) {
     $("condition-overview").replaceChildren(
       h("h3", {}, card.protection === "detected" ? "Possible sleeve or holder detected" : "Protected card"),
-      h("p", {}, r.limiter), h("p", {className:"review-note"}, r.advice),
+      h("p", {}, r.limiter), h("p", {className:"review-note"}, captureAdvice(r.advice)),
       h("div", {className:"review-actions"}, ...originalButtons(card),
         reviewButton("Review protection", () => {
           selectReviewPanel("details");
           $("change-protection").focus();
         })));
   }
-  $("rescan-card").disabled = !card.batch || isRescan(card) || !!card.protection;
+  $("rescan-card").disabled = !card.batch || isRescan(card) || !!card.protection || !!card.grading_status;
   $("copy-links").replaceChildren();
   renderCopyLinks(card, $("copy-links"));
 }
@@ -303,21 +303,45 @@ $("compare-front").onclick = () => compareDisplay("front");
 $("compare-back").onclick = () => compareDisplay("back");
 $("compare-close").onclick = () => $("compare-dialog").close();
 
-let setupCard = null;
+let setupCard = null, setupLibrary = "";
 $("rescan-card").onclick = () => showRescanSetup(current());
 function showRescanSetup(card) {
   if (!card || isRescan(card)) return;
   setupCard = card;
+  setupLibrary = state.home?.source?.key;
+  const blocked = targetProblem(rescanTarget(card));
+  const filesOnly = requiresNonFeeder(card);
   $("rescan-copy").textContent = "Find " + cardTitle(card) + " · " + locateCard(card) + ".";
-  $("rescan-feeder").hidden = !state.scanner;
-  const draft = submitting || !!preparedRescan?.job || photos.length > 0;
+  $("rescan-feeder").hidden = !state.scanner || filesOnly;
+  $("rescan-guide").hidden = !!blocked;
+  const draft = submitting || feedPosting || !!preparedRescan?.job || photos.length > 0;
   $("rescan-draft").hidden = !draft;
-  for (const kind of ["photos", "feeder", "folder"]) $("rescan-" + kind).disabled = draft;
+  const protectedSource = protectedDraft();
+  const note = [blocked || (filesOnly && fileAdvice),
+    protectedSource && "Import protected images separately. Your selection is still in Add cards."].filter(Boolean).join(" ");
+  $("rescan-blocked").hidden = !note;
+  $("rescan-blocked").textContent = note;
+  for (const kind of sources) $("rescan-" + kind).disabled = draft || !!blocked || protectedImport(kind) ||
+    (kind === "feeder" && (!!protectedSource || filesOnly || !!feedRecovery));
   $("rescan-dialog").showModal();
 }
 function prepareRescan(source, sessionCard, step) {
   const card = sessionCard || setupCard || current();
-  if (!card || card.protection || isRescan(card) || submitting || preparedRescan?.job || photos.length) return;
+  if (!card || !sources.includes(source) || submitting || feedPosting || feedReview || preparedRescan?.job) return;
+  const target = {...rescanTarget(card, step), source};
+  if (!sessionCard && setupCard) target.library = setupLibrary;
+  const reason = targetProblem(target) || ((card.protection || card.grading_status) && fileAdvice) ||
+    (source === "feeder" && (!state.scanner || requiresNonFeeder(card) || protectedDraft() || feedRecovery) && fileAdvice) ||
+    (protectedImport(source) && "Import protected cards separately from second looks.") ||
+    (photos.length && "Finish or clear your photo selection first.");
+  if (reason) {
+    if ($("rescan-dialog").open) {
+      $("rescan-blocked").textContent = reason;
+      $("rescan-blocked").hidden = false;
+    } else if (centerDialog.open) centerMessage(reason);
+    else toast(reason);
+    return;
+  }
   clearPreparedRescan();
   setupCard = null;
   centerState.returnTo = null;
@@ -332,8 +356,7 @@ function prepareRescan(source, sessionCard, step) {
   chooseSource(source);
   $("batch").value = card.batch;
   validateBox();
-  preparedRescan = {source, step, id: card.card_id, stamp: card.scanned_at, code: card.card_code,
-    batch: card.batch, single: $("single").checked, resolution: $("resolution").value};
+  preparedRescan = {...target, single: $("single").checked, resolution: $("resolution").value};
   $("prepared-card").hidden = false;
   $("prepared-label").textContent = "Rescanning " + centerCardLabel(card) + ". One card only.";
   if (source === "photos") {

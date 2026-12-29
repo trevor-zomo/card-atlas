@@ -136,10 +136,16 @@ function renderAside() {
 // The closer-look list: the cards that grading could pay for and whose scans have not shown enough, the one
 // that could earn most first, each with its box and its place in its stack so that it can be pulled
 function renderCloser() {
-  const cards = (state.cards || []).filter(card => !isRescan(card) && closerLook(card)).sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
+  const cards = closerCards().sort((a, b) => (couldEarn(b) || 0) - (couldEarn(a) || 0));
   $("closer").hidden = !cards.length;
   $("closercount").textContent = cardsOf(cards.length);
   if (!$("closer").open || !cards.length) { $("closerlist").replaceChildren(); return; }
+  const filesOnly = cards.some(requiresNonFeeder);
+  $("closerscan").hidden = filesOnly;
+  $("closer-guide").textContent = filesOnly ?
+    "This list includes cards that must stay out of the feeder. Use Photos or Folder. Open a card to review its details." :
+    "Use Photos or Folder for protected or valuable cards. For eligible paper cards, rotate 180° and keep the same face up.";
+  gateIntake();
   const ids = cards.map(card => card.card_id);
   const rows = cards.slice(0, STACK_PREVIEW).map(card => h("div", { className: "asiderow" },
     h("div", { className: "place" }, h("b", {}, String(card.load_place || "?")), h("small", {}, "of " + card.load_size)),

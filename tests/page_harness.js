@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -13,6 +13,7 @@
 const fs = require("fs");
 const path = require("path");
 const vm = require("vm");
+const assert = require("node:assert/strict");
 
 const args = process.argv.slice(2);
 const sample = !args.length || args[0].startsWith("--");
@@ -32,6 +33,7 @@ function demoState() {
   }
 }
 const failFirst = flags.includes("--fail-first");
+const testFeeder = flags.includes("--feeder") || (sample && !flags.length);
 const state = sample ? demoState() : JSON.parse(fs.readFileSync(args[1], "utf8"));
 const errors = [];
 if (flags.includes("--first-card")) {
@@ -63,6 +65,16 @@ function element(id, given) {
 
 const byId = new Map();
 const getElementById = id => byId.get(id) || byId.set(id, element(id)).get(id);
+const dialog = getElementById("feed-dialog");
+dialog.showModal = () => { dialog.open = true; };
+dialog.close = () => { dialog.open = false; };
+getElementById("pilot-cards").value = "1";
+// Exercise the real checkbox and source handlers when simulating the feeder.
+if (testFeeder) for (const id of ["protected-input", "second", "photo-second", "flip", "batch"]) {
+  const control = getElementById(id), events = {};
+  control.addEventListener = (type, fn) => (events[type] ??= []).push(fn);
+  control.fire = type => { for (const fn of events[type] || []) fn({target:control}); };
+}
 const VIEWS = ["home", "scan", "cards", "sets", "tools"];
 // (as index.html has them: every view starts hidden)
 const views = VIEWS.map(name => Object.assign(getElementById("view-" + name), { hidden: true }));
@@ -75,6 +87,8 @@ const timers = [];
 const keyHandlers = [];
 let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
+  : pathname === "/api/ping" ? {library_key:state.home?.source?.key, library:state.library,
+    protected_cards:true, targeted_rescans:true, guided_rescans:true}
   : pathname === "/api/capture/check" ? {items:[]}
   : pathname === "/api/jobs" ? { ...state.jobs, queue: state.queue }
   : pathname === "/api/reader" ? state.reader || {}
@@ -82,6 +96,7 @@ const answers = pathname => pathname === "/api/state" ? state
   : {};
 const page = {
   console,
+  crypto:require("node:crypto").webcrypto,
   document: {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
     createElement: tag => element("", { tagName: String(tag).toUpperCase() }),
@@ -116,6 +131,409 @@ process.on("unhandledRejection", error => errors.push("unhandled: " + (error && 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
 const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
 const settled = () => new Promise(resolve => setTimeout(resolve, 60));
+
+// Preserve the full wire requests for inspection. Existing tests compare the
+// repeatable settings of two passes separately from the single-use receipt.
+const feedRequests = [];
+function feedSettings(url, options) {
+  const body = JSON.parse(options.body);
+  assert.equal(options.method, "POST");
+  assert.equal(options.redirect, "error");
+  assert.equal(options.headers["X-Card-Library"], state.home.source.key);
+  assert.equal(body.loose_confirmed, true);
+  assert.match(body.request_id, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i);
+  assert.ok(!feedRequests.some(r => r.body.request_id === body.request_id), "Each pass needs a new UUID");
+  feedRequests.push({url, body});
+  const {loose_confirmed, request_id, ...settings} = body;
+  return settings;
+}
+function confirmFeed() {
+  const check = getElementById("feed-check"), start = getElementById("feed-start");
+  assert.ok(dialog.open && !check.checked && start.disabled, "Expected a fresh, unchecked pass");
+  check.checked = true;
+  check.onchange();
+  assert.ok(!start.disabled);
+  const confirm = start.onclick;
+  return Promise.all([confirm(), confirm()]);
+}
+
+// No server or device. Drive the actual production handlers, including the
+// capability check and authentication path, with a deliberately changing LAN.
+async function verifyFeeder(html) {
+  const run = script => vm.runInContext(script, page), $ = getElementById;
+  const fixtureFetch = page.fetch, reads = [], imports = [], attempts = [];
+  const reply = (data, status = 200) => ({ok:status === 200, status, json:async () => data});
+  const net = "epsonds:net:pretend", usb = "epsonds:libusb:001:002";
+  const devices = [net, usb, "epsonds:usb:1", "epsonds:net:", "epsonds:net:bad name", "epsonds:libusb:2\n",
+    "other:flatbed"].map(device => ({device, preferred:true, label:"Test scanner"}));
+  devices.push({device:"epsonds:net:unlisted", preferred:false, label:"Other scanner"});
+  let available = devices, capability = true, legacy = false, failure = "", delayPing, whilePosting, authReads = 0;
+  const calibration = {session:"new", sessions:[], runs:[], inspections:{}, card_driver:false,
+    profiles:[{id:"300-card", dpi:300, area_mm:[110,100]}], comparison:{pairs:[]}};
+  const lane = (number, kind = "scan") => ({lane:"scan", number, kind, name:"Test pass", state:"running", log:[]});
+  const pass = () => feedRequests.at(-1).body;
+  const finish = (step = "") => {
+    Object.assign(state.jobs.scan, {state:"done", step});
+    run("adopt(" + JSON.stringify(state.jobs) + ")");
+  };
+  const open = () => $("scan").onclick();
+  const change = (id, checked) => { $(id).checked = checked; $(id).fire("change"); };
+  const expectNoPass = async action => {
+    const before = attempts.length;
+    await action();
+    assert.equal(attempts.length, before, "Unexpected physical request");
+    assert.ok(!dialog.open, "Blocked action left a review open");
+  };
+  const send = async (action = open, path = "/api/scan") => {
+    const before = attempts.length;
+    const receipts = feedRequests.length;
+    await action();
+    assert.equal(attempts.length, before, "Starting a review must not start a pass");
+    await confirmFeed();
+    assert.equal(attempts.length, before + 1, "Expected one POST per confirmed pass");
+    assert.equal(feedRequests.length, receipts + 1, "The POST was missing a valid one-use receipt");
+    assert.equal(attempts.at(-1), path);
+    assert.ok(!dialog.open);
+    if (path !== "/api/calibration") assert.equal(pass().check_before_add, true);
+  };
+  page.document.querySelector = selector => selector === "main" ? $("main") : null;
+  for (const id of ["scan-center","rescan-dialog","sign-in","inbox-dialog"]) {
+    $(id).showModal = () => { $(id).open = true; };
+    $(id).close = () => { $(id).open = false; };
+  }
+  $("sign-in").showModal = () => {
+    $("server-token").value = "fixture-only";
+    queueMicrotask(() => $("sign-in-form").onsubmit({preventDefault() {}}));
+  };
+  page.fetch = async (url, options = {}) => {
+    if (!options.method) {
+      reads.push(url);
+      if (url === "/api/scanners") {
+        if (!available) throw new TypeError("Discovery interrupted");
+        return reply({scanners:available});
+      }
+      if (url === "/api/ping") {
+        if (delayPing) await delayPing;
+        return reply(legacy ? {library_key:state.home.source.key} :
+          {...answers(url), ff680w_pilot:capability});
+      }
+      if (url.startsWith("/api/calibration")) return reply(calibration);
+      if (url === "/api/state" && authReads) { authReads--; return reply({error:"Sign in"}, 401); }
+      return fixtureFetch(url, options);
+    }
+    if (url === "/api/session") return reply({});
+    if (["/api/upload","/api/import","/api/capture/check","/api/failed_scans/retry"].includes(url)) {
+      const body = JSON.parse(options.body);
+      imports.push({url, body});
+      if (url === "/api/capture/check") return reply({items:[]});
+      if (failure === "lost import") throw new TypeError(failure);
+      if (url === "/api/upload") return reply({already_added:true, upload_id:body.upload_id});
+      return reply(state.jobs.scan = lane(800 + imports.length, "import"));
+    }
+    attempts.push(url);
+    feedSettings(url, options);
+    if (whilePosting) await whilePosting();
+    if (failure === "offline") throw new TypeError("Dropped response. Try again.");
+    if (failure === "redirect") return {...reply({}), redirected:true};
+    if (failure === "broken") return {ok:true, status:200, json:async () => { throw new SyntaxError(); }};
+    if (failure === "missing") return reply({});
+    if (failure === "unrelated") return reply(lane(71, "import"));
+    if (failure === "legacy") return reply({...lane(72),kind:undefined});
+    if (failure) return reply({error:"Please scan again."}, failure);
+    return reply(state.jobs.scan = lane(attempts.length, url === "/api/calibration" ? "calibration" : "scan"));
+  };
+  const notice = html.match(/<dialog id="feed-dialog"[\s\S]*?<\/dialog>/)[0];
+  for (const word of ["inexpensive","flat","undamaged","loose","plain","uncoated","paper","plastic","sleeves","protected",
+    "holders","valuable","graded","thick stack","bends","resistance","misfeeds","damage","count"])
+    assert.ok(notice.includes(word), "Missing warning about " + word);
+  state.scanner = true;
+  state.jobs.scan = null;
+  await run("refresh()");
+  await run("loadScanners(false)");
+  run('showTab("scan"); chooseSource("feeder"); $("batch").value = "box03"; $("resolution").value = "300"');
+  await open();
+  const first = $("feed-start").onclick;
+  await first();
+  assert.equal(attempts.length, 0);
+  await open();
+  assert.equal($("feed-start").onclick, first, "Double-click replaced an open confirmation");
+  $("feed-cancel").onclick();
+  await expectNoPass(first);
+  await expectNoPass(async () => {
+    await open();
+    $("feed-check").checked = true;
+    $("feed-check").onchange();
+    await first();
+    dialog.oncancel();
+  });
+  await expectNoPass(async () => { await open(); run("feedReview.expires = Date.now() - 1"); await confirmFeed(); });
+  await assert.rejects(run('api("/api/scan", {})'), /Review the cards/);
+  await assert.rejects(run('api("/api/calibration", {})'), /Review the cards/);
+  await assert.rejects(run('requestJSON("/api/scan/ff680w", {method:"POST",redirect:"error"})'), /Review the cards/);
+  await expectNoPass(async () => { await open(); change("flip", true); await confirmFeed(); });
+  await expectNoPass(async () => { await open(); $("batch").value = "box04"; await confirmFeed(); });
+  await expectNoPass(async () => { await open(); run('state.home.source.key = "changed"'); await confirmFeed(); });
+  await run("refresh()");
+  await run("loadScanners(false)");
+  await expectNoPass(async () => {
+    await open();
+    state.jobs.scan = lane(69);
+    run("adopt(" + JSON.stringify(state.jobs) + ")");
+    await $("feed-start").onclick();
+    finish();
+  });
+  await expectNoPass(async () => {
+    await open();
+    state.jobs.scan = {...lane(70), state:"done"};
+    await confirmFeed();
+    run("adopt(" + JSON.stringify(state.jobs) + ")");
+  });
+  await expectNoPass(async () => { await open(); run('showTab("tools")'); });
+  run('showTab("scan")');
+  await send();
+  assert.equal(pass().resolution, 300);
+  assert.equal(pass().flip, true);
+  assert.ok(!("pilot_cards" in pass()) && !("device" in pass()));
+  await expectNoPass(open);
+  finish();
+
+  // Only a strict boolean and a selected endpoint from this discovery count.
+  for (const flag of [false, undefined, "true", 1]) {
+    capability = flag;
+    await run("loadScanners(false)");
+    $("feed-pilot").onclick();
+    assert.ok($("feed-modes").hidden && !run("pilotMode"));
+  }
+  capability = true;
+  await run("loadScanners(false)");
+  $("feed-pilot").onclick();
+  assert.deepEqual($("pilot-device").children.map(o => o.value), ["",net,usb]);
+  for (const value of ["", "epsonds:net:missing", "other:flatbed", "epsonds:net:bad name"]) {
+    $("pilot-device").value = value;
+    await expectNoPass(open);
+  }
+  $("pilot-device").value = usb;
+  for (const count of ["", "0", "2", "6", "11", "20"]) {
+    $("pilot-cards").value = count;
+    await expectNoPass(open);
+  }
+  const pilotPath = "/api/scan/ff680w";
+  $("fullarea").checked = $("single").checked = true;
+  for (const count of [1,3,4,5,10,10]) {
+    $("pilot-cards").value = String(count);
+    await send(open, pilotPath);
+    assert.match($("feed-load").textContent, new RegExp("exactly " + count + " card"));
+    assert.equal(pass().pilot_cards, count);
+    assert.equal(pass().device, usb);
+    assert.equal(pass().resolution, 600);
+    assert.equal(pass().single_sided, false);
+    assert.equal(pass().full_area, false);
+    assert.equal(pass().flip, true);
+    assert.ok(!("profile" in pass()) && !("capture_options" in pass()));
+    finish();
+  }
+  await expectNoPass(async () => { await open(); $("pilot-device").value = net; await confirmFeed(); });
+  await expectNoPass(async () => {
+    let release;
+    delayPing = new Promise(done => { release = done; });
+    await open();
+    const pending = confirmFeed();
+    $("pilot-cards").value = "4";
+    release();
+    await pending;
+    delayPing = null;
+  });
+  await expectNoPass(async () => { await open(); capability = false; await confirmFeed(); });
+  assert.ok(run("pilotMode") && $("scan").disabled && !$("feed-modes").hidden);
+  available = null;
+  await run("loadScanners(false)");
+  assert.ok(run("pilotMode") && !$("pilot-device").value && $("scan").disabled);
+  available = devices;
+  capability = true;
+  await run("loadScanners(false)");
+  $("pilot-device").value = net;
+  $("pilot-cards").value = "10";
+  change("second", true);
+  await send(open, pilotPath);
+  assert.equal(pass().pilot_cards, 1);
+  assert.ok(pass().second_look && !pass().single_sided && !pass().rescan_target);
+  finish();
+  assert.equal($("pilot-cards").value, "10");
+  assert.ok($("single").checked && $("fullarea").checked && $("resolution").value === "300");
+
+  // Every entry point validates the current original, not just the old row
+  // captured by a click handler. A guided step can move on another device.
+  run('state.cards.forEach(c => c.closer_look = ""); state.cards[0].closer_look = "Check corners"; $("closer").open = true; renderCloser()');
+  await send($("closerscan").onclick, pilotPath);
+  assert.equal(pass().pilot_cards, 1);
+  assert.ok(pass().second_look);
+  finish();
+  const original = run("state.cards[0]"), id = original.card_id;
+  const setup = () => run('prepareRescan("feeder", state.cards[0])');
+  for (const [property, value] of Object.entries({protection:"manual",grading_status:"submitted",value:"35",worth:"5",
+    price_ungraded:"5", price_dearest:"5", triage:"submit", miscut:"yes", set_aside:"Flagged", worth_grading:true})) {
+    const previous = original[property];
+    original[property] = value;
+    setup();
+    assert.equal(run("preparedRescan"), null, "Prepared a blocked " + property);
+    await expectNoPass($("closerscan").onclick);
+    original[property] = previous;
+  }
+  original.grading_status = "returned";
+  run('showRescanSetup(state.cards[0])');
+  assert.ok($("rescan-feeder").hidden && $("rescan-folder").disabled && $("rescan-photos").disabled);
+  $("rescan-close").onclick();
+  original.grading_status = "";
+  setup();
+  const stamp = original.scanned_at;
+  await expectNoPass(async () => { await open(); original.scanned_at = "replaced"; await confirmFeed(); });
+  original.scanned_at = stamp;
+  await expectNoPass(async () => { await open(); original.protection = "detected"; await confirmFeed(); });
+  original.protection = "";
+  await send(open, pilotPath);
+  assert.equal(pass().pilot_cards, 1);
+  assert.equal(pass().rescan_target, id);
+  assert.equal(pass().rescan_stamp, stamp);
+  finish();
+  run(`state.rescan_session = {step:"one", version:"v1", total:1, done:0, accepted:0, skipped:0, aside:0,
+    current:{card_id:state.cards[0].card_id, phase:"ready", message:"Feed the opposite edge first.", reason:"Corner"}};
+    openCenter("session")`);
+  const guided = () => run('scanSession(state.cards[0], "one")');
+  await expectNoPass(async () => { await guided(); run('state.rescan_session.step = "two"'); await confirmFeed(); });
+  run('state.rescan_session.step = "one"');
+  whilePosting = async () => {
+    await run('changeSession("skip")');
+    await guided();
+  };
+  await send(guided, pilotPath);
+  whilePosting = null;
+  assert.equal(pass().pilot_cards, 1);
+  assert.equal(pass().rescan_step, "one");
+  assert.equal(pass().rescan_target, id);
+  finish();
+  run('centerDialog.close(); state.rescan_session = null');
+  assert.ok(!run('captureAdvice("Feed the opposite edge first.")').includes("edge first"));
+  assert.ok(!run('jobMessage({kind:"scan",message:"Check USB, and press Scan feeder again."})').includes("again"));
+  assert.doesNotMatch(run('jobMessage({kind:"calibration",message:"Lost connection. Try again."})'), /try again/i);
+
+  // Neither a 401 followed by successful sign-in, nor a missing endpoint,
+  // redirect, dropped body or lost connection may repeat or switch the POST.
+  for (failure of [401,404,"redirect","offline","broken","missing","unrelated","legacy"]) {
+    if (failure === 401) authReads = 1;
+    const start = attempts.length;
+    await send(open, pilotPath);
+    await settled();
+    assert.ok(!$("feed-recovery").hidden && $("scan").disabled);
+    assert.match($("feed-result").textContent, /saved pages/);
+    assert.doesNotMatch($("feed-result").textContent, /try again|scan again/i);
+    await expectNoPass(open);
+    await $("feed-inspect").onclick();
+    assert.ok($("feed-recovery").hidden && run("pilotMode"));
+    if (state.home?.inbox) {
+      assert.ok($("inbox-dialog").open && run('reviewFlow.page === "history"'));
+      $("inbox-dialog").close();
+    }
+    assert.equal(attempts.length, start + 1);
+  }
+  assert.equal(authReads, 0);
+  failure = "";
+  $("feed-standard").onclick();
+  legacy = true;
+  setup();
+  await expectNoPass(async () => { await open(); await confirmFeed(); });
+  assert.ok(run("preparedRescan") && !run("pilotMode"));
+  run("clearPreparedRescan()");
+  legacy = false;
+  const webCrypto = page.crypto;
+  page.crypto = {getRandomValues:array => webCrypto.getRandomValues(array)};
+  await send();
+  finish();
+  page.crypto = undefined;
+  await expectNoPass(async () => { await open(); await confirmFeed(); });
+  page.crypto = webCrypto;
+
+  // Calibration and repeats use the same guard, preserving their own setup.
+  await run('$("calibration").open = true; $("device").value = "epsonds:net:pretend"; loadCalibration("new-stack")');
+  await expectNoPass(async () => { $("cal-start").onclick(); $("cal-face").value = "flipped"; await confirmFeed(); });
+  await send($("cal-start").onclick, "/api/calibration");
+  assert.equal(pass().card_count, 10);
+  assert.ok(pass().flipped && !("pilot_cards" in pass()));
+  finish();
+  await settled();
+  await run('loadCalibration("new")');
+  await send($("cal-start").onclick, "/api/calibration");
+  assert.equal(pass().card_count, 1);
+  finish();
+  await settled();
+  failure = 401;
+  authReads = 1;
+  await send($("cal-start").onclick, "/api/calibration");
+  await settled();
+  assert.ok($("cal-start").disabled && !$("feed-recovery").hidden);
+  await $("feed-inspect").onclick();
+  assert.ok($("feed-recovery").hidden && !authReads);
+  failure = "";
+
+  // Independently retain each protection declaration through changes, lost
+  // replies, failed jobs, protected second-look conflicts and source switches.
+  run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"front"}])');
+  change("protected-input", true);
+  run('showTab("home"); showTab("scan"); chooseSource("folder")');
+  assert.ok(!$("protected-input").checked);
+  $("folder").value = "/fixture";
+  change("protected-input", true);
+  change("second", true);
+  await $("import").onclick();
+  assert.ok($("protected-input").checked && !$("protection-conflict").hidden && !imports.length);
+  change("second", false);
+  failure = "lost import";
+  await $("import").onclick();
+  assert.ok($("protected-input").checked && imports.at(-1).body.protected);
+  run('chooseSource("feeder")');
+  await expectNoPass(open);
+  run('chooseSource("photos")');
+  change("photo-second", true);
+  await $("upload").onclick();
+  assert.ok($("protected-input").checked && imports.length === 1);
+  change("photo-second", false);
+  await $("upload").onclick();
+  const lost = imports.at(-1);
+  assert.equal(lost.url, "/api/upload");
+  assert.ok(lost.body.protected && !lost.body.second_look);
+  run('chooseSource("folder")');
+  assert.ok($("protected-input").checked);
+  failure = "";
+  await $("import").onclick();
+  state.jobs.scan.state = "failed";
+  run("adopt(" + JSON.stringify(state.jobs) + ")");
+  assert.ok($("protected-input").checked);
+  await $("import").onclick();
+  finish();
+  run('chooseSource("photos")');
+  await $("upload").onclick();
+  assert.equal(imports.at(-1).body.upload_id, lost.body.upload_id);
+  assert.ok(!$("protected-input").checked);
+  run('chooseSource("folder")');
+  assert.ok($("protected-input").checked);
+  const before = imports.length;
+  legacy = true;
+  await $("import").onclick();
+  assert.ok($("protected-input").checked && imports.length === before);
+  assert.ok(imports.every(({body}) => body.protected && !body.second_look && body.check_before_add &&
+    !("request_id" in body) && !("loose_confirmed" in body) && !("pilot_cards" in body)));
+  $("clear-folder").onclick();
+  assert.ok(!$("protected-input").checked && !$("folder").value);
+  assert.ok(reads.includes("/api/jobs") && reads.includes("/api/ping"));
+  const protectedCount = imports.length;
+  // Saved scans are a file import, even on servers without the new pilot.
+  run('state.failed_scans = [{name:"saved", batch:"oldbox", pages:2}]; renderFailedScans()');
+  await expectNoPass($("failedlist").children[0].children[1].onclick);
+  assert.deepEqual(imports.at(-1), {url:"/api/failed_scans/retry",
+    body:{name:"saved", batch:"oldbox", check_before_add:true}});
+  page.fetch = fixtureFetch;
+  return {confirmed:attempts.length, pilot:attempts.filter(path => path === pilotPath).length,
+    calibration:attempts.filter(path => path === "/api/calibration").length, protected:protectedCount};
+}
 
 (async () => {
   if (sample) (await import("../frontend/build.mjs")).checkSources();
@@ -224,12 +642,17 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     report.reconnected = getElementById("connection-notice").hidden && !getElementById("import").disabled;
   }
   try { report.cards = vm.runInContext("state.cards.length", page); } catch (error) { errors.push(String(error)); }
-  if (flags.some(f => ["--first-card","--rescan","--collection","--protection"].includes(f)) && !errors.length) {
-    page.crypto = require("crypto").webcrypto;
+  if ((testFeeder || flags.some(f => ["--first-card","--rescan","--collection","--protection"].includes(f))) && !errors.length) {
     page.URL = {createObjectURL: file => "blob:" + file.name, revokeObjectURL() {}};
     page.FileReader = class {
       readAsDataURL(file) { this.result = "data:image/jpeg;base64," + file.name; this.onload(); }
     };
+  }
+  if (flags.some(f => ["--rescan","--workspace","--stack","--borders"].includes(f)) && !errors.length) {
+    state.scanner = true;
+    vm.runInContext(`state.scanner = scannersLoaded = true;
+      detectedScanners = [{device:"epsonds:net:pretend", label:"Test Epson", preferred:true}];
+      updateScanMode();`, page);
   }
   if (flags.includes("--browse") && !errors.length) {
     report.browse = vm.runInContext(`(() => {
@@ -974,10 +1397,10 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         return {ok:true, json:async () => ({already_added:true})};
       }
       if (url !== "/api/scan") return ordinaryFetch(url, options);
-      if (!result.firstAttempt) result.firstAttempt = JSON.parse(options.body);
-      else result.request = JSON.parse(options.body);
+      if (!result.firstAttempt) result.firstAttempt = feedSettings(url, options);
+      else result.request = feedSettings(url, options);
       const number = result.request ? 8 : 7;
-      return {ok:true, json:async () => ({lane:"scan", number, state:"running", name:"Scan", log:[]})};
+      return {ok:true, json:async () => ({lane:"scan", kind:"scan", number, state:"running", name:"Scan", log:[]})};
     };
     const setup = source => run('selected = state.cards[0].card_id; prepareRescan("' + source + '")');
     const options = () => run('[$("resolution").value, $("single").checked, $("second").checked, $("photo-second").checked]');
@@ -986,10 +1409,13 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     result.prepared = options();
     result.locked = run('[$("resolution").disabled, $("single").disabled, $("closerscan").disabled]');
     await getElementById("scan").onclick();
+    await confirmFeed();
     result.waiting = options();
-    run('adopt({scan:{lane:"scan", number:7, state:"failed", name:"Scan", log:[], message:"Feeder empty"}})');
+    state.jobs.scan = {lane:"scan", number:7, state:"failed", name:"Scan", log:[], message:"Feeder empty"};
+    run("adopt(" + JSON.stringify(state.jobs) + ")");
     result.afterFailure = options();
     await getElementById("scan").onclick();
+    await confirmFeed();
     run('adopt({scan:{lane:"scan", number:8, state:"done", name:"Scan", log:[], card_ids:["new"]}})');
     result.afterRecovery = options();
     result.saved = kept["cards.resolution"];
@@ -1134,8 +1560,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
         return reply({confirmed:true, price:"2.61"});
       }
       if (url === "/api/scan") {
-        result.scan = JSON.parse(options.body);
-        return reply({lane:"scan", number:1, state:"done", log:[], message:"Saved"});
+        result.scan = feedSettings(url, options);
+        return reply({lane:"scan", kind:"scan", number:1, state:"done", log:[], message:"Saved"});
       }
       return ordinaryFetch(url, options);
     };
@@ -1158,6 +1584,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     run("selected = null");
     run('identityDialog.close(); openCenter("session")');
     await run("scanSession(state.cards[0], state.rescan_session.step)");
+    await confirmFeed();
     result.photo = run('prepareRescan("photos", state.cards[0], state.rescan_session.step); rescanFields(true)');
     result.folder = run('prepareRescan("folder", state.cards[0], state.rescan_session.step); rescanFields(true)');
     page.fetch = ordinaryFetch;
@@ -1239,20 +1666,22 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--stack") + 1], "utf8"));
     const posts = [];
     page.fetch = async (url, options) => {
+      if (url === "/api/jobs") return {ok:true, json:async () => state.jobs};
       if (options.method === "POST") {
-        posts.push([url, JSON.parse(options.body)]);
+        posts.push([url, feedSettings(url, options)]);
         return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
           name: "Calibrate scanner", log: [] }) };
       }
       return { ok: true, json: async () => data };
     };
     page.scanner = { device: data.test_device, preferred: true, label: "Test scanner" };
-    await vm.runInContext('detectedScanners = [scanner]; $("calibration").open = true; loadCalibration("new-stack")', page);
+    await vm.runInContext('showTab("scan"); chooseSource("feeder"); detectedScanners = [scanner]; $("calibration").open = true; loadCalibration("new-stack")', page);
     const feed = getElementById("cal-feed").value, face = getElementById("cal-face");
     face.value = "flipped";
     face.onchange();
     const button = getElementById("cal-start");
     await button.onclick();
+    await confirmFeed();
     await button.onclick();
     report.stack = { posts, feed, blocked: button.disabled };
   }
@@ -1284,15 +1713,16 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--borders") + 1], "utf8"));
     const posts = [];
     page.fetch = async (url, options) => {
+      if (url === "/api/jobs") return {ok:true, json:async () => state.jobs};
       if (options.method === "POST") {
-        posts.push([url, JSON.parse(options.body)]);
+        posts.push([url, feedSettings(url, options)]);
         return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
           name: "Calibrate scanner", log: [] }) };
       }
       return { ok: true, json: async () => data };
     };
     page.devices = Object.keys(data.inspections).map(device => ({ device, preferred: true, label: "Test Epson" }));
-    await vm.runInContext('detectedScanners = devices; $("calibration").open = true; loadCalibration()', page);
+    await vm.runInContext('showTab("scan"); chooseSource("feeder"); detectedScanners = devices; $("calibration").open = true; loadCalibration()', page);
     const start = getElementById("cal-start"), picker = getElementById("cal-device");
     const select = label => getElementById("cal-grid").children.find(b =>
       b.tagName === "BUTTON" && b.ariaLabel.startsWith("300 dpi · " + label + ", edge A"));
@@ -1331,6 +1761,7 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     quality.onchange();
     select("Extra border").onclick();
     await start.onclick();
+    await confirmFeed();
     await start.onclick();
   }
   if (flags.includes("--boundary") && !errors.length) {
@@ -1361,6 +1792,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
   }
   if (moment && !errors.length) report.wrong = await moment();
   report.tiles = getElementById("grid").children.length;
+  if (testFeeder && !errors.length) report.feeder = await verifyFeeder(html);
+  if (flags.length && feedRequests.length) report.feedRequests = feedRequests;
   report.errors = errors;
   if (errors.length) process.exitCode = 1;
   process.stdout.write(JSON.stringify(report));

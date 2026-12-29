@@ -36,6 +36,34 @@
 }
 .feed-guide svg { width:clamp(78px, 18vw, 146px); color:var(--accent); flex:none; }
 #intake .feed-guide p { margin:5px 0 0; line-height:1.45; color:var(--ink); }
+#feed-modes { display: flex; margin-bottom: 14px; }
+#feed-modes button { flex: 1; min-height: 42px; font-size: 15px; white-space: normal; }
+#pilot-options { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 14px; }
+#pilot-options label { margin-top: 0; }
+#pilot-options select { font-size: 16px; min-width: 0; }
+#pilot-single { display: block; padding: 10px 12px; background: var(--panel-2); border-radius: var(--radius-sm); }
+#clear-folder { margin-top: 8px; }
+#pilot-hint { grid-column: 1 / -1; }
+#feed-dialog { overflow-wrap: anywhere; }
+#feed-dialog .check {
+  padding: 14px; margin: 16px 0; border-radius: var(--radius-sm);
+  background: var(--accent-soft); line-height: 1.5; font-size: 16px;
+}
+#feed-check { width: 19px; height: 19px; }
+#feed-settings {
+  display: grid; gap: 4px; padding: 12px 14px; border-radius: var(--radius-sm);
+  background: var(--panel-2); line-height: 1.4; margin-bottom: 14px; font-size: 15px;
+}
+#feed-settings small { color: var(--muted); font-size: 14px; }
+#feed-dialog button, #feed-recovery button { min-height: 44px; white-space: normal; }
+#feed-recovery {
+  display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+  padding: 14px 16px; margin-bottom: 12px; border-radius: var(--radius-sm);
+  background: var(--warn-soft); color: var(--warn); scroll-margin-top: 100px;
+}
+#feed-result { flex: 1 1 260px; }
+#intake :is(#protection-conflict, #feed-blocked) { color: var(--warn); }
+#feed-blocked button { margin-left: 6px; }
 #intake #welcome { max-width: 47ch; margin: 7px 0 0; text-wrap: pretty; }
 .destination label { margin: 0 0 4px; }
 #batch, #folder { font-size: 16px; }
@@ -124,4 +152,10 @@
   .photo-actions button { flex: 1 1 auto; }
   #readerline .text { min-width: calc(100% - 20px); }
   #readerline button { flex: 1; }
+}
+@media (max-width: 430px) {
+  #pilot-options { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  #feed-modes button { font-size: 14px; padding-inline: 5px; }
+  .feed-guide { padding: 14px; gap: 12px; }
+  .feed-guide svg { width: 58px; }
 }
