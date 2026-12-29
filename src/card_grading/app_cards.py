@@ -17,6 +17,7 @@ from card_grading import (
     condition,
     confidence,
     duplicates,
+    edge_review,
     grader,
     identify,
     load_history,
@@ -453,8 +454,9 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
     support = scan_backing.support(sources, images)
     scans = [(front, back, cut, None, resolution) for front, back, cut, resolution in images]
+    review = support or any(edge_review.direct_pair(row) for row in sources or ())
     assessed = (condition.assess_scans(scans, dpi, support=support, review_sources=sources)
-                if support else condition.assess_scans(scans, dpi))
+                if review else condition.assess_scans(scans, dpi))
     card_scans, centrings, edges, starts = [], [], [], []
     print_conflict = False
     for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):

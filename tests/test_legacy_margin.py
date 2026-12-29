@@ -28,13 +28,14 @@ def test_working_pair_changes_during_margin_check_cannot_be_cleared(tmp_path, mo
     assert evidence_checks._editable_margin(tmp_path, row) == "missing"
 
 
-@pytest.mark.parametrize("retained,missing", [
+@pytest.mark.parametrize("retained,variant", [
     (False, ""), (True, ""), (False, "input_hash"), (True, "working_dpi"),
+    (True, "marker"), (True, "png"),
 ])
 @pytest.mark.parametrize("repeated", [False, True])
 @pytest.mark.parametrize("measurement_seal", [False, True])
 def test_legacy_working_jpeg_review_preserves_current_measurements(
-        tmp_path, monkeypatch, retained, missing, repeated, measurement_seal):
+        tmp_path, monkeypatch, retained, variant, repeated, measurement_seal):
     def forbidden(*args, **kwargs):
         pytest.fail("Unexpected scanner or model call")
 
@@ -64,12 +65,16 @@ def test_legacy_working_jpeg_review_preserves_current_measurements(
             image = Image.fromarray(np.pad(trimmed, ((2, 2), (2, 2), (0, 0)), mode="wrap"))
             encoded = io.BytesIO()
             image.save(encoded, format="JPEG", dpi=(300, 300), quality=quality)
-        if not retained and not (side == "front" and missing == "input_hash"):
+        if not retained and not (side == "front" and variant == "input_hash"):
             row[side + "_input_sha256"] = hashlib.sha256(encoded.getvalue()).hexdigest()
         path = folder / f"Box-0001_{side}.jpg"
         with Image.open(encoded) as original:
             # The catalogue retains the calibrated density even when an edited JPEG has lost its tag.
-            options = {} if side == "back" and missing == "working_dpi" else {"dpi": (300, 300)}
+            options = {} if side == "back" and variant == "working_dpi" else {"dpi": (300, 300)}
+            if side == "back" and variant == "marker":
+                options["comment"] = b"CardAtlas feed edge: top"
+            if side == "back" and variant == "png":
+                options["format"] = "PNG"
             original.save(path, quality=95, **options)
         row[side + "_file"] = str(path.relative_to(tmp_path))
     app.write_catalogue(tmp_path, list(row), [row])

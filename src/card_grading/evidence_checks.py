@@ -47,18 +47,19 @@ def _scale_reading(path: Path, stamp: tuple, dpi: str, card_size: str) -> tuple[
 
 
 @lru_cache(maxsize=8192)
-def _repeated_margin(path: Path, stamp: tuple, recorded_dpi: float = 0) -> str:
+def _working_margin(path: Path, stamp: tuple, recorded_dpi: float = 0) -> str:
     """An edit can lose its density tag without changing the pixels along the border."""
     try:
         if not stamp or path.resolve() != path:
             return "missing"
         with Image.open(path) as image:
             dpi = scans.stated_dpi(image) or recorded_dpi
-            repeated = (image.format in ("JPEG", "TIFF") and dpi and not scans.feed_edge(image)
-                        and scan_backing.export_hold(image, dpi, copies_only=True))
+            hold = dpi and scan_backing.export_hold(image, dpi, working=True)
         if scanner_evidence.file_stamp(path) != stamp:
             return scan_backing.RECHECK
-        return scan_backing.REPEATED_MARGIN if repeated else ""
+        if not hold:
+            return ""
+        return scan_backing.UNCLEAR_MARGIN if hold.get("issue") == "clearance" else scan_backing.REPEATED_MARGIN
     except (OSError, RuntimeError, ValueError, SyntaxError, Image.DecompressionBombError):
         return "missing"
 
@@ -72,13 +73,21 @@ def _editable_margin(library: Path, row: dict) -> str:
                    or row.get(side + "_crop_sha256")
                    for side in ("front", "back"))):
         return ""
+    # A partial measurement can retain its existing bound. A claim of all eight
+    # visible corners must agree with the working perimeter on both faces.
+    complete = all(str(row.get(k)) == "4" for k in ("corners_seen", "back_corners_seen"))
+    clearance = ""
     for side in ("front", "back"):
         relative = Path(row.get(side + "_file") or "")
         if relative.is_relative_to("images") and ".." not in relative.parts:
             path = library.resolve() / relative
-            if issue := _repeated_margin(path, scanner_evidence.file_stamp(path), scans.valid_dpi(row.get("dpi"))):
+            issue = _working_margin(path, scanner_evidence.file_stamp(path), scans.valid_dpi(row.get("dpi")))
+            if issue == scan_backing.UNCLEAR_MARGIN:
+                if complete:
+                    clearance = issue
+            elif issue:
                 return issue
-    return ""
+    return clearance
 
 
 def inconsistent_scale(library: Path, row: dict) -> bool:

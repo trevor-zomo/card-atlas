@@ -42,7 +42,10 @@ MERGED_TIPS = "merged_corner_sites"
 OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS)
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
-PROJECTION_HOLDS = (RECHECK, REPEATED_MARGIN)
+UNCLEAR_MARGIN = "backing_clearance_review"
+PROJECTION_HOLDS = (RECHECK, REPEATED_MARGIN, UNCLEAR_MARGIN)
+CLEARANCE_ADVICE = ("The image shows too little clear backing at an edge. Inspect the original or use a separate "
+                    "image showing all four edges.")
 REPEATED_ADVICE = "The saved image shows a repeating pattern at the border. Check the original scan before grading."
 RECHECK_ADVICE = "The current scans do not confirm the saved measurements. Check the findings and measure again."
 _READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", "centering_top_bottom",
@@ -53,6 +56,8 @@ def review_advice(row: dict) -> str:
     """Keep physical observations visible while a disputed result has no numeric projection."""
     if row.get(RECHECK):
         return RECHECK_ADVICE
+    if row.get(UNCLEAR_MARGIN):
+        return CLEARANCE_ADVICE
     if row.get(REPEATED_MARGIN):
         return REPEATED_ADVICE
     return next((why for field, why in REVIEW_SIGNALS.items() if row.get(field)), "")
@@ -319,16 +324,12 @@ def _copied_rim(pixels: np.ndarray, depth: int) -> bool:
     return depth >= 2 and _copied_outer_pair(pixels)
 
 
-def _thin_surround(image: Image.Image, dpi: float, *, copies_only: bool = False) -> bool:
-    """A conversion can discard the feed marker while retaining too little real backing.
-
-    A neutral scanner surround on three sides is enough to check a possibly clipped
-    fourth edge. This check may withhold a reading but never confirms a transfer.
-    """
-    from card_grading import boundary, calibration, capture, rgb
+def _neutral_surround(image: Image.Image) -> tuple[np.ndarray, np.ndarray] | None:
+    """Three neutral strips allow a check of the remaining edge, never proof of backing."""
+    from card_grading import boundary, capture, rgb
 
     if min(image.size) < boundary.MIN_SIDE:
-        return False
+        return None
     pixels = rgb.pixels(image)
     strips = boundary._strips(pixels, ceil(condition.MIN_SURROUND_PIXELS))
     bands = np.array([np.median(strip.reshape(-1, 3), axis=0) for strip in strips])
@@ -338,9 +339,17 @@ def _thin_surround(image: Image.Image, dpi: float, *, copies_only: bool = False)
     neutral = ((np.ptp(bands, axis=1) <= 28) & (bands[:, 0] - bands[:, 2] <= 8)
                & (bands.min(axis=1) >= capture.FEEDER_BACKING_MIN) & (bands.min(axis=1) <= 222))
     if np.count_nonzero(neutral & (abs(bands - colour).max(axis=1) < capture.BACKING_MIN_CONTRAST)) < 3:
+        return None
+    return pixels, colour
+
+
+def _thin_surround(image: Image.Image, dpi: float) -> bool:
+    """A conversion can discard the feed marker while retaining too little real backing."""
+    from card_grading import boundary, calibration, capture
+
+    if not (surround := _neutral_surround(image)):
         return False
-    if copies_only:
-        return _copied_outer_pair(pixels, check_fill=True)
+    pixels, colour = surround
     gaps = calibration._margins(calibration._edges(pixels, colour, dpi), "tight_px")
     required = ceil(capture.EXTRACT_SURROUND_MM * dpi / 25.4)
     if any(px is None or px < required for px in gaps.values()) or _copied_rim(pixels, required):
@@ -360,15 +369,27 @@ def _thin_surround(image: Image.Image, dpi: float, *, copies_only: bool = False)
     return False
 
 
-def export_hold(image: Image.Image, dpi: float | None, *, copies_only: bool = False) -> dict | None:
+def export_hold(image: Image.Image, dpi: float | None, *, copies_only: bool = False,
+                working: bool = False) -> dict | None:
     """A cropped, resized or reimported feeder page cannot gain backing from the edit."""
     from card_grading import capture
 
     if not dpi:
         return {"issue": "dpi"} if scans.feed_edge(image) else None
-    # Direct imports have no folder or acquisition receipt. Only veto observed two-row copying or fill.
-    if copies_only and not scans.feed_edge(image):
-        return {"dpi": round(dpi)} if _thin_surround(image, dpi, copies_only=True) else None
+    # Deskew can itself add a marker to a working crop. It neither proves a scan nor exempts the pixels.
+    if working or (copies_only and not scans.feed_edge(image)):
+        if surround := _neutral_surround(image):
+            pixels, colour = surround
+            if _copied_outer_pair(pixels, check_fill=True):
+                return {"dpi": round(dpi)}
+            if working:
+                # Check the saved crop only for a contradiction. It cannot establish the raw 0.5 mm margin.
+                from card_grading import calibration
+
+                gaps = calibration._margins(calibration._edges(pixels, colour, dpi), "tight_px")
+                if any(px is not None and px < condition.MIN_SURROUND_PIXELS for px in gaps.values()):
+                    return {"issue": "clearance", "dpi": round(dpi)}
+        return None
     short, long = sorted(image.size)
     tolerance = capture.CARD_SIZE_TOLERANCE
     # Approximate dimensions can only withhold a reading. They cannot set DPI,

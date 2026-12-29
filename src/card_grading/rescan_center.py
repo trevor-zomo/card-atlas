@@ -586,6 +586,9 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
                 or view.get(scan_backing.COLUMN) in scan_backing.HOLDS):
             continue
         if measurement_review.active(row, record):
+            # The protected recheck can describe different sites from the saved findings.
+            if not record.get("manual") and (record.get("hold_run") or measurement_review.grading_hold(row, record)):
+                record = record | {"reason": "Latest check (not applied) — " + record["reason"]}
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),
                         requested=True)
             grade_explanation.requested_rescan(review, record)

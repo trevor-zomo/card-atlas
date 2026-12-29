@@ -164,18 +164,28 @@ def near_corners(pixels: np.ndarray, dpi: float, outline, excluded=(), obscured=
     return _readings(pixels, dpi, excluded, condition.CORNERS, outline=outline, obscured=obscured)[2]
 
 
-def _sites(row: dict, image: Image.Image, dpi: float, side: str) -> set[str]:
-    """The caller verifies original and crop bytes. Require a matching receipt and local clearance here."""
-    from card_grading import capture, protection, scan_backing
+def direct_pair(row: dict) -> bool:
+    """A direct pair can expose an obstruction without proving any scanner clearance."""
+    return bool(row.get("scan_pairing") == "direct" and not row.get("capture_source")
+                and not row.get("source_digest") and not row.get("folder_originals")
+                and all(row.get(side + "_file") and row.get(side + "_input_sha256")
+                        and not row.get(side + "_backing") for side in ("front", "back")))
 
-    if (row.get("capture_source") != "scanner" or row.get("card_size") != scans.STANDARD
-            or not row.get("source_digest") or row.get("folder_originals")
-            or capture.pair_flagged(row) or protection.held(row)
-            or row.get(scan_backing.COLUMN) in (*scan_backing.HOLDS, "unverified")
-            or not row.get(side + "_input_sha256") or not row.get(side + "_crop_sha256")
-            or not row.get(side + "_backing_sha256") or scan_backing.issue(row)
+
+def _sites(row: dict, image: Image.Image, dpi: float, side: str) -> set[str]:
+    """Select locations for warning checks only. Never add backing or measured sites."""
+    from card_grading import capture, condition, protection, scan_backing
+
+    if (row.get("card_size") != scans.STANDARD or capture.pair_flagged(row) or protection.held(row)
+            or row.get(scan_backing.COLUMN) in (*scan_backing.HOLDS, "unverified") or scan_backing.issue(row)
             or image.mode != "RGB" or dpi not in (300, 600) or dpi != scans.valid_dpi(row.get("dpi"))
             or scans.scale_conflict(row, image) or scans._from_camera(image)):
+        return set()
+    if direct_pair(row):
+        return set(condition.CORNERS).union(EDGES)
+    if (row.get("capture_source") != "scanner" or not row.get("source_digest") or row.get("folder_originals")
+            or not row.get(side + "_input_sha256") or not row.get(side + "_crop_sha256")
+            or not row.get(side + "_backing_sha256")):
         return set()
     pair = (image, None) if side == "front" else (None, image)
     support = scan_backing.support([row], [pair])
