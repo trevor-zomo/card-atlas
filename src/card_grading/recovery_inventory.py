@@ -8,6 +8,7 @@ The result has no publication, retry, removal or selection authority.
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -90,7 +91,23 @@ def _readback(folder: Path, names: set[str], meta: dict, received: object) -> tu
     return hashes, complete
 
 
-def _page(folder: Path, number: int, names: set[str], hashes: dict, records: list, issue: str) -> dict:
+class _PairChecks:
+    """One operation's successful pixel checks. No file identity or receipt validation is cached."""
+
+    def __init__(self):
+        self._verified: set[str] = set()
+
+    def verify(self, tiff: Path, jpeg: Path, info: dict) -> None:
+        # _page first checks both SHA-256 fields against the independent inventory and files.
+        # Include every readback field and preserve JSON types (True, 1 and 1.0 differ).
+        key = json.dumps(info, sort_keys=True, allow_nan=False)
+        if key not in self._verified:
+            evidence._check_pair(tiff, jpeg, info, 600, pilot=True, window=list(card_driver.PILOT_WINDOW), detail=True)
+            self._verified.add(key)
+
+
+def _page(folder: Path, number: int, names: set[str], hashes: dict, records: list, issue: str,
+          checks: _PairChecks | None = None) -> dict:
     stem = f"page_{number:04d}"
     present = [stem + ext for ext in (*_ORIGINALS, *_PARTS) if stem + ext in names]
     page = {"page": number, "files": present}
@@ -115,15 +132,15 @@ def _page(folder: Path, number: int, names: set[str], hashes: dict, records: lis
         if not evidence.matches(folder / name, hashes[name]):
             return page | {"status": "failed", "reason": f"{name} changed after acquisition."}
     try:
-        evidence._check_pair(folder / tiff, folder / jpeg, info, 600, pilot=True,
-                             window=list(card_driver.PILOT_WINDOW), detail=True)
+        (checks if type(checks) is _PairChecks else _PairChecks()).verify(folder / tiff, folder / jpeg, info)
     except CaptureError as error:
         status = "blocked" if isinstance(error.__cause__, strict_jpeg.Unavailable) else "failed"
         return page | {"status": status, "reason": str(error)}
     return page | {"status": "verified", "channel": channel}
 
 
-def inspect_saved_pilot(library: Path, name: str, *, load_id: str | None = None) -> dict:
+def inspect_saved_pilot(library: Path, name: str, *, load_id: str | None = None,
+                        _checks: _PairChecks | None = None) -> dict:
     """Inspect one stopped load on demand. Return JSON-safe evidence, never an import or retry token."""
     if (not isinstance(name, str) or not name or name.startswith(".") or name != name.strip()
             or "/" in name or "\\" in name or "\0" in name):
@@ -149,7 +166,7 @@ def inspect_saved_pilot(library: Path, name: str, *, load_id: str | None = None)
             hashes, records, issue = {}, [], str(error)
         positions, verified, prefix = [], [], 0
         for position in range(1, count + 1):
-            pair = [_page(folder, number, names, hashes, records, issue)
+            pair = [_page(folder, number, names, hashes, records, issue, _checks)
                     for number in (position * 2 - 1, position * 2)]
             if all(p["status"] == "verified" for p in pair):
                 verified.append(position)

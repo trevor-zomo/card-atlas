@@ -99,6 +99,7 @@ function showTab(name, keep = true) {
   // A calibration-only launch hides the tab bar. Leave the usual landing tab intact.
   if (location.search === "?calibration=1") { name = "scan"; keep = false; }
   name = TABS.includes(name) ? name : "home";
+  if (name !== "scan") clearPositionCheck();
   if (keep) store("tab", name);
   if (keep && location.hash.slice(1) !== name) {
     if (TABS.includes(location.hash.slice(1))) history.pushState(null, "", "#" + name);

@@ -92,7 +92,9 @@ public final class AppStore: ObservableObject {
             defaults.set(authToken, forKey: Keys.authToken)
         }
     }
-    @Published public internal(set) var connectionStatus: ConnectionStatus = .connecting
+    @Published public internal(set) var connectionStatus: ConnectionStatus = .connecting {
+        didSet { if !connectionStatus.isOnline { pilotSelection = nil } }
+    }
     @Published public private(set) var lastSyncedAt: Date?
     @Published public internal(set) var cacheStats: CacheStats = .empty
     @Published public internal(set) var prefetchProgress: (done: Int, total: Int)?
@@ -101,8 +103,9 @@ public final class AppStore: ObservableObject {
 
     @Published public internal(set) var state: AppState = .empty {
         didSet {
-            if feederCheckComplete && (state.failedScans != oldValue.failedScans || state.setAsideScans != oldValue.setAsideScans) {
-                feederCheckComplete = false
+            if state.failedScans != oldValue.failedScans || state.setAsideScans != oldValue.setAsideScans {
+                if feederCheckComplete { feederCheckComplete = false }
+                pilotSelection = nil
             }
             if state.library != oldValue.library || state.home?.source.key != oldValue.home?.source.key {
                 if preparedRescanID != nil { scanSecondLook = false }
@@ -140,7 +143,10 @@ public final class AppStore: ObservableObject {
     // Keep an interrupted pass tied to its original library across reconnects and relaunches.
     // No request body, credential or reusable consent is stored.
     @Published var pendingFeederChecks: Set<String> {
-        didSet { saveFeederChecks() }
+        didSet {
+            if pendingFeederChecks != oldValue { pilotSelection = nil }
+            saveFeederChecks()
+        }
     }
 
     /// A running physical job already blocks this window. On a cold start its outcome
@@ -156,6 +162,9 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var isCheckingFeeder = false
     @Published public internal(set) var restoringScanID: String?
     @Published public internal(set) var inspectingScanID: String?
+    /// One open position check and at most one matching comparison. Never cached across sessions.
+    @Published var pilotSelection: (check: UUID, comparison: UUID?, source: String, client: UUID)?
+    @Published var addingSavedPilot = false
     @Published public internal(set) var feederCheckComplete = false
     @Published public internal(set) var isPreparingFolder = false
     @Published public internal(set) var isCheckingReader: Bool = false
@@ -176,6 +185,7 @@ public final class AppStore: ObservableObject {
         didSet {
             // Refreshes, uploads and cancellations can all replace the last visible job.
             guard !oldValue.sameFeeder(as: jobs) || scanJobSource != collectionSource else { return }
+            pilotSelection = nil
             feederCheckComplete = false
             if let old = oldValue.scan, old.isRunning, old.isFeederJob, let source = scanJobSource,
                source != collectionSource || jobs.scan?.matchesScan(old) != true {
@@ -197,7 +207,9 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var hasLanes: Bool = false
     /// The rows of the activity strip that the owner has put away (see `ActivityRow.signature`).
     @Published public internal(set) var dismissedRows: Set<String> = []
-    @Published public internal(set) var pollDisconnected: Bool = false
+    @Published public internal(set) var pollDisconnected: Bool = false {
+        didSet { if pollDisconnected { pilotSelection = nil } }
+    }
     @Published public var imageVersions: [String: Int] = [:]
 
     // MARK: - Navigation & Filters
@@ -234,7 +246,10 @@ public final class AppStore: ObservableObject {
     @Published public var pilotDevice = ""
     @Published public var pilotCards = 1
     @Published public var protectedFolder: Bool {
-        didSet { defaults.set(protectedFolder, forKey: Keys.protectedFolder) }
+        didSet {
+            if protectedFolder != oldValue { pilotSelection = nil }
+            defaults.set(protectedFolder, forKey: Keys.protectedFolder)
+        }
     }
     @Published public var scanFullArea: Bool = false
     @Published public var scanFlip: Bool = false
@@ -525,6 +540,8 @@ public final class AppStore: ObservableObject {
         isCheckingFeeder = false
         restoringScanID = nil
         inspectingScanID = nil
+        pilotSelection = nil
+        addingSavedPilot = false
         feederCheckComplete = false
         isCheckingReader = false
         isCheckingGrader = false

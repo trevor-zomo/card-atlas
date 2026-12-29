@@ -1,5 +1,7 @@
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 @testable import CardGradingKit
 
 /// A server that answers by what the test says, and remembers what it was asked.
@@ -107,7 +109,7 @@ private let scannerList = """
 private func job(
     _ number: Int, _ name: String, lane: String, kind: String, state: String = "running", message: String = "",
     problem: String = "", step: String = "", done: Int = 0, total: Int = 0, automatic: Bool = false,
-    log: [String] = [], uploadId: String? = nil
+    log: [String] = [], uploadId: String? = nil, recoveryID: String? = nil
 ) -> String {
     let lines = log.map { "\"\($0)\"" }.joined(separator: ", ")
     return """
@@ -115,7 +117,7 @@ private func job(
      "log": [\(lines)], "cancellable": \(state == "running"), "lane": "\(lane)", "kind": "\(kind)",
      "automatic": \(automatic), "step": "\(step)", "done": \(done), "total": \(total),
      "started_at": "2026-11-22T10:00:00", "finished_at": "\(state == "running" ? "" : "2026-11-22T10:01:30")"
-     \(uploadId.map { ", \"upload_id\": \"\($0)\"" } ?? "")}
+     \(uploadId.map { ", \"upload_id\": \"\($0)\"" } ?? "")\(recoveryID.map { ", \"load_id\": \"\($0)\"" } ?? "")}
     """
 }
 
@@ -1893,6 +1895,222 @@ struct LanesTests {
                 #expect(await operation.value == nil)
                 #expect(store.inspectingScanID == nil)
             }
+        }
+    }
+
+    private let comparePath = "/api/failed_scans/compare"
+    private let recoverPath = "/api/failed_scans/recover"
+    private var shortPilot: FailedScan {
+        FailedScan(name: "stopped", pages: 4, incomplete: 1, missing: 2, reviewLoadID: inspectionID)
+    }
+    private var shortInspection: String {
+        """
+        {"name":"stopped","load_id":"\(inspectionID)","review_only":true,"expected_positions":3,
+         "verified_positions":[1],"verified_prefix":1,"unassigned":0,"positions":[
+          {"position":1,"pages":[
+           {"page":1,"status":"verified","files":["page_0001.jpg","page_0001.tif"],"channel":"front"},
+           {"page":2,"status":"verified","files":["page_0002.jpg","page_0002.tif"],"channel":"back"}]},
+          {"position":2,"pages":[
+           {"page":3,"status":"blocked","files":["page_0003.jpg","page_0003.tif"],"reason":"Stopped."},
+           {"page":4,"status":"partial","files":["page_0004.part"],"reason":"Stopped."}]},
+          {"position":3,"pages":[
+           {"page":5,"status":"missing","files":[],"reason":"Absent."},
+           {"page":6,"status":"missing","files":[],"reason":"Absent."}]}]}
+        """
+    }
+
+    private func comparisonReply() throws -> String {
+        let context = try #require(CGContext(data: nil, width: 30, height: 40, bitsPerComponent: 8,
+            bytesPerRow: 120, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let data = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, try #require(context.makeImage()), nil)
+        try #require(CGImageDestinationFinalize(dest))
+        let jpeg = "data:image/jpeg;base64," + (data as Data).base64EncodedString()
+        return """
+        {"name":"stopped","load_id":"\(inspectionID)","review_only":true,"expected_positions":3,
+         "published":false,"source_revision":"\(retainedRevision)","positions":[
+          {"position":1,"status":"pair","pages":[{"page":1,"preview":"\(jpeg)"},{"page":2,"preview":"\(jpeg)"}]},
+          {"position":2,"status":"partial","pages":[]},{"position":3,"status":"missing","pages":[]}]}
+        """
+    }
+
+    @MainActor private func checkShortPilot(_ store: AppStore, reply: String) async throws -> SavedPilotInspection {
+        store.state = try retainedState([])
+        store.state.failedScans = [shortPilot]
+        store.connectionStatus = .online
+        LaneServer.handler = { method, path, _ in
+            switch (method, path) {
+            case ("POST", inspectPath): return (200, shortInspection)
+            case ("POST", comparePath): return (200, reply)
+            default: return (404, "{}")
+            }
+        }
+        return try #require(await store.inspectSavedPilot(shortPilot, source: store.collectionSource))
+    }
+
+    @Test("Choose a front explicitly, rotate original pages and account for every position before one import")
+    @MainActor func recoverSavedPilotPairs() async throws {
+        try await withStore { store in
+            let report = try await checkShortPilot(store, reply: comparisonReply())
+            try #require(store.canCompareSavedPilot(report))
+            var draft = try #require(await store.compareSavedPilot(report))
+            #expect(!store.canCompareSavedPilot(report))
+            #expect(draft.positions[0].frontPage == nil && draft.positions[0].pages.map(\.rotation) == [0, 0])
+            #expect(draft.positions[0].pages.first?.image.width == 30)
+            for n in 1...3 { draft.confirm(true, at: n) }
+            #expect(!draft.positions[0].confirmed && !draft.canAdd)
+            await store.addSavedPairs(draft, for: report)
+            #expect(LaneServer.routes == ["POST \(inspectPath)", "POST \(comparePath)"])
+            #expect(LaneServer.destinations(for: comparePath) == ["A"])
+            let selection = try #require(LaneServer.requests(to: comparePath).first as? [String: String])
+            #expect(selection == ["name": "stopped", "load_id": inspectionID])
+            draft.setFront(3, at: 1)
+            #expect(draft.positions[0].frontPage == nil)
+            draft.setFront(1, at: 1)
+            draft.confirm(true, at: 1)
+            draft.rotate(1, at: 1)
+            #expect(!draft.canAdd)
+            for _ in 0..<3 { draft.rotate(2, at: 1) }
+            draft.confirm(true, at: 1)
+            draft.setFront(2, at: 1)
+            #expect(!draft.canAdd)
+            draft.confirm(true, at: 1)
+            for n in 2...3 {
+                draft.confirm(false, at: n)
+                #expect(!store.canAddSavedPairs(draft, for: report))
+                draft.confirm(true, at: n)
+            }
+            try #require(store.canAddSavedPairs(draft, for: report))
+            var pending = LaneServer.delayNext(recoverPath).makeAsyncIterator()
+            let operation = Task { await store.addSavedPairs(draft, for: report) }
+            let reply = try #require(await pending.next())
+            #expect(store.isScanLaneBusy && !store.canAddSavedPairs(draft, for: report))
+            await store.addSavedPairs(draft, for: report)
+            reply(200, job(61, "Add saved pairs", lane: "scan", kind: "import", recoveryID: inspectionID))
+            await operation.value
+            #expect(store.jobs.scan?.number == 61 && store.jobs.scan?.kind == "import")
+            #expect(store.jobs.scan?.recoveryID == inspectionID)
+            #expect(LaneServer.destinations(for: recoverPath) == ["A"])
+            let body = try #require(LaneServer.requests(to: recoverPath).first)
+            let expected = """
+            {"name":"stopped","load_id":"\(inspectionID)","decision":{"version":1,"load_id":"\(inspectionID)",
+             "source_revision":"\(retainedRevision)","expected_positions":3,"reconciled":true,"positions":[
+              {"position":1,"status":"pair","reconciled":true,"loose_card":true,"no_prior_association":true,
+               "identity_matches":true,"front_page":2,"front_rotation":270,"back_rotation":90},
+              {"position":2,"status":"partial","reconciled":true,"loose_card":true,"no_prior_association":true},
+              {"position":3,"status":"missing","reconciled":true,"loose_card":true,"no_prior_association":true}]},
+             "add_pairs":true}
+            """
+            let wanted = try #require(JSONSerialization.jsonObject(with: Data(expected.utf8)) as? [String: Any])
+            #expect(NSDictionary(dictionary: body).isEqual(to: wanted))
+            #expect(LaneServer.routes == ["POST \(inspectPath)", "POST \(comparePath)", "POST \(recoverPath)"])
+        }
+    }
+
+    @Test("Reject failures, gaps, protection, pending checks, mixed responses, unreadable images and wrong ordinals")
+    @MainActor func recoverSavedPilotFailures() async throws {
+        try await withStore { store in
+            let valid = try comparisonReply()
+            let published = """
+            {"name":"stopped","load_id":"\(inspectionID)","review_only":true,"expected_positions":3,
+             "published":true,"card_ids":["box-0001"],"complete_positions":1}
+            """
+            for (from, to) in [
+                ("blocked", "failed"), (#""unassigned":0"#, #""unassigned":1"#),
+                (#""page":6,"status":"missing""#, #""page":6,"status":"partial""#)
+            ] {
+                let altered = shortInspection.replacingOccurrences(of: from, with: to)
+                let report = try JSONDecoder().decode(SavedPilotInspection.self, from: Data(altered.utf8))
+                #expect(report.comparisonStatuses == nil)
+            }
+            for condition in 0..<4 {
+                let report = try await checkShortPilot(store, reply: valid)
+                switch condition {
+                case 0: store.protectedFolder = true
+                case 1: store.state.failedScans[0].protectedCards = true
+                case 2: store.pendingFeederChecks.insert(store.collectionSource)
+                default: store.state.home = nil
+                }
+                #expect(!store.canCompareSavedPilot(report))
+                #expect(await store.compareSavedPilot(report) == nil)
+                store.protectedFolder = false
+                store.pendingFeederChecks = []
+            }
+            #expect(LaneServer.requests(to: comparePath).isEmpty)
+            var replies = [published.replacingOccurrences(of: #""complete_positions":1"#, with: #""complete_positions":2"#)]
+            for (from, to) in [
+                ("stopped", "wrong"), (inspectionID, retainedID), (retainedRevision, "short"),
+                (#""review_only":true"#, #""review_only":false"#), (#""expected_positions":3"#, #""expected_positions":4"#),
+                (#""published":false"#, #""published":true"#), (#""published":false"#, #""published":false,"ok":false"#),
+                (#""published":false"#, #""published":false,"protected":true"#),
+                (#""published":false"#, #""published":false,"unassigned":1"#),
+                (#""position":3"#, #""position":2"#), (#""page":1"#, #""page":2"#), ("partial", "missing"),
+                ("data:image/jpeg;base64,", "file://"), ("data:image/jpeg;base64,", "data:image/jpeg;base64,!!!!")
+            ] {
+                try #require(valid.contains(from))
+                replies.append(valid.replacingOccurrences(of: from, with: to))
+            }
+            for reply in replies {
+                let report = try await checkShortPilot(store, reply: reply)
+                #expect(await store.compareSavedPilot(report) == nil)
+                #expect(store.inspectingScanID == nil && !store.canCompareSavedPilot(report))
+            }
+            let report = try await checkShortPilot(store, reply: published)
+            let done = try #require(await store.compareSavedPilot(report))
+            #expect(done.addedIDs == ["box-0001"] && !done.canAdd)
+            await store.addSavedPairs(done, for: report)
+            #expect(LaneServer.requests(to: recoverPath).isEmpty)
+        }
+    }
+
+    @Test("A dismissed or changed review and a lost acknowledgement cannot submit again")
+    @MainActor func recoverSavedPilotStale() async throws {
+        try await withStore { store in
+            let valid = try comparisonReply()
+            let first = try await checkShortPilot(store, reply: valid)
+            var pending = LaneServer.delayNext(comparePath).makeAsyncIterator()
+            let operation = Task { await store.compareSavedPilot(first) }
+            let reply = try #require(await pending.next())
+            #expect(await store.compareSavedPilot(first) == nil)
+            store.endSavedPilotReview(first)
+            reply(200, valid)
+            #expect(await operation.value == nil)
+            for condition in 0..<9 {
+                let report = try await checkShortPilot(store, reply: valid)
+                var draft = try #require(await store.compareSavedPilot(report))
+                draft.setFront(2, at: 1)
+                for position in 1...3 { draft.confirm(true, at: position) }
+                try #require(store.canAddSavedPairs(draft, for: report))
+                switch condition {
+                case 0:
+                    store.connectionStatus = .offline("Offline")
+                    store.connectionStatus = .online
+                case 1:
+                    store.state.failedScans = []
+                    store.state.failedScans = [shortPilot]
+                case 2:
+                    store.state.home = nil
+                    store.state = try retainedState([])
+                    store.state.failedScans = [shortPilot]
+                case 3: store.jobs.feederRevision = "changed"
+                case 4: LaneServer.handler = { _, _, _ in (URLError.networkConnectionLost.rawValue, "") }
+                case 5: LaneServer.handler = { _, _, _ in (200, job(61, "Wrong job", lane: "scan", kind: "scan")) }
+                case 6: LaneServer.handler = { _, _, _ in (200, job(61, "Other import", lane: "scan", kind: "import")) }
+                case 7:
+                    let another = job(61, "Other load", lane: "scan", kind: "import", recoveryID: retainedID)
+                    LaneServer.handler = { _, _, _ in (200, another) }
+                default:
+                    let rejected = #"{"ok":false,"number":61,"lane":"scan","kind":"import","state":"running"}"#
+                    LaneServer.handler = { _, _, _ in (200, rejected) }
+                }
+                await store.addSavedPairs(draft, for: report)
+                await store.addSavedPairs(draft, for: report)
+                #expect(!store.isScanLaneBusy && !store.canAddSavedPairs(draft, for: report))
+                #expect(store.jobs.scan == nil)
+                #expect(LaneServer.requests(to: recoverPath).count == max(0, condition - 3))
+            }
+            #expect(LaneServer.routes.allSatisfy { ["POST \(inspectPath)", "POST \(comparePath)", "POST \(recoverPath)"].contains($0) })
         }
     }
 

@@ -102,7 +102,7 @@ struct ActivityRowView: View {
         guard row.lane == .scan else { return row.lane.title }
         switch store.jobs.scan?.kind {
         case "upload": return "Photo upload"
-        case "import": return "Folder import"
+        case "import": return store.jobs.scan?.recoveryID == nil ? "Folder import" : "Saved scans"
         default: return row.lane.title
         }
     }

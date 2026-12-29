@@ -62,8 +62,12 @@ def _fields(row: dict, names) -> tuple[str, ...]:
 
 def page_checksum(row: dict, side: str) -> str:
     """Bind the measured clearance to the incoming page. It follows the page through a side swap."""
-    return _checksum(_fields(row, ("load_id", "source_digest", side + "_original", side + "_input_sha256",
-                                  side + "_backing")))
+    names = ("load_id", "source_digest", side + "_original", side + "_input_sha256", side + "_backing")
+    if row.get("recovery_position"):
+        # A deliberate exchange can reassign an original within a stopped load.
+        # Never accept just the old source columns next to a different crop.
+        names += ("card_id", "recovery_position", side + "_crop_sha256")
+    return _checksum(_fields(row, names))
 
 
 def intact_reading(row: dict, side: str) -> bool:

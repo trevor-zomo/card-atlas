@@ -11,6 +11,7 @@ from PIL import Image
 from card_grading import capture, card_driver, strict_jpeg
 from card_grading import scanner_evidence as evidence
 from card_grading.recovery_inventory import inspect_saved_pilot
+from card_grading.recovery_source import inspect_pilot_source
 from card_grading.scanner_guard import CaptureError
 
 
@@ -355,3 +356,204 @@ def test_ownership_needs_the_independent_local_record(tmp_path, pilot, fault):
         return
     with pytest.raises(CaptureError):
         inspect_saved_pilot(tmp_path, folder.name)
+
+
+def _short_source(library, pilot, *, fragment=False):
+    folder, meta = pilot
+    for path in folder.glob("page_000[56].*"):
+        path.unlink()
+    driver = evidence.read_object(folder / "sane.json")
+    evidence.atomic_json(folder / "sane.json", driver | {"pages": driver["pages"][:4]})
+    if fragment:
+        (folder / "page_0005.part").write_bytes(b"unverified bytes")
+    evidence.record_transfer(library, folder, meta, None)
+    return {"name": folder.name, "load_id": meta["load_id"]}
+
+
+@pytest.mark.parametrize("fragment", [False, True])
+def test_pilot_source_preserves_requested_count_and_all_private_bytes(tmp_path, pilot, fragment):
+    from dataclasses import FrozenInstanceError
+
+    folder, meta = pilot
+    selected = _short_source(tmp_path, pilot, fragment=fragment)
+    before = _snapshot(tmp_path)
+    source = inspect_pilot_source(tmp_path, **selected)
+    assert source.review_only and source.physical_reconciliation_required
+    assert source.expected_positions == 3 and source.page_pairs == ((1, 2), (3, 4))
+    intent = evidence.read_object(evidence.intent_path(tmp_path, meta["load_id"]))
+    assert dict(source.sealed) == intent["received"]["files"]
+    expected = {"page_0005.part": evidence.digest(folder / "page_0005.part")} if fragment else {}
+    assert dict(source.observed_fragments) == expected
+    assert not hasattr(source, "revision") and not hasattr(source, "record")
+    assert source.verify_unchanged(tmp_path) is None and source == inspect_pilot_source(tmp_path, **selected)
+    with pytest.raises(FrozenInstanceError):
+        source.physical_reconciliation_required = False
+    with pytest.raises(CaptureError):
+        evidence.saved_revision(tmp_path, folder, meta)
+    with pytest.raises(CaptureError):
+        evidence.check_saved_pages(tmp_path, {dict(source.sealed)["page_0001.tif"]})
+    assert _snapshot(tmp_path) == before and not (tmp_path / "originals").exists()
+
+
+@pytest.mark.parametrize("change", ["rewrite", "replacement", "receipt", "clone", "renamed", "relabel", "append"])
+def test_pilot_source_rechecks_every_file_and_the_original_library(tmp_path, pilot, change):
+    folder, meta = pilot
+    source = inspect_pilot_source(tmp_path, **_short_source(tmp_path, pilot, fragment=True))
+    part = folder / "page_0005.part"
+    if change == "rewrite":
+        part.write_bytes(b"X" * part.stat().st_size)
+    if change == "replacement":
+        copy = shutil.copyfile(part, tmp_path / "same")
+        copy.replace(part)
+    if change == "receipt":
+        path = evidence._request_path(tmp_path, meta["request_id"])
+        evidence.atomic_json(path, evidence.read_object(path))
+    if change == "clone":
+        tmp_path = shutil.copytree(tmp_path, tmp_path.with_name(tmp_path.name + "-copy"))
+    if change == "renamed":
+        folder.rename(folder.with_name("new-name"))
+    if change == "relabel":
+        counts = evidence.page_inventory(folder)
+        part.rename(folder / "page_0006.part")
+        assert evidence.page_inventory(folder) == counts
+    if change == "append":
+        (folder / "page_0006.part").write_bytes(b"late")
+    before = _snapshot(tmp_path)
+    with pytest.raises(CaptureError):
+        source.verify_unchanged(tmp_path)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("conflict", ["copy", "retained", "journal", "archive", "linked", "lease", "receipt_race"])
+def test_pilot_source_refuses_ambiguous_or_changing_evidence(tmp_path, pilot, conflict, monkeypatch):
+    folder, meta = pilot
+    selected = _short_source(tmp_path, pilot, fragment=True)
+    key = meta["load_id"]
+    intent = evidence.intent_path(tmp_path, key)
+    if conflict == "copy":
+        shutil.copytree(folder, folder.with_name("also-here"))
+    if conflict == "retained":
+        shutil.copytree(folder, tmp_path / capture.SET_ASIDE / ("d" * 32) / "pages")
+    if conflict == "journal":
+        intent.with_suffix(".media.json").touch()
+    if conflict == "archive":
+        (tmp_path / evidence.ARCHIVES / key).mkdir(parents=True)
+    if conflict == "linked":
+        (tmp_path / "another").hardlink_to(folder / "page_0005.part")
+    if conflict == "lease":
+        (folder / capture.RUNNING_SCAN_FILE).touch()
+    if conflict == "receipt_race":
+        check = evidence._check_pair
+
+        def raced(*args, **kwargs):
+            check(*args, **kwargs)
+            evidence.atomic_json(intent, evidence.read_object(intent))
+
+        monkeypatch.setattr(evidence, "_check_pair", raced)
+    with pytest.raises(CaptureError):
+        inspect_pilot_source(tmp_path, **selected)
+
+
+@pytest.mark.parametrize("fault", ["full", "gap", "unassigned", "partial", "duplicate", "later", "empty", "unsealed"])
+def test_pilot_source_never_skips_or_relabels_disputed_positions(tmp_path, pilot, fault):
+    folder, meta = pilot
+    driver = evidence.read_object(folder / "sane.json")
+    if fault == "gap":
+        driver["pages"][2]["page"] = 4
+    if fault == "duplicate":
+        for suffix in (".jpg", ".tif"):
+            shutil.copyfile(folder / ("page_0001" + suffix), folder / ("page_0002" + suffix))
+        first = driver["pages"][0]
+        driver["pages"][1].update({k: first[k] for k in ("bytes", "sha256", "tiff_sha256")})
+    if fault not in {"full", "gap"}:
+        driver["pages"] = driver["pages"][:0 if fault == "empty" else 2]
+        for path in folder.glob("page_000[3456].*"):
+            path.unlink()
+        if fault in {"partial", "unassigned", "later"}:
+            name = {"partial": "page_0004.tif.part", "unassigned": "unassigned.part", "later": "page_0006.part"}
+            (folder / name[fault]).write_bytes(b"partial")
+    evidence.atomic_json(folder / "sane.json", driver)
+    if fault != "unsealed":
+        evidence.record_transfer(tmp_path, folder, meta, None)
+    before = _snapshot(tmp_path)
+    with pytest.raises(CaptureError):
+        inspect_pilot_source(tmp_path, folder.name, load_id=meta["load_id"])
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("side", [5, 6])
+@pytest.mark.parametrize("fault", ["", "number", "sha", "missing", "changed", "slot"])
+def test_pilot_source_never_promotes_a_trailing_face(tmp_path, pilot, side, fault):
+    folder, meta = pilot
+    driver = evidence.read_object(folder / "sane.json")
+    pending = 11 - side
+    driver["pages"][pending - 1] = None
+    for path in folder.glob(f"page_{pending:04d}.*"):
+        path.unlink()
+    (folder / f"page_{pending:04d}.part").write_bytes(b"incomplete")
+    if fault == "number":
+        driver["pages"][side - 1]["page"] = pending
+    if fault == "sha":
+        driver["pages"][side - 1]["sha256"] = "a" * 64
+    if fault == "missing":
+        (folder / f"page_{side:04d}.tif").unlink()
+    if fault == "slot":
+        driver["pages"] = driver["pages"][:4]
+    evidence.atomic_json(folder / "sane.json", driver)
+    evidence.record_transfer(tmp_path, folder, meta, None)
+    if fault == "changed":
+        (folder / f"page_{side:04d}.jpg").write_bytes(b"changed")
+    before = _snapshot(tmp_path)
+    if fault:
+        with pytest.raises(CaptureError):
+            inspect_pilot_source(tmp_path, folder.name, load_id=meta["load_id"])
+    else:
+        source = inspect_pilot_source(tmp_path, folder.name, load_id=meta["load_id"])
+        assert source.page_pairs == ((1, 2), (3, 4))
+        assert f"page_{side:04d}.tif" in dict(source.sealed)
+        assert f"page_{pending:04d}.part" in dict(source.observed_fragments)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("fault", ["", "uncounted", "rescan", "protected", "no_confirmation"])
+def test_pilot_source_requires_a_counted_loose_bulk_confirmation(tmp_path, images, fault):
+    folder = tmp_path / capture.FAILED_SCANS_DIR / "Review-20261228-120000-000001"
+    shutil.copytree(images, folder)
+    (tmp_path / ".scan_requests/loads").mkdir(parents=True)
+    # The app's reservation names pilot_cards. It need not repeat it in card_count.
+    settings = {"kind": "ff680w", "batch": "Review", "single_sided": False, "resolution": 600,
+                "full_area": False, "pilot_cards": 3, "loose_confirmed": True, "flip": True}
+    if fault == "uncounted":
+        del settings["pilot_cards"]
+    if fault == "protected":
+        settings["protected"] = True
+    if fault == "rescan":
+        settings["second_look"] = True
+    meta = {"batch": "Review", "spool": folder.name, "load_id": "e" * 32, "single_sided": False,
+            "dpi": 600, "turned_sides": ["back"], "pilot_cards": 3}
+    if fault != "no_confirmation":
+        meta["request_id"] = "confirmed-pilot-load"
+        evidence.reserve_request(tmp_path, meta["request_id"], settings)
+    meta = evidence.start_acquisition(tmp_path, folder, meta)
+    evidence.atomic_json(folder / "request.json", evidence.pilot_request(meta))
+    selected = _short_source(tmp_path, (folder, meta))
+    assert evidence.saved_inventory(tmp_path, folder, meta) == (4, 0, 0, 2)
+    before = _snapshot(tmp_path)
+    if fault:
+        with pytest.raises(CaptureError):
+            inspect_pilot_source(tmp_path, **selected)
+    else:
+        source = inspect_pilot_source(tmp_path, **selected)
+        assert source.page_pairs == ((1, 2), (3, 4))
+        with pytest.raises(CaptureError, match="received page count disagree"):
+            evidence._validate(folder, *evidence._pages(folder), dict(source.sealed), meta)
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("field,value", [("name", "../elsewhere"), ("name", "a/b"), ("name", None),
+                                         ("load_id", False), ("load_id", "../other"), ("load_id", "b" * 32)])
+def test_pilot_source_rejects_an_unbound_selection_before_decoding(tmp_path, pilot, monkeypatch, field, value):
+    selected = _short_source(tmp_path, pilot)
+    monkeypatch.setattr(evidence, "_check_pair", lambda *a, **kw: pytest.fail("Cannot decode this selection"))
+    with pytest.raises(CaptureError):
+        inspect_pilot_source(tmp_path, **(selected | {field: value}))

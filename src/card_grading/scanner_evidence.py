@@ -83,6 +83,11 @@ def matches(path: Path, expected: str) -> bool:
 
 def intact_crop(library: Path, row: dict, side: str) -> bool:
     """Bind the displayed and graded JPEG to the transfer or its last deliberate edit."""
+    if row.get("recovery_position"):
+        # Check the old association before any edit can refresh a crop hash.
+        from card_grading import scan_backing
+        if not scan_backing.intact_reading(row, side):
+            return False
     expected = row.get(side + "_crop_sha256")
     relative = row.get(side + "_file")
     if not expected and not row.get("source_digest") and not row.get("folder_originals"):
@@ -107,6 +112,9 @@ def record_crop(library: Path, row: dict, side: str) -> None:
     """Only called after an intentional write, never as a repair for failed validation."""
     if row.get("source_digest") or row.get("folder_originals") or row.get(side + "_crop_sha256"):
         row[side + "_crop_sha256"] = digest(library / row[side + "_file"])
+        if row.get("recovery_position") and row.get(side + "_backing"):
+            from card_grading import scan_backing
+            row[side + "_backing_sha256"] = scan_backing.page_checksum(row, side)
 
 
 def atomic_json(path: Path, data: dict) -> None:
@@ -485,6 +493,14 @@ def saved_revision(library: Path, folder: Path, meta: dict, *, original_name: st
     the bytes that made it into the archive and checks them again on retirement.
     """
     tifs, jpgs = _pages(folder)
+    # App reservations can specify only pilot_cards. A stopped prefix must
+    # never acquire a queue action, even when its last pair is complete.
+    # Previously retained receipts still need their original digest to restore.
+    if "pilot_cards" in meta and folder.resolve().parent == library.resolve() / "failed_scans":
+        count = meta["pilot_cards"]
+        if (type(count) is not int or count not in card_driver.PILOT_COUNTS
+                or len(tifs) != 2 * count or len(jpgs) != len(tifs)):
+            raise CaptureError("The pilot needs every original duplex page. Keep this load for review.")
     names = set(tifs + jpgs + _receipts(folder))
     _check_contents(folder, names | {".scanning"})
     hashes = {}
@@ -560,6 +576,7 @@ class Load:
 
     def matching_rows(self, rows: list[dict]) -> list[dict]:
         """The same bytes can arrive from a moved saved folder. Never combine two fresh acquisitions."""
+        _check_recovery_owner(self.library, self.key, self.record["files"], self.replay or self.external)
         existing = [row for row in rows if row.get("load_id") == self.key]
         if any(r.get("source_digest") and r["source_digest"] != self.record["source_digest"] for r in existing):
             raise CaptureError("An earlier load has this ID but different pages. Keep both transfers for review.")
@@ -607,6 +624,9 @@ def _check_unmarked_spool(library: Path, folder: Path, hashes: set[str], rows: l
 
 def check_saved_pages(library: Path, checksums: set[str]) -> None:
     """Separate pages cannot replace the acquisition settings or bypass an interrupted transfer."""
+    from card_grading import recovery_reservations
+
+    recovery_reservations.check_pages(library, checksums)
     base = library / "failed_scans"
     if base.is_symlink():
         raise CaptureError("Check the saved scan folder before importing separate pages.")
@@ -625,7 +645,8 @@ def check_saved_pages(library: Path, checksums: set[str]) -> None:
                   and not checksums.isdisjoint(files.values()))
         if not shared:
             # A damaged or replaced receipt may no longer describe the pages still in the queue.
-            shared = any(path.suffix.lower() in scans.SCAN_SUFFIXES and (stamp := file_stamp(path))
+            shared = any((path.suffix.lower() in scans.SCAN_SUFFIXES or path.suffix == ".part")
+                         and (stamp := file_stamp(path))
                          and _digest_at(path, stamp) in checksums for path in spool.iterdir())
         if shared:
             raise CaptureError("These pages match a saved feeder pass. Keep its receipt and retry the "
@@ -1022,6 +1043,17 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
     return dpi, private, verified
 
 
+def _check_recovery_owner(library: Path, key: str, files: dict, replay: bool) -> None:
+    """A fresh feeder transfer gets its own key. Copied pages have no such authority."""
+    from card_grading import recovery_archive, recovery_reservations
+
+    root = library / recovery_archive.RECOVERIES / key
+    if root.exists() or root.is_symlink():
+        raise CaptureError("This stopped load has recovery evidence. Check its positions in Saved scans.")
+    if replay:
+        recovery_reservations.check_pages(library, {v for n, v in files.items() if PAGE.fullmatch(n)})
+
+
 def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bool = False,
             catalogue_rows: Callable[[], list[dict]] | None = None,
             selection: str = "",
@@ -1115,6 +1147,7 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
             key = fingerprint[:32]
         if not re.fullmatch("[0-9a-f]{32}", key):
             raise CaptureError("Invalid scanner load name.")
+        _check_recovery_owner(library, key, hashes, replay or external)
         target = base / key
         record = {"version": 1, "load_id": key, "files": hashes, "pages": tifs, "settings": meta, "dpi": dpi,
                   "source_digest": fingerprint,
@@ -1253,6 +1286,15 @@ def recover_publication(library: Path, transfer: Load, rows: list[dict]) -> None
     for path in removable:
         path.unlink(missing_ok=True)
     journal.unlink()
+
+
+def recovered_page(relative: Path, key: str) -> bool:
+    """Opaque stopped-pilot evidence must never become an ordinary archive or removal receipt."""
+    if relative.suffix != ".evidence":
+        return False
+    from card_grading.recovery_archive import RECOVERIES
+    return (bool(re.fullmatch("[0-9a-f]{32}", key)) and relative.parent == RECOVERIES / key
+            and bool(re.fullmatch(r"page_[0-9]{4}\.tif\.evidence", relative.name)))
 
 
 def archived_page(relative: Path, key: str) -> bool:

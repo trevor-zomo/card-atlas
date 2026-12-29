@@ -546,6 +546,10 @@ def intact_originals(library: Path, row: dict) -> bool:
     """Check the two page files for this card and the receipt they depend on, not other cards in the load."""
     if capture.unreadable_side(row):
         return False
+    if row.get("recovery_position") or any(
+            Path(row.get(side + "_original") or "").suffix == ".evidence" for side in ("front", "back")):
+        from card_grading import recovery_reservations
+        return recovery_reservations.intact(library, row)
     if row.get("folder_originals") and row.get("source_digest"):
         return False
     if not row.get("source_digest"):

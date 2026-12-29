@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Model Service Status
 
@@ -198,6 +200,8 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var savedScan: String?
     /// Confirmation echoed on the scan lane, including after the job finishes.
     public var requestID: String?
+    /// Only a reviewed import from a stopped pilot has an earlier load ID.
+    public var recoveryID: String?
     public var runID: String?
     public var qualityReview: LoadReview?
 
@@ -227,6 +231,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         case cardIds = "card_ids"
         case savedScan = "saved_scan"
         case requestID = "request_id"
+        case recoveryID = "load_id"
         case runID = "run_id"
         case qualityReview = "quality_review"
         case startedAt = "started_at"
@@ -247,6 +252,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         guard lane == "scan", previous.lane == lane, !kind.isEmpty, kind == previous.kind,
               number > 0, number == previous.number, isRunning || isDone || isFailed,
               !automatic, uploadId.isEmpty else { return false }
+        guard recoveryID == previous.recoveryID else { return false }
         if let requestID { return !requestID.isEmpty && requestID == previous.requestID }
         return previous.requestID == nil && !startedAt.isEmpty && startedAt == previous.startedAt
     }
@@ -333,6 +339,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         cardIds = (try? c.decode([String].self, forKey: .cardIds)) ?? []
         savedScan = try c.decodeIfPresent(String.self, forKey: .savedScan)
         if c.contains(.requestID) { requestID = try c.decode(String.self, forKey: .requestID) }
+        if c.contains(.recoveryID) { recoveryID = try c.decode(String.self, forKey: .recoveryID) }
         runID = try c.decodeIfPresent(String.self, forKey: .runID)
         qualityReview = try c.decodeIfPresent(LoadReview.self, forKey: .qualityReview)
         lane = c.decodeFlexibleString(.lane)
@@ -626,6 +633,7 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     public var missing: Int?
     /// Some receipt or page assignment errors cannot be reduced to a page count.
     public var reviewRequired: Bool?
+    public var protectedCards: Bool?
     /// Authorizes a read-only position check for a stopped pilot. Never a file action.
     public var reviewLoadID: String?
     /// New servers bind both file actions to this exact snapshot and retain set-aside originals.
@@ -636,7 +644,7 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     enum CodingKeys: String, CodingKey {
         case name, pages, incomplete, unassigned, missing, batch, dpi, revision
         case reviewRequired = "review_required"
-        case reviewLoadID = "review_load_id"
+        case reviewLoadID = "review_load_id", protectedCards = "protected"
     }
 
     public init(name: String, pages: Int, batch: String = "", dpi: Int? = nil,
@@ -666,6 +674,7 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
         unassigned = try c.decodeIfPresent(Int.self, forKey: .unassigned)
         missing = try c.decodeIfPresent(Int.self, forKey: .missing)
         reviewRequired = try c.decodeIfPresent(Bool.self, forKey: .reviewRequired)
+        protectedCards = c.contains(.protectedCards) ? (try? c.decode(Bool.self, forKey: .protectedCards)) ?? true : nil
         // A malformed review identifier must never downgrade to a legacy, actionable load.
         reviewLoadID = c.contains(.reviewLoadID) ? (try? c.decode(String.self, forKey: .reviewLoadID)) ?? "" : nil
         revision = c.contains(.revision) ? try c.decode(String.self, forKey: .revision) : nil
@@ -782,20 +791,22 @@ public struct SavedPilotInspection: Decodable, Sendable, Equatable, Identifiable
 
     public let name, loadID: String
     public var id: String { loadID }
+    let reviewID = UUID()
     public let expectedPositions, verifiedPrefix, unassigned: Int
     public let verifiedPositions: [Int]
     public let positions: [Position]
     public let issue: String?
 
     enum CodingKeys: String, CodingKey {
-        case name, positions, unassigned, issue, revision
+        case name, positions, unassigned, issue, revision, protectedCards = "protected"
         case loadID = "load_id", reviewOnly = "review_only", expectedPositions = "expected_positions"
         case verifiedPositions = "verified_positions", verifiedPrefix = "verified_prefix"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        guard try captureSucceeded(decoder), try c.decode(Bool.self, forKey: .reviewOnly), !c.contains(.revision) else {
+        guard try captureSucceeded(decoder), try c.decode(Bool.self, forKey: .reviewOnly), !c.contains(.revision),
+              try !c.contains(.protectedCards) || !c.decode(Bool.self, forKey: .protectedCards) else {
             throw APIError.decodeError("Expected a read-only file check.")
         }
         name = try c.decode(String.self, forKey: .name)
@@ -829,5 +840,162 @@ public struct SavedPilotInspection: Decodable, Sendable, Equatable, Identifiable
             && missing == (scan.missing ?? 0) && pages.count - missing == scan.pages
             && pages.filter { $0.status == .partial }.count <= incomplete
             && incomplete <= scan.pages - 2 * verifiedPositions.count
+    }
+}
+
+extension SavedPilotInspection {
+    /// A stopped transfer may leave one unfinished position. A later file after a gap,
+    /// or two complete channels without usable receipts, needs separate investigation.
+    var comparisonStatuses: [SavedPilotComparison.Status]? {
+        guard FeederProfile.pilotCounts.contains(expectedPositions), positions.count == expectedPositions,
+              issue == nil, unassigned == 0, verifiedPrefix > 0, verifiedPrefix < expectedPositions,
+              verifiedPositions == Array(1...verifiedPrefix) else { return nil }
+        var result = Array(repeating: SavedPilotComparison.Status.pair, count: verifiedPrefix)
+        for (index, slot) in positions.dropFirst(verifiedPrefix).enumerated() {
+            let pages = slot.pages.map(\.status)
+            if pages.allSatisfy({ $0 == .missing }) {
+                result.append(.missing)
+            } else {
+                guard index == 0, !pages.contains(.failed), !pages.contains(.verified),
+                      pages.contains(.partial) || pages.contains(.missing) else { return nil }
+                result.append(.partial)
+            }
+        }
+        return result
+    }
+}
+
+/// A single comparison, kept in memory. The transport order never selects the front.
+public struct SavedPilotComparison: Decodable, Sendable {
+    public enum Status: String, Decodable, Sendable { case pair, partial, missing }
+
+    public struct Page: Decodable, Sendable {
+        public let page: Int
+        public let image: CGImage
+        public fileprivate(set) var rotation = 0
+        enum CodingKeys: String, CodingKey { case page, preview }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            page = try c.decode(Int.self, forKey: .page)
+            let preview = try c.decode(String.self, forKey: .preview)
+            let prefix = "data:image/jpeg;base64,"
+            guard preview.hasPrefix(prefix), let bytes = Data(base64Encoded: String(preview.dropFirst(prefix.count))),
+                  let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                  CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
+                  CGImageSourceGetCount(source) == 1,
+                  let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+                  CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
+                throw APIError.decodeError("A saved page could not be displayed.")
+            }
+            self.image = image
+        }
+    }
+
+    public struct Position: Decodable, Sendable {
+        public let position: Int
+        public let status: Status
+        public fileprivate(set) var pages: [Page]
+        public fileprivate(set) var frontPage: Int?
+        public fileprivate(set) var confirmed = false
+        public var canConfirm: Bool { status != .pair || frontPage != nil }
+        // Never accept review choices from a response.
+        enum CodingKeys: String, CodingKey { case position, status, pages }
+    }
+
+    let reviewID = UUID()
+    let name, loadID: String
+    let expectedPositions: Int
+    let sourceRevision: String?
+    public let addedIDs: [String]?
+    public private(set) var positions: [Position]
+    public var canAdd: Bool { sourceRevision != nil && !positions.isEmpty && positions.allSatisfy(\.confirmed) }
+
+    enum CodingKeys: String, CodingKey {
+        case name, positions, published, issue, revision, unassigned
+        case protectedCards = "protected", reviewRequired = "review_required"
+        case loadID = "load_id", reviewOnly = "review_only", expectedPositions = "expected_positions"
+        case sourceRevision = "source_revision", addedIDs = "card_ids", completePositions = "complete_positions"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let invalid = APIError.decodeError("Check the current saved load and receipt.")
+        guard try captureSucceeded(decoder), try c.decode(Bool.self, forKey: .reviewOnly),
+              !c.contains(.issue), !c.contains(.revision),
+              try !c.contains(.unassigned) || c.decode(Int.self, forKey: .unassigned) == 0,
+              try !c.contains(.reviewRequired) || !c.decode(Bool.self, forKey: .reviewRequired),
+              try !c.contains(.protectedCards) || !c.decode(Bool.self, forKey: .protectedCards) else { throw invalid }
+        name = try c.decode(String.self, forKey: .name)
+        loadID = try c.decode(String.self, forKey: .loadID)
+        expectedPositions = try c.decode(Int.self, forKey: .expectedPositions)
+        if try c.decode(Bool.self, forKey: .published) {
+            let ids = try c.decode([String].self, forKey: .addedIDs)
+            guard !c.contains(.positions), !c.contains(.sourceRevision),
+                  try c.decode(Int.self, forKey: .completePositions) == ids.count,
+                  !ids.isEmpty, Set(ids).count == ids.count, ids.allSatisfy(validSavedName) else { throw invalid }
+            addedIDs = ids
+            sourceRevision = nil
+            positions = []
+        } else {
+            let revision = try c.decode(String.self, forKey: .sourceRevision)
+            guard validSavedKey(revision, length: 64), !c.contains(.addedIDs), !c.contains(.completePositions) else {
+                throw invalid
+            }
+            sourceRevision = revision
+            addedIDs = nil
+            positions = try c.decode([Position].self, forKey: .positions)
+        }
+    }
+
+    func matches(_ report: SavedPilotInspection) -> Bool {
+        guard name.utf8.elementsEqual(report.name.utf8), loadID == report.loadID,
+              expectedPositions == report.expectedPositions, let statuses = report.comparisonStatuses else { return false }
+        if let addedIDs { return addedIDs.count == report.verifiedPrefix }
+        guard positions.map(\.status) == statuses else { return false }
+        return positions.enumerated().allSatisfy { index, slot in
+            slot.position == index + 1 && slot.pages.map(\.page) == (slot.status == .pair ? [2 * index + 1, 2 * index + 2] : [])
+        }
+    }
+
+    public mutating func setFront(_ page: Int, at position: Int) {
+        guard let i = positions.firstIndex(where: { $0.position == position }),
+              positions[i].pages.contains(where: { $0.page == page }) else { return }
+        positions[i].frontPage = page
+        positions[i].confirmed = false
+    }
+
+    public mutating func rotate(_ page: Int, at position: Int) {
+        guard let i = positions.firstIndex(where: { $0.position == position }),
+              let j = positions[i].pages.firstIndex(where: { $0.page == page }) else { return }
+        positions[i].pages[j].rotation = (positions[i].pages[j].rotation + 90) % 360
+        positions[i].confirmed = false
+    }
+
+    public mutating func confirm(_ confirmed: Bool, at position: Int) {
+        guard let i = positions.firstIndex(where: { $0.position == position }), positions[i].canConfirm else { return }
+        positions[i].confirmed = confirmed
+    }
+
+    func recoveryBody() throws -> Data {
+        let invalid = APIError.decodeError("Compare every position before adding cards.")
+        guard canAdd, let sourceRevision else { throw invalid }
+        let entries = try positions.map { slot -> [String: Any] in
+            var item: [String: Any] = ["position": slot.position, "status": slot.status.rawValue,
+                                       "reconciled": true, "loose_card": true, "no_prior_association": true]
+            if slot.status == .pair {
+                guard let front = slot.pages.first(where: { $0.page == slot.frontPage }),
+                      let back = slot.pages.first(where: { $0.page != slot.frontPage }) else { throw invalid }
+                item["identity_matches"] = true
+                item["front_page"] = front.page
+                item["front_rotation"] = front.rotation
+                item["back_rotation"] = back.rotation
+            }
+            return item
+        }
+        let decision: [String: Any] = ["version": 1, "load_id": loadID, "source_revision": sourceRevision,
+                                       "expected_positions": expectedPositions, "reconciled": true, "positions": entries]
+        return try JSONSerialization.data(withJSONObject: ["name": name, "load_id": loadID,
+                                                           "decision": decision, "add_pairs": true])
     }
 }

@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS import_acks (
     scope TEXT UNIQUE NOT NULL,
     load_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pilot_recoveries (
+    load_id TEXT PRIMARY KEY,
+    digest TEXT UNIQUE NOT NULL,
+    revision TEXT NOT NULL,
+    requested INTEGER NOT NULL,
+    pairs INTEGER NOT NULL,
+    pages TEXT NOT NULL,
+    published TEXT NOT NULL DEFAULT '[]'
+);
 CREATE TABLE IF NOT EXISTS upload_intents (
     upload_id TEXT PRIMARY KEY,
     request_sha256 TEXT NOT NULL,

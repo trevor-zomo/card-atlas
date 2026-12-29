@@ -1332,6 +1332,45 @@ public struct APIClient: Sendable {
         return report
     }
 
+    func compareSavedPilot(_ report: SavedPilotInspection) async throws -> SavedPilotComparison {
+        guard libraryKey?.isEmpty == false, report.comparisonStatuses != nil else {
+            throw APIError.httpError(412, "Check the saved load in its original library.")
+        }
+        try Task.checkCancellation()
+        let result: SavedPilotComparison = try await sendEncodable(
+            path: "/api/failed_scans/compare", body: ["name": report.name, "load_id": report.loadID], timeout: 60
+        )
+        guard result.matches(report) else { throw APIError.decodeError("The saved pages changed.") }
+        return result
+    }
+
+    private struct RecoveryReceipt: Decodable {
+        let job: JobStatus
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: JobStatus.CodingKeys.self)
+            job = try JobStatus(from: decoder)
+            guard try captureSucceeded(decoder), try c.decode(Int.self, forKey: .number) > 0,
+                  job.lane == "scan", job.kind == "import", !job.automatic,
+                  !c.contains(.uploadId), !c.contains(.requestID),
+                  job.isRunning || job.isDone || job.isFailed else {
+                throw APIError.decodeError("Check the import in Jobs and Saved scans.")
+            }
+        }
+    }
+
+    @MainActor func recoverSavedPilot(_ comparison: SavedPilotComparison) async throws -> JobStatus {
+        guard libraryKey?.isEmpty == false else { throw APIError.httpError(412, "Check the library.") }
+        let request = try makeRequest(path: "/api/failed_scans/recover", method: "POST",
+                                      body: comparison.recoveryBody(), timeout: 60)
+        try Task.checkCancellation()
+        let reply: RecoveryReceipt = try await execute(request, delegate: FeederRedirectPolicy())
+        guard reply.job.recoveryID == comparison.loadID else {
+            throw APIError.decodeError("Check the reviewed load in Jobs and Saved scans.")
+        }
+        return reply.job
+    }
+
     func restoreSetAsideScan(_ scan: SetAsideScan) async throws {
         guard scan.canRestore, let id = scan.id, let revision = scan.revision else {
             throw APIError.httpError(412, "Check the saved pages and receipt in Originals.")

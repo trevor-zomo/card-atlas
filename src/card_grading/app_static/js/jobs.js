@@ -43,7 +43,8 @@ function laneRow(lane) {
   const tone = failed ? "failed" : warned || (!show && note.tone) ? "warned" : running ? "running" : "quiet";
   const pipeline = show && job.kind === "pipeline";
   const other = feedRecovery && !isFeedReceipt(job, feedRecovery);
-  const kicker = lane === "scan" ? (other ? "Other job" : {upload:"Photo upload", import:"Folder import"}[job.kind] || "Scanner")
+  const importLabel = job?.load_id ? "Saved scans" : "Folder import";
+  const kicker = lane === "scan" ? (other ? "Other job" : {upload:"Photo upload", import:importLabel}[job.kind] || "Scanner")
     : !show || pipeline ? "Label & score" : job.name;
   const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));

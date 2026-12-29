@@ -42,7 +42,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import cv2
 import numpy as np
@@ -66,6 +66,9 @@ from card_grading.import_publication import ImportSession, check_upload, publish
 from card_grading.loads import load_key
 from card_grading.scanner_evidence import CaptureError
 from card_grading.scanner_guard import session as scanner_session
+
+if TYPE_CHECKING:
+    from card_grading.recovery_transfer import Reconciled
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
@@ -655,13 +658,17 @@ class PageAnalysis:
 
     def photo(self, *, portrait: bool = False) -> tuple[Image.Image, str, float | None]:
         card, note = self.isolate(portrait=portrait)
-        if note and self.dpi:
+        dpi = self.dpi
+        if note and dpi:
             plain = self.image.copy()
             del plain.info["dpi"]
             other, unclear = PageAnalysis(plain, declared=self.declared).isolate(portrait=portrait)
             if not unclear:
-                return other, "", None
-        return card, note, self.dpi
+                card, note, dpi = other, "", None
+        # The shared cropper can retain a margin on a photo, too. It has no feeder axis.
+        if scans.feed_edge(card):
+            card.info.pop("comment")
+        return card, note, dpi
 
 
 def isolate_photo(image: Image.Image, *, portrait: bool = False) -> tuple[Image.Image, str, float | None]:
@@ -2016,12 +2023,24 @@ SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "
 def archived_source(library: Path, row: dict, side: str) -> Path | None:
     """A current source may have followed a face from another card in the same load during repair."""
     relative = Path(row.get(side + "_original") or "")
-    batch = row.get("batch") or ""
+    if row.get("recovery_position") or relative.suffix == ".evidence":
+        from card_grading import recovery_reservations
+        try:
+            return recovery_reservations.original(library, row, side)
+        except (CaptureError, OSError, RuntimeError, TypeError, ValueError, KeyError):
+            return None
     if scanner_evidence.archived_page(relative, row.get("load_id") or ""):
         path = library.resolve() / relative
         if path.resolve() == path and path.is_file() and scanner_evidence.original_intact(path, row["load_id"]):
             return path
         return None
+    return photo_source(library, row, side)
+
+
+def photo_source(library: Path, row: dict, side: str) -> Path | None:
+    """Only saved uploads and retakes in this batch, never a scanner archive."""
+    relative = Path(row.get(side + "_original") or "")
+    batch = row.get("batch") or ""
     if (not batch or Path(batch).name != batch or batch in (".", "..")
             or relative.parent != Path(ORIGINALS_DIR) / batch
             or not re.fullmatch(re.escape(batch) + r"-\d{4,}_source_(?:[12]|[0-9a-f]{32})", relative.stem)
@@ -2068,7 +2087,8 @@ def _keep_sources(library: Path, row: dict, pages: list[CroppedPage | None], swa
 
 
 def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[str, ...],
-                  stop_event: threading.Event | None) -> dict[Path, tuple[Path, str]]:
+                  stop_event: threading.Event | None, *,
+                  rotations: dict[Path, int] | None = None) -> dict[Path, tuple[Path, str]]:
     """Finish the reviewed crops in temporary storage before reserving catalogue positions."""
     def prepare(item: tuple[str, CroppedPage]):
         side, page = item
@@ -2079,8 +2099,9 @@ def _stage_images(ordered: list[list[CroppedPage | None]], turned_sides: tuple[s
         with Image.open(page.path) as card:
             if page.feed_edge:
                 scans.mark_edge(card, page.feed_edge)
-            if side in turned_sides and page.note in ("", NOTE_CUT_OFF):
-                card = scans.rotated_card(card, 180)
+            angle = rotations[page.source] if rotations is not None else (180 if side in turned_sides else 0)
+            if angle and page.note in ("", NOTE_CUT_OFF):
+                card = scans.rotated_card(card, angle)
             card.save(jpeg, quality=95, comment=card.info.get("comment", b""),
                       **({"dpi": (dpi, dpi)} if dpi else {}))
         page.path.unlink()  # Release the temporary TIFF as soon as the JPEG is ready.
@@ -2106,9 +2127,21 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                   on_check: Callable | None = None, by_order: bool = False, load_id: str = "",
                   protected: bool = False, transfer: scanner_evidence.Load | None = None,
-                  upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
+                  upload_sha256: str | None = None, receipt: ImportSession | None = None,
+                  *, recovery: Reconciled | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
+    if recovery is not None and (
+            library != recovery.library or not load_id or load_id != recovery.package.load_id
+            or card_scans != recovery.cards() or not preserve_sides or fallback_dpi != 600 or transfer
+            or upload_id or upload_sha256 or rescan is not None or photo or protected or on_check
+            or turned_sides or odd_pages or by_order or not receipt or receipt.channel != "recovery"
+            or receipt.folder != recovery.root):
+        raise CaptureError("Use the reviewed loose-card pairs from the saved pilot.")
+
     def replay(rows):
+        if recovery is not None:
+            recovery.check(rows)
+            return False
         if transfer is None:
             return any(row.get("load_id") == load_id for row in rows)
         if not protected and transfer.protected_import(library, False):
@@ -2143,7 +2176,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
             portrait=not preserve_sides, photo=photo or card_scans[page[0]].replacement, protected=protected,
             original_digest=transfer.record["files"][page[2].name] if transfer else "",
-            check_page=bool(transfer and not on_check), archive=bool(transfer or card_scans[page[0]].pairing)), pages)
+            check_page=bool((transfer or recovery) and not on_check),
+            archive=bool(transfer or recovery or card_scans[page[0]].pairing)), pages)
         for (index, side, _), result in zip(pages, cropped, strict=True):
             loaded[index][side] = result._replace(pairing=card_scans[index].pairing) if result else None
             if side == 1 and on_progress is not None:
@@ -2151,6 +2185,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
+    if recovery:
+        recovery.check_crops(loaded)
     if receipt.uploaded and receipt.uploaded != {
             path: loaded[i][side].input_sha256 for i, side, path in pages if path}:
         raise CaptureError("The uploaded pages changed before processing. Keep the originals and try again.")
@@ -2167,7 +2203,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     if split_odd:
         mispaired = 0
     swaps = [False] * len(loaded) if preserve_sides else backs_first(margins)
-    archived = bool(load_id and card_scans and all(
+    archived = recovery is not None or bool(load_id and card_scans and all(
         page.parent == library / scanner_evidence.ARCHIVES / load_id for _, _, page in pages if page))
     folder_upload = any(card.pairing for card in card_scans)
     for sides in loaded:
@@ -2181,18 +2217,21 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     else:
         checks = {}
     ordered = [sides[::-1] if swapped else sides for sides, swapped in zip(loaded, swaps, strict=True)]
-    staged = _stage_images(ordered, turned_sides, stop_event)
+    staged = (_stage_images(ordered, turned_sides, stop_event, rotations=recovery.rotations())
+              if recovery else _stage_images(ordered, turned_sides, stop_event))
     if transfer:
         transfer.verify()
         manifest_digest = scanner_evidence.digest(transfer.pages[0].parent / "manifest.json")
-    paired = bool(transfer and transfer.supports_margins())
-    if paired:
+    paired = bool(recovery or transfer and transfer.supports_margins())
+    if recovery:
+        boundaries = recovery.boundaries()
+    elif paired:
         sane = scanner_evidence.read_object(transfer.pages[0].parent / "sane.json")
         boundaries = {path.name: {"paper_end": page.get("expected_lines"), "retained": page["received_lines"],
                                   "extra": page.get("jpeg_lines", page["received_lines"]) - page["received_lines"]}
                       for path, page in zip(transfer.pages, sane["pages"], strict=True)}
 
-    if not transfer and not upload_id:
+    if not transfer and not upload_id and not recovery:
         inputs = [(str(path.resolve()) if receipt.folder else "", loaded[i][side].input_sha256)
                   for i, side, path in pages if path]
         decisions = [(scan.pairing, scan.replacement, bool(scan.back)) for scan in card_scans]
@@ -2217,7 +2256,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 return []
         # Ordinary folder retries check their full inventory in ImportSession.replay().
         # Named and unnamed uploads and direct page imports must obey the same ownership rule.
-        if not transfer and not (receipt.inventory and receipt.folder_inputs):
+        if not transfer and not recovery and not (receipt.inventory and receipt.folder_inputs):
             scanner_evidence.check_saved_pages(library, {p.input_sha256 for pair in loaded for p in pair if p})
         if transfer:
             scanner_evidence.recover_publication(library, transfer, existing)
@@ -2246,7 +2285,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
         rows, fingerprints = [], {}
         previous_pairs = known_pairs(existing)
-        contested = conflicting_pairs(ordered, existing) if transfer else (
+        contested = conflicting_pairs(ordered, existing) if transfer or recovery else (
             folder_conflicts(ordered, existing, mispaired) if folder_upload else set())
         for index, sides in enumerate(ordered):
             card_id = f"{batch}-{position + index:04d}"
@@ -2261,6 +2300,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             if transfer:
                 row["source_digest"] = transfer.record["source_digest"]
                 row["manifest_sha256"] = manifest_digest
+            if recovery:
+                row.update(source_digest=recovery.package.source_revision, manifest_sha256=recovery.package.digest,
+                           recovery_position=str(index + 1))
             if archived:
                 row["capture_source"] = "scanner"
                 sources = (card_scans[index].front, card_scans[index].back)
@@ -2287,7 +2329,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
-                if transfer or folder_upload:
+                if transfer or recovery or folder_upload:
                     row[f"{side}_crop_sha256"] = checksum
                 if scanned.surround:
                     recorded = scanned.surround | {"paired": paired}
@@ -2315,13 +2357,13 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             row[SIDES_COLUMN] = SIDES_CHECKED
             issues = list(checks.get(index + 1) or [])
             for side, page in zip(("front", "back"), sides, strict=True):
-                warnings = page.warnings if page and page.path else ("missing",) if transfer or page else ()
+                warnings = page.warnings if page and page.path else ("missing",) if transfer or recovery or page else ()
                 issues.extend({"code": code, "side": side} for code in warnings)
             reused = index in contested and card_scans[index].pairing == "named"
             if reused and not any(w["code"] == "reuse" for w in issues):
                 issues.append({"code": "reuse", "side": ""})
             warning = pair_warning(sides, previous_pairs) or (REUSED_PAGE if index in contested and not reused else "")
-            if warning and (transfer or folder_upload):
+            if warning and (transfer or recovery or folder_upload):
                 # A persistent pair hold blocks identification and grading until repair.
                 row["note"] = "; ".join(filter(None, (row["note"], warning)))
             if ((warning or (mispaired is not None and index >= mispaired))
@@ -2370,7 +2412,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             if not scanner_evidence.matches(transfer.pages[0].parent / "manifest.json", manifest_digest):
                 raise CaptureError("The saved manifest changed. Keep the original transfer and check the archive.")
         verify()
-        if upload_id:
+        if recovery:
+            if stop_event is not None and stop_event.is_set():
+                raise CaptureError("Import was stopped")
+            recovery.check(existing, final=True)
+            recovery.commit(columns, catalogue, rows)
+        elif upload_id:
             catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows, publishing=True)
         else:
             write_catalogue(catalogue_path, columns, catalogue, True)

@@ -171,54 +171,187 @@ struct FeederCheckPanel: View {
 }
 
 private struct SavedPilotReportView: View {
+    @EnvironmentObject private var store: AppStore
     let report: SavedPilotInspection
+    @State private var comparison: SavedPilotComparison?
+    @State private var comparing = false
+    @State private var failed = false
 
     var body: some View {
         VStack(spacing: 0) {
-            CollectionHeader(title: "FF-680W positions")
+            CollectionHeader(title: comparison == nil ? "FF-680W positions" : "Compare cards")
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     Text(report.name).font(.heading)
-                    Text("Verified file pairs · \(report.verifiedPositions.count) of \(report.expectedPositions)")
-                        .font(.item.weight(.semibold))
-                    Text("\(report.unassigned) unassigned \(report.unassigned == 1 ? "fragment" : "fragments")")
-                        .font(.note).foregroundStyle(AppColors.muted)
-                    Text("Only the files and receipts were checked. No cards were added. Keep the cards in order and compare both sides by hand.")
-                    Text("Keep the original files and receipt together. Don’t feed these cards again.")
-                        .foregroundStyle(AppColors.warn)
-                    if let issue = report.issue {
-                        SectionCard(tone: .warn) {
-                            Text("Receipt issue").font(.item.bold())
-                            Text(FeederReview.displayAdvice(issue)).font(.note)
-                        }
-                    }
-                    ForEach(report.positions, id: \.position) { pair in
-                        SectionCard(padding: 14) {
-                            FlowLayout(spacing: 8) {
-                                Text("Position \(pair.position)").font(.heading)
-                                if pair.verified { PillBadge(text: "Verified file pair", tone: .accent) }
-                            }
-                            ForEach(pair.pages, id: \.page) { page in
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("Page \(page.page) · \(page.status.rawValue.capitalized)")
-                                        .font(.item.weight(.medium))
-                                        .foregroundStyle(pair.verified ? AppColors.ink : AppColors.warn)
-                                    if page.status == .failed || page.status == .blocked,
-                                       let reason = page.reason, reason != report.issue {
-                                        Text(FeederReview.displayAdvice(reason)).font(.note).foregroundStyle(AppColors.muted)
-                                    }
-                                }
-                            }
-                        }
+                    if let draft = Binding($comparison) {
+                        SavedPilotCards(report: report, draft: draft)
+                    } else {
+                        positionCheck
                     }
                 }
                 .font(.reading).frame(maxWidth: 680).frame(maxWidth: .infinity).padding(16)
             }
         }
         .background(AppColors.pageBackground)
+        .onDisappear { store.endSavedPilotReview(report) }
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 560, minHeight: 460, idealHeight: 650)
         #endif
+    }
+
+    @ViewBuilder private var positionCheck: some View {
+        Text("Verified file pairs · \(report.verifiedPositions.count) of \(report.expectedPositions)")
+            .font(.item.weight(.semibold))
+        Text("\(report.unassigned) unassigned \(report.unassigned == 1 ? "fragment" : "fragments")")
+            .font(.note).foregroundStyle(AppColors.muted)
+        Text("This check only verifies files and receipts. Keep the cards in order and compare both sides by hand.")
+        Text("Keep the original files and receipt together. Don’t feed these cards again.")
+            .foregroundStyle(AppColors.warn)
+        if comparing {
+            ProgressView("Checking saved images…")
+        } else if failed {
+            NoticeBanner(text: "Couldn’t verify the images. Close this check and review Saved scans.", tone: .warn)
+        } else if store.canCompareSavedPilot(report) {
+            Button("Compare cards") {
+                comparing = true
+                Task {
+                    comparison = await store.compareSavedPilot(report)
+                    failed = comparison == nil
+                    comparing = false
+                }
+            }
+            .buttonStyle(.tonal(.accent))
+        }
+        if let issue = report.issue {
+            SectionCard(tone: .warn) {
+                Text("Receipt issue").font(.item.bold())
+                Text(FeederReview.displayAdvice(issue)).font(.note)
+            }
+        }
+        ForEach(report.positions, id: \.position) { pair in
+            SectionCard(padding: 14) {
+                FlowLayout(spacing: 8) {
+                    Text("Position \(pair.position)").font(.heading)
+                    if pair.verified { PillBadge(text: "Verified file pair", tone: .accent) }
+                }
+                ForEach(pair.pages, id: \.page) { page in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Page \(page.page) · \(page.status.rawValue.capitalized)")
+                            .font(.item.weight(.medium))
+                            .foregroundStyle(pair.verified ? AppColors.ink : AppColors.warn)
+                        if page.status == .failed || page.status == .blocked,
+                           let reason = page.reason, reason != report.issue {
+                            Text(FeederReview.displayAdvice(reason)).font(.note).foregroundStyle(AppColors.muted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SavedPilotCards: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    let report: SavedPilotInspection
+    @Binding var draft: SavedPilotComparison
+    @State private var adding = false
+
+    private var outside: String {
+        let count = report.expectedPositions - report.verifiedPrefix
+        return "\(count) \(count == 1 ? "position stays" : "positions stay") outside the library."
+    }
+
+    var body: some View {
+        if !adding && !store.isCurrentComparison(draft, for: report) {
+            NoticeBanner(text: "This review is out of date. Close it and check positions again.", tone: .warn)
+        } else if let ids = draft.addedIDs {
+            NoticeBanner(text: "Already added \(Activity.cards(ids.count)). \(outside)", tone: .accent)
+            Text(ids.joined(separator: " · ")).textSelection(.enabled)
+        } else {
+            Text("Count the cards by hand and check the original order against Import history. Stop if the count differs, a card is protected or you’re unsure. Don’t feed these cards again.")
+                .foregroundStyle(AppColors.warn)
+            Text("Match both pages by hand. Tap an image to enlarge it, choose the front and turn each side upright.")
+            ForEach(draft.positions, id: \.position) { slot in
+                SectionCard(padding: 14) {
+                    Text("Position \(slot.position) of \(report.expectedPositions)").font(.heading)
+                    if slot.status == .pair {
+                        HStack(alignment: .top, spacing: 10) {
+                            ForEach(slot.pages, id: \.page) { page in
+                                pageControls(page, in: slot)
+                            }
+                        }
+                    } else {
+                        Text(slot.status == .missing ? "No pages saved. Keep this card separate." :
+                            "Incomplete pair. Keep this card separate.").foregroundStyle(AppColors.muted)
+                    }
+                    Toggle(isOn: Binding(get: { slot.confirmed }, set: { draft.confirm($0, at: slot.position) })) {
+                        Text(slot.status == .pair
+                             ? "I have this loose card in hand. Both pages match it, the front is correct, both sides are upright and this card has no prior library association."
+                             : "I have this loose card in hand and checked it has no prior library association.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .tint(AppColors.accentFill).disabled(!slot.canConfirm)
+                }
+                .disabled(adding)
+            }
+            Text("\(draft.positions.filter(\.confirmed).count) of \(report.expectedPositions) checked. \(outside)")
+            Button(adding ? "Adding…" : "Add \(Activity.cards(report.verifiedPrefix))") {
+                guard !adding, store.canAddSavedPairs(draft, for: report) else { return }
+                adding = true
+                let confirmed = draft
+                Task {
+                    await store.addSavedPairs(confirmed, for: report)
+                    dismiss()
+                }
+            }
+            .buttonStyle(.primary)
+            .disabled(adding || !store.canAddSavedPairs(draft, for: report))
+        }
+    }
+
+    private func pageControls(_ page: SavedPilotComparison.Page, in slot: SavedPilotComparison.Position) -> some View {
+        let front = slot.frontPage == page.page
+        let role = slot.frontPage == nil ? "" : (front ? " · Front" : " · Back")
+        return VStack(spacing: 8) {
+            Text("Page \(page.page)\(role)").font(.item.bold())
+            SavedPilotImage(page: page)
+            Button(front ? "Front" : "Set front") { draft.setFront(page.page, at: slot.position) }
+                .accessibilityLabel("Set page \(page.page) as front")
+                .disabled(front)
+            Button("90°", systemImage: "rotate.right") { draft.rotate(page.page, at: slot.position) }
+                .accessibilityLabel("Rotate page \(page.page) clockwise by 90 degrees")
+                .accessibilityValue("\(page.rotation) degrees")
+        }
+        .buttonStyle(.tonal)
+    }
+}
+
+private struct SavedPilotImage: View {
+    let page: SavedPilotComparison.Page
+    @State private var enlarged = false
+
+    private var image: some View {
+        Image(decorative: page.image, scale: 1).resizable().scaledToFit()
+            .rotationEffect(.degrees(Double(page.rotation)))
+    }
+
+    var body: some View {
+        Button { enlarged = true } label: {
+            Color.clear.aspectRatio(1, contentMode: .fit).overlay { image }
+                .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Enlarge page \(page.page)")
+        .sheet(isPresented: $enlarged) {
+            VStack {
+                CollectionHeader(title: "Page \(page.page)")
+                Color.clear.aspectRatio(1, contentMode: .fit).overlay { image }
+            }
+            #if os(macOS)
+            .frame(minWidth: 500, idealWidth: 680, minHeight: 580, idealHeight: 760)
+            #endif
+        }
     }
 }
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from card_grading import (
     identity_drafts,
     match_evidence,
     protection,
+    recovery_archive,
     scan_backing,
     scanner_evidence,
     scans,
@@ -192,17 +194,23 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
         row = json.loads(data)
         if not row.get("source_digest") and not row.get("folder_originals") and row.get("capture_source") == "photo":
             continue
+        # The published position still depends on the archive after two retakes.
+        if row.get("recovery_position") and re.fullmatch("[0-9a-f]{32}", row.get("load_id") or ""):
+            archives.add(library / recovery_archive.RECOVERIES / row["load_id"] / "recovery.json")
         for side in ("front", "back"):
             crop = Path(row.get(side + "_file") or "")
             if crop.is_relative_to("images") and ".." not in crop.parts:
                 names.add(library / crop)
             page = Path(row.get(side + "_original") or "")
-            if scanner_evidence.archived_page(page, row.get("load_id") or ""):
-                archives.add(library / page.parent)
+            if scanner_evidence.recovered_page(page, row.get("load_id") or ""):
+                archives.add(library / page.parent / "recovery.json")
+            elif scanner_evidence.archived_page(page, row.get("load_id") or ""):
+                archives.add(library / page.parent / "manifest.json")
                 names.add(library / page)
-            elif row.get("folder_originals") and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts:
+            elif ((row.get("folder_originals") or row.get("recovery_position"))
+                  and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts):
                 names.add(library / page)
-    return tuple(sorted(names)), tuple(sorted(a / "manifest.json" for a in archives))
+    return tuple(sorted(names)), tuple(sorted(archives))
 
 
 @lru_cache(maxsize=4096)
@@ -230,6 +238,18 @@ def media_revision(library: Path, revision: str) -> str:
     for path in paths:
         digest.update(repr(scanner_evidence.file_stamp(path)).encode())
     for manifest in manifests:
+        if manifest.name == "recovery.json":
+            # Include fragments, request, confirmation and original input bytes.
+            # Adding an unexpected file also invalidates an open decision.
+            from card_grading import recovery_reservations
+            try:
+                guard = recovery_reservations._guard(library, manifest.parent.name)
+                digest.update(repr(scanner_evidence.file_stamp(guard)).encode())
+                identity = recovery_archive._snapshot(manifest.parent)
+                digest.update(repr((*identity[:-1], sorted(identity[-1].items()))).encode())
+            except (OSError, RuntimeError, scanner_evidence.CaptureError):
+                digest.update(b"unreadable recovery archive")
+            continue
         stamp = scanner_evidence.file_stamp(manifest)
         digest.update(repr(stamp).encode())
         for path in _companions(manifest, stamp):

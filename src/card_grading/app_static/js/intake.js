@@ -116,9 +116,10 @@ function renderProcessing() {
 
 function gateIntake() {
   renderFeedRecovery();
+  if (positionCheck && !currentPositionCheck(positionCheck)) clearPositionCheck();
   const busyNow = submitting || feedPosting || busy("scan") || disconnected();
   for (const control of document.querySelectorAll("#failedlist button, #failedlist input"))
-    control.disabled = busyNow || !!feedReview;
+    control.disabled = busyNow || !!feedReview || !!positionCheck?.pending;
   const blocked = protectedDraft(), conflict = incompatibleImport();
   const reason = blocked ? protectedDraftNote(blocked) : preparedRescan && targetProblem(preparedRescan);
   const scanBlocked = busyNow || !!reason || !!feedReview || !!feedRecovery || !scannerReady() || !state.home?.source?.key;

@@ -5,6 +5,7 @@
     "home.js",
     "sets.js",
     "views.js",
+    "saved-pilot.js",
     "inspection.ts",
     "detail.js",
     "review.js",

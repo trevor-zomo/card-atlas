@@ -250,6 +250,13 @@ def recover_import(library: Path) -> None:
     except (ValueError, KeyError, TypeError) as error:
         raise CaptureError(_CONFLICT) from error
 
+    if "recovery" in record:
+        from card_grading import recovery_reservations
+
+        item = recovery_reservations.records(library).get(record["load_id"])
+        if not item or item.digest != record["recovery"] or bool(item.published) != (state == "committed"):
+            raise CaptureError(_CONFLICT)
+        recovery_reservations.check_outcome(library, item.load_id, item)
     if state == "committed":
         # A failure after the SQLite commit can never authorize media cleanup.
         catalogue.recover_mirror(library, record)
@@ -358,6 +365,8 @@ def publishing(library: Path, transfer: scanner_evidence.Load | None, session: I
                       stamps={rel: _identity(src) for rel, src in moves.items()},
                       cards={row["card_id"]: _bindings([row]) for row in rows},
                       added=[{k: row[k] for k in ("card_id", "batch", "scanned_at", "load_id")} for row in rows])
+        if session.channel == "recovery":
+            record["recovery"] = rows[0]["manifest_sha256"]
         catalogue.begin_import(library, record)
         reserved = True
         if transfer:

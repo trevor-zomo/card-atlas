@@ -29,6 +29,7 @@ from card_grading import (
     prices,
     protection,
     recovery_inventory,
+    recovery_transfer,
     rescan_center,
     scanner_evidence,
     scanner_guard,
@@ -82,7 +83,8 @@ class PipelineMixin:
     """Mixin providing two-lane jobs, automatic queue progression, and batch tools for ``CardApp``."""
 
     def start(self, name: str, work, writes_catalogue: bool = True, upload_id: str = "",
-              lane: str = WORK_LANE, kind: str = "tool", automatic: bool = False, request_id: str = "") -> dict:
+              lane: str = WORK_LANE, kind: str = "tool", automatic: bool = False, request_id: str = "",
+              *, recovery_id: str = "") -> dict:
         """Run ``work(job)`` in the background, in a lane. It returns the message that is shown when it is done.
 
         One job runs in a lane at a time: a scan does not wait for the cards of the last one to be
@@ -92,7 +94,7 @@ class PipelineMixin:
             running = self.running(lane)
             if running is not None:
                 raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
-            job = Job(name, writes_catalogue, upload_id, lane, kind, automatic, request_id)
+            job = Job(name, writes_catalogue, upload_id, lane, kind, automatic, request_id, recovery_id=recovery_id)
             # An immediate Stop must work before the worker gets its first time slice.
             job.stoppable = lane == SCAN_LANE and kind in ("scan", "calibration")
             self.jobs[lane] = job
@@ -793,6 +795,15 @@ class PipelineMixin:
 
     def inspect_failed_scan(self, options: dict) -> dict:
         """Account for an interrupted pilot on disk without reserving the feeder or importing pages."""
+        return self._read_failed_scan(options, recovery_inventory.inspect_saved_pilot)
+
+    def compare_failed_scan(self, options: dict) -> dict:
+        """Show just the intact pairs with a decision bound to this library and its entire saved load."""
+        if set(options) != {"name", "load_id", "library_key"}:
+            raise ApiError("Choose the original saved load to compare its pairs.")
+        return self._read_failed_scan(options, recovery_transfer.compare)
+
+    def _read_failed_scan(self, options: dict, inspect) -> dict:
         name, load_id = options.get("name"), options.get("load_id")
         if not isinstance(name, str) or not name or not isinstance(load_id, str) or not load_id:
             raise ApiError("Choose an interrupted load to check its saved positions.")
@@ -815,7 +826,7 @@ class PipelineMixin:
             check_source(source)
             check_selection()
             # File checks and JPEG decoding run outside the catalogue lock.
-            result = recovery_inventory.inspect_saved_pilot(self.library, name, load_id=load_id)
+            result = inspect(self.library, name, load_id=load_id)
             check_selection()
             check_source(source)
             return {"name": name, "load_id": load_id, **result}
@@ -823,6 +834,42 @@ class PipelineMixin:
             raise ApiError(f"Couldn’t check this saved load. {exc}", HTTPStatus.CONFLICT) from exc
         finally:
             self._inspection_lock.release()
+
+    def recover_failed_scan(self, options: dict) -> dict:
+        """Add only the checked consecutive positions. Keep the whole stopped load for reconciliation."""
+        name, load_id, expected = options.get("name"), options.get("load_id"), options.get("library_key")
+        decision = copy.deepcopy(options.get("decision"))
+        if (set(options) != {"name", "load_id", "library_key", "add_pairs", "decision"}
+                or options.get("add_pairs") is not True or not isinstance(decision, dict)
+                or not isinstance(name, str) or not name or not isinstance(load_id, str) or not load_id
+                or decision.get("load_id") != load_id or decision.get("reconciled") is not True):
+            raise ApiError("Review each physical position before adding saved pairs.")
+
+        def current():
+            if expected != dashboard.source(self.library)["key"]:
+                raise ApiError("The library changed. Reopen the original saved load.", HTTPStatus.CONFLICT)
+            selected = list_failed_scans(self.library, name=name)
+            if not selected or selected[0].get("review_load_id") != load_id:
+                raise ApiError("The interrupted load changed. Check the saved loads again.", HTTPStatus.CONFLICT)
+
+        def work(job: Job) -> str:
+            job.stoppable = True
+            job.say("Checking the original saved pages and your choices. No cards will feed.")
+            current()
+            rows = recovery_transfer.recover(
+                self.library, name, load_id, decision, stop_event=job.stop,
+                on_progress=lambda done, total, _: self._cropping(job, done, total))
+            job.stoppable = False
+            pending = decision["expected_positions"] - len(rows)
+            count = "1 position stays" if pending == 1 else f"{pending} positions stay"
+            return f"{self._added(job, rows)}; {count} outside the catalogue. All originals remain in Saved scans."
+
+        with self.lock:
+            current()
+            if self._inspection_lock.locked():
+                raise ApiError("Wait for the current comparison to finish.", HTTPStatus.CONFLICT)
+            return self.start(f"Add saved pairs from {name}", work, writes_catalogue=False,
+                              lane=SCAN_LANE, kind="import", recovery_id=load_id)
 
     def retry_failed_scan(self, options: dict) -> dict:
         protected = capture_quality.protected_import(options)

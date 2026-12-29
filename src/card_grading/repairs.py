@@ -31,9 +31,10 @@ from card_grading import (
     protection,
     scan_backing,
     scanner_evidence,
+    scans,
     specimens,
 )
-from card_grading.app_cards import load_places, remeasure_groups
+from card_grading.app_cards import MEASURE_COLUMNS, intact_originals, load_places, remeasure_groups
 from card_grading.app_settings import READER_MODEL, READER_URL, ApiError, _safe_card_id, read_catalogue
 from card_grading.loads import load_key
 
@@ -258,13 +259,24 @@ def _selection(app, options, rows, records):
     return selected, sources, {}
 
 
-def _check_partners(rows, selected, sources, side, replacement):
+def _check_partners(library, rows, selected, sources, side, replacement):
     """Confirm that the complete move will not give one exact page two different partners."""
+    digest = hashlib.sha256(replacement).hexdigest() if replacement else ""
+    if replacement:
+        try:
+            scanner_evidence.check_saved_pages(library, {digest})
+        except capture.CaptureError as error:
+            raise ApiError(str(error), HTTPStatus.CONFLICT) from error
+        if any(row.get("source_digest") and digest == row.get(face + "_crop_sha256")
+               for row in rows for face in SIDES):
+            raise ApiError("Choose an independent photo instead of a saved crop.", HTTPStatus.CONFLICT)
+    if any(row.get("recovery_position") and not intact_originals(library, row) for row in selected):
+        raise ApiError("Restore the original recovery evidence before changing the pair.", HTTPStatus.CONFLICT)
     moved = set(sources)
     proposed = []
     for row in selected:
         donor = sources[row["card_id"]]
-        incoming = (donor.get(side + "_input_sha256") or "") if donor else hashlib.sha256(replacement).hexdigest()
+        incoming = (donor.get(side + "_input_sha256") or "") if donor else digest
         retained = row.get(("back" if side == "front" else "front") + "_input_sha256") or ""
         proposed.append((retained, incoming))
     others = [r for r in rows if r["card_id"] not in moved]
@@ -293,9 +305,13 @@ def _prepare(app, options) -> Proposal:
         # destination's protection setting when the photo has no physical scale.
         declared = any(protection.held(r) for r in selected if sources[r["card_id"]] is None)
         replacement = capture_quality.decode_image(options["photo"], side, source=True)
+        # A retired crop can still carry the scanner marker after its catalogue hash has changed.
+        with Image.open(io.BytesIO(replacement)) as source:
+            if scans.feed_edge(source):
+                raise ApiError("Choose an independent photo instead of a saved crop.", HTTPStatus.CONFLICT)
         photo, note, protected = capture_quality.cropped_photo(replacement, declared=declared)
         data = capture_quality.jpeg(photo)
-    _check_partners(rows, selected, sources, side, replacement)
+    _check_partners(app.library, rows, selected, sources, side, replacement)
     incoming = {key: photos[source["card_id"]][side] if source else data for key, source in sources.items()}
     for key, payload in incoming.items():
         if not payload:
@@ -472,6 +488,7 @@ def _refresh(row, proposal, issues):
     row.update(dict.fromkeys(["read_front", "read_back", "read_warning", "read_number", "read_source", "read_size"],
                              ""))
     grader.clear_grade_from_row(row)
+    row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
     row.update(measurement_revision=uuid.uuid4().hex, image_revision=uuid.uuid4().hex,
                sides=capture.SIDES_BY_HAND, fingerprint="")
     donor = proposal.sources[row["card_id"]]
@@ -483,7 +500,11 @@ def _refresh(row, proposal, issues):
         s in (f"no {proposal.side} image", f"{proposal.side}: no card could be told apart from the background")
         or s.startswith(f"{proposal.side}: the scan could not be read (")
         or s.startswith(capture.MISSING_PAGE))]
-    if not donor and proposal.note and proposal.note not in notes:
+    if not donor and row.get("recovery_position"):
+        # A retained scanner face carries its own cut flag in its backing record.
+        row["feed_cut_before_edit"] = ""
+        notes = [s for s in notes if s != capture.NOTE_CUT_OFF]
+    if not donor and proposal.note and proposal.note != capture.NOTE_CUT_OFF and proposal.note not in notes:
         notes.append(proposal.note)
     if row.get("note") and not notes and row.get("status") == capture.STATUS_REVIEW:
         row["status"] = capture.STATUS_OK
@@ -520,7 +541,7 @@ def apply(app, options) -> dict:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
         selected, current, _ = _selection(app, options, rows, identity_drafts.records(app.library))
-        _check_partners(rows, selected, current, side, proposal.replacement)
+        _check_partners(app.library, rows, selected, current, side, proposal.replacement)
         destinations = _destinations(app.library, rows, selected, side)
         for row in selected:
             row[side + "_file"] = destinations[row["card_id"]]

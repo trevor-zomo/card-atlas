@@ -287,7 +287,7 @@ class Job:
     _numbers = itertools.count(1)
 
     def __init__(self, name: str, writes_catalogue: bool, upload_id: str = "", lane: str = WORK_LANE,
-                 kind: str = "tool", automatic: bool = False, request_id: str = ""):
+                 kind: str = "tool", automatic: bool = False, request_id: str = "", *, recovery_id: str = ""):
         self.number = next(self._numbers)
         self.name = name
         self.writes_catalogue = writes_catalogue
@@ -295,6 +295,8 @@ class Job:
         self.upload_id = upload_id
         # Job numbers restart with the process. Only the caller's confirmation identifies a physical pass.
         self.request_id = request_id
+        # A saved addition consumes an earlier transfer, never a new feed request.
+        self.recovery_id = recovery_id
         self.card_ids: list[str] = []  # cards saved by this job, even if another stack arrives in the same second
         self.run_id = ""
         self.quality_review: dict | None = None
@@ -359,6 +361,7 @@ class Job:
                 **({"saved_scan": self.saved_scan} if self.saved_scan else {}),
                 **({"run_id": self.run_id} if self.run_id else {}),
                 **({"request_id": self.request_id} if self.request_id else {}),
+                **({"load_id": self.recovery_id} if self.recovery_id else {}),
                 **({"quality_review": self.quality_review} if self.quality_review else {}),
                 **({"card_ids": self.card_ids} if self.card_ids and self.state == "done" else {}),
                 **({"upload_id": self.upload_id} if self.upload_id else {})}

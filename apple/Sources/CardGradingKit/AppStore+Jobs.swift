@@ -100,7 +100,7 @@ extension AppStore {
     /// Cards are coming in (the feeder, a folder of scans, an upload): nothing else can come in
     /// until that is done. The cards of the last stack being read does not count.
     public var isScanLaneBusy: Bool {
-        restoringScanID != nil || (hasLanes ? jobs.scan?.isRunning == true : isAnyJobRunning)
+        addingSavedPilot || restoringScanID != nil || (hasLanes ? jobs.scan?.isRunning == true : isAnyJobRunning)
     }
 
     public var changingServerWouldInterruptCapture: Bool {
@@ -802,6 +802,8 @@ extension AppStore {
     public func inspectSavedPilot(_ item: FailedScan, source: String) async -> SavedPilotInspection? {
         guard source == collectionSource, canInspectSavedPilot(item), let client else { return nil }
         let before = jobs
+        let check = UUID()
+        pilotSelection = (check, nil, source, client.instanceID)
         inspectingScanID = item.reviewLoadID
         do {
             let report = try await client.inspectSavedPilot(item)
@@ -811,14 +813,71 @@ extension AppStore {
                 showToast("The saved load or job changed. Check Saved scans and keep the original files together.")
                 return nil
             }
+            if pilotSelection?.check == check { pilotSelection?.check = report.reviewID }
             return report
         } catch {
             guard isCurrent(client), source == collectionSource else { return nil }
+            pilotSelection = nil
             inspectingScanID = nil
             if !Task.isCancelled {
                 showToast("Couldn’t verify these positions. Keep the original files and receipt together. Check Saved scans.")
             }
             return nil
+        }
+    }
+
+    public func endSavedPilotReview(_ report: SavedPilotInspection) {
+        if pilotSelection?.check == report.reviewID { pilotSelection = nil }
+    }
+
+    private func reviewing(_ report: SavedPilotInspection) -> Bool {
+        guard pilotSelection?.check == report.reviewID, pilotSelection?.source == collectionSource,
+              pilotSelection?.client == client?.instanceID, !protectedFolder, !needsFeederCheck,
+              state.home?.source.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+              let scan = state.failedScans.first(where: { $0.reviewLoadID == report.loadID }),
+              scan.protectedCards != true, scan.reviewRequired != true, canInspectSavedPilot(scan) else { return false }
+        return report.matches(scan) && report.comparisonStatuses != nil
+    }
+
+    public func canCompareSavedPilot(_ report: SavedPilotInspection) -> Bool {
+        reviewing(report) && pilotSelection?.comparison == nil
+    }
+
+    public func compareSavedPilot(_ report: SavedPilotInspection) async -> SavedPilotComparison? {
+        guard canCompareSavedPilot(report), let client else { return nil }
+        inspectingScanID = report.loadID
+        let result = try? await client.compareSavedPilot(report)
+        guard isCurrent(client) else { return nil }
+        inspectingScanID = nil
+        guard let result, !Task.isCancelled, canCompareSavedPilot(report) else {
+            endSavedPilotReview(report)
+            return nil
+        }
+        pilotSelection?.comparison = result.reviewID
+        return result
+    }
+
+    public func isCurrentComparison(_ result: SavedPilotComparison, for report: SavedPilotInspection) -> Bool {
+        pilotSelection?.comparison == result.reviewID && reviewing(report) && result.matches(report)
+    }
+
+    public func canAddSavedPairs(_ result: SavedPilotComparison, for report: SavedPilotInspection) -> Bool {
+        isCurrentComparison(result, for: report) && result.canAdd
+    }
+
+    /// Consume the explicit decision before any suspension. A lost response requires a new comparison.
+    public func addSavedPairs(_ result: SavedPilotComparison, for report: SavedPilotInspection) async {
+        guard canAddSavedPairs(result, for: report), let client else { return }
+        let before = jobs
+        pilotSelection = nil
+        addingSavedPilot = true
+        defer { if isCurrent(client) { addingSavedPilot = false } }
+        do {
+            let job = try await client.recoverSavedPilot(result)
+            guard isCurrent(client), jobs.sameFeeder(as: before) else { return }
+            started(job, in: .scan)
+        } catch {
+            if isCurrent(client) { showToast("Couldn’t confirm the import. Check Jobs and Saved scans before continuing.") }
         }
     }
 

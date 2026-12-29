@@ -1148,6 +1148,7 @@ async function verifyFeeder(html) {
   await pending;
   assert.doesNotMatch(words(row(0)), /file pairs verified/);
   assert.equal(imports.length, precheck);
+  await expectNoPass(() => verifyPilotComparison({stopped, valid, setStopped, row, inspect, lane, reply, finish, run}));
   run("state.failed_scans = []; renderFailedScans()");
   run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"protected"}])');
   change("protected-input", true);
@@ -1174,6 +1175,265 @@ async function verifyFeeder(html) {
   page.fetch = fixtureFetch;
   return {confirmed:attempts.length, pilot:attempts.filter(path => path === pilotPath).length,
     calibration:attempts.filter(path => path === "/api/calibration").length, protected:protectedCount};
+}
+
+// Use actual buttons and checkboxes for every position. The fake browser
+// decodes only the two local fixture previews and never opens a device.
+async function verifyPilotComparison({stopped, valid, setStopped, row, inspect, lane, reply, finish, run}) {
+  const fetch = page.fetch, create = page.document.createElement, requests = [], posts = [];
+  const source = run("state.home.source.key");
+  const previews = ["data:image/jpeg;base64,/9j/AA==","data:image/jpeg;base64,/9j/AQ=="];
+  const pair = {position:1, status:"pair", pages:previews.map((preview,i) => ({page:i+1, preview}))};
+  const partial = {position:2, status:"partial", pages:[]}, missing = {position:3, status:"missing", pages:[]};
+  const scan = {...stopped, unassigned:0}, report = {...valid, unassigned:0};
+  const comparison = {name:scan.name, load_id:scan.review_load_id, expected_positions:3, review_only:true,
+    published:false, source_revision:"9".repeat(64), positions:[pair, partial, missing]};
+  let inspection, result, modal, pause, release, outcome, decodeFailure;
+  page.document.createElement = tag => {
+    const node = create(tag);
+    if (tag === "dialog") {
+      node.showModal = () => { node.open = true; modal = node; };
+      node.close = () => { node.open = false; node.onclose(); };
+    }
+    if (tag === "img") node.decode = async () => {
+      if (!previews.includes(node.src) || (decodeFailure && node.src === previews[1])) throw new Error("Unreadable");
+      node.naturalWidth = 300;
+      node.naturalHeight = 420;
+    };
+    return node;
+  };
+  page.fetch = async (url, options) => {
+    if (!options?.method || !url.startsWith("/api/failed_scans/")) return fetch(url, options);
+    const body = JSON.parse(options.body);
+    requests.push({url, options, body, expectedId:inspection?.load_id});
+    if (url.endsWith("/inspect")) return reply(inspection);
+    if (url.endsWith("/compare")) {
+      if (pause) await pause;
+      return reply(result);
+    }
+    posts.push(body);
+    if (pause) await pause;
+    if (outcome === "lost") throw new TypeError("Connection lost");
+    if (outcome === "auth") return reply({error:"Sign in"}, 401);
+    if (outcome === "redirect") return {...reply(lane(1001,"import")), redirected:true};
+    if (outcome) return reply(outcome === "missing-load" ? lane(1051,"import") : {load_id:body.load_id,...outcome});
+    return reply(state.jobs.scan = {...lane(1000 + posts.length, "import"),load_id:body.load_id});
+  };
+  const nodes = root => typeof root === "object" ? [root, ...root.children.flatMap(nodes)] : [];
+  const button = (label, root = modal) => nodes(root).find(n => n.tagName === "BUTTON" && words(n) === label);
+  const control = name => nodes(modal).find(n => n.ariaLabel === name);
+  const inputs = () => nodes(modal).filter(n => n.tagName === "INPUT");
+  const check = index => { const box = inputs()[index]; box.checked = true; box.onchange(); };
+  const open = () => button("Compare cards", row(0)).onclick();
+  const setup = async (item = scan, checked = report, compared = comparison) => {
+    inspection = checked;
+    result = compared;
+    setStopped(item);
+    await inspect();
+  };
+  const begin = async id => {
+    const load_id = id.repeat(32);
+    await setup({...scan, review_load_id:load_id}, {...report, load_id}, {...comparison, load_id});
+    await open();
+    assert.ok(modal.open);
+  };
+  const complete = () => {
+    control("Use page 1 as front").onclick();
+    check(0); check(1);
+    button("Next position").onclick();
+    check(0); button("Next position").onclick();
+    check(0); button("Review choices").onclick();
+    return button("Add 1 card").onclick;
+  };
+  // The initial report must be a proper prefix, never a failed or skipped
+  // page. Even a reviewable receipt can refer to protected cards.
+  const blocked = page => ({page, status:"blocked", reason:"No receipt", files:[".jpg",".tif"].map(ext => "page_000" + page + ext)});
+  const absent = page => ({page, status:"missing", reason:"No file", files:[]});
+  const entry = (position, ...pages) => ({position, pages});
+  const [first, second, last] = report.positions;
+  const gap = entry(2, absent(3), absent(4));
+  const after = entry(3, blocked(5), blocked(6));
+  const verified = position => entry(position, ...[2*position-1,2*position].map(page =>
+    ({page, status:"verified", files:blocked(page).files, channel:page%2 ? "front" : "back"})));
+  assert.doesNotMatch(words(row(0)), /Compare cards/);
+  for (const [item, evidence] of [[stopped, valid], [{...scan, protected:true}, report], [{...scan, protected:"false"}, report],
+    [scan, {...report, version:2}], [scan, {...report, issue:"Readback failed"}], [scan, {...report, protected:true}],
+    [scan, {...report, positions:[first, entry(2, {...blocked(3), status:"failed"}, second.pages[1]), last]}],
+    [{...scan, incomplete:0}, {...report, positions:[first,entry(2,blocked(3),blocked(4)),last]}],
+    [{...scan, incomplete:0}, {...report, positions:[first,gap,after]}],
+    [{...scan, incomplete:0}, {...report, positions:[first,gap,verified(3)], verified_positions:[1,3]}],
+    [{...scan, pages:6, missing:0, incomplete:0, review_required:true}, {...report, positions:[first,verified(2),verified(3)],
+      verified_prefix:3, verified_positions:[1,2,3]}]]) {
+    await setup(item, evidence);
+    assert.doesNotMatch(words(row(0)), /Compare cards|Retry import|Discard|Set aside/);
+  }
+  run('state.home.source.key = ""; renderFailedScans()');
+  assert.doesNotMatch(words(row(0)), /Check positions|Compare cards/);
+  run("state.home.source.key = " + JSON.stringify(source));
+  const wrongPage = changes => [{...pair, pages:[{...pair.pages[0],...changes},pair.pages[1]]}, partial, missing];
+  const published = {...comparison, positions:undefined, source_revision:undefined, published:true, card_ids:["box-7"], complete_positions:1};
+  for (const bad of [{name:"changed"}, {library_key:"elsewhere"}, {load_id:"1".repeat(32)}, {version:2},
+    {review_only:false}, {protected:true}, {published:0}, {source_revision:"a".repeat(63)}, {source_revision:["1".repeat(64)]},
+    {expected_positions:4}, {positions:[]}, {positions:[pair,partial,partial]}, {positions:[pair,missing,partial]},
+    {positions:[pair,{...partial, pages:pair.pages},missing]}, {positions:[pair,{...partial,status:"missing"},missing]},
+    {positions:wrongPage({page:2})}, {positions:wrongPage({preview:"https://example.invalid/preview.jpg"})},
+    {positions:wrongPage({preview:"data:image/png;base64,AAAA"})}, {...published,complete_positions:2},
+    {...published,card_ids:[""]}, {...published,card_ids:["one","two"]}]) {
+    await setup(scan, report, {...comparison, ...bad});
+    await open();
+    assert.match(words(row(0)), /Couldn’t verify/);
+    assert.ok(!modal?.open);
+  }
+  await setup();
+  decodeFailure = true;
+  await open();
+  decodeFailure = false;
+  assert.match(words(row(0)), /Couldn’t verify/);
+  // Late results and stale controls cannot reopen a flow after navigation.
+  await setup();
+  const oldCompare = button("Compare cards", row(0)).onclick;
+  pause = new Promise(resolve => { release = resolve; });
+  const pending = oldCompare();
+  const sent = requests.length;
+  await oldCompare();
+  await inspect();
+  run('showTab("home"); showTab("scan")');
+  release();
+  await pending;
+  pause = null;
+  await oldCompare();
+  assert.equal(requests.length, sent);
+  assert.ok(!modal?.open && !posts.length);
+  const revision = run('state.jobs.revision');
+  for (const [block, reset] of [['pollErrors=3', 'pollErrors=0'], ['submitting=true','submitting=false'],
+    ['state.jobs.revision="later"', "state.jobs.revision=" + JSON.stringify(revision)],
+    ['document.hidden=true','document.hidden=false'],
+    ['feedPosting=true','feedPosting=false'], ['state.home.source.key="other"', "state.home.source.key=" + JSON.stringify(source)],
+    ['state.failed_scans[0].review_load_id="1".repeat(32)', ''], ['showTab("cards")','showTab("scan")'],
+    ['lanes.scan.state="running"', 'lanes.scan.state="done"']]) {
+    await begin("a");
+    const add = complete();
+    run(block + "; gate()");
+    assert.ok(!modal.open);
+    run(reset + "; gate()");
+    await add();
+    assert.equal(posts.length, 0);
+  }
+  await begin("a");
+  const stoppedAdd = complete();
+  button("Stop").onclick();
+  await stoppedAdd();
+  assert.equal(posts.length, 0);
+  await begin("a");
+  assert.deepEqual(modal.querySelectorAll("img").map(img => img.src), previews);
+  const choose = number => control("Use page " + number + " as front").onclick();
+  const rotate = number => control("Rotate page " + number + " clockwise 90 degrees").onclick();
+  const next = button("Next position");
+  assert.ok(next.disabled && inputs()[1].disabled && !inputs().some(n => n.checked));
+  assert.equal(nodes(modal).filter(n => n["aria-pressed"] === "true").length, 0);
+  check(0);
+  next.onclick();
+  assert.match(words(modal), /Position 1 of 3/);
+  choose(1); check(1);
+  assert.ok(!next.disabled);
+  choose(2);
+  assert.ok(next.disabled && !inputs()[1].checked);
+  check(1); rotate(2);
+  assert.ok(next.disabled && !inputs()[1].checked);
+  for (let i=0; i<3; i++) rotate(1);
+  assert.deepEqual(modal.querySelectorAll("img").map(img => img.style.rotate), ["270deg","90deg"]);
+  control("Enlarge page 2").onclick();
+  assert.equal(getElementById("lightboximg").src, previews[1]);
+  assert.equal(getElementById("lightboximg").style.rotate, "90deg");
+  getElementById("lightbox").close();
+  check(1);
+  run("renderFailedScans(); gate()");
+  next.onclick(); next.onclick();
+  assert.match(words(modal), /Position 2 of 3.*Incomplete pair/);
+  assert.ok(button("Next position").disabled && inputs().length === 1 && !inputs()[0].checked);
+  check(0); button("Next position").onclick();
+  assert.match(words(modal), /Position 3 of 3.*No images saved/);
+  assert.ok(button("Review choices").disabled && !inputs()[0].checked);
+  check(0); button("Review choices").onclick();
+  assert.match(words(modal), /1 card to add.*2 cards will stay outside the catalogue/);
+  const oldAdd = button("Add 1 card").onclick;
+  button("Previous").onclick();
+  await oldAdd();
+  assert.equal(posts.length, 0);
+  button("Review choices").onclick();
+  const add = button("Add 1 card").onclick;
+  pause = new Promise(resolve => { release = resolve; });
+  const waiting = add();
+  await add();
+  assert.ok(!modal.open && run("submitting"));
+  release();
+  await waiting;
+  pause = null;
+  assert.ok(run('busy("scan") && lanes.scan.kind === "import" && !submitting'));
+  assert.equal(run('lanes.scan.load_id'), report.load_id);
+  const record = {loose_card:true,no_prior_association:true,reconciled:true}, load_id = report.load_id;
+  assert.deepEqual(posts, [{name:scan.name,load_id,add_pairs:true,decision:{version:1,load_id,source_revision:comparison.source_revision,
+    expected_positions:3,reconciled:true,positions:[
+      {position:1,status:"pair",...record,identity_matches:true,front_page:2,front_rotation:90,back_rotation:270},
+      {position:2,status:"partial",...record},{position:3,status:"missing",...record}]}}]);
+  finish();
+  await setup(scan,report,published);
+  await button("Check addition", row(0)).onclick();
+  assert.match(words(row(0)), /1 card already added.*box-7.*2 cards will stay outside/);
+  assert.doesNotMatch(words(row(0)), /Compare cards|Check positions|Check addition|Retry|Discard/);
+  // Two complete pairs must keep separate page ordinals, turns and choices.
+  const other = "b".repeat(32);
+  const pair2 = {position:2,status:"pair",pages:previews.map((preview,i) => ({page:i+3,preview}))};
+  await setup({...scan,review_load_id:other,incomplete:0}, {...report,load_id:other,positions:[first,verified(2),last],
+    verified_prefix:2,verified_positions:[1,2]}, {...comparison,load_id:other,positions:[pair,pair2,missing]});
+  await open();
+  choose(1); check(0); check(1); button("Next position").onclick();
+  assert.ok(button("Next position").disabled && !inputs().some(n => n.checked));
+  rotate(3); rotate(3); choose(4); check(0); check(1); button("Next position").onclick();
+  check(0); button("Review choices").onclick();
+  assert.match(words(modal), /2 cards to add.*1 card will stay outside/);
+  await button("Add 2 cards").onclick();
+  assert.deepEqual(posts.at(-1).decision.positions, [
+    {position:1,status:"pair",...record,identity_matches:true,front_page:1,front_rotation:0,back_rotation:0},
+    {position:2,status:"pair",...record,identity_matches:true,front_page:4,front_rotation:0,back_rotation:180},
+    {position:3,status:"missing",...record}]);
+  finish();
+  // Wrong, missing, redirected and lost job receipts remain read-only, even
+  // when another inspection returns the same unchanged source revision.
+  const unrelated = lane(1051,"import");
+  for (const [index, receipt] of ["lost","auth","redirect",lane(1050),{...unrelated,number:0},{...unrelated,log:[{}]},
+    "missing-load",{...unrelated,load_id:"wrong"},{...unrelated,library_key:"another"},{...unrelated,number:1}].entries()) {
+    outcome = receipt;
+    await begin(String(index));
+    const submit = complete(), before = posts.length;
+    await submit();
+    await submit();
+    assert.ok(!run('busy("scan") || submitting'));
+    assert.match(words(row(0)), /Check jobs and Saved scans.*Don’t submit/);
+    await inspect();
+    await button("Check addition", row(0)).onclick();
+    assert.ok(!modal.open && posts.length === before + 1);
+    assert.doesNotMatch(words(row(0)), /Compare cards|Add 1 card/);
+  }
+  await begin("f");
+  outcome = lane(1070,"import");
+  pause = new Promise(resolve => { release = resolve; });
+  const late = complete()();
+  state.jobs.scan = lane(1071);
+  run("adopt(" + JSON.stringify(state.jobs) + ")");
+  release();
+  await late;
+  assert.ok(run('busy("scan") && lanes.scan.number === 1071 && !submitting'));
+  finish();
+  for (const {url, options, body, expectedId} of requests) {
+    assert.match(url, /^\/api\/failed_scans\/(inspect|compare|recover)$/);
+    assert.equal(options.method, "POST");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.headers["X-Card-Library"], source);
+    if (!url.endsWith("/recover")) assert.deepEqual(body,{name:scan.name,load_id:expectedId});
+  }
+  page.document.createElement = create;
+  page.fetch = fetch;
 }
 
 // Keep the saved, aligned result independent of the raw scanner direction,

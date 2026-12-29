@@ -112,12 +112,17 @@ class CardOpsMixin:
         row = next((r for r in rows if r["card_id"] == cid), None)
         if row and side in ("front", "back"):
             paired = scan_backing.read(row, side).get("paired") is True
-            if (paired or row.get("folder_originals")) and not intact_originals(self.library, row):
+            if (paired or row.get("recovery_position") or row.get("folder_originals")) and not intact_originals(
+                    self.library, row):
                 raise ApiError("The original transfer changed. Check the saved files.", HTTPStatus.CONFLICT)
             if path := capture.archived_source(self.library, row, side):
                 if paired:
                     try:
-                        path = scanner_evidence.companion(path, row["load_id"])
+                        if row.get("recovery_position"):
+                            from card_grading import recovery_reservations
+                            path = recovery_reservations.original(self.library, row, side, jpeg=True)
+                        else:
+                            path = scanner_evidence.companion(path, row["load_id"])
                     except capture.CaptureError as exc:
                         raise ApiError(str(exc), HTTPStatus.CONFLICT) from exc
                 with Image.open(path) as image:
@@ -1028,6 +1033,7 @@ class CardOpsMixin:
                     # An archive belongs to its entire load and stays intact when deleting one catalogue row.
                     if (rel and rel not in shared_sources
                             and not capture.scanner_evidence.archived_page(Path(rel), row.get("load_id") or "")
+                            and not capture.scanner_evidence.recovered_page(Path(rel), row.get("load_id") or "")
                             and capture.archived_source(self.library, row, side)):
                         paths.add(rel)
 

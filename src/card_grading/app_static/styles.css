@@ -371,6 +371,17 @@ a { color: var(--accent); }
 .position-check .unchecked-pair { padding: 9px 12px; margin-top: 5px; border-radius: 10px; background: var(--accent-soft); }
 .position-check .unchecked-pair > div { margin-top: 5px; }
 .position-check small { display: block; font-size: 14px; color: var(--muted); }
+.pilot-compare { margin-top: 14px; color: var(--accent); background: var(--accent-soft); }
+.pilot-comparison { overflow-wrap: anywhere; }
+.pilot-comparison p { margin-block: 10px 0; line-height: 1.4; }
+.pilot-comparison .collection-scroll > :first-child { margin: 0; }
+.pilot-comparison .verify-repair { min-height: 44px; margin-block: 12px 0; }
+.pilot-comparison .repair-pair button.small, .pilot-comparison :is(header, footer) button.small { min-height: 44px; }
+.pilot-comparison button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+.pilot-comparison figure:has([aria-pressed=true]) .repair-face { box-shadow: 0 0 0 3px var(--accent); }
+.pilot-comparison h2:focus { outline: none; }
+.pilot-summary { display: grid; gap: 6px; }
+.pilot-summary button.small { justify-content: flex-start; text-align: left; min-height: 44px; }
 
 #lastgrid { margin: 12px 0 0; }
 .asideload { margin-top: 14px; padding: 6px 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }

@@ -106,6 +106,8 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/kept_apart": app.set_kept_apart, "/api/triage": app.set_triage,
              "/api/failed_scans/retry": app.retry_failed_scan,
              "/api/failed_scans/inspect": app.inspect_failed_scan,
+             "/api/failed_scans/compare": app.compare_failed_scan,
+             "/api/failed_scans/recover": app.recover_failed_scan,
              "/api/failed_scans/restore": app.restore_failed_scan,
              "/api/failed_scans/delete": app.delete_failed_scan, "/api/backup": app.back_up,
              "/api/process": app.process, "/api/settings": app.change_settings}
@@ -408,10 +410,13 @@ def make_handler(app: CardApp, check_host: bool = True,
                 # An upload can take long enough for a library to be restored
                 # or replaced between the header check and the first write.
                 expected = self.headers.get("X-Card-Library")
+                if path in ("/api/failed_scans/compare", "/api/failed_scans/recover") and not expected:
+                    raise ApiError("Reconnect to this library to review saved positions.", HTTPStatus.CONFLICT)
                 if expected is not None and path in ("/api/scan", "/api/scan/ff680w", "/api/calibration",
                                                      "/api/upload", "/api/upload/scans", "/api/import",
                                                      "/api/failed_scans/retry", "/api/failed_scans/delete",
-                                                     "/api/failed_scans/restore", "/api/failed_scans/inspect"):
+                                                     "/api/failed_scans/restore", "/api/failed_scans/inspect",
+                                                     "/api/failed_scans/compare", "/api/failed_scans/recover"):
                     if (body.get("library_key", expected) != expected
                             or expected != dashboard.source(app.library)["key"]):
                         raise ApiError("The destination changed. Reconnect before adding cards.", HTTPStatus.CONFLICT)

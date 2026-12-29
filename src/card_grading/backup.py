@@ -19,14 +19,16 @@ import contextlib
 import datetime
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from card_grading import catalogue as catalogue_store
-from card_grading import pricedb, prices, scanner_evidence
+from card_grading import pricedb, prices, recovery_archive, recovery_reservations, scanner_evidence
 from card_grading.capture import (
     CATALOGUE_FILE,
     FAILED_META_FILE,
@@ -181,6 +183,102 @@ def _recovery_snapshot(library: Path, target: Path, stage: Path, history: Path):
         undo.pop_all()
 
 
+def _package_path(relative: Path) -> bool:
+    # A collector can also have an ordinary image batch called "recoveries".
+    return (len(relative.parts) >= 3
+            and tuple(s.casefold() for s in relative.parts[:2]) == recovery_archive.RECOVERIES.parts
+            and re.fullmatch("[0-9a-fA-F]{32}", relative.parts[2]) is not None)
+
+
+def _package_stamps(library: Path) -> dict[str, tuple]:
+    root = library / recovery_archive.RECOVERIES
+    if root.resolve() != root:
+        raise BackupError("Cannot back up recovery packages through a link.")
+    if not root.exists():
+        return {}
+    return {entry.name: recovery_archive._snapshot(entry)
+            for entry in root.iterdir() if _package_path(entry.relative_to(library))}
+
+
+@dataclass(frozen=True)
+class _RecoveryPackages:
+    """Both inventories are bound to the same historical decisions, independent of the live queue."""
+
+    source: dict[str, tuple]
+    destination: dict[str, tuple]
+    current: dict[str, recovery_reservations.Reservation]
+    previous: dict[str, recovery_reservations.Reservation]
+    copied: int
+
+    def verify(self, library: Path, target: Path) -> None:
+        try:
+            if (self.source != _package_stamps(library) or self.destination != _package_stamps(target)
+                    or self.current != recovery_reservations.records(library)
+                    or self.previous != recovery_reservations.records(target)):
+                raise BackupError("A recovery package changed during the backup. Keep both copies.")
+        except (OSError, RuntimeError, scanner_evidence.CaptureError) as error:
+            raise BackupError("Cannot recheck the recovery packages. Keep both copies.") from error
+
+
+def _copy_recovery(source: Path, dest: Path, stamp: tuple, digest: str) -> tuple:
+    """Install one whole verified package. No per-file merge or replacement of an existing decision."""
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".transfer-recovery-") as temp:
+        folder = Path(temp)
+        for name in stamp[-1]:
+            recovery_archive._copy(source / name, folder / name, durable=True)
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        before = recovery_archive._snapshot(folder)
+        recovery_archive._read(folder, source.name, digest)
+        if stamp != recovery_archive._snapshot(source) or before != recovery_archive._snapshot(folder):
+            raise BackupError("A recovery package changed while copying. Keep both copies.")
+        recovery_archive._install(folder, dest)
+        installed = recovery_archive._snapshot(dest)
+        recovery_archive._read(dest, source.name, digest)
+        return installed
+
+
+def _backup_packages(library: Path, target: Path) -> _RecoveryPackages:
+    """Validate both sides before the first install, including unreserved evidence from an interrupted review."""
+    try:
+        source, destination = _package_stamps(library), _package_stamps(target)
+        if destination.keys() - source.keys():
+            raise BackupError("The backup holds a later recovery decision. Keep it and choose a different folder.")
+        current = recovery_reservations.records(library)
+        previous = recovery_reservations.records(target)
+        recovery_reservations.check_outcomes(library, current)
+        recovery_reservations.check_outcomes(target, previous, current)
+        if (current.keys() - source.keys() or previous.keys() - destination.keys()
+                or previous.keys() - current.keys()):
+            raise BackupError("A reserved load or its package is missing. Keep both copies and check recovery history.")
+        digests = {}
+        for key in source:
+            package = recovery_archive.read_recovery(library, key)
+            digests[key] = package.digest
+            if key in current and not current[key].matches(package):
+                raise BackupError("The recovered files disagree with the catalogue. Keep both copies.")
+            if key in previous and (not previous[key].matches(package)
+                                    or previous[key].published and previous[key] != current[key]):
+                raise BackupError("The backup has a later recovery decision. Keep both copies.")
+        for key in destination:
+            recovery_archive.read_recovery(target, key, expected_digest=digests[key])
+        copied = 0
+        for key in sorted(source.keys() - destination.keys()):
+            original = recovery_archive._target(library, key)
+            saved = recovery_archive._target(target, key)
+            destination[key] = _copy_recovery(original, saved, source[key], digests[key])
+            copied += len(source[key][-1])
+        packages = _RecoveryPackages(source, destination, current, previous, copied)
+        packages.verify(library, target)
+        return packages
+    except (*recovery_archive._FAILURES, scanner_evidence.CaptureError) as error:
+        raise BackupError("Cannot verify the recovery packages. Keep both copies and check the saved scans.") from error
+
+
 def _verify(db: Path) -> None:
     with contextlib.closing(sqlite3.connect(db)) as conn:
         if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
@@ -199,7 +297,7 @@ def _originals(library: Path) -> dict:
     return originals
 
 
-def _verify_media(library: Path, rows: list[dict], originals: dict) -> None:
+def _verify_media(library: Path, rows: list[dict], originals: dict, *, pins=None) -> None:
     """Check every referenced image and all pages of each receipted transfer, including Epson streams."""
     expected: dict[Path, str] = {}
 
@@ -226,6 +324,11 @@ def _verify_media(library: Path, rows: list[dict], originals: dict) -> None:
                     continue
                 if relative or (checksum and kind != "original"):
                     require(relative or "", checksum)
+        if row.get("recovery_position") or any(
+                Path(row.get(side + "_original") or "").suffix == ".evidence" for side in ("front", "back")):
+            if not recovery_reservations.intact(library, row, pins=pins):
+                raise BackupError("The recovered position and its original evidence disagree. Keep both copies.")
+            continue
         if not row.get("source_digest"):
             continue
         key = row.get("load_id") or ""
@@ -351,6 +454,9 @@ def _require_same_library(library: Path, target: Path, rows: list[dict]) -> None
         _require_saved_evidence(library, target)
         if not catalogue_store.catalogue_exists(target):
             return
+        # Never rewrite a destination's pending journal or rebuild a damaged
+        # destination from its CSV before checking its permanent receipts.
+        recovery_reservations.records(target, settled=True)
         catalogue_store.refresh_mirror(target)
         cards = catalogue_store.read_catalogue(target / CATALOGUE_FILE)[1]
     except (OSError, sqlite3.Error, scanner_evidence.CaptureError) as error:
@@ -433,9 +539,16 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         _require_same_library(library, target, expected[1])
         originals = _originals(library)
         _verify_media(library, expected[1], originals)
+        packages = _backup_packages(library, target)
+        copied += packages.copied
+        total += sum(len(stamp[-1]) for stamp in packages.source.values())
         sources = sorted(library.rglob("*"))
         for source in sources:
             relative = source.relative_to(library)
+            if _package_path(relative):
+                if relative.parts[2] not in packages.source:
+                    raise BackupError("The recovery packages changed. Keep both copies and try the backup again.")
+                continue
             if (not source.is_file() or relative.parts[0] in (*SKIPPED_FOLDERS, FAILED_SCANS_DIR, *RECOVERY_FILES)
                     or (relative.is_relative_to(SET_ASIDE) and len(relative.parts) > 3
                         and len(relative.parts[2]) == 32)
@@ -471,6 +584,11 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         else:
             catalogue_store.write_catalogue(stage / CATALOGUE_FILE, [], [], sync_csv=False)
         _verify(db)
+        try:
+            if recovery_reservations.records(stage, settled=True) != packages.current:
+                raise BackupError("The backup is missing a recovery receipt. Keep both copies.")
+        except scanner_evidence.CaptureError as error:
+            raise BackupError(str(error)) from error
         snapshot = catalogue_store.export_csv(stage)
         if (catalogue_store.read_catalogue(snapshot) != expected
                 or _told(catalogue_store._read_csv_raw(snapshot)[1]) != _told(expected[1])):
@@ -487,7 +605,15 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}"
         _copy_receipt(snapshot, archive / f"cards-{stamp}.csv")
         with _recovery_snapshot(library, target, stage, archive / f"recovery-{stamp}") as (added, count):
-            _verify_media(target, expected[1], originals)
+            # The destination still has its previous catalogue. Bind its new
+            # immutable files to the source snapshot before installing the DB.
+            _verify_media(target, expected[1], originals, pins=packages.current)
+            packages.verify(library, target)
+            try:
+                for folder in (library, target):
+                    recovery_reservations.check_outcomes(folder, packages.current)
+            except scanner_evidence.CaptureError as error:
+                raise BackupError(str(error)) from error
             copied += added
             total += count
             for item in (price, snapshot):

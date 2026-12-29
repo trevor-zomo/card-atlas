@@ -87,11 +87,13 @@ function savedScanCounts({pages, incomplete, unassigned, missing}) {
 // imports, without transferring a photo or folder draft to unrelated pages.
 const protectedRetries = new Set();
 const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
-  item.batch, item.dpi, item.protected === true, item.revision, item.review_load_id,
+  item.batch, item.dpi, item.protected === undefined ? false : item.protected, item.revision, item.review_load_id,
   item.incomplete, item.unassigned, item.missing, item.review_required]);
 const savedLoadAvailable = key => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
+  !positionCheck?.pending && !positionCheck?.dialog &&
   state.failed_scans?.some(scan => savedLoadKey(scan) === key && !interruptedTransfer(scan));
 const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
+  ...(action === "recover" && window.AbortSignal?.timeout && {signal:AbortSignal.timeout(30000)}),
   headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 async function retrySavedScan(item, key) {
   const available = () => savedLoadAvailable(key);
@@ -118,7 +120,27 @@ async function retrySavedScan(item, key) {
 }
 let positionCheck;
 const canCheckPositions = item => interruptedTransfer(item) && item.revision === undefined &&
+  typeof state.home?.source?.key === "string" && !!state.home.source.key.trim() &&
+  typeof item.name === "string" && !!item.name.trim() &&
   typeof item.review_load_id === "string" && /^[a-f0-9]{32}$/.test(item.review_load_id);
+const positionStamp = () => JSON.stringify([state.jobs?.revision, state.jobs?.feeder_revision, scanStamp(lanes.scan), addSource]);
+function currentPositionCheck(check) {
+  if (document.hidden || $("view-scan").hidden || selected || busy("scan") || disconnected() || signingIn ||
+      feedPosting || feedReview || feedWatch || feedRecovery?.checking || calSubmitting ||
+      (submitting && check.pending !== "recover") || positionStamp() !== check.stamp ||
+      (!check.dialog && document.querySelector("dialog[open]"))) return false;
+  const matches = state.failed_scans?.filter(s => s.name === check.item.name || s.review_load_id === check.item.review_load_id);
+  return matches?.length === 1 && canCheckPositions(matches[0]) && savedLoadKey(matches[0]) === check.key;
+}
+function clearPositionCheck(redraw = true) {
+  if (!positionCheck) return;
+  const {dialog} = positionCheck;
+  positionCheck = undefined;
+  if (dialog?.open) dialog.close();
+  if (redraw) renderFailedScans();
+}
+window.addEventListener("pagehide", () => clearPositionCheck());
+document.addEventListener("visibilitychange", () => { if (document.hidden) clearPositionCheck(); });
 
 // A pair names two scanner channels in transport order, never the card identity or artwork side.
 function matchesSavedPage(page, number) {
@@ -137,7 +159,7 @@ function matchesSavedPage(page, number) {
   return page.status === "blocked" && both;
 }
 function matchesPositions(report, item) {
-  if (!canCheckPositions(item) || report?.review_only !== true || report.name !== item.name ||
+  if (!canCheckPositions(item) || !validEnvelope(report) || report.review_only !== true || report.name !== item.name ||
       report.load_id !== item.review_load_id || !pilotCounts.includes(report.expected_positions) ||
       !Array.isArray(report.positions) || report.positions.length !== report.expected_positions ||
       ![0, 1].includes(report.unassigned) || report.unassigned !== (item.unassigned ?? 0)) return false;
@@ -162,13 +184,14 @@ function matchesPositions(report, item) {
     Number.isInteger(incomplete) && partial <= incomplete && incomplete <= item.pages - 2 * verified.length;
 }
 async function checkPositions(item, key) {
-  if (positionCheck?.pending || submitting || busy("scan") || disconnected() || feedPosting || feedReview ||
-      !state.failed_scans?.some(s => savedLoadKey(s) === key && canCheckPositions(s))) return;
-  const check = positionCheck = {key, pending:true};
+  const check = {item:{...item}, key, stamp:positionStamp(), pending:"inspect"};
+  if (secondClick || positionCheck?.pending || positionCheck?.dialog || !currentPositionCheck(check) ||
+      pilotAdditions.get(pilotLoadKey(item))?.published) return;
+  positionCheck = check;
   renderFailedScans();
   try {
     const report = await savedLoadAction("inspect", {name:item.name, load_id:item.review_load_id});
-    if (!matchesPositions(report, item)) throw new Error("The file counts or receipt changed. Refresh the saved loads.");
+    if (!matchesPositions(report, check.item)) throw new Error("The file counts or receipt changed. Refresh the saved loads.");
     check.report = report;
   } catch (error) {
     check.error = error.message || "The saved files could not be checked.";
@@ -184,7 +207,7 @@ function positionSummary(check) {
   const labels = {partial:"Incomplete", blocked:"Unverified", failed:"Check files", missing:"Missing"};
   return h("div", {className:"position-check", role:"status"},
     h("b", {}, report.verified_positions.length + " of " + report.expected_positions + " file pairs verified"),
-    h("p", {}, "Only the files and receipts were checked. No cards were added. Keep the cards in order and compare both sides by hand. Don’t feed them again."),
+    h("p", {}, "This check covers only the files and receipts. Keep the cards in order and compare both sides by hand. Don’t feed them again."),
     report.issue && h("p", {}, report.issue),
     !!report.unassigned && h("p", {}, "One fragment has no page number. Keep it with this load."),
     ...report.positions.map(pair => {
@@ -194,7 +217,7 @@ function positionSummary(check) {
       return h("div", {className:"unchecked-pair"}, h("strong", {}, "Position " + pair.position),
         ...pair.pages.map(page => h("div", {}, "Page " + page.page + " · " + labels[page.status],
           ["failed", "blocked"].includes(page.status) && page.reason !== report.issue && h("small", {}, page.reason))));
-    }));
+    }), comparisonAction(check));
 }
 function renderFailedScans() {
   const retained = state.set_aside_scans || [];
@@ -228,7 +251,7 @@ function renderFailedScans() {
   }));
   const items = state.failed_scans || [];
   const keys = new Set(items.map(savedLoadKey));
-  if (positionCheck && (!keys.has(positionCheck.key) || busy("scan") || disconnected())) positionCheck = undefined;
+  if (positionCheck && !currentPositionCheck(positionCheck)) clearPositionCheck(false);
   for (const key of protectedRetries) if (!keys.has(key)) protectedRetries.delete(key);
   $("failedscans").hidden = !items.length;
   $("failed-import-help").hidden = items.every(interruptedTransfer);
@@ -236,6 +259,7 @@ function renderFailedScans() {
   $("failedlist").replaceChildren(...items.map(item => {
     const key = savedLoadKey(item), interrupted = interruptedTransfer(item);
     const checked = positionCheck?.key === key && positionCheck;
+    const addition = canCheckPositions(item) && pilotAdditions.get(pilotLoadKey(item));
     const remove = item.revision ? "Set aside" : "Discard";
     const protection = interrupted ? h("p", {className:"transfer-note"},
       h("strong", {}, item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
@@ -250,13 +274,13 @@ function renderFailedScans() {
       h("div", { className: "grow" },
         h("b", {}, item.name),
         h("small", {}, [savedScanCounts(item), item.dpi && `${item.dpi} dpi`, item.batch && `box ${item.batch}`].filter(Boolean).join(" · ")),
-        protection),
-      canCheckPositions(item) && h("button", {type:"button", className:"small",
-        disabled:!!positionCheck?.pending || busy("scan") || disconnected() || feedPosting || !!feedReview,
-        onclick:() => checkPositions(item, key)}, checked ? checked.pending ? "Checking files…" : "Check again" : "Check positions"),
-      checked && positionSummary(checked),
-      !interrupted && h("button", { className: "small primary", onclick: () => retrySavedScan(item, key) }, "Retry import"),
-      !interrupted && h("button", { className: "small danger", onclick: event => {
+        addition ? h("p", {className:"transfer-note", role:"status"}, addition.note) : protection),
+      canCheckPositions(item) && !addition?.published && h("button", {type:"button", className:"small",
+        disabled:!!positionCheck?.pending || submitting || busy("scan") || disconnected() || feedPosting || !!feedReview,
+        onclick:() => checkPositions(item, key)}, checked ? checked.pending === "inspect" ? "Checking files…" : "Check again" : "Check positions"),
+      checked && !addition?.published && positionSummary(checked),
+      !interrupted && h("button", { className: "small primary", disabled:!!positionCheck?.pending, onclick: () => retrySavedScan(item, key) }, "Retry import"),
+      !interrupted && h("button", { className: "small danger", disabled:!!positionCheck?.pending, onclick: event => {
         if (submitting || !savedLoadAvailable(key)) return;
         const btn = event.currentTarget;
         if (btn.dataset.confirm !== "1") {
