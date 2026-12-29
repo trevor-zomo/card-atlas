@@ -12,7 +12,10 @@ private struct FeederPass: Equatable {
     let generation: UUID
     let destination: CaptureDestination
     let scannerKey: String?
-    let lastScan: Int?
+    let scannerReceipts: Bool
+    let lastScan: JobStatus?
+    let feederRevision: String?
+    let savedScans: [FailedScan]
     let batch: String
     let device: String
     let resolution: Int
@@ -97,6 +100,10 @@ extension AppStore {
     /// until that is done. The cards of the last stack being read does not count.
     public var isScanLaneBusy: Bool {
         hasLanes ? jobs.scan?.isRunning == true : isAnyJobRunning
+    }
+
+    public var changingServerWouldInterruptCapture: Bool {
+        isScanLaneBusy || isSubmittingFeeder || isCheckingFeeder || isPreparingFolder
     }
 
     /// The cards are being labelled and scored, or a tool of the Tools view is running: no
@@ -240,13 +247,7 @@ extension AppStore {
     }
 
     private func take(_ lanes: LaneJobs, queue next: QueueStatus?, hasLanes lanesKnown: Bool) {
-        if lanes.scan != jobs.scan {
-            feederCheckComplete = false
-            // A restart or an intervening job can erase the only visible result of a pass.
-            if lanes.scan?.number != jobs.scan?.number { noteInterruptedFeeder() }
-        }
         jobs = lanes
-        scanJobSource = collectionSource
         finishRescan(lanes.scan)
         queue = next
         queueAskedAt = Date()
@@ -317,7 +318,8 @@ extension AppStore {
                 // it ended since the last look, or ran from start to end between two looks
                 return before[lane]?.isRunning == true || before[lane]?.number != job.number
             }
-            let changed = jobs.revision != nil && jobs.revision != state.jobs?.revision
+            let changed = (jobs.revision != nil && jobs.revision != state.jobs?.revision)
+                || jobs.feederRevision != state.jobs?.feederRevision
             if !connectionStatus.isOnline || ended || (isAnyJobRunning ? pollTicks % 5 == 0 : changed) {
                 await refresh()
             }
@@ -345,10 +347,6 @@ extension AppStore {
 
     /// Notes a job that the server just started for this app, and follows it.
     private func started(_ job: JobStatus, in lane: JobLane) {
-        if lane == .scan {
-            feederCheckComplete = false
-            scanJobSource = collectionSource
-        }
         jobs[JobLane(rawValue: job.lane) ?? lane] = job
         watchJobs(now: true)
     }
@@ -366,8 +364,10 @@ extension AppStore {
     public func cancelJob(in lane: JobLane) async {
         guard let client else { return }
         do {
-            let stopping = try await client.cancelJob(lane: lane)
-            guard isCurrent(client) else { return }
+            let displayed = jobs[lane]
+            let stopping = try await client.cancelJob(lane: lane, displayed: displayed)
+            guard isCurrent(client), jobs[lane]?.number == displayed?.number,
+                  jobs[lane]?.requestID == displayed?.requestID else { return }
             started(stopping, in: lane)
         } catch {
             showError(error, from: client)
@@ -397,6 +397,7 @@ extension AppStore {
             }
             guard isCurrent(client), generation == feederGeneration else { return }
             scannerKey = info.libraryKey
+            scannerReceipts = info.feederReceipts
             // Blank or padded device names can be trimmed into an automatic selection by a server.
             scanners = res.installed ? res.scanners.filter {
                 !$0.device.isEmpty && $0.device == $0.device.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -415,6 +416,7 @@ extension AppStore {
             scanners = []
             scannersLoaded = true
             scannerKey = nil
+            scannerReceipts = false
             ff680wPilotAvailable = false
             pilotDevice = ""
             scannerNotice = error is CancellationError ? "Scanner search cancelled." : FeederReview.displayAdvice(error.localizedDescription)
@@ -432,19 +434,20 @@ extension AppStore {
     /// or silently acknowledge the results on the operator's behalf.
     public func checkFeederStatus() async {
         guard needsFeederCheck, !isCheckingFeeder, connectionStatus.isOnline, let client else { return }
-        let before = jobs.scan
+        let before = jobs
         isCheckingFeeder = true
         feederCheckComplete = false
         defer { if isCurrent(client) { isCheckingFeeder = false } }
         do {
             let (snapshot, saved) = try await client.fetchFeederStatus(scannerKey: scannerKey)
             guard isCurrent(client), needsFeederCheck, connectionStatus.isOnline,
-                  jobs.scan == before || jobs.scan == snapshot.jobs.scan else { return }
+                  jobs.sameFeeder(as: before) || jobs.sameFeeder(as: snapshot.jobs) else { return }
             take(snapshot.jobs, queue: snapshot.queue, hasLanes: true)
             pollErrors = 0
             pollDisconnected = false
             state.failedScans = saved
-            feederCheckComplete = !isScanLaneBusy
+            feederCheckComplete = !isScanLaneBusy && (!scannerReceipts || jobs.feederRevision != nil)
+                && jobs.feederRevision?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true
         } catch {
             guard isCurrent(client) else { return }
             showToast("Could not check jobs and Saved scans. Reconnect before another feeder pass.")
@@ -530,7 +533,9 @@ extension AppStore {
         }
         guard let device = pilot ? pilotDevice : standardScanner?.device else { return nil }
         return FeederPass(purpose: purpose, profile: feederProfile, connection: client.instanceID, generation: feederGeneration,
-                          destination: destination, scannerKey: scannerKey, lastScan: jobs.scan?.number,
+                          destination: destination, scannerKey: scannerKey, scannerReceipts: scannerReceipts,
+                          lastScan: jobs.scan, feederRevision: jobs.feederRevision ?? state.jobs?.feederRevision,
+                          savedScans: state.failedScans,
                           batch: batch, device: device,
                           resolution: pilot || directed ? Self.closerLookResolution : scanResolution,
                           fullArea: !pilot && scanFullArea, flip: scanFlip,
@@ -573,7 +578,8 @@ extension AppStore {
             profile: pass.profile, batch: pass.batch, resolution: pass.resolution, device: pass.device,
             fullArea: pass.fullArea, flip: pass.flip, singleSided: pass.singleSided,
             secondLook: pass.secondLook, target: pass.target, requestID: UUID(), pilotCards: pass.pilotCards,
-            scannerKey: pass.scannerKey, rescanRevision: pass.rescanRevision,
+            scannerKey: pass.scannerKey, requireReceipts: pass.scannerReceipts, lastScan: pass.lastScan,
+            feederRevision: pass.feederRevision, rescanRevision: pass.rescanRevision,
             closerIDs: pass.closerLookTargets.map(\.cardID)
         ) {
             // A capability check may have suspended while the operator or another device moved on.
@@ -583,20 +589,22 @@ extension AppStore {
             self.pendingFeederChecks.insert(source)
         }
         guard isCurrent(client) else { throw CancellationError() }
-        guard job.number > (pass.lastScan ?? 0), connectionStatus.isOnline, !pollDisconnected else {
+        guard job.number > (pass.lastScan?.number ?? 0), job.requestID != nil || !job.startedAt.isEmpty,
+              connectionStatus.isOnline, !pollDisconnected, feederGeneration == pass.generation else {
             throw APIError.feederStatusUnknown(nil)
         }
-        if jobs.scan?.number != pass.lastScan {
+        if jobs.scan != pass.lastScan {
             // A concurrent status refresh can already have a newer or even a completed job.
-            guard let current = jobs.scan, current.number == job.number, current.kind == "scan" else {
+            guard let current = jobs.scan, current.matchesScan(job) else {
                 throw APIError.feederStatusUnknown(nil)
             }
             if current.isDone || current.isFailed || job.isRunning { job = current }
         }
-        pendingFeederChecks.remove(source)
         if purpose == .stack, pass.preparationID == preparedRescan?.id {
             submittedScan(job, secondLook: pass.secondLook, target: pass.target)
         } else { started(job, in: .scan) }
+        // The running job now keeps the durable check alive until its own terminal reply.
+        pendingFeederChecks.remove(source)
     }
 
     /// The one scan in the session does not change the next stack's resolution or box.
@@ -616,7 +624,7 @@ extension AppStore {
     func submittedScan(_ job: JobStatus, secondLook: Bool, target: RescanTarget?) {
         if secondLook && target == preparedTarget {
             if target != nil {
-                preparedRescan?.job = job.number
+                preparedRescan?.job = job
                 finishRescan(job)
             } else {
                 scanSecondLook = false
@@ -626,8 +634,13 @@ extension AppStore {
     }
 
     private func finishRescan(_ job: JobStatus?) {
-        guard let number = preparedRescan?.job, let job, job.number >= number else { return }
-        if job.number != number || job.savedScan != nil || (job.state == "done" && job.step != "stopped") {
+        guard let expected = preparedRescan?.job else { return }
+        guard let job, job == expected || job.matchesScan(expected) else {
+            // A different job cannot establish that this prepared copy was captured.
+            preparedRescan?.job = nil
+            return
+        }
+        if job.savedScan != nil || (job.state == "done" && job.step != "stopped") {
             scanSecondLook = false
         } else if !job.isRunning {
             preparedRescan?.job = nil

@@ -488,9 +488,17 @@ struct UploadAnswerTests {
         #expect(try await client().upload(capture, items: items)
                 == .alreadyAdded("already added: 1 card went into box04 at 2026-11-21T10:15:00"))
 
+        // A legacy receipt can omit the box and count. Explicit contradictions must
+        // keep the original queued even when the server echoes the right upload ID.
+        Answers.answer = (200, #"{"already_added":true,"upload_id":"\#(capture.id)"}"#)
+        #expect(try await client().upload(capture, items: items) == .alreadyAdded("already added"))
         for invalidReceipt in [
             #"{"already_added":true}"#,
-            #"{"already_added":true,"upload_id":"different-capture"}"#
+            #"{"already_added":true,"upload_id":"different-capture"}"#,
+            #"{"already_added":true,"upload_id":"\#(capture.id)","ok":false}"#,
+            #"{"already_added":true,"upload_id":"\#(capture.id)","error":"failed"}"#,
+            #"{"already_added":true,"upload_id":"\#(capture.id)","batch":"box03"}"#,
+            #"{"already_added":true,"upload_id":"\#(capture.id)","cards":2}"#
         ] {
             Answers.answer = (200, invalidReceipt)
             await #expect(throws: APIError.self) { try await client().upload(capture, items: items) }

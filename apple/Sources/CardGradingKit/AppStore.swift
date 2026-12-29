@@ -127,13 +127,25 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var ff680wPilotAvailable = false
     @Published public internal(set) var scannerNotice = ""
     var scannerKey: String?
+    var scannerReceipts = false
     var feederGeneration = UUID()
     @Published public internal(set) var isSubmittingFeeder = false
     // Keep an interrupted pass tied to its original library across reconnects and relaunches.
     // No request body, credential or reusable consent is stored.
     @Published var pendingFeederChecks: Set<String> {
-        didSet { defaults.set(Array(pendingFeederChecks), forKey: Keys.pendingFeederChecks) }
+        didSet { saveFeederChecks() }
     }
+
+    /// A running physical job already blocks this window. On a cold start its outcome
+    /// is unknown, so keep its library on disk until a matching terminal result arrives.
+    private func saveFeederChecks() {
+        var unresolved = pendingFeederChecks
+        if let source = scanJobSource, let job = jobs.scan, job.isRunning && job.isFeederJob {
+            unresolved.insert(source)
+        }
+        defaults.set(Array(unresolved), forKey: Keys.pendingFeederChecks)
+    }
+
     @Published public internal(set) var isCheckingFeeder = false
     @Published public internal(set) var feederCheckComplete = false
     @Published public internal(set) var isPreparingFolder = false
@@ -151,9 +163,21 @@ public final class AppStore: ObservableObject {
     // MARK: - Jobs: one lane for the scanner, one for everything else
 
     /// The job of each lane: the one that is running there, or the last that did.
-    @Published public internal(set) var jobs: LaneJobs = LaneJobs()
+    @Published public internal(set) var jobs: LaneJobs = LaneJobs() {
+        didSet {
+            // Refreshes, uploads and cancellations can all replace the last visible job.
+            guard !oldValue.sameFeeder(as: jobs) || scanJobSource != collectionSource else { return }
+            feederCheckComplete = false
+            if let old = oldValue.scan, old.isRunning, old.isFeederJob, let source = scanJobSource,
+               source != collectionSource || jobs.scan?.matchesScan(old) != true {
+                pendingFeederChecks.insert(source)
+            }
+            scanJobSource = collectionSource
+            saveFeederChecks()
+        }
+    }
     /// The endpoint can be remounted before its last running job disappears from the UI.
-    var scanJobSource: String?
+    private(set) var scanJobSource: String?
     /// The cards that wait to be measured, read and graded behind the scenes; `nil` from a server
     /// that does not say.
     @Published public internal(set) var queue: QueueStatus?
@@ -214,7 +238,7 @@ public final class AppStore: ObservableObject {
         }
     }
     /// Reselecting even the same physical copy starts a new preparation.
-    @Published var preparedRescan: (id: UUID, target: RescanTarget, previousSingleSided: Bool, job: Int?)?
+    @Published var preparedRescan: (id: UUID, target: RescanTarget, previousSingleSided: Bool, job: JobStatus?)?
     public var preparedRescanID: String? { preparedRescan?.target.cardID }
     public var preparedTarget: RescanTarget? { preparedRescan?.target }
     public var nextScanResolution: Int {
@@ -278,6 +302,12 @@ public final class AppStore: ObservableObject {
     let defaults: UserDefaults
     /// The session that the server is asked through; `nil` for one of the app's own (the tests have theirs).
     private let session: URLSession?
+
+    #if os(macOS)
+    func engineControlClient(at url: URL, token: String) -> APIClient {
+        APIClient(baseURL: url, token: token, session: session)
+    }
+    #endif
     /// The client of the server that the app is set to, kept so that every request goes through
     /// one session and its open connections: the jobs are asked for every second.
     private var keptClient: (server: String, client: APIClient)?
@@ -462,6 +492,7 @@ public final class AppStore: ObservableObject {
     private func resetScanners() {
         feederGeneration = UUID()
         scannerKey = nil
+        scannerReceipts = false
         scannerNotice = ""
         scanners = []
         scannersLoaded = false
@@ -471,6 +502,8 @@ public final class AppStore: ObservableObject {
     }
 
     private func resetLibraryWork() {
+        noteInterruptedFeeder()
+        preparedRescan?.job = nil
         keptClient = nil
         aiGradingCardIds = []
         deviceReadingCardIds = []

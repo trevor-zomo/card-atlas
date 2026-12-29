@@ -95,6 +95,7 @@
   <div id="feed-recovery" hidden>
     <span id="feed-result" role="alert"></span>
     <button id="feed-inspect" class="small" type="button">Check jobs and saved pages</button>
+    <button id="feed-ack" class="small" type="button" hidden disabled>I checked the tray and saved pages</button>
   </div>
   <section id="activity" aria-live="polite"></section>
 
@@ -284,6 +285,11 @@
           <div><label for="cal-session">Calibration session</label><select id="cal-session"><option value="new">New test card</option></select></div>
         </div>
         <div id="cal-error" class="notice warn" role="alert" hidden></div>
+        <details id="cal-unfinished" class="notice warn" hidden>
+          <summary id="cal-unfinished-title"></summary>
+          <p>Check the tray and these folders in the original library before another pass. Incomplete transfers stay out of calibration results. Do not feed the same load again.</p>
+          <div id="cal-unfinished-files"></div>
+        </details>
         <div id="cal-controls" hidden>
           <div class="cal-setup">
             <div>

@@ -22,6 +22,7 @@ from pathlib import Path
 from PIL import Image, ImageChops
 
 from card_grading import card_driver, scans
+from card_grading.scanner_guard import CaptureError
 
 ARCHIVES = Path("originals/loads")
 PAGE = re.compile(r"page_(\d+)\.(tiff?|jpe?g)", re.IGNORECASE)
@@ -32,10 +33,6 @@ RECEIPTS = (ACQUISITION, "request.json", "sane.json", "transfer.json", "report.j
 CAPTURE_FIELDS = ("dpi", "single_sided", "turned_sides", "pilot_cards")
 RESCAN_FIELDS = ("second_look", "rescan_target", "rescan_stamp", "rescan_code", "rescan_step", "rescan_sites")
 MEDIA_PATH = re.compile(r"images/([A-Za-z0-9][A-Za-z0-9_.-]*)/\1-\d{4,}_(front|back)\.jpg")
-
-
-class CaptureError(Exception):
-    """The scan or import could not be carried out."""
 
 
 def digest(path: Path) -> str:

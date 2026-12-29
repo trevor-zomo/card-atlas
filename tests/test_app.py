@@ -62,9 +62,10 @@ def server(library, serve_library):
         yield address
 
 
-def confirmed_load(settings):
+def confirmed_load(server, settings):
     """Fresh simulated consent for one operation on the scanner stub."""
-    return settings | {"loose_confirmed": True, "request_id": uuid.uuid4().hex}
+    revision = call(server + "/api/jobs")[1]["feeder_revision"]
+    return settings | {"loose_confirmed": True, "request_id": uuid.uuid4().hex, "feeder_revision": revision}
 
 
 def call(url, body=None, headers=None, method=None):
@@ -177,11 +178,11 @@ def test_scan_adds_cards(server, library, monkeypatch):
     assert call(server + "/api/scan", {"batch": "bad name"})[0] == 400
     # without the card scanner nothing is scanned (not with a printer that happens to be on the network either)
     monkeypatch.setattr(capture, "find_scanner", lambda: None)
-    assert call(server + "/api/scan", confirmed_load({"batch": "box01"}))[0] == 200
+    assert call(server + "/api/scan", confirmed_load(server, {"batch": "box01"}))[0] == 200
     job = wait_for_job(server)
     assert job["state"] == "failed" and "The card scanner was not found" in job["message"]
     monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
-    assert call(server + "/api/scan", confirmed_load({"batch": "box01"}))[0] == 200
+    assert call(server + "/api/scan", confirmed_load(server, {"batch": "box01"}))[0] == 200
     job = wait_for_job(server, "scan")
     assert job["state"] == "done" and job["message"].startswith("1 card added to box01")
     assert (job["lane"], job["kind"]) == ("scan", "scan")
@@ -887,8 +888,8 @@ def test_scanner_inspection_is_explicit_read_only_and_exclusive(server, library,
     assert call(url, {"device": "epsonds:net:127.0.0.1"})[0] == 200
     assert wait_for_job(server, "scan")["state"] == "failed" and not started.is_set()
     assert call(url, {"device": device})[0] == 200 and started.wait(5)
-    assert call(server + "/api/scan", confirmed_load({"batch": "box02"}))[0] == 409
-    assert call(server + "/api/calibration", confirmed_load({"edge": "A", "profile": "300-card"}))[0] == 409
+    assert call(server + "/api/scan", confirmed_load(server, {"batch": "box02"}))[0] == 409
+    assert call(server + "/api/calibration", confirmed_load(server, {"edge": "A", "profile": "300-card"}))[0] == 409
     assert call(url, {"device": device})[0] == 409
     proceed.set()
     job = wait_for_job(server, "scan")
@@ -929,9 +930,9 @@ def test_calibration_uses_the_scanner_lane_without_importing(server, library, mo
     for invalid in [None, "100", {"detail": 1}, {"double_feed": []}, {"quality": 100}, {"detail": True}]:
         assert call(url, options | {"capture_options": invalid})[0] == 400
     assert not started.is_set()
-    assert call(url, confirmed_load(options))[0] == 200 and started.wait(5)
-    assert call(url, confirmed_load(options))[0] == 409
-    assert call(server + "/api/scan", confirmed_load({"batch": "box02"}))[0] == 409
+    assert call(url, confirmed_load(server, options))[0] == 200 and started.wait(5)
+    assert call(url, confirmed_load(server, options))[0] == 409
+    assert call(server + "/api/scan", confirmed_load(server, {"batch": "box02"}))[0] == 409
     proceed.set()
     job = wait_for_job(server, "scan")
     assert (job["kind"], job["state"]) == ("calibration", "done")
@@ -1075,7 +1076,7 @@ def test_an_app_that_is_ended_during_a_scan_has_its_pages_the_next_time(tmp_path
     scanner = None
     try:
         address = re.search(r"http://localhost:\d+", program.stdout.readline())[0]
-        assert call(address + "/api/scan", confirmed_load({"batch": "box07"}))[0] == 200
+        assert call(address + "/api/scan", confirmed_load(address, {"batch": "box07"}))[0] == 200
         scanner = int(program.stdout.readline().removeprefix("scanner "))
         wait_until(lambda: call(address + "/api/jobs")[1]["scan"]["done"] == 2)   # (cards)
         assert call(address + "/api/failed_scans")[1] == []
@@ -1114,7 +1115,7 @@ def test_a_scan_that_still_runs_is_no_saved_scan(server, library, tmp_path, monk
 
     monkeypatch.setattr(capture, "find_scanner", lambda: "epsonds:libusb:001:004")
     monkeypatch.setattr(capture, "scan_pages", feeder)
-    assert call(server + "/api/scan", confirmed_load({"batch": "box02"}))[0] == 200
+    assert call(server + "/api/scan", confirmed_load(server, {"batch": "box02"}))[0] == 200
     try:
         assert fed.wait(5)
         (folder,) = (library / capture.FAILED_SCANS_DIR).iterdir()
@@ -1146,7 +1147,7 @@ def test_a_scan_that_is_in_the_library_is_not_added_a_second_time(server, librar
     monkeypatch.setattr(capture, "scan_pages", feeder)
     with monkeypatch.context() as ended:      # the app is ended when the cards are saved, and their pages still there
         ended.setattr(capture, "discard_saved_scan", lambda *_: None)
-        assert call(server + "/api/scan", confirmed_load({"batch": "box02"}))[0] == 200
+        assert call(server + "/api/scan", confirmed_load(server, {"batch": "box02"}))[0] == 200
         assert wait_for_job(server, "scan")["message"].startswith("2 cards added to box02")
     cards = [row["card_id"] for row in app.read_catalogue(library)[1]]
     assert cards[-2:] == ["box02-0001", "box02-0002"]
@@ -3566,7 +3567,7 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     assert not ui["errors"]
     assert ui["stack"]["posts"] == [["/api/calibration", options]]
     assert ui["stack"]["feed"] == "short" and ui["stack"]["blocked"]
-    assert call(url, confirmed_load(options))[0] == 200
+    assert call(url, confirmed_load(server, options))[0] == 200
     assert wait_for_job(server, "scan")["state"] == "done"
     assert len(calls) == 1 and calls[0]["calibration_cards"] == 10 and calls[0]["duplex"]
     report, = call(url)[1]["runs"]

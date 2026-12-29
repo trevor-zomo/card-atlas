@@ -170,7 +170,7 @@ function gateCalibration() {
   $("cal-face").disabled = busyNow || calLoading;
   $("cal-device").disabled = busyNow || calLoading || !calibrationData || !scannersLoaded ||
     !detectedScanners.some(s => s.preferred === true);
-  $("cal-refresh").disabled = busyNow || disconnected() || !state.scanner || !state.home?.source?.key || $("refreshscanners").disabled;
+  $("cal-refresh").disabled = !!feedRecovery || busyNow || disconnected() || !state.scanner || !state.home?.source?.key || $("refreshscanners").disabled;
   $("cal-review-draft").hidden = location.search !== "?calibration=1" || !protectedDraft();
   $("cal-hint").textContent = checking ? "Reading settings only. Leave the feeder empty."
     : busyNow ? "Wait for the feeder to finish before loading another card."
@@ -193,8 +193,8 @@ function gateCalibration() {
     : calCardDriver() ? "Card native keeps the rows reported by the scanner. Use Check scanner with the feeder empty to find overscan options."
     : "Confirm each pass separately. Full area tests are optional and can use over " +
       (calCount() === 10 ? "2 GB" : "200 MB") + " at 600 dpi.";
-  if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && job.number !== calLastJob) {
-    calLastJob = job.number;
+  if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && JSON.stringify(scanStamp(job)) !== calLastJob) {
+    calLastJob = JSON.stringify(scanStamp(job));
     if ($("calibration").open && job.state === "done") {
       if (job.kind === "inspection" && calibrationData) loadCalibration($("cal-session").value, true);
       else loadCalibration();
@@ -245,6 +245,13 @@ const feedBandName = { top: "Leading", right: "Right", bottom: "Trailing", left:
 
 function renderCalibration() {
   const { runs, comparison } = calibrationData;
+  const unfinished = calibrationData.unfinished || [];
+  $("cal-unfinished").hidden = !unfinished.length;
+  $("cal-unfinished-title").textContent = unfinished.length === 1
+    ? "1 unfinished calibration" : unfinished.length + " unfinished calibrations";
+  $("cal-unfinished-files").replaceChildren(...unfinished.map(r => h("p", {},
+    r.pages + " saved sides · " + r.incomplete + " incomplete · " + r.unassigned + " unassigned",
+    h("br"), h("small", {style:"overflow-wrap:anywhere"}, r.folder))));
   const latest = new Map(runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), r]));
   const grid = $("cal-grid");
   const slots = calSlots();

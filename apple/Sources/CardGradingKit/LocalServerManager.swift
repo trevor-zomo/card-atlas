@@ -79,6 +79,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
     private let defaults: UserDefaults
     private var startup: (id: UUID, task: Task<Void, Never>)?
     private var process: Process?
+    private var ownedClient: APIClient?
     private var outputPipe: Pipe?
     /// How often a server that was just started is asked whether it is there.
     var answerPause: Duration = .milliseconds(200)
@@ -203,8 +204,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
     }
 
     public func connectRemote(url: String, token: String, store: AppStore) async -> Bool {
-        guard canLeaveLocalEngine(store) else { return false }
-        stop()
+        guard await stopIfIdle(store: store) else { return false }
         backendMode = .remote
         remoteServerURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
         remoteToken = token
@@ -215,8 +215,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
     public func switchMode(_ mode: BackendMode, store: AppStore) async {
         if mode != backendMode {
-            guard canLeaveLocalEngine(store) else { return }
-            stop()
+            guard await stopIfIdle(store: store) else { return }
         }
         backendMode = mode
         await ensureRunning(store: store)
@@ -287,6 +286,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
                 self.outputPipe?.fileHandleForReading.readabilityHandler = nil
                 self.outputPipe = nil
                 self.process = nil
+                self.ownedClient = nil
                 self.stopBonjour()
                 if terminated.terminationStatus != 0 && self.status != .stopped {
                     self.status = .error("Server exited (code \(terminated.terminationStatus))")
@@ -299,6 +299,9 @@ public final class LocalServerManager: NSObject, ObservableObject {
         do {
             try proc.run()
             process = proc
+            // Keep the port and token used to launch this particular child.
+            // The user may already have edited the values for its successor.
+            ownedClient = URL(string: localURLString).map { store.engineControlClient(at: $0, token: trimmedToken) }
             appendLog("Started \(resolvedExec) on \(shareOnLAN ? "0.0.0.0" : "127.0.0.1"):\(port)")
         } catch {
             status = .error(error.localizedDescription)
@@ -339,16 +342,26 @@ public final class LocalServerManager: NSObject, ObservableObject {
         return true
     }
 
-    private func canLeaveLocalEngine(_ store: AppStore) -> Bool {
-        guard process?.isRunning == true, store.isScanLaneBusy else { return true }
-        store.showToast("Finish or cancel the scan before changing the local server.")
-        return false
+    @discardableResult
+    public func stopIfIdle(store: AppStore) async -> Bool {
+        guard !store.changingServerWouldInterruptCapture else {
+            store.showToast("Finish or cancel the scan before changing the server.")
+            return false
+        }
+        if let owned = process, owned.isRunning {
+            guard let ownedClient, await ownedClient.confirmsIdleScanLane(), process === owned,
+                  !store.changingServerWouldInterruptCapture else {
+                store.showToast("Could not confirm the scanner is idle. Check Jobs before changing the server.")
+                return false
+            }
+        }
+        stop()
+        return true
     }
 
     public func restart(store: AppStore) async {
-        guard canLeaveLocalEngine(store) else { return }
         let previous = process
-        stop()
+        guard await stopIfIdle(store: store) else { return }
         if let previous {
             // Let the old listener release the port before probing it.
             for _ in 0 ..< 60 where previous.isRunning {
@@ -361,12 +374,13 @@ public final class LocalServerManager: NSObject, ObservableObject {
         }
     }
 
-    public func stop() {
+    func stop() {
         startup?.task.cancel()
         startup = nil
         stopBonjour()
         outputPipe?.fileHandleForReading.readabilityHandler = nil
         outputPipe = nil
+        ownedClient = nil
         if let proc = process {
             process = nil
             if proc.isRunning {

@@ -5,7 +5,9 @@ let photos = [], backTarget = null, uploadKey = null, photoLibrary;
 let previewUrls = [];
 let preparedRescan = null;
 let photoApproval = null, checkingPhotos = false;
-let feedReview = null, feedPosting = false, feedRecovery = null;
+let feedReview = null, feedPosting = false, feedPermit = null, feedWatch = null;
+const feedKey = "cards.pendingFeeder";
+let feedRecovery = readFeedMarker();
 
 // The checkbox displays the current draft. It must never relabel a different
 // selection when the collector changes tabs or a previous upload finishes.
@@ -113,6 +115,7 @@ function renderProcessing() {
 }
 
 function gateIntake() {
+  renderFeedRecovery();
   const busyNow = submitting || feedPosting || busy("scan") || disconnected();
   for (const control of document.querySelectorAll("#failedlist button, #failedlist input"))
     control.disabled = busyNow || !!feedReview;
@@ -263,6 +266,8 @@ async function checkCaptureSupport(body, feeder = false, privateDriver = false) 
     throw new Error("The server can’t use a scanner. Check the scanner software or use Photos or Folder.");
   if (feeder && info.feeder_confirmation !== true)
     throw new Error("Update CardAtlas on the library computer to confirm feeder passes. You can still use Photos or Folder.");
+  if (feeder && info.feeder_receipts !== true)
+    throw new Error("Update CardAtlas on the library computer to track individual feeder passes. You can still use Photos or Folder.");
   if (feeder && body.second_look && info.reviewed_rescans !== true)
     throw new Error("Update CardAtlas on the library computer to recheck the original cards before a feeder rescan.");
   if ((body.pilot_cards || privateDriver) && info.ff680w_pilot !== true) throw new Error(driverHelp);
@@ -275,7 +280,7 @@ async function checkCaptureSupport(body, feeder = false, privateDriver = false) 
 
 // A guided session can open from Home before the collector visits scanner setup.
 function guidedScannerReady() {
-  return !preparedRescan && scannerReady();
+  return !preparedRescan && !feedRecovery && scannerReady();
 }
 // Keep a description of the exact pass being reviewed. Rebuild it from live
 // controls and library data again after any asynchronous preflight work.
@@ -319,14 +324,18 @@ function scannerPass(purpose, target) {
     session:target?.step && state.rescan_session.version,
     list, revision};
 }
-const scanStamp = job => job ? [job.number, job.started_at, job.kind, job.state] : null;
+const scanStamp = job => job ? [job.number, job.started_at, job.kind, job.state, job.request_id] : null;
 function currentPass(build) {
-  const library = state.home?.source?.key;
-  if (!library || state.scanner !== true || disconnected() || signingIn || document.hidden || submitting || calSubmitting ||
-      busy("scan") || feedRecovery || protectedDraft() || $("refreshscanners").disabled) return;
+  const library = state.home?.source?.key, revision = state.jobs?.revision;
+  const feederRevision = state.jobs?.feeder_revision;
+  if (typeof feederRevision !== "string" || !feederRevision.trim()) return;
+  if (typeof revision !== "string" || !revision.trim() || !library || state.scanner !== true || disconnected() ||
+      signingIn || document.hidden || submitting || calSubmitting || busy("scan") || feedRecovery || feedWatch ||
+      protectedDraft() || $("refreshscanners").disabled) return;
   const pass = build();
-  return pass && listedScanner(pass.body.device) && {...pass, library, root:state.library, source:addSource, discovery:scannerDiscovery,
-    last:scanStamp(lanes.scan), saved:state.failed_scans?.map(s => [s.name,s.pages,s.incomplete,s.unassigned])};
+  return pass && listedScanner(pass.body.device) && {...pass, library, revision, root:state.library, source:addSource, discovery:scannerDiscovery,
+    feederRevision, last:scanStamp(lanes.scan),
+    saved:state.failed_scans?.map(s => [s.name,s.pages,s.incomplete,s.unassigned])};
 }
 
 function requestUUID() {
@@ -338,6 +347,89 @@ function requestUUID() {
   bytes[8] = (bytes[8] & 63) | 128;
   return Array.from(bytes, (n,i) => ([4,6,8,10].includes(i) ? "-" : "") + n.toString(16).padStart(2, "0")).join("");
 }
+
+// Write before sending, including the interval when navigation can lose the
+// entire response. Never store a payload, scanner address or operator consent.
+function readFeedMarker() {
+  try {
+    const raw = localStorage.getItem(feedKey);
+    if (raw === null) return null;
+    const {library, root, kind, request_id} = JSON.parse(raw);
+    if ([library, root, request_id].every(v => typeof v === "string" && v.trim()) &&
+        ["scan","calibration"].includes(kind)) return {library, root, kind, request_id};
+  } catch {}
+  return {unavailable:true};
+}
+const sameFeedLibrary = pass => !!pass?.library && pass.library === state.home?.source?.key && pass.root === state.library;
+const validEnvelope = value => !!value && typeof value === "object" && !Array.isArray(value) &&
+  !("error" in value) && (!("ok" in value) || value.ok === true);
+const validScanJob = job => job?.lane === "scan" && Number.isSafeInteger(job.number) && job.number > 0 &&
+  typeof job.kind === "string" && !!job.kind && ["running","done","failed"].includes(job.state) && Array.isArray(job.log) &&
+  validEnvelope(job) && (!["scan", "calibration"].includes(job.kind) ||
+    (!("upload_id" in job) && (!("automatic" in job) || job.automatic === false)));
+const isFeedReceipt = (job, pass) => !!pass?.request_id && validScanJob(job) && job.kind === pass.kind &&
+  job.request_id === pass.request_id && (!pass.number || pass.number === job.number);
+function sameScanLane(jobs, revision, stamp) {
+  return typeof revision === "string" && !!revision.trim() && jobs?.revision === revision && validEnvelope(jobs) &&
+    (jobs.scan === null || validScanJob(jobs.scan)) && JSON.stringify(scanStamp(jobs.scan)) === JSON.stringify(stamp);
+}
+
+function beginFeed({library, root, purpose}, request_id) {
+  const marker = {library, root, request_id, kind:purpose === "calibration" ? "calibration" : "scan"};
+  const pending = readFeedMarker();
+  if (pending) {
+    feedRecovery = pending;
+    throw new Error("Check the previous feeder pass first.");
+  }
+  try {
+    localStorage.setItem(feedKey, JSON.stringify(marker));
+    if (readFeedMarker()?.request_id === request_id) {
+      feedWatch = marker;
+      return;
+    }
+  } catch {}
+  feedRecovery = readFeedMarker();
+  throw new Error("Allow browser storage to save a feeder reminder, or use Photos or Folder.");
+}
+function clearFeedMarker(pass) {
+  if (!sameFeedLibrary(pass) || readFeedMarker()?.request_id !== pass.request_id) return false;
+  try {
+    localStorage.removeItem(feedKey);
+    return readFeedMarker() === null;
+  } catch { return false; }
+}
+function interruptFeed() {
+  if (!feedWatch) return;
+  feedRecovery = feedWatch;
+  feedWatch = null;
+  if (centerDialog.open) centerDialog.close();
+  updateScanMode();
+  renderActivity(true);
+  $("feed-recovery").scrollIntoView({block:"center"});
+}
+function observeFeed(job, receipt = false) {
+  if (!feedWatch || (feedPosting && !receipt)) return;
+  if (sameFeedLibrary(feedWatch) && isFeedReceipt(job, feedWatch)) {
+    if (job.state === "running") return;
+    if (job.state === "done" && job.step !== "stopped" && !job.problem && !job.saved_scan && clearFeedMarker(feedWatch)) {
+      feedWatch = null;
+      return;
+    }
+  }
+  interruptFeed();
+}
+function syncFeedMarker() {
+  if (feedPosting || feedWatch) return;
+  const pending = readFeedMarker();
+  if (pending?.request_id === feedRecovery?.request_id && pending?.unavailable === feedRecovery?.unavailable) return;
+  feedRecovery = pending;
+  cancelFeedReview();
+  updateScanMode();
+  gateCalibration();
+  renderActivity(true);
+}
+window.addEventListener("storage", event => { if (!event.key || event.key === feedKey) syncFeedMarker(); });
+window.addEventListener("pageshow", syncFeedMarker);
 
 const feedDialog = $("feed-dialog");
 const changedPass = "The library, scanner or load changed. No pass was sent. Check the current selection.";
@@ -403,22 +495,28 @@ async function submitFeed(review) {
     verified = true;
     const jobs = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
     if (feedReview !== review) return;
-    if (!current() || !jobs || !("scan" in jobs) || JSON.stringify(scanStamp(jobs.scan)) !== JSON.stringify(pass.last) ||
-        (pass.revision && pass.revision !== jobs.revision)) {
+    if (!current() || !sameScanLane(jobs, pass.revision, pass.last) ||
+        jobs.feeder_revision !== pass.feederRevision) {
       refreshPending = true;
       return cancelFeedReview(changedPass);
     }
-    const payload = {...body, request_id:requestUUID(), loose_confirmed:true};
+    const payload = {...body, request_id:requestUUID(), loose_confirmed:true, feeder_revision:pass.feederRevision};
+    beginFeed(pass, payload.request_id);
     feedPosting = true;
     cancelFeedReview();
     posted = true;
     workspaceProgress();
-    const job = await requestJSON(path, {method:"POST", redirect:"error", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify(payload)});
-    if (job?.lane !== "scan" || !Number.isSafeInteger(job.number) || job.number < 1 ||
-        !["running","done","failed"].includes(job.state) || !Array.isArray(job.log) ||
-        job.kind !== (purpose === "calibration" ? "calibration" : "scan"))
-      throw new Error("Missing scan receipt.");
+    feedPermit = {path, body:JSON.stringify(payload)};
+    let job = await requestJSON(path, {method:"POST", redirect:"error", headers:{"Content-Type":"application/json"},
+      body:feedPermit.body});
+    if (!isFeedReceipt(job, feedWatch) || !sameFeedLibrary(feedWatch)) throw new Error("Missing scan receipt.");
+    feedWatch.number = job.number;
+    if (JSON.stringify(scanStamp(lanes.scan)) !== JSON.stringify(pass.last)) {
+      // A poll completed first. Never replace a later pass (or its Stop button)
+      // with an older receipt, or put a terminal job back into the running state.
+      if (!isFeedReceipt(lanes.scan, feedWatch)) throw new Error("The scanner job changed.");
+      if (lanes.scan.state !== "running" || job.state === "running") job = lanes.scan;
+    }
     if (purpose === "stack") {
       if (!preparedRescan && !body.pilot_cards) store("resolution", String(body.resolution));
       store("batch", body.batch);
@@ -426,19 +524,14 @@ async function submitFeed(review) {
       finishSecondLook(job, body);
     }
     trackJob(job);
-    if (body.rescan_step && state.rescan_session?.step === body.rescan_step) {
+    observeFeed(job, true);
+    if (body.rescan_step && !feedRecovery && state.rescan_session?.step === body.rescan_step) {
       if (!centerDialog.open) openCenter("session");
       followGuidedJob(job);
     } else $("activity").scrollIntoView({block:"nearest"});
   } catch (error) {
     if (posted) {
-      feedRecovery = pass;
-      if (centerDialog.open) centerDialog.close();
-      $("feed-result").textContent = "The pass may have started. Don’t feed these cards again. Check jobs and saved pages first.";
-      $("feed-recovery").hidden = false;
-      $("feed-recovery").scrollIntoView({block:"center"});
-      refreshPending = true;
-      tick(true); // Reads only. Never re-issue the POST, even after sign-in.
+      interruptFeed();
     } else if (feedReview === review) {
       const reason = error.status || error instanceof TypeError ?
         "Couldn’t verify the server. Check the connection and the CardAtlas version." : error.message;
@@ -447,10 +540,10 @@ async function submitFeed(review) {
         updateScanMode();
       }
       cancelFeedReview(reason + " No pass was sent.");
-      if (error.status === 401) tick(true);
     }
   } finally {
     if (posted) {
+      feedPermit = null;
       feedPosting = false;
       gate();
       workspaceProgress();
@@ -458,38 +551,94 @@ async function submitFeed(review) {
   }
 }
 
+// Inspection may locate this exact pass, or only an unrelated last job after
+// a restart. In either case a person must account for the cards in the tray.
+function feedEvidence() {
+  return JSON.stringify([state.jobs?.revision, state.jobs?.feeder_revision, scanStamp(lanes.scan), state.failed_scans]);
+}
+function renderFeedRecovery() {
+  const pass = feedRecovery;
+  $("feed-recovery").hidden = !pass;
+  if (!pass) return;
+  const same = sameFeedLibrary(pass);
+  const idle = same && !disconnected() && !busy("scan") && !submitting && !feedPosting && !signingIn;
+  if (!idle || (pass.evidence && pass.evidence !== feedEvidence())) pass.evidence = null;
+  $("feed-inspect").disabled = !!pass.checking || !same || disconnected() || feedPosting;
+  $("feed-ack").hidden = $("feed-ack").disabled = !pass.evidence || !!pass.checking;
+  const message = pass.unavailable ? "Can’t read the feeder reminder. Allow browser storage and reload before using the feeder." :
+    !same || disconnected() ? "Return to the original library to check jobs and saved pages. Don’t feed this load again." :
+    pass.checking ? "Checking jobs and saved pages…" :
+    pass.evidence ? (isFeedReceipt(lanes.scan, pass) ? "Found this pass." : "No matching job is visible.") +
+      " Don’t feed this load again. Check the tray and saved pages. Acknowledging only clears this reminder." :
+    (pass.error || "The pass may have started.") + " Don’t feed this load again. Check the tray, jobs and saved pages first.";
+  if ($("feed-result").textContent !== message) $("feed-result").textContent = message;
+}
 $("feed-inspect").onclick = async () => {
-  if (!feedRecovery || $("feed-inspect").disabled) return;
-  $("feed-inspect").disabled = true;
+  const pass = feedRecovery;
+  if (!pass || pass.checking || !sameFeedLibrary(pass) || disconnected() || feedPosting || secondClick) return;
+  pass.evidence = pass.error = null;
+  pass.checking = true;
+  renderFeedRecovery();
   try {
-    const jobs = await api("/api/jobs");
-    if (!jobs || !("scan" in jobs) || state.home?.source?.key !== feedRecovery.library) throw new Error();
+    const info = await captureCapabilities();
+    if (info.feeder_receipts !== true || pass !== feedRecovery || !sameFeedLibrary(pass)) throw new Error();
     await refresh();
-    if (disconnected() || state.home?.source?.key !== feedRecovery.library || state.library !== feedRecovery.root)
-      throw new Error();
-    const calibration = feedRecovery.purpose === "calibration";
+    const calibration = pass.kind === "calibration";
     if (calibration) {
       await loadCalibration();
-      if (!$("cal-error").hidden) throw new Error();
+      if (calLoading || !$("cal-error").hidden) throw new Error();
     }
-    const sameJob = JSON.stringify(scanStamp(lanes.scan)) === JSON.stringify(feedRecovery.last);
-    feedRecovery = null;
-    $("feed-recovery").hidden = true;
+    const jobs = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
+    if (pass !== feedRecovery || !sameFeedLibrary(pass) || disconnected() || !Array.isArray(state.failed_scans) ||
+        !sameScanLane(jobs, state.jobs?.revision, scanStamp(lanes.scan)) ||
+        jobs.feeder_revision !== state.jobs?.feeder_revision ||
+        !sameScanLane(state.jobs, jobs.revision, scanStamp(lanes.scan)))
+      throw new Error();
     dismissedJobs.scan = 0;
     renderActivity(true);
-    gate();
-    const saved = !!state.failed_scans?.length;
-    if (!calibration && !busy("scan") && state.home?.inbox && (sameJob || (saved && $("view-scan").hidden))) {
-      openInbox("history");
-    } else {
-      const section = calibration ? $("calibration") : saved && !busy("scan") ? $("failedscans") : $("activity");
-      section.scrollIntoView({block:"start"});
+    if (busy("scan") || typeof jobs.feeder_revision !== "string" || !jobs.feeder_revision.trim()) {
+      pass.error = "The scanner is busy or unavailable.";
+      $("activity").scrollIntoView({block:"start"});
+      return;
     }
-    toast((sameJob ? "No new job is visible. Check saved pages." : "Check the job and saved pages.") +
-      " Don’t feed this load again.");
+    if (calibration) {
+      showTab("scan");
+      $("calibration").hidden = false;
+      $("calibration").open = true;
+      $("calibration").scrollIntoView({block:"start"});
+    } else if (state.home?.inbox) {
+      openInbox("history");
+      flowNote(reviewFlow, (isFeedReceipt(lanes.scan, pass) ? "Found this pass." : "No matching job is visible.") +
+        " Check the tray against saved pages and imports. Don’t feed this load again.");
+    } else {
+      if (state.failed_scans.length) showTab("scan");
+      $(state.failed_scans.length ? "failedscans" : "activity").scrollIntoView({block:"start"});
+    }
+    pass.evidence = feedEvidence();
   } catch {
-    $("feed-result").textContent = "Couldn’t verify the pass. Reconnect to the same library and check saved pages. Don’t feed this load again.";
-  } finally { $("feed-inspect").disabled = false; }
+    pass.error = "Couldn’t verify the current job and library.";
+  } finally {
+    pass.checking = false;
+    renderFeedRecovery();
+  }
+};
+$("feed-ack").onclick = () => {
+  renderFeedRecovery();
+  const pass = feedRecovery;
+  if (!pass?.evidence || pass.checking || document.hidden || secondClick) return;
+  if (!clearFeedMarker(pass)) {
+    pass.evidence = null;
+    pass.error = "Couldn’t clear this reminder. Check browser storage.";
+    renderFeedRecovery();
+    return;
+  }
+  if (preparedRescan?.request_id === pass.request_id) delete preparedRescan.job;
+  if (guidedJob?.request_id === pass.request_id) guidedJob = null;
+  feedRecovery = null;
+  updateScanMode();
+  gate();
+  renderActivity(true);
+  toast("Reminder cleared. No scan was sent. Review each new load separately.");
 };
 
 // A front always starts a card. Never infer that the second file is the back of the first.
@@ -667,6 +816,7 @@ function finishPhotos(job) {
 // Keep the chosen copy and 600 dpi until this job adds it or transfers it to saved scans.
 function finishPreparedScan(job) {
   if (!preparedRescan?.job || !job) return;
+  if (preparedRescan.request_id && job.request_id !== preparedRescan.request_id) return;
   if (job.number !== preparedRescan.job) {
     if (job.number > preparedRescan.job) clearPreparedRescan();
     return;
@@ -684,6 +834,7 @@ function finishSecondLook(job, options) {
   if (!options.second_look) return;
   if (preparedRescan && !job.already_added && job.number) {
     preparedRescan.job = job.number;
+    preparedRescan.request_id = job.request_id;
     finishPreparedScan(job);
   } else if (preparedRescan) clearPreparedRescan();
   else { $("second").checked = false; updateScanMode(); }

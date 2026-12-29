@@ -1320,7 +1320,7 @@ struct ToolsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(server.backendMode == .local && store.isScanLaneBusy)
+            .disabled(store.changingServerWouldInterruptCapture)
 
             if server.backendMode == .remote {
                 Text("The library lives on a server that is always on, such as the CardAtlas container on the NAS. It is reached on the home Wi-Fi, and away from home over Tailscale.")
@@ -1461,19 +1461,19 @@ struct ToolsView: View {
                     .buttonStyle(.primary)
 
                     Button("Stop") {
-                        server.stop()
+                        Task { await server.stopIfIdle(store: store) }
                     }
                     .buttonStyle(.tonal)
                     .disabled(!server.ownsServer)
                 }
-                .disabled(store.isScanLaneBusy)
+                .disabled(store.changingServerWouldInterruptCapture)
                 if server.isServerOfOthers {
                     Text("This server was started in a terminal, or by the app before it was ended by force. It does not use the folder, access token and Wi-Fi setting above. Stop it there or restart the Mac, then press \u{201C}Restart the server\u{201D}.")
                         .font(.note)
                         .foregroundStyle(AppColors.warn)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if store.isScanLaneBusy {
+                if store.changingServerWouldInterruptCapture {
                     Text("Finish or cancel the scan before changing the local server.")
                         .font(.note).foregroundStyle(AppColors.muted)
                 }

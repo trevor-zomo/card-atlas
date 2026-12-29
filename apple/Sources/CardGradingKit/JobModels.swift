@@ -110,6 +110,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var reviewedRescans = false
     public var guidedRescans = false
     public var feederConfirmation = false
+    public var feederReceipts = false
     public var ff680wPilot = false
 
     enum CodingKeys: String, CodingKey {
@@ -123,6 +124,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case reviewedRescans = "reviewed_rescans"
         case guidedRescans = "guided_rescans"
         case feederConfirmation = "feeder_confirmation"
+        case feederReceipts = "feeder_receipts"
         case ff680wPilot = "ff680w_pilot"
     }
 
@@ -162,6 +164,8 @@ public struct PingInfo: Codable, Sendable, Equatable {
         guidedRescans = (try? c.decode(Bool.self, forKey: .guidedRescans)) ?? false
         // A string or number is never an affirmative hardware capability.
         feederConfirmation = (try? c.decode(Bool.self, forKey: .feederConfirmation)) ?? false
+        // A malformed answer must never downgrade a server that binds each job to a request.
+        if c.contains(.feederReceipts) { feederReceipts = try c.decode(Bool.self, forKey: .feederReceipts) }
         ff680wPilot = (try? c.decode(Bool.self, forKey: .ff680wPilot)) ?? false
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
@@ -189,6 +193,8 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var cardIds: [String]
     /// A failed feeder job handed its pages and target to Saved scans.
     public var savedScan: String?
+    /// Confirmation echoed on the scan lane, including after the job finishes.
+    public var requestID: String?
     public var runID: String?
     public var qualityReview: LoadReview?
 
@@ -217,6 +223,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         case uploadId = "upload_id"
         case cardIds = "card_ids"
         case savedScan = "saved_scan"
+        case requestID = "request_id"
         case runID = "run_id"
         case qualityReview = "quality_review"
         case startedAt = "started_at"
@@ -228,6 +235,17 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var isDone: Bool { state == "done" }
     public var isFeederJob: Bool {
         kind == "scan" || kind == "calibration" || (kind.isEmpty && name.hasPrefix("Scan into "))
+    }
+
+    /// Job numbers restart at one whenever the server restarts. A missing request ID on
+    /// either side of an upgrade cannot match an ID on the other. Legacy jobs can only
+    /// be followed within one live connection, using the original kind and start time.
+    func matchesScan(_ previous: JobStatus) -> Bool {
+        guard lane == "scan", previous.lane == lane, !kind.isEmpty, kind == previous.kind,
+              number > 0, number == previous.number, isRunning || isDone || isFailed,
+              !automatic, uploadId.isEmpty else { return false }
+        if let requestID { return !requestID.isEmpty && requestID == previous.requestID }
+        return previous.requestID == nil && !startedAt.isEmpty && startedAt == previous.startedAt
     }
 
     /// The job is over and did not fail outright, but part of it did.
@@ -311,6 +329,7 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         uploadId = c.decodeFlexibleString(.uploadId)
         cardIds = (try? c.decode([String].self, forKey: .cardIds)) ?? []
         savedScan = try c.decodeIfPresent(String.self, forKey: .savedScan)
+        if c.contains(.requestID) { requestID = try c.decode(String.self, forKey: .requestID) }
         runID = try c.decodeIfPresent(String.self, forKey: .runID)
         qualityReview = try c.decodeIfPresent(LoadReview.self, forKey: .qualityReview)
         lane = c.decodeFlexibleString(.lane)
@@ -319,8 +338,17 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         step = c.decodeFlexibleString(.step)
         done = c.decodeFlexibleInt(.done) ?? 0
         total = c.decodeFlexibleInt(.total) ?? 0
-        startedAt = c.decodeFlexibleString(.startedAt)
+        startedAt = (try? c.decode(String.self, forKey: .startedAt)) ?? ""
         finishedAt = c.decodeFlexibleString(.finishedAt)
+        if isFeederJob {
+            guard try captureSucceeded(decoder) else { throw APIError.decodeError("Unconfirmed scanner job.") }
+            if requestID != nil {
+                guard try c.decode(Int.self, forKey: .number) > 0, !c.contains(.uploadId),
+                      try !c.contains(.automatic) || !c.decode(Bool.self, forKey: .automatic) else {
+                    throw APIError.decodeError("Inconsistent scanner receipt.")
+                }
+            }
+        }
     }
 }
 
@@ -336,8 +364,14 @@ public enum JobLane: String, CaseIterable, Sendable {
 /// The job of each lane: the one that is running there, or the last that did.
 public struct LaneJobs: Codable, Sendable, Equatable {
     public var revision: String?
+    public var feederRevision: String?
     public var scan: JobStatus?
     public var work: JobStatus?
+
+    enum CodingKeys: String, CodingKey {
+        case revision, scan, work
+        case feederRevision = "feeder_revision"
+    }
 
     public init(scan: JobStatus? = nil, work: JobStatus? = nil) {
         self.scan = scan
@@ -346,7 +380,9 @@ public struct LaneJobs: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard try captureSucceeded(decoder) else { throw APIError.decodeError("Unconfirmed scanner jobs.") }
         revision = try c.decodeIfPresent(String.self, forKey: .revision)
+        if c.contains(.feederRevision) { feederRevision = try c.decode(String.self, forKey: .feederRevision) }
         scan = try? c.decodeIfPresent(JobStatus.self, forKey: .scan)
         work = try? c.decodeIfPresent(JobStatus.self, forKey: .work)
     }
@@ -356,6 +392,10 @@ public struct LaneJobs: Codable, Sendable, Equatable {
         set {
             if lane == .scan { scan = newValue } else { work = newValue }
         }
+    }
+
+    func sameFeeder(as other: Self) -> Bool {
+        scan == other.scan && revision == other.revision && feederRevision == other.feederRevision
     }
 }
 

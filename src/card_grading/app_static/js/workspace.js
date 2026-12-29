@@ -59,13 +59,13 @@ async function changeSession(action, cardIds, cleanupVersion) {
 
 let guidedJob = null;
 function followGuidedJob(job) {
-  guidedJob = job?.number ? {lane:job.lane, number:job.number} : null;
+  guidedJob = job?.number ? {lane:job.lane, number:job.number, request_id:job.request_id} : null;
   workspaceProgress();
 }
 function workspaceProgress() {
   if (centerDialog.open && centerState.page === "session") {
     const tracked = guidedJob && lanes[guidedJob.lane];
-    const job = tracked?.number === guidedJob?.number && tracked;
+    const job = tracked?.number === guidedJob?.number && tracked?.request_id === guidedJob?.request_id && tracked;
     const working = busy("scan") ? lanes.scan : busy("work") ? lanes.work : null;
     if (working) {
       centerMessage(stepLine(working));

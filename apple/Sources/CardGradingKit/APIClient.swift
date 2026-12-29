@@ -24,6 +24,14 @@ private struct ErrorEnvelope: Decodable {
     let error: String?
 }
 
+/// The scan endpoints can omit ok. A contradictory HTTP 200 must never authorize a
+/// pass or make an uncertain submission look successful.
+func captureSucceeded(_ decoder: Decoder) throws -> Bool {
+    let fields = try decoder.container(keyedBy: PingInfo.CodingKeys.self)
+    if fields.contains(.ok), try !fields.decode(Bool.self, forKey: .ok) { return false }
+    return try ErrorEnvelope(from: decoder).error == nil
+}
+
 /// A redirect could fetch capabilities from a different server, contact a different device
 /// or silently switch a pilot POST to a standard scan.
 private final class FeederRedirectPolicy: NSObject, URLSessionTaskDelegate {
@@ -34,19 +42,19 @@ private final class FeederRedirectPolicy: NSObject, URLSessionTaskDelegate {
     }
 }
 
-/// Optional health fields from a minimal ping may be absent. An explicit failure, different
-/// application or missing scanner software must never be overridden by a capability flag.
-private struct FeederServer: Decodable {
+/// Older servers can omit health fields. Never override an explicit failure with a
+/// capability flag. Photos and file imports do not need scanner software.
+private struct CaptureServer: Decodable {
     let info: PingInfo
+    let scannerAvailable: Bool
 
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: PingInfo.CodingKeys.self)
         info = try PingInfo(from: decoder)
-        guard !fields.contains(.ok) || info.ok,
-              !fields.contains(.app) || info.app == "card-grading",
-              !fields.contains(.scanner) || info.scanner,
-              try ErrorEnvelope(from: decoder).error == nil else {
-            throw APIError.decodeError("Scanner service unavailable.")
+        scannerAvailable = !fields.contains(.scanner) || info.scanner
+        guard !fields.contains(.app) || info.app == "card-grading",
+              try captureSucceeded(decoder) else {
+            throw APIError.decodeError("Could not verify this library server.")
         }
     }
 }
@@ -60,7 +68,7 @@ private struct FeederReceipt: Decodable {
         let fields = try decoder.container(keyedBy: JobStatus.CodingKeys.self)
         job = try JobStatus(from: decoder)
         guard try fields.decode(Int.self, forKey: .number) > 0,
-              try ErrorEnvelope(from: decoder).error == nil,
+              try captureSucceeded(decoder),
               job.lane == "scan", job.kind == "scan", !job.automatic, job.uploadId.isEmpty,
               job.isRunning || job.isDone || job.isFailed else {
             throw APIError.feederStatusUnknown(nil)
@@ -77,7 +85,7 @@ private struct FeederJobs: Decodable {
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         snapshot = try JobsSnapshot(from: decoder)
-        guard try ErrorEnvelope(from: decoder).error == nil else {
+        guard try captureSucceeded(decoder) else {
             throw APIError.decodeError("Scanner jobs unavailable.")
         }
         if try !fields.decodeNil(forKey: .scan) {
@@ -228,7 +236,9 @@ public struct APIClient: Sendable {
         if path == "/api/upload", encoded.count > 50_000_000 {
             throw APIError.httpError(413, "Upload is too large. Retake at a smaller size. The original is still queued.")
         }
-        return try await execute(makeRequest(path: path, method: method, body: encoded, timeout: timeout))
+        // A verified destination may not redirect the selected photos to another library.
+        return try await execute(makeRequest(path: path, method: method, body: encoded, timeout: timeout),
+                                 delegate: FeederRedirectPolicy())
     }
 
     private func execute<T: Decodable>(_ request: URLRequest, delegate: URLSessionTaskDelegate? = nil) async throws -> T {
@@ -243,7 +253,7 @@ public struct APIClient: Sendable {
             throw APIError.networkError("Unexpected response from server")
         }
         if delegate is FeederRedirectPolicy, http.url != request.url {
-            throw APIError.networkError("The scanner server changed.")
+            throw APIError.networkError("The library server changed.")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             let msg = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error)
@@ -329,8 +339,8 @@ public struct APIClient: Sendable {
     private func checkFeeder(pilot: Bool, scannerKey: String? = nil) async throws -> PingInfo {
         let info: PingInfo
         do {
-            let server: FeederServer = try await execute(makeRequest(path: "/api/ping", timeout: 5),
-                                                          delegate: FeederRedirectPolicy())
+            let server = try await captureServer()
+            guard server.scannerAvailable else { throw APIError.decodeError("Scanner service unavailable.") }
             info = server.info
         } catch {
             throw APIError.networkError("Could not verify this library server. No scanner request was sent.")
@@ -369,20 +379,41 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/failed_scans")
     }
 
+    private func feederRead(_ path: String, scannerKey: String?) throws -> URLRequest {
+        var request = try makeRequest(path: path, timeout: 8)
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue(libraryKey ?? scannerKey, forHTTPHeaderField: "X-Card-Library")
+        return request
+    }
+
+    private func feederJobs(scannerKey: String?) async throws -> JobsSnapshot {
+        let request = try feederRead("/api/jobs", scannerKey: scannerKey)
+        let jobs: FeederJobs = try await execute(request, delegate: FeederRedirectPolicy())
+        return jobs.snapshot
+    }
+
+    /// A different app may have submitted a pass since the menu bar last polled.
+    func confirmsIdleScanLane() async -> Bool {
+        guard let current = try? await feederJobs(scannerKey: libraryKey),
+              current.jobs.scan?.isRunning != true else { return false }
+        return !Task.isCancelled
+    }
+
     func fetchFeederStatus(scannerKey: String?) async throws -> (JobsSnapshot, [FailedScan]) {
-        func request(_ path: String) throws -> URLRequest {
-            var request = try makeRequest(path: path, timeout: 8)
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-            request.setValue(libraryKey ?? scannerKey, forHTTPHeaderField: "X-Card-Library")
-            return request
-        }
-        let jobs: FeederJobs = try await execute(request("/api/jobs"), delegate: FeederRedirectPolicy())
-        let saved: [FailedScan] = try await execute(request("/api/failed_scans"), delegate: FeederRedirectPolicy())
+        let jobs = try await feederJobs(scannerKey: scannerKey)
+        let saved: [FailedScan] = try await execute(feederRead("/api/failed_scans", scannerKey: scannerKey),
+                                                   delegate: FeederRedirectPolicy())
         guard saved.allSatisfy(\.validInventory) else {
             throw APIError.decodeError("Saved scans unavailable.")
         }
-        return (jobs.snapshot, saved)
+        if jobs.jobs.feederRevision != nil {
+            let after = try await feederJobs(scannerKey: scannerKey)
+            guard jobs.jobs.sameFeeder(as: after.jobs) else {
+                throw APIError.httpError(409, "The last scanner job changed while checking saved scans.")
+            }
+        }
+        return (jobs, saved)
     }
 
     public func fetchInspectGeometry(_ cardId: String) async throws -> CardInspectGeometry {
@@ -880,6 +911,10 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/identities/read", method: "POST", bodyDict: payload)
     }
 
+    private func captureServer() async throws -> CaptureServer {
+        try await execute(makeRequest(path: "/api/ping", timeout: 5), delegate: FeederRedirectPolicy())
+    }
+
     /// Older servers ignore unknown fields. Verify support before sending a protected image or a prepared rescan.
     private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool,
                              destination: CaptureDestination? = nil, protectedCards: Bool = false,
@@ -887,7 +922,7 @@ public struct APIClient: Sendable {
         guard target != nil || destination != nil || protectedCards else { return }
         let info: PingInfo
         if let checkedServer { info = checkedServer }
-        else { info = try await ping() }
+        else { info = try await captureServer().info }
         if protectedCards && !info.protectedCards {
             throw APIError.httpError(412, "Update the library server before importing protected cards.")
         }
@@ -938,6 +973,9 @@ public struct APIClient: Sendable {
         requestID: UUID? = nil,
         pilotCards: Int? = nil,
         scannerKey: String? = nil,
+        requireReceipts: Bool = false,
+        lastScan: JobStatus? = nil,
+        feederRevision: String? = nil,
         rescanRevision: String? = nil,
         closerIDs: [String] = [],
         validatePass: (@MainActor @Sendable () throws -> Void)? = nil
@@ -974,6 +1012,18 @@ public struct APIClient: Sendable {
             throw APIError.httpError(412, "Update CardAtlas on the library computer before a feeder rescan.")
         }
         try await checkTarget(target, batch: batch, secondLook: secondLook, checkedServer: info)
+        // A different device may have finished a pass since the last automatic poll.
+        // Never downgrade a verified scanner or retry the POST to resolve uncertainty.
+        if requireReceipts || info.feederReceipts {
+            guard info.feederReceipts, let current = try? await feederJobs(scannerKey: info.libraryKey).jobs,
+                  current.scan == lastScan, current.scan?.isRunning != true,
+                  current.feederRevision == feederRevision,
+                  feederRevision?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                  lastScan?.isFeederJob != true || lastScan?.requestID?.isEmpty == false,
+                  !secondLook || current.revision == rescanRevision else {
+                throw APIError.httpError(412, "Refresh the library and check the last scanner job. No pass was sent.")
+            }
+        }
         var payload: [String: Any] = [
             "batch": batch,
             "device": device,
@@ -986,6 +1036,7 @@ public struct APIClient: Sendable {
             "single_sided": !pilot && singleSided,
             "second_look": secondLook,
         ]
+        if let feederRevision { payload["feeder_revision"] = feederRevision }
         if let pilotCards { payload["pilot_cards"] = pilotCards }
         if !closerIDs.isEmpty { payload["closer_ids"] = closerIDs }
         payload["rescan_revision"] = rescanRevision
@@ -1003,6 +1054,11 @@ public struct APIClient: Sendable {
         do {
             try Task.checkCancellation()
             let receipt: FeederReceipt = try await execute(request, delegate: FeederRedirectPolicy())
+            if info.feederReceipts || receipt.job.requestID != nil {
+                guard receipt.job.requestID == requestID.uuidString.lowercased() else {
+                    throw APIError.feederStatusUnknown(nil)
+                }
+            }
             return receipt.job
         } catch APIError.httpError(let code, _) {
             throw APIError.feederStatusUnknown(code)
@@ -1032,7 +1088,9 @@ public struct APIClient: Sendable {
         if protectedCards { payload["protected"] = true }
         try await validate?()
         try Task.checkCancellation()
-        return try await sendJSON(path: "/api/import", method: "POST", bodyDict: payload)
+        let request = try makeRequest(path: "/api/import", method: "POST",
+                                      body: JSONSerialization.data(withJSONObject: payload))
+        return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
     /// Uploads photographed cards. `uploadId` names the upload: the server takes an upload in
@@ -1069,6 +1127,8 @@ public struct APIClient: Sendable {
         struct Answer: Decodable {
             let alreadyAdded: Bool
             let receiptID: String?
+            var receiptBatch: String?
+            var receiptCount: Int?
             let message: String
             let job: JobStatus?
 
@@ -1076,12 +1136,20 @@ public struct APIClient: Sendable {
                 case message
                 case alreadyAdded = "already_added"
                 case receiptID = "upload_id"
+                case batch, cards
             }
 
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
+                guard try captureSucceeded(decoder) else {
+                    throw APIError.decodeError("The server did not confirm this upload.")
+                }
                 receiptID = try c.decodeIfPresent(String.self, forKey: .receiptID)
                 alreadyAdded = (try? c.decodeIfPresent(Bool.self, forKey: .alreadyAdded)) ?? false
+                if alreadyAdded {
+                    if c.contains(.batch) { receiptBatch = try c.decode(String.self, forKey: .batch) }
+                    if c.contains(.cards) { receiptCount = try c.decode(Int.self, forKey: .cards) }
+                }
                 message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? ""
                 job = alreadyAdded ? nil : try? JobStatus(from: decoder)
             }
@@ -1117,7 +1185,9 @@ public struct APIClient: Sendable {
             timeout: 120
         )
         if answer.alreadyAdded {
-            guard !uploadId.isEmpty, answer.receiptID == uploadId else {
+            guard !uploadId.isEmpty, answer.receiptID == uploadId,
+                  answer.receiptBatch == nil || answer.receiptBatch == batch.trimmingCharacters(in: .whitespacesAndNewlines),
+                  answer.receiptCount == nil || answer.receiptCount == cards.count else {
                 throw APIError.decodeError("The server returned a receipt for a different upload.")
             }
             return .alreadyAdded(answer.message.isEmpty ? "already added" : answer.message)
@@ -1157,8 +1227,7 @@ public struct APIClient: Sendable {
         var key = libraryKey
         if protectedCards {
             // Servers that support protected uploads may still ignore protection on retries.
-            let info: PingInfo = try await execute(makeRequest(path: "/api/ping", timeout: 5),
-                                                   delegate: FeederRedirectPolicy())
+            let info = try await captureServer().info
             guard info.ok, info.app == "card-grading", info.protectedRetries else {
                 throw APIError.httpError(412, "Update the library server before processing protected saved scans.")
             }
@@ -1249,8 +1318,13 @@ public struct APIClient: Sendable {
     }
 
     /// Stops the job that is running in a lane. A server from before the lanes has one job, and stops that.
-    public func cancelJob(lane: JobLane) async throws -> JobStatus {
-        try await sendJSON(path: "/api/cancel", method: "POST", bodyDict: ["lane": lane.rawValue])
+    public func cancelJob(lane: JobLane, displayed: JobStatus? = nil) async throws -> JobStatus {
+        var fields: [String: Any] = ["lane": lane.rawValue]
+        if let displayed {
+            fields["number"] = displayed.number
+            fields["request_id"] = displayed.requestID
+        }
+        return try await sendJSON(path: "/api/cancel", method: "POST", bodyDict: fields)
     }
 }
 

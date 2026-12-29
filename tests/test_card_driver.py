@@ -141,7 +141,7 @@ def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, re
 
 
 @pytest.fixture
-def loopback():
+def loopback(monkeypatch):
     """Use only the backend's fixed localhost port, and only after binding our own listener."""
     if not card_driver.PLUGIN.is_file():
         pytest.skip("Build drivers/ff680w first to test the compiled backend")
@@ -741,7 +741,7 @@ def test_previous_reader_cannot_start_a_new_verified_pass_or_upgrade_an_old_rece
     assert card_driver.confirmed(control, *args, require_readback=True)
 
 
-def test_pilot_with_a_previously_capable_v1_plugin_stops_before_start(tmp_path, monkeypatch, capsys):
+def test_pilot_with_a_previously_capable_v1_plugin_stops_before_start(tmp_path, monkeypatch, capsys, sane_profile):
     def open_stub(device, handle):
         handle._obj.value = 1
         return 0
@@ -757,8 +757,6 @@ def test_pilot_with_a_previously_capable_v1_plugin_stops_before_start(tmp_path, 
                           sane_epsonds_card_options_v1=Mock(return_value=0), sane_epsonds_card_read_v1=Mock())
     settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600, "adf-crp": 0, "adf-skew": 0}
     monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
-    monkeypatch.setattr(sane_client, "_read_options", lambda *args: {})
-    monkeypatch.setattr(sane_client, "_set_option", lambda *args, **kwargs: {})
     monkeypatch.setattr(sane_client, "_calibration_settings", lambda *args: settings)
     args = ["scan", "--confirm-loose", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path),
             "--width-mm", "110", "--height-mm", "100", "--calibration", "--resolution", "600",
@@ -807,7 +805,7 @@ def test_private_short_load_keeps_completed_pages_without_restarting(loopback, t
 
 
 @pytest.mark.parametrize("count", [1, 10])
-def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeypatch, count):
+def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeypatch, count, sane_profile):
     class Reader:
         starts = 0
         cancelled = False
@@ -845,8 +843,6 @@ def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeyp
 
     reader = Reader()
     monkeypatch.setattr(sane_client, "_load_libsane", lambda: reader)
-    monkeypatch.setattr(sane_client, "_read_options", lambda *a: {})
-    monkeypatch.setattr(sane_client, "_set_option", lambda *a, **kw: {})
     args = ["scan", "--confirm-loose", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path)]
     if count == 10:
         args += ["--calibration-cards", "10"]

@@ -651,7 +651,7 @@ def _ten_scanner(monkeypatch, pages):
         paths = []
         for i in range(1, len(pages) + 1):
             paths.append(folder / f"page_{i:04d}.tif")
-            paths[-1].touch()
+            Image.new("RGB", (3, 4), (i, 20, 40)).save(paths[-1])
             if options["on_pages"]:
                 options["on_pages"](i)
         return paths

@@ -25,6 +25,7 @@ from card_grading import (
     rgb,
     scan_backing,
     scanner_bands,
+    scanner_evidence,
     scans,
 )
 
@@ -611,6 +612,32 @@ def _comparison(runs: list[dict]) -> dict:
     return {"pairs": pairs, "leaders": leaders, "complementary": complementary}
 
 
+def _unfinished(library: Path, completed: set[tuple[str, str]]) -> list[dict]:
+    """A failed calibration has no report. Keep its bytes visible and out of the score table."""
+    root = _root(library)
+    saved = []
+    for path in root.glob("*/*/request.json"):
+        folder = path.parent
+        session, run = folder.parent.name, folder.name
+        if (not ID.fullmatch(session) or not ID.fullmatch(run) or (session, run) in completed
+                or path.resolve() != path or not path.is_file()):
+            continue
+        try:
+            request = scanner_evidence.read_object(path)
+        except capture.CaptureError:
+            request = {}
+        try:
+            assigned, incomplete, unassigned = scanner_evidence.page_inventory(folder)
+        except OSError:
+            continue
+        key = request.get("request_id")
+        saved.append({"session": session, "id": run, "folder": str(folder.relative_to(root.parent)),
+                      "request_id": key if isinstance(key, str) and re.fullmatch("[a-zA-Z0-9_-]{8,128}", key) else "",
+                      "captured": request.get("captured") if isinstance(request.get("captured"), str) else "",
+                      "pages": assigned, "incomplete": incomplete, "unassigned": unassigned})
+    return sorted(saved, key=lambda r: (r["captured"], r["id"]), reverse=True)
+
+
 def history(library: Path, session: str = "") -> dict:
     """Reopen the most recently used test card, or a selected earlier one."""
     reports = []
@@ -652,6 +679,7 @@ def history(library: Path, session: str = "") -> dict:
     speeds = {speed for check in checks.values() for speed in check["latest"]["speeds"] if speed in card_driver.SPEEDS}
     speeds.update(CARD_SPEEDS[r["profile"]] for r in runs if r["profile"] in CARD_SPEEDS)
     return {"session": session, "sessions": list(reversed(sessions.values())), "runs": runs,
+            "unfinished": _unfinished(library, {(r["session"], r["id"]) for r in reports}),
             "card_driver": card_driver.PLUGIN.is_file(), "inspections": checks,
             "profiles": [{"id": k, "dpi": dpi, "area_mm": area, "card_mode": CARD_MODES.get(k),
                           "speed": CARD_SPEEDS.get(k, "default")}
@@ -666,10 +694,12 @@ def valid_setup(card_count, feed, flipped) -> bool:
             and feed in FEEDS and type(flipped) is bool)
 
 
+@capture.scanner_session()
 def scan_pass(library: Path, session: str, profile: str, edge: str, device: str, *,
               card_count: int = 1, feed: str = "long", flipped: bool = False,
               card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS,
-              on_process=None, stop_event=None, on_progress=None, operator_confirmed: bool | None = None) -> dict:
+              on_process=None, stop_event=None, on_progress=None, operator_confirmed: bool | None = None,
+              before_feed=None, request_id: str = "") -> dict:
     """Record one physical feed. A partial capture stays on disk but cannot enter a comparison."""
     capture.confirm_pass(operator_confirmed)
     if not available(profile):
@@ -722,17 +752,36 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
         report["inspection_id"] = check["id"]
     if (mode and mode != "native") or card_options:
         report["readback_required"] = True
-    (folder / "request.json").write_text(json.dumps(report, indent=2))
+    if request_id:
+        report["request_id"] = request_id
+    scanner_evidence.atomic_json(folder / "request.json", report)
+
+    def ready():
+        if before_feed:
+            before_feed()
+        capture.check_recovery(library)
+
+    progress = (lambda n: on_progress("scan", n // 2, card_count)) if on_progress else None
     start = time.monotonic()
-    pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
-                               scan_area_mm=area, calibration=True, calibration_cards=card_count,
-                               operator_confirmed=operator_confirmed,
-                               before_start=lambda: capture.check_recovery(library),
-                               card_mode=mode, card_speed=speed, card_options=card_options,
-                               on_pages=(lambda n: on_progress("scan", n // 2, card_count)) if on_progress else None,
-                               on_process=on_process, stop_event=stop_event)
-    report["scan_seconds"] = round(time.monotonic() - start, 2)
-    return analyse_run(folder, report, pages, previous, stop_event=stop_event, on_progress=on_progress)
+    try:
+        pages = capture.scan_pages(folder, resolution=dpi, device=device, duplex=True, driver_crop=False,
+                                   scan_area_mm=area, calibration=True, calibration_cards=card_count,
+                                   operator_confirmed=operator_confirmed, before_start=ready,
+                                   card_mode=mode, card_speed=speed, card_options=card_options,
+                                   on_pages=progress,
+                                   on_process=on_process, stop_event=stop_event)
+        report["scan_seconds"] = round(time.monotonic() - start, 2)
+        return analyse_run(folder, report, pages, previous, stop_event=stop_event, on_progress=on_progress)
+    except Exception as error:
+        if not folder.is_dir():
+            raise
+        assigned, incomplete, unassigned = scanner_evidence.page_inventory(folder)
+        if not assigned and not unassigned:
+            raise
+        raise capture.CaptureError(
+            f"{str(error).rstrip('.')}. Kept {assigned} calibration page(s) in {folder} "
+            f"({incomplete} incomplete, {unassigned} unassigned fragments). Check before feeding again."
+        ) from error
 
 
 def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[dict], *,
@@ -748,7 +797,8 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
         raise capture.CaptureError("Calibration stopped")
     expected = [folder / f"page_{n:04d}.tif" for n in range(1, 2 * count + 1)]
     if (pages != expected or sorted(folder.glob("page_*.tif")) != expected
-            or any(p.is_symlink() or not p.is_file() for p in expected)):
+            or scanner_evidence.page_inventory(folder) != (len(expected), 0, 0)
+            or any(p.is_symlink() or not p.is_file() or not p.stat().st_size for p in expected)):
         label = "one card" if count == 1 else "ten cards"
         raise capture.CaptureError(f"Expected both sides of {label}. Partial scans were kept. "
                                    "Stop and check the saved pages and the physical load before another pass.")
@@ -804,7 +854,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
                       "Originals kept for review.")
     report.update(pages=faces, usable=not issues, issues=issues, summary=_summary(faces),
                   channels=feeder_diagnostics.channels(faces, capture.EXTRACT_SURROUND_MM))
-    pending = folder / "report.tmp"
-    pending.write_text(json.dumps(report, indent=2, allow_nan=False))
-    pending.replace(folder / "report.json")
+    if scanner_evidence.page_inventory(folder) != (len(expected), 0, 0):
+        raise capture.CaptureError("The saved calibration pages changed. Check the originals before another pass.")
+    scanner_evidence.atomic_json(folder / "report.json", report)
     return report

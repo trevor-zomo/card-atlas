@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import threading
 import time
 import traceback
@@ -29,6 +30,7 @@ from card_grading import (
     protection,
     rescan_center,
     scanner_evidence,
+    scanner_guard,
     sets,
     specimens,
 )
@@ -76,7 +78,7 @@ class PipelineMixin:
     """Mixin providing two-lane jobs, automatic queue progression, and batch tools for ``CardApp``."""
 
     def start(self, name: str, work, writes_catalogue: bool = True, upload_id: str = "",
-              lane: str = WORK_LANE, kind: str = "tool", automatic: bool = False) -> dict:
+              lane: str = WORK_LANE, kind: str = "tool", automatic: bool = False, request_id: str = "") -> dict:
         """Run ``work(job)`` in the background, in a lane. It returns the message that is shown when it is done.
 
         One job runs in a lane at a time: a scan does not wait for the cards of the last one to be
@@ -86,7 +88,10 @@ class PipelineMixin:
             running = self.running(lane)
             if running is not None:
                 raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
-            job = self.jobs[lane] = Job(name, writes_catalogue, upload_id, lane, kind, automatic)
+            job = Job(name, writes_catalogue, upload_id, lane, kind, automatic, request_id)
+            # An immediate Stop must work before the worker gets its first time slice.
+            job.stoppable = lane == SCAN_LANE and kind in ("scan", "calibration")
+            self.jobs[lane] = job
 
         def run() -> None:
             try:
@@ -105,16 +110,23 @@ class PipelineMixin:
             if lane == WORK_LANE:
                 self._wake.set()   # the lane is free: cards that came in meanwhile are worked through now
 
-        threading.Thread(target=run, daemon=True).start()
+        try:
+            threading.Thread(target=run, daemon=True).start()
+        except RuntimeError as error:
+            job.ended("failed", f"Could not start {name}. {error}")
         return job.as_dict()
 
-    def cancel(self, lane: str = "") -> dict:
+    def cancel(self, lane: str = "", *, displayed: dict | None = None) -> dict:
         """Stop the job that is running in a lane; without one, whatever is running (a scan before the rest)."""
         if lane and lane not in LANES:
             raise ApiError("lane: scan or work")
         job = self.running(lane) if lane else (self.running(SCAN_LANE) or self.running(WORK_LANE))
         if not job or job.state != "running" or not (job.process is not None or job.stoppable):
             raise ApiError("Nothing is running that can be stopped")
+        if displayed and (displayed.get("request_id", job.request_id) != job.request_id
+                          or type(displayed.get("number", job.number)) is not int
+                          or displayed.get("number", job.number) != job.number):
+            raise ApiError("This job changed. Check Jobs before stopping it.", HTTPStatus.CONFLICT)
         job.cancelled = True
         job.interrupt()
         return job.as_dict()
@@ -481,22 +493,68 @@ class PipelineMixin:
     def _reserve_feed(self, options: dict, kind: str) -> Path:
         """Reserve before discovery. Once the result is uncertain only saved files can be retried."""
         key = self._confirmed_request(options)
-        receipt = {k: options[k] for k in ("batch", "device", "resolution", "pilot_cards", "card_count",
+        self.library.mkdir(parents=True, exist_ok=True)
+        self._check_destination(options)
+        receipt = {k: options[k] for k in ("library_key", "batch", "device", "resolution", "pilot_cards", "card_count",
                                            "profile", "edge", "rescan_target", "rescan_step", "single_sided",
-                                           "second_look", "rescan_revision", "closer_ids",
+                                           "second_look", "rescan_revision", "closer_ids", "feeder_revision",
                                            "full_area", "flip", "flipped", "feed", "loose_confirmed") if k in options}
-        return scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
+        try:
+            return scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
+        except capture.CaptureError:
+            # A shutdown or pending adjustment takes precedence over a replay warning.
+            self._check_feed()
+            raise
 
-    def _check_feed(self, job: Job) -> None:
-        if job.stop.is_set() or self._closed.is_set():
+    def _check_destination(self, options: dict) -> None:
+        key = dashboard.source(self.library)["key"]
+        if options.get("library_key", key) != key:
+            raise ApiError("The library changed. Check the destination before feeding.",
+                           HTTPStatus.PRECONDITION_FAILED)
+        options["library_key"] = key
+
+    def _check_feed(self, job: Job | None = None) -> None:
+        if self._closed.is_set() or job and job.stop.is_set():
             raise ApiError("Stopped before starting the feeder.")
         capture.check_recovery(self.library)
 
+    def _feed_revision(self) -> str:
+        last = self.jobs[SCAN_LANE]
+        mark = scanner_guard.last_pass()
+        if mark in ("busy", "unavailable") or last and last.state == "running":
+            return ""
+        source = (self._feed_session, last.number if last else 0, mark, dashboard.source(self.library)["key"])
+        return hashlib.sha256(repr(source).encode()).hexdigest()[:32]
+
+    def _feed_mark(self) -> tuple[Job | None, bool, str]:
+        # Snapshot before validation. A busy job might end or be replaced while a request is being checked.
+        previous = self.jobs[SCAN_LANE]
+        return previous, previous is not None and previous.state == "running", scanner_guard.last_pass()
+
+    def _start_feed(self, mark: tuple[Job | None, bool, str], name: str, work, kind: str,
+                    options: dict) -> dict:
+        previous, was_busy, last_pass = mark
+        with self.lock:
+            # start() publishes the job under the same reentrant lock. Never queue a stale confirmation.
+            if (was_busy or self.jobs[SCAN_LANE] is not previous or scanner_guard.last_pass() != last_pass
+                    or "feeder_revision" in options and (not options["feeder_revision"]
+                                                          or options["feeder_revision"] != self._feed_revision())):
+                raise ApiError("The scanner was busy or the scan job changed. Check Jobs and saved pages first.",
+                               HTTPStatus.CONFLICT)
+            self._check_destination(options)
+            return self.start(name, work, writes_catalogue=False, lane=SCAN_LANE, kind=kind,
+                              request_id=options["request_id"])
+
     def scan(self, options: dict, *, pilot: bool = False) -> dict:
+        mark = self._feed_mark()
         # The worker keeps this exact reviewed request even if a caller reuses its form.
         options = copy.deepcopy(options)
         if options.get("protected"):
             raise ApiError("Use Photos or Import folder to add images of protected cards.")
+        if any(k in options for k in ("card_count", "calibration_cards", "one_card", "source", "mode",
+                                     "capture_options", "driver_crop", "card_mode", "card_speed", "extra_options",
+                                     "scan_area_mm", "profile", "calibration", "feed", "flipped", "edge")):
+            raise ApiError("The selected scanner action does not support these settings. No feed started.")
         if (any(type(options.get(k, False)) is not bool for k in
                 ("single_sided", "second_look", "full_area", "flip", "check_before_add"))
                 or any(not isinstance(options.get(k, ""), str) for k in
@@ -509,9 +567,7 @@ class PipelineMixin:
                     or options.get("loose_confirmed") is not True or not options.get("request_id")
                     or not card_driver.selected_device(options.get("device"))
                     or options.get("resolution") != 600 or options.get("single_sided") is not False
-                    or options.get("full_area") is not False or (options.get("second_look") and count != 1)
-                    or any(k in options for k in ("capture_options", "driver_crop", "card_mode", "card_speed",
-                                                  "extra_options", "scan_area_mm", "profile", "calibration"))):
+                    or options.get("full_area") is not False or (options.get("second_look") and count != 1)):
                 raise ApiError("Confirm a fresh load of 1, 3, 4, 5 or 10 loose cards and select the Epson. "
                                "The pilot uses 600 dpi duplex. A rescan takes one card.")
             if not card_driver.pilot_available():
@@ -546,20 +602,20 @@ class PipelineMixin:
         chosen_device = str(options.get("device") or "").strip() or None
         scan_area = None if options.get("full_area") else capture.DEFAULT_SCAN_AREA_MM
         sides = 1 if options.get("single_sided") else 2
-        self._confirmed_request(options)
+        reservation = self._reserve_feed(options, "ff680w" if pilot else "scan")
         receipt = capture.ImportSession(self.library, "feeder", activity=True)
 
+        @capture.scanner_session()
         def work(job: Job) -> str:
             def check_selection():
+                self._check_destination(options)
                 receipt.check()
                 if rescan and selection() != rescan:
                     raise ApiError("The selected copy changed. Check it before confirming a new pass.")
                 self._check_feed(job)
 
-            job.stoppable = True
-            self._check_feed(job)
-            reservation = self._reserve_feed(options, "ff680w" if pilot else "scan")
             check_selection()
+            scanner_guard.begin_pass(mark[2])
             if pilot:
                 device = self._calibration_device(chosen_device)
             elif chosen_device:
@@ -590,7 +646,7 @@ class PipelineMixin:
                 # how many cards have left the feeder so far (how many there are in it is not known)
                 on_pages=lambda pages: job.at("scan", (pages + sides - 1) // sides, count))
             return self._added(job, rows)
-        return self.start(f"Scan into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="scan")
+        return self._start_feed(mark, f"Scan into {batch}", work, "scan", options)
 
     @staticmethod
     def _calibration_device(selected: str) -> str:
@@ -610,6 +666,7 @@ class PipelineMixin:
         if not card_driver.PLUGIN.is_file():
             raise ApiError("Build the private FF-680W card driver before checking the scanner")
 
+        @capture.scanner_session()
         def work(job: Job) -> str:
             job.say("Reading scanner capabilities and start positions. No card is needed.")
             report = calibration.inspect_hardware(self.library, self._calibration_device(selected))
@@ -621,7 +678,12 @@ class PipelineMixin:
 
     def calibrate(self, options: dict) -> dict:
         """Use the scanner lane without scheduling any library or grading work."""
+        mark = self._feed_mark()
         options = copy.deepcopy(options)
+        if any(k in options for k in ("pilot_cards", "calibration_cards", "one_card", "source", "mode",
+                                     "single_sided", "resolution", "second_look", "rescan_target", "full_area",
+                                     "card_mode", "card_speed", "scan_area_mm", "extra_options", "driver_crop")):
+            raise ApiError("Use only calibration settings for this action. No feed started.")
         profile, edge = str(options.get("profile", "")), str(options.get("edge", ""))
         session = str(options.get("session", "new"))
         selected = str(options.get("device") or "")
@@ -641,19 +703,24 @@ class PipelineMixin:
             raise ApiError("Choose the FF-680W card driver to test capture options")
         if session != "new" and not calibration.ID.fullmatch(session):
             raise ApiError("Invalid calibration session")
-        self._confirmed_request(options)
+        self._reserve_feed(options, "calibration")
 
+        @capture.scanner_session()
         def work(job: Job) -> str:
-            job.stoppable = True
-            self._check_feed(job)
-            self._reserve_feed(options, "calibration")
+            def check_destination():
+                self._check_feed(job)
+                self._check_destination(options)
+
+            check_destination()
+            scanner_guard.begin_pass(mark[2])
             job.say("Looking for the scanner…")
             device = self._calibration_device(selected)
-            self._check_feed(job)
+            check_destination()
             job.at("scan", 0, count)
             report = calibration.scan_pass(
                 self.library, session, profile, edge, device, card_count=count, feed=feed, flipped=flipped,
-                card_options=card_options, operator_confirmed=True,
+                card_options=card_options, operator_confirmed=True, before_feed=check_destination,
+                request_id=options["request_id"],
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
                 on_progress=job.at)
             if report["issues"]:
@@ -661,7 +728,7 @@ class PipelineMixin:
             return (f"Calibration saved for {cards_of(count)}, {feed} edge {edge} first. "
                     f"All {count * 2} original pages are under Scanner calibration.")
 
-        return self.start("Calibrate scanner", work, writes_catalogue=False, lane=SCAN_LANE, kind="calibration")
+        return self._start_feed(mark, "Calibrate scanner", work, "calibration", options)
 
     def import_folder(self, options: dict) -> dict:
         batch = str(options.get("batch") or "").strip()

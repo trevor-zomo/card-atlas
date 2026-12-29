@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 from card_grading import (
     activity,
     calibration,
+    capture,
     capture_quality,
     catalogue,
     cleanup,
@@ -98,7 +99,6 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/calibration": app.calibrate,
              "/api/calibration/inspect": app.inspect_scanner,
              "/api/identify": app.identify, "/api/assess": app.assess, "/api/ai_grade": app.ai_grade_batch,
-             "/api/cancel": lambda options: app.cancel(str(options.get("lane") or "")),
              "/api/prices": app.prices, "/api/prices/box": app.price_box,
              "/api/prices/import": app.import_prices_csv,
              "/api/prices/api": app.fetch_prices_api, "/api/duplicates": app.decide_duplicates,
@@ -270,6 +270,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 self._json({"error": str(error)} | ({"card": error.card} if error.card else {}), error.status)
             except (ValueError, TypeError, KeyError) as error:
                 self._json({"error": f"Bad request: {error}"}, HTTPStatus.BAD_REQUEST)
+            except capture.CaptureError as error:
+                self._json({"error": str(error)}, HTTPStatus.CONFLICT)
             except catalogue.CatalogueError as error:   # (the message says what to do about it)
                 self._json({"error": str(error)}, HTTPStatus.CONFLICT if isinstance(error, catalogue.CatalogueChanged)
                            else HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -387,6 +389,7 @@ def make_handler(app: CardApp, check_host: bool = True,
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
                 path = urllib.parse.urlsplit(self.path).path
+                stopping = app.running("scan") if path == "/api/cancel" else None
                 images = ("/api/upload", "/api/upload/scans", "/api/capture/check",
                           "/api/repairs/preview", "/api/repairs/apply")
                 limit = MAX_UPLOAD_BYTES if path in images else MAX_REQUEST_BYTES
@@ -396,6 +399,19 @@ def make_handler(app: CardApp, check_host: bool = True,
                 body = json.loads(self.rfile.read(length) or b"{}")
                 if not isinstance(body, dict):
                     raise ApiError("A JSON object is expected")
+                if path in ("/api/scan", "/api/scan/ff680w", "/api/calibration"):
+                    # An old page or client cannot know whether a different window
+                    # has used the feeder. Do not supply today's receipt on its behalf.
+                    body.setdefault("feeder_revision", None)
+                # An upload can take long enough for a library to be restored
+                # or replaced between the header check and the first write.
+                expected = self.headers.get("X-Card-Library")
+                if expected is not None and path in ("/api/scan", "/api/scan/ff680w", "/api/calibration",
+                                                     "/api/upload", "/api/upload/scans", "/api/import"):
+                    if (body.get("library_key", expected) != expected
+                            or expected != dashboard.source(app.library)["key"]):
+                        raise ApiError("The destination changed. Reconnect before adding cards.", HTTPStatus.CONFLICT)
+                    body["library_key"] = expected
                 card = re.fullmatch(
                     r"/api/card/([^/]+)(/rotate|/swap|/measure|/ai_grade|/device_read|/delete|/boundary|/evidence)?",
                     path)
@@ -406,6 +422,16 @@ def make_handler(app: CardApp, check_host: bool = True,
                     if self.headers.get("Origin", "").startswith("https://"):
                         cookie += "; Secure"
                     self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
+                elif path == "/api/cancel":
+                    lane = str(body.get("lane") or "")
+                    with app.lock:
+                        # Also protect older clients that only tell us the lane.
+                        # Never let time spent receiving Stop select a newer pass.
+                        if lane in ("", "scan") and app.running("scan") is not stopping:
+                            raise ApiError("The scanner job changed. Check Jobs before stopping another pass.",
+                                           HTTPStatus.CONFLICT)
+                        result = app.cancel(lane, displayed=body)
+                    self._json(result)
                 elif card and card.group(2) == "/evidence":
                     self._json(app.review_finding(urllib.parse.unquote(card.group(1)), body))
                 elif card and card.group(2) == "/boundary":

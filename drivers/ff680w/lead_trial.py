@@ -12,12 +12,12 @@ import signal
 import tempfile
 import time
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import calibration, capture, card_driver, epson_trial, sane_client
+from card_grading import calibration, capture, card_driver, epson_trial, sane_client, scanner_guard
 
 PLUGIN = Path(__file__).with_name("_epsonds_lead_trial_v1.so")
 DETAIL = card_driver.Options(detail=True)
@@ -149,6 +149,7 @@ def _capture(lib, handle, folder: Path):
     if settings.get("resolution") != 600 or settings.get("adf-crp") or settings.get("adf-skew"):
         raise RuntimeError("Unconfirmed resolution or scanner edits")
     receipt = card_driver.prepare(lib, handle, MODE, settings, options=DETAIL)
+    sane_client._verify_profile(lib, handle, options, "ADF Duplex", "Color", 600)
     requested = time.monotonic()
     code = lib.sane_start(handle)
     started = time.monotonic()
@@ -234,12 +235,14 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
                 raise RuntimeError("Missing duplex, overscan, paper end or JPEG 100 support")
             _journal(pending, {"id": run, "reference": baseline["id"], "device": device, "scanner_id": scanner_id,
                                "original": list(current), "trial": list(SHIFT)})
+            scanner_guard.trial_pending(pending)
             armed = True
             outcome = lib.sane_epsonds_trial_move_v2(handle, False, SHIFT[0])
             if outcome in (NO_WRITE, NOT_READY):
                 # A concurrent adjustment observed at the last check is not ours to undo.
                 armed = False
                 pending.replace(folder / "untouched.json")
+                scanner_guard.trial_finished(pending)
                 if outcome == NOT_READY:
                     raise RuntimeError("Live feeder status did not confirm readiness. No adjustment or scan started.")
                 raise RuntimeError("The final position check failed before any adjustment. No scan started.")
@@ -252,6 +255,7 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
     finally:
         if armed:
             restore(pending, confirmed=True)
+            scanner_guard.trial_finished(pending)
     return report
 
 
@@ -377,12 +381,20 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "",
     if action not in ("one-card-trial", "restore", "analyse", "review"):
         raise ValueError("Unknown FF-680W trial action")
     root.mkdir(mode=0o700, exist_ok=True)
-    with (root / "trial.lock").open("a") as lock:
+    transport = (scanner_guard.session(recovery=pending if action == "restore" else None)
+                 if action in ("one-card-trial", "restore") else nullcontext())
+    with transport, (root / "trial.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if action == "restore":
             if not pending.is_file():
+                if confirm_restore is True and scanner_guard.completed_trial(pending):
+                    scanner_guard.trial_finished(pending)
+                    return {"action": "archived receipt confirmed", "device_contacted": False}
                 raise RuntimeError("No pending recovery. Scanner left untouched.")
+            if confirm_restore is True:
+                scanner_guard.trial_pending(pending)
             restore(pending, confirmed=confirm_restore)
+            scanner_guard.trial_finished(pending)
             return {"verified_top_codes": list(ZERO)}
         if pending.exists():
             raise RuntimeError("Restore the pending trial before another feed or analysis")
@@ -394,7 +406,12 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "",
                 or confirm_loose is not True):
             raise RuntimeError("Confirm this adjustment and the new loose-card load separately. No feed started.")
         baseline, scanner_id = reference(library, session)
-        report = _run(root, pending, baseline, scanner_id)
+        scanner_guard.claim_launch()
+        try:
+            report = _run(root, pending, baseline, scanner_id)
+        finally:
+            if pending.exists() or pending.is_symlink():
+                scanner_guard.trial_pending(pending)
         return _analyse(root / report["id"], report, baseline, scanner_id)
 
 

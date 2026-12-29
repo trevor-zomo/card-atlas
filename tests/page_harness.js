@@ -90,7 +90,7 @@ let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
   : pathname === "/api/ping" ? {ok:true, app:"card-grading", scanner:state.scanner, library_key:state.home?.source?.key,
     library:state.library, protected_cards:true, protected_retries:true, ff680w_pilot:true,
-    targeted_rescans:true, guided_rescans:true, feeder_confirmation:true, reviewed_rescans:true}
+    targeted_rescans:true, guided_rescans:true, feeder_confirmation:true, feeder_receipts:true, reviewed_rescans:true}
   : pathname === "/api/capture/check" ? {items:[]}
   : pathname === "/api/jobs" ? { ...state.jobs, queue: state.queue }
   : pathname === "/api/reader" ? state.reader || {}
@@ -111,7 +111,8 @@ const page = {
     replaceState(data, title, hash) { page.location.hash = hash; },
     pushState(data, title, hash) { page.location.hash = hash; }
   },
-  localStorage: { getItem: key => key in kept ? kept[key] : null, setItem(key, value) { kept[key] = String(value); } },
+  localStorage: { getItem: key => key in kept ? kept[key] : null, setItem(key, value) { kept[key] = String(value); },
+    removeItem(key) { delete kept[key]; } },
   // the page's polling is not left to run: the timers are kept, and the test runs the ones that it wants
   setTimeout(action) { timers.push(action); return timers.length; },
   clearTimeout() {},
@@ -143,6 +144,8 @@ function feedSettings(url, options) {
   assert.equal(options.redirect, "error");
   assert.equal(options.headers["X-Card-Library"], state.home.source.key);
   assert.equal(body.loose_confirmed, true);
+  assert.equal(body.feeder_revision, state.jobs.feeder_revision);
+  assert.ok(typeof body.feeder_revision === "string" && body.feeder_revision.trim());
   assert.equal(typeof body.device, "string");
   assert.ok(body.device.trim() && words(getElementById("feed-settings")).includes("Scanner · " + body.device),
     "Every pass must send the exact reviewed endpoint");
@@ -151,8 +154,11 @@ function feedSettings(url, options) {
   else assert.ok(!("rescan_revision" in body) && !("closer_ids" in body));
   assert.match(body.request_id, /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i);
   assert.ok(!feedRequests.some(r => r.body.request_id === body.request_id), "Each pass needs a new UUID");
+  const marker = JSON.parse(kept["cards.pendingFeeder"]);
+  assert.deepEqual(marker, {library:state.home.source.key, root:state.library, request_id:body.request_id,
+    kind:url === "/api/calibration" ? "calibration" : "scan"}, "Persist only a reminder before sending a physical request");
   feedRequests.push({url, body});
-  const {loose_confirmed, request_id, ...settings} = body;
+  const {loose_confirmed, request_id, feeder_revision, ...settings} = body;
   return settings;
 }
 function confirmFeed() {
@@ -163,6 +169,45 @@ function confirmFeed() {
   assert.ok(!start.disabled);
   const confirm = start.onclick;
   return Promise.all([confirm(), confirm()]);
+}
+
+function acknowledgeFeed() {
+  const $ = getElementById;
+  assert.ok(!$("feed-ack").hidden && !$("feed-ack").disabled && kept["cards.pendingFeeder"]);
+  $("feed-ack").onclick();
+  assert.ok($("feed-recovery").hidden && !kept["cards.pendingFeeder"] && !dialog.open);
+}
+
+// Re-evaluate the real bundle in a new tab. Only browser storage and the
+// simulated server survive a reload, including a reload during the POST.
+async function reloadWithFeedReminder(wrongLibrary = false) {
+  const nodes = new Map(), reads = [];
+  const $ = id => nodes.get(id) || nodes.set(id, element(id)).get(id);
+  const tab = {console, crypto:page.crypto, localStorage:page.localStorage, location:{hash:"#scan"}, history:page.history,
+    document:{...page.document, getElementById:$, querySelectorAll:() => [], querySelector:() => null, addEventListener() {}},
+    addEventListener() {}, scrollTo() {}, setTimeout() {}, clearTimeout() {},
+    fetch:async (url, options) => {
+      reads.push([url, options?.method]);
+      const reply = JSON.parse(JSON.stringify(answers(url.split("?")[0])));
+      if (wrongLibrary && url === "/api/state") { reply.home.source.key = "other-library"; reply.jobs.scan = null; }
+      return {ok:true, json:async () => reply};
+    }};
+  tab.window = tab;
+  vm.createContext(tab);
+  const packed = fs.readFileSync(path.join(staticDir, "compiled/app.js.gz"));
+  vm.runInContext(require("node:zlib").gunzipSync(packed).toString("utf8"), tab);
+  await settled();
+  assert.equal(vm.runInContext("feedRecovery.request_id", tab), feedRequests.at(-1).body.request_id);
+  assert.ok(!$("feed-recovery").hidden && $("scan").disabled && $("cal-start").disabled && $("feed-ack").hidden);
+  if (wrongLibrary) {
+    assert.ok($("feed-inspect").disabled && !$("import").disabled, "Another library can import files but cannot release this feeder");
+    await $("feed-inspect").onclick();
+    assert.ok($("feed-ack").hidden);
+  }
+  await $("refreshscanners").onclick();
+  assert.ok(reads.every(([url, method]) => !method && !url.startsWith("/api/scan")), "A reload must never contact a device");
+  $("feed-ack").onclick();
+  assert.ok(!$("feed-recovery").hidden && kept["cards.pendingFeeder"]);
 }
 
 // Use the actual discovery controls for the rescan and calibration fixtures.
@@ -276,14 +321,24 @@ async function verifyFeeder(html) {
     attempts.push(url);
     feedSettings(url, options);
     if (whilePosting) await whilePosting();
+    if (failure === "delayed-receipt") {
+      const delayed = {...lane(attempts.length),request_id:pass().request_id};
+      state.jobs.scan = {...lane(attempts.length + 1),request_id:"next-physical-pass"};
+      run("adopt("+JSON.stringify(state.jobs)+")");
+      return reply(delayed);
+    }
     if (failure === "offline") throw new TypeError("Dropped response. Try again.");
     if (failure === "redirect") return {...reply({}), redirected:true};
     if (failure === "broken") return {ok:true, status:200, json:async () => { throw new SyntaxError(); }};
     if (failure === "missing") return reply({});
     if (failure === "unrelated") return reply(lane(71, "import"));
     if (failure === "legacy") return reply({...lane(72),kind:undefined});
+    if (failure === "missing-id") return reply({...lane(73), state:"done"});
+    if (failure === "wrong-id") return reply({...lane(74), request_id:"different", state:"done"});
+    if (typeof failure === "object") return reply({...lane(75), state:"done", request_id:pass().request_id, ...failure});
     if (failure) return reply({error:"Please scan again."}, failure);
-    return reply(state.jobs.scan = lane(attempts.length, url === "/api/calibration" ? "calibration" : "scan"));
+    return reply(state.jobs.scan = {...lane(attempts.length, url === "/api/calibration" ? "calibration" : "scan"),
+      request_id:pass().request_id});
   };
   const notice = html.match(/<dialog id="feed-dialog"[\s\S]*?<\/dialog>/)[0];
   for (const word of ["inexpensive","flat","undamaged","loose","plain","uncoated","paper","plastic","sleeves","protected",
@@ -291,6 +346,7 @@ async function verifyFeeder(html) {
     assert.ok(notice.includes(word), "Missing warning about " + word);
   state.scanner = true;
   state.jobs.scan = null;
+  state.jobs.feeder_revision = "simulated-final-pass";
   await run("refresh()");
   await run('showTab("scan", false)');
   run('showTab("scan"); chooseSource("feeder"); $("batch").value = "box03"; $("resolution").value = "300"');
@@ -439,7 +495,8 @@ async function verifyFeeder(html) {
   // A verification failure invalidates the discovery without probing again.
   for (const bad of [{ok:false}, {ok:1}, {ok:undefined}, {app:"other"}, {app:undefined},
     {library_key:"other"}, {library:"/changed"}, {library:undefined}, {scanner:false}, {scanner:"true"},
-    {scanner:undefined}, {feeder_confirmation:false}, {feeder_confirmation:1}, {feeder_confirmation:undefined}]) {
+    {scanner:undefined}, {feeder_receipts:false}, {feeder_receipts:1}, {feeder_receipts:undefined},
+    {feeder_confirmation:false}, {feeder_confirmation:1}, {feeder_confirmation:undefined}]) {
     const before = discoveryReads;
     await expectNoPass(async () => { await open(); ping = bad; await confirmFeed(); });
     assert.ok($("scan").disabled && !run("guidedScannerReady()"));
@@ -516,6 +573,12 @@ async function verifyFeeder(html) {
   const previousRevision = state.jobs.revision;
   await expectNoPass(async () => { await open(); state.jobs.revision = "changed"; await confirmFeed(); });
   state.jobs.revision = previousRevision;
+  await expectNoPass(async () => {
+    await open();
+    state.jobs.feeder_revision = "another-client-used-the-scanner";
+    await confirmFeed();
+  });
+  state.jobs.feeder_revision = "simulated-final-pass";
   await send(open, pilotPath);
   assert.ok(!("closer_ids" in pass()));
   assert.equal(pass().pilot_cards, 1);
@@ -641,9 +704,84 @@ async function verifyFeeder(html) {
   assert.ok(!run('jobMessage({kind:"scan",message:"Check USB, and press Scan feeder again."})').includes("again"));
   assert.doesNotMatch(run('jobMessage({kind:"calibration",message:"Lost connection. Try again."})'), /try again/i);
 
+  // Denied/quota-limited browser storage must fail before sending.
+  const write = page.localStorage.setItem;
+  page.localStorage.setItem = () => { throw new Error("quota exceeded"); };
+  await expectNoPass(async () => { await open(); await confirmFeed(); });
+  page.localStorage.setItem = write;
+  assert.match($("toast").textContent, /storage/);
+  const originalRevision = state.jobs.revision;
+  await expectNoPass(async () => { await open(); state.jobs.revision = "stale"; await confirmFeed(); });
+  state.jobs.revision = originalRevision;
+  whilePosting = async () => {
+    await reloadWithFeedReminder();
+    await assert.rejects(run('requestJSON("/api/scan/ff680w", {method:"POST",redirect:"error"})'), /Review the cards/);
+  };
+  await send(open, pilotPath);
+  whilePosting = null;
+  assert.equal(run("feedWatch.request_id"), pass().request_id);
+  await reloadWithFeedReminder();
+  await reloadWithFeedReminder(true);
+  const accepted = {...state.jobs.scan};
+  // A server restart can reuse the number, kind and start time.
+  state.jobs.scan = {...accepted, state:"done", request_id:"different"};
+  run("adopt(" + JSON.stringify(state.jobs) + ")");
+  assert.ok(!$("feed-recovery").hidden && $("scan").disabled && $("cal-start").disabled);
+  await expectNoPass(open);
+  for (const bad of [{library_key:"wrong"}, {library:"/wrong"}, {feeder_receipts:false}]) {
+    ping = bad;
+    await $("feed-inspect").onclick();
+    assert.ok($("feed-ack").hidden && kept["cards.pendingFeeder"]);
+  }
+  ping = {};
+  const priorFetch = page.fetch;
+  for (const scan of [false, {}, {...accepted, lane:"work"}, {...accepted, number:0}]) {
+    page.fetch = async (url, opts) => url === "/api/jobs" ? reply({...state.jobs, scan}) : priorFetch(url, opts);
+    await $("feed-inspect").onclick();
+    assert.ok($("feed-ack").hidden && kept["cards.pendingFeeder"], "Mixed or malformed evidence must never unlock");
+  }
+  page.fetch = async (url, opts) => url === "/api/state" ? reply({...state, library:"/changed"}) : priorFetch(url, opts);
+  await $("feed-inspect").onclick();
+  assert.ok($("feed-ack").hidden && kept["cards.pendingFeeder"] && run("libraryChanged"));
+  page.fetch = priorFetch;
+  await run("refresh()");
+  assert.ok(!$("feed-recovery").hidden && !run("scannersLoaded"));
+  state.jobs.scan = accepted;
+  await $("feed-inspect").onclick();
+  assert.ok($("feed-ack").hidden && $("scan").disabled, "Never clear a reminder while the feeder is running");
+  finish();
+  assert.ok(!$("feed-recovery").hidden && $("feed-ack").hidden, "A delayed job must not clear a recovery hold");
+  await $("feed-inspect").onclick();
+  $("inbox-dialog").close();
+  assert.match($("feed-result").textContent, /Found this pass/);
+  run('adopt({...state.jobs,feeder_revision:"external-pass"})');
+  $("feed-ack").onclick();
+  assert.ok(!$("feed-recovery").hidden && $("feed-ack").hidden, "Another app feeding invalidates the acknowledgement");
+  for (const feeder_revision of [undefined, "", "newer"]) {
+    page.fetch = async (url, opts) => url === "/api/jobs" ? reply({...state.jobs, feeder_revision}) : priorFetch(url, opts);
+    await $("feed-inspect").onclick();
+    assert.ok($("feed-ack").hidden && kept["cards.pendingFeeder"], "Check the same idle feeder before releasing");
+  }
+  page.fetch = priorFetch;
+  await $("feed-inspect").onclick();
+  $("inbox-dialog").close();
+  assert.match($("feed-result").textContent, /Found this pass/);
+  run('adopt({...state.jobs,revision:"newer"})');
+  $("feed-ack").onclick();
+  assert.ok(!$("feed-recovery").hidden && $("feed-ack").hidden, "Changed evidence invalidates the acknowledgement");
+  state.jobs.scan = null;
+  await $("feed-inspect").onclick();
+  $("inbox-dialog").close();
+  assert.match($("feed-result").textContent, /No matching job/);
+  acknowledgeFeed();
+  await discover();
+  $("pilot-device").value = net;
+  selectDevice(net);
+
   // Neither a 401 followed by successful sign-in, nor a missing endpoint,
   // redirect, dropped body or lost connection may repeat or switch the POST.
-  for (failure of [400,401,404,409,"redirect","offline","broken","missing","unrelated","legacy"]) {
+  for (failure of [400,401,404,409,"redirect","offline","broken","missing","unrelated","legacy","missing-id","wrong-id",
+    {ok:false}, {ok:1}, {error:"uncertain"}, {upload_id:"other"}, {automatic:true}]) {
     if (failure === 401) authReads = 1;
     const start = attempts.length;
     await send(open, pilotPath);
@@ -652,16 +790,37 @@ async function verifyFeeder(html) {
     assert.match($("feed-result").textContent, /saved pages/);
     assert.doesNotMatch($("feed-result").textContent, /try again|scan again/i);
     await expectNoPass(open);
+    if (failure === "offline") await reloadWithFeedReminder();
+    await $("feed-ack").onclick();
+    assert.ok(!$("feed-recovery").hidden, "Acknowledgement requires a fresh evidence check");
     await $("feed-inspect").onclick();
-    assert.ok($("feed-recovery").hidden && run("pilotMode"));
+    assert.ok(!$("feed-recovery").hidden && run("pilotMode"), "Inspecting must never dismiss the warning");
     if (state.home?.inbox) {
       assert.ok($("inbox-dialog").open && run('reviewFlow.page === "history"'));
       $("inbox-dialog").close();
     }
+    const count = reads.length;
+    acknowledgeFeed();
+    assert.equal(reads.length, count, "Acknowledging a reminder is local");
     assert.equal(attempts.length, start + 1);
   }
   assert.equal(authReads, 0);
+  failure = "delayed-receipt";
+  await send(open, pilotPath);
+  assert.equal(run("lanes.scan.request_id"), "next-physical-pass");
+  assert.ok(!$("feed-recovery").hidden && $("scan").disabled);
+  finish();
+  await $("feed-inspect").onclick();
+  $("inbox-dialog").close();
+  acknowledgeFeed();
   failure = "";
+  await send(open, pilotPath);
+  assert.throws(() => run('adopt({...state.jobs,ok:false,scan:{...lanes.scan,state:"done"}})'), /confirm/);
+  assert.ok(kept["cards.pendingFeeder"] && !$("feed-recovery").hidden && $("scan").disabled);
+  finish();
+  await $("feed-inspect").onclick();
+  $("inbox-dialog").close();
+  acknowledgeFeed();
   $("feed-standard").onclick();
   legacy = true;
   setup();
@@ -710,7 +869,8 @@ async function verifyFeeder(html) {
   await settled();
   assert.ok($("cal-start").disabled && !$("feed-recovery").hidden);
   await $("feed-inspect").onclick();
-  assert.ok($("feed-recovery").hidden && !authReads);
+  assert.ok(!$("feed-recovery").hidden && !authReads);
+  acknowledgeFeed();
   failure = "";
 
   // A targeted second look always requires one complete pair, including
@@ -1887,7 +2047,8 @@ async function verifyPaperGuides() {
       if (!result.firstAttempt) result.firstAttempt = feedSettings(url, options);
       else result.request = feedSettings(url, options);
       const number = result.request ? 8 : 7;
-      return {ok:true, json:async () => ({lane:"scan", kind:"scan", number, state:"running", name:"Scan", log:[]})};
+      return {ok:true, json:async () => ({lane:"scan", kind:"scan", request_id:feedRequests.at(-1).body.request_id,
+        number, state:"running", name:"Scan", log:[]})};
     };
     const setup = source => run('selected = state.cards[0].card_id; prepareRescan("' + source + '")');
     const options = () => run('[$("resolution").value, $("single").checked, $("second").checked, $("photo-second").checked]');
@@ -1898,12 +2059,17 @@ async function verifyPaperGuides() {
     await getElementById("scan").onclick();
     await confirmFeed();
     result.waiting = options();
-    state.jobs.scan = {lane:"scan", number:7, state:"failed", name:"Scan", log:[], message:"Feeder empty"};
+    state.jobs.scan = {lane:"scan", kind:"scan", number:7, request_id:feedRequests.at(-1).body.request_id,
+      state:"failed", name:"Scan", log:[], message:"Feeder empty"};
     run("adopt(" + JSON.stringify(state.jobs) + ")");
     result.afterFailure = options();
+    await getElementById("feed-inspect").onclick();
+    getElementById("inbox-dialog").close();
+    acknowledgeFeed();
     await getElementById("scan").onclick();
     await confirmFeed();
-    run('adopt({scan:{lane:"scan", number:8, state:"done", name:"Scan", log:[], card_ids:["new"]}})');
+    run("adopt(" + JSON.stringify({scan:{lane:"scan", kind:"scan", number:8, request_id:feedRequests.at(-1).body.request_id,
+      state:"done", name:"Scan", log:[], card_ids:["new"]}}) + ")");
     result.afterRecovery = options();
     result.saved = kept["cards.resolution"];
     result.afterScan = options();
@@ -2048,7 +2214,8 @@ async function verifyPaperGuides() {
       }
       if (url === "/api/scan") {
         result.scan = feedSettings(url, options);
-        return reply({lane:"scan", kind:"scan", number:1, state:"done", log:[], message:"Saved"});
+        return reply({lane:"scan", kind:"scan", number:1, request_id:feedRequests.at(-1).body.request_id,
+          state:"done", log:[], message:"Saved"});
       }
       return ordinaryFetch(url, options);
     };
@@ -2157,7 +2324,8 @@ async function verifyPaperGuides() {
       if (url === "/api/jobs") return {ok:true, json:async () => state.jobs};
       if (options.method === "POST") {
         posts.push([url, feedSettings(url, options)]);
-        return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
+        return { ok: true, json: async () => ({ kind: "calibration", request_id:feedRequests.at(-1).body.request_id,
+          number: 1, lane: "scan", state: "running",
           name: "Calibrate scanner", log: [] }) };
       }
       return { ok: true, json: async () => data };
@@ -2204,7 +2372,8 @@ async function verifyPaperGuides() {
       if (url === "/api/jobs") return {ok:true, json:async () => state.jobs};
       if (options.method === "POST") {
         posts.push([url, feedSettings(url, options)]);
-        return { ok: true, json: async () => ({ kind: "calibration", number: 1, lane: "scan", state: "running",
+        return { ok: true, json: async () => ({ kind: "calibration", request_id:feedRequests.at(-1).body.request_id,
+          number: 1, lane: "scan", state: "running",
           name: "Calibrate scanner", log: [] }) };
       }
       return { ok: true, json: async () => data };

@@ -180,8 +180,11 @@ async function requestJSON(path, opts, cache = null) {
   // submit one. Never follow a redirect or replay a pass after signing in.
   const once = opts.redirect === "error";
   const physical = opts.method === "POST" && ["/api/scan", "/api/scan/ff680w", "/api/calibration"].includes(path);
-  if (physical && (!once || !feedPosting))
-    throw new Error("Review the cards loaded for this pass first.");
+  if (physical) {
+    if (!once || !feedPosting || feedPermit?.path !== path || feedPermit.body !== opts.body)
+      throw new Error("Review the cards loaded for this pass first.");
+    feedPermit = null;
+  }
   // A pass returns an immediate job receipt. A hung response is just as
   // uncertain as a disconnected one. Aborting this read cannot stop the job.
   if (physical && window.AbortSignal?.timeout) opts.signal = AbortSignal.timeout(30000);
@@ -400,7 +403,7 @@ async function refreshAfterSave(message = "Saved") {
 
 function hasLibraryWork() {
   return selected || selectedIds.size || cardEdits.size || preparedRescan || photos.length || protectedImport("folder") ||
-    feedReview || feedPosting || feedRecovery || protectedRetries.size ||
+    feedReview || feedPosting || feedWatch || sameFeedLibrary(feedRecovery) || protectedRetries.size ||
     document.querySelector("dialog[open]") || document.activeElement?.matches("input, textarea, select");
 }
 function holdLibrary() {
@@ -415,9 +418,23 @@ async function refresh() {
   const snapshot = await api("/api/state");
   await new Promise(unlessHeld);
   if (request < appliedRequest) return;
+  if (!validEnvelope(snapshot) || (snapshot.jobs && !validEnvelope(snapshot.jobs))) {
+    cancelFeedReview(changedPass);
+    interruptFeed();
+    if (feedRecovery) feedRecovery.evidence = null;
+    renderFeedRecovery();
+    throw new Error("Could not confirm the library and scanner jobs.");
+  }
   appliedRequest = request;
   const previous = state.home?.source?.key || state.library;
   const incoming = snapshot.home?.source?.key || snapshot.library;
+  const interrupted = feedRecovery || feedWatch;
+  // Never switch an in-progress pass to a different library. A new tab may
+  // still open another library for photos and files while the feeder is held.
+  if (sameFeedLibrary(interrupted) && (interrupted.library !== incoming || interrupted.root !== snapshot.library)) {
+    holdLibrary();
+    throw new Error("Return to the original library to check the interrupted pass.");
+  }
   if (previous && previous !== incoming) {
     if (hasLibraryWork()) {
       holdLibrary();
@@ -532,7 +549,7 @@ function scannerLabel(item) {
 const driverHelp = "To use the FF-680W pilot, install the private driver on the library computer, then refresh.";
 async function loadScanners(notifyUser) {
   if (state.scanner !== true || !state.home?.source?.key || $("refreshscanners").disabled || disconnected() ||
-      document.hidden || signingIn || feedPosting || submitting || calSubmitting || busy("scan")) return;
+      document.hidden || signingIn || feedRecovery || feedPosting || submitting || calSubmitting || busy("scan")) return;
   cancelFeedReview();
   const discovery = ++scannerDiscovery, key = state.home.source.key, root = state.library;
   const stale = () => discovery !== scannerDiscovery || key !== state.home?.source?.key || root !== state.library;
@@ -547,7 +564,7 @@ async function loadScanners(notifyUser) {
     // sign-in must never replay discovery without another deliberate click.
     const capabilities = await checkCaptureSupport({}, true);
     if (stale()) return;
-    if (document.hidden || disconnected() || busy("scan") || state.scanner !== true)
+    if (document.hidden || feedRecovery || disconnected() || busy("scan") || state.scanner !== true)
       throw new Error("Scanner setup changed. Refresh the scanner list when ready.");
     const info = await requestJSON("/api/scanners", {cache:"no-store", redirect:"error"});
     if (stale()) return;
@@ -604,6 +621,7 @@ function scannerReady() {
   return !!selectedScanner();
 }
 function scannerHelp(ready, checking) {
+  if (feedRecovery) return "Check the interrupted pass and saved pages before using the feeder.";
   if (!state.scanner) return "This server doesn’t have scanner software (SANE). Choose Photos or Folder to add existing scans.";
   if (!state.home?.source?.key) return "The library couldn’t be verified. Update the server before using the feeder.";
   if (checking || scannerError) return scannerError;
@@ -631,7 +649,7 @@ function updateScanMode() {
   $("pilot-cards").hidden = $("second").checked;
   $("pilot-hint").textContent = $("second").checked ? "Second look uses one card only." :
     "Load exactly the selected count. A second look takes one card.";
-  $("refreshscanners").hidden = !state.scanner || !state.home?.source?.key;
+  $("refreshscanners").hidden = !!feedRecovery || !state.scanner || !state.home?.source?.key;
   $("refreshscanners").textContent = checking ? "Looking…" : scannersLoaded ? "Refresh" : "Find scanner";
   $("scanner-dot").hidden = !ready;
   $("source-feeder").title = ready ? "Scanner ready" : "Scanner setup";

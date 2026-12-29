@@ -23,7 +23,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import card_driver
+from card_grading import card_driver, scanner_guard
 
 ENPC_PORT = 3289
 ENPC_QUERY = b"EPSONQ\x03\x00\x00\x01\x00\x00\x00\x00"
@@ -46,6 +46,7 @@ SANE_CAP_SOFT_SELECT = 1 << 0
 SANE_CAP_SOFT_DETECT = 1 << 2
 SANE_CAP_INACTIVE = 1 << 5
 
+SANE_INFO_INEXACT = 1 << 0
 SANE_INFO_RELOAD_OPTIONS = 1 << 1
 
 SANE_ACTION_GET_VALUE = 0
@@ -257,12 +258,42 @@ def _set_option(lib: ctypes.CDLL, handle: ctypes.c_void_p,
         buf = ctypes.create_string_buffer(encoded, max(desc.size, len(encoded) + 1))
         rc = lib.sane_control_option(handle, index, SANE_ACTION_SET_VALUE, buf, ctypes.byref(info))
     else:
+        if required:
+            raise RuntimeError(f"Cannot confirm scanner option --{name}")
         return options
     if rc != SANE_STATUS_GOOD:
         raise RuntimeError(f"Failed setting --{name}={value!r}: {_strstatus(lib, rc)}")
+    if name in ("source", "mode", "resolution") and (
+            info.value & SANE_INFO_INEXACT or desc.type == SANE_TYPE_STRING and buf.value != encoded):
+        raise RuntimeError(f"The scanner changed --{name}. No feed started.")
     if info.value & SANE_INFO_RELOAD_OPTIONS:
         return _read_options(lib, handle)
     return options
+
+
+def _verify_profile(lib, handle, options, source: str, mode: str, resolution: int) -> None:
+    """Later settings can reload earlier ones. Two simplex pages would consume two cards."""
+    for name, expected in (("source", source), ("mode", mode), ("resolution", resolution)):
+        error = f"Cannot verify --{name}={expected}. No feed started."
+        if name not in options:
+            raise RuntimeError(error)
+        index, desc = options[name]
+        if desc.cap & SANE_CAP_INACTIVE or not desc.cap & SANE_CAP_SOFT_DETECT:
+            raise RuntimeError(error)
+        if isinstance(expected, str):
+            if desc.type != SANE_TYPE_STRING or not len(expected) < desc.size <= 4096:
+                raise RuntimeError(error)
+            buf = ctypes.create_string_buffer(desc.size)
+            rc = lib.sane_control_option(handle, index, SANE_ACTION_GET_VALUE, buf, None)
+            matches = buf.value == expected.encode()
+        else:
+            if desc.type not in (SANE_TYPE_INT, SANE_TYPE_FIXED) or desc.size != ctypes.sizeof(ctypes.c_int):
+                raise RuntimeError(error)
+            value = ctypes.c_int()
+            rc = lib.sane_control_option(handle, index, SANE_ACTION_GET_VALUE, ctypes.byref(value), None)
+            matches = value.value == expected * (SANE_FIXED_SCALE if desc.type == SANE_TYPE_FIXED else 1)
+        if rc != SANE_STATUS_GOOD or not matches:
+            raise RuntimeError(error)
 
 
 def _calibration_settings(lib, handle, options: dict) -> dict:
@@ -401,6 +432,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.calibration_cards != 1 and (not args.calibration or not card_driver.selected_device(device)):
         print("Stack calibration requires a selected Epson", file=sys.stderr)
         return 1
+    if (args.batch_count is not None and
+            (not (args.one_card or args.calibration) or args.batch_count != 2 * args.calibration_cards)):
+        print("The duplex page limit disagrees with the confirmed load. No feed started.", file=sys.stderr)
+        return 1
     if args.calibration and (args.source != "ADF Duplex" or args.mode != "Color"
                              or args.driver_crop or args.extra_option):
         print("Calibration needs an uncropped duplex color scan without extra options", file=sys.stderr)
@@ -483,6 +518,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     lib, handle, args.card_driver, settings, args.card_speed, card_options)
                 if args.pilot_cards:
                     diagnostics["pilot_cards"] = args.pilot_cards
+        _verify_profile(lib, handle, options, args.source, args.mode, args.resolution)
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -605,6 +641,7 @@ def main(argv: list[str] | None = None) -> int:
     inspect_p.add_argument("--device", required=True)
     scan_p = sub.add_parser("scan", allow_abbrev=False)
     scan_p.add_argument("--one-card", action="store_true", help="Stop after one duplex pair.")
+    scan_p.add_argument("--batch-count", type=int, help="Expected duplex page limit for a bounded pass.")
     scan_p.add_argument("--confirm-loose", action="store_true", required=True,
                         help="Confirm this pass contains only eligible loose paper, never plastic or valuable cards.")
     scan_p.add_argument("--device", required=True)
@@ -629,7 +666,13 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_list()
     if args.command == "inspect":
         return _cmd_inspect(args.device)
-    return _cmd_scan(args)
+    try:
+        with scanner_guard.session(inherit=True):
+            scanner_guard.claim_launch()
+            return _cmd_scan(args)
+    except scanner_guard.CaptureError as error:
+        print(str(error), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -48,6 +48,16 @@ struct CardGradingApp: App {
         #if os(macOS)
         .defaultSize(width: 1220, height: 840)
         .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button("Quit CardAtlas") {
+                    Task {
+                        guard await server.stopIfIdle(store: store) else { return }
+                        NSApplication.shared.terminate(nil)
+                    }
+                }
+                .keyboardShortcut("q", modifiers: .command)
+                .disabled(store.changingServerWouldInterruptCapture)
+            }
             CommandMenu("View") {
                 Button("Discover") { store.selectedTab = .home }
                     .keyboardShortcut("1", modifiers: .command)

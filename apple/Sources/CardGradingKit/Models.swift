@@ -177,6 +177,7 @@ public struct AppState: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        guard try captureSucceeded(decoder) else { throw APIError.decodeError("Unconfirmed library state.") }
         library = (try? c.decode(String.self, forKey: .library)) ?? ""
         cards = (try? c.decode([Card].self, forKey: .cards)) ?? []
         settings = (try? c.decode(LibrarySettings.self, forKey: .settings)) ?? .defaults
@@ -188,7 +189,7 @@ public struct AppState: Codable, Sendable, Equatable {
         defaults = (try? c.decode(ServerDefaults.self, forKey: .defaults)) ?? .defaults
         reader = try? c.decodeIfPresent(ReaderStatus.self, forKey: .reader)
         grader = try? c.decodeIfPresent(GraderStatus.self, forKey: .grader)
-        jobs = try? c.decodeIfPresent(LaneJobs.self, forKey: .jobs)
+        jobs = try c.decodeIfPresent(LaneJobs.self, forKey: .jobs)
         queue = try? c.decodeIfPresent(QueueStatus.self, forKey: .queue)
         totals = try? c.decodeIfPresent(LibraryTotals.self, forKey: .totals)
         submission = try? c.decodeIfPresent(SubmissionTotals.self, forKey: .submission)

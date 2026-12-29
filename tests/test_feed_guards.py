@@ -13,6 +13,7 @@ from card_grading.app_settings import ApiError, Job
 ENDPOINT = "epsonds:net:127.0.0.1"
 OPTIONS = dict(batch="Box", resolution=600, single_sided=False, full_area=False,
                loose_confirmed=True, request_id="confirmed-one", device=ENDPOINT)
+CALIBRATION = dict(profile="300-card", edge="A", loose_confirmed=True, request_id="confirmed-one", device=ENDPOINT)
 STOCK = capture.scan_pages
 FIND = capture.find_scanner
 
@@ -115,7 +116,7 @@ def test_server_closure_and_pending_recovery_block_scan_and_calibration(api):
         with pytest.raises(capture.CaptureError if error == "pending" else ApiError, match=error):
             api.scan(OPTIONS)
         with pytest.raises(capture.CaptureError if error == "pending" else ApiError, match=error):
-            api.calibrate(OPTIONS | {"profile": "300-card", "edge": "A"})
+            api.calibrate(CALIBRATION)
         marker.unlink(missing_ok=True)
         api.close()
 
@@ -132,7 +133,7 @@ def test_pending_adjustment_during_calibration_setup_blocks_launch(api, monkeypa
     monkeypatch.setattr(capture, "_epsonds_sane_env", recovery)
     monkeypatch.setattr(capture, "list_scanners", lambda: [dict(device=ENDPOINT, preferred=True)])
     with pytest.raises(capture.CaptureError, match="pending"):
-        api.calibrate(OPTIONS | {"profile": "300-card", "edge": "A"})
+        api.calibrate(CALIBRATION)
 
 
 def test_direct_request_is_one_use_even_if_previous_attempt_jammed(tmp_path, monkeypatch):
@@ -221,9 +222,18 @@ def test_targeted_scanimage_command_is_bounded(tmp_path, monkeypatch):
     monkeypatch.setattr(capture.subprocess, "run", run)
     assert len(STOCK(tmp_path, device=ENDPOINT, operator_confirmed=True, one_card=True)) == 2
     assert "--batch-count=2" in commands[0] and "ADF Duplex" in commands[0] and len(commands) == 1
+    assert "card_grading.sane_client" in commands[0] and "--one-card" in commands[0]
 
 
-def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch):
+@pytest.mark.parametrize("extra", [
+    [], ["--one-card"], ["--calibration"], ["--calibration", "--calibration-cards", "10"],
+])
+def test_helper_rejects_inconsistent_physical_counts(tmp_path, extra):
+    assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT, "--output-dir", str(tmp_path),
+                             "--batch-count=4", *extra]) == 1
+
+
+def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch, sane_profile):
     starts = []
 
     def start(handle):
@@ -246,11 +256,37 @@ def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch
     monkeypatch.setattr(sane_client, "_load_libsane", lambda *_: SimpleNamespace(
         sane_init=good, sane_open=good, sane_start=start, sane_get_parameters=parameters, sane_read=lines,
         sane_cancel=good, sane_close=good, sane_exit=good))
-    monkeypatch.setattr(sane_client, "_read_options", lambda *_: {})
-    monkeypatch.setattr(sane_client, "_set_option", lambda lib, handle, options, *_, **__: options)
     assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT,
                              "--output-dir", str(tmp_path), "--one-card"]) == 0
     assert len(starts) == 2 and scanner_evidence.page_count(tmp_path) == 2
+
+
+@pytest.mark.parametrize("action", [["--one-card"], ["--calibration"], ["--calibration", "--calibration-cards", "10"]])
+@pytest.mark.parametrize("changed", [{"source": b"ADF Front"}, {"mode": b"Gray"}, {"resolution": 600},
+                                     {"inexact": {"source"}}, {"inexact": {"mode"}}, {"inexact": {"resolution"}}])
+def test_profile_readback_must_agree_before_the_first_start(tmp_path, monkeypatch, sane_profile, action, changed):
+    def forbidden(*args):
+        pytest.fail("A changed profile must never touch the feeder")
+
+    def good(*args):
+        return sane_client.SANE_STATUS_GOOD
+
+    sane_profile.update(changed)
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda: SimpleNamespace(
+        sane_init=good, sane_open=good, sane_close=good, sane_exit=good, sane_start=forbidden))
+    assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT,
+                             "--output-dir", str(tmp_path), *action]) != 0
+    assert not (tmp_path / "page_0001.tif").exists()
+
+
+@pytest.mark.parametrize("change", [{"card_count": 1}, {"profile": "300-card"}, {"capture_options": {}},
+                                    {"calibration_cards": 1}, {"one_card": True}, {"source": "ADF Front"}])
+def test_standard_scan_cannot_ignore_a_bound_profile(api, change):
+    with pytest.raises(ApiError, match="No feed started"):
+        api.scan(OPTIONS | change)
+    with pytest.raises(ApiError, match="No feed started"):
+        api.calibrate(CALIBRATION | {"pilot_cards": 1})
+    assert not (api.library / ".scan_requests").exists()
 
 
 @pytest.mark.parametrize("pilot", [False, True])

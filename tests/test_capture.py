@@ -421,7 +421,10 @@ def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of 
             Result.returncode, Result.stdout, Result.stderr = 0, "".join(f"{name}\n" for name in devices), ""
             return Result()
         calls.append(command)
-        pattern = next(option for option in command if option.startswith("--batch=")).split("=", 1)[1]
+        if "card_grading.sane_client" in command:
+            pattern = str(Path(command[command.index("--output-dir") + 1]) / "page_%04d.tif")
+        else:
+            pattern = next(option for option in command if option.startswith("--batch=")).split("=", 1)[1]
         for number, page in enumerate(pages, start=1):
             page.save(pattern % number, **({"dpi": (page_dpi, page_dpi)} if page_dpi else {}))
         Result.stderr = stderr
@@ -463,6 +466,7 @@ def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp
                        device=device, calibration=True, scan_area_mm=None, resolution=600)
     capture.scan_pages(tmp_path, operator_confirmed=True, device=device)
     test, ordinary = commands
+    assert "card_grading.sane_client" in test and "--calibration" in test
     assert "--batch-count=2" in test and "ADF Duplex" in test and "600" in test
     assert "-x" not in test and "-y" not in test and "--adf-crp=yes" not in test
     assert not any(flag.startswith("--batch-count") for flag in ordinary)
@@ -486,6 +490,7 @@ def test_ten_card_calibration_is_explicit_and_capped_even_on_scanimage(tmp_path,
     capture.scan_pages(tmp_path, operator_confirmed=True, device=device, calibration=True, calibration_cards=10)
     command, = commands
     assert "--batch-count=20" in command and "ADF Duplex" in command
+    assert "card_grading.sane_client" in command and command[command.index("--calibration-cards") + 1] == "10"
 
 
 def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
@@ -1276,7 +1281,7 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     assert len(rows) == 1 and str(rows[0]["dpi"]) == "600"
 
 
-def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, monkeypatch):
+def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, monkeypatch, sane_profile):
     from types import SimpleNamespace
 
     from card_grading import sane_client
@@ -1294,8 +1299,6 @@ def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, m
     monkeypatch.setattr(sane_client, "_load_libsane", lambda *_: SimpleNamespace(
         sane_init=good, sane_open=good, sane_start=good, sane_get_parameters=parameters, sane_read=lines,
         sane_cancel=good, sane_close=good, sane_exit=good, sane_strstatus=lambda _: b""))
-    monkeypatch.setattr(sane_client, "_read_options", lambda *_: {})
-    monkeypatch.setattr(sane_client, "_set_option", lambda lib, handle, options, *_, **__: options)
     whole = Image.Image.save
 
     def save(image, path, **options):

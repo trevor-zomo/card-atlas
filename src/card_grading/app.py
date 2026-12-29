@@ -21,6 +21,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from collections import Counter
 from contextlib import suppress
 from http import HTTPStatus
@@ -183,6 +184,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self.grader_url = grader_url
         # the job of each lane: the one that is running there, or the last that did (see ``SCAN_LANE``)
         self.jobs: dict[str, Job | None] = dict.fromkeys(LANES)
+        self._feed_session = uuid.uuid4().hex
         # The cards that wait to be measured, read, priced and graded are worked through in the work lane
         # (see ``_work_through``). These say what is known of that between its goes:
         self._pipeline_lock = threading.Lock()
@@ -476,8 +478,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def jobs_view(self, revision: str | None = None) -> dict:
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""
-        jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
-        return jobs | {"revision": revision or self.library_revision()}
+        with self.lock:
+            jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
+            feeder_revision = self._feed_revision()
+        return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}
 
     def waiting(self, rows: list[dict], *, holds=None) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
@@ -569,6 +573,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "protected_cards": True,
             "protected_retries": True,
             "feeder_confirmation": True,
+            "feeder_receipts": True,
             "reviewed_rescans": True,
             "ff680w_pilot": card_driver.pilot_available(),
             "targeted_rescans": True,

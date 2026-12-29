@@ -58,12 +58,14 @@ from card_grading import (
     sane_client,
     scan_backing,
     scanner_evidence,
+    scanner_guard,
     scans,
 )
 from card_grading import catalogue as catalogue_store
 from card_grading.import_publication import ImportSession, check_upload, publishing, recover_import
 from card_grading.loads import load_key
 from card_grading.scanner_evidence import CaptureError
+from card_grading.scanner_guard import session as scanner_session
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 _REAL_SUBPROCESS_POPEN = subprocess.Popen
@@ -767,6 +769,16 @@ def scanner_installed() -> bool:
 
 
 def list_scanners(timeout: float = SCANNER_LIST_TIMEOUT, wifi_ips: list[str] | None = None) -> list[dict]:
+    """Do not probe hardware during a pass started by a different process."""
+    try:
+        with scanner_session():
+            return _discover_scanners(timeout, wifi_ips)
+    except CaptureError:
+        with _SCAN_STATE_LOCK:
+            return [dict(item) for item in _CACHED_SCANNERS]
+
+
+def _discover_scanners(timeout: float, wifi_ips: list[str] | None) -> list[dict]:
     """List available SANE scanners as dicts ``{device, label, preferred}``, preferred first."""
     use_real_subproc = subprocess.run is _REAL_SUBPROCESS_RUN
     if use_real_subproc:
@@ -824,6 +836,7 @@ def find_scanner(preferred_only: bool = True) -> str | None:
     return next(iter(choices), None)
 
 
+@scanner_session()
 def inspect_scanner(device: str) -> dict:
     """Run an isolated query against an explicitly selected Epson. Never fall back to a scan."""
     if not card_driver.selected_device(device) or not card_driver.PLUGIN.is_file():
@@ -900,6 +913,7 @@ def check_recovery(library: Path) -> None:
             recover_import(library)
 
 
+@scanner_session()
 def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
                duplex: bool = True, driver_crop: bool = False, extra_options: tuple[str, ...] = (),
                scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM,
@@ -909,7 +923,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                calibration_cards: int = 1, pilot_cards: int = 0, operator_confirmed: bool | None = None,
                card_mode: str | None = None, card_speed: str = "default",
                card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS, one_card: bool = False,
-               before_start: Callable[[], None] | None = None) -> list[Path]:
+               before_start: Callable[[], None] | None = None, spool_fd: int | None = None) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
@@ -956,8 +970,10 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     if not device or not device.strip():
         raise CaptureError("The card scanner was not found. Select the intended device or use --from_folder.")
     check_stop()
-    use_direct_libsane = (
-        bool(device and device.startswith("epsonds:" if calibration else "epsonds:net:"))
+    # A page count alone cannot cap how many physical cards leave the tray.
+    # Bound both USB and Wi-Fi passes to the helper that verifies the source.
+    use_direct_libsane = calibration or one_card or (
+        bool(device and device.startswith("epsonds:net:"))
         and subprocess.run is _REAL_SUBPROCESS_RUN
         and subprocess.Popen is _REAL_SUBPROCESS_POPEN
         and sane_client.find_libsane() is not None
@@ -977,6 +993,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command.append("--driver-crop")
         if one_card:
             command.append("--one-card")
+        if calibration or one_card:
+            command.append(f"--batch-count={2 * (pilot_cards or calibration_cards)}")
         if calibration:
             command.append("--calibration")
             if pilot_cards:
@@ -998,8 +1016,6 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         command = ["scanimage", "--source", "ADF Duplex" if duplex else "ADF Front", "--mode", "Color",
                    "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
         command[1:1] = ["--device-name", device]
-        if calibration or one_card:
-            command.append(f"--batch-count={2 * calibration_cards}")
         if scan_area_mm:
             command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
         if driver_crop:
@@ -1019,11 +1035,19 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             raise CaptureError("The scanner is busy. Check the active job before confirming another load.")
         _ACTIVE_SCAN_COUNT += 1
     try:
-        with env_ctx as run_env:
-            env_kwargs = {"env": run_env} if run_env is not None else {}
+        with scanner_session() as fd, env_ctx as run_env:
+            # If the app exits abruptly, the writer must keep both the scanner
+            # and its unfinished pages locked until the writer itself exits.
+            env_kwargs = {"pass_fds": (fd,) if spool_fd is None else (fd, spool_fd)}
+            if card_mode or use_direct_libsane:
+                env_kwargs["env"] = dict(os.environ if run_env is None else run_env) | {scanner_guard.FD_ENV: str(fd)}
+            elif run_env is not None:
+                env_kwargs["env"] = run_env
             check_stop()
             if before_start:
                 before_start()
+            check_stop()
+            scanner_guard.claim_launch()
             check_stop()
             if on_process is None and stop_event is None and on_pages is None:
                 result = subprocess.run(command, capture_output=True, text=True, check=False, **env_kwargs)
@@ -1032,9 +1056,9 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                 proc = subprocess.Popen(
                     command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **env_kwargs
                 )
-                if on_process is not None:
-                    on_process(proc)
                 try:
+                    if on_process is not None:
+                        on_process(proc)
                     seen, looked = 0, 0.0
                     while proc.poll() is None:
                         if on_pages is not None and time.monotonic() - looked >= 0.5:
@@ -1044,16 +1068,22 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                                 seen = pages_now
                                 on_pages(seen)
                         if stop_event is not None and stop_event.is_set():
-                            proc.terminate()
-                            try:
-                                proc.wait(timeout=3)
-                            except subprocess.TimeoutExpired:
-                                proc.kill()
-                                proc.wait(timeout=3)
                             raise CaptureError("Scan was stopped")
                         time.sleep(0.1)
                     _, stderr = proc.communicate()
                     returncode = proc.returncode
+                except BaseException:
+                    # A progress callback can fail while this process is still
+                    # writing. Do not inventory, retire or retry a live spool.
+                    if proc.poll() is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait()
+                    raise
                 finally:
                     if on_process is not None:
                         on_process(None)
@@ -1496,14 +1526,16 @@ def discard_saved_scan(library: Path, folder: Path) -> None:
 
 @contextlib.contextmanager
 def _running_scan(folder: Path):
-    """Mark the folder of a scan as in use for as long as this program scans into it."""
+    """Give the scanner worker the same open file description as the parent."""
     marker = folder / RUNNING_SCAN_FILE
-    with open(marker, "w") as held:
-        if fcntl is not None:
-            fcntl.flock(held, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
+    held = marker.open("x")
+    try:
+        with held:
+            if fcntl is not None:
+                fcntl.flock(held, fcntl.LOCK_EX)
+            yield held.fileno()
+    finally:
+        if is_saved_scan(folder):
             marker.unlink(missing_ok=True)
 
 
@@ -1515,10 +1547,10 @@ def is_saved_scan(folder: Path) -> bool:
         with open(folder / RUNNING_SCAN_FILE) as marker:
             if fcntl is not None:
                 fcntl.flock(marker, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
+    except FileNotFoundError:
+        return True
+    except OSError:   # active writer or unreadable lease
         return False
-    except OSError:   # no scan is at work here
-        pass
     return True
 
 
@@ -2293,6 +2325,7 @@ def retire_saved_scan(library: Path, folder: Path) -> None:
             _save_failed_meta(library, meta["spool"], None)
 
 
+@scanner_session()
 def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
                       single_sided: bool = False, driver_crop: bool = False,
                       extra_options: tuple[str, ...] = (),
@@ -2349,7 +2382,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     if request_id:
         meta["request_id"] = request_id
     pages = rows = None
-    with _running_scan(folder):
+    with _running_scan(folder) as spool_fd:
         try:
             if stop_event is not None and stop_event.is_set():
                 raise CaptureError("Stopped before starting the feeder.")
@@ -2368,7 +2401,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
                                on_process=on_process, stop_event=stop_event,
                                pilot_cards=pilot_cards, operator_confirmed=operator_confirmed,
-                               before_start=before_feed, one_card=targeted and not pilot_cards,
+                               before_start=before_feed, one_card=targeted and not pilot_cards, spool_fd=spool_fd,
                                **({"on_pages": on_pages} if on_pages is not None else {}))
             scanner_evidence.record_transfer(library, folder, meta, pages)
             transfer = scanner_evidence.archive(folder, library, meta, load_id)

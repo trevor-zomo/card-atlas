@@ -169,9 +169,12 @@ struct MenuBarView: View {
                     .controlSize(.small)
                 Spacer()
                 Button("Quit") {
-                    server.stop()
-                    NSApplication.shared.terminate(nil)
+                    Task {
+                        guard await server.stopIfIdle(store: store) else { return }
+                        NSApplication.shared.terminate(nil)
+                    }
                 }
+                .disabled(store.changingServerWouldInterruptCapture)
                 .buttonStyle(.tonal)
                 .controlSize(.small)
             }

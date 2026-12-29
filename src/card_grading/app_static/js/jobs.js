@@ -42,7 +42,8 @@ function laneRow(lane) {
   const failed = show && job.state === "failed", warned = show && job.state === "done" && !!job.problem;
   const tone = failed ? "failed" : warned || (!show && note.tone) ? "warned" : running ? "running" : "quiet";
   const pipeline = show && job.kind === "pipeline";
-  const kicker = lane === "scan" ? ({upload: "Photo upload", import: "Folder import"}[job.kind] || "Scanner")
+  const other = feedRecovery && !isFeedReceipt(job, feedRecovery);
+  const kicker = lane === "scan" ? (other ? "Other job" : {upload:"Photo upload", import:"Folder import"}[job.kind] || "Scanner")
     : !show || pipeline ? "Label & score" : job.name;
   const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
@@ -83,7 +84,7 @@ function laneRow(lane) {
       body.append(h("div", { className: "lane-bar" + (progress ? "" : " unknown") },
         h("i", { style: progress ? `width:${Math.min(100, 100 * progress[0] / Math.max(1, progress[1]))}%` : "" })));
       if (job.cancellable && !job.quality_review) actions.append(h("button", { className: "small", type: "button",
-        onclick: () => run("/api/cancel", { lane }) }, "Stop"));
+        onclick: () => run("/api/cancel", {lane, number:job.number, request_id:job.request_id}) }, "Stop"));
     } else {
       actions.append(h("button", { className: "small ghost close", type: "button", title: "Dismiss", ariaLabel: "Dismiss",
         onclick: () => { dismissedJobs[lane] = job.number; renderActivity(true); } }, "\u00d7"));
@@ -108,7 +109,7 @@ function laneRow(lane) {
 
 // The strip is only drawn anew when what it shows has changed: an open log stays open, a selection stays
 function renderActivity(force) {
-  const shown = JSON.stringify([lanes, queue, dismissedJobs, pollErrors >= 3]);
+  const shown = JSON.stringify([lanes, queue, dismissedJobs, pollErrors >= 3, feedRecovery?.request_id]);
   if (!force && shown === activityShown) return;
   // (a running job moves on every second, also while its Stop is being pressed)
   if (!force && held) return unlessHeld(renderActivity);
@@ -140,15 +141,25 @@ function gate() {
 // Take in what the server says of its jobs and of the cards that wait. Returns whether the cards have to
 // be fetched anew: a job has ended or begun, or another number of cards waits
 function adopt(jobs) {
-  const mark = () => JSON.stringify([lanes.scan && [lanes.scan.number, lanes.scan.state],
+  if (!validEnvelope(jobs)) {
+    cancelFeedReview(changedPass);
+    interruptFeed();
+    if (feedRecovery) feedRecovery.evidence = null;
+    renderFeedRecovery();
+    throw new Error("Could not confirm the scanner job.");
+  }
+  const mark = () => JSON.stringify([scanStamp(lanes.scan),
     lanes.work && [lanes.work.number, lanes.work.state], queue && queue.waiting]);
   const before = mark();
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
   // Never cover Stop with a stale approval if another client started a pass.
   if (feedReview && (JSON.stringify(scanStamp(lanes.scan)) !== JSON.stringify(feedReview.pass.last) ||
-      (feedReview.pass.revision && jobs.revision && jobs.revision !== feedReview.pass.revision)))
+      jobs.revision !== feedReview.pass.revision || jobs.feeder_revision !== feedReview.pass.feederRevision))
     cancelFeedReview(changedPass);
   queue = jobs.queue || queue;
+  observeFeed(lanes.scan);
+  if (feedRecovery?.evidence && (jobs.revision !== state.jobs?.revision ||
+      jobs.feeder_revision !== state.jobs?.feeder_revision)) feedRecovery.evidence = null;
   finishPhotos(lanes.scan);
   finishPreparedScan(lanes.scan);
   reviewProgress(lanes.work);
@@ -158,10 +169,12 @@ function adopt(jobs) {
   gate();
   // Compare against the snapshot that was actually displayed. A failed read must
   // never acknowledge another device's edit just because a poll saw its revision.
-  const changed = jobs.revision && jobs.revision !== state.jobs?.revision;
+  const changed = jobs.revision && (jobs.revision !== state.jobs?.revision ||
+    jobs.feeder_revision !== state.jobs?.feeder_revision);
   return mark() !== before || (changed && !busy("scan") && !busy("work"));
 }
 function renderConnection() {
+  if (disconnected() && feedWatch && !feedPosting) interruptFeed();
   if (disconnected() && (scannersLoaded || $("refreshscanners").disabled)) {
     cancelFeedReview();
     resetScanners();

@@ -197,6 +197,23 @@ struct LanesTests {
         #expect(pings.value == 2)
         #expect(manager.logLines.filter { $0.contains("Started ") }.count == 1)
         store.pollTask?.cancel()
+
+        // The last poll can say idle while the Mac submits or while a second
+        // app uses the same engine. A configuration edit must not move this check.
+        store.jobs = LaneJobs()
+        store.isSubmittingFeeder = true
+        #expect(await manager.stopIfIdle(store: store) == false)
+        store.isSubmittingFeeder = false
+        #expect(manager.ownsServer)
+        manager.port += 1
+        for reply in [#"{"scan":\#(paused)}"#, "{}", #"{"scan":null,"ok":false}"#] {
+            LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (200, reply) : (404, "{}") }
+            #expect(await manager.stopIfIdle(store: store) == false)
+            #expect(manager.ownsServer)
+        }
+        LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (200, #"{"scan":null}"#) : (404, "{}") }
+        #expect(await manager.stopIfIdle(store: store))
+        #expect(!manager.ownsServer)
     }
 
     @Test("A local server that is slow to start is waited for, and one from outside the app is not said to be restarted")
@@ -561,7 +578,7 @@ struct LanesTests {
 
     @MainActor
     private func prepareFeeder(_ store: AppStore) async throws {
-        let reviewed = #"{"scan":null,"work":null,"revision":"review-v1"}"#
+        let reviewed = #"{"scan":null,"work":null,"revision":"review-v1","feeder_revision":"guard-A"}"#
         store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: reviewed, queue: nil).utf8))
         store.state.cards[0].closerLook = "Check the top corners"
         store.connectionStatus = .online
@@ -863,6 +880,206 @@ struct LanesTests {
         }
     }
 
+    @Test("A contradictory status cannot settle a physical pass between polls")
+    func contradictoryJobs() throws {
+        let result = scanResult("confirmed")
+        let idle = #"{"scan":\#(result),"work":null}"#
+        let failed = #"{"ok":false,"scan":\#(result),"work":null}"#
+        let decoder = JSONDecoder()
+        #expect(try decoder.decode(JobsSnapshot.self, from: Data(idle.utf8)).jobs.scan?.isDone == true)
+        #expect(throws: Error.self) { try decoder.decode(JobsSnapshot.self, from: Data(failed.utf8)) }
+        #expect(throws: Error.self) {
+            try decoder.decode(AppState.self, from: Data(state(jobs: failed, queue: nil).utf8))
+        }
+        for key in [#""ok":false"#, #""error":"failed""#, #""upload_id":"different""#] {
+            let bad = result.replacingOccurrences(of: "{", with: "{\(key),")
+            #expect(throws: Error.self) { try decoder.decode(JobStatus.self, from: Data(bad.utf8)) }
+        }
+    }
+
+    private var receiptPing: String {
+        guardedPing.replacingOccurrences(of: "{", with: #"{"feeder_receipts":true,"library_key":"key-A","#)
+    }
+
+    private func scanResult(_ id: String?, state: String = "done", number: Int = 1) -> String {
+        let result = job(number, "Scan into box03", lane: "scan", kind: "scan", state: state, step: "scan")
+        guard let id else { return result }
+        return result.replacingOccurrences(of: "{", with: #"{"request_id":"\#(id)","#)
+    }
+
+    @MainActor
+    private func startTrackedRescan(_ store: AppStore, legacy: Bool = false) async throws -> String {
+        try await prepareFeeder(store)
+        let handler = try #require(LaneServer.handler)
+        let server = legacy ? guardedPing : receiptPing
+        LaneServer.handler = { method, path, body in
+            switch path {
+            case "/api/ping": return (200, server)
+            case "/api/scan": return (200, scanResult(legacy ? nil : body["request_id"] as? String, state: "running"))
+            case "/api/state": return (200, state(jobs: #"{"scan":null,"work":null,"revision":"review-v1"}"#, queue: nil))
+            default: return handler(method, path, body)
+            }
+        }
+        await store.loadScanners(notify: false)
+        store.prepareRescan(for: try #require(store.state.cards.first))
+        let pass = try #require(store.reviewFeeder())
+        await store.startScan(confirmed: pass)
+        store.pollTask?.cancel()
+        #expect(store.isScanLaneBusy && !store.needsFeederCheck && store.preparedTarget != nil)
+        #expect(LaneServer.requests(to: "/api/scan").first?["feeder_revision"] as? String == "guard-A")
+        return try #require(LaneServer.requests(to: "/api/scan").first?["request_id"] as? String)
+    }
+
+    @Test("An accepted running pass remains unresolved after relaunch or switching servers")
+    @MainActor func feederRunningRecovery() async throws {
+        for relaunch in [true, false] {
+            try await withStore { store in
+                _ = try await startTrackedRescan(store)
+                let endpoint = store.serverURLString
+                let returned: AppStore
+                if relaunch {
+                    returned = AppStore(defaultServerURL: endpoint, cache: store.cache, guideStore: store.guideStore,
+                                        uploadQueue: store.uploadQueue, userDefaults: store.defaults, session: LaneServer.session())
+                    await returned.bootstrap()
+                } else {
+                    _ = await store.connect(to: "http://other.invalid:8765")
+                    #expect(!store.needsFeederCheck && store.canFindScanners)
+                    _ = await store.connect(to: endpoint)
+                    returned = store
+                }
+                defer { returned.pollTask?.cancel() }
+                #expect(returned.needsFeederCheck && !returned.canFindScanners && !returned.canScan)
+                await returned.checkFeederStatus()
+                #expect(returned.feederCheckComplete && returned.needsFeederCheck)
+                returned.acknowledgeFeederCheck()
+                #expect(returned.canFindScanners && !returned.needsFeederCheck)
+                #expect(LaneServer.requests(to: "/api/scan").count == 1)
+            }
+        }
+    }
+
+    @Test("A reused job number cannot acknowledge a different pass or consume its prepared copy")
+    @MainActor func feederCompletionIdentity() async throws {
+        let earlier = scanResult(nil)
+        let reborn = earlier.replacingOccurrences(of: "10:00:00", with: "10:01:00")
+        let imported = job(1, "Import into box04", lane: "scan", kind: "import", state: "done")
+        for legacy in [false, true] {
+            var results: [String?] = [nil, "null", imported, reborn, scanResult("another-confirmation")]
+            if !legacy { results.append(earlier) }
+            for replacement in results {
+                try await withStore { store in
+                    let id = try await startTrackedRescan(store, legacy: legacy)
+                    let result = replacement ?? scanResult(legacy ? nil : id)
+                    let jobs = #"{"scan":\#(result),"work":null,"revision":"review-v1"}"#
+                    let snapshot = state(jobs: jobs, queue: nil)
+                    store.takeLanes(of: try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8)))
+                    let confirmed = replacement == nil
+                    #expect(store.needsFeederCheck == !confirmed)
+                    #expect(store.canScan == confirmed)
+                    #expect((store.preparedTarget == nil) == confirmed)
+                    let reopened = AppStore(defaultServerURL: store.serverURLString, cache: store.cache,
+                                            guideStore: store.guideStore, uploadQueue: store.uploadQueue,
+                                            userDefaults: store.defaults, session: LaneServer.session())
+                    reopened.state = store.state
+                    #expect(reopened.needsFeederCheck == !confirmed)
+                }
+            }
+        }
+    }
+
+    @Test("Receipts bind the POST to its request, including when a status poll wins the race")
+    @MainActor func feederReceiptEcho() async throws {
+        for reply in ["missing", "malformed", "failed", "wrong", "wrong poll", "match"] {
+            try await withStore { store in
+                try await prepareFeeder(store)
+                let handler = try #require(LaneServer.handler)
+                LaneServer.handler = { method, path, body in
+                    path == "/api/ping" ? (200, receiptPing) : handler(method, path, body)
+                }
+                store.feederProfile = .ff680w
+                store.pilotDevice = "epsonds:net:pretend"
+                let route = "/api/scan/ff680w"
+                let pass = try #require(store.reviewFeeder())
+                var post = LaneServer.delayNext(route).makeAsyncIterator()
+                let task = Task { await store.startScan(confirmed: pass) }
+                let finish = try #require(await post.next())
+                let id = try #require(LaneServer.requests(to: route).first?["request_id"] as? String)
+                let accepted = scanResult(id, state: "running")
+                switch reply {
+                case "missing": finish(200, scanResult(nil))
+                case "malformed": finish(200, accepted.replacingOccurrences(of: "\"\(id)\"", with: "null"))
+                case "failed": finish(200, scanResult(id).replacingOccurrences(of: "{", with: #"{"ok":false,"#))
+                case "wrong": finish(200, scanResult("different"))
+                default:
+                    let done = scanResult(reply == "match" ? id : "different")
+                    let snapshot = state(jobs: #"{"scan":\#(done),"work":null}"#, queue: nil)
+                    store.takeLanes(of: try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8)))
+                    finish(200, accepted)
+                }
+                await task.value
+                #expect(store.needsFeederCheck == (reply != "match"))
+                #expect(store.canScan == (reply == "match"))
+                #expect(store.jobs.scan?.isRunning != true)
+                #expect(LaneServer.requests(to: route).count == 1 && LaneServer.requests(to: "/api/scan").isEmpty)
+                #expect(LaneServer.destinations(for: "/api/jobs") == ["key-A"])
+            }
+        }
+    }
+
+    @Test("A fresh lane check rejects intervening jobs, changed revisions and capability downgrades before posting")
+    @MainActor func feederFreshLane() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let handler = try #require(LaneServer.handler)
+            let server = receiptPing
+            LaneServer.handler = { method, path, body in
+                path == "/api/ping" ? (200, server) : handler(method, path, body)
+            }
+            await store.loadScanners(notify: false)
+            let changed = #"{"scan":\#(scanResult("another-confirmation")),"revision":"review-v1"}"#
+            let idle = #"{"scan":null,"revision":"review-v1","feeder_revision":"guard-A"}"#
+            let moved = #"{"scan":null,"revision":"review-v1","feeder_revision":"guard-B"}"#
+            let old = server.replacingOccurrences(of: #""feeder_receipts":true,"#, with: "")
+            let bad = server.replacingOccurrences(of: #""feeder_receipts":true"#, with: #""feeder_receipts":1"#)
+            let revised = #"{"scan":null,"revision":"new"}"#
+            let failed = #"{"ok":false,"scan":null}"#
+            for (ping, jobs, second) in [(server, changed, false), (server, "{}", false), (server, revised, true),
+                                         (old, idle, false), (bad, idle, false), (server, failed, false),
+                                         (server, moved, false)] {
+                LaneServer.handler = { method, path, body in
+                    if path == "/api/ping" { return (200, ping) }
+                    if path == "/api/jobs" { return (200, jobs) }
+                    return handler(method, path, body)
+                }
+                store.scanSecondLook = second
+                let review = try #require(store.reviewFeeder())
+                await store.startScan(confirmed: review)
+                #expect(!store.needsFeederCheck && LaneServer.requests(to: "/api/scan").isEmpty)
+            }
+            #expect(LaneServer.requests(to: "/api/jobs").count == 5)
+        }
+    }
+
+    @Test("Protected uploads and folders reject failed pings even when a capability flag is set")
+    @MainActor func protectedCapturePreflight() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let api = try #require(store.client)
+            let destination = try #require(store.captureDestination)
+            for (field, value) in [(#""ok":true"#, #""ok":false"#), (#""ok":true"#, #""ok":"true""#),
+                                   (#""ok":true"#, #""error":"failed""#), (#""app":"card-grading""#, #""app":"other""#),
+                                   (#""protected_cards":true"#, #""protected_cards":1"#)] {
+                let ping = guardedPing.replacingOccurrences(of: field, with: value)
+                LaneServer.handler = { _, path, _ in path == "/api/ping" ? (200, ping) : (200, "{}") }
+                _ = try? await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))],
+                    protectedCards: true, uploadId: "protected", destination: destination)
+                _ = try? await api.startImportFolder(batch: "box03", folder: "/server/scans", singleSided: true,
+                    secondLook: false, protectedCards: true, destination: destination)
+                #expect(LaneServer.requests(to: "/api/upload").isEmpty && LaneServer.requests(to: "/api/import").isEmpty)
+            }
+        }
+    }
+
     @Test("A delayed acknowledgement cannot overwrite a newer job or revive a completed scan")
     @MainActor func feederLateReceipt() async throws {
         try await withStore { store in
@@ -1068,7 +1285,7 @@ struct LanesTests {
                     switch path {
                     case "/api/ping": return (200, guardedPing)
                     case "/api/scan", "/api/scan/ff680w": return reply
-                    case "/api/jobs": return (200, #"{"scan":null,"work":null}"#)
+                    case "/api/jobs": return (200, #"{"scan":null,"work":null,"revision":"review-v1","feeder_revision":"guard-A"}"#)
                     case "/api/failed_scans": return (200, "[]")
                     default: return (404, "{}")
                     }
@@ -1151,6 +1368,11 @@ struct LanesTests {
             await reopened.checkFeederStatus()
             #expect(reopened.jobs.scan?.isFailed == true && reopened.state.failedScans.first?.name == "held-pages")
             #expect(reopened.feederCheckComplete && !reopened.canScan && !reopened.canFindScanners)
+            reopened.jobs.feederRevision = "another-app"
+            reopened.acknowledgeFeederCheck()
+            #expect(reopened.needsFeederCheck && !reopened.feederCheckComplete)
+            await reopened.checkFeederStatus()
+            #expect(reopened.feederCheckComplete)
             reopened.state.failedScans = []
             reopened.acknowledgeFeederCheck()
             #expect(reopened.needsFeederCheck && !reopened.feederCheckComplete)
@@ -2317,6 +2539,10 @@ struct LanesTests {
         #expect(LaneServer.requests(to: "/api/cancel").last?["lane"] as? String == "work")
         _ = try await client.cancelJob(lane: .scan)
         #expect(LaneServer.requests(to: "/api/cancel").last?["lane"] as? String == "scan")
+        let displayed = try JSONDecoder().decode(JobStatus.self, from: Data(scanResult("my-pass", number: 27).utf8))
+        _ = try await client.cancelJob(lane: .scan, displayed: displayed)
+        #expect(LaneServer.requests(to: "/api/cancel").last?["request_id"] as? String == "my-pass")
+        #expect(LaneServer.requests(to: "/api/cancel").last?["number"] as? Int == 27)
 
         let grader = try await client.fetchGrader(refresh: true)
         #expect(grader.reachable == false && grader.detail == "timed out" && grader.bestValMae == nil)
