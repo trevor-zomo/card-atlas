@@ -141,13 +141,6 @@
           </button>
         </div>
 
-        <label class="check" id="protected-choice">
-          <input type="checkbox" id="protected-input">
-          <span>All cards are in sleeves or holders
-            <small>Keep the full images for reference. Identify cards and check prices with automatic grading paused.</small>
-          </span>
-        </label>
-        <p id="protection-conflict" role="alert" hidden>Protected images can’t be used for a second look. Cancel the rescan or turn off Second look to import these images separately.</p>
         <div id="from-photos">
           <div id="photo-rescan" hidden>
             <label class="check"><input type="checkbox" id="photo-second">
@@ -185,10 +178,6 @@
             </div>
             <div id="photo-list"></div>
             <div id="photo-checks" role="status" hidden></div>
-            <div class="photo-actions">
-              <button type="button" id="more-photos">Add more photos</button>
-              <button class="primary big" type="button" id="upload">Add to library</button>
-            </div>
           </div>
         </div>
 
@@ -249,6 +238,23 @@
           <input type="text" id="folder" placeholder="~/Pictures/FastFoto" aria-describedby="folder-help" autocomplete="off" spellcheck="false">
           <button type="button" id="clear-folder" class="small" hidden>Clear folder selection</button>
           <p id="folder-help">Use Photos for files on this device. For a folder, pair scans as card.jpg and card_b.jpg or alternate fronts and backs in filename order.</p>
+        </div>
+        <fieldset id="protected-choice" hidden>
+          <legend>What’s in these images?</legend>
+          <label class="check">
+            <input type="radio" name="image-cover" id="loose-input" autocomplete="off">
+            <span>Loose paper only<small>Every card is out of its sleeve or holder.</small></span>
+          </label>
+          <label class="check">
+            <input type="radio" name="image-cover" id="protected-input" autocomplete="off">
+            <span>Protected or unsure<small>Keep the originals for identification and prices. Grading stays paused.</small></span>
+          </label>
+          <small>Import loose and protected cards separately. Keep all covers out of the feeder.</small>
+        </fieldset>
+        <p id="protection-conflict" role="alert" hidden>Protected images can’t be used for a second look. Cancel the rescan or turn off Second look to import these images separately.</p>
+        <div class="photo-actions" id="photo-actions" hidden>
+          <button type="button" id="more-photos">Add more photos</button>
+          <button class="primary big" type="button" id="upload">Add to library</button>
         </div>
         <div id="scan-flags" hidden>
           <label class="check" id="single-choice"><input type="checkbox" id="single"> Fronts only</label>

@@ -71,12 +71,18 @@ dialog.showModal = () => { dialog.open = true; };
 dialog.close = () => { dialog.open = false; };
 getElementById("pilot-cards").value = "1";
 // Exercise the real checkbox and source handlers when simulating the feeder.
-if (testFeeder) for (const id of ["protected-input", "second", "photo-second", "flip", "batch", "device"]) {
+if (testFeeder) for (const id of ["protected-input", "folder", "second", "photo-second", "flip", "batch", "device"]) {
   const control = getElementById(id), events = {};
   control.addEventListener = (type, fn) => (events[type] ??= []).push(fn);
   control.fire = type => { for (const fn of events[type] || []) fn({target:control}); };
 }
 const VIEWS = ["home", "scan", "cards", "sets", "tools"];
+function chooseLoosePaper() {
+  const loose = getElementById("loose-input");
+  getElementById("protected-input").checked = false;
+  loose.checked = true;
+  loose.onchange();
+}
 // (as index.html has them: every view starts hidden)
 const views = VIEWS.map(name => Object.assign(getElementById("view-" + name), { hidden: true }));
 const tabs = VIEWS.map(name => element("", { tagName: "BUTTON", dataset: { tab: name } }));
@@ -975,6 +981,42 @@ async function verifyFeeder(html) {
   assert.match($("add-error").textContent, /both sides/);
   run("setPhotos([])");
 
+  // A new selection needs an affirmative choice. Unchecking a holder, picking
+  // another file or editing the path cannot silently confirm bare paper.
+  run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"front"}])');
+  await $("upload").onclick();
+  assert.ok(!imports.length);
+  assert.match($("add-error").textContent, /loose paper/i);
+  change("protected-input", true);
+  change("protected-input", false);
+  await $("upload").onclick();
+  assert.ok(!imports.length && !$("loose-input").checked);
+  chooseLoosePaper();
+  const checkPaper = run('guardImport("photos", $("batch").value.trim(), $("photo-second").checked, false)');
+  run('addFronts([{type:"image/jpeg", size:100, name:"another"}])');
+  assert.ok(!$("loose-input").checked);
+  assert.throws(checkPaper, /loose paper|selection changed/i);
+  await $("upload").onclick();
+  assert.ok(!imports.length);
+  run('setPhotos([]); chooseSource("folder")');
+  $("folder").value = "/first";
+  $("folder").fire("input");
+  chooseLoosePaper();
+  const checkFolder = run('guardImport("folder", $("batch").value.trim(), $("second").checked, false)');
+  $("folder").value = "/another";
+  $("folder").fire("input");
+  assert.ok(!$("loose-input").checked);
+  assert.throws(checkFolder, /loose paper|selection changed/i);
+  await $("import").onclick();
+  assert.ok(!imports.length);
+  assert.match($("add-error").textContent, /loose paper/i);
+  chooseLoosePaper();
+  run('const previousPaperRoot = state.library; state.library = "/another-library"; gateIntake()');
+  assert.ok(!$("loose-input").checked);
+  run('state.library = previousPaperRoot; gateIntake()');
+  await $("import").onclick();
+  assert.ok(!imports.length && !$("loose-input").checked);
+
   // Independently retain each protection declaration through changes, lost
   // replies, failed jobs, protected second-look conflicts and source switches.
   run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"front"}])');
@@ -1767,6 +1809,54 @@ async function verifyPaperGuides() {
   await run('showRepair("copy-A")');
   assert.doesNotMatch(words($("repair-body")), /supported|Original front|Original back/);
   assert.match(words($("repair-body")), /Replace front/);
+  const originalUrl = page.URL, originalReader = page.FileReader;
+  const released = [], previews = [];
+  let resolvePhoto;
+  page.URL = {createObjectURL:file => "blob:" + file.name, revokeObjectURL:src => released.push(src)};
+  page.FileReader = class {
+    readAsDataURL(file) { resolvePhoto = () => { this.result = file.name; this.onload(); }; }
+  };
+  const reviewPhoto = run("reviewReplacement"), body = $("repair-body");
+  const button = title => find(body, "BUTTON").find(n => words(n) === title);
+  const pick = (protection, name) => reviewPhoto({...entry, protected:true},
+    {card_id:"copy-B", protected:protection}, "back", {name, size:100}, data => previews.push(data));
+  for (const mark of [false, undefined, "true"]) {
+    pick(mark, "unknown");
+    assert.ok(button("Preview loose paper") && !button("Preview with grading paused"));
+    await button("Protected or unsure").onclick();
+    assert.match(words(body), /copy-B.*Mark as protected/);
+    assert.equal(resolvePhoto, undefined);
+  }
+  assert.deepEqual(released, ["blob:unknown", "blob:unknown", "blob:unknown"]);
+  pick(false, "previous");
+  const prior = button("Preview loose paper").onclick();
+  pick(true, "protected");
+  resolvePhoto();
+  await prior;
+  assert.equal(previews.length, 0, "An earlier file finished loading after a new choice");
+  assert.ok(!button("Preview loose paper") && !button("Protected or unsure"));
+  const ready = button("Preview with grading paused").onclick();
+  resolvePhoto();
+  await ready;
+  assert.deepEqual(previews, ["protected"]);
+  pick(false, "other-library");
+  const pending = button("Preview loose paper").onclick();
+  const home = run("state.library");
+  run('state.library = "other"');
+  resolvePhoto();
+  await pending;
+  page.priorLibrary = home;
+  run("state.library = priorLibrary");
+  assert.deepEqual(previews, ["protected"]);
+  pick(false, "paper");
+  const bare = button("Preview loose paper").onclick();
+  resolvePhoto();
+  await bare;
+  assert.deepEqual(previews, ["protected", "paper"]);
+  repair.onclose();
+  assert.equal(released.at(-1), "blob:paper");
+  page.URL = originalUrl;
+  page.FileReader = originalReader;
   repair.open = false;
   page.fetch = fetch;
   renderInspection({front_file:"legacy.jpg", grade_review:{front_corners:2}});
@@ -2584,6 +2674,10 @@ function checkGuideTitles(run) {
     await control("load-actions","Add 1 card").onclick();
     run('adopt({}); chooseSource("photos"); addFronts([{type:"image/jpeg",size:200,name:"front"}])');
     await getElementById("upload").onclick();
+    assert.equal(result.checks, 0);
+    assert.equal(result.uploads, 0);
+    chooseLoosePaper();
+    await getElementById("upload").onclick();
     result.flagged = !getElementById("photo-checks").hidden && !result.uploads && getElementById("upload").textContent === "Add anyway";
     await getElementById("upload").onclick();
     result.reset = run('!photos.length && !photoApproval && $("photo-checks").hidden');
@@ -2604,6 +2698,7 @@ function checkGuideTitles(run) {
     first.invalid = !error.hidden;
     error.children[1].onclick();
     first.fixed = box.value;
+    chooseLoosePaper();
     const ordinaryFetch = page.fetch;
     page.fetch = async (url, options) => {
       if (url !== "/api/upload") return ordinaryFetch(url, options);
@@ -2908,12 +3003,14 @@ function checkGuideTitles(run) {
     result.promptHidden = getElementById("photo-rescan").hidden;
     setup("folder");
     getElementById("folder").value = "/sample";
+    chooseLoosePaper();
     await getElementById("import").onclick();
     setup("photos");
     run('addFronts(["front", "back"].map(name => ({type:"image/jpeg", size:300, name})))');
     await getElementById("upload").onclick();
     result.extraBlocked = !result.photos.length && !getElementById("add-error").hidden;
     getElementById("pair-photos").onclick();
+    chooseLoosePaper();
     await getElementById("upload").onclick();
     result.retryTarget = run("preparedRescan.id");
     await getElementById("upload").onclick();

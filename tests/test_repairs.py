@@ -730,3 +730,33 @@ def test_protected_replacement_keeps_the_original_photo_and_undo_removes_it(libr
     assert path.read_bytes() == base64.b64decode(data["photo"]) and api.original_image(A, "back")
     activity.undo(api, {"id": result["activity_id"]})
     assert not path.exists() and not rows(api)[A].get("back_original")
+
+
+@pytest.mark.parametrize("shifted", [False, True])
+def test_protection_is_bound_to_the_destination_before_preview_and_save(library, shifted):
+    api = library
+    target = C if shifted else A
+    if shifted:
+        three_card_load(api, gap=True)
+    api.update_card(target, {"protection": "manual"})
+    data = repairs.detail(api, B)
+    assert data["card"]["protected"] is False
+    assert {item["card_id"] for item in data["neighbors"] if item["protected"]} == {target}
+    assert repairs.detail(api, target)["card"]["protected"] is True
+    if shifted:
+        plan, request = suggested(api, B)
+        assert plan["missing_id"] == target
+        assert {m["target_id"] for m in plan["moves"] if m["target"]["protected"]} == {target}
+        request["photo"] = encoded(card(83))
+        receipt = checked(api, request) | {"checked_ids": [m["target_id"] for m in plan["moves"]]}
+    else:
+        request = options(api, other=None)
+        receipt = checked(api, request)
+    api.update_card(target, {"protection": ""})
+    before, media = rows(api), pics(api)
+    with pytest.raises(app.ApiError, match="changed"):
+        repairs.preview(api, request)
+    with pytest.raises(app.ApiError, match="changed"):
+        repairs.apply(api, receipt)
+    assert rows(api) == before and pics(api) == media
+    assert repairs.detail(api, target)["card"]["protected"] is False

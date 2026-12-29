@@ -9,22 +9,46 @@ let feedReview = null, feedPosting = false, feedPermit = null, feedWatch = null;
 const feedKey = "cards.pendingFeeder";
 let feedRecovery = readFeedMarker();
 
-// The checkbox displays the current draft. It must never relabel a different
-// selection when the collector changes tabs or a previous upload finishes.
+// Never infer loose paper from a missing or unchecked protection flag.
+// A loose choice is temporary and belongs to one selection only.
 const protection = {photos:false, folder:remember("folderProtected", "") === "1"};
+const looseSelection = {photos:null, folder:null};
+const paperChoice = "Choose loose paper only if every card is uncovered. Otherwise choose Protected or unsure.";
+function fileSelection(source) {
+  return source === "photos" ? (photos.length ? photos : null) :
+    source === "folder" ? $("folder").value.trim() : null;
+}
+function clearLoose(source) {
+  looseSelection[source] = null;
+  if (source === addSource) $("loose-input").checked = false;
+}
+function loosePaper(source) {
+  const draft = looseSelection[source];
+  return !!draft && draft.files === fileSelection(source) && draft.root === state.library &&
+    draft.key === state.home?.source?.key;
+}
 const protectedImport = (source = addSource) => (source === "photos" || source === "folder") &&
   (source === addSource ? $("protected-input").checked : protection[source]);
 const protectedDraft = () => protectedImport("photos") ? "photos" : protectedImport("folder") ? "folder" : "";
 const incompatibleImport = () => protectedImport() &&
   (!!preparedRescan || $(addSource === "photos" ? "photo-second" : "second").checked);
-$("protected-input").addEventListener("change", () => {
-  if (addSource === "feeder") return;
+function chooseProtection(loose) {
+  if (addSource !== "photos" && addSource !== "folder") return;
+  clearLoose(addSource);
+  if (loose && fileSelection(addSource)) {
+    $("protected-input").checked = false;
+    looseSelection[addSource] = {files:fileSelection(addSource), root:state.library, key:state.home?.source?.key};
+    $("loose-input").checked = true;
+  }
   protection[addSource] = protectedImport();
+  if ($("add-error").textContent === paperChoice) addError("");
   if (addSource === "photos") clearPhotoCheck();
   gateIntake();
   gateCalibration();
   renderProcessing();
-});
+}
+$("protected-input").addEventListener("change", () => chooseProtection(false));
+$("loose-input").onchange = () => chooseProtection($("loose-input").checked);
 
 function clearPhotoCheck() {
   photoApproval = null;
@@ -60,6 +84,7 @@ function chooseSource(source) {
     cancelFeedReview();
     if (addSource && addSource !== "feeder") protection[addSource] = protectedImport();
     $("protected-input").checked = !!protection[source];
+    $("loose-input").checked = loosePaper(source);
   }
   addSource = source;
   for (const name of sources) {
@@ -140,7 +165,11 @@ function gateIntake() {
   // A draft belongs to its upload until the server finishes cropping it.
   const locked = submitting || feedPosting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
   $("batch").disabled = $("prepared-cancel").disabled = !!locked;
-  $("protected-choice").hidden = addSource === "feeder";
+  $("photo-actions").hidden = addSource !== "photos" || !photos.length;
+  for (const source of ["photos", "folder"]) if (!loosePaper(source)) clearLoose(source);
+  $("more-photos").disabled = !!locked;
+  $("protected-choice").hidden = addSource === "feeder" || (!fileSelection(addSource) && !protectedImport());
+  $("loose-input").disabled = !!locked || !fileSelection(addSource);
   $("clear-folder").hidden = !protectedImport("folder");
   $("protected-input").disabled = $("folder").disabled = $("clear-folder").disabled = !!locked;
   for (const source of sources) $("source-" + source).disabled = !!locked;
@@ -698,6 +727,7 @@ function setPhotos(next) {
   if (files.reduce((sum, file) => sum + file.size, 0) > 37000000)
     return addError("Choose fewer or smaller photos. The total must be 37 MB or less.");
   if (!photos.length || !next.length) photoLibrary = next.length ? state.home?.source?.key : undefined;
+  clearLoose("photos");
   photos = next;
   clearPhotoCheck();
   uploadKey = null;
@@ -777,9 +807,11 @@ const sendImport = (path, body) => requestJSON(path, {method:"POST", redirect:"e
 // controls. Keep that destination and reject changes while files are read.
 function guardImport(source, batch, second, protectedImages) {
   const displayedBox = $("batch").value.trim(), target = preparedRescan, library = state.home?.source?.key;
+  const files = fileSelection(source);
   const root = state.library, single = $("single").checked;
   function check() {
     if (disconnected() || signingIn || busy("scan") || root !== state.library ||
+        files !== fileSelection(source) ||
         (source === "folder" && single !== $("single").checked) || source !== addSource ||
         protectedImages !== protectedImport(source) || displayedBox !== $("batch").value.trim() ||
         target !== preparedRescan || library !== state.home?.source?.key ||
@@ -793,6 +825,10 @@ function guardImport(source, batch, second, protectedImages) {
         throw new Error("A prepared rescan needs both sides of one card.");
       const reason = targetProblem(target);
       if (reason) throw new Error(reason);
+    }
+    if (!protectedImages && (!loosePaper(source) || !$("loose-input").checked)) {
+      $("loose-input").focus();
+      throw new Error(paperChoice);
     }
   }
   check();
@@ -808,10 +844,10 @@ async function uploadPhotos(batch) {
   const second = $("photo-second").checked;
   const target = rescanFields(second);
   const throughPlastic = protectedImport("photos");
-  const check = guardImport("photos", batch, second, throughPlastic);
   if (target.rescan_target && photos.length !== 1)
     throw new Error("Rescan one card at a time. Pair the front and back or remove extra cards.");
   if (target.rescan_target && !photos[0]?.back) throw new Error("Include both sides of one card for this rescan.");
+  const check = guardImport("photos", batch, second, throughPlastic);
   if (!uploadKey || uploadKey.batch !== batch || uploadKey.second !== second || uploadKey.throughPlastic !== throughPlastic ||
       uploadKey.target !== target.rescan_target || uploadKey.step !== target.rescan_step) {
     const id = Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, "0")).join("");
@@ -920,6 +956,7 @@ async function addCards(source) {
       check();
       if (folder !== $("folder").value.trim()) throw new Error("Check the selected folder before importing.");
       job = await sendImport("/api/import", options);
+      clearLoose("folder");
       // A job receipt is not an import success. The folder remains selected
       // on failure, on a stopped quality check, and when importing it again.
       store("folder", folder);
@@ -974,10 +1011,15 @@ $("feed-pilot").onclick = () => {
 };
 $("pilot-cards").onchange = $("pilot-device").onchange = updateScanMode;
 $("batch").addEventListener("input", validateBox);
-$("folder").addEventListener("input", () => addError(""));
+$("folder").addEventListener("input", () => {
+  clearLoose("folder");
+  addError("");
+  gateIntake();
+});
 $("clear-folder").onclick = () => {
   if (addSource !== "folder" || $("clear-folder").disabled) return;
   $("folder").value = "";
+  clearLoose("folder");
   protection.folder = $("protected-input").checked = false;
   store("folder", "");
   store("folderProtected", "0");

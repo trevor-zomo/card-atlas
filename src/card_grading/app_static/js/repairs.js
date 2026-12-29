@@ -88,6 +88,11 @@ loadDialog.oncancel = e => { if (decidingLoad) e.preventDefault(); };
 // Show original reads as evidence, never as permission to move a scan.
 const repairDialog = $("repair-dialog"), repairBody = $("repair-body");
 const repairState = {version:0, kind:"", writing:false, selection:[]};
+let repairPhotoUrl = "";
+function releaseRepairPhoto() {
+  if (repairPhotoUrl) URL.revokeObjectURL(repairPhotoUrl);
+  repairPhotoUrl = "";
+}
 function repairQueue(kind) {
   const later = new Set(identityQueue().items.filter(i => i.status === "later").map(i => i.card_id));
   return (state.scan_repairs || []).filter(item => !kind ||
@@ -102,6 +107,7 @@ function openRepairs(cardId = "", kind = "") {
   repairList();
 }
 function repairPage(title) {
+  releaseRepairPhoto();
   $("repair-title").textContent = title;
   collectionNote("repair-note");
   repairBody.scrollTop = 0;
@@ -151,6 +157,51 @@ function repairImages(entry) {
   return {...entry, image_revision: entry.image_revision || entry.version};
 }
 
+// The protected flag comes from the exact row in the versioned repair
+// response. An inherited warning in the main card list is not sufficient.
+function reviewReplacement(entry, target, side, file, preview) {
+  if (file.size > 37000000) return collectionNote("repair-note", "Choose a photo under 37 MB.");
+  const version = repairPage("Check replacement");
+  const library = state.home?.source?.key, root = state.library;
+  const current = () => version === repairState.version && repairDialog.open;
+  const unchanged = () => root === state.library && library === state.home?.source?.key;
+  const back = centerButton("Back to scans", () => showRepair(entry.card_id));
+  const covered = target.protected === true;
+  const choose = centerButton(covered ? "Preview with grading paused" : "Preview loose paper", async () => {
+    if (!current() || choose.disabled) return;
+    if (!unchanged()) return collectionNote("repair-note", "The library changed. Open Scan repair again.");
+    choose.disabled = true;
+    try {
+      const photo = await readPhoto(file);
+      if (!current()) return;
+      if (!unchanged()) return collectionNote("repair-note", "The library changed. Open Scan repair again.");
+      await preview(photo);
+    } catch (error) {
+      if (current()) {
+        choose.disabled = false;
+        collectionNote("repair-note", error.message);
+      }
+    }
+  }, covered ? "primary" : "");
+  const controls = h("div", {className:"repair-controls"}, choose);
+  if (!covered) controls.append(centerButton("Protected or unsure", () => {
+    if (!current()) return;
+    repairPage("Keep this photo protected");
+    repairBody.replaceChildren(back, centerText("No photo was sent. Open " + target.card_id +
+      " and choose Mark as protected before replacing an image. Then return to Scan repair." +
+      (target.protected === false ? "" : " Update the library server if the protection mark is missing.") +
+      " Keep sleeves and holders out of the feeder."));
+    back.focus();
+  }));
+  repairPhotoUrl = URL.createObjectURL(file);
+  repairBody.replaceChildren(back, h("h3", {}, target.card_id + " · " + nice(side)),
+    h("div", {className:"repair-face"}, h("img", {src:repairPhotoUrl, alt:"New " + side + " photo"})),
+    centerText(covered ? "This card is marked as protected. Automatic grading stays paused." :
+      "Choose loose paper only if this photo shows the uncovered card. A sleeve or holder can hide the edge."),
+    controls);
+  back.focus();
+}
+
 function repairFace(entry, side, options = {}) {
   const {source = entry, replacement = "", compact = false, proposed = false} = options;
   const card = repairImages(source), angle = replacement ? 0 : source[side + "_rotation"] || 0;
@@ -167,13 +218,9 @@ function repairFace(entry, side, options = {}) {
       proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
   if (!compact && !proposed && !options.readOnly) {
     const serial = repairState.version;
-    const replace = camera => chooseRepairPhoto(async file => {
+    const replace = camera => chooseRepairPhoto(file => {
       if (serial !== repairState.version || !repairDialog.open) return;
-      if (file.size > 37000000) return collectionNote("repair-note", "Choose a photo under 37 MB.");
-      try {
-        const photo = await readPhoto(file);
-        if (serial === repairState.version && repairDialog.open) previewRepair(entry, side, null, photo);
-      } catch (error) { collectionNote("repair-note",error.message); }
+      reviewReplacement(entry, entry, side, file, photo => previewRepair(entry, side, null, photo));
     }, camera);
     const mobile = window.matchMedia?.("(pointer: coarse)")?.matches;
     figure.append(h("div", {className:"repair-controls"},
@@ -271,12 +318,12 @@ function repairSuggestion(entry, plan) {
   const area = h("section",{className:"repair-suggestion"}, h("h3",{},plan.title),centerText(plan.reason));
   if (!plan.moves.length) return area;
   const version = repairState.version;
-  const choose = camera => chooseRepairPhoto(async file => {
-    if (file.size > 37000000) return collectionNote("repair-note","Choose a photo under 37 MB.");
-    try {
-      const photo = await readPhoto(file);
-      if (version === repairState.version && repairDialog.open) previewShift(entry,plan,photo);
-    } catch (error) { collectionNote("repair-note",error.message); }
+  const choose = camera => chooseRepairPhoto(file => {
+    if (version !== repairState.version || !repairDialog.open) return;
+    const target = plan.moves.find(m => m.target_id === plan.missing_id && !m.source_id)?.target;
+    if (!target || target.card_id !== plan.missing_id)
+      return collectionNote("repair-note", "The missing back changed. Reload the proposed pairs.");
+    reviewReplacement(entry, target, "back", file, photo => previewShift(entry, plan, photo));
   }, camera);
   if (plan.missing_id) {
     area.append(centerText("Photograph the back of " + plan.missing_id + " before previewing the change."),
@@ -441,4 +488,4 @@ $("tool-repairs").onclick = () => openRepairs();
 $("repair-card").onclick = () => openRepairs(selected);
 $("repair-close").onclick = () => repairDialog.close();
 repairDialog.oncancel = event => { if (repairState.writing) event.preventDefault(); };
-repairDialog.onclose = () => { ++repairState.version; repairBody.replaceChildren(); };
+repairDialog.onclose = () => { ++repairState.version; releaseRepairPhoto(); repairBody.replaceChildren(); };
