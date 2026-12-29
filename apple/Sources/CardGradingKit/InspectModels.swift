@@ -16,12 +16,13 @@ public struct AIGradeValue: Codable, Sendable, Equatable {
     public var p9Plus: Double
     /// How much of the likelihood falls on grades that there is a price for.
     public var pCovered: Double
+    public var fullyQuoted: Bool?
     /// The model average includes outcomes above the measured ceiling.
     public var aboveLimit = false
 
-    /// Allow only the rounding error in the ten class probabilities reported by the grader.
+    /// A rounded coverage value alone cannot overrule an explicitly unpriced outcome.
     public var profitChance: Double? {
-        !aboveLimit && pCovered >= 0.9995 ? pProfitable : nil
+        !aboveLimit && fullyQuoted != false && pCovered == 1 && (0...1).contains(pProfitable) ? pProfitable : nil
     }
 
     enum CodingKeys: String, CodingKey {
@@ -33,6 +34,7 @@ public struct AIGradeValue: Codable, Sendable, Equatable {
         case p8Plus = "p_8_plus"
         case p9Plus = "p_9_plus"
         case pCovered = "p_covered"
+        case fullyQuoted = "fully_quoted"
         case aboveLimit = "above_limit"
     }
 
@@ -66,7 +68,11 @@ public struct AIGradeValue: Codable, Sendable, Equatable {
         p8Plus = c.decodeFlexibleDouble(.p8Plus) ?? 0
         p9Plus = c.decodeFlexibleDouble(.p9Plus) ?? 0
         pCovered = c.decodeFlexibleDouble(.pCovered) ?? 0
+        fullyQuoted = c.contains(.fullyQuoted) ? ((try? c.decode(Bool.self, forKey: .fullyQuoted)) ?? false) : nil
         aboveLimit = try c.decodeIfPresent(Bool.self, forKey: .aboveLimit) ?? false
+        if [CodingKeys.expectedValue, .expectedNet, .rawValue, .fee].contains(where: { c.decodeFlexibleDouble($0) == nil }) {
+            fullyQuoted = false
+        }
     }
 }
 

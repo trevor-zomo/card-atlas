@@ -74,7 +74,17 @@ extension KeyedDecodingContainer {
 public struct AppState: Codable, Sendable, Equatable {
     public var library: String
     public var cards: [Card]
-    public var settings: LibrarySettings
+    public var settings: LibrarySettings {
+        didSet {
+            if settings.fee != oldValue.fee || settings.minGain != oldValue.minGain {
+                applyPriceSettings()
+            }
+        }
+    }
+
+    mutating func applyPriceSettings() {
+        for i in cards.indices { cards[i].applyPriceSettings(settings) }
+    }
     public var sets: [SetInventory]
     public var priceDb: PriceDbStats
     /// The one job of a server from before the lanes (see `jobs`). A newer server still sends it,
@@ -175,6 +185,7 @@ public struct AppState: Codable, Sendable, Equatable {
         self.totals = totals
         self.submission = submission
         self.staleMeasurements = staleMeasurements
+        applyPriceSettings()
     }
 
     public init(from decoder: Decoder) throws {
@@ -206,6 +217,7 @@ public struct AppState: Codable, Sendable, Equatable {
         recentActivity = try c.decodeIfPresent(LibraryActivity.self, forKey: .recentActivity)
         scanRepairs = try c.decodeIfPresent([RepairItem].self, forKey: .scanRepairs)
         guideVersion = c.decodeFlexibleString(.guideVersion)
+        applyPriceSettings()
     }
 }
 
@@ -315,7 +327,7 @@ public struct LibrarySettings: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        fee = (try? c.decode(Double.self, forKey: .fee)) ?? 25.0
+        fee = c.contains(.fee) ? (c.decodeFlexibleDouble(.fee).flatMap { $0.isFinite ? $0 : nil } ?? -1) : 25
         minGain = (try? c.decode(Double.self, forKey: .minGain)) ?? 50.0
         keepValue = (try? c.decode(Double.self, forKey: .keepValue)) ?? 5.0
         auto = (try? c.decode(Bool.self, forKey: .auto)) ?? true
@@ -500,6 +512,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var priceDearest: String
     public var priceProduct: String
     public var priceNote: String
+    public var priceBinding: String?
+    public var readWarning: String?
+    // Supplied by the enclosing state. Never trust a cached card for the library's current fee.
+    var currentFee: Int?
+    var currentTarget: Int?
     /// Computed from the complete row before compact summaries omit individual evidence fields.
     public var priceUnconfirmed: Bool?
     public var submissionEligible: Bool?
@@ -630,6 +647,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case priceDearest = "price_dearest"
         case priceProduct = "price_product"
         case priceNote = "price_note"
+        case priceBinding = "price_binding", readWarning = "read_warning"
         case priceUnconfirmed = "price_unconfirmed", submissionEligible = "submission_eligible"
         case pricedAt = "priced_at"
         case ownGrade = "own_grade"
@@ -828,6 +846,40 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         excludeUnverifiedProjections()
     }
 
+    // Earlier server snapshots can contain dollar signs or decimal commas from a local guide.
+    // Only normalize unambiguous price strings. Other numeric fields keep their own parsing.
+    static func normalizedQuote(_ original: String) -> String {
+        guard original.contains("$") || original.contains(",") else { return original }
+        var amount = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        if amount.hasPrefix("$") { amount.removeFirst() }
+        amount = amount.trimmingCharacters(in: .whitespaces)
+        if amount.range(of: #"^([0-9]+|[0-9]{1,3}(\.[0-9]{3})+),[0-9]{1,2}$"#, options: .regularExpression) != nil {
+            amount = amount.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+        } else if amount.range(of: #"^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil {
+            amount = amount.replacingOccurrences(of: ",", with: "")
+        } else { return original }
+        guard let price = Double(amount), price < 1_000_000_000 else { return original }
+        return amount
+    }
+
+    /// These fields don't otherwise need to be stored in a card. A missing pair with any
+    /// of them is a scan remnant, even when an older server called it eligible.
+    private enum ScanTrace: String, CodingKey {
+        case capture = "capture_source", checks = "capture_checks", source = "source_digest"
+        case originals = "folder_originals", manifest = "manifest_sha256", recovery = "recovery_position"
+        case reader = "read_source", limits = "feed_edge_ceilings", merged = "merged_corner_sites"
+        case measured = "measured_sites", margin = "repeated_margin_review", probabilities = "ai_probs"
+        case media = "ai_media_sha256", evidence = "ai_evidence_sha256", limit = "scan_limit"
+    }
+
+    mutating func applyPriceSettings(_ settings: LibrarySettings) {
+        currentFee = CardLogic.cents(settings.fee) ?? -1
+        currentTarget = CardLogic.cents(settings.minGain)
+        if setAside.localizedCaseInsensitiveContains("worth grading") && !meetsGradingTarget {
+            setAside = "Set aside for inspection. Check the grade and prices."
+        }
+    }
+
     /// Old servers included the other player's quotes in snapshots and editable price fields.
     /// Keep the matching explanation, product and personal value, never turn a candidate into a hand quote.
     private mutating func excludeUnverifiedProjections() {
@@ -911,21 +963,10 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         edgeReview = c.decodeFlexibleString(.edgeReview)
         cornerTipReview = c.decodeFlexibleString(.cornerTipReview)
         scanGrade = c.decodeFlexibleString(.scanGrade)
-        // Earlier server snapshots can contain dollar signs or decimal commas from a local guide.
-        // Only normalize unambiguous price strings. Other numeric fields keep their own parsing.
+        let bound = !c.decodeFlexibleString(.priceBinding).isEmpty
         func quote(_ key: CodingKeys) -> String {
             let original = c.decodeFlexibleString(key)
-            guard original.contains("$") || original.contains(",") else { return original }
-            var amount = original.trimmingCharacters(in: .whitespacesAndNewlines)
-            if amount.hasPrefix("$") { amount.removeFirst() }
-            amount = amount.trimmingCharacters(in: .whitespaces)
-            if amount.range(of: #"^([0-9]+|[0-9]{1,3}(\.[0-9]{3})+),[0-9]{1,2}$"#, options: .regularExpression) != nil {
-                amount = amount.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
-            } else if amount.range(of: #"^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil {
-                amount = amount.replacingOccurrences(of: ",", with: "")
-            } else { return original }
-            guard let price = Double(amount), price < 1_000_000_000 else { return original }
-            return amount
+            return bound ? original : Self.normalizedQuote(original)
         }
         priceUngraded = quote(.priceUngraded)
         pricePsa1 = quote(.pricePsa1)
@@ -941,6 +982,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         priceDearest = quote(.priceDearest)
         priceProduct = c.decodeFlexibleString(.priceProduct)
         priceNote = c.decodeFlexibleString(.priceNote)
+        priceBinding = c.contains(.priceBinding) ? ((try? c.decode(String.self, forKey: .priceBinding)) ?? "review") : nil
+        readWarning = try? c.decode(String.self, forKey: .readWarning)
         // A malformed signal cannot release a hold. Absence selects the legacy evidence checks.
         priceUnconfirmed = c.contains(.priceUnconfirmed) ? ((try? c.decode(Bool.self, forKey: .priceUnconfirmed)) ?? true) : nil
         submissionEligible = c.contains(.submissionEligible) ? ((try? c.decode(Bool.self, forKey: .submissionEligible)) ?? false) : nil
@@ -991,6 +1034,13 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         aiModel = c.decodeFlexibleString(.aiModel)
         aiProbMap = (try? c.decode([String: Double].self, forKey: .aiProbMap)) ?? [:]
         aiEV = try? c.decodeIfPresent(AIGradeValue.self, forKey: .aiEV)
+        if frontFile.isEmpty, backFile.isEmpty, submissionEligible == true {
+            let trace = try decoder.container(keyedBy: ScanTrace.self)
+            if trace.allKeys.contains(where: { (try? trace.decodeNil(forKey: $0)) == false &&
+                (try? trace.decode(String.self, forKey: $0)) != "" }) {
+                submissionEligible = false
+            }
+        }
         excludeUnverifiedProjections()
     }
 }

@@ -229,16 +229,34 @@ func sameNumber(_ raw: Any?, _ decoded: Int?) -> Bool {
     if isAbsent(raw) { return decoded == nil }
     if let text = raw as? String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? decoded == nil : Double(trimmed).map { Int($0.rounded()) } == decoded
+        if trimmed.isEmpty { return decoded == nil }
+        guard let number = Double(trimmed), let integer = Int(exactly: number) else { return false }
+        return integer == decoded
     }
-    if let number = raw as? NSNumber { return Int(number.doubleValue.rounded()) == decoded }
+    if let number = raw as? NSNumber, let integer = Int(exactly: number.doubleValue) { return integer == decoded }
     return false
 }
 
 /// Check the shared API contract. The server alone computes the individual grade thresholds.
-func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation, isProtected: Bool) -> Bool {
+func validEvidence(_ review: GradeReview, _ explanation: GradeExplanation,
+                   isProtected: Bool, fields: [String: Any], card: [String: Any]) -> Bool {
     let factors = explanation.factors
     guard !explanation.basis.isEmpty, !explanation.support.isEmpty, !explanation.outlook.isEmpty else { return false }
+    if review.action == "verify" && factors.isEmpty {
+        // A pair dispute discovered after measurement withdraws all claims about the combined card.
+        // Require an explicit hold, including the public quote fields. Nil decoding alone is insufficient.
+        let withdrawn = ["ceiling", "evidence_limit", "prediction", "within_one", "front_corners", "back_corners"]
+        let hidden = ["ai_grade", "ai_expected", "ai_probs", "scan_grade", "condition_grade", "centring_grade",
+                      "corners_seen", "back_corners_seen", "grading_gain", "long_gain", "judged_grade",
+                      "judged_price", "long_grade", "long_price"]
+        return (review.level == "unrated" || (!isProtected && review.level == "low")) &&
+            fields["ai_paused"] as? Bool == true && fields["edge_status"] as? String == "pending" &&
+            (fields["edge_ceilings"] as? [Any])?.isEmpty == true && withdrawn.allSatisfy { isAbsent(fields[$0]) } &&
+            !review.advice.isEmpty && explanation.basis == review.advice && explanation.support == review.limiter &&
+            hidden.allSatisfy { sameText(card[$0], "") } && isAbsent(card["ai_ev"]) &&
+            (card["ai_prob_map"] as? [String: Any])?.isEmpty == true &&
+            ["submission_eligible", "worth_grading", "long_shot"].allSatisfy { card[$0] as? Bool == false }
+    }
     if isProtected {
         // The holder can obscure the edges. No measured limits or predictions are valid here.
         return factors.isEmpty && review.level == "unrated" && review.ceiling == nil && review.prediction == nil &&
@@ -345,7 +363,7 @@ func checkStateFile(path: String, strict: Bool) -> Int32 {
                     mismatch("grade_review", card.cardId)
                 }
                 if let explanation = review.explanation {
-                    if !validEvidence(review, explanation, isProtected: card.isProtected) {
+                    if !validEvidence(review, explanation, isProtected: card.isProtected, fields: fields, card: rawCard) {
                         mismatch("grade_review.explanation", card.cardId)
                     }
                 } else {

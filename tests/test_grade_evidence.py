@@ -212,8 +212,12 @@ def test_disputed_pairs_take_priority_over_model_prices_and_capture_issues(field
 def test_late_pair_warning_retracts_only_the_grading_opportunity():
     view = app_cards.card_view(sample(alert="Favorite player"))
     assert decision(view)["group"] == "ready" and view["worth_grading"] and view["ai_ev"]
+    assert view["submission_eligible"] and view["corners_seen"] == view["back_corners_seen"] == "4"
+    view["grade_review"]["evidence_limit"] = 9
     grade_explanation.require_pair(view)
     assert view["grade_review"]["action"] == "verify" and decision(view)["group"] == "hold"
+    assert not view["submission_eligible"] and not view["corners_seen"] and not view["back_corners_seen"]
+    assert "evidence_limit" not in view["grade_review"] and not view["grade_review"]["explanation"]["factors"]
     assert view["review_summary"]["comparison"] is None
     assert not any(view[k] for k in ("grading_gain", "long_gain", "ai_ev", "worth_grading", "long_shot"))
     assert "worth grading" not in view["set_aside"] and "Favorite player" in view["set_aside"]

@@ -20,7 +20,7 @@ public struct CardReviewSummary: Codable, Sendable, Equatable {
 
         public var label: String {
             let range = low == high ? "Grade \(low)" : "Grades \(low)–\(high)"
-            return "\(range) · \(share.formatted(.percent.precision(.fractionLength(0)))) of model probability"
+            return "\(range) · \(CardLogic.probabilityLabel(share)) of model probability"
         }
     }
 
@@ -40,7 +40,7 @@ public struct CardReviewSummary: Codable, Sendable, Equatable {
     public var comparison: Comparison?
     public let source: Source
     public let grade: Int?
-    public let interval: Interval?
+    public var interval: Interval?
     public let recommendation: String
     public let reason: String
 }
@@ -151,7 +151,7 @@ public extension Card {
                                      recommendation: miscut == "review" ? "Check for a miscut" : "Marked as a miscut",
                                      reason: "Inspect both faces for a strip of a neighboring design.")
         }
-        if hasUnconfirmedPrice {
+        if hasUnconfirmedPrice || (productConflict && priceProduct != "entered by hand") {
             let grade = owner ?? aiGradeNumber
             return CardReviewSummary(source: owner != nil ? .owner : grade != nil ? .ai : .none, grade: grade,
                                      interval: nil, recommendation: "Check identity",
@@ -191,7 +191,11 @@ public extension Card {
                                          reason: "A gain needs an eligible grade, its exact price and a separate raw quote.")
             }
         }
-        if let summary = reviewSummary {
+        if var summary = reviewSummary {
+            if let range = summary.interval,
+               let share = modelShare({ range.low <= $0 && $0 <= range.high }) {
+                summary.interval = .init(low: range.low, high: range.high, share: share)
+            }
             if guideScenarioOnly, summary.comparison?.gain != nil {
                 return CardReviewSummary(comparison: summary.comparison, source: summary.source, grade: summary.grade,
                                          interval: summary.interval, recommendation: "Hypothetical guide comparison",
@@ -200,6 +204,26 @@ public extension Card {
             let selected = owner ?? model
             if selected == nil || (summary.grade == selected && summary.source == (owner != nil ? .owner : .ai) &&
                                     (summary.comparison?.grade == nil || summary.comparison?.grade == selected)) {
+                if productConflict {
+                    return CardReviewSummary(comparison: summary.comparison, source: summary.source, grade: selected,
+                                             interval: summary.interval, recommendation: "Check identity",
+                                             reason: "Confirm the sport and series before deciding whether to grade.")
+                }
+                if owner == nil, model != nil, !supportedAdvice {
+                    return CardReviewSummary(comparison: summary.comparison, source: summary.source, grade: selected,
+                                             interval: summary.interval,
+                                             recommendation: modelAboveLimit ? "Check the grade" : "Check graded prices",
+                                             reason: modelAboveLimit ? "The model includes grades above the scan limit." :
+                                                "Verify the fee and exact prices for all possible grades before deciding.")
+                }
+                if summary.recommendation == "Consider grading", let target = currentTarget {
+                    let gain = owner == nil ? supportedAIValue?.expectedNet : submissionGainAmount
+                    if (CardLogic.cents(gain) ?? 0) < target {
+                        return CardReviewSummary(comparison: summary.comparison, source: summary.source, grade: selected,
+                                                 interval: summary.interval, recommendation: "Review your target",
+                                                 reason: "Check the current fee and minimum gain before grading.")
+                    }
+                }
                 return summary
             }
         }
@@ -213,6 +237,7 @@ public extension Card {
     /// Compare cents, never a rounded headline, and use only the selected grade's own quote.
     private func matchesQuote(_ quote: CardReviewSummary.Comparison, at grade: Int) -> Bool {
         guard (1...10).contains(grade), quote.grade == grade, !quote.aboveLimit, quote.fee >= 0,
+              currentFee == nil || currentFee == quote.fee,
               let raw = rawQuoteAmount, let price = CardLogic.amount(gradeQuotes[grade - 1]), price.isFinite, price > 0,
               let rawCents = quote.raw, Double(rawCents) == (raw * 100).rounded(),
               let cents = quote.price, Double(cents) == (price * 100).rounded() else { return false }
@@ -333,10 +358,15 @@ public extension LadderRow {
 
     /// A guide ladder describes hypothetical outcomes. Exclude grades beyond the scan limit.
     func scenarioGain(for card: Card) -> Double? {
-        guard !isRaw, !card.hasUnconfirmedPrice, !card.pendingPriceEvidence, !aboveLimit(for: card),
+        guard !isRaw, card.submissionEligible != false || card.selectedPriceGrade == nil,
+              !card.hasUnconfirmedPrice, !card.pendingPriceEvidence, !aboveLimit(for: card),
               card.rawQuoteAmount != nil, let grade = Int(grade), (1...10).contains(grade),
               let exact = CardLogic.amount(card.gradeQuotes[grade - 1]), exact.isFinite, exact > 0,
               CardLogic.amount(price) == exact, let amount = CardLogic.amount(net), amount.isFinite else { return nil }
+        if let fee = card.currentFee ?? card.reviewSummary?.comparison?.fee {
+            guard fee >= 0, let raw = CardLogic.cents(card.rawQuoteAmount), let sale = CardLogic.cents(exact),
+                  CardLogic.cents(amount) == sale - fee - raw else { return nil }
+        }
         return amount
     }
 

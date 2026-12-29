@@ -1,3 +1,6 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 import Foundation
 
 public enum CardFilter: String, CaseIterable, Identifiable, Sendable {
@@ -133,6 +136,14 @@ public struct ActiveSetFilter: Equatable, Sendable {
 }
 
 public enum CardLogic {
+    public static func probabilityLabel(_ share: Double) -> String {
+        guard (0...1).contains(share) else { return "Unknown" }
+        let text = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), share * 100)
+        if share < 1 && text == "100.00" { return ">99.99%" }
+        if share > 0 && text == "0.00" { return "<0.01%" }
+        return text.replacingOccurrences(of: #"\.?0{1,2}$"#, with: "", options: .regularExpression) + "%"
+    }
+
     /// A box becomes part of a file name and the card ID used by the server.
     public static func boxNameError(_ input: String) -> String? {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -177,7 +188,13 @@ public enum CardLogic {
 
     /// Reads a money string from the server ("12.00"); `nil` when it is empty.
     public static func amount(_ money: String) -> Double? {
-        Double(money.trimmingCharacters(in: .whitespacesAndNewlines))
+        Double(Card.normalizedQuote(money).trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    static func cents(_ amount: Double?) -> Int? {
+        guard let amount, amount.isFinite, abs(amount) < 1_000_000_000 else { return nil }
+        let cents = (amount * 100).rounded()
+        return cents / 100 == amount ? Int(exactly: cents) : nil
     }
 
     public static func bestPricedGrade(_ card: Card) -> Int? {
@@ -520,21 +537,86 @@ public extension Card {
     /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
     var worthAmount: Double { CardLogic.amount(hasUnconfirmedPrice ? value : worth) ?? 0 }
 
+    internal var productConflict: Bool {
+        [identifyNote, priceNote, readWarning ?? ""].contains {
+            $0.localizedCaseInsensitiveContains("Check the sport and series before choosing the set")
+        }
+    }
+
+    /// Match the server's compact ASCII JSON array, including untouched source labels.
+    /// A digest detects a stale copy, but the printed code must also agree with the actual identity.
+    private func matchesPriceBinding(_ binding: String) -> Bool {
+        #if canImport(CryptoKit)
+        let fields = [year, brand, cardNumber, player, cardCode, priceProduct, priceNote,
+                      priceDearest, priceUngraded] + gradeQuotes
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        guard binding.utf8.count == 64, let json = try? encoder.encode(fields) else { return false }
+        var bytes = Data()
+        for unit in String(decoding: json, as: UTF8.self).utf16 {
+            if unit < 127 { bytes.append(UInt8(unit)) }
+            else { bytes.append(contentsOf: String(format: "\\u%04x", unit).utf8) }
+        }
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() == binding
+        #else
+        return false
+        #endif
+    }
+
+    private var matchesPrintedCode: Bool {
+        func words(_ text: String) -> [String] {
+            let folded = text.folding(options: [.diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+            return folded.uppercased().replacingOccurrences(of: ".", with: "")
+                .replacingOccurrences(of: "’", with: "'")
+                .split { !$0.isASCII || !($0.isLetter || $0.isNumber || $0 == "'") }.map(String.init)
+        }
+        let maker = words(brand).joined()
+        let code = cardCode.uppercased()
+        let prefix = "\(year)-\(maker)-\(cardNumber.uppercased())-"
+        guard code.hasPrefix(prefix), !maker.isEmpty else { return false }
+        let name = player.prefix { !"([".contains($0) }
+        return [player, String(name)].contains { text in
+            let surname = words(text).reversed().first { word in
+                !["JR", "SR", "II", "III", "IV"].contains(word) && word.contains(where: \.isLetter)
+            }
+            let ending = code.dropFirst(prefix.count).filter { $0 != "'" && $0 != "’" }
+            return surname.map { ending == $0.filter(\.isLetter) } == true
+        }
+    }
+
     /// A cached guide quote can predate server identity holds or survive a change of player.
     /// A card number or common surname cannot identify its printing.
     var hasUnconfirmedPrice: Bool {
         if priceUnconfirmed == true { return true }
-        if priceProduct == "entered by hand" { return false }
-        if priceNote.localizedCaseInsensitiveContains("looked up by its card number alone") { return true }
-        let prefix = "price guide: "
-        guard priceProduct.hasPrefix(prefix) else { return false }
+        let binding = priceBinding ?? ""
+        if priceProduct == "entered by hand" { return !binding.isEmpty }
+        let priced = submissionEligible == true || ([priceUngraded] + gradeQuotes).contains { !$0.isEmpty }
+        if (productConflict && (priced || !priceProduct.isEmpty)) || priceNote.localizedCaseInsensitiveContains("looked up by its card number alone") ||
+            priceNote.localizedCaseInsensitiveContains("Comparison only. Confirm the complete title and printing") ||
+            priceNote.localizedCaseInsensitiveContains("prices are for the cheapest") { return true }
+        if !binding.isEmpty && !matchesPriceBinding(binding) { return true }
+        if priceProduct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if guideScenarioOnly && priceBinding == nil { return false }
+            // Old compact comparisons omitted listing and identity columns together.
+            let identified = priceBinding != nil || !cardCode.isEmpty || !player.isEmpty || !brand.isEmpty || !cardNumber.isEmpty
+            return identified && priced
+        }
         guard [cardCode, player, year, brand, cardNumber].allSatisfy({
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }), !unread, !priceNote.localizedCaseInsensitiveContains("Prices are for the cheapest") else { return true }
-
-        // Compare the displayed guide title and number, excluding the optional source credit.
-        let product = priceProduct.dropFirst(prefix.count)
-        guard let split = product.range(of: " #") else { return true }
+        }), !unread, matchesPrintedCode else { return true }
+        let prefix = "price guide: "
+        // Compare the printed title and number, excluding the optional source credit.
+        let product: Substring
+        if priceProduct.hasPrefix(prefix) {
+            product = priceProduct.dropFirst(prefix.count)
+        } else if !binding.isEmpty, priceProduct.hasPrefix("PriceCharting API: "),
+                  let separator = priceProduct.range(of: " — ") {
+            product = priceProduct[separator.upperBound...]
+        } else { return true }
+        // Some printed titles include their own number, such as "TEAM CARD #1".
+        // Search past that complete title, never inside it or the optional source credit.
+        let search = product.hasPrefix(player + " #") ? product.dropFirst(player.count) : product
+        guard let split = search.range(of: " #") else { return true }
         let number = product[split.upperBound...].components(separatedBy: " (")[0]
         guard GuideSet.numberKey(number) == GuideSet.numberKey(cardNumber) else { return true }
         let title = String(product[..<split.lowerBound])
@@ -549,7 +631,8 @@ public extension Card {
         // A server-confirmed listing can append a subset, photo credit or rookie label.
         // Never drop a qualification from the card or silently select the cheapest printing.
         guard priceUnconfirmed == false, let label = title.firstIndex(where: { "([".contains($0) }) else { return true }
-        return key(String(title[..<label])) != name
+        let suffix = key(String(title[label...]))
+        return key(String(title[..<label])) != name || !["base", "rc", "rookie", "allstar", "photocredit"].contains(suffix)
     }
 
     internal var gradeQuotes: [String] {
@@ -559,13 +642,81 @@ public extension Card {
 
     /// A personal valuation belongs in collection totals, never in a field labelled Raw.
     var rawQuoteAmount: Double? {
-        guard !hasUnconfirmedPrice, let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 else { return nil }
+        guard !hasUnconfirmedPrice, let raw = CardLogic.amount(priceUngraded), CardLogic.cents(raw) != nil, raw > 0 else { return nil }
         return raw
+    }
+
+    private var verifiedProbabilities: [Double]? {
+        guard let grade = aiGradeNumber, (1...10).contains(grade), aiProbMap.count == 10 else { return nil }
+        let p = (1...10).compactMap { aiProbMap[String($0)] }
+        guard p.count == 10, p.allSatisfy({ (0...1).contains($0) }),
+              abs(p.reduce(0, +) - 1) <= 0.000501, p[grade - 1] == p.max() else { return nil }
+        return p
+    }
+
+    internal func modelShare(_ includes: (Int) -> Bool) -> Double? {
+        guard let p = verifiedProbabilities else { return nil }
+        var mass = 0.0, missing = false
+        for (index, weight) in p.enumerated() where weight > 0 {
+            if includes(index + 1) { mass += weight }
+            else { missing = true }
+        }
+        return missing ? min(mass / p.reduce(0, +), Double(1).nextDown) : 1
+    }
+
+    var modelAboveLimit: Bool {
+        if aiEV?.aboveLimit == true { return true }
+        guard let ceiling = priceCeiling else { return false }
+        return aiProbabilities.enumerated().contains { $0.offset + 1 > ceiling && $0.element > 0 }
+    }
+
+    /// Inspect every positive outcome. A missing price can be too small to affect even the
+    /// last bit of floating-point coverage. Keep that case distinct from a complete ladder.
+    var exactModelCoverage: Double? {
+        guard !pendingPriceEvidence, !hasUnconfirmedPrice, !productConflict else { return nil }
+        let prices = gradeQuotes
+        let coverage = modelShare { (CardLogic.cents(CardLogic.amount(prices[$0 - 1])) ?? 0) > 0 }
+        return coverage == 1 && aiEV?.fullyQuoted == false ? nil : coverage
+    }
+
+    /// Recheck the cached model result against current prices and the library fee. A selected
+    /// grade comparison is separate and may still be useful when this verification fails.
+    var supportedAIValue: AIGradeValue? {
+        guard var ev = aiEV, submissionEligible != false, !modelAboveLimit, exactModelCoverage == 1,
+              let p = verifiedProbabilities, let raw = CardLogic.cents(rawQuoteAmount),
+              let fee = currentFee ?? reviewSummary?.comparison?.fee, fee >= 0,
+              CardLogic.cents(ev.fee) == fee else { return nil }
+        let total = p.reduce(0, +)
+        guard ev.pCovered == 1 || (ev.fullyQuoted == nil && abs(ev.pCovered - total) < 1e-8) else { return nil }
+        let personal = CardLogic.cents(CardLogic.amount(value)) ?? 0
+        let basis = personal > 0 ? personal : raw
+        guard CardLogic.cents(ev.rawValue) == basis else { return nil }
+        var weighted = Decimal.zero, mass = Decimal.zero
+        var profitableGrades = Set<Int>()
+        let prices = gradeQuotes
+        for (index, probability) in p.enumerated() where probability > 0 {
+            guard let price = CardLogic.cents(CardLogic.amount(prices[index])),
+                  let weight = Decimal(string: String(probability), locale: Locale(identifier: "en_US_POSIX")),
+                  weight > 0 else { return nil }
+            weighted += weight * Decimal(price)
+            mass += weight
+            if price > fee + basis { profitableGrades.insert(index + 1) }
+        }
+        var average = weighted / mass, rounded = Decimal.zero
+        NSDecimalRound(&rounded, &average, 0, .plain)
+        guard let sale = CardLogic.cents(ev.expectedValue), rounded == Decimal(sale),
+              CardLogic.cents(ev.expectedNet) == sale - fee - basis else { return nil }
+        ev.pCovered = 1
+        ev.pProfitable = modelShare(profitableGrades.contains) ?? 0
+        ev.p8Plus = modelShare { $0 >= 8 } ?? 0
+        ev.p9Plus = modelShare { $0 >= 9 } ?? 0
+        return ev
     }
 
     /// The model's weighted scenario can use a different starting amount than the exact-grade comparison.
     var modelPriceBasis: String? {
         guard !aiGradingPaused, let raw = rawQuoteAmount, let basis = aiEV?.rawValue else { return nil }
+        if (!aiProbMap.isEmpty || aiEV?.fullyQuoted != nil) && supportedAIValue == nil { return nil }
         if let personal = CardLogic.amount(value), personal > 0, personal == basis { return "your value" }
         return raw == basis ? "the raw quote" : nil
     }
@@ -584,7 +735,8 @@ public extension Card {
     }
 
     internal var priceCeiling: Int? {
-        [Int(scanGrade), gradeReview?.ceiling, Int(conditionGrade), Int(centringGrade)].compactMap { $0 }.min()
+        [Int(scanGrade), gradeReview?.ceiling, gradeReview?.evidenceLimit, Int(conditionGrade), Int(centringGrade)]
+            .compactMap { $0 }.min()
     }
 
     /// Missing image columns do not make a measured card a manual comparison.
@@ -598,19 +750,28 @@ public extension Card {
             gradeReview?.backCorners != nil || backingSites?.isEmpty == false
     }
 
-    /// The server may approve a personal quote for a card with no scans. AI remains paused.
+    /// Only an exact, server-approved hand comparison may survive with no scans.
     var standaloneOwnerQuote: Bool {
-        guard priceProduct == "entered by hand", submissionEligible == true, priceUnconfirmed == false,
+        guard (gradingStatus ?? "").isEmpty, miscut.isEmpty, !hasUnconfirmedPrice,
+              priceProduct == "entered by hand", submissionEligible == true, priceUnconfirmed == false,
               let grade = Int(ownGrade), (1...10).contains(grade), exactQuote(at: grade, higher: false),
               !automaticGradingPaused, !CardLogic.isRescan(self), !backingHeld,
-              gradeReview?.action != "verify", gradeReview?.conflict != true, gradeReview?.prediction == nil,
-              gradeReview?.dpi == nil, !incompleteScanPair else { return false }
-        return [frontFile, backFile, dpi, aiGrade, edgeReview, cornerTipReview, conditionNote, cornerWear,
+              !incompleteScanPair, aiProbMap.isEmpty, aiEV == nil else { return false }
+        if let review = gradeReview {
+            guard review.action == "rescan", review.aiPaused == true, !review.conflict,
+                  review.level == "unrated", review.prediction == nil, review.edgeStatus == "pending",
+                  review.edgeCeilings.isEmpty, review.dpi == nil, review.evidenceLimit == nil,
+                  review.explanation?.factors.contains(where: { $0.binding || $0.limit != nil }) != true
+            else { return false }
+        }
+        return [frontFile, backFile, dpi, cardSize, loadID ?? "", imageRevision ?? "", aiGrade, aiExpected, aiModel,
+                edgeReview, cornerTipReview, conditionNote, cornerWear,
                 borderMarks, centeringLeftRight, centeringTopBottom, centringGrade].allSatisfy { $0.isEmpty }
     }
 
     internal var pendingPriceEvidence: Bool {
         if standaloneOwnerQuote { return false }
+        if frontFile.isEmpty && backFile.isEmpty && !guideScenarioOnly { return true }
         if aiGradingPaused || CardLogic.isRescan(self) || incompleteScanPair { return true }
         for count in [cornersSeen, backCornersSeen] where !count.isEmpty && Int(count) != 4 { return true }
         if let review = gradeReview {
@@ -634,13 +795,14 @@ public extension Card {
     private func exactQuote(at grade: Int, higher: Bool) -> Bool {
         guard (1...10).contains(grade), grade <= (priceCeiling ?? 10),
               Int(higher ? longGrade : judgedGrade) == grade,
-              let price = CardLogic.amount(gradeQuotes[grade - 1]), price.isFinite, price > 0 else { return false }
+              let price = CardLogic.amount(gradeQuotes[grade - 1]), CardLogic.cents(price) != nil, price > 0 else { return false }
         return CardLogic.amount(higher ? longPrice : judgedPrice) == price
     }
 
     /// Eligibility is independent of a raw comparison. A priced owner grade can still lack a raw quote.
     var hasSubmissionQuote: Bool {
         guard !hasUnconfirmedPrice, submissionEligible != false, !pendingPriceEvidence,
+              (gradingStatus ?? "").isEmpty || (gradingStatus == "returned" && triage == "submit"),
               let grade = selectedPriceGrade else { return false }
         return exactQuote(at: grade, higher: false)
     }
@@ -650,10 +812,11 @@ public extension Card {
               let amount = CardLogic.amount(higher ? longGain : gradingGain), amount.isFinite else { return nil }
         if guideScenarioOnly { return amount }
         guard hasSubmissionQuote, rawQuoteAmount != nil, comparisonAgrees, let selected = selectedPriceGrade else { return nil }
-        if higher && !exactQuote(at: selected + 1, higher: true) { return nil }
-        if let fee = reviewSummary?.comparison?.fee, let raw = rawQuoteAmount,
+        if higher && (standaloneOwnerQuote || !exactQuote(at: selected + 1, higher: true)) { return nil }
+        if let fee = currentFee ?? reviewSummary?.comparison?.fee, let raw = rawQuoteAmount,
            let price = CardLogic.amount(higher ? longPrice : judgedPrice) {
-            guard fee >= 0, (amount * 100).rounded() == (price * 100).rounded() - (raw * 100).rounded() - Double(fee)
+            guard fee >= 0, let sale = CardLogic.cents(price), let basis = CardLogic.cents(raw),
+                  CardLogic.cents(amount) == sale - basis - fee
             else { return nil }
         }
         return amount
@@ -662,9 +825,20 @@ public extension Card {
     var gradingGainAmount: Double? { supportedGain(higher: false) }
     var longGainAmount: Double? { supportedGain(higher: true) }
     var submissionGainAmount: Double? { guideScenarioOnly ? nil : gradingGainAmount }
-    var meetsGradingTarget: Bool { worthGrading && gradingGainAmount != nil }
+    internal var supportedAdvice: Bool {
+        guard !productConflict, (gradingStatus ?? "").isEmpty, !standaloneOwnerQuote else { return false }
+        if !ownGrade.isEmpty || guideScenarioOnly { return true }
+        if aiEV == nil && aiProbMap.isEmpty && priceProduct.isEmpty && priceBinding == nil { return true }
+        return supportedAIValue != nil
+    }
+
+    var meetsGradingTarget: Bool {
+        guard worthGrading, supportedAdvice, let gain = CardLogic.cents(gradingGainAmount) else { return false }
+        return currentTarget.map { gain >= $0 } ?? true
+    }
     var meetsHigherTarget: Bool {
-        guard longShot, longGainAmount != nil else { return false }
+        guard longShot, supportedAdvice, let gain = CardLogic.cents(longGainAmount),
+              currentTarget.map({ gain >= $0 }) ?? true else { return false }
         if let limit = priceCeiling { return Int(longGrade).map { $0 <= limit } == true }
         return true
     }
@@ -692,7 +866,9 @@ public extension Card {
 
     /// How likely the AI grader holds each grade from 1 to 10 (0 to 1), in that order; empty when it has not graded the card.
     var aiProbabilities: [Double] {
-        guard !aiGradingPaused, !aiProbMap.isEmpty else { return [] }
-        return (1 ... 10).map { aiProbMap[String($0)] ?? 0 }
+        guard !aiGradingPaused, !aiProbMap.isEmpty, aiProbMap.values.allSatisfy({ (0...1).contains($0) }) else { return [] }
+        let p = (1 ... 10).map { aiProbMap[String($0)] ?? 0 }
+        guard p.contains(1), p.filter({ $0 > 0 }).count > 1 else { return p }
+        return p.map { min($0, Double(1).nextDown) }
     }
 }

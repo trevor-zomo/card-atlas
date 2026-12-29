@@ -731,6 +731,8 @@ public final class AppStore: ObservableObject {
     @discardableResult
     func replaceCard(_ updated: Card) -> Bool {
         guard let idx = state.cards.firstIndex(where: { $0.cardId == updated.cardId }) else { return false }
+        var updated = updated
+        updated.applyPriceSettings(state.settings)
         let previous = state.cards[idx]
         refreshGeneration += 1
         let queued = previous != updated && [previous, updated].contains {

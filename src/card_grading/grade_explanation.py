@@ -246,12 +246,14 @@ def require_pair(view):
                   advice=PAIR_ADVICE, ai_paused=True, prediction=None, within_one=None, ceiling=None,
                   edge_status="pending", edge_ceilings=[], conflict=False, warnings=[], limiter=PAIR_SUPPORT,
                   front_corners=None, back_corners=None)
+    review.pop("evidence_limit", None)
     review["explanation"].update(basis=PAIR_ADVICE, support=PAIR_SUPPORT, outlook=PAIR_OUTLOOK, factors=[])
     own = prices.own_grade(view)
     view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None,
                                   source="owner" if own else "none", grade=own, interval=None)
     view.update(ai_grade="", ai_expected="", ai_probs="", ai_model="", ai_prob_map={},
-                scan_grade="", condition_grade="", centring_grade="")
+                scan_grade="", condition_grade="", centring_grade="", submission_eligible=False,
+                corners_seen="", back_corners_seen="")
     # A staged identity check can discover a conflict after the price view was built.
     view.update(worth_grading=False, long_shot=False, closer_look="", ai_ev=None, grading_gain="", long_gain="",
                 judged_grade="", judged_price="", long_grade="", long_price="",

@@ -396,6 +396,7 @@ struct CardAIGradeSectionView: View {
 
             if let grade = card.aiGradeNumber {
                 let probabilities = card.aiProbabilities
+                let verified = card.supportedAIValue
 
                 HStack(alignment: .center, spacing: 14) {
                     Text("\(grade)")
@@ -415,7 +416,7 @@ struct CardAIGradeSectionView: View {
                                 .foregroundStyle(AppColors.muted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        if let value = card.aiEV {
+                        if let value = verified {
                             FlowLayout(spacing: 6) {
                                 PillBadge(text: "\(percent(value.p8Plus)) an 8 or better", tone: .neutral, compact: true)
                                 PillBadge(text: "\(percent(value.p9Plus)) a 9 or better", tone: .neutral, compact: true)
@@ -430,21 +431,20 @@ struct CardAIGradeSectionView: View {
                     AIGradeBars(probabilities: probabilities, likeliest: grade)
                 }
 
-                if let value = card.aiEV, value.aboveLimit, let basis = card.modelPriceBasis {
-                    NoticeBanner(
-                        text: "The model includes grades above the scan limit. Its hypothetical gain of "
-                            + "\(CollectorStyle.signedMoney(value.expectedNet)) against \(basis) after fees is excluded from submission recommendations.",
-                        tone: .warn
-                    )
-                } else if let value = card.aiEV, let basis = card.modelPriceBasis {
+                if card.modelAboveLimit {
+                    NoticeBanner(text: "The model includes grades above the scan limit. Check the grade before estimating a gain.", tone: .warn)
+                } else if let value = verified, let basis = card.modelPriceBasis {
                     NoticeBanner(
                         text: "The model’s hypothetical average gain is \(CollectorStyle.signedMoney(value.expectedNet)) after the \(CardLogic.formatMoney(value.fee)) fee "
-                            + "against \(basis) of \(CardLogic.formatMoney(value.rawValue)). Exact prices cover \(percent(value.pCovered)) of outcomes."
-                            + (value.profitChance.map { " Estimated chance of profit is \(percent($0))." }
-                                ?? " Profit chance is unknown. The average uses the nearest lower grade with a price, or the raw price."),
+                            + "against \(basis) of \(CardLogic.formatMoney(value.rawValue)). All possible grades have exact prices."
+                            + " Estimated chance of profit is \(percent(value.pProfitable)).",
                         tone: .neutral,
                         systemImage: "function"
                     )
+                } else if let coverage = card.exactModelCoverage, coverage < 1 {
+                    NoticeBanner(text: "Exact prices cover \(percent(coverage)) of model outcomes. Check the missing prices before estimating a gain.", tone: .warn)
+                } else if card.aiEV != nil {
+                    NoticeBanner(text: "Check the fee, grades and prices before using this estimate.", tone: .warn)
                 } else {
                     Text("Add raw and graded prices to estimate the gain after fees.")
                         .font(.note)
@@ -472,9 +472,8 @@ struct CardAIGradeSectionView: View {
         }
     }
 
-    /// A likelihood from 0 to 1 as a whole percentage.
     private func percent(_ share: Double) -> String {
-        "\(Int((share * 100).rounded()))%"
+        CardLogic.probabilityLabel(share)
     }
 }
 
@@ -494,7 +493,7 @@ private struct AIGradeBars: View {
                 let isLikeliest = grade == likeliest
                 VStack(spacing: 3) {
                     // (a share too small to read as a bar gets no figure)
-                    Text(share >= 0.045 ? "\(Int((share * 100).rounded()))%" : " ")
+                    Text(share >= 0.045 ? CardLogic.probabilityLabel(share) : " ")
                         .font(.fine.weight(.semibold).monospacedDigit())
                         .foregroundStyle(isLikeliest ? AppColors.accent : AppColors.muted)
                         .lineLimit(1)
@@ -519,8 +518,8 @@ private struct AIGradeBars: View {
         .accessibilityLabel("How likely each PSA grade is")
         .accessibilityValue(
             probabilities.enumerated()
-                .filter { $0.element >= 0.045 }
-                .map { "PSA \($0.offset + 1): \(Int(($0.element * 100).rounded())) percent" }
+                .filter { $0.element > 0 }
+                .map { "PSA \($0.offset + 1): \(CardLogic.probabilityLabel($0.element))" }
                 .joined(separator: ", ")
         )
     }
@@ -556,7 +555,7 @@ struct CardValueLadderSectionView: View {
             }
 
             if rows.isEmpty {
-                Text(card.hasUnconfirmedPrice ? "The guide matched the number alone. Check both scans." :
+                Text(card.hasUnconfirmedPrice ? "Check the card identity and refresh the listing before using prices." :
                      "No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
                     .font(.reading)
                     .foregroundStyle(AppColors.muted)
@@ -614,7 +613,7 @@ struct CardValueLadderSectionView: View {
                     + (card.longGrade.isEmpty ? "" : " at PSA \(card.longGrade)"),
                 tone: .gold
             )
-        } else if card.hasSubmissionQuote && !card.gradingNote.isEmpty {
+        } else if card.submissionGainAmount != nil && !card.gradingNote.isEmpty && card.ownGrade != "" {
             NoticeBanner(text: "Grading: \(card.gradingNote)", tone: .neutral)
         }
     }

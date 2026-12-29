@@ -122,20 +122,18 @@ extension AppStore {
         let queued = submissionQueueCards
         guard let total = state.submission else { return !queued.isEmpty }
         guard total.cards == queued.count, !queued.contains(where: \.unreliableSubmission) else { return true }
+        func cents(_ text: String) -> Int? { CardLogic.cents(CardLogic.amount(text)) }
+        guard let fee = CardLogic.cents(state.settings.fee), fee >= 0, let fees = cents(total.fees),
+              Double(fees) == Double(fee) * Double(queued.count), let net = cents(total.net),
+              let raw = cents(total.rawValue), let graded = cents(total.gradedValue),
+              net == graded - raw - fees else { return true }
         // Older summaries did not include every grade or the eligibility decision.
         guard !queued.isEmpty, queued.allSatisfy({ $0.submissionEligible != nil && $0.priceUnconfirmed != nil })
         else { return false }
-        func cents(_ text: String) -> Double? {
-            guard let value = CardLogic.amount(text), (value * 100).isFinite else { return nil }
-            return (value * 100).rounded()
-        }
-        guard let fees = cents(total.fees), fees >= 0, let net = cents(total.net),
-              let raw = cents(total.rawValue), let graded = cents(total.gradedValue),
-              net == graded - raw - fees else { return true }
-        var expectedRaw = 0.0, expectedGraded = 0.0
+        var expectedRaw = 0, expectedGraded = 0
         for card in queued {
             // A held row contributes the same raw value to each side. Its fee still counts.
-            let base = ((card.rawQuoteAmount ?? 0) * 100).rounded()
+            let base = CardLogic.cents(card.rawQuoteAmount) ?? 0
             expectedRaw += base
             if base > 0, card.hasSubmissionQuote {
                 guard let sale = cents(card.judgedPrice) else { return true }
