@@ -164,8 +164,10 @@ function drawSession() {
     const scanner = state.scanner && !blocked && !requiresNonFeeder(card) && !protectedDraft() && !feedRecovery;
     if (blocked || requiresNonFeeder(card)) instructions.append(centerText(blocked || fileAdvice));
     if (scanner) {
-      if (!preparedRescan && guidedScannerReady())
+      if (guidedScannerReady())
         actions.append(button(pilotMode ? "Review pilot · 1 card" : "Review 600 dpi pass", () => scanSession(card, session.step), true));
+      else if (!preparedRescan && !photos.length)
+        instructions.append(centerText("Open Scanner settings to find and choose a scanner before reviewing a pass."));
       if (!photos.length) actions.append(button("Scanner settings", () => prepareRescan("feeder", card, session.step)));
     } else if (protectedDraft()) instructions.append(centerText(protectedDraftNote(protectedDraft())));
     if (submitting || photos.length) instructions.append(centerText("Finish or clear your current photo selection in Add cards."));

@@ -112,6 +112,8 @@
 .photo-tools { display: flex; align-items: center; gap: 6px; }
 .photo-actions { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
 .scanner-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+#scanner-dot { background: currentColor; }
+.modebar .scanner-choice { color: var(--accent); background: var(--accent-soft); }
 .modebar { display: flex; gap: 6px; flex-wrap: wrap; }
 .modebar .pill { white-space: normal; overflow-wrap: anywhere; }
 #intake #noscanner { margin: 8px 0 0; }

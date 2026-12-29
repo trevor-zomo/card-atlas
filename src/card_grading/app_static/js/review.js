@@ -144,11 +144,79 @@ function openSavedTip(tip) {
   if (cell && !cell.disabled) cell.click();
 }
 
-function originalButtons(card) {
-  return ["front", "back"].filter(side => card[side + "_original"]).map(side =>
-    reviewButton("Original " + side, () => openLightbox(
-      "/image/original/" + encodeURIComponent(card.card_id) + "/" + side,
-      (nice(card.player) || card.card_id) + " · Uncropped " + side)));
+function originalButtons(card, evidence = null) {
+  return ["front", "back"].filter(side => card[side + "_original"]).map(side => {
+    const page = card.protection ? null : evidence ? evidence[side] : incomingPage(card, side);
+    const extra = extraRows(page);
+    const button = reviewButton("Original " + side, () => openOriginal(card, side, page));
+    if (extra) button.append(h("small", {}, extra + " unverified " + (extra === 1 ? "row" : "rows")));
+    return button;
+  });
+}
+
+// Only confirmed rescans share axes. A possible duplicate can also have a
+// same_as value and must keep its own measurements and original pages.
+const primaryScanId = card => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id;
+function siteNames(sites) {
+  return ["front", "back"].map(side => {
+    const names = sites.filter(site => site.startsWith(side + " ")).map(site => site.slice(side.length + 1));
+    if (names.length === 4 && names.every(name => name.includes("-"))) return "All four " + side + " corners";
+    return names.length ? nice(side) + " " + names.join(", ") : "";
+  }).filter(Boolean).join(" · ");
+}
+
+function backingAdvice(card, evidence, linked) {
+  const {front, back, supported, unsupported, review, conflicts, inconsistent, held} = evidence;
+  if (card.backing_sites === "missing") return "Restore the missing or changed original transfer before measuring.";
+  for (const [side, page] of [["front", front], ["back", back]]) {
+    if (!page) continue;
+    if (page.issue === "dpi") return "Check the " + side + " original. Its scanner resolution is inconsistent.";
+    if (page.issue === "padding") return "Check the " + side + " original for padding or repeated rows.";
+    if (page.issue === "outline") return "Check the " + side + " original. A single outline could not be measured.";
+    if (page.issue) return "Check the saved " + side + " measurement record. It could not be read.";
+    if (page.paired !== true) return "Check the " + side + " page against its original Epson transfer.";
+  }
+  if (card.backing_sites === "unverified") return "Check both pages against the original Epson transfer.";
+  if (inconsistent || !supported && card.backing_sites) return "Check the saved corner records and measure again.";
+  if (!supported) return "Measure the saved scans to check corner support.";
+  const compare = [];
+  if (conflicts.length) compare.push("Compare conflicting measurements · " + siteNames(conflicts) + ".");
+  if (review.length) {
+    const where = linked && !extraRows(front) && !extraRows(back) ? " in the linked originals" : "";
+    const sites = review.length === unsupported.length ? "" : " · " + siteNames(review);
+    compare.push("Check the extra JPEG rows" + where + sites + ".");
+  }
+  if (compare.length) return compare.join(" ");
+  if (supported.length < 8) return "Check the edges in both originals.";
+  return held ? "This pair alone lacks complete backing. Compare the linked scans." : "";
+}
+
+function scanBacking(card, includeRescan = false) {
+  const evidence = backingCoverage(card);
+  if (!evidence) return null;
+  const {supported, unsupported, held} = evidence;
+  const primary = primaryScanId(card);
+  const linked = primary !== card.card_id || state.cards.some(c => c.duplicate === "rescan" && c.same_as === primary);
+  const counts = ["front", "back"].map(side => {
+    const n = savedTips(card, side) ?? card[side === "front" ? "corners_seen" : "back_corners_seen"];
+    return (typeof n === "number" || typeof n === "string") && /^[0-4]$/.test(String(n)) ? Number(n) : null;
+  });
+  const measured = counts.every(n => n !== null) ? (counts[0] + counts[1]) + "/8 measured" :
+    counts.map((n, i) => n !== null ? n + "/4 " + (i ? "back" : "front") + " measured" : "").filter(Boolean).join("") ||
+    "Measurement unknown";
+  const originals = originalButtons(card, evidence);
+  const advice = backingAdvice(card, evidence, linked);
+  return h("div", {className:"paper-summary"},
+    h("div", {className:"paper-counts"}, h("strong", {}, measured),
+      h("strong", {title:"The same pass must show the corner, 0.5 mm of backing on both edges and a clear crop."},
+        supported ? supported.length + "/8 supported" : "Support unknown")),
+    h("div", {className:"muted"}, linked ? "Sites on primary " + primary + " · 0.5 mm backing required" :
+      "Support requires 0.5 mm backing and a clear crop."),
+    unsupported?.length > 0 && h("div", {}, "Unsupported · ", siteNames(unsupported)),
+    advice && h("div", {className:"paper-advice"}, held && h("b", {}, "AI grading paused. "), advice),
+    originals.length ? h("div", {className:"original-actions"}, originals) :
+      h("div", {className:"muted"}, "No originals available for this scan."),
+    includeRescan && card.grade_review?.action === "rescan" && gradeActionButton(card));
 }
 
 function renderCardReview(card) {
@@ -180,6 +248,7 @@ function renderCardReview(card) {
     card.miscut ? "Standard grading and guide prices are paused for this copy." :
     r.limiter || card.condition_note || summary.reason;
   const next = gradeActionButton(card);
+  const paper = backingCoverage(card);
   const immediate = h("div", {className:"review-actions"});
   if (needsPair && next) immediate.append(next);
   else if (card.miscut) {
@@ -190,8 +259,10 @@ function renderCardReview(card) {
     if (item) immediate.append(reviewButton("Review identity",
       () => openIdentities(item.status === "later" ? "later" : "active", card.card_id), "small primary"));
     immediate.append(...originalButtons(card));
-  } else if (next) immediate.append(next);
-  else if (!card.ai_grade && card.front_file && state.grader?.reachable !== false) {
+  } else if (next) {
+    // Check the originals before deciding whether another pass is needed.
+    if (!paper || r.action !== "rescan") immediate.append(next);
+  } else if (!card.ai_grade && card.front_file && state.grader?.reachable !== false && !paper?.held) {
     const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
     button.disabled = aiGradingCard;
     immediate.append(button);
@@ -358,12 +429,12 @@ function prepareRescan(source, sessionCard, step) {
   validateBox();
   preparedRescan = {...target, single: $("single").checked, resolution: $("resolution").value};
   $("prepared-card").hidden = false;
-  $("prepared-label").textContent = "Rescanning " + centerCardLabel(card) + ". One card only.";
+  $("prepared-label").textContent = "Rescanning " + centerCardLabel(card) + ". Both sides of one card only.";
   if (source === "photos") {
     clearPhotoCheck();
     $("photo-second").checked = true;
     $("photo-rescan").hidden = false;
-    $("photo-rescan-note").textContent = "Choose only new photos of " + (nice(card.player) || card.card_id) +
+    $("photo-rescan-note").textContent = "Pair a new front and back photo of " + (nice(card.player) || card.card_id) +
       ". The library checks the match after identification.";
   } else {
     $("second").checked = true;
@@ -374,7 +445,8 @@ function prepareRescan(source, sessionCard, step) {
     $("resolution").value = "600";
   }
   updateScanMode();
-  $({folder:"folder", feeder:"scan", photos:"choose-photos"}[source]).focus();
+  const setup = !scannersLoaded || !detectedScanners.length ? "refreshscanners" : pilotMode ? "pilot-device" : "device";
+  $({folder:"folder", feeder:scannerReady() ? "scan" : setup, photos:"choose-photos"}[source]).focus();
 }
 $("rescan-photos").onclick = () => prepareRescan("photos");
 $("rescan-feeder").onclick = () => prepareRescan("feeder");

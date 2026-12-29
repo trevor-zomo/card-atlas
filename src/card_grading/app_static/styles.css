@@ -358,11 +358,13 @@ a { color: var(--accent); }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 4px; }
 .two-col label { margin-top: 4px; }
 
-#failedscans { border-color: var(--warn-ring); background: color-mix(in srgb, var(--warn-solid) 5%, var(--panel)); }
 .failrow { display: flex; gap: 8px 10px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); flex-wrap: wrap; }
-.failrow .grow { flex: 1; min-width: 180px; }
-.failrow .grow b { display: block; font-size: 14px; }
-.failrow .grow small { color: var(--muted); font-size: 12px; }
+.failrow .grow { flex: 1 1 290px; min-width: 0; overflow-wrap: anywhere; }
+.failrow .grow b { display: block; font-size: 15px; }
+.failrow .grow small { display: block; color: var(--muted); font-size: 14px; }
+.failrow .check { margin-top: 6px; font-size: 15px; }
+.failrow .transfer-note { margin: 6px 0 0; font-size: 15px; line-height: 1.45; }
+.failrow button { min-height: 42px; }
 
 #lastgrid { margin: 12px 0 0; }
 .asideload { margin-top: 14px; padding: 6px 0 4px; font-size: 13px; font-weight: 650; color: var(--muted); }

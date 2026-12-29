@@ -110,8 +110,7 @@ function showTab(name, keep = true) {
     button.setAttribute("aria-selected", String(active));
     button.tabIndex = active ? 0 : -1;
   }
-  // Restoring a tab or opening the calibration link must not contact devices.
-  // Find scanner starts discovery. A confirmed automatic selection can also do so.
+  // Only Find scanner and the calibration Refresh button start discovery.
   // what is known of the card reader is from the last look at it: look again when that was a while ago
   if ((name === "home" || name === "scan" || name === "tools") && state.reader && Date.now() - readerAsked > 30000) checkReader(false);
   if ((name === "home" || name === "scan" || name === "tools") && state.grader && Date.now() - graderAsked > 30000) checkGrader(false);
@@ -401,7 +400,7 @@ async function refreshAfterSave(message = "Saved") {
 
 function hasLibraryWork() {
   return selected || selectedIds.size || cardEdits.size || preparedRescan || photos.length || protectedImport("folder") ||
-    feedReview || feedPosting || feedRecovery ||
+    feedReview || feedPosting || feedRecovery || protectedRetries.size ||
     document.querySelector("dialog[open]") || document.activeElement?.matches("input, textarea, select");
 }
 function holdLibrary() {
@@ -426,8 +425,8 @@ async function refresh() {
     }
     inspectCache = {};
     activeSet = null;
-    resetScanners();
   }
+  if (previous !== incoming || state.library !== snapshot.library || snapshot.scanner !== true) resetScanners();
   libraryChanged = false;
   state = snapshot;
   rememberVisit();
@@ -508,57 +507,76 @@ function renderReader() {
 async function setting(name, value) {
   try { await api("/api/settings", { [name]: value }); await refresh(); return true; } catch (error) { toast(error.message); await refresh().catch(() => {}); return false; }
 }
-function resetScanners() {
+function resetScanners(message = "") {
   scannerDiscovery++;
   scannersLoaded = pilotAvailable = false;
   $("refreshscanners").disabled = false;
-  scannerError = "";
+  scannerError = message;
   clearScannerList();
 }
 function clearScannerList() {
   detectedScanners = [];
-  $("device").value = $("pilot-device").value = "";
-  $("device").replaceChildren(h("option", {value:""}, "Auto (first Epson card scanner)"));
-  $("pilot-device").replaceChildren(h("option", {value:""}, "Choose a scanner"));
+  for (const id of ["device", "pilot-device", "cal-device"]) {
+    $(id).replaceChildren(h("option", {value:""}, id === "cal-device" ? "Select Refresh to find scanners" : "Choose a scanner"));
+    $(id).value = "";
+  }
 }
 
+// Devices can have identical display names. Keep the transport and address
+// visible in the picker and show the exact SANE name again at confirmation.
+const scannerAddress = name => name.replace(/^epsonds:net:/, "Wi-Fi · ").replace(/^epsonds:libusb:/, "USB · ");
+function scannerLabel(item) {
+  const endpoint = scannerAddress(item.device);
+  return item.label && item.label !== item.device ? endpoint + " · " + item.label : endpoint;
+}
+const driverHelp = "To use the FF-680W pilot, install the private driver on the library computer, then refresh.";
 async function loadScanners(notifyUser) {
-  if (!state.scanner || $("refreshscanners").disabled) return;
+  if (state.scanner !== true || !state.home?.source?.key || $("refreshscanners").disabled || disconnected() ||
+      document.hidden || signingIn || feedPosting || submitting || calSubmitting || busy("scan")) return;
   cancelFeedReview();
-  const discovery = ++scannerDiscovery, key = state.home?.source?.key;
-  const stale = () => discovery !== scannerDiscovery || key !== state.home?.source?.key;
+  const discovery = ++scannerDiscovery, key = state.home.source.key, root = state.library;
+  const stale = () => discovery !== scannerDiscovery || key !== state.home?.source?.key || root !== state.library;
+  const previous = $("device").value, chosen = $("pilot-device").value;
   $("refreshscanners").disabled = true;
   scannerError = "";
-  pilotAvailable = false;
+  scannersLoaded = pilotAvailable = false;
   updateScanMode();
+  gateCalibration();
   try {
-    const info = await api("/api/scanners");
+    // Verify the destination before contacting any device. A redirect or a
+    // sign-in must never replay discovery without another deliberate click.
+    const capabilities = await checkCaptureSupport({}, true);
     if (stale()) return;
-    const found = info.scanners || [], epsons = found.filter(pilotDevice);
-    // A listed Epson alone says nothing about the private driver's availability.
-    const capabilities = epsons.length ? await captureCapabilities().catch(() => null) : null;
+    if (document.hidden || disconnected() || busy("scan") || state.scanner !== true)
+      throw new Error("Scanner setup changed. Refresh the scanner list when ready.");
+    const info = await requestJSON("/api/scanners", {cache:"no-store", redirect:"error"});
     if (stale()) return;
+    if (info?.installed !== true || !Array.isArray(info.scanners))
+      throw new Error("The server couldn’t list scanners. Check the scanner software or use Photos or Folder.");
+    const found = info.scanners.filter(item => validScannerName(item?.device));
+    if (new Set(found.map(item => item.device)).size !== found.length)
+      throw new Error("The scanner list includes a repeated address. Check the connections and refresh.");
+    const epsons = found.filter(pilotDevice), preferred = info.scanners.filter(item => item?.preferred === true);
     detectedScanners = found;
     scannersLoaded = true;
-    pilotAvailable = capabilities?.ff680w_pilot === true && capabilities?.feeder_confirmation === true;
-    const prev = $("device").value || remember("device", "");
-    $("device").replaceChildren(
-      h("option", { value: "" }, "Auto (first Epson card scanner)"),
-      ...detectedScanners.map(item => h("option", { value: item.device },
-        item.label + (item.preferred ? " (card scanner)" : ""))));
-    $("device").value = detectedScanners.some(item => item.device === prev) ? prev : "";
-    const chosen = $("pilot-device").value;
+    pilotAvailable = !!epsons.length && capabilities.ff680w_pilot === true;
+    // A sole preferred device may be preselected on first discovery. If a
+    // previous selection vanished, never silently substitute another device.
+    const candidate = previous || (preferred.length === 1 ? preferred[0].device : "");
+    $("device").replaceChildren(h("option", {value:""}, "Choose a scanner"),
+      ...found.map(item => h("option", {value:item.device}, scannerLabel(item))));
+    $("device").value = found.some(item => item.device === candidate) ? candidate : "";
+    if (found.length && !$("device").value) $("scanoptions").open = true;
     $("pilot-device").replaceChildren(h("option", {value:""}, "Choose a scanner"),
-      ...epsons.map(item => h("option", {value:item.device},
-        item.device.replace(/^epsonds:net:/, "Wi-Fi · ").replace(/^epsonds:libusb:/, "USB · "))));
+      ...epsons.map(item => h("option", {value:item.device}, scannerLabel(item))));
     $("pilot-device").value = epsons.some(item => item.device === chosen) ? chosen : "";
     if (notifyUser && detectedScanners.length) toast(`Found ${detectedScanners.length} scanner${detectedScanners.length === 1 ? "" : "s"}`);
   } catch (error) {
     if (stale()) return;
     clearScannerList();
-    scannersLoaded = true;
-    scannerError = "Couldn’t check for scanners. Try again or choose Photos.";
-    if (notifyUser) toast(error.message);
+    scannerError = error.status === 401 ? "Sign in to CardAtlas, then refresh the scanner list." :
+      error.status || error instanceof TypeError ? "Couldn’t check this server. Reconnect or update CardAtlas, then refresh." : error.message;
+    if (notifyUser) toast(scannerError);
   } finally {
     if (!stale()) {
       $("refreshscanners").disabled = false;
@@ -569,17 +587,39 @@ async function loadScanners(notifyUser) {
 }
 function selectedScanner() {
   const name = $(pilotMode ? "pilot-device" : "device").value;
-  return detectedScanners.find(item => item.device === name && (!pilotMode || pilotDevice(item)));
+  const item = listedScanner(name);
+  return item && (!pilotMode || (pilotAvailable && pilotDevice(item))) ? item : null;
+}
+function validScannerName(name) {
+  return typeof name === "string" && !!name && name.trim() === name && !/[\x00-\x1f\x7f]/.test(name) &&
+    (!name.startsWith("epsonds:") || /^epsonds:[^\s:]+:\S+$/.test(name));
+}
+function listedScanner(name) {
+  if (state.scanner !== true || !scannersLoaded || $("refreshscanners").disabled || scannerError || !validScannerName(name))
+    return null;
+  const matches = detectedScanners.filter(item => item.device === name);
+  return matches.length === 1 ? matches[0] : null;
 }
 function scannerReady() {
-  if (!state.scanner || $("refreshscanners").disabled || scannerError) return false;
-  if (pilotMode) return scannersLoaded && pilotAvailable && !!selectedScanner();
-  return $("device").value ? !!selectedScanner() : detectedScanners.some(item => item.preferred);
+  return !!selectedScanner();
+}
+function scannerHelp(ready, checking) {
+  if (!state.scanner) return "This server doesn’t have scanner software (SANE). Choose Photos or Folder to add existing scans.";
+  if (!state.home?.source?.key) return "The library couldn’t be verified. Update the server before using the feeder.";
+  if (checking || scannerError) return scannerError;
+  if (!scannersLoaded) return "Connect the scanner by USB or Wi-Fi, then select Find scanner.";
+  if (!detectedScanners.length) return "No scanner found. Check power and USB or Wi-Fi, then refresh. You can also use Photos or Folder.";
+  const missingDriver = !pilotAvailable && detectedScanners.some(pilotDevice);
+  if (pilotMode && !pilotAvailable) return missingDriver ? driverHelp :
+    "No compatible Epson FF-680W was found. Check its connection and refresh, or choose Standard.";
+  if (!ready) return pilotMode ? "Choose a listed Epson FF-680W for this pass." :
+    "Choose one scanner in Scanner settings. Check its address before confirming.";
+  return missingDriver ? driverHelp : "";
 }
 function updateScanMode() {
   const chips = [h("span", { className: "pill" }, pilotMode ? "600 dpi · Duplex · JPEG 100" : `${$("resolution").value} dpi`)];
   if (pilotMode) chips.push(h("span", {className:"pill"}, "Overscan + paper end"));
-  const device = selectedScanner(), ready = scannerReady();
+  const device = selectedScanner(), ready = !!device;
   const checking = state.scanner && $("refreshscanners").disabled;
   // If support disappears, leave the pilot selected and blocked. Changing to
   // standard scanning always takes a deliberate action.
@@ -591,25 +631,17 @@ function updateScanMode() {
   $("pilot-cards").hidden = $("second").checked;
   $("pilot-hint").textContent = $("second").checked ? "Second look uses one card only." :
     "Load exactly the selected count. A second look takes one card.";
-  $("refreshscanners").hidden = !state.scanner;
-  $("refreshscanners").textContent = checking ? "Looking…" : ready ? "Refresh" : "Find scanner";
+  $("refreshscanners").hidden = !state.scanner || !state.home?.source?.key;
+  $("refreshscanners").textContent = checking ? "Looking…" : scannersLoaded ? "Refresh" : "Find scanner";
   $("scanner-dot").hidden = !ready;
-  $("scanner-dot").className = "dot emerald";
   $("source-feeder").title = ready ? "Scanner ready" : "Scanner setup";
-  const help = !state.scanner ? "This server doesn’t have scanner software (SANE). Choose Photos or Folder to add existing scans."
-    : !state.home?.source?.key ? "The library couldn’t be verified. Update the server before using the feeder."
-    : checking ? "" : scannerError || (pilotMode && !pilotAvailable
-      ? "The FF-680W pilot is unavailable. Refresh the scanner list or choose Photos or Folder."
-      : pilotMode && !device ? "Choose a listed Epson FF-680W for this pass."
-      : ready ? "" : detectedScanners.length
-      ? "Choose your scanner in Scanner settings, or connect an Epson card scanner."
-      : "Connect the scanner by USB or Wi-Fi, then select Find scanner. You can also add photos or a folder of scans.");
+  const help = scannerHelp(ready, checking);
   $("noscanner").textContent = help;
   $("noscanner").hidden = !help;
   $("scanoptions").hidden = !state.scanner || pilotMode;
-  chips.push(h("span", {className: "pill" + (ready ? " good" : "")},
-    checking ? "Checking for scanners…" : ready ? device?.label || "Scanner ready" :
-      pilotMode && pilotAvailable ? "Choose scanner" : scannersLoaded ? "No scanner found" : "Scanner not checked"));
+  chips.push(h("span", {className: ready ? "pill scanner-choice" : "pill", title:device?.label || ""},
+    checking ? "Checking for scanners…" : ready ? scannerAddress(device.device) : scannerError ? "Scanner unavailable" :
+      detectedScanners.length ? "Choose scanner" : scannersLoaded ? "No scanner found" : "Scanner not checked"));
   if ($("second").checked) chips.push(h("span", { className: "pill warn" }, "Second look active"));
   if (!pilotMode && $("fullarea").checked) chips.push(h("span", { className: "pill" }, "Full scan area"));
   if (!pilotMode && $("single").checked) chips.push(h("span", { className: "pill" }, "Fronts only"));

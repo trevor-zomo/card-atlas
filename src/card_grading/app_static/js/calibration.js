@@ -126,11 +126,12 @@ function showCalibrationDevices(preferSession = false) {
   const session = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const previous = picker.value;
   const preferred = (preferSession && session?.device) || previous || session?.device || $("device").value;
-  const devices = detectedScanners.filter(s => s.preferred);
+  const devices = detectedScanners.filter(s => s.preferred === true);
   picker.replaceChildren(h("option", { value: "" }, !state.scanner ? "Scanner software unavailable" :
-    !scannersLoaded ? "Looking for scanners…" : devices.length ? "Choose a scanner" : "No Epson scanner detected"),
-    ...devices.map(s => h("option", { value: s.device }, s.label)));
-  picker.value = devices.some(s => s.device === preferred) ? preferred : devices.length === 1 ? devices[0].device : "";
+    !scannersLoaded ? "Select Refresh to find scanners" : devices.length ? "Choose a scanner" : "No Epson scanner detected"),
+    ...devices.map(s => h("option", { value: s.device }, scannerLabel(s))));
+  picker.value = devices.some(s => s.device === preferred) ? preferred :
+    !preferred && devices.length === 1 ? devices[0].device : "";
   if (calibrationData && !calLoading && picker.value !== previous) {
     // Discovery can finish after the saved test loads. Reconnecting the same
     // scanner must not switch to a different speed and restart at edge A.
@@ -143,22 +144,22 @@ function gateCalibration() {
   const job = lanes.scan, busyNow = job?.state === "running" || !!calSubmitting || feedPosting || submitting;
   const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
-  const unavailable = calCardDriver() && !calibrationData?.card_driver;
+  const unavailable = calCardDriver() && (!calibrationData?.card_driver || (scannersLoaded && !pilotAvailable));
   const mode = calSlot && calProfile(calSlot.split("/")[0])?.card_mode;
   const unsupported = !calSupports(mode);
-  const device = detectedScanners.find(item => item.preferred && item.device === $("cal-device").value);
-  const needsEpson = calCount() === 10 && (!device || !pilotDevice(device));
+  const device = listedScanner($("cal-device").value);
+  const needsEpson = (calCount() === 10 || calCardDriver()) && (!device || !pilotDevice(device));
   const noSpeed = calCardDriver() && $("cal-speed").value !== "default" &&
     !calCheck()?.speeds.includes($("cal-speed").value);
   const opts = calOptions(), check = calCheck();
   const noDetail = opts.detail && check?.formats && check.jpeg_range?.[1] !== 100;
   const noDetection = opts.double_feed !== "default" && check?.double_feed && !check.double_feed.includes(opts.double_feed);
   const checking = calSubmitting === "inspection" || (job?.state === "running" && job.kind === "inspection");
-  $("cal-inspect").disabled = busyNow || calLoading || !!feedReview || !calibrationData?.card_driver || disconnected() ||
+  $("cal-inspect").disabled = busyNow || calLoading || !!feedReview || !calibrationData?.card_driver || !pilotAvailable || disconnected() ||
     !device || !pilotDevice(device) || !!feedRecovery;
   $("cal-inspect").textContent = checking ? "Checking…" : "Check scanner";
-  $("cal-start").disabled = busyNow || disconnected() || !state.scanner || !state.home?.source?.key || !!feedRecovery ||
-    !!protectedDraft() || $("refreshscanners").disabled || calLoading || !calSlot || !device || !!wrongDevice ||
+  $("cal-start").disabled = busyNow || disconnected() || !state.home?.source?.key || !!feedRecovery ||
+    !!protectedDraft() || calLoading || !calSlot || device?.preferred !== true || !!wrongDevice ||
     unavailable || !!unsupported || noSpeed || needsEpson || !!noDetail || !!noDetection;
   $("cal-speed").disabled = busyNow || calLoading;
   $("cal-quality").disabled = busyNow || calLoading;
@@ -167,17 +168,21 @@ function gateCalibration() {
   $("cal-session").disabled = busyNow || calLoading;
   $("cal-feed").disabled = busyNow || calLoading;
   $("cal-face").disabled = busyNow || calLoading;
-  $("cal-device").disabled = busyNow || calLoading || !calibrationData || !detectedScanners.some(s => s.preferred);
-  $("cal-refresh").disabled = busyNow || !state.scanner || $("refreshscanners").disabled;
+  $("cal-device").disabled = busyNow || calLoading || !calibrationData || !scannersLoaded ||
+    !detectedScanners.some(s => s.preferred === true);
+  $("cal-refresh").disabled = busyNow || disconnected() || !state.scanner || !state.home?.source?.key || $("refreshscanners").disabled;
   $("cal-review-draft").hidden = location.search !== "?calibration=1" || !protectedDraft();
   $("cal-hint").textContent = checking ? "Reading settings only. Leave the feeder empty."
     : busyNow ? "Wait for the feeder to finish before loading another card."
     : feedRecovery ? "Check jobs and saved pages before continuing."
     : protectedDraft() ? protectedDraftNote(protectedDraft())
+    : scannerError ? scannerError
+    : $("refreshscanners").disabled ? "Looking for scanners…"
     : unavailable ? "Saved card driver tests are available for review. The driver is missing on this computer."
+    : !$("cal-device").value && !$("cal-device").disabled ? "Choose the scanner for this pass. Check its address before confirming."
     : !$("cal-device").value ? "Switch on the Epson, connect it by Wi-Fi or USB, then refresh the scanner list."
     : wrongDevice ? "Choose the original scanner or start a new session."
-    : needsEpson ? "Choose an Epson scanner for a ten-card pass."
+    : needsEpson ? "Choose a compatible Epson scanner for this pass."
     : noSpeed ? "This speed is available for review only. Check the scanner or select Device default."
     : noDetail ? "This scanner did not report JPEG 100. Choose Native or check the scanner again."
     : noDetection ? "This sensitivity is available for review only. Choose Device default or check the scanner again."
@@ -575,11 +580,15 @@ $("cal-speed").onchange = $("cal-feed").onchange = $("cal-face").onchange = () =
 };
 $("cal-session").onchange = () => loadCalibration($("cal-session").value);
 $("cal-inspect").onclick = async () => {
+  gateCalibration();
   if ($("cal-inspect").disabled || feedReview || feedPosting) return;
   calSubmitting = "inspection";
   gateCalibration();
   try {
-    await run("/api/calibration/inspect", { device: $("cal-device").value });
+    trackJob(await requestJSON("/api/calibration/inspect", {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify({device:$("cal-device").value})}));
+  } catch (error) {
+    toast(error.message);
   } finally {
     calSubmitting = false;
     gateCalibration();
@@ -595,7 +604,7 @@ function calibrationPass() {
     card_count:calCount(), feed:calFeed(), flipped:calFlipped(),
     ...(options.detail || options.double_feed !== "default" ? {capture_options:options} : {})};
   return {purpose:"calibration", path:"/api/calibration", body, count:body.card_count, title:"Calibration pass",
-    selection:$("cal-session").value, request:calRequest,
+    selection:$("cal-session").value, request:calRequest, privateDriver:calCardDriver(),
     detail:calName(profile) + calExtra(options) + " · Duplex · " + nice(body.feed) + " edge " + edge +
       " first · " + (body.flipped ? "Flipped" : "Original face up")};
 }
