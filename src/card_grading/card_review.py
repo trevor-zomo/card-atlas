@@ -144,7 +144,8 @@ def summary(card: dict, settings: dict, probabilities: dict[int, float], *, capt
     comparison = _comparison(card, own or prediction, settings["fee"])
     if comparison and (
             (captured
-             and (comparison["above_limit"] or review["ai_paused"] or (own and confidence.owner_issue(card))))
+             and (comparison["above_limit"] or review["ai_paused"] or (own and confidence.owner_issue(card))
+                  or (not own and prediction and card.get("submission_eligible") is False)))
             or (card.get("card_id") and not captured
                 and (not own or card.get("price_product") != prices.BY_HAND))):
         # Preserve the requested quote and the reason it cannot fund grading.

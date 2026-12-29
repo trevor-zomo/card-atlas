@@ -133,6 +133,7 @@ def _view(app, rows, plan):
     saved = specimens.inspections(app.library)
     holds = specimens.handling_holds(app.library, rows, records=saved)
     media = _scans(app.library, cards, saved, issues)
+    records_by_id = {row["card_id"]: row for row in rows}
     copies = {key: group for group in storage._best_copies(cards.values(), issues) for key in group["card_ids"]}
     items = {}
     for cid, card in cards.items():
@@ -141,7 +142,10 @@ def _view(app, rows, plan):
             check["stale"] = True
         if cid in holds:
             check["handling"] = holds[cid] + " Keep this card out of the feeder."
-        entry = grading_plan.decision(card, issues.get(cid), check, copies.get(cid), fee, target, cid in prospects)
+        # A compact card omits site and edge evidence. Apply the current holds and
+        # visible values over the complete record, as the individual review does.
+        evidence = records_by_id[cid] | card
+        entry = grading_plan.decision(evidence, issues.get(cid), check, copies.get(cid), fee, target, cid in prospects)
         # Keep an already selected copy frozen across refreshes. The owner must review changed evidence.
         entry["version"] = _revision([entry, card["specimen_id"], card["grade_review"], fee, target])
         items[cid] = entry

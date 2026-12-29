@@ -648,7 +648,21 @@ def _grading_hold(row: dict) -> str:
             return "Add both images or enter your own grade and prices for a manual comparison."
         return ""
     if confidence.scan_record(row):
-        return confidence.owner_issue(row) if own_grade(row) else confidence.projection_issue(row)
+        if own_grade(row):
+            return confidence.owner_issue(row)
+        if problem := confidence.projection_issue(row):
+            return problem
+        if row.get("ai_grade"):
+            from card_grading import grader
+
+            # An exact price at the model grade does not price the other outcomes.
+            # Inspect the positive weights, even when their rounded sum appears complete.
+            weights = grader.parse_probs(row.get("ai_probs"))
+            possible = [g for g, weight in weights.items() if weight > 0]
+            if possible and max(possible) > ruled_out_above(row):
+                return "The model includes grades above the measured limit. Check the grade before estimating a gain."
+            if missing := [str(g) for g in possible if not _price(row, GRADED_FIELDS[g])]:
+                return "Check graded prices. The model includes unquoted grades (" + ", ".join(missing) + ")."
     return ""
 
 
@@ -1094,7 +1108,7 @@ def main(argv: list[str] | None = None) -> None:
     except (PriceError, pricedb.PriceDbError, OSError) as error:
         raise SystemExit(str(error)) from error
 
-    from card_grading import app_cards, confidence, evidence_checks, specimens
+    from card_grading import app_cards, evidence_checks, specimens
 
     with catalogue_lock(args.library):
         _, catalogue_rows = read_catalogue(args.library / CATALOGUE_FILE)
@@ -1108,8 +1122,7 @@ def main(argv: list[str] | None = None) -> None:
                 if duplicates.original(r) and r["card_id"] not in sent]
 
     def listed(title: str, gain, grade) -> None:
-        gains = [(gain(row), row) for row in rows if _price(row, "price_ungraded") > 0
-                 and (not confidence.has_capture(row) or submission_quote(row))]
+        gains = [(gain(row), row) for row in rows if _price(row, "price_ungraded") > 0 and submission_quote(row)]
         worth = sorted(((earned, row) for earned, row in gains if earned is not None and earned >= args.min_gain),
                        key=lambda pair: -pair[0])
         if worth:
@@ -1119,9 +1132,8 @@ def main(argv: list[str] | None = None) -> None:
                   f"ungraded ${row.get('price_ungraded') or '?'}, PSA {grade(row)[0]} ${grade(row)[1]:.0f}: "
                   f"+${earned:.0f}")
 
-    listed(f"Worth grading, judged as a PSA {MAX_JUDGED_GRADE} at most and by what the centring allows",
-           lambda row: grading_gain(row, args.fee), judged_grade)
-    listed("Only if they come back in a higher grade, which a scan cannot tell (their centring allows it)",
+    listed("At the selected grade, before shipping", lambda row: grading_gain(row, args.fee), judged_grade)
+    listed("Hypothetical gain at a higher grade, before shipping",
            lambda row: None if (earned := grading_gain(row, args.fee)) is not None and earned >= args.min_gain
            else long_shot_gain(row, args.fee),
            long_shot)
