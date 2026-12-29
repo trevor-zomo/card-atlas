@@ -71,6 +71,24 @@ def change(api, cid, **fields):
     app.write_catalogue(api.library, columns, rows)
 
 
+@pytest.mark.parametrize("tail", [.0005, .0001, .00001])
+def test_fully_inspected_proposal_cannot_spend_an_unpriced_outcome(api, tail):
+    change(api, "a", own_grade="", ai_probs=grader.format_probs({8: 1 - tail, 10: tail}),
+           price_product=prices.BY_HAND, price_psa8="84.50", price_psa9="200000", price_psa10="",
+           condition_grade="10", scan_grade="10", centering_worst="55")
+    view = inspect(api, act(api))
+    costs = act(api, view, "costs", budget=3000, shipping=0, insurance=0)
+    assert item(costs)["gain"] is None and item(costs)["group"] == "price"
+    assert "a" not in costs["plan"]["proposed"]
+    with pytest.raises(app.ApiError):
+        act(api, costs, "propose", card_ids=["a"])
+    assert not app.read_catalogue(api.library)[1][0].get("triage")
+    assert item(act(api))["gain"] is None
+    change(api, "a", price_psa10="200000")
+    complete = inspect(api, act(api))
+    assert item(complete)["gain"] >= 5000 and item(complete)["group"] == "ready"
+
+
 @pytest.mark.parametrize("fields", [
     {"centering_cropped": "top"}, {"centering_inferred": "bottom"},
     {"corners_seen": "2"}, {"back_corners_seen": "3"}, {"condition_grade": "6"},

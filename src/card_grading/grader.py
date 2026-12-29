@@ -16,6 +16,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 
 import cv2
@@ -412,13 +413,14 @@ def parse_probs(raw: str | dict | None) -> dict[int, float]:
             return {}
         if not math.isfinite(fval) or not 0 <= fval <= 1 or isinstance(val, bool):
             return {}
-        out[g] = round(fval, 4)
+        # Keep every reported outcome. A tiny unpriced tail still needs a quote.
+        out[g] = fval
     return out if len(out) == 10 and abs(sum(out.values()) - 1) <= 0.000501 else {}
 
 
 def format_probs(probs: dict[int | str, float]) -> str:
     """Serialize calibrated PSA 1-10 probs as compact JSON string for CSV storage."""
-    clean = {str(g): round(float(probs.get(str(g), probs.get(g, 0.0))), 4) for g in range(1, 11)}
+    clean = {str(g): float(probs.get(str(g), probs.get(g, 0.0))) for g in range(1, 11)}
     return json.dumps(clean, separators=(",", ":"))
 
 
@@ -462,37 +464,49 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
     if not raw_val:
         return None
 
-    # Build monotonic conservative fallback downward: if PSA 8 exists and PSA 6 doesn't, keep <= known price
-    ev_graded = 0.0
-    p_covered = p_profitable = 0.0
-    for g in range(1, 11):
-        p = float(probs.get(g, 0.0))
-        if p <= 0:
-            continue
+    # A rounded distribution may sum just above or below one. Normalize the
+    # entire distribution, never the priced subset. A price at grade 9 is
+    # not a sale at 10 even if the unpriced outcome has probability 0.0001.
+    if any(type(g) is not int or not 1 <= g <= 10 or isinstance(p, bool)
+           or not isinstance(p, (int, float)) or not 0 <= p <= 1 for g, p in probs.items()):
+        return None
+    weights = {g: Decimal(str(p)) for g, p in probs.items() if p > 0}
+    mass = sum(weights.values(), Decimal(0))
+    if abs(mass - 1) > Decimal("0.000501"):
+        return None
+    cent = Decimal("0.01")
+    charge = Decimal(str(fee)).quantize(cent, rounding=ROUND_HALF_UP)
+    basis = Decimal(str(baseline)).quantize(cent, rounding=ROUND_HALF_UP)
+    weighted = covered = profitable = Decimal(0)
+    fully_quoted = True
+    for g, p in weights.items():
         if graded_prices[g] > 0:
             val_g = graded_prices[g]
-            p_covered += p
-        elif g < 6:
-            val_g = raw_val
+            covered += p
         else:
-            # Interpolate/bound conservatively from nearest lower known grade price or raw_val
+            fully_quoted = False
+            # This optional comparison is never a price for a submission.
             lower = [graded_prices[k] for k in range(6, g) if graded_prices.get(k, 0) > 0]
             val_g = lower[-1] if lower else raw_val
-        ev_graded += p * val_g
-        if val_g > fee + baseline:
-            p_profitable += p
+        quoted = Decimal(str(val_g))
+        weighted += p * quoted
+        if quoted > charge + basis:
+            profitable += p
 
-    net_vs_raw = ev_graded - fee - baseline
-    p_8_plus = sum(float(probs.get(g, 0.0)) for g in (8, 9, 10))
-    p_9_plus = sum(float(probs.get(g, 0.0)) for g in (9, 10))
+    sale = (weighted / mass).quantize(cent, rounding=ROUND_HALF_UP)
+
+    def at_least(grade):
+        return round(float(sum((p for g, p in weights.items() if g >= grade), Decimal(0)) / mass), 4)
+
     return {
-        "expected_value": round(ev_graded, 2),
-        "expected_net": round(net_vs_raw, 2),
-        "raw_value": round(baseline, 2),
-        "fee": round(float(fee), 2),
-        "p_profitable": round(p_profitable, 4),
-        "p_8_plus": round(p_8_plus, 4),
-        "p_9_plus": round(p_9_plus, 4),
-        "p_covered": round(p_covered, 4),
+        "expected_value": float(sale),
+        "expected_net": float(sale - charge - basis),
+        "raw_value": float(basis),
+        "fee": float(charge),
+        "p_profitable": round(float(profitable / mass), 4),
+        "p_8_plus": at_least(8),
+        "p_9_plus": at_least(9),
+        "p_covered": float(covered / mass),
+        "fully_quoted": fully_quoted,
         "above_limit": above,
     }

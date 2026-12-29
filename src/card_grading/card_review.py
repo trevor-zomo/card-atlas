@@ -109,7 +109,7 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Check the grade", "The estimate has limited support. Inspect both sides before deciding."
     elif not comparison or comparison["price"] is None:
         return "Check graded prices", f"There’s no quote at grade {review['prediction']}. Check sales at that grade."
-    elif not ev or ev["p_covered"] < 0.9995:
+    elif not ev or ev.get("fully_quoted") is not True:
         if ev and _below_raw(card, comparison, interval):
             low, high = interval["low"], review["ceiling"]
             band = f"Grade {low} falls" if low == high else f"Grades {low}–{high} fall"

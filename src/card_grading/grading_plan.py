@@ -59,7 +59,7 @@ def _outlook(card, fee, raw):
             return None
         price = quote(card, prices.GRADED_FIELDS[own]) if own in prices.GRADED_FIELDS else None
     elif (not _incomplete(review) and review["level"] in ("high", "moderate") and review["prediction"]
-          and card["ai_ev"] and not card["ai_ev"].get("above_limit") and card["ai_ev"]["p_covered"] >= 0.9995):
+          and card["ai_ev"] and not card["ai_ev"].get("above_limit") and card["ai_ev"].get("fully_quoted") is True):
         price = cents(card["ai_ev"]["expected_value"])
     else:
         return None
