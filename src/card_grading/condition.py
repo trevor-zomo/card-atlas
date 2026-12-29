@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -156,10 +157,14 @@ def _allowed(value: float, limits: dict[int, float]) -> int:
     return next((grade for grade, limit in limits.items() if value <= limit), min(limits) - 1)
 
 
+def _frame_width(height: int, width: int, dpi: float) -> int:
+    return min(round(FRAME_MM / 25.4 * dpi), height // 2, width // 2)
+
+
 def _difference(rgb: np.ndarray, border: np.ndarray, dpi: float) -> np.ndarray:
     """For every pixel of the image's frame: how far its colour is from the border's (0 inside the frame)."""
     height, width = rgb.shape[:2]
-    frame = min(round(FRAME_MM / 25.4 * dpi), height // 2, width // 2)
+    frame = _frame_width(height, width, dpi)
     difference = np.zeros((height, width), np.float32)
     middle = slice(frame, height - frame)
     for area in ((slice(0, frame), slice(None)), (slice(height - frame, height), slice(None)),
@@ -179,9 +184,43 @@ def _backing_colour(pixels: np.ndarray, border: np.ndarray, dpi: float, *, dark:
     return np.median(surround, axis=0).astype(np.float32) if len(surround) >= 50 else None
 
 
+def _enclosed(mask: np.ndarray) -> np.ndarray:
+    """A 0/1 mask of patches that cannot reach any image edge, even on a diagonal."""
+    # Padding joins all the exterior strips, including ones separated by a cut edge.
+    padded = np.pad(mask.astype(np.uint8, copy=False), 1, constant_values=1)
+    cv2.floodFill(padded, None, (0, 0), 0, flags=8)
+    return padded[1:-1, 1:-1]
+
+
+def _plain_mark_stock(face: BorderAnalysis, border: np.ndarray, backing: np.ndarray, dpi: float,
+                      difference: np.ndarray) -> np.ndarray:
+    """Recover discoloured paper when warmth alone cannot distinguish the stock from the backing."""
+    # Label departures from the plain border. Exclude print continuing into the
+    # unmeasured centre of _difference, even where a logo reaches into a sampling strip.
+    regions = (difference > TOLERANCE).astype(np.uint8)
+    frame = _frame_width(*regions.shape, dpi)
+    if 0 < 2 * frame < min(regions.shape):
+        regions[frame:-frame, frame:-frame] = 1
+        cv2.floodFill(regions, None, (frame, frame), 0, flags=8)
+    # A patch enclosed by paper can be a neutral mark. At the rim require colour
+    # beyond that of either surface. Blending or darkening them cannot add that spread.
+    distinct = (regions != 0) & (face.brightest >= min(border.max(), backing.max()) - SHADOW_DARKER)
+    distinct &= rgb.outside_mask(face.pixels, backing, TOLERANCE) != 0
+    patch = distinct & (_enclosed(regions) != 0)
+    rim = distinct & ~patch & (face.spread > max(np.ptp(border), np.ptp(backing)) + TOLERANCE)
+    # The tint itself must stop before the scan boundary. Require about the
+    # same thickness as sustained paper on a wear ray to reject a thin fringe.
+    span = 2 * max(1, round(CORNER_STAY_MM / 25.4 * dpi / 2)) + 1
+    if span <= min(rim.shape) and rim.any():
+        patch |= cv2.morphologyEx(_enclosed(rim), cv2.MORPH_OPEN, np.ones((span, span), np.uint8)) != 0
+    stock = difference.copy()
+    stock[patch] = 0.0
+    return stock
+
+
 def _stock_fields(face: BorderAnalysis, border: np.ndarray, dpi: float, difference: np.ndarray, *,
-                  printed_back: bool) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Stock evidence for edge fitting and for the material inside the tips.
+                  printed_back: bool) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Stock evidence for edge fitting, the material inside the tips and border marks, respectively.
 
     Up to ``TOLERANCE`` it is card, beyond it surround.
 
@@ -193,11 +232,15 @@ def _stock_fields(face: BorderAnalysis, border: np.ndarray, dpi: float, differen
     """
     backing = _backing_colour(face.pixels, border, dpi, dark=False)
     if backing is None:
-        return None, None
+        return None, None, None
     contrast = (border[0] - border[2]) - (backing[0] - backing[2])
     if contrast < MIN_WARMTH_CONTRAST:
-        field = difference if np.abs(backing - border).max() >= 2 * TOLERANCE else None
-        return field, field
+        if np.abs(backing - border).max() < 2 * TOLERANCE:
+            return None, None, None
+        # Keep the original physical crossings and wear. Using that same distance
+        # for mark eligibility would exclude every pixel that could count as a mark.
+        stock = difference if printed_back else _plain_mark_stock(face, border, backing, dpi, difference)
+        return difference, difference, stock
     field = ((border[0] - border[2]) + face.blue) * (2 * TOLERANCE / contrast)
     shadow = face.brightest < min(border.max(), backing.max()) - SHADOW_DARKER
     material = field
@@ -209,7 +252,7 @@ def _stock_fields(face: BorderAnalysis, border: np.ndarray, dpi: float, differen
         material = field.copy()
         material[shadow & ~ink] = 255.0
     field[shadow] = 255.0
-    return field, material
+    return field, material, field
 
 
 def _is_dark_border(border: np.ndarray) -> bool:
@@ -544,12 +587,13 @@ def _marks(difference: np.ndarray, field: np.ndarray, edges: dict, points: dict,
     for side, edge in edges.items():
         start, end = (bound / 25.4 * dpi for bound in MARKS_STRIP_MM)
         end = min(end, widths[side] * 0.7)
-        if edge["line"] is None or end - start < 2:
+        line = edge.get("mark_line", edge["line"])
+        if line is None or end - start < 2:
             continue
         index = np.arange(len(edge["position"]))
         apart = round(CORNER_REACH_MM / 25.4 * dpi)
         index = index[apart:len(index) - apart]
-        from_side = edge["line"][0] * index + edge["line"][1]
+        from_side = line[0] * index + line[1]
         hits = total = 0
         for depth in np.arange(start, end):
             inward = np.round(from_side + depth).astype(int)
@@ -616,13 +660,11 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     elif plain and not (centring and centring.framed):
         border_kind = "plain"
         marked = _difference(face.pixels, border, dpi)
-        field, material = _stock_fields(face, border, dpi, marked, printed_back=side == "back")
-        stock = field
+        field, material, stock = _stock_fields(face, border, dpi, marked, printed_back=side == "back")
     elif centring is None and side == "back":
         # Back without measurable centering: try stock warmth/contrast first, fall back to colour field
         marked = _difference(face.pixels, border, dpi)
-        field, material = _stock_fields(face, border, dpi, marked, printed_back=True)
-        stock = field
+        field, material, stock = _stock_fields(face, border, dpi, marked, printed_back=True)
         if field is None:
             field, marked, stock = _colour_fields(face)
     else:
@@ -631,6 +673,13 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     if field is None:
         return None   # the card cannot be told from what lies behind it
     edges = _edges(field, dpi, face.pixels, coloured=coloured)
+    if border_kind == "plain" and stock is not field:
+        # A long stain touching the edge can pull the colour crossing into the
+        # paper. Register just the mark strip to the retained stock in that case.
+        # Keep all physical crossings, corner fits and wear measurements intact.
+        for name, edge in _edges(stock, dpi, face.pixels, coloured=False).items():
+            if edge["seen"]:
+                edges[name]["mark_line"] = edge["line"]
     reasons: dict[str, str] = {}
     points = _corner_points(edges, field.shape, dpi, reasons)
     points = {name: None if start in CORNERS[name] else point for name, point in points.items()}
