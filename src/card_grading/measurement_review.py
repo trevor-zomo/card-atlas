@@ -136,6 +136,8 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
         return "The new scan cannot support a limit. The earlier measurement is preserved.", lost
     if before and lost:
         return "The earlier finding at the " + " and ".join(lost) + " is no longer measurable.", lost
+    if issue := confidence.location_issue(new):
+        return issue.advice, lost
     if before and any((confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
                       for k in ("corners_seen", "back_corners_seen")):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
@@ -342,6 +344,9 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             for c in chosen:
                 group = groups.get(c["card_id"], [])
                 _check(app.library, c, group, run["id"] if action == "undo" else "", records=records)
+                # Pending proposals can predate the checks used by a new preview.
+                if action == "apply" and (issue := confidence.location_issue(c["after"])):
+                    raise ApiError(issue.advice, HTTPStatus.CONFLICT)
                 _assign(c, group, run["id"], action == "undo")
             update = columns, rows
         def persist(db):

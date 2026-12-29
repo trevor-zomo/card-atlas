@@ -5,7 +5,7 @@ import hashlib
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, catalogue, guided, measurement_review, rescan_center
+from card_grading import app, capture, catalogue, guided, measurement_review, rescan_center, scan_backing
 
 SITE = "front top-left corner"
 
@@ -41,7 +41,8 @@ def library(tmp_path, monkeypatch):
 
 def measured(**kw):
     return dict(centering_worst="53", condition_grade="8", corners_seen="4", back_corners_seen="4",
-                feed_edge_ceilings="[]", measured_sites=SITE, condition_note=SITE + " worn back 0.14 mm") | kw
+                feed_edge_ceilings="[]", condition_note=SITE + " worn back 0.14 mm",
+                measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES))) | kw
 
 
 def start(api, ids=("2", "1", "3")):
@@ -123,6 +124,42 @@ def test_guided_resume_review_and_undo(library):
     measurement_review.decide(api, dict(run_id=result["run_id"], card_ids=["2"], action="undo"))
     row = app.read_catalogue(api.library)[1][1]
     assert row["scan_grade"] == "6" and row["own_grade"] == "7"
+
+
+@pytest.mark.parametrize("cap", ["8", "6", "5"])
+def test_matching_one_requested_site_does_not_establish_all_eight(library, monkeypatch, cap):
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(measured_sites=SITE, condition_grade=cap))
+    add(library, start(library, ["1"]))
+    shown = join(library)
+    result = shown["current"]
+    assert result["state"] == "protected" and not result["ok"]
+    assert "measured locations disagree" in result["message"]
+    with pytest.raises(app.ApiError, match="missing evidence"):
+        act(library, shown, "accept")
+    row = app.read_catalogue(library.library)[1][0]
+    assert (row["corners_seen"], row["back_corners_seen"], row["condition_grade"]) == ("2", "2", "6")
+
+
+def test_old_pending_result_with_conflicting_locations_can_only_be_dismissed(library):
+    add(library, start(library, ["1"]))
+    shown = join(library)
+    run_id = shown["current"]["run_id"]
+    run = measurement_review._load(library.library, run_id)
+    run["changes"][0]["after"]["measured_sites"] = SITE
+    catalogue.commit_review(library.library, lambda db: measurement_review._store(run, db))
+    api = app.CardApp(library.library)
+    try:
+        resumed = current(api)
+        assert not resumed["current"].get("ok")
+        with pytest.raises(app.ApiError, match="missing evidence"):
+            act(api, resumed, "accept")
+        with pytest.raises(app.ApiError, match="measured locations disagree"):
+            measurement_review.decide(api, dict(action="apply", run_id=run_id, card_ids=["1"]))
+        assert app.read_catalogue(api.library)[1][0]["condition_grade"] == "6"
+        assert act(api, resumed, "skip")["skipped"] == 1
+        assert measurement_review.decide(api, dict(action="dismiss", run_id=run_id, card_ids=["1"]))["dismissed"] == 1
+    finally:
+        api.close()
 
 
 def test_guided_protect_missing_target_retry_and_same_limit(library, monkeypatch):
@@ -271,8 +308,6 @@ def test_reopen_and_skip_an_old_guided_session_with_no_usable_change(library, hi
 
 
 def test_guided_never_counts_an_unsupported_tip_as_a_resolved_request(library, monkeypatch):
-    from card_grading import scan_backing
-
     target = SITE.removesuffix(" corner")
     partial = measured(measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES)),
                        backing_sites="|".join(sorted(scan_backing.SITES - {target})), backing_review=target)

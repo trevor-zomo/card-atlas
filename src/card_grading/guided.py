@@ -18,6 +18,7 @@ from card_grading import (
     capture,
     catalogue,
     cleanup,
+    confidence,
     duplicates,
     evidence_checks,
     measurement_review,
@@ -130,6 +131,8 @@ def _current(library, rows, session) -> dict:
         if not change or scan["card_id"] not in change["before"]:
             return unavailable
         group = measurement_review._groups(rows).get(cid, [])
+        if change["state"] in ("pending", "saved") and (issue := confidence.location_issue(change["after"])):
+            return unavailable | {"message": issue.advice}
         if change["state"] == "saved":
             measurement_review._check(library, change, group, run["id"])
         if (change["state"] == "pending"

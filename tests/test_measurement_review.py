@@ -9,6 +9,9 @@ from PIL import Image
 from card_grading import app, capture, catalogue, condition
 from card_grading import measurement_review as review
 
+TWO_SITES = "front top-left corner|back top-left corner"
+ALL_SITES = "|".join(f"{side} {corner} corner" for side in ("front", "back") for corner in condition.CORNERS)
+
 
 @pytest.fixture()
 def collection(tmp_path, monkeypatch):
@@ -29,7 +32,7 @@ def collection(tmp_path, monkeypatch):
 
 def measured(**kw):
     return dict(centering_worst="53", condition_grade="8", corners_seen="4", back_corners_seen="4",
-                feed_edge_ceilings="[]", measured_sites="front top-left corner|back top-left corner",
+                feed_edge_ceilings="[]", measured_sites=ALL_SITES,
                 condition_note="front top-left corner worn back 0.14 mm") | kw
 
 
@@ -139,10 +142,12 @@ def test_weaker_evidence_is_never_saved(collection, monkeypatch):
     app.write_catalogue(api.library, cols, rows)
 
     def scan(lib, r):
+        if r["card_id"] == "0":
+            return measured(measured_sites=TWO_SITES)
         if r["card_id"] == "1":
-            return measured(corners_seen="0", condition_grade="")
+            return measured(corners_seen="0", condition_grade="", measured_sites=TWO_SITES)
         if r["card_id"] == "2":
-            return measured(corners_seen="1", back_corners_seen="0")
+            return measured(corners_seen="1", back_corners_seen="0", measured_sites=TWO_SITES)
         return measured()
 
     monkeypatch.setattr(app, "measured_row", scan)
@@ -210,10 +215,20 @@ def test_a_more_severe_reading_still_cannot_erase_known_wear(collection, monkeyp
     rows[0].update(condition_note="back bottom-left corner worn back 0.44 mm", corner_wear="0.44",
                    back_corners_seen="unavailable")
     app.write_catalogue(api.library, columns, rows)
-    monkeypatch.setattr(app, "measured_row", lambda *args: measured(condition_grade="4"))
+    monkeypatch.setattr(app, "measured_row", lambda *args: measured(condition_grade="4", measured_sites=TWO_SITES))
     report = run_review(api, scope="card", card_id="0")
     assert report["protected"] == 1 and report["changes"][0]["new"] == 4
     assert "back bottom-left corner" in report["changes"][0]["reason"]
+
+
+def test_complete_counts_with_only_two_named_corners_do_not_replace_an_earlier_result(collection, monkeypatch):
+    monkeypatch.setattr(app, "measured_row", lambda *args: measured(measured_sites=TWO_SITES))
+    run = run_review(collection, scope="stale")
+    assert run["protected"] == run["total"] == 2
+    assert all("measured locations disagree" in change["reason"] for change in run["changes"])
+    with pytest.raises(app.ApiError):
+        act(collection, run, ["0"])
+    assert all(row["scan_grade"] == "6" for row in app.read_catalogue(collection.library)[1])
 
 
 def test_a_protection_change_invalidates_a_pending_measurement(collection):

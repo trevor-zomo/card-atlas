@@ -144,6 +144,16 @@ def repeated_image(row: dict) -> bool:
                for key in ("file", "crop_sha256", "input_sha256"))
 
 
+def location_issue(row: dict) -> CaptureIssue | None:
+    """A full count cannot override an explicit list that leaves out a corner."""
+    sites = row.get("measured_sites")
+    if sites and _count(row.get("corners_seen")) == _count(row.get("back_corners_seen")) == 4:
+        if not isinstance(sites, str) or not {s + " corner" for s in scan_backing.SITES}.issubset(sites.split("|")):
+            return CaptureIssue("measure",
+                                "The corner counts and measured locations disagree. Measure both images again.")
+    return None
+
+
 def _measurement_issue(row: dict) -> CaptureIssue | None:
     """Check the context of a saved assessment without changing its counts or wear."""
     if not row.get("front_file") or not row.get("back_file"):
@@ -154,9 +164,8 @@ def _measurement_issue(row: dict) -> CaptureIssue | None:
             or (back and "the back could not be looked at" in notes)
             or (front == back == 4 and condition.NOTE_CUT_OFF in notes)):
         return CaptureIssue("measure", "The saved notes and corner counts disagree. Measure the saved scans again.")
-    sites = row.get("measured_sites")
-    if front == back == 4 and sites and not {s + " corner" for s in scan_backing.SITES}.issubset(sites.split("|")):
-        return CaptureIssue("measure", "The corner counts and measured locations disagree. Measure both images again.")
+    if issue := location_issue(row):
+        return issue
     if row.get("status") == capture.STATUS_REVIEW and front and back:
         return CaptureIssue("inspect", "This scan is marked for review. Check both images before relying on the grade.")
     return None
