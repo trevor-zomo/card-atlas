@@ -76,7 +76,7 @@ def _journal(library: Path):
     db = library / catalogue.CATALOGUE_DB_FILE
     stamps = tuple(scanner_evidence.file_stamp(db.with_name(db.name + suffix))
                    for suffix in ("", "-wal", "-journal"))
-    return _read(library, stamps) if stamps[0] else ({}, {}, {}, {})
+    return _read(library, stamps) if stamps[0] else ({}, {}, {}, {}, {})
 
 
 def deleted_owners(library: Path) -> dict:
@@ -85,6 +85,29 @@ def deleted_owners(library: Path) -> dict:
 
 def _binding(row):
     return (row.get("card_id"), row.get("load_id") or "", row.get("scanned_at") or "")
+
+
+def _pair(row):
+    return (*_binding(row), row.get("front_input_sha256") or "", row.get("back_input_sha256") or "")
+
+
+def surviving_pairs(library: Path, rows, selected, sources, side: str) -> list[tuple]:
+    """Record both exact originals of an intact neighbor before correcting a shared scan."""
+    from card_grading import capture
+
+    moved = {donor["card_id"] for donor in sources.values() if donor}
+    outgoing = {pages.pixels(pages._source(library, row, side)) for row in selected if row["card_id"] not in moved}
+    outgoing.discard("")
+    if not outgoing:
+        return []
+    retained = []
+    for row in rows:
+        if row["card_id"] in sources or capture.pair_flagged(row):
+            continue
+        pair = [pages.pixels(pages._source(library, row, face)) for face in pages.SIDES]
+        if all(pair) and pair[0] != pair[1] and outgoing.intersection(pair):
+            retained.append(_pair(row))
+    return retained
 
 
 def _saved_pixels(library, digest, cache):
@@ -133,7 +156,7 @@ def _previous(library, row, files, retired, cache):
         yield Face(raw[i], sources[i], crop, partner, raw[i] in retired)
 
 
-def _edits(library: Path, extra):
+def _edits(library: Path, extra, retained):
     """Undo has its own point in time. Walk both sides of each image edit in reverse order."""
     query = """SELECT a.seq,u.seq,a.kind,a.payload FROM activity a LEFT JOIN activity u ON u.id=a.undone_by
                WHERE a.kind IN ('undo','delete') OR instr(a.payload,'"images/')"""
@@ -152,6 +175,13 @@ def _edits(library: Path, extra):
             if all(isinstance(value, list) and len(value) == 2 and all(isinstance(s, str) for s in value)
                    for values in cards.values() for value in values.values()):
                 changes.append((seq, 0, cards, event["originals"], kind == "delete" and not undo))
+                if kind == "repair" and isinstance(event.get("retained_pairs"), list):
+                    for pair in event["retained_pairs"]:
+                        if (isinstance(pair, list) and len(pair) == 5 and all(isinstance(v, str) for v in pair)
+                                and pair[0] not in cards and all(DIGEST.fullmatch(d) for d in pair[-2:])):
+                            # An undo can restore the dispute, but the earlier
+                            # pair still existed just before this correction.
+                            retained[tuple(pair)] = min(seq - 1, retained.get(tuple(pair), seq))
                 if undo:
                     changes.append((undo, 1, cards, event["images"], False))
         except (AttributeError, ValueError, TypeError, KeyError, RecursionError, CaptureError):
@@ -163,7 +193,8 @@ def _edits(library: Path, extra):
 def _read(library: Path, stamps: tuple):
     """Rebuild older identities without editing old cards, media, review events or their Undo guards."""
     extra, deleted, cache = defaultdict(list), {}, {}
-    changes = _edits(library, extra)
+    retained = {}
+    changes = _edits(library, extra, retained)
     ids = sorted({cid for _, _, cards, _, _ in changes for cid in cards})
     current = {}
     for start in range(0, len(ids), 400):
@@ -210,11 +241,13 @@ def _read(library: Path, stamps: tuple):
             extra[_binding(row)].extend(_previous(library, row, files, retired, cache))
     seen = {}
     if first_retired:
-        query = """SELECT c.card_id,COALESCE(MAX(CASE WHEN a.kind='add' THEN c.seq END),MIN(c.seq))
-                   FROM activity_cards c JOIN activity a ON c.seq=a.seq GROUP BY c.card_id"""
+        query = """SELECT c.card_id,MAX(c.seq) FROM activity_cards c JOIN activity a ON c.seq=a.seq
+                   WHERE a.kind='add' GROUP BY c.card_id"""
         for cid, seq in catalogue.review_data(library, query):
             seen[cid] = max(seq, last_change.get(cid, 0))
-    return {key: tuple(set(values)) for key, values in extra.items()}, deleted, first_retired, seen
+    for pair, seq in retained.items():
+        retained[pair] = max(seq, last_change.get(pair[0], 0))
+    return {key: tuple(set(values)) for key, values in extra.items()}, deleted, first_retired, seen, retained
 
 
 class Earlier:
@@ -231,7 +264,12 @@ class Earlier:
         self.partners = defaultdict(set)
         self.retired = {}
         self.invalid = set()
-        undo, self.deleted, removed, self.seen = _journal(library)
+        undo, self.deleted, removed, seen, retained = _journal(library)
+        self.seen = seen.copy()
+        for row in rows:
+            cid = row["card_id"]
+            if cid in index.archived_pairs and cid not in seen and _pair(row) in retained:
+                self.seen[cid] = retained[_pair(row)]
         for row in (*rows, *self.deleted.values()):
             cid = row["card_id"]
             try:

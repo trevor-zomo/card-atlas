@@ -325,7 +325,7 @@ def grading_event(db, row, title, values):
 
 
 def commit(library: Path, title: str, update=None, *, review=None, subjects=(), kind="edit", focus="",
-           images=None, run_id="", after_record=None, store=None, before_commit=None) -> str:
+           images=None, run_id="", after_record=None, store=None, before_commit=None, retained_pairs=()) -> str:
     """Record only actual changes, including secondary copy links and derived prices.
 
     The review callback runs while the old catalogue is still visible in the same transaction.
@@ -379,6 +379,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         first = focus if focus in ids else next(iter(cards), "")
         player = (new.get(first) or {}).get("player") or (old.get(first) or {}).get("player") or ""
         payload = {"cards": cards, "originals": images or {}, "images": photos}
+        if retained_pairs:
+            payload["retained_pairs"] = retained_pairs
         _event(db, event_id, kind, title, cards, first, player, payload, run_id)
         result = event_id
         if after_record:

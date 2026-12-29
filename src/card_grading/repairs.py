@@ -637,6 +637,7 @@ def apply(app, options) -> dict:
         selected, current, _ = _selection(app, options, rows, identity_drafts.records(app.library))
         _check_partners(app.library, rows, selected, current, side, proposal.replacement)
         destinations = _destinations(app.library, rows, selected, side)
+        neighbors = page_history.surviving_pairs(app.library, rows, selected, current, side)
         for row in selected:
             if not current[row["card_id"]]:
                 page_history.remember(app.library, row, retiring=(side,))
@@ -718,7 +719,7 @@ def apply(app, options) -> dict:
             if proposal.suggestions:
                 title = f"Repaired {len(ids)} scan pairs"
             event = activity.commit(app.library, title, (columns, rows), review=save, kind="repair", subjects=ids,
-                                    focus=ids[0], images=saved,
+                                    focus=ids[0], images=saved, retained_pairs=neighbors,
                                     before_commit=verify_repair)
         with app._thumbnails_lock:
             app._thumbnails.clear()
