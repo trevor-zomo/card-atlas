@@ -57,8 +57,10 @@ public struct RepairSuggestion: Decodable, Sendable {
         public var id: String { target.id }
         public let sourceID, reason, year, brand, player, number, ungraded: String
         public let target: RepairScan
+        /// Older servers may have only the nested target. If both IDs are present, they must agree.
+        public var targetID: String?
         enum CodingKeys: String, CodingKey {
-            case sourceID = "source_id", reason, year, brand, player, number, ungraded, target
+            case sourceID = "source_id", targetID = "target_id", reason, year, brand, player, number, ungraded, target
         }
     }
     public let title, key, reason, missingID, displacedID: String

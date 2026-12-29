@@ -147,6 +147,9 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public var id: String { cardID }
     public let cardID, version, frontName, backName, number, warning: String
     public let frontFile, backFile, imageRevision: String?
+    /// Only the repair's own versioned destination can vouch for stored protection.
+    /// Older servers omit this field. A library display warning is insufficient.
+    public var protectedCards: Bool?
 
     /// An explicit empty path means this face is missing. Only earlier servers omit the paths.
     public func path(_ side: RepairSide, fallback: Card?) -> String {
@@ -158,6 +161,7 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public let manual: Bool
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", version, number, manual, warning, place, total
+        case protectedCards = "protected"
         case frontName = "front_name", backName = "back_name"
         case frontFile = "front_file", backFile = "back_file", imageRevision = "image_revision"
         case frontRotation = "front_rotation", backRotation = "back_rotation"
@@ -212,6 +216,35 @@ public struct RepairRequest: Sendable {
     public var suggestion: RepairSuggestion? {
         if case .suggested(let plan, _) = source { return plan }
         return nil
+    }
+
+    /// A shift may be opened on a different card from the one receiving the new back.
+    /// Reject ambiguous or incomplete plans rather than falling back to the focused card.
+    public var photoDestination: RepairScan? {
+        guard let replacement, !replacement.isEmpty else { return nil }
+        guard let plan = suggestion else { return card }
+        let ids = Set(plan.moves.map(\.id))
+        let missing = plan.moves.filter { $0.sourceID.isEmpty }
+        guard side == .back, !plan.missingID.isEmpty, !plan.key.isEmpty,
+              plan.moves.first(where: { $0.id == card.id })?.target == card,
+              !ids.contains(""), ids.count == plan.moves.count, ids.count > 1,
+              missing.count == 1, missing.first?.id == plan.missingID,
+              plan.moves.allSatisfy({ ($0.targetID ?? $0.id) == $0.id && !$0.target.version.isEmpty })
+        else { return nil }
+        // Every moved back must belong to this single chain ending at the new photo.
+        var chain: Set<String> = [plan.missingID]
+        var current = plan.missingID
+        while let previous = plan.moves.first(where: { $0.sourceID == current }) {
+            guard chain.insert(previous.id).inserted else { return nil }
+            current = previous.id
+        }
+        return chain == ids ? missing.first?.target : nil
+    }
+
+    public func acceptsPhoto(_ handling: ImageHandling?) -> Bool {
+        guard let handling, let destination = photoDestination,
+              !destination.id.isEmpty, !destination.version.isEmpty else { return false }
+        return !handling.protects || destination.protectedCards == true
     }
 
     /// The preview and on-device reads must use the identical proposed pairs.

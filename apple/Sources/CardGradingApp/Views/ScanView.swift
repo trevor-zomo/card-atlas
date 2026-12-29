@@ -364,10 +364,11 @@ struct ScanView: View {
     @State private var optionsExpanded: Bool = false
     @State private var collectionPage: CollectionPage?
     @StateObject private var reviewer = PhotoCheckController()
-    @State private var enteredFolder: (path: String, draft: CaptureDraft)?
+    @State private var enteredFolder: FolderSelection?
+    @State private var importingFolder = false
     #if os(macOS)
     @State private var isDropTargeted = false
-    @State private var chosenFolder: (url: URL, draft: CaptureDraft)?
+    @State private var chosenFolder: FolderSelection?
     @State private var dropError: String?
     #endif
     @State private var confirmingDiscard: (scan: FailedScan, source: String)?
@@ -402,6 +403,13 @@ struct ScanView: View {
         }
         .background(AppColors.pageBackground)
         .photoChecks(reviewer)
+        .onChange(of: store.protectedFolder) {
+            // Another selection or window may invalidate, but never supply, an answer here.
+            if enteredFolder?.handling?.protects != store.protectedFolder { enteredFolder?.handling = nil }
+            #if os(macOS)
+            if chosenFolder?.handling?.protects != store.protectedFolder { chosenFolder?.handling = nil }
+            #endif
+        }
         .onChange(of: store.state.failedScans) {
             confirmingDiscard = nil
             inspection = nil
@@ -676,9 +684,9 @@ struct ScanView: View {
                             TextField("~/Pictures/FastFoto", text: Binding(
                                 get: { enteredFolder?.path ?? store.importFolder },
                                 set: { path in
-                                    if let prior = enteredFolder, !prior.path.isEmpty {
-                                        enteredFolder = (path, prior.draft)
-                                    } else { enteredFolder = (path, store.folderDraft) }
+                                    guard !folderBusy else { return }
+                                    let draft = enteredFolder.flatMap { $0.path.isEmpty ? nil : $0.draft } ?? store.folderDraft
+                                    enteredFolder = FolderSelection(path: path, draft: draft)
                                 }
                             ))
                                 .fieldSurface()
@@ -690,25 +698,26 @@ struct ScanView: View {
                             Button("Choose\u{2026}") {
                                 let draft = store.folderDraft
                                 if let chosen = pickFolderMac(title: "Choose a folder of card scans") {
-                                    enteredFolder = (chosen, draft)
+                                    enteredFolder = FolderSelection(path: chosen, draft: draft)
                                 }
                             }
                             .buttonStyle(.tonal)
                             #endif
                         }
+                        .disabled(folderBusy)
                         Text(importFolderNote)
                             .font(.fine)
                             .foregroundStyle(AppColors.muted)
                             .fixedSize(horizontal: false, vertical: true)
-                        protectedFolderToggle
+                        folderHandling($enteredFolder, path: enteredFolder?.path ?? store.importFolder)
                         Button {
-                            importFolder(enteredFolder?.path ?? store.importFolder, selected: enteredFolder?.draft)
+                            importFolder($enteredFolder)
                         } label: {
                             Label(importTitle, systemImage: "folder.badge.plus")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.tonal)
-                        .disabled(!store.canImportFolder)
+                        .disabled(!canImport(enteredFolder))
                     }
                 }
                 .padding(.top, 10)
@@ -736,13 +745,40 @@ struct ScanView: View {
         })
     }
 
-    private var protectedFolderToggle: some View {
-        optionToggle("All cards are in sleeves or holders",
-                     note: store.protectedFolder && (store.scanSecondLook || store.preparedTarget != nil)
-                         ? "Turn off Second look or cancel the prepared rescan to import protected images."
-                         : "Keep the full images for identification and prices. Grading stays paused. This setting stays on until you turn it off.",
-                     isOn: folderSetting($store.protectedFolder, option: \.protectedCards))
-        .disabled(store.isPreparingFolder || store.isSubmittingFeeder)
+    private var folderBusy: Bool {
+        importingFolder || store.isPreparingFolder || store.isSubmittingFeeder
+    }
+
+    @ViewBuilder private func folderHandling(_ selected: Binding<FolderSelection?>, path: String) -> some View {
+        let blank = path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if !blank {
+            ImageHandlingPicker(selection: Binding(
+                get: {
+                    let answer = selected.wrappedValue?.handling
+                    return answer?.protects == store.protectedFolder ? answer : nil
+                },
+                set: { answer in
+                    guard let answer, !folderBusy else { return }
+                    // Bind even a remembered path to a new local draft on the first explicit choice.
+                    var group = selected.wrappedValue ?? FolderSelection(path: path, draft: store.folderDraft)
+                    guard group.path == path else { return }
+                    group.handling = answer
+                    selected.wrappedValue = group
+                    store.protectedFolder = answer.protects
+                }
+            ), group: true, secondLook: store.scanSecondLook || store.preparedTarget != nil)
+            .disabled(folderBusy)
+        }
+        if store.protectedFolder {
+            Text("Protected folder mode keeps the feeder off until you turn it off. Check each new folder separately.")
+                .font(.note).foregroundStyle(AppColors.warn)
+            Button("Finish protected folder mode") { store.protectedFolder = false }
+                .buttonStyle(.tonal).disabled(folderBusy)
+        }
+    }
+
+    private func canImport(_ selected: FolderSelection?) -> Bool {
+        !folderBusy && store.canImportFolder && selected?.approved(protectedFolder: store.protectedFolder) != nil
     }
 
     private var importTitle: String {
@@ -750,24 +786,26 @@ struct ScanView: View {
         return store.scanSecondLook ? "Import as second looks" : "Import into \(store.scanBatch)"
     }
 
-    private func importFolder(_ path: String, selected: CaptureDraft?) {
-        var draft = selected ?? store.folderDraft
+    private func importFolder(_ selection: Binding<FolderSelection?>) {
+        guard let selected = selection.wrappedValue, canImport(selected), let handling = selected.handling,
+              var draft = selected.approved(protectedFolder: store.protectedFolder) else { return }
         if draft.target == nil { draft.batch = store.scanBatch }
         if let problem = store.captureConflict(draft) {
             store.showToast("\(problem) Choose the folder again if needed.")
             return
         }
         let singleSided = store.scanSingleSided
+        // The folder contents can change between attempts, even at the same path.
+        // Only the frozen declaration travels with this attempt.
+        selection.wrappedValue?.handling = nil
+        importingFolder = true
         Task { [draft] in
+            defer { importingFolder = false }
             do {
-                let kept = try await store.startImportFolder(path, draft: draft, singleSided: singleSided) { cards, second, target in
-                    await reviewer.review(cards, store: store, secondLook: second, target: target)
+                let kept = try await store.startImportFolder(selected.path, draft: draft, singleSided: singleSided) { cards, second, target in
+                    await reviewer.review(cards, store: store, handling: handling, secondLook: second, target: target)
                 }
-                guard kept, let selected else { return }
-                if enteredFolder?.draft.id == selected.id { enteredFolder = nil }
-                #if os(macOS)
-                if chosenFolder?.draft.id == selected.id { chosenFolder = nil }
-                #endif
+                if kept, selection.wrappedValue?.id == selected.id { selection.wrappedValue = nil }
             } catch { store.showToast(error.localizedDescription) }
         }
     }
@@ -803,7 +841,7 @@ struct ScanView: View {
         }
         #if os(macOS)
         .buttonStyle(store.connectionStatus.isOnline && store.scannerAvailable ? AppButtonStyle.tonal : AppButtonStyle.primary)
-        .help("Choose a photo in Card Show Mode, check the result and select Add to Library.")
+        .help("Choose a photo in Card Show Mode, check the result and select loose or protected before Add to Library.")
         #else
         .buttonStyle(.tonal)
         #endif
@@ -882,11 +920,11 @@ struct ScanView: View {
                     .font(.title2)
                     .foregroundStyle(AppColors.accent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(chosenFolder?.url.lastPathComponent ?? "Drop a folder of scans here")
+                    Text(chosenFolder.map { URL(fileURLWithPath: $0.path).lastPathComponent } ?? "Drop a folder of scans here")
                         .font(.item.weight(.medium))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                    Text(chosenFolder?.url.path ?? "FastFoto or other scans in JPEG, PNG or TIFF.")
+                    Text(chosenFolder?.path ?? "FastFoto or other scans in JPEG, PNG or TIFF.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                         .lineLimit(2)
@@ -910,7 +948,7 @@ struct ScanView: View {
                 if store.isRemoteServer {
                     Text(ScanFolder.copyNotice).font(.note).foregroundStyle(AppColors.muted)
                 }
-                protectedFolderToggle
+                folderHandling($chosenFolder, path: folder.path)
                 Picker("Files", selection: $store.scanSingleSided) {
                     Text("Front then back").tag(false)
                     Text("Fronts only").tag(true)
@@ -924,19 +962,21 @@ struct ScanView: View {
                     .foregroundStyle(AppColors.muted)
                 HStack {
                     Button(importTitle) {
-                        guard ScanFolder.droppedFolder(folder.url) != nil else {
+                        guard chosenFolder?.id == folder.id,
+                              ScanFolder.droppedFolder(URL(fileURLWithPath: folder.path)) != nil else {
                             dropError = "This folder isn’t available. Choose it again."
                             return
                         }
-                        importFolder(folder.url.path, selected: folder.draft)
+                        importFolder($chosenFolder)
                     }
                     .buttonStyle(.primary)
-                    .disabled(!store.canImportFolder)
+                    .disabled(!canImport(folder))
                     Button("Cancel") { chosenFolder = nil; dropError = nil }
                         .buttonStyle(.tonal)
                 }
             }
         }
+        .disabled(folderBusy)
         .padding(12)
         .background(isDropTargeted ? AppColors.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 13))
         .overlay {
@@ -945,6 +985,7 @@ struct ScanView: View {
                               style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
         }
         .dropDestination(for: URL.self) { urls, _ in
+            guard !folderBusy else { return false }
             selectFolder(urls, draft: store.folderDraft)
             return chosenFolder != nil
         } isTargeted: { isDropTargeted = $0 }
@@ -956,7 +997,7 @@ struct ScanView: View {
             dropError = "Drop one folder here. For a single image, choose Add from a card photo."
             return
         }
-        chosenFolder = (folder, draft)
+        chosenFolder = FolderSelection(path: folder.path, draft: draft)
         dropError = nil
     }
     #endif

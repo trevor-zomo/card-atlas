@@ -22,6 +22,7 @@ struct CardShowScannerView: View {
         case savedPreview
     }
     @State private var draft: CaptureDraft?
+    @State private var handling: ImageHandling?
     @State private var pickerRequest: PhotoRequest?
 
     @State private var indexStats: OnDeviceIndexStats = .empty
@@ -477,7 +478,7 @@ struct CardShowScannerView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Check a card photo")
                         .font(.sectionTitle)
-                    Text("Choose the front of a card. Check the match, add the back if you have it, then select Add to Library.")
+                    Text("Choose the front and check the match. Add the back if you have it. Check whether the paper is loose or protected, then select Add to Library.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -786,7 +787,8 @@ struct CardShowScannerView: View {
                 .font(.note).foregroundStyle(AppColors.muted)
         } else if let fields = Binding($draft), lastScannedImageData != nil {
             let photo = fields.wrappedValue
-            let conflict = store.captureConflict(photo)
+            let declared = handling?.applying(to: photo)
+            let conflict = store.captureConflict(declared ?? photo)
             VStack(spacing: 8) {
                 if let target = photo.target {
                     Label("Rescanning \(target.cardID). Use photos of this physical copy.", systemImage: "viewfinder")
@@ -813,11 +815,9 @@ struct CardShowScannerView: View {
                 }
                 .disabled(photo.target != nil)
                 BoxNameHelp(name: fields.batch).disabled(photo.target != nil)
-                if photo.target == nil || photo.protectedCards {
-                    Toggle("In a sleeve or holder · pause grading", isOn: fields.protectedCards).font(.note)
-                }
+                ImageHandlingPicker(selection: $handling, secondLook: photo.secondLook || photo.target != nil)
                 addPhotoButton(primary: primary)
-                    .disabled(conflict != nil || isWaitingForBack || CardLogic.boxNameError(photo.batch) != nil
+                    .disabled(declared == nil || conflict != nil || isWaitingForBack || CardLogic.boxNameError(photo.batch) != nil
                               || (photo.target?.step != nil && backPhotoData == nil))
             }
         }
@@ -841,6 +841,7 @@ struct CardShowScannerView: View {
                     .foregroundStyle(AppColors.muted)
                 Spacer(minLength: 0)
                 Button("Remove back") {
+                    handling = nil
                     backPhotoData = nil
                     backLines = []
                     Task { await matchAgainstLists() }
@@ -874,7 +875,9 @@ struct CardShowScannerView: View {
 
     private func addPhotoButton(primary: Bool) -> some View {
         Button {
-            guard let draft, let front = lastScannedImageData, !isUploadingNewCard, !isScanning else { return }
+            guard let original = draft, let handling, let draft = handling.applying(to: original),
+                  let front = lastScannedImageData, !isUploadingNewCard, !isScanning, !isWaitingForBack,
+                  draft.target?.step == nil || backPhotoData != nil else { return }
             let photo = CapturedCard(front: front, back: backPhotoData)
             isUploadingNewCard = true
             errorMessage = nil
@@ -882,7 +885,7 @@ struct CardShowScannerView: View {
                 defer { isUploadingNewCard = false }
                 do {
                     let kept = try await store.keepCapture(draft, cards: [photo], singleSided: photo.back == nil) { cards, second, target in
-                        await reviewer.review(cards, store: store, secondLook: second, target: target)
+                        await reviewer.review(cards, store: store, handling: handling, secondLook: second, target: target)
                     }
                     guard kept else { return }
                     if let destination = draft.destination {
@@ -913,6 +916,7 @@ struct CardShowScannerView: View {
 
     private func clearResult() {
         draft = nil
+        handling = nil
         lastScannedImageData = nil
         errorMessage = nil
         scanResult = nil
@@ -1116,9 +1120,6 @@ struct CardShowScannerView: View {
         let card = match.card
         let rawPrice = card.rawQuoteAmount ?? 0
         let psa9Price = Double(card.pricePsa9) ?? 0
-        // A card that is in the library shows the centring the server measured on its scan.
-        let storedLR = card.centeringLeftRight.isEmpty ? nil : card.centeringLeftRight
-        let storedTB = card.centeringTopBottom.isEmpty ? nil : card.centeringTopBottom
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
@@ -1174,10 +1175,9 @@ struct CardShowScannerView: View {
                     value: psa9Price > 0 ? CollectorStyle.compactMoney(psa9Price) : "\u{2014}",
                     tint: psa9Price > 0 ? AppColors.ink : AppColors.muted
                 )
-                if let lr = storedLR {
-                    let centeringText = storedTB.map { "\(lr) \u{00b7} \($0)" } ?? lr
+                if let centeringText = card.savedMatchCentering {
                     hudMetricPill(
-                        title: "Centering",
+                        title: "Saved centering",
                         value: centeringText,
                         tint: AppColors.ink
                     )
@@ -1212,10 +1212,10 @@ struct CardShowScannerView: View {
                     .foregroundStyle(AppColors.muted)
             }
 
-            if let lr = result.estimatedCenteringLR {
+            if handling == .loose, let lr = result.estimatedCenteringLR {
                 let tbPart = result.estimatedCenteringTB.map { " \u{00b7} T/B \($0)" } ?? ""
                 PillBadge(
-                    text: "Live Centering: L/R \(lr)\(tbPart)",
+                    text: "Photo estimate · L/R \(lr)\(tbPart)",
                     tone: .neutral,
                     systemImage: "ruler",
                     compact: true
@@ -1248,6 +1248,7 @@ struct CardShowScannerView: View {
         case .back(let id):
             guard draft?.id == id, scanResult != nil, keptNote == nil else { return }
             // the second photo of the same card: its back, where the card number is
+            handling = nil
             backPhotoData = data
             backLines = await Task.detached(priority: .userInitiated) { @VisionActor in
                 OnDeviceVisionEngine.readText(from: data)

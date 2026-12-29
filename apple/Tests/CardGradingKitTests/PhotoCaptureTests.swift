@@ -134,6 +134,143 @@ struct PhotoCaptureTests {
         #expect(draft.missingBacks == 3)
     }
 
+    @Test("Any newly selected or replaced face clears the old handling choice")
+    func handlingFollowsPhotos() throws {
+        var selection = PhotoSelection()
+        let back = Data([2]), card = UUID()
+        #expect(selection.handling == nil)
+        let first = selection.accept(Data([1]), side: .front, id: card, new: true)
+        #expect(first)
+        selection.handling = .loose
+        let paired = selection.accept(back, side: .back, id: card)
+        #expect(paired)
+        #expect(selection.handling == nil)
+        selection.handling = .protectedOrUnsure
+        let replaced = selection.accept(Data([3]), side: .front, id: card)
+        #expect(replaced)
+        #expect(selection.handling == nil)
+        selection.handling = .loose
+        selection.swapFaces(card)
+        #expect(selection.handling == nil)
+        selection.handling = .loose
+        selection.removeBack(card)
+        #expect(selection.handling == nil)
+        selection.handling = .loose
+        selection.append([Data([4]), Data([5])], frontsOnly: false)
+        #expect(selection.handling == nil && selection.pairs.count == 2)
+        selection.handling = .loose
+        selection.remove(card)
+        #expect(selection.handling == nil)
+        selection.handling = .protectedOrUnsure
+        let removed = !selection.accept(back, side: .back, id: card)
+        #expect(removed)
+        #expect(selection.handling == .protectedOrUnsure)
+    }
+
+    @Test("An owned match has its own centering only while that saved evidence is usable")
+    func savedMatchFromLooseCard() {
+        var card = Card(cardId: "A")
+        card.centeringLeftRight = "46/54"
+        card.centeringTopBottom = "50/50"
+        #expect(card.savedMatchCentering == nil)
+        card.frontFile = "front.png"
+        card.backFile = "back.png"
+        #expect(card.savedMatchCentering == "46/54 · 50/50")
+        card.protection = "manual"
+        #expect(card.savedMatchCentering == nil)
+        card.protection = ""
+        card.measurementHold = "recheck"
+        #expect(card.savedMatchCentering == nil)
+        card.measurementHold = nil
+        card.edgeReview = "front"
+        #expect(card.savedMatchCentering == nil)
+        card.edgeReview = ""
+        card.cornersSeen = "4"
+        card.backCornersSeen = "2"
+        #expect(card.savedMatchCentering == nil)
+        card.backCornersSeen = "4"
+        card.centeringTopBottom = ""
+        #expect(card.savedMatchCentering == "46/54")
+        card.centeringLeftRight = "n/a"
+        #expect(card.savedMatchCentering == nil)
+    }
+
+    @Test("A protected repair requires an exact declaration from the receiving card, even in a shift")
+    func handlingFollowsMissingDestination() throws {
+        func scan(_ id: String, _ mark: String = "") throws -> RepairScan {
+            let body = """
+            {"card_id":"\(id)","version":"\(id)1","manual":false,"front_name":"","back_name":"","number":"",
+             "warning":"","place":1,"total":2,"front_rotation":0,"back_rotation":0\(mark)}
+            """
+            return try JSONDecoder().decode(RepairScan.self, from: Data(body.utf8))
+        }
+        let old = try scan("A"), loose = try scan("A", #","protected":false"#)
+        let marked = try scan("A", #","protected":true"#), markedB = try scan("B", #","protected":true"#)
+        let looseB = try scan("B", #","protected":false"#)
+        let bytes = Data([9])
+        for card in [old, loose, try scan("A", #","protected":null"#), marked] {
+            let change = RepairRequest(card: card, side: .front, source: .replacement(bytes))
+            #expect(!change.acceptsPhoto(nil))
+            #expect(change.acceptsPhoto(.loose))
+            #expect(change.acceptsPhoto(.protectedOrUnsure) == (card == marked))
+        }
+        #expect(throws: DecodingError.self) { try scan("A", #","protected":"true""#) }
+        #expect(throws: DecodingError.self) { try scan("A", #","protected":1"#) }
+        func shift(_ a: RepairScan, _ b: RepairScan, missing: String = "B", donor: String = "B") -> RepairRequest {
+            func move(_ card: RepairScan, _ source: String) -> RepairSuggestion.Move {
+                .init(sourceID: source, reason: "", year: "", brand: "", player: "", number: "", ungraded: "", target: card)
+            }
+            let plan = RepairSuggestion(title: "", key: "plan", reason: "", missingID: missing, displacedID: "A",
+                                        moves: [move(a, donor), move(b, "")])
+            return RepairRequest(card: a, side: .back, source: .suggested(plan, photo: bytes))
+        }
+        #expect(!shift(marked, looseB).acceptsPhoto(.protectedOrUnsure))
+        let receiving = shift(loose, markedB)
+        #expect(receiving.photoDestination == markedB && receiving.acceptsPhoto(.protectedOrUnsure))
+        #expect(!receiving.acceptsPhoto(nil))
+        for invalid in [shift(loose, markedB, missing: "A"), shift(loose, markedB, donor: ""),
+                        shift(loose, markedB, donor: "C"), shift(loose, marked, missing: "A")] {
+            #expect(invalid.photoDestination == nil)
+            #expect(!invalid.acceptsPhoto(.loose) && !invalid.acceptsPhoto(.protectedOrUnsure))
+        }
+    }
+
+    @Test("Shift confirmations follow the missing target, never a stale neighbor or focused card")
+    func handlingFromRepairDetail() throws {
+        func load(_ mark: String, targetID: String = "C", source: String = "B") throws -> RepairRequest {
+            func row(_ id: String, _ mark: String) -> String {
+                """
+                {"card_id":"\(id)","version":"\(id)1","manual":false,"front_name":"","back_name":"","number":"",
+                 "warning":"","place":2,"total":3,"front_rotation":0,"back_rotation":0\(mark)}
+                """
+            }
+            let yes = #","protected":true"#, no = #","protected":false"#
+            let a = row("A", no), b = row("B", yes), c = row("C", mark)
+            let common = #""reason":"","year":"","brand":"","player":"","number":"","ungraded":"""#
+            let body = """
+            {"card":\(b),"neighbors":[\(a),\(row("C", yes))],"issues":[],"previous":"A","next":"C",
+             "suggestion":{"title":"Realign 3 backs","reason":"","key":"v3","missing_id":"C","displaced_id":"A","moves":[
+              {\(common),"target_id":"A","target":\(a),"source_id":"\(source)"},
+              {\(common),"target_id":"B","target":\(b),"source_id":"C"},
+              {\(common),"target_id":"\(targetID)","target":\(c),"source_id":""}]}}
+            """
+            let detail = try JSONDecoder().decode(RepairDetail.self, from: Data(body.utf8))
+            let suggestion = try #require(detail.suggestion)
+            #expect(detail.neighbors.last?.protectedCards == true)
+            return RepairRequest(card: detail.card, side: .back, source: .suggested(suggestion, photo: Data([1])))
+        }
+        let yes = #","protected":true"#
+        let correct = try load(yes)
+        #expect(correct.acceptsPhoto(.protectedOrUnsure) && correct.photoDestination?.id == "C")
+        for candidate in [try load(""), try load(#","protected":false"#)] {
+            #expect(candidate.acceptsPhoto(.loose))
+            #expect(!candidate.acceptsPhoto(.protectedOrUnsure))
+        }
+        #expect(try load(yes, targetID: "B").photoDestination == nil)
+        #expect(try load(yes, source: "C").photoDestination == nil)
+        #expect(try load(yes, source: "A").photoDestination == nil)
+    }
+
     @Test("Normalize rotation once and do not carry phone location into the queue")
     func orientation() throws {
         let context = try #require(CGContext(data: nil, width: 420, height: 300, bitsPerComponent: 8,

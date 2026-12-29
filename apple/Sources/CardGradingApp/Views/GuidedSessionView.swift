@@ -64,6 +64,9 @@ struct GuidedSessionView: View {
     @State private var busy = false
     @State private var ending = false
     @State private var photoDraft: CaptureDraft?
+    #if os(macOS)
+    @State private var sessionFolder: FolderSelection?
+    #endif
     @State private var error: String?
     @State private var startedJob: Int?
     @StateObject private var reviewer = PhotoCheckController()
@@ -110,6 +113,11 @@ struct GuidedSessionView: View {
             else { summary }
         }
         .photoChecks(reviewer)
+        #if os(macOS)
+        .onChange(of: session.step) { sessionFolder = nil }
+        .onChange(of: store.collectionSource) { sessionFolder = nil }
+        .onChange(of: store.protectedFolder) { sessionFolder = nil }
+        #endif
         .sheet(item: $photoDraft) { draft in
             #if os(iOS)
             CardCaptureSheet(draft: draft)
@@ -188,6 +196,15 @@ struct GuidedSessionView: View {
                     }
                     #endif
                     capture(original)
+                    #if os(macOS)
+                    if store.protectedFolder {
+                        Text("Protected images can’t be used for a rescan. Add them separately. For a loose folder, finish protected folder mode in Add cards first.")
+                            .font(.note).foregroundStyle(AppColors.warn)
+                    } else if let folder = sessionFolder,
+                              folder.draft.target == RescanTarget(original, library: store.state.library, step: session.step) {
+                        checkFolder(folder)
+                    }
+                    #endif
                 }
                 FlowLayout(spacing: 8) {
                     if item.phase == .identify, let scan {
@@ -251,21 +268,48 @@ struct GuidedSessionView: View {
             Button("Camera or Photos") { photoDraft = store.captureDraft(sessionTarget: target) }
                 .buttonStyle(.primary)
             #else
-            Button("Choose photos") { photoDraft = store.captureDraft(sessionTarget: target) }.buttonStyle(.primary)
-            Button("Import folder") {
+            Button("Choose photos") {
+                sessionFolder = nil
+                photoDraft = store.captureDraft(sessionTarget: target)
+            }.buttonStyle(.primary)
+            Button("Choose folder…") {
                 let draft = store.captureDraft(sessionTarget: target)
                 if let path = pickFolderMac(title: "Select the front and back of \(card.rescanTitle)") {
-                    perform {
-                        let kept = try await store.startImportFolder(path, draft: draft, singleSided: false) { cards, second, selected in
-                            await reviewer.review(cards, store: store, secondLook: second, target: selected)
-                        }
-                        if kept { startedJob = store.jobs.scan?.number }
-                    }
+                    sessionFolder = FolderSelection(path: path, draft: draft)
                 }
             }.buttonStyle(.tonal).disabled(store.protectedFolder)
             #endif
         }.disabled(busy || store.isScanLaneBusy || store.isPreparingFolder || store.isSubmittingFeeder)
     }
+
+    #if os(macOS)
+    private func checkFolder(_ folder: FolderSelection) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(folder.path).font(.note)
+            ImageHandlingPicker(selection: Binding(
+                get: { sessionFolder?.handling },
+                set: { if folder.id == sessionFolder?.id { sessionFolder?.handling = $0 } }
+            ), secondLook: true)
+            HStack {
+                Button("Import rescan") {
+                    guard let selected = sessionFolder, selected.id == folder.id, let handling = selected.handling,
+                          let draft = selected.approved(protectedFolder: store.protectedFolder) else { return }
+                    sessionFolder?.handling = nil
+                    perform {
+                        let kept = try await store.startImportFolder(selected.path, draft: draft, singleSided: false) { cards, second, target in
+                            await reviewer.review(cards, store: store, handling: handling, secondLook: second, target: target)
+                        }
+                        if kept { sessionFolder = nil; startedJob = store.jobs.scan?.number }
+                    }
+                }
+                .buttonStyle(.primary)
+                .disabled(folder.approved(protectedFolder: store.protectedFolder) == nil)
+                Button("Cancel folder") { sessionFolder = nil }.buttonStyle(.tonal)
+            }
+        }
+        .disabled(busy || store.isScanLaneBusy || store.isPreparingFolder || store.isSubmittingFeeder)
+    }
+    #endif
 
     private func coverage(_ label: String, _ limit: Int?, _ front: String?, _ back: String?) -> some View {
         func count(_ value: String?) -> String { if let value, !value.isEmpty { return value + "/4" }; return "—" }
@@ -344,6 +388,7 @@ private struct SessionPhotoPair: View {
     @State private var front: Data?
     @StateObject private var reviewer = PhotoCheckController()
     @State private var back: Data?
+    @State private var handling: ImageHandling?
     @State private var saving = false
     @State private var error: String?
 
@@ -351,12 +396,16 @@ private struct SessionPhotoPair: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("Photos for \(draft.target?.cardID ?? "this card")").font(.heading)
             HStack(spacing: 12) { choose("Front", $front); choose("Back", $back) }
+            if front != nil && back != nil {
+                ImageHandlingPicker(selection: $handling, secondLook: true).disabled(saving)
+            }
             if let message = store.captureConflict(draft) ?? error { NoticeBanner(text: message, tone: .alert) }
             HStack {
                 Button("Cancel") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction).disabled(saving)
                 Spacer()
                 Button("Save both photos") {
-                    guard let front, let back, !saving else { return }
+                    guard let front, let back, !saving, let handling,
+                          let draft = handling.applying(to: draft) else { return }
                     saving = true
                     error = nil
                     Task {
@@ -364,12 +413,14 @@ private struct SessionPhotoPair: View {
                         let cards = [CapturedCard(front: front, back: back)]
                         do {
                             let kept = try await store.keepCapture(draft, cards: cards, singleSided: false) { photos, second, target in
-                                await reviewer.review(photos, store: store, secondLook: second, target: target)
+                                await reviewer.review(photos, store: store, handling: handling, secondLook: second, target: target)
                             }
                             if kept { dismiss() }
                         } catch { self.error = error.localizedDescription }
                     }
-                }.buttonStyle(.primary).disabled(front == nil || back == nil || saving || store.captureConflict(draft) != nil)
+                }.buttonStyle(.primary)
+                    .disabled(front == nil || back == nil || handling?.applying(to: draft) == nil
+                              || saving || store.captureConflict(draft) != nil)
             }
         }.padding(20).frame(width: 520).photoChecks(reviewer).interactiveDismissDisabled(saving)
     }
@@ -381,6 +432,7 @@ private struct SessionPhotoPair: View {
             panel.allowedContentTypes = [.jpeg, .png, .heic, .tiff]
             if panel.runModal() == .OK, let url = panel.url {
                 guard let data = ScanFolder.jpegData(from: url) else { error = "Choose a readable image."; return }
+                handling = nil
                 photo.wrappedValue = data
                 error = nil
             }

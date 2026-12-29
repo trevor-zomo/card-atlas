@@ -129,6 +129,59 @@ public enum CardPhoto {
     }
 }
 
+/// An answer about this selection only. It is never inferred from a preference or an earlier upload.
+public enum ImageHandling: Equatable, Sendable {
+    case loose, protectedOrUnsure
+
+    public var protects: Bool { self == .protectedOrUnsure }
+
+    /// Use the existing upload contract only after the user answers. A protected
+    /// group must be added separately, never linked to a prepared copy.
+    public func applying(to draft: CaptureDraft) -> CaptureDraft? {
+        guard !protects || (!draft.secondLook && draft.target == nil) else { return nil }
+        var selected = draft
+        selected.protectedCards = protects
+        return selected
+    }
+}
+
+extension Card {
+    /// The matched library copy may be a different specimen. Only display its
+    /// own unpaused measurements, never a live estimate of an unknown perimeter.
+    public var savedMatchCentering: String? {
+        guard !aiGradingPaused, !incompleteScanPair,
+              !frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              [cornersSeen, backCornersSeen].allSatisfy({ $0.isEmpty || Int($0) == 4 }),
+              [gradeReview?.frontCorners, gradeReview?.backCorners].compactMap({ $0 }).allSatisfy({ $0 == 4 }),
+              !centeringLeftRight.isEmpty else { return nil }
+        let ratios = [centeringLeftRight, centeringTopBottom].filter { !$0.isEmpty }
+        for ratio in ratios {
+            guard let split = CardLogic.parseCenteringSplit(ratio), split.0.isFinite, split.1.isFinite else { return nil }
+        }
+        return ratios.joined(separator: " · ")
+    }
+}
+
+/// Each pick, drop or path edit gets a new declaration, even at a previously used path.
+/// Keep the library and rescan intent pinned through edits in this window.
+public struct FolderSelection: Identifiable, Sendable {
+    public let id = UUID()
+    public let path: String
+    public var draft: CaptureDraft
+    public var handling: ImageHandling?
+
+    public init(path: String, draft: CaptureDraft) {
+        self.path = path
+        self.draft = draft
+    }
+
+    public func approved(protectedFolder: Bool) -> CaptureDraft? {
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let handling, handling.protects == protectedFolder else { return nil }
+        return handling.applying(to: draft)
+    }
+}
+
 /// Each capture keeps its identity through the asynchronous camera and Photos
 /// callbacks. A delayed replacement must never land on a different card.
 public struct PhotoSelection: Sendable {
@@ -137,12 +190,21 @@ public struct PhotoSelection: Sendable {
         public fileprivate(set) var card: CapturedCard
     }
 
-    public private(set) var pairs: [Pair] = []
+    public var handling: ImageHandling?
+    public private(set) var pairs: [Pair] = [] {
+        didSet { handling = nil }
+    }
     public var cards: [CapturedCard] { pairs.map(\.card) }
     public var missingBacks: Int { pairs.filter { $0.card.back == nil }.count }
     public var hasBacks: Bool { pairs.contains { $0.card.back != nil } }
 
     public init() {}
+
+    public func approved(for draft: CaptureDraft) -> CaptureDraft? {
+        guard !pairs.isEmpty, draft.target == nil || pairs.count == 1,
+              draft.target?.step == nil || missingBacks == 0 else { return nil }
+        return handling?.applying(to: draft)
+    }
 
     /// Document scanner pages alternate by position. Library picks are always fronts.
     public mutating func append(_ pages: [Data], frontsOnly: Bool) {

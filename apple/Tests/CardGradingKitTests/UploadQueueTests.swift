@@ -312,6 +312,28 @@ struct UploadQueueTests {
         #expect(APIClient.sessionConfiguration.timeoutIntervalForRequest == 20)
     }
 
+    @Test("An offline protected capture retains its handling and upload ID across assignment, restart and a lost reply")
+    func protectedRetry() async throws {
+        let folder = emptyFolder()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let original = UploadQueue(directory: folder)
+        let waiting = try await original.add(batch: "box04", cards: [CapturedCard(front: photo(), back: photo(75))],
+                                             singleSided: false, secondLook: false, protectedCards: true)[0]
+        try await original.assign(waiting, to: .sample())
+        let queue = UploadQueue(directory: folder)
+        let first = try #require(await queue.captures().first)
+        #expect(first.id == waiting.id && first.protectedCards == true && first.cards == waiting.cards)
+        let mac = FakeMac(queue: queue)
+        await mac.set(loseNextAnswer: true)
+        _ = await run(queue, mac)
+        let retry = try #require(await queue.captures().first)
+        #expect(retry.id == first.id && retry.protectedCards == true && retry.cards == first.cards)
+        #expect(await run(queue, mac) == .finished)
+        let seen = await mac.seen
+        #expect(seen.added == [first.id] && seen.sent == [first.id, first.id])
+        #expect(await queue.captures().isEmpty)
+    }
+
     @Test("An upload whose answer was lost is sent again under its name, and is not added twice")
     func aRepeatedIdIsNotAddedTwice() async throws {
         let folder = emptyFolder()

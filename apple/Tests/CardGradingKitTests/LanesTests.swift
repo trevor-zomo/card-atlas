@@ -605,6 +605,66 @@ struct LanesTests {
         await store.loadScanners(notify: false)
     }
 
+    @Test("Photos need an answer before saving. A protected offline capture keeps its original choice")
+    @MainActor func photoDraftDeclaration() async throws {
+        try await withStore { store in
+            defer { store.stopUploads() }
+            store.connectionStatus = .offline("Test")
+            store.scanBatch = "box03"
+            let draft = store.captureDraft()
+            var photos = PhotoSelection()
+            photos.append([Data([1]), Data([2])], frontsOnly: false)
+            #expect(photos.approved(for: draft) == nil)
+            photos.handling = .loose
+            #expect(photos.approved(for: draft)?.protectedCards == false)
+            photos.handling = .protectedOrUnsure
+            #expect(photos.approved(for: store.captureDraft(secondLook: true)) == nil)
+            let copy = Card(cardId: "A", batch: "box03", scannedAt: "first")
+            let target = RescanTarget(copy, library: "/cards", step: "A1")
+            let rescan = store.captureDraft(sessionTarget: target)
+            #expect(photos.approved(for: rescan) == nil)
+            let approved = try #require(photos.approved(for: draft))
+            #expect(approved.protectedCards && !draft.protectedCards)
+            #expect(try await store.keepCapture(approved, cards: photos.cards, singleSided: false))
+            photos.handling = .loose
+            #expect(photos.approved(for: rescan)?.target == target)
+            photos.append([Data([3]), Data([4])], frontsOnly: false)
+            photos.handling = .loose
+            #expect(photos.approved(for: rescan) == nil)
+            let waiting = try #require(await store.uploadQueue.captures().first)
+            #expect(waiting.protectedCards == true && waiting.cards.count == 1 && waiting.destination == nil)
+            #expect(!waiting.secondLook && waiting.rescanTarget == nil && LaneServer.tokensSeen.isEmpty)
+        }
+    }
+
+    @Test("Each folder and typed path gets a fresh choice, including after a protected import")
+    @MainActor func photoDraftFolderDeclaration() async throws {
+        try await withStore { store in
+            store.scanBatch = "box03"
+            store.protectedFolder = true
+            var first = FolderSelection(path: "/first", draft: store.folderDraft)
+            #expect(first.approved(protectedFolder: true) == nil)
+            first.handling = .protectedOrUnsure
+            let checked = try #require(first.approved(protectedFolder: true))
+            #expect(checked.protectedCards)
+            store.protectedFolder = false
+            #expect(first.approved(protectedFolder: store.protectedFolder) == nil)
+            for path in ["/first", "/second"] {
+                var next = FolderSelection(path: path, draft: first.draft)
+                #expect(next.id != first.id && next.approved(protectedFolder: false) == nil)
+                next.handling = .loose
+                #expect(next.approved(protectedFolder: false)?.protectedCards == false)
+                #expect(next.approved(protectedFolder: true) == nil)
+            }
+            var empty = FolderSelection(path: " ", draft: store.folderDraft)
+            empty.handling = .loose
+            #expect(empty.approved(protectedFolder: false) == nil)
+            first.draft.secondLook = true
+            #expect(first.approved(protectedFolder: true) == nil)
+            #expect(LaneServer.tokensSeen.isEmpty)
+        }
+    }
+
     @Test("A pending front never joins another window’s rescan, even with protection checked")
     @MainActor func photoDraftProtection() async throws {
         try await withStore { store in

@@ -14,6 +14,7 @@ struct ScanRepairView: View {
     @State private var sequence = [String]()
     @State private var detail: RepairDetail?
     @State private var proposal: Proposal?
+    @State private var pendingPhoto: PendingPhoto?
     @State private var saved: RepairResult?
     @State private var verified = false
     @State private var checkedIDs = Set<String>()
@@ -25,9 +26,18 @@ struct ScanRepairView: View {
     @State private var page: CollectionPage?
     @State private var generation = 0
 
+    private struct PendingPhoto: Identifiable {
+        let id = UUID()
+        let request: RepairRequest
+        let source: String
+        let generation: Int
+    }
+
     private struct Proposal {
         let request: RepairRequest
         let preview: RepairPreview
+        let handling: ImageHandling?
+        let source: String
     }
 
     private let cleanup: CleanupReview?
@@ -65,6 +75,7 @@ struct ScanRepairView: View {
                         if let message { NoticeBanner(text: message, tone: .accent) }
                         if let saved { finished(saved) }
                         else if let proposal { preview(proposal) }
+                        else if let pendingPhoto { confirmPhoto(pendingPhoto) }
                         else if focus != nil {
                             if cleanup == nil { navigation }
                             if let detail { comparison(detail, proxy: proxy) }
@@ -74,7 +85,7 @@ struct ScanRepairView: View {
                     .frame(maxWidth: 840).frame(maxWidth: .infinity).padding(16)
                     .disabled(saving)
                 }
-                .id(proposal != nil ? "preview" : saved != nil ? "saved" : focus ?? "list")
+                .id(pendingPhoto?.id.uuidString ?? (proposal != nil ? "preview" : saved != nil ? "saved" : focus ?? "list"))
             }
             if saving {
                 HStack {
@@ -148,6 +159,7 @@ struct ScanRepairView: View {
 
     @ViewBuilder private func comparison(_ detail: RepairDetail, proxy: ScrollViewProxy) -> some View {
         let current = detail.card
+        let source = store.collectionSource, ticket = generation
         SectionCard(padding: 14) {
             HStack {
                 Text(current.id).font(.heading)
@@ -159,7 +171,8 @@ struct ScanRepairView: View {
                     VStack(spacing: 9) {
                         RepairFaceView(scan: current, side: side, height: 255, showReadAs: true)
                         ReplaceOneFace(side: side, hasPhoto: hasPhoto(current, side)) { data in
-                            request(RepairRequest(card: current, side: side, source: .replacement(data)))
+                            stage(RepairRequest(card: current, side: side, source: .replacement(data)),
+                                  source: source, ticket: ticket)
                         } failed: { error = $0 }
                     }
                 }
@@ -188,7 +201,8 @@ struct ScanRepairView: View {
                     } else {
                         Text("Photograph the back of \(plan.missingID) before previewing the shift.").font(.reading)
                         ReplaceOneFace(side: .back, hasPhoto: false) { bytes in
-                            request(RepairRequest(card: current, side: .back, source: .suggested(plan, photo: bytes)))
+                            stage(RepairRequest(card: current, side: .back, source: .suggested(plan, photo: bytes)),
+                                  source: source, ticket: ticket)
                         } failed: { error = $0 }
                     }
                 }
@@ -232,6 +246,36 @@ struct ScanRepairView: View {
         }
     }
 
+    private func stage(_ request: RepairRequest, source: String, ticket: Int) {
+        guard !loading, !saving, pendingPhoto == nil, proposal == nil, saved == nil,
+              source == store.collectionSource, ticket == generation, request.card == detail?.card else { return }
+        guard let target = request.photoDestination, !target.id.isEmpty, !target.version.isEmpty else {
+            error = "The replacement destination is unclear. Reload the scans and check the missing side."
+            return
+        }
+        error = nil
+        pendingPhoto = PendingPhoto(request: request, source: source, generation: ticket)
+    }
+
+    @ViewBuilder private func confirmPhoto(_ pending: PendingPhoto) -> some View {
+        let change = pending.request
+        if let data = change.replacement, let receiver = change.photoDestination {
+            let warning = receiver.protectedCards == nil
+                ? "The server hasn’t confirmed protection for \(receiver.id). Check Image protection on that card first, then return to Scan repair. If protection can’t be confirmed, add the image separately as protected."
+                : "Open \(receiver.id) and mark Image protection as Sleeve or holder first. Then return to Scan repair, or add the image separately as protected."
+            ReplacementHandlingView(
+                photo: data, title: "New \(change.side.rawValue) for \(receiver.id)", action: "Preview repair",
+                protectedReason: receiver.protectedCards == true ? nil : warning,
+                accept: { choice in
+                    guard pendingPhoto?.id == pending.id, pending.source == store.collectionSource,
+                          pending.generation == generation, change.acceptsPhoto(choice) else { return }
+                    pendingPhoto = nil
+                    request(change, handling: choice)
+                }, cancel: { pendingPhoto = nil }
+            )
+        }
+    }
+
     private func hasPhoto(_ scan: RepairScan, _ side: RepairSide) -> Bool {
         !scan.path(side, fallback: store.card(withId: scan.id)).isEmpty
     }
@@ -244,6 +288,10 @@ struct ScanRepairView: View {
             verified = false
             checkedIDs.removeAll()
         }.buttonStyle(.tonal)
+        if let target = proposal.request.photoDestination, target.protectedCards == true {
+            Text("\(target.id) stays protected. Automatic grading stays paused.")
+                .font(.note).foregroundStyle(AppColors.muted)
+        }
         if let plan = proposal.request.suggestion {
             // Keep checked pairs mounted when a long repair scrolls offscreen.
             VStack(alignment: .leading, spacing: 14) { suggestedPreview(proposal, plan: plan) }
@@ -328,7 +376,7 @@ struct ScanRepairView: View {
 
     private func finished(_ result: RepairResult) -> some View {
         SectionCard(spacing: 16) {
-            Label(result.reviewed == true ? "Quality reminder dismissed" : "Scans saved and remeasured",
+            Label(result.reviewed == true ? "Quality reminder dismissed" : "Repaired scans saved",
                   systemImage: "checkmark.circle").font(.heading)
             Text(result.cardIDs.joined(separator: " · ")).font(.item)
             if !result.manual.isEmpty { Text("Manually entered identities were kept.").font(.reading) }
@@ -372,6 +420,7 @@ struct ScanRepairView: View {
         detail = nil
         saved = nil
         proposal = nil
+        pendingPhoto = nil
         focus = card
         generation += 1
         loading = false
@@ -405,8 +454,10 @@ struct ScanRepairView: View {
         }
     }
 
-    private func request(_ request: RepairRequest) {
-        guard let client = store.client, !loading, request.card.id == focus else { return }
+    private func request(_ request: RepairRequest, handling: ImageHandling? = nil) {
+        guard let client = store.client, !loading, request.card.id == focus,
+              request.replacement == nil || request.acceptsPhoto(handling) else { return }
+        let source = store.collectionSource
         error = nil
         message = nil
         verified = false
@@ -418,13 +469,14 @@ struct ScanRepairView: View {
         Task {
             defer { if ticket == generation { loading = false } }
             do {
+                guard ticket == generation, source == store.collectionSource, store.isCurrent(client) else { return }
                 let result = try await client.previewRepair(request)
-                guard ticket == generation else { return }
+                guard ticket == generation, source == store.collectionSource, store.isCurrent(client) else { return }
                 if request.replacement != nil, result.thumbnail.flatMap({ PlatformImage(data: $0) }) == nil {
                     error = "The replacement photo could not be displayed. Choose it again to preview."
                     return
                 }
-                proposal = Proposal(request: request, preview: result)
+                proposal = Proposal(request: request, preview: result, handling: handling, source: source)
             } catch {
                 if ticket == generation { self.error = error.localizedDescription }
             }
@@ -452,12 +504,14 @@ struct ScanRepairView: View {
         let checked = checkedIDs
         let allowed = proposal.request.suggestion == nil ? verified && readyForCheck(proposal.request) :
             checked == Set(proposal.request.scans.map(\.id))
-        guard allowed, !saving else { return }
+        guard allowed, !saving, proposal.source == store.collectionSource,
+              proposal.request.replacement == nil || proposal.request.acceptsPhoto(proposal.handling) else { return }
         saving = true
         error = nil
         Task {
             defer { saving = false }
             do {
+                guard proposal.source == store.collectionSource else { return }
                 let result = try await store.repairScans(proposal.request, preview: proposal.preview,
                                                          verified: true, checkedIDs: checked)
                 self.proposal = nil

@@ -24,10 +24,8 @@ struct CardCaptureSheet: View {
     @State private var error: String?
 
     private var canSave: Bool {
-        !selection.pairs.isEmpty && CardLogic.boxNameError(draft.batch) == nil && !saving && !loading
-            && store.captureConflict(draft) == nil
-            && (target == nil || selection.pairs.count == 1)
-            && (target?.step == nil || selection.missingBacks == 0)
+        guard let checked = selection.approved(for: draft) else { return false }
+        return CardLogic.boxNameError(checked.batch) == nil && !saving && !loading && store.captureConflict(checked) == nil
     }
 
     var body: some View {
@@ -36,7 +34,13 @@ struct CardCaptureSheet: View {
                 destination
                 if let error { Text(error).foregroundStyle(AppColors.alert) }
                 if target == nil || selection.pairs.isEmpty { intake }
-                if !selection.pairs.isEmpty { review }
+                if !selection.pairs.isEmpty {
+                    Section {
+                        ImageHandlingPicker(selection: $selection.handling, group: selection.pairs.count > 1,
+                                            secondLook: draft.secondLook || target != nil)
+                    }
+                    review
+                }
                 if target == nil { options }
             }
             .disabled(loading || saving)
@@ -137,12 +141,8 @@ struct CardCaptureSheet: View {
             if selection.hasBacks {
                 Text("Remove the backs first to switch to fronts only.").font(.note).foregroundStyle(AppColors.muted)
             }
-            Toggle("Second look at cards I own", isOn: $draft.secondLook).disabled(draft.protectedCards)
-            if !draft.secondLook || draft.protectedCards {
-                Toggle("All cards are in sleeves or holders", isOn: $draft.protectedCards)
-                Text("Keeps the full photos for identification and prices. Automatic grading stays paused.")
-                    .font(.note).foregroundStyle(AppColors.muted)
-            }
+            Toggle("Second look at cards I own", isOn: $draft.secondLook)
+                .disabled(selection.handling == .protectedOrUnsure && !draft.secondLook)
         }
         .tint(AppColors.accentFill)
     }
@@ -256,14 +256,14 @@ struct CardCaptureSheet: View {
     }
 
     private func save() {
-        guard canSave else { return }
+        guard canSave, let handling = selection.handling, let draft = selection.approved(for: draft) else { return }
         saving = true
         error = nil
         Task { [draft, cards = selection.cards, singleSided] in
             defer { saving = false }
             do {
                 let kept = try await store.keepCapture(draft, cards: cards, singleSided: singleSided) { photos, second, target in
-                    await reviewer.review(photos, store: store, secondLook: second, target: target)
+                    await reviewer.review(photos, store: store, handling: handling, secondLook: second, target: target)
                 }
                 if kept { dismiss() }
             } catch {
