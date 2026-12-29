@@ -13,6 +13,7 @@ from PIL import Image
 from card_grading import app, app_cards, capture, evidence_checks, grader, match_evidence
 from card_grading.app_card_ops import CardOpsMixin
 from card_grading.app_settings import DEFAULT_SETTINGS, STEP_GRADE, STEP_MEASURE, read_catalogue, write_catalogue
+from synthetic_surround import textured_backing
 
 
 class OfflineReview(CardOpsMixin):
@@ -30,7 +31,7 @@ class OfflineReview(CardOpsMixin):
     waiting = app.CardApp.waiting
 
 
-def _archive(library, *, mixed=False):
+def _archive(library, *, mixed=False, matte=False):
     row = dict(card_id="A-0001", batch="A", scanned_at="2026-01-03", status="ok", dpi="600", card_size="standard",
                capture_source="folder", scan_pairing="named", folder_originals="yes", player="TEST PLAYER",
                year="1991", brand="TOPPS", card_number="1", card_code="1991-TOPPS-1-PLAYER", triage="submit",
@@ -39,7 +40,11 @@ def _archive(library, *, mixed=False):
     originals = library / capture.ORIGINALS_DIR / "A"
     originals.mkdir(parents=True)
     for n, (side, color) in enumerate((("front", "crimson"), ("back", "navy")), 1):
-        image = Image.new("RGB", (1556, 2156), (198, 207, 215))
+        size = 1556, 2156
+        if matte:
+            image = Image.new("RGB", size, (198, 207, 215))
+        else:
+            image = textured_backing(size, n)
         image.paste((245, 245, 238), (28, 28, 1528, 2128))
         image.paste(color, (108, 108, 1448, 2048))
         image.paste("lime", (390, 583, 904, 1320))
@@ -52,8 +57,15 @@ def _archive(library, *, mixed=False):
         original.write_bytes(crop.read_bytes())
         row[side + "_original"] = str(original.relative_to(library))
         row[side + "_input_sha256"] = row[side + "_crop_sha256"] = hashlib.sha256(crop.read_bytes()).hexdigest()
-    assert app_cards.intact_sources(library, row) and grader.archived_pair(row)
+    if not matte:
+        assert app_cards.intact_sources(library, row) and grader.archived_pair(row)
     return row
+
+
+def test_old_flat_matte_without_saved_clearance_is_not_an_intact_pair(tmp_path):
+    row = _archive(tmp_path, matte=True)
+    assert grader.archived_pair(row)  # File hashes alone are insufficient.
+    assert not app_cards.intact_sources(tmp_path, row)
 
 
 def _projection(service):

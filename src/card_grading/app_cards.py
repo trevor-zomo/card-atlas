@@ -571,6 +571,10 @@ def intact_originals(library: Path, row: dict) -> bool:
                 if (not source or not row.get(side + "_crop_sha256")
                         or not scanner_evidence.matches(source, row.get(side + "_input_sha256"))):
                     return False
+                if (not row.get(side + "_backing") and row.get("capture_source") != "photo"
+                        and not protection.held(row) and scanner_evidence.requires_backing(
+                            source, scanner_evidence.file_stamp(source))):
+                    return False
             return True
         return not (row.get("manifest_sha256") or any(
             scan_backing.read(row, side).get("paired") or row.get(side + "_crop_sha256")

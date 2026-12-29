@@ -24,6 +24,7 @@ from card_grading import (
     specimens,
     storage,
 )
+from synthetic_surround import textured_backing
 
 
 def sample(**changes):
@@ -654,8 +655,13 @@ def test_a_warning_on_a_linked_pass_cannot_certify_a_saved_estimate(api, change)
     assert api.state()["submission"]["net"] == "171.00"
 
 
-def _upload_face(side, repeat):
-    face = Image.new("RGB", (778, 1078), (198, 207, 215))
+def _upload_face(side, repeat, *, matte=False):
+    size = 778, 1078
+    if matte:
+        face = Image.new("RGB", size, (198, 207, 215))
+    else:
+        # The supported control needs independent detail in the scanner surround.
+        face = textured_backing(size, side + str(repeat))
     face.paste((245, 245, 238), (14, 14, 764, 1064))
     front = side == "front"
     face.paste("crimson" if front else "navy", (54, 54, 724, 1024))
@@ -673,6 +679,19 @@ def _upload_face(side, repeat):
     data = io.BytesIO()
     face.save(data, format="PNG", dpi=(300, 300))
     return base64.b64encode(data.getvalue()).decode()
+
+
+def test_imported_flat_matte_cannot_support_a_grading_gain(api):
+    app.write_catalogue(api.library, [], [])
+    api.start = lambda name, work, **kw: work(app.Job(name, False, kind=kw.get("kind", "tool")))
+    card = {side: _upload_face(side, False, matte=True) for side in ("front", "back")}
+    api.upload_cards(dict(batch="A", cards=[card], scan_pairing="named", check_before_add=True), scan_folder=True)
+    row, = app.read_catalogue(api.library)[1]
+    cid = row["card_id"]
+    api.update_card(cid, dict(year="1991", brand="TOPPS", card_number="1", player="TEST PLAYER",
+                              price_ungraded="4", price_psa9="100", triage="submit"))
+    view = api.measure_card(cid)
+    assert not view["scan_grade"] and view["grade_review"]["ai_paused"] and not view["grading_gain"]
 
 
 def test_folder_glare_survives_link_and_edit_until_the_copy_is_separated(api):

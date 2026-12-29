@@ -1849,6 +1849,7 @@ class CroppedPage(NamedTuple):
     warnings: tuple[str, ...] = ()
     surround: dict | None = None
     pairing: str = ""
+    camera: bool = False
 
 
 def known_pairs(rows: list[dict], *, include_disputed: bool = False) -> dict[str, set[str]]:
@@ -1918,7 +1919,8 @@ def _source_stamp(path: Path) -> tuple:
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                stop_event: threading.Event | None, *, portrait: bool = True, photo: bool = False,
-               protected: bool = False, original_digest: str = "", check_page: bool = False) -> CroppedPage:
+               protected: bool = False, original_digest: str = "", check_page: bool = False,
+               archive: bool = False) -> CroppedPage:
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
 
     Returns the file, a note on the scan, its resolution, how much the card looks like a front
@@ -1940,6 +1942,10 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             if getattr(image, "n_frames", 1) != 1:
                 raise CaptureError("A file contains multiple images. Keep the original and export one file "
                                    "per side in page order before pairing. Nothing was added.")
+            # A camera can output 1296 x 972 or 2592 x 1944. Its exposure
+            # metadata distinguishes a photo from a sideways scanner page.
+            camera = not fallback_dpi and not scans.feed_edge(image) and scans._from_camera(image)
+            photo = photo or camera
             dpi = stated = scans.stated_dpi(image)
             # Save a contradiction before fallback or JPEG export can erase the original axes.
             invalid_scale = not photo and scans.conflicting_dpi(image)
@@ -1978,6 +1984,8 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                     surround = {"issue": "orientation", "dpi": frame}
                 else:
                     surround = scan_backing.incoming(analysis, frame, stated, note == NOTE_CUT_OFF)
+            elif not photo and not protected and (archive or scans.feed_edge(image)):
+                surround = scan_backing.export_hold(image, dpi)
             del analysis
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         frozen = kept.with_suffix(".unreadable" + source.suffix.lower())
@@ -1999,7 +2007,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
     return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card),
                        "" if protected else miscut.edge_band(card, dpi), source, protected, stamp,
-                       original_digest, thumb.tobytes(), tuple(warnings), surround)
+                       original_digest, thumb.tobytes(), tuple(warnings), surround, camera=camera)
 
 
 SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "WEBP": "webp"}
@@ -2135,7 +2143,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
             portrait=not preserve_sides, photo=photo or card_scans[page[0]].replacement, protected=protected,
             original_digest=transfer.record["files"][page[2].name] if transfer else "",
-            check_page=bool(transfer and not on_check)), pages)
+            check_page=bool(transfer and not on_check), archive=bool(transfer or card_scans[page[0]].pairing)), pages)
         for (index, side, _), result in zip(pages, cropped, strict=True):
             loaded[index][side] = result._replace(pairing=card_scans[index].pairing) if result else None
             if side == 1 and on_progress is not None:
@@ -2328,13 +2336,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     row["identify_note"] = "Check that both scans belong to the same card before identifying it."
                     row["status"] = STATUS_REVIEW
             # A feeder-start warning alone says nothing about how the sheet was cut.
-            if (not notes and not photo and not card_scans[index].replacement
+            is_photo = photo or card_scans[index].replacement or any(p and p.camera for p in sides)
+            if (not notes and not is_photo
                     and not any(w["code"] in ("pair", "reuse") for w in issues)
                     and possible_miscut(sides)):
                 row["miscut"] = miscut.REVIEW
             if pairing := card_scans[index].pairing:
                 row.update(capture_source="scanner", scan_pairing=pairing)
-            if photo or card_scans[index].replacement:
+            if is_photo:
                 # A camera's JPEG resolution is a print preference, not a physical measurement.
                 row.update(capture_source="photo", card_size="")
             if rescan:

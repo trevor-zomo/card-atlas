@@ -19,6 +19,8 @@ from pathlib import Path
 import pytest
 from PIL import Image, ImageOps
 
+from synthetic_surround import scanner_surround
+
 pytest.importorskip("cv2")
 
 from card_grading import app, backup, capture, card_driver, grader, identify  # noqa: E402
@@ -45,9 +47,9 @@ def library(tmp_path, request):
 
     def page(color):
         if fixture == "fine":
-            return ImageOps.expand(make_card(color, size=(1500, 2100), left=80, right=80), 28, (198, 207, 215))
+            return scanner_surround(make_card(color, size=(1500, 2100), left=80, right=80), 28, str(color))
         if fixture in ("measured", "backed", "legacy_duplex"):
-            return ImageOps.expand(make_card(color), 30, (198, 207, 215))
+            return scanner_surround(make_card(color), 30, str(color))
         return make_card(color)
 
     for number, color in enumerate([(180, 40, 40), (40, 90, 170), (60, 140, 70)], start=1):
@@ -2773,7 +2775,7 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     folder.mkdir()
     for filename, shade in (("card.jpg", (40, 90, 170)), ("card_b.jpg", (93, 93, 93))):
         face = make_card(shade, size=(1500, 2100), left=60, right=100)
-        ImageOps.expand(face, 28, (198, 207, 215)).save(folder / filename, dpi=(600, 600), quality=99, subsampling=0)
+        scanner_surround(face, 28, str(shade)).save(folder / filename, dpi=(600, 600), quality=99, subsampling=0)
     capture.import_folder(folder, library, "box01")
     columns, rows = app.read_catalogue(library)
     rows[-1].update(duplicate="rescan", same_as="box01-0002", scanned_at="2026-11-20T23:00:00")
@@ -3232,7 +3234,7 @@ def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(se
         folder = tmp_path / name
         folder.mkdir()
         for filename, shade in (("card.jpg", color), ("card_b.jpg", back)):
-            image = ImageOps.expand(make_card(shade), 30, (198, 207, 215))
+            image = scanner_surround(make_card(shade), 30, str(shade))
             image.save(folder / filename, dpi=(300, 300))
         return {"batch": "box02", "folder": str(folder)}
 

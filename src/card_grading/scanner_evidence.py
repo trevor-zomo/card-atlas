@@ -1273,14 +1273,19 @@ def companion(tiff: Path, key: str) -> Path:
 
 
 @lru_cache(maxsize=8192)
-def _full_frame(path: Path, stamp: tuple) -> bool:
+def requires_backing(path: Path, stamp: tuple) -> bool:
     """Deleting a clearance reading and its checksum cannot turn a scanner page into an ordinary photo."""
     from card_grading import scan_backing
 
     if not stamp or path.resolve() != path:
         return True
-    with Image.open(path) as page:
-        return scan_backing.window(page.size) is not None or stamp != file_stamp(path)
+    try:
+        with Image.open(path) as page:
+            return bool(scans.conflicting_dpi(page) or scan_backing.window(page.size)
+                        or scan_backing.window(page.size[::-1])
+                        or scan_backing.export_hold(page, scans.stated_dpi(page)) or stamp != file_stamp(path))
+    except (OSError, RuntimeError, ValueError, Image.DecompressionBombError):
+        return True
 
 
 def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
@@ -1304,7 +1309,7 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
                 return False
             if (name in names and row.get(face + "_file") and not row.get(face + "_backing")
                     and row.get("capture_source") != "photo" and not protection.held(row)
-                    and _full_frame(root / name, file_stamp(root / name))):
+                    and requires_backing(root / name, file_stamp(root / name))):
                 return False
         numbers = {int(PAGE.fullmatch(name)[1]) for name in names}
         related = {n for n in files if n in RECEIPTS or

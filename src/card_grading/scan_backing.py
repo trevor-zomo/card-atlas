@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from functools import lru_cache
+from math import ceil
 
 import numpy as np
 from PIL import Image
@@ -94,11 +95,179 @@ def _assessment_present(row: dict) -> bool:
 
 
 def window(size: tuple[int, int]) -> int | None:
-    """Recognise the standard short-edge frame for consistency checks only. Never set DPI from it."""
+    """Recognise a scanner window in either feed direction for consistency checks only. Never set DPI from it."""
     width, height = size
     for expected in (300, 600):
-        if width == (round(110 * expected / 25.4) & ~7) and 3.5 * expected <= height <= round(100 * expected / 25.4):
+        if width == (round(110 * expected / 25.4) & ~7) and 0 < height <= round(100 * expected / 25.4):
             return expected
+    return None
+
+
+def _printed_paper(image: Image.Image) -> bool:
+    """A flat white rim is print only if it continues into the sampled stock on every side."""
+    from card_grading import boundary, centering, rgb
+
+    pixels = rgb.pixels(image)
+    face = centering.BorderAnalysis(pixels)
+    stock, plain = face.sample
+    if not plain or stock.min() < 225:
+        return False
+    # On a two-colour frame, the sampled white can be outside the actual ink.
+    # The wear fit can otherwise count the transition into that ink as a corner.
+    if (frame := face.measure("")) and frame.framed:
+        return False
+    depth = round(min(image.size) * (centering.EDGE_SKIP_FRACTION + centering.BORDER_SAMPLE_FRACTION / 2))
+    for strip in boundary._strips(pixels, depth):
+        paper = rgb.maximum(np.abs(strip - stock)) <= centering.COLOR_TOLERANCE
+        warmth = strip[..., 0] - strip[..., 2]
+        paper &= np.abs(warmth - (stock[0] - stock[2])) < condition.MIN_WARMTH_CONTRAST
+        if np.any(paper.mean(axis=0) < 1 - centering.MAX_BORDER_NOISE):
+            return False
+    return True
+
+
+def flat_rim(image: Image.Image, *, stop: int | None = None, card_sized: bool = False,
+             dpi: float | None = None) -> bool:
+    """Find flat or repeated fill, without mistaking a plain printed border for a matte.
+
+    Sample separate sections of each edge so a JPEG seam cannot texture a whole side.
+    This is only a veto. Texture alone cannot establish sensor backing.
+    """
+    from card_grading import boundary, capture
+
+    w, h = image.width, stop or image.height
+    if min(w, h) < boundary.MIN_SIDE:
+        return False
+    rim = ceil(condition.MIN_SURROUND_PIXELS)
+    # Search through the full depth used by the wear fit, including small cards.
+    depth = (max(round(min(w, h) * boundary.MAX_INSET), round(condition.EDGE_DEPTH_MM * (dpi or 0) / 25.4))
+             if card_sized else rim)
+    printed = None
+    for strip in (image.crop((0, 0, w, depth)),
+                  image.crop((0, h - depth, w, h)).transpose(Image.Transpose.FLIP_TOP_BOTTOM),
+                  image.crop((0, 0, depth, h)).transpose(Image.Transpose.TRANSPOSE),
+                  image.crop((w - depth, 0, w, h)).transpose(Image.Transpose.ROTATE_90)):
+        flat = 0
+        for i in (1, 5, 9, 13):
+            start, end = strip.width * i // 16, strip.width * (i + 2) // 16
+            if card_driver.textured_rows(strip.crop((start, 0, end, rim))):
+                continue
+            if card_sized:
+                # A flat colour extending well into the card may be the print itself.
+                band = strip.crop((start, 0, end, depth)).convert("RGB")
+                # A bright paper border can be narrower than the search
+                # band. The inner artwork is not an exterior surround.
+                # Keep the veto if the white strip covers scanner backing.
+                if min(lo for lo, _ in band.crop((0, 0, band.width, rim)).getextrema()) >= 225:
+                    samples = np.asarray(band, dtype=np.int16)
+                    low = samples.min(axis=2)
+                    neutral = ((np.ptp(samples, axis=2) <= 28) & (low >= capture.FEEDER_BACKING_MIN)
+                               & (low <= 222) & (samples[:, :, 0] - samples[:, :, 2] <= 8))
+                    if printed is None:
+                        printed = _printed_paper(image)
+                    if printed and not np.any(neutral.mean(axis=1) >= .5):
+                        continue
+                if max(hi - lo for lo, hi in band.getextrema()) < capture.BACKING_MIN_CONTRAST:
+                    # The wear fit can distinguish warm stock from cool backing
+                    # even when none of the individual channels changes as much.
+                    rgb = np.asarray(band, dtype=np.int16)
+                    if np.ptp(rgb[..., 0] - rgb[..., 2]) < condition.MIN_WARMTH_CONTRAST:
+                        continue
+            flat += 1
+        if flat >= 3:
+            return True
+    return False
+
+
+def _copied_rim(pixels: np.ndarray, depth: int) -> bool:
+    """Detect a common mirror or wrap seam on three sides after JPEG compression.
+
+    Compare changes along the backing instead of the overall brightness. A
+    single dark line, patch of print or scanner shadow cannot establish a copy.
+    """
+    from card_grading import boundary
+
+    strips = boundary._strips(pixels, 2 * depth)
+    light = np.array([s.sum(axis=2).T for s in strips], dtype=float)
+    # A thin strip of flat fill can acquire faint noise from the adjacent
+    # JPEG block. Compare its variation with that of the rest of the margin.
+    spread = light[:, :depth].std(axis=2)
+    outer, backing = spread[:, 0], np.median(spread[:, 1:], axis=1)
+    if np.count_nonzero(1.5 * outer < backing) >= 3:
+        return True
+    # JPEG blocks meet the four edges at different offsets. Apply the same
+    # contrast test across sides only when every edge loses texture. Normalize
+    # each side separately so a high-contrast patch cannot outweigh the others.
+    if np.all(outer < backing) and 1.5 * np.mean(outer / backing) < 1:
+        return True
+    texture = np.diff(light, axis=2)
+    for width in range(1, depth + 1):
+        first = texture[:, :width]
+        inner = texture[:, width:2 * width][:, ::-1]
+        # Neighbouring JPEG rows naturally correlate more than opposite edges.
+        for threshold, other in ((.75, inner), (.50, np.roll(inner, 2, axis=0))):
+            energy = np.sqrt((first**2).sum(axis=(1, 2)) * (other**2).sum(axis=(1, 2)))
+            if np.count_nonzero((first * other).sum(axis=(1, 2)) > threshold * energy) >= 3:
+                return True
+    return False
+
+
+def _thin_surround(image: Image.Image, dpi: float) -> bool:
+    """A conversion can discard the feed marker while retaining too little real backing.
+
+    A neutral scanner surround on three sides is enough to check a possibly clipped
+    fourth edge. This check may withhold a reading but never confirms a transfer.
+    """
+    from card_grading import boundary, calibration, capture, rgb
+
+    if min(image.size) < boundary.MIN_SIDE:
+        return False
+    pixels = rgb.pixels(image)
+    strips = boundary._strips(pixels, ceil(condition.MIN_SURROUND_PIXELS))
+    bands = np.array([np.median(strip.reshape(-1, 3), axis=0) for strip in strips])
+    colour = np.median(bands, axis=0)
+    # Use the same neutral transition as boundary._scanner_edge. A white,
+    # black or coloured printed border alone cannot establish feeder backing.
+    neutral = ((np.ptp(bands, axis=1) <= 28) & (bands[:, 0] - bands[:, 2] <= 8)
+               & (bands.min(axis=1) >= capture.FEEDER_BACKING_MIN) & (bands.min(axis=1) <= 222))
+    if np.count_nonzero(neutral & (abs(bands - colour).max(axis=1) < capture.BACKING_MIN_CONTRAST)) < 3:
+        return False
+    gaps = calibration._margins(calibration._edges(pixels, colour, dpi), "tight_px")
+    required = ceil(capture.EXTRACT_SURROUND_MM * dpi / 25.4)
+    if any(px is None or px < required for px in gaps.values()) or _copied_rim(pixels, required):
+        return True
+    # Warm stock can differ from a cool platen by less than the calibration
+    # threshold in each channel. The contrast edge then lands on the artwork.
+    # Check only sustained changes well before that edge, away from JPEG bleed.
+    step = max(2, round(capture.TIP_DEPTH_MM * dpi / 25.4))
+    strips = boundary._strips(pixels, required + step - 1)
+    for name, strip in zip(("left", "leading", "right", "trailing"), strips, strict=True):
+        if gaps[name] < required + step:
+            continue
+        warmth = np.median(strip[..., 0] - strip[..., 2], axis=0) - (colour[0] - colour[2])
+        warm = warmth >= condition.MIN_WARMTH_CONTRAST
+        if np.lib.stride_tricks.sliding_window_view(warm, step).all(axis=1).any():
+            return True
+    return False
+
+
+def export_hold(image: Image.Image, dpi: float | None) -> dict | None:
+    """A cropped, resized or reimported feeder page cannot gain backing from the edit."""
+    from card_grading import capture
+
+    if not dpi:
+        return {"issue": "dpi"} if scans.feed_edge(image) else None
+    short, long = sorted(image.size)
+    tolerance = capture.CARD_SIZE_TOLERANCE
+    # Approximate dimensions can only withhold a reading. They cannot set DPI,
+    # establish a feed direction or grant even one corner on a private transfer.
+    if scans.feed_edge(image) or (abs(long * 25.4 / (110 * dpi) - 1) <= tolerance
+                                  and short * 25.4 <= 100 * dpi * (1 + tolerance)):
+        return {"dpi": round(dpi)}
+    if flat_rim(image, card_sized=capture._is_one_card(*image.size, dpi), dpi=dpi):
+        return {"issue": "padding", "dpi": round(dpi)}
+    if _thin_surround(image, dpi):
+        return {"dpi": round(dpi)}
     return None
 
 
@@ -143,6 +312,8 @@ def incoming(analysis, expected: int, stated: float | None, cut: bool) -> dict:
         return data | {"issue": "padding", "cut": True}
     corners = scans.ordered_corners(analysis.feeder_rectangles[0])
     stop = int(np.flatnonzero(~found.padding_rows)[-1]) + 1
+    if flat_rim(analysis.image, stop=stop):
+        return data | {"issue": "padding"}
     pixels = analysis.pixels[:stop]
     raw = calibration._edges(pixels, found.colour, stated, corners)
     diagnostics = feeder_diagnostics.inspect(pixels, corners, stated, calibration._margins(raw))

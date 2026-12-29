@@ -263,8 +263,23 @@ def conflicting_dpi(image: Image.Image, declared: float = 0) -> bool:
     x, y = map(valid_dpi, raw)
     if not x and not y:
         return False
-    return bool(not x or not y or abs(y / x - 1) > .01
-                or declared and any(abs(d / declared - 1) > .01 for d in (x, y)))
+    if (not x or not y or abs(y / x - 1) > .01
+            or declared and any(abs(d / declared - 1) > .01 for d in (x, y))):
+        return True
+    # JPEG/JFIF and PNG density may coexist with a different EXIF scale.
+    # Ignore print defaults, but never let a valid scanner density hide a
+    # conflicting physical resolution that will be lost in the working JPEG.
+    try:
+        tags = image.getexif()
+        factor = {2: 1., 3: 2.54}.get(tags.get(ExifTags.Base.ResolutionUnit))
+        if factor and ExifTags.Base.XResolution in tags and ExifTags.Base.YResolution in tags:
+            a, b = (valid_dpi(float(tags[k]) * factor) for k in (
+                ExifTags.Base.XResolution, ExifTags.Base.YResolution))
+            return bool((a or b) and (not a or not b or abs(b / a - 1) > .01
+                                      or abs(a / x - 1) > .01 or abs(b / y - 1) > .01))
+    except (OSError, SyntaxError, ValueError, KeyError, TypeError, OverflowError, struct.error):
+        pass
+    return False
 
 
 def calibrated_size(image: Image.Image, dpi: float | None) -> str:

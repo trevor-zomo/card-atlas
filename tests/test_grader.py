@@ -10,7 +10,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image
+
+from synthetic_surround import scanner_surround
 
 cv2 = pytest.importorskip("cv2")
 
@@ -217,8 +219,8 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
             card = Image.new("RGB", (1800, 1260), (239, 231, 215))
             card.paste(color, (65, 70, 1700, 1190))
             card.paste((28, 31, 35), (110, 120, 1000 + 40 * i, 225))
-            card = ImageOps.expand(card, 32, (198, 207, 215))
-            card.save(scans / f"c{i}{suffix}.jpg", quality=98, dpi=(600, 600))
+            page = scanner_surround(card, 32, f"{i}{suffix}")
+            page.save(scans / f"c{i}{suffix}.jpg", quality=98, dpi=(600, 600))
     library = tmp_path / "library"
     capture.import_folder(scans, library, "box01")
     app.save_settings(library, {"auto": False, "notify": False})

@@ -10,7 +10,9 @@ import urllib.error
 import urllib.request
 
 import pytest
-from PIL import Image, ImageOps
+from PIL import Image
+
+from synthetic_surround import scanner_surround
 
 pytest.importorskip("cv2")
 
@@ -357,7 +359,7 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
             card.paste(ink, (38, 41, 637, 896))
             for y in range(45, 867, spacing):
                 card.paste((232, 196, 77), (55, y, 620, y + 8))
-            card = ImageOps.expand(card, 14, (198, 207, 215))
+            card = scanner_surround(card, 14, name)
             card.save(scans / f"{name}.jpg", dpi=(300, 300), quality=98, subsampling=0)
     library = tmp_path / "library"
     capture.import_folder(scans, library, "box01", single_sided=blank)

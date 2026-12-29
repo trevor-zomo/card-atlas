@@ -3,6 +3,8 @@
 import pytest
 from PIL import Image
 
+from synthetic_surround import textured_backing
+
 pytest.importorskip("cv2")
 
 from card_grading import app, app_cards, capture, capture_quality, miscut, prices, rescan_center, scans  # noqa: E402
@@ -45,7 +47,7 @@ def measured_pair(tmp_path, batch):
     scans = tmp_path / "batch"
     scans.mkdir()
     for filename, color in (("card.png", (130, 40, 60)), ("card_b.png", (40, 80, 130))):
-        image = Image.new("RGB", (778, 1078), (198, 207, 215))
+        image = textured_backing((778, 1078), filename)
         image.paste((245, 245, 238), (14, 14, 764, 1064))
         image.paste(color, (54, 54, 724, 1024))
         image.save(scans / filename, dpi=(300, 300))
