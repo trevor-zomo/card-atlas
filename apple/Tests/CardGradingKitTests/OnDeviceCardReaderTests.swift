@@ -187,6 +187,199 @@ struct OnDeviceCardReaderTests {
         #expect(reading.suggestions.first?.card.number == "320")
     }
 
+    @Test("A second reverse panel cannot supply independent front evidence")
+    func reverseInFrontSlot() throws {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        let back = Self.back("PETE ROSE", number: "320")
+        var reverse = back
+        reverse.lines += [ReadLine("BATS BOTH"), ReadLine("THROWS RIGHT")]
+        reverse.rotationDegreesCW = 90
+        for lists in [matcher, nil] {
+            let result = OnDeviceCardReader.interpret(front: reverse, back: back, matcher: lists)
+            #expect(!result.isIdentifiable)
+            #expect(result.evidence?.front == "")
+            #expect(result.evidence?.back == "PETE ROSE")
+            #expect(result.evidence?.number == "320")
+            #expect(result.evidence?.warning == FaceEvidence.unconfirmedFront)
+            #expect(result.frontRotationCW == 90)
+            #expect(result.disputesPair)
+            #if os(macOS)
+            #expect(try APIClient.localPairReading(result, identicalFaces: false).decision == "dispute")
+            #endif
+        }
+        let different = Self.back("NOLAN RYAN", number: "500")
+        let crossed = OnDeviceCardReader.interpret(front: reverse, back: different, matcher: matcher)
+        #expect(crossed.disputesPair)
+        #expect(crossed.evidence?.front == "PETE ROSE" && crossed.evidence?.back == "NOLAN RYAN")
+        let oneSide = OnDeviceCardReader.interpret(front: .init(), back: reverse, matcher: matcher)
+        #expect(oneSide.isIdentifiable)
+    }
+
+    @Test("A numerical table or imprint needs separate reverse captions before rejecting a front")
+    func reversePanelSignals() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        let back = Self.back("PETE ROSE", number: "320")
+        let table = ["1971", "1972", "1973", "1974", ".278", "145"]
+        func check(_ lines: [String]) -> DeviceCardReading {
+            OnDeviceCardReader.interpret(front: .init(lines: (["PETE ROSE"] + lines).map { ReadLine($0) }),
+                                         back: back, matcher: matcher)
+        }
+        for captions in [["BORN 1941", "HEIGHT 5-11"], ["BATS BOTH", "THROWS RIGHT"]] {
+            #expect(check(captions + ["© 1975 TOPPS"]).disputesPair)
+            #expect(check(captions + table).disputesPair)
+            #expect(check(captions).isIdentifiable)
+        }
+        #expect(check(["© 1975 TOPPS", "BATS BOTH", "BATS"]).isIdentifiable)
+        #expect(check(["© 1975 TOPPS", "PRINTED", "PRTD"]).isIdentifiable)
+        #expect(check(table).isIdentifiable)
+    }
+
+    @Test("A numbered back can corroborate a player on two stacked, centered lines")
+    func stackedBackEvidence() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        func check(_ left: String = "PETE", _ right: String = "ROSE", x: Double = 0.37, y: Double = 0.16,
+                   stamp: String = "© 1975 TOPPS", extra: [ReadLine] = []) -> DeviceCardReading {
+            let back = [ReadLine("320", x: 0.06, y: 0.04, width: 0.08, height: 0.04),
+                        ReadLine(left, x: 0.35, y: 0.10, width: 0.30, height: 0.05),
+                        ReadLine(right, x: x, y: y, width: 0.26, height: 0.05)] + extra +
+                [ReadLine("HEIGHT 6-2 WEIGHT 195"), ReadLine(stamp, x: 0.1, y: 0.95, width: 0.7, height: 0.02)]
+            return OnDeviceCardReader.interpret(front: .init(lines: [ReadLine("PETE ROSE")]),
+                                                 back: .init(lines: back), matcher: matcher)
+        }
+        let r = check()
+        #expect(r.isIdentifiable && r.confidence == .sure)
+        #expect(r.evidence?.back == "PETE ROSE")
+        #expect(r.evidence?.number == "320")
+        #expect(check("NOLAN", "RYAN").disputesPair)
+        for other in [check("PETE", "ROSS"), check(x: 0.7), check(y: 0.09), check(y: 0.38),
+                      check(stamp: "TOPPS"), check(extra: [ReadLine("NOLAN RYAN")])] {
+            #expect(other.evidence?.back != "PETE ROSE")
+        }
+    }
+
+    @Test("A second marked number in the heading stays for review")
+    func competingMarkedNumbers() {
+        let lists = GuideMatcher(guide: Self.makeGuide())
+        func check(_ label: String, y: Double = 0.05) -> DeviceCardReading {
+            var back = Self.back("PETE ROSE", number: "320")
+            back.lines.insert(ReadLine(label, x: 0.8, y: y, width: 0.09, height: 0.05), at: 1)
+            return OnDeviceCardReader.interpret(front: .init(lines: [ReadLine("PETE ROSE")]),
+                                                 back: back, matcher: lists)
+        }
+        for tag in ["#321", "No. 321"] {
+            let r = check(tag)
+            #expect(!r.isIdentifiable)
+            #expect(r.evidence?.sure == false)
+            #expect(r.evidence?.number.isEmpty == true)
+            #expect(r.identifyNote.contains("numbers"))
+            #expect(r.suggestions.first?.card.number == "320")
+        }
+        #expect(check("#320").isIdentifiable)
+        #expect(check("9").isIdentifiable)
+        #expect(check("#321", y: 0.75).isIdentifiable)
+        #expect(check("A #321 draft pick").isIdentifiable)
+    }
+
+    @Test("Only two crop reads of the same neighbouring checklist number challenge a sure read")
+    func rivalCardNumbers() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "numbers", sets: [
+            GuideSet(year: "1975", brand: "TOPPS", cards: [GuideCard(number: "320", player: "PETE ROSE")]),
+            GuideSet(year: "1976", brand: "TOPPS", cards: [
+                GuideCard(number: "321", player: "PETE ROSE"), GuideCard(number: "322", player: "ROBIN YOUNT"),
+                GuideCard(number: "456", player: "PETE ROSE")]),
+            GuideSet(year: "1981", brand: "FLEER", cards: [GuideCard(number: "323", player: "PETE ROSE")])
+        ]))
+        let front = SideOCRResult(lines: [ReadLine("PETE ROSE")])
+        let back = SideOCRResult(lines: [ReadLine("320", x: 0.05, y: 0.05, width: 0.11, height: 0.05),
+                                        ReadLine("PETE ROSE", x: 0.18, y: 0.05, width: 0.45, height: 0.05),
+                                        ReadLine("© 1975 TOPPS", x: 0.2, y: 0.85, width: 0.55, height: 0.03)])
+        let original = OnDeviceCardReader.interpret(front: front, back: back, matcher: lists)
+        #expect(original.isIdentifiable && original.confidence == .sure)
+        func checked(_ first: [String], _ second: [String]) -> DeviceCardReading {
+            var crops: [CGRect] = []
+            return OnDeviceCardReader.checkRivalNumber(original, back: back, matcher: lists) { rect in
+                #expect(!crops.contains(rect))
+                crops.append(rect)
+                return crops.count == 1 ? first : second
+            }
+        }
+        let result = checked(["321"], ["#321"])
+        #expect(!result.isIdentifiable && result.confidence == .unreadable)
+        #expect(result.cardNumber.isEmpty && result.year.isEmpty && result.evidence?.number == "")
+        #expect(result.evidence?.sure == false && result.evidence?.back == "PETE ROSE")
+        #expect(result.suggestions == original.suggestions)
+        #expect(result.identifyNote.contains("320") && result.identifyNote.contains("321"))
+        for other in ["322", "323", "456", "320", "32", ""] {
+            #expect(checked([other], [other]) == original)
+            #expect(checked(["321"], [other]) == original)
+        }
+        #expect(checked(["321", "322"], ["321"]) == original)
+        var far = back
+        far.lines[0].y = 0.65
+        for side in [far, SideOCRResult()] {
+            #expect(OnDeviceCardReader.checkRivalNumber(original, back: side, matcher: lists) { _ in
+                Issue.record("Only check an isolated printed number in a top corner")
+                return []
+            } == original)
+        }
+    }
+
+    @Test("A career table cannot override the dated publisher line")
+    func incompatiblePublisherYear() {
+        let lists = GuideMatcher(guide: Self.makeGuide())
+        func read(_ line: String) -> DeviceCardReading {
+            OnDeviceCardReader.interpret(front: .init(lines: [ReadLine("PETE ROSE")]),
+                back: Self.back("PETE ROSE", number: "320", copyright: line), matcher: lists)
+        }
+        let conflict = read("© 1974 TOPPS")
+        #expect(!conflict.isIdentifiable && conflict.year.isEmpty)
+        #expect(conflict.evidence?.sure == false && conflict.evidence?.number == "320")
+        #expect(read("© 1975 TOPPS").isIdentifiable)
+        #expect(read("© 1974 League logos").isIdentifiable)
+    }
+
+    @Test("Opposing club headings with the same player and number wait for review")
+    func contraryClubHeadings() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "clubs", sets: [
+            GuideSet(year: "1975", brand: "TOPPS", cards: [
+                GuideCard(number: "320", player: "PETE ROSE"),
+                GuideCard(number: "301", player: "PHILADELPHIA PHILLIES"),
+                GuideCard(number: "302", player: "CINCINNATI REDS")])
+        ]))
+        func read(_ team: String, y: Double = 0.12) -> DeviceCardReading {
+            var back = Self.back("PETE ROSE", number: "320")
+            back.lines.insert(ReadLine(team, x: 0.17, y: y, width: 0.36, height: 0.06), at: 1)
+            return OnDeviceCardReader.interpret(front: .init(lines: [ReadLine("REDS"), ReadLine("PETE ROSE")]),
+                                                back: back, matcher: lists)
+        }
+        let conflict = read("PHILADELPHIA PHILLIES")
+        #expect(!conflict.isIdentifiable && conflict.evidence?.sure == false)
+        #expect(conflict.identifyNote.contains("clubs"))
+        #expect(conflict.evidence?.front == "PETE ROSE" && conflict.evidence?.back == "PETE ROSE")
+        #expect(read("CINCINNATI REDS").isIdentifiable)
+        #expect(read("PHILADELPHIA PHILLIES", y: 0.66).isIdentifiable)
+        #expect(read("HE JOINED PHILLIES").isIdentifiable)
+    }
+
+    @Test("An unambiguous position on the front can veto a competing sports product")
+    func sportPositionAndProduct() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "sport", sets: [
+            GuideSet(year: "1975", brand: "TOPPS", cards: [GuideCard(number: "320", player: "PETE ROSE")]),
+            GuideSet(year: "1975", brand: "TOPPS FOOTBALL", cards: [GuideCard(number: "320", player: "JOHN SMITH")])
+        ]))
+        func read(_ position: String, matcher: GuideMatcher) -> DeviceCardReading {
+            OnDeviceCardReader.interpret(front: .init(lines: [ReadLine(position), ReadLine("PETE ROSE")]),
+                back: Self.back("PETE ROSE", number: "320"), matcher: matcher)
+        }
+        let conflict = read("QUARTERBACK", matcher: lists)
+        #expect(!conflict.isIdentifiable && conflict.evidence?.sure == false)
+        #expect(conflict.identifyNote.contains("sport"))
+        #expect(read("OUTFIELD", matcher: lists).isIdentifiable)
+        #expect(read("CENTER", matcher: lists).isIdentifiable)
+        #expect(read("HE PLAYED QUARTERBACK AT SCHOOL", matcher: lists).isIdentifiable)
+        #expect(read("QUARTERBACK", matcher: GuideMatcher(guide: Self.makeGuide())).isIdentifiable)
+    }
+
     @Test("An exact name and number on the back cannot overrule the other player on the front")
     func disagreeingNamesRequireReview() {
         let matcher = GuideMatcher(guide: Self.makeGuide())

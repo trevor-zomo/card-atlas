@@ -313,6 +313,13 @@ public enum OnDeviceCardReader {
             likeness = await engine.setLikeness(for: uprightFront, cards: cards)
         }
 
+        func verified(_ result: DeviceCardReading, back: SideOCRResult) -> DeviceCardReading {
+            guard let matcher, let image = backOut.uprightImage else { return result }
+            return checkRivalNumber(result, back: back, matcher: matcher) {
+                readDetail(image, region: $0, scale: 2, gray: true)
+            }
+        }
+
         var reading = interpret(
             front: frontOut.result,
             back: backOut.result,
@@ -334,7 +341,7 @@ public enum OnDeviceCardReader {
                                       ownedSets: ownedSets, deviceName: deviceName)
                 if retry.confidence == .sure, retry.evidence?.warning.isEmpty == true,
                    retry.player == reading.evidence?.front, retry.cardNumber == checked.lines.first?.text {
-                    return retry
+                    return verified(retry, back: checked)
                 }
             }
             // A bad imprint can prevent an otherwise exact checklist match.
@@ -346,7 +353,7 @@ public enum OnDeviceCardReader {
                                       ownedSets: ownedSets, deviceName: deviceName)
                 if retry.isIdentifiable, retry.player == reading.player, retry.cardNumber == reading.cardNumber,
                    retry.confidence == .sure || matcher == nil {
-                    return retry
+                    return verified(retry, back: checked)
                 }
             }
         }
@@ -358,7 +365,37 @@ public enum OnDeviceCardReader {
             }
             confirmSportHeading(&reading, back: backOut.result, matcher: matcher, imprintYear: initialYear)
         }
-        return reading
+        return verified(reading, back: backOut.result)
+    }
+
+    /// Re-read the number from the original scan if changing one digit
+    /// would still match this player and product. Never replace it with a
+    /// guess. Only two distinct crops agreeing on a rival veto the result.
+    static func checkRivalNumber(_ reading: DeviceCardReading, back: SideOCRResult, matcher: GuideMatcher,
+                                 read: (CGRect) -> [String]) -> DeviceCardReading {
+        guard reading.confidence == .sure, reading.isIdentifiable, !reading.disputesPair,
+              let proof = reading.evidence, proof.sure, !proof.twin, proof.warning.isEmpty,
+              proof.number == reading.cardNumber, !proof.front.isEmpty else { return reading }
+        let rivals = matcher.rivalNumbers(player: reading.player, brand: reading.brand, number: proof.number)
+        guard !rivals.isEmpty, let row = backHeader(back.lines).first(where: {
+            GuideMatcher.loneNumber($0.text) == proof.number
+        }) else { return reading }
+        let box = CGRect(x: row.x, y: row.y, width: row.width, height: row.height)
+        let corner = CGRect(x: box.midX < 0.5 ? 0 : 0.78, y: 0, width: 0.22, height: 0.24)
+        let label = box.insetBy(dx: -0.06, dy: -0.05)
+        guard !box.isEmpty, corner.contains(box), label != corner else { return reading }
+        let first = read(label).compactMap(GuideMatcher.loneNumber)
+        guard first.count == 1, let number = first.first, rivals.contains(number),
+              read(corner).compactMap(GuideMatcher.loneNumber) == first else { return reading }
+        var review = reading
+        review.confidence = .unreadable
+        review.cardNumber = ""
+        review.year = ""
+        review.identifyNote = "The full scan reads #\(proof.number), but two close-ups read #\(number). Check the number and year."
+        review.evidence?.number = ""
+        review.evidence?.sure = false
+        review.evidence?.warning = review.identifyNote
+        return review
     }
 
     /// Re-read a small label from the original upright scan. The temporary
@@ -570,10 +607,55 @@ public enum OnDeviceCardReader {
         let back = datedImprints(back, dates: &dates)
         var reading = interpretFaces(front: front, back: back, likeness: likeness, matcher: matcher,
                                      ownedSets: ownedSets, deviceName: deviceName)
-        if dates.count > 1, reading.isIdentifiable {
+        // Two distinct scans of a back can corroborate the name and number
+        // without showing a front. Preserve actual disagreements and never
+        // transfer a player's name between the designated faces.
+        if !back.lines.isEmpty, !reading.disputesPair, GuideMatcher.showsReversePanel(front.lines) {
+            reading.evidence?.front = ""
+            reading = reviewPair(reading)
+            reading.identifyNote = "The front appears to show a card back. Check both images."
+            return reading
+        }
+        // A second number explicitly marked in the heading cannot be
+        // resolved by picking the number that happens to fit a checklist.
+        if reading.isIdentifiable, !reading.disputesPair,
+           let number = reading.evidence?.number, !number.isEmpty,
+           backHeader(back.lines).contains(where: { line in
+               let text = line.text.trimmingCharacters(in: .whitespaces).uppercased()
+               guard text.hasPrefix("#") || text.hasPrefix("NO"),
+                     let marked = GuideMatcher.loneNumber(text) else { return false }
+               return GuideSet.numberKey(marked) != GuideSet.numberKey(number)
+           }) {
+            reading.confidence = .unreadable
+            reading.identifyNote = "Different card numbers appear in the back heading. Check the printed number."
+            reading.evidence?.warning = reading.identifyNote
+            reading.evidence?.sure = false
+            reading.cardNumber = ""
+            reading.evidence?.number = ""
+        }
+        if reading.isIdentifiable, !dates.isEmpty,
+           dates.count > 1 || !dates.contains(where: { String($0) == reading.year }) {
             reading.year = ""
             reading.confidence = .unreadable
-            reading.identifyNote = "Different publisher dates appear on this card. Check the issue year."
+            reading.identifyNote = dates.count > 1
+                ? "Different publisher dates appear on this card. Check the issue year."
+                : "The publisher date disagrees with the suggested year. Check the issue year."
+            reading.evidence?.warning = reading.identifyNote
+            reading.evidence?.sure = false
+        }
+        if let matcher, reading.confidence == .sure, reading.isIdentifiable, !reading.disputesPair,
+           !front.lines.isEmpty, !back.lines.isEmpty {
+            if matcher.conflictingClubs(front: front.lines, header: backHeader(back.lines)) {
+                reading.team = ""
+                reading.identifyNote = "The clubs on the two faces disagree. Check the scan pair."
+            } else if matcher.conflictingSport(front: front.lines, year: reading.year,
+                                               brand: reading.brand, number: reading.cardNumber) {
+                reading.brand = ""
+                reading.identifyNote = "The position on the front suggests a different sport. Check the set."
+            } else {
+                return reading
+            }
+            reading.confidence = .unreadable
             reading.evidence?.warning = reading.identifyNote
             reading.evidence?.sure = false
         }

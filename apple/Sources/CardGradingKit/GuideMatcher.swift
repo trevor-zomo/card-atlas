@@ -332,6 +332,29 @@ public struct GuideMatcher: Sendable {
         "BORN", "BATS", "THROWS", "HEIGHT", "WEIGHT", "HT", "WT", "TOTALS", "PRTD", "PRINTED", "LIFE", "AVG", "PCT",
         "DRAFTED", "STATISTICS",
     ]
+    private static func hasPrintMark(_ upper: String, words: [String]) -> Bool {
+        upper.contains("©") || upper.contains("(C)") || words.contains("COPYRIGHT")
+            || words.contains("TCG") || words.contains("PRTD") || words.contains("PRINTED")
+            || words.contains("CHEWING") || words.contains("CORP")
+    }
+
+    /// A publisher logo, a number or a season on a front is unremarkable.
+    /// Require separate biographical or statistical labels together with
+    /// a print mark or a table before challenging the assigned side.
+    static func showsReversePanel(_ lines: [ReadLine]) -> Bool {
+        var captions = Set<String>()
+        var figures = 0
+        var imprint = false
+        for line in lines {
+            let labels = words(line.text)
+            captions.formUnion(labels.filter(backWords.contains))
+            if isFigure(line.text) { figures += 1 }
+            if hasPrintMark(line.text.uppercased(), words: labels) { imprint = true }
+        }
+        captions.subtract(["PRTD", "PRINTED"])
+        return captions.count >= 2 && (imprint || figures >= figuresOfABack)
+    }
+
     private static let otherMakers: [String: String] = [
         "DONRUSS": "Donruss", "BOWMAN": "Bowman", "KELLOGG": "Kellogg's", "KELLOGGS": "Kellogg's",
         "HOSTESS": "Hostess", "OPEECHEE": "O-Pee-Chee", "UPPERDECK": "Upper Deck",
@@ -691,10 +714,7 @@ public struct GuideMatcher: Sendable {
             let bareCopyright = words.first == "C" && words.count > 1
                 && (imprint != nil || makers.contains(words[1]))
                 && upper.range(of: #"^[\s*•]*C\s+[0-9]{4},\s*[A-Z]"#, options: .regularExpression) != nil
-            let isCopyright = upper.contains("©") || upper.contains("(C)") || words.contains("COPYRIGHT")
-                || bareCopyright || words.contains("TCG")
-                || words.contains("PRTD") || words.contains("PRINTED") || words.contains("CHEWING")
-                || words.contains("CORP")
+            let isCopyright = bareCopyright || Self.hasPrintMark(upper, words: words)
             if isCopyright { marks += 2 }
             if words.contains("MGR") || words.contains("MANAGER") { side.hasManager = true }
             if words.contains(where: Self.titlesOfOtherCards.contains) { side.hasOtherTitle = true }
@@ -972,6 +992,65 @@ public struct GuideMatcher: Sendable {
         return compoundMaker(tokens) ?? tokens.first ?? ""
     }
 
+    /// Compare a stand-alone club label or a complete team name from
+    /// the lists. A club mentioned in a story or a stat row is inconclusive.
+    func conflictingClubs(front: [ReadLine], header: [ReadLine]) -> Bool {
+        func club(_ line: ReadLine) -> String? {
+            guard !line.text.contains(where: \.isNumber) else { return nil }
+            let words = Self.words(line.text)
+            guard let last = words.last, Self.clubs.contains(last), !["BLUE", "AS"].contains(last) else { return nil }
+            if words.count == 1 { return last == "SOX" ? nil : last }
+            guard (byName[words.joined()] ?? []).contains(where: { index in
+                let entry = entries[index]
+                return guide.sets[entry.set].cards[entry.card].names.contains { Self.words($0) == words && Self.isTeam($0) }
+            }) else { return nil }
+            return last == "SOX" ? words.suffix(2).joined(separator: " ") : last
+        }
+        let first = Set(front.compactMap(club))
+        guard first.count == 1 else { return false }
+        let second = Set(header.compactMap(club))
+        return second.count == 1 && first != second
+    }
+
+    /// An exact position label can challenge a product. It must never
+    /// choose a product or extend the printed team or player evidence.
+    func conflictingSport(front: [ReadLine], year: String, brand: String, number: String) -> Bool {
+        let labels = Set(front.compactMap { line -> String? in
+            switch line.text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+            case "QUARTERBACK", "RUNNING BACK", "WIDE RECEIVER", "TIGHT END", "LINEBACKER",
+                 "DEFENSIVE END", "DEFENSIVE TACKLE", "CORNERBACK", "PUNTER", "OFFENSIVE TACKLE": "FOOTBALL"
+            case "POINT GUARD", "SHOOTING GUARD", "SMALL FORWARD", "POWER FORWARD": "BASKETBALL"
+            case "DEFENSEMAN", "DEFENCEMAN", "GOALTENDER": "HOCKEY"
+            case "PITCHER", "SHORTSTOP", "CATCHER", "FIRST BASEMAN", "SECOND BASEMAN", "THIRD BASEMAN",
+                 "OUTFIELDER", "DESIGNATED HITTER": "BASEBALL"
+            default: nil
+            }
+        })
+        guard labels.count == 1, let label = labels.first else { return false }
+        if let sport = Self.words(brand).last, Self.sports.contains(sport) || sport == "BASEBALL" {
+            return sport != label
+        }
+        let other = GuideSet.id(year: year, brand: brand + " " + label)
+        return (byNumber[GuideSet.numberKey(number)] ?? []).contains { entries[$0].setId == other }
+    }
+
+    /// A one-digit difference can pick a real card of the same player
+    /// from a different year. Use such rivals to request a second look only.
+    func rivalNumbers(player: String, brand: String, number: String) -> Set<String> {
+        let name = Self.words(player), product = GuideSet.makerKey(brand)
+        guard !product.isEmpty, Self.isPersonName(name), (1...3).contains(number.count),
+              number.allSatisfy({ $0.isASCII && $0.isNumber }) else { return [] }
+        return Set((byName[name.joined()] ?? []).compactMap { hit in
+            let entry = entries[hit], rival = entry.numberKey
+            guard entry.isPerson, rival.count == number.count, rival.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  zip(number, rival).filter({ $0 != $1 }).count == 1 else { return nil }
+            let set = guide.sets[entry.set]
+            guard GuideSet.makerKey(set.brand) == product,
+                  set.cards[entry.card].names.contains(where: { Self.words($0) == name }) else { return nil }
+            return rival
+        })
+    }
+
     /// An independent front name, numbered player heading and publisher imprint
     /// all agree. Reject ties across sports, sizes or subsets of the same maker.
     func sportPlayer(year: String, maker: String, number: String, player: String) -> GuideCandidate? {
@@ -1045,6 +1124,27 @@ public struct GuideMatcher: Sendable {
         })
     }
 
+    /// Some backs place the given name above the surname. Only join
+    /// consecutive centered lines under a single printed number. Require
+    /// the complete literal name to appear in the checklist independently.
+    private func stackedName(_ back: [ReadLine], number: String) -> String? {
+        guard back.count >= 3, Self.loneNumber(back[0].text) == number else { return nil }
+        let first = back[1], last = back[2]
+        guard first.y > back[0].y, last.y <= 0.25,
+              first.width > 0, last.width > 0, first.height > 0, last.height > 0,
+              last.y - first.y >= first.height / 2, last.y - first.y <= 2 * max(first.height, last.height),
+              abs(first.x + first.width / 2 - last.x - last.width / 2) <= 0.1,
+              first.text.count > 1, last.text.count > 1,
+              first.text.allSatisfy(\.isLetter), last.text.allSatisfy(\.isLetter) else { return nil }
+        let title = (first.text + " " + last.text).uppercased()
+        let name = Self.words(title)
+        guard let hits = byName[name.joined()], hits.contains(where: { index in
+            let entry = entries[index]
+            return entry.isPerson && guide.sets[entry.set].cards[entry.card].names.contains { Self.words($0) == name }
+        }) else { return nil }
+        return title
+    }
+
     /// Examine the designated front and back independently. A name taken from the back
     /// alone cannot corroborate a front, and a season statistic cannot stand in for a number.
     func faceEvidence(front: [ReadLine], back: [ReadLine], match: GuideMatch) -> FaceEvidence {
@@ -1068,6 +1168,13 @@ public struct GuideMatcher: Sendable {
         }
         if evidence.front.isEmpty { evidence.front = singlePlayer(on: face) ?? "" }
         if evidence.back.isEmpty && !title && !reverse.isTeamRecords { evidence.back = singlePlayer(on: reverse) ?? "" }
+        if evidence.back.isEmpty, evidence.sure, !evidence.twin, !evidence.front.isEmpty,
+           !evidence.number.isEmpty, reverse.printedNumbers == [number], !title, !reverse.isTeamRecords,
+           top.card.names.count == 1, top.evidence.name == .exact,
+           top.evidence.year == .printed, top.evidence.maker == .agrees,
+           let printed = stackedName(back, number: number) {
+            evidence.back = printed
+        }
         if top.card.names.count > 1, entryIsPerson(top) {
             let left = Self.printingNames(top.card, on: front), right = Self.printingNames(top.card, on: back)
             evidence.front = left.count == 1 ? left.first! : ""
