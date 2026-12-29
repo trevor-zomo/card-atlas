@@ -232,6 +232,8 @@ def for_review(row: dict, hold: str = "") -> dict:
         return row
     if hold == "protected":
         return row | {"protection": protection.REUSED} | dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
+    if hold == "pair" and row.get("price_product") and row["price_product"] != prices.BY_HAND:
+        row = row | {"price_unconfirmed": True, "price_note": prices.PAIR_QUOTE}
     if (hold in ("missing", "pair") and row.get("card_code") and row.get("read_by") != identify.BY_HAND
             and (row.get(reader_images.MEDIA) or row.get("read_source") in ("reader", "device")
                  or hold == "pair" and row.get("read_by") and row.get("front_input_sha256")

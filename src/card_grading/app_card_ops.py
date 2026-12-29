@@ -462,7 +462,7 @@ class CardOpsMixin:
         _, rows = read_catalogue(self.library)
         holds = evidence_checks.holds(self.library, rows, grading=True)
         away = specimens.at_psa(self.library, rows)
-        price_issues = prices.price_issues(self.library, rows)
+        price_issues = prices.price_issues(self.library, rows, holds=holds)
         photos = photo_groups(rows)
         fee = self.settings()["fee"]
         output = io.StringIO()
@@ -521,10 +521,11 @@ class CardOpsMixin:
     def _card_result(self, row: dict, rows: list[dict]) -> dict:
         """Keep the copy label and any protected findings when the UI replaces a single row."""
         settings = self.settings()
+        cid = row["card_id"]
+        hold = evidence_checks.problem(self.library, rows, cid, grading=True)
         view = card_view(row, settings, load_places(rows, self.library), finest_scans(rows),
                          has_photo=row["card_id"] in photo_groups(rows),
-                         price_issues=prices.price_issues(self.library, [row]),
-                         hold=evidence_checks.problem(self.library, rows, row["card_id"], grading=True))
+                         price_issues=prices.price_issues(self.library, [row], holds={cid: hold}), hold=hold)
         specimens.enrich(self.library, rows, [view], settings)
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,
                              library=self.library)

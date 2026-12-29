@@ -83,6 +83,7 @@ NOTE_NO_GUIDE = "the price guide does not cover this set yet"
 NOTE_BY_NUMBER = "looked up by its card number alone: the card's name was not read with certainty"
 NOTE_COMPARISON = "Comparison only. Confirm the complete title and printing before using this price."
 CHECK_QUOTE = "Confirm the player and printing, then refresh the local price or enter your own."
+PAIR_QUOTE = "Confirm that the two images belong to this card before using the guide price."
 NEEDS_RAW = "Add the ungraded price before comparing gains."
 
 
@@ -880,22 +881,31 @@ def _local_prices(row: dict, guide: pricedb.SqliteGuide, checklist: pricedb.Sqli
     return guide_prices(row, guide)
 
 
-def price_issues(library: Path, rows: list[dict]) -> dict[str, str]:
+def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None) -> dict[str, str]:
     """Recheck saved automatic quotes against the current local lists, independent of when they were restored.
 
     This projection does not change a row's edit version. A stale catalogue, undo or interrupted price import
     can each leave a perfectly bound price for a series the current evidence no longer establishes.
     """
-    from card_grading import offline
+    from card_grading import match_evidence, offline, page_identity
 
-    candidates = [r for r in rows if r.get("card_code") and r.get("card_id") and r.get("price_product")
-                  and r["price_product"] != BY_HAND and r.get(identify.READ_BY_COLUMN) != identify.BY_HAND]
-    if not candidates:
+    quoted = [r for r in rows if r.get("card_id") and r.get("price_product") and r["price_product"] != BY_HAND]
+    if not quoted:
         return {}
+    # An owner may select the edition. An automatically sourced amount
+    # still depends on having the correct physical front and back.
+    disputed = (page_identity.disputed(library, rows) if holds is None
+                else {cid for cid, reason in holds.items() if reason == "pair"})
+    withheld = {r["card_id"]: PAIR_QUOTE for r in quoted
+                if r["card_id"] in disputed or pair_flagged(r) or match_evidence.pair_hold(r)}
+    candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
+                  and r.get(identify.READ_BY_COLUMN) != identify.BY_HAND]
+    if not candidates:
+        return withheld
     try:
         lists_before = offline.signature(library)[:2]
         if not pricedb.ensure_synced(library):
-            return {}
+            return withheld
         signature = offline.signature(library)
         if signature[:2] != lists_before or not signature[2]:
             raise pricedb.PriceDbError("The local lists changed while checking prices.")
@@ -903,10 +913,10 @@ def price_issues(library: Path, rows: list[dict]) -> dict[str, str]:
             checklist.require_guide()
             issues = {r["card_id"]: issue for r in candidates if (issue := _listing_issue(r, checklist))}
         if signature == offline.signature(library):
-            return issues
+            return withheld | issues
     except (OSError, sqlite3.Error, pricedb.PriceDbError):
         pass
-    return {r["card_id"]: CHECK_QUOTE for r in candidates}
+    return withheld | {r["card_id"]: CHECK_QUOTE for r in candidates}
 
 
 def checked_quote(row: dict, issues: dict[str, str]) -> dict:
@@ -929,8 +939,7 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None,
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
     from card_grading import match_evidence, page_identity
 
-    if (row.get("front_input_sha256") and row.get("back_input_sha256")
-            and not row.get("source_digest") and row.get("capture_source") != "photo"):
+    if row.get("front_input_sha256") and row.get("back_input_sha256"):
         if disputed_pages is None:
             # Single-card repricing can be invoked independently of a full refresh.
             disputed_pages = page_identity.disputed(library, read_catalogue(library / CATALOGUE_FILE)[1])
@@ -1120,7 +1129,7 @@ def main(argv: list[str] | None = None) -> None:
         holds = evidence_checks.holds(args.library, catalogue_rows, grading=True)
         photos = app_cards.photo_groups(catalogue_rows)
         sent = specimens.sent_in(args.library, catalogue_rows)
-        issues = price_issues(args.library, catalogue_rows)
+        issues = price_issues(args.library, catalogue_rows, holds=holds)
         catalogue_rows = [checked_quote(row, issues) for row in catalogue_rows]
         rows = [app_cards.for_review(r | {"capture_source": "photo"} if r["card_id"] in photos else r,
                                      holds.get(r["card_id"], "")) for r in catalogue_rows

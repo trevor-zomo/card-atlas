@@ -1012,7 +1012,7 @@ class PipelineMixin:
         places = load_places(rows, self.library)
         holds = evidence_checks.holds(self.library, rows, grading=True)
         photos = photo_groups(rows)
-        price_issues = prices.price_issues(self.library, rows)
+        price_issues = prices.price_issues(self.library, rows, holds=holds)
         rows = [prices.checked_quote(row, price_issues) for row in rows]
         aside = [row for row in rows
                  if (new is None or row["card_id"] in new)

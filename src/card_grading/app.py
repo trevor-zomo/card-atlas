@@ -398,7 +398,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if holds is None:
             holds = evidence_checks.holds(self.library, rows, grading=True)
         if price_issues is None:
-            price_issues = prices.price_issues(self.library, rows)
+            price_issues = prices.price_issues(self.library, rows, holds=holds)
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
                            hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in rows]
         specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
@@ -422,7 +422,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         settings, places = self.settings(), load_places(rows, groups=groups)
         kept = [row for row in rows if duplicates.original(row)]
         holds = evidence_checks.holds(self.library, rows, grading=True)
-        price_issues = prices.price_issues(self.library, rows)
+        price_issues = prices.price_issues(self.library, rows, holds=holds)
         inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], "")) for row in rows]
         try:
             held = sets.inventory(inventory, sets.load_checklist(self.library))
