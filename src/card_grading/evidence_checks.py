@@ -14,6 +14,7 @@ from card_grading import (
     catalogue,
     duplicates,
     identity_drafts,
+    match_evidence,
     protection,
     scan_backing,
     scanner_evidence,
@@ -28,18 +29,19 @@ def _root(row):
 
 
 @lru_cache(maxsize=16384)
-def _scale_conflict(path: Path, stamp: tuple, dpi: str, card_size: str) -> bool:
+def _scale_reading(path: Path, stamp: tuple, dpi: str, card_size: str) -> tuple[bool, str]:
     """Read original header information only when this file or the recorded calibration changes."""
     if not stamp:
-        return False
+        return False, ""
     try:
         if path.resolve() != path:
-            return False
+            return False, ""
         with Image.open(path) as face:
-            return scans.scale_conflict({"dpi": dpi, "card_size": card_size}, face)
+            conflict = scans.scale_conflict({"dpi": dpi, "card_size": card_size}, face)
+            return conflict, scans.calibrated_size(face, scans.valid_dpi(dpi))
     except (OSError, RuntimeError, ValueError, Image.DecompressionBombError):
         # File integrity and missing media have separate holds. They are not scale conflicts.
-        return False
+        return False, ""
 
 
 def inconsistent_scale(library: Path, row: dict) -> bool:
@@ -48,33 +50,59 @@ def inconsistent_scale(library: Path, row: dict) -> bool:
         return False
     if scans.scale_conflict(row):
         return True
+    size = ""
     for side in ("front", "back"):
         relative = Path(row.get(side + "_file") or "")
         if relative.is_relative_to("images") and ".." not in relative.parts:
             path = library / relative
-            if _scale_conflict(path, scanner_evidence.file_stamp(path), row.get("dpi"), row.get("card_size")):
+            conflict, observed = _scale_reading(path, scanner_evidence.file_stamp(path), row.get("dpi"),
+                                                row.get("card_size"))
+            if conflict or (size and observed and size != observed):
                 return True
+            size = observed
     return False
 
 
-def holds(library: Path, rows: list[dict], only: set[str] | None = None) -> dict[str, str]:
+def _joint_measurement(members: list[dict]) -> bool:
+    """Linking two single-pass results does not approve a combined measurement."""
+    first = members[0]
+    # The checks in holds verify the individual keys against the source files.
+    # Here every member must also agree on exactly the same complete group
+    # and readings, including while a proposal is pending or after undo.
+    covered = False
+    for field in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA):
+        keys = first.get(field) or ""
+        if any((row.get(field) or "") != keys for row in members[1:]):
+            return False
+        if keys:
+            parts = keys.split("|")
+            if len(parts) != len(members) or parts != sorted(set(parts)):
+                return False
+            covered = True
+    return covered and len({scan_backing.assessment_key(first, row) for row in members}) == 1
+
+
+def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
     The returned map is for this operation only. In particular, do not write its projection back
     to the catalogue. Restoring the original files must restore the saved readings and history.
     """
-    from card_grading import app_cards, confidence, identity_review, specimens
+    from card_grading import app_cards, confidence, grader, identity_review, specimens
 
     originals = specimens.original_cards(rows)
     roots = {originals[cid]["card_id"] for cid in only if cid in originals} if only is not None else None
-    unresolved = [cid for cid, root in originals.items()
-                  if not root.get("card_code") and (roots is None or root["card_id"] in roots)]
+    unresolved = [r["card_id"] for r in rows if not r.get("card_code")
+                  and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
     groups, blocked = {}, {}
-    expected, present = {}, {}
+    expected, present, members = {}, {}, {}
     for row in rows:
         root = originals[row["card_id"]]["card_id"]
-        if protection.held(row) or (roots is not None and root not in roots):
+        if roots is not None and root not in roots:
+            continue
+        members.setdefault(root, []).append(row)
+        if protection.held(row):
             continue
         cid = row["card_id"]
         groups[cid] = root
@@ -88,18 +116,60 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None) -> dict
             blocked[root] = "pair"
         elif not app_cards.intact_sources(library, row):
             blocked.setdefault(root, "missing")
+        elif (grading and not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
+              and row[grader.AI_MEDIA] != grader.pair_digest(library, row)):
+            blocked.setdefault(root, "missing")
+        elif (not row.get("source_digest") and not row.get("folder_originals")
+              and row.get("front_file") and row.get("back_file")
+              and (row.get("corners_seen") or row.get("ai_grade"))
+              and not grader.pair_digest(library, row)):
+            blocked.setdefault(root, "missing")
         elif scan_backing.issue(row):
             blocked.setdefault(root, "missing")
         elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
             blocked.setdefault(root, "scale")
+    for root, group in members.items():
+        if len(group) > 1 and match_evidence.copy_conflict(library, group):
+            blocked[root] = "pair"
     for root, checksums in expected.items():
         if checksums != present[root]:
             blocked.setdefault(root, "missing")
+    if grading:
+        # Preserve measurements and do not prevent remeasurement, repairs or a professional return.
+        from card_grading import measurement_review, rescan_center
+
+        records = measurement_review.queue_records(library)
+        measured, actual, linked = {}, {}, {}
+        for row in rows:
+            cid = row["card_id"]
+            if cid not in groups:
+                continue
+            root = groups[cid]
+            linked.setdefault(root, []).append(row)
+            if (measurement_review.grading_hold(row, records.get(cid, {}))
+                    or (cid != root and (scan_backing.review_advice(row) or row.get(scan_backing.CONFLICT)))):
+                blocked.setdefault(root, scan_backing.RECHECK)
+            if seal := row.get(scan_backing.MEASURE_MEDIA):
+                measured.setdefault(root, set()).update(seal.split("|"))
+                actual.setdefault(root, set()).add(grader.measurement_key(library, row))
+            elif (not grader.archived_pair(row) and not row.get(grader.AI_MEDIA)
+                  and not confidence.ai_issue(row)):
+                # An old, unbound pair can be measured again without losing the saved grade or submission history.
+                blocked.setdefault(root, scan_backing.RECHECK)
+        for root, keys in measured.items():
+            if keys != actual[root]:
+                blocked.setdefault(root, scan_backing.RECHECK)
+        for root, members in linked.items():
+            if len(members) > 1 and root not in blocked:
+                if issue := rescan_center.group_disagreement(library, members):
+                    blocked[root] = issue
+                elif not _joint_measurement(members):
+                    blocked[root] = scan_backing.RECHECK
     return {cid: blocked[root] for cid, root in groups.items() if root in blocked}
 
 
-def problem(library: Path, rows: list[dict], cid: str) -> str:
-    return holds(library, rows, {cid}).get(cid, "")
+def problem(library: Path, rows: list[dict], cid: str, *, grading: bool = False) -> str:
+    return holds(library, rows, {cid}, grading=grading).get(cid, "")
 
 
 @lru_cache(maxsize=1)

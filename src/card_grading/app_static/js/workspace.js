@@ -157,11 +157,11 @@ function drawSession() {
     result:item.ok ? "Requested areas visible" : "Keep the saved measurements"}[item.phase];
   const instructions = h("section", {className:"session-instructions"}, h("strong", {}, title),
     h("p", {}, captureAdvice(item.message)));
-  if (result && Number.isInteger(item.backed))
+  if (result && Number.isInteger(item.backed) && item.backed >= 0 && item.backed <= 8)
     instructions.append(h("p", {}, item.backed + " of 8 corners have confirmed 0.5 mm backing across these scans."));
   if (result && !item.ok && item.missing?.length)
     instructions.append(h("small", {}, "Still unconfirmed · " + locationText(item.missing)));
-  if (result && item.jpeg_review?.length) {
+  if (result && Array.isArray(item.jpeg_review) && item.jpeg_review.length && item.jpeg_review.every(s => paperSites.includes(s))) {
     instructions.append(h("p", {}, "Check the original Epson JPEG before another pass · " + locationText(item.jpeg_review)));
     if (card) actions.append(centerButton("Review originals", () => centerDetail(card), "primary"));
   }

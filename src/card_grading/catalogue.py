@@ -811,6 +811,11 @@ def review_data(library: Path, query: str, args: tuple = ()) -> list[tuple]:
         return fetch()
     except sqlite3.Error as error:
         if not _made_anew(db, error):
+            # Recovery can read the review journal before read_catalogue.
+            # Name a damaged sole copy on this path as well. Readers with
+            # a CSV mirror still distinguish a database being copied in.
+            if _is_damaged(error) and not (library / CATALOGUE_FILE).is_file():
+                raise CatalogueError(f"The catalogue database {db} could not be read: {error}") from error
             raise
         return fetch()
 

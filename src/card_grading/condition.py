@@ -977,7 +977,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     feed_edges fixes the excluded front and back edges of each scan, in the same order.
 
     The grade is the lowest that anything measured allows, and 10 when nothing was found: but
-    only of a card whose front was looked at. A 10 takes all four corners of the front, seen at
+    only of a card whose front was looked at. A 10 takes all four corners of both faces, seen at
     ``FINE_DPI`` or more; with fewer, or coarser, it is a 9 at most. With no corner of the front
     measured there is no grade (see ``MAX_GRADE_FRONT_UNSEEN``), unless something that was
     measured limits the card to an 8 or lower: such a limit stands, whatever was not seen.
@@ -1061,6 +1061,13 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
             notes.append(f"only {corners_seen} of the front's {len(CORNERS)} corners were seen")
         if len(resolutions) > 1:
             notes.append(f"seen in {len(resolutions)} scans")
+    # Preserve the front measurements, including real wear. A missing reverse is not evidence of a clean one.
+    if grade == 10 and back_count != len(CORNERS):
+        grade = 9
+        if "back" not in looked:
+            notes.append("the back is missing")
+        elif back_count:
+            notes.append(f"only {back_count} of the back's {len(CORNERS)} corners were seen")
     observed = tuple(f"{side} {site} {kind}" for side, look in seen.items()
                      for kind, readings in (("corner", look.wear), ("border", look.edge_marks))
                      for site in sorted(readings))

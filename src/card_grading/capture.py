@@ -1964,11 +1964,16 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                                "before closing the saved load.")
         return added
 
-    with catalogue_lock(library):
-        receipt.check()
-        recover_import(library)
-        if load_id and replay(read_catalogue(library / CATALOGUE_FILE)[1]):
-            return []   # Check again after review under the catalogue lock.
+    # Plain pages have no numbered receipt to look up. Keep review and crop
+    # preparation outside the write lock. publishing() always rechecks the
+    # session and recovers interrupted writes under that lock before adding.
+    receipt.check()
+    if load_id:
+        with catalogue_lock(library):
+            receipt.check()
+            recover_import(library)
+            if replay(read_catalogue(library / CATALOGUE_FILE)[1]):
+                return []   # Check again after review under the catalogue lock.
     # the pages are read and cropped first: that takes the longest, and needs nothing of the catalogue
     total = len(card_scans)
     pages = [(index, side, source) for index, card_scan in enumerate(card_scans)
@@ -2209,16 +2214,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     return rows
 
 
-def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = False,
-                  stop_event: threading.Event | None = None,
-                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
-                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
-                  on_check: Callable | None = None, protected: bool = False,
-                  upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
-    """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
-    check_batch_name(batch)
-    delivery = receipt or ImportSession(library, "folder", folder)
-    delivery.check()
+def _folder_images(folder: Path) -> list[Path]:
     # (a Mac puts a file "._name" beside every file on a disk of another system: that is no picture)
     files = [path for path in folder.iterdir() if path.is_file() and not path.name.startswith(".")]
     paths = [path for path in files if path.suffix.lower() in scans.SCAN_SUFFIXES]
@@ -2235,6 +2231,24 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
         raise CaptureError("Import regular image files only. Remove links from the source folder.")
     if not paths:
         raise CaptureError(f"No scans found in {folder}")
+    return paths
+
+
+def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = False,
+                  stop_event: threading.Event | None = None,
+                  on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
+                  preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
+                  on_check: Callable | None = None, protected: bool = False,
+                  upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
+    """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
+    check_batch_name(batch)
+    if not receipt and not library.is_dir():
+        # Report an empty or invalid source before creating a destination. A
+        # valid import still needs a fresh listing after pinning both folders.
+        _folder_images(folder)
+    delivery = receipt or ImportSession(library, "folder", folder)
+    delivery.check()
+    paths = _folder_images(folder)
     # Restore saved scan metadata (dpi, turned_sides, single_sided) when retrying a failed_scans folder
     dpi: float | None = None
     turned_sides: tuple[str, ...] = ()

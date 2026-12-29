@@ -206,6 +206,7 @@ function renderCloser() {
       h("div", { className: "why" }, card.closer_look[0].toUpperCase() + card.closer_look.slice(1)),
       h("small", {}, [`${card.batch}, stack scanned ${scannedAt(card)}`, [card.year, nice(card.brand)].filter(Boolean).join(" "),
         card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`].filter(Boolean).join(" \u00b7 "))),
+    aiGradingPaused(card) ? h("div", {className:"gain"}, "Review scans") :
     h("div", { className: "gain" }, "+" + moneyShort(couldEarn(card)),
       h("small", {}, worthGrading(card) ? `as a PSA ${card.judged_grade}` : `only as a PSA ${card.long_grade}`))));
   stackList("closer", cards, rows);
@@ -306,6 +307,7 @@ function renderSelectBar() {
   bar.hidden = count === 0;
   if (!count) return;
   const ids = [...selectedIds];
+  const eligible = ids.filter(id => canBatchAIGrade(centerCards().get(id))).length;
   const shownIds = view.slice(0, shown).map(c => c.card_id);
   const allShownSelected = shownIds.length > 0 && shownIds.every(id => selectedIds.has(id));
 
@@ -329,7 +331,8 @@ function renderSelectBar() {
       h("button", { type: "button", className: "small gold", onclick: () => bulkTriage(ids, "evaluate") }, "Evaluate"),
       h("button", { type: "button", className: "small", onclick: () => bulkTriage(ids, "pass") }, "Pass"),
       h("button", { type: "button", className: "small ghost", onclick: () => bulkTriage(ids, "") }, "Clear triage"),
-      h("button", { type: "button", className: "small", onclick: () => bulkAiGrade(ids) }, "AI Grade"),
+      h("button", { type: "button", className: "small", disabled: !eligible, onclick: () => bulkAiGrade(ids) },
+        eligible === count ? "AI Grade" : eligible ? "AI Grade (" + eligible + " of " + count + ")" : "AI grading paused"),
       ...(state.home?.storage ? [centerButton("Move cards", () => openStorage("move",{ids}))] : []),
       delBtn,
       h("button", {
@@ -349,9 +352,10 @@ async function bulkTriage(ids, value) {
 }
 
 async function bulkAiGrade(ids) {
-  if (!ids.length) return;
-  const started = await run("/api/ai_grade", { card_ids: ids });
-  if (started) toast(`Queued AI grading for ${ids.length} selected card${ids.length === 1 ? "" : "s"}`);
+  const eligible = ids.filter(id => canBatchAIGrade(centerCards().get(id)));
+  if (!eligible.length) return;
+  const started = await run("/api/ai_grade", { card_ids: eligible });
+  if (started) toast(`Queued AI grading for ${eligible.length} selected card${eligible.length === 1 ? "" : "s"}`);
 }
 
 const pendingDeletions = new WeakMap();
@@ -433,11 +437,11 @@ function renderGrid() {
     if (!listed.has(lastSelectedId)) lastSelectedId = null;
   }
 
-  const grade = card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0);
-  // (a card without an expected gain goes last)
+  // A held estimate cannot rank a card above a measured or personally graded copy.
   const netOf = card => expectedNet(card) ?? -1e12;
-  const gradeSource = card => card.own_grade ? 3 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
-  const gradeSub = card => card.own_grade ? Number(card.own_grade) : card.ai_grade ? Number(card.ai_expected || card.ai_grade) : Number(card.scan_grade || 0);
+  const gradeSource = card => card.own_grade ? 3 : aiGradingPaused(card) ? 0 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
+  const expected = card => aiGradingPaused(card) ? 0 : Number(card.ai_expected || card.ai_grade || 0);
+  const gradeSub = card => card.own_grade || !card.ai_grade ? primaryGrade(card) : expected(card);
   const physicalOrder = $("sort").value === "storage" ? storageOrder() : null;
   const sorts = {
     storage: (a,b) => (physicalOrder.get(a.card_id) ?? Infinity) - (physicalOrder.get(b.card_id) ?? Infinity),
@@ -452,8 +456,8 @@ function renderGrid() {
       return a.player.localeCompare(b.player);
     },
     year: (a, b) => (a.year || "9999").localeCompare(b.year || "9999"),
-    grade: (a, b) => (grade(b) - grade(a)) || (gradeSource(b) - gradeSource(a)) || (gradeSub(b) - gradeSub(a)),
-    ai_grade: (a, b) => Number(b.ai_expected || b.ai_grade || 0) - Number(a.ai_expected || a.ai_grade || 0),
+    grade: (a, b) => (primaryGrade(b) - primaryGrade(a)) || (gradeSource(b) - gradeSource(a)) || (gradeSub(b) - gradeSub(a)),
+    ai_grade: (a, b) => expected(b) - expected(a),
     centering_best: (a, b) => {
       const ca = Number(a.centering_worst), cb = Number(b.centering_worst);
       if (!ca && !cb) return 0;
@@ -598,13 +602,14 @@ function renderTable(slice, viewIds) {
       onclick: event => { event.stopPropagation(); toggleCardSelection(card.card_id, event.shiftKey); }
     });
 
-    const review = card.grade_review;
+    const paused = aiGradingPaused(card);
+    const review = paused ? null : card.grade_review;
     const gradeCell = card.own_grade
       ? h("span", { className: "badge gold" }, `My ${card.own_grade}`)
+      : paused ? h("span", {className: "badge warn"}, card.protection ? "Protected" : "Review scans")
       : card.ai_grade
         ? h("span", { className: "badge " + (review?.level === "low" ? "warn" : Number(card.ai_grade) >= 9 ? "emerald" : "") },
             `AI ${card.ai_grade}` + (card.ai_expected ? ` (${Number(card.ai_expected).toFixed(1)})` : ""))
-        : card.protection ? h("span", {className: "badge"}, "Protected")
         : card.scan_grade
           ? h("span", { className: "badge", title: "Scan ceiling" }, estimate(card))
           : h("span", { className: "muted" }, "\u2014");
@@ -668,9 +673,11 @@ function renderTable(slice, viewIds) {
 
 // A tile of the gallery: the card on a clean stage, its grade at the top right, and at most two badges
 function tile(card, listIds, selectable = true, face = "front") {
+  const paused = aiGradingPaused(card);
   const review = card.grade_review;
   const floatGrade = card.own_grade
     ? h("span", { className: "float-grade mine", title: "My grade: " + card.own_grade }, "My " + card.own_grade)
+    : paused ? null
     : card.ai_grade
       ? h("span", {
           className: "float-grade ai" + (Number(card.ai_grade) >= 9 ? " top" : ""),
@@ -687,6 +694,7 @@ function tile(card, listIds, selectable = true, face = "front") {
   let floatLeft = null;
   if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
   else if (card.protection) floatLeft = h("span", {className: "float-tag", title: "Automatic grading paused"}, "Protected");
+  else if (paused) floatLeft = h("span", {className: "float-tag amber", title: "AI grading paused"}, "Review scans");
   else if (review?.edge_status === "sensitive" || review?.conflict)
     floatLeft = h("span", { className: "float-tag amber", title: review.warnings.map(captureAdvice).join(" ") },
       review.edge_status === "sensitive" ? "Check edges" : "Check grade");
@@ -696,7 +704,7 @@ function tile(card, listIds, selectable = true, face = "front") {
   const badges = [];
   const net = expectedNet(card);
   if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: card.set_aside }, "Set aside"));
-  else if (card.ai_ev && card.ai_ev.expected_net > 0) badges.push(h("span", { className: "badge emerald", title: `AI expected gain after fee: +${money(card.ai_ev.expected_net)}` }, `+${moneyShort(card.ai_ev.expected_net)} EV`));
+  else if (!paused && card.ai_ev && !card.ai_ev.above_limit && card.ai_ev.expected_net > 0) badges.push(h("span", { className: "badge emerald", title: `AI expected gain after fee: +${money(card.ai_ev.expected_net)}` }, `+${moneyShort(card.ai_ev.expected_net)} EV`));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));

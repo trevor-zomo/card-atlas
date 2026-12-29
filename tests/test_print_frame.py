@@ -186,3 +186,26 @@ def test_private_report_protects_holdouts_and_baselines(tmp_path):
     assert json.loads(html.split('id="payload">')[1].split("</script>")[0])["records"] == [record]
     with pytest.raises(ValueError, match="empty output"):
         frame_review.run(lib, pairs, out)
+
+
+def test_conflicting_header_withholds_numeric_assessments_on_both_faces_and_trials():
+    from card_grading import app_cards, grader, prices, scan_backing
+
+    front = card(margins=(34, 46, 82, 141))
+    back = card("plain", (34, 46, 48, 52))
+    columns = app_cards.measure_images([(front, back, False, 600)], 600)
+    assert columns[scan_backing.PRINT_CONFLICT] == "front"
+    assert columns["centering_left_right"] == "42/58" and columns["centering_top_bottom"] == "58/42"
+    assert columns["corners_seen"] == columns["back_corners_seen"] == "4"
+    assert prices.scan_grade(columns) is None
+    row = dict(card_id="one", front_file="f.jpg", back_file="b.jpg", dpi="600") | columns
+    assert not grader.batch_eligible(row) and app_cards.card_view(row)["grade_review"]["ai_paused"]
+    checked = defects.inspect(front, 600, "front", other=back, with_severity=True, with_recovery=True)["defects"]
+    assert checked["print_frame"]["conflict"] and checked["precision"]["baseline"] is None
+    assert checked["severity"]["scores"] == [None]
+    for result in (checked, defects.inspect(back, 600, "back", other=front)["defects"]):
+        assert result["ceiling"] is result["without_shadows"] is None
+        assert result["limiters"] == [] and result["corners"]["tl"]["without_wear"] is None
+    control = app_cards.measure_images([(card(), back, False, 600)], 600)
+    assert not control.get(scan_backing.PRINT_CONFLICT)
+    assert prices.scan_grade(control) == 10 and grader.batch_eligible(row | {scan_backing.PRINT_CONFLICT: ""} | control)

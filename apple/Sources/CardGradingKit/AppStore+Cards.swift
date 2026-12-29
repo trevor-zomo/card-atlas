@@ -134,7 +134,12 @@ extension AppStore {
     }
 
     public var worthGradingCount: Int {
-        keptCards.filter(\.worthGrading).count
+        keptCards.filter { !$0.aiGradingPaused && $0.worthGrading }.count
+    }
+
+    /// Never promote another copy based on a stale or disputed leader.
+    public func comparableLeaders(_ copies: PhysicalCopies) -> [String] {
+        copies.leaders.allSatisfy { card(withId: $0)?.aiGradingPaused == false } ? copies.leaders : []
     }
 
     public var unreadCount: Int {
@@ -244,14 +249,15 @@ extension AppStore {
     @discardableResult
     public func aiGradeCard(_ cardId: String) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
-        guard card(withId: cardId)?.automaticGradingPaused != true, !aiGradingCardIds.contains(cardId) else { return false }
+        guard card(withId: cardId)?.canRequestAIGrade == true, !aiGradingCardIds.contains(cardId) else { return false }
         aiGradingCardIds.insert(cardId)
         defer { if isCurrent(client) { aiGradingCardIds.remove(cardId) } }
         do {
             let updated = try await client.aiGradeCard(cardId)
-            guard isCurrent(client) else { return false }
+            guard isCurrent(client), updated.cardId == cardId,
+                  card(withId: cardId)?.canRequestAIGrade == true else { return false }
             replaceCard(updated)
-            return true
+            return updated.hasAIGrade
         } catch APIError.httpError(404, _) {
             guard isCurrent(client) else { return false }
             showToast("This server has no AI grader yet. It comes with its next update.")

@@ -434,7 +434,7 @@ struct CardDetailView: View {
                                 }
                             }, perform: performGradeAction)
                         }
-                        if !card.hasCutFlag && (card.gradeReview?.action != "verify" || card.hasAIGrade) {
+                        if !card.aiGradingPaused {
                             CardAIGradeSectionView(card: card)
                         }
                     }.id(Destination.explanation)
@@ -464,7 +464,7 @@ struct CardDetailView: View {
 
     private func ownGrade(_ card: Card) -> some View {
         CardQuickGradeSectionView(card: card) { saveField("own_grade", $0) }
-            .id(Destination.owner).disabled(savingGrade)
+            .id(Destination.owner).disabled(savingGrade || card.gradeReview?.action == "verify")
     }
 
     private func imageStage(_ card: Card) -> some View {

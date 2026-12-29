@@ -81,6 +81,8 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
         return "Review the scan", hold.advice
     if own is None and review["action"] == "measure":
         return "Check saved scans", "Choose Measure scans to update the corner and edge checks using your saved images."
+    if own is None and review["ai_paused"]:
+        return "Review the scan", review["warnings"][0] if review["warnings"] else review["advice"]
     if own is None and review["prediction"] is not None and (
             review["front_corners"] != 4 or review["back_corners"] != 4 or not review["dpi"]):
         return "Review the scan", review["advice"]
@@ -110,6 +112,9 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
             return "Keep raw", (f"{band} short of the ${comparison['break_even'] / 100:,.2f} needed to match raw "
                                 "after the fee. Some other grades have no quote.")
         return "Check graded prices", "Some likely grades lack a price. Review the price gaps before deciding."
+    elif ev.get("above_limit"):
+        return "Check the grade", ("The model includes grades above the scan limit. "
+                                   "Check the measured areas before relying on an expected gain.")
     else:
         net = ev["expected_net"]
         basis = "Across the AI estimates"

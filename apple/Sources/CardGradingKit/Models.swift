@@ -385,14 +385,38 @@ public struct GradeReview: Codable, Sendable, Equatable {
     public let backCorners: Int?
     public let dpi: Double?
     public let explanation: GradeExplanation?
+    /// Missing on older servers. A present value must be a JSON boolean to release the hold.
+    public let aiPaused: Bool?
 
     enum CodingKeys: String, CodingKey {
         case level, prediction, ceiling, limiter, warnings, action, advice, conflict, dpi, explanation
+        case aiPaused = "ai_paused"
         case withinOne = "within_one"
         case edgeStatus = "edge_status"
         case edgeCeilings = "edge_ceilings"
         case frontCorners = "front_corners"
         case backCorners = "back_corners"
+    }
+
+    public init(from decoder: Decoder) throws {
+        // A malformed optional explanation must never discard the hold or a pair dispute.
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        aiPaused = c?.contains(.aiPaused) == false ? nil : ((try? c?.decode(Bool.self, forKey: .aiPaused)) ?? true)
+        action = (try? c?.decode(String.self, forKey: .action)) ?? "inspect"
+        level = (try? c?.decode(String.self, forKey: .level)) ?? "unrated"
+        prediction = try? c?.decode(Int.self, forKey: .prediction)
+        ceiling = try? c?.decode(Int.self, forKey: .ceiling)
+        withinOne = try? c?.decode(Double.self, forKey: .withinOne)
+        limiter = (try? c?.decode(String.self, forKey: .limiter)) ?? ""
+        warnings = (try? c?.decode([String].self, forKey: .warnings)) ?? []
+        advice = (try? c?.decode(String.self, forKey: .advice)) ?? ""
+        edgeStatus = (try? c?.decode(String.self, forKey: .edgeStatus)) ?? "pending"
+        edgeCeilings = (try? c?.decode([Int?].self, forKey: .edgeCeilings)) ?? []
+        conflict = (try? c?.decode(Bool.self, forKey: .conflict)) ?? false
+        frontCorners = try? c?.decode(Int.self, forKey: .frontCorners)
+        backCorners = try? c?.decode(Int.self, forKey: .backCorners)
+        dpi = try? c?.decode(Double.self, forKey: .dpi)
+        explanation = try? c?.decode(GradeExplanation.self, forKey: .explanation)
     }
 }
 
@@ -471,6 +495,12 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var backOriginal: String
     public var isProtected: Bool { !protection.isEmpty }
     public var automaticGradingPaused: Bool { isProtected || hasCutFlag }
+    /// A review can pause predictions without changing the rules for handling the physical card.
+    public var aiGradingPaused: Bool {
+        automaticGradingPaused || gradeReview?.action == "verify" || gradeReview?.aiPaused == true
+    }
+    public var canRequestAIGrade: Bool { !aiGradingPaused && !frontFile.isEmpty }
+    public var canBatchAIGrade: Bool { canRequestAIGrade && !CardLogic.isRescan(self) }
     public var hasCutFlag: Bool { miscut == "review" || miscut == "marked" }
     public var keptApart: String
     public var triage: String

@@ -6,7 +6,7 @@ import threading
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, catalogue
+from card_grading import app, capture, catalogue, condition
 from card_grading import measurement_review as review
 
 
@@ -71,9 +71,15 @@ def test_stale_preview_apply_partial_undo_and_restart(collection):
     assert catalogue._read_csv_raw(csv) == app.read_catalogue(api.library)
 
 
-def test_measurement_history_keeps_confidence_for_both_results_across_undo(collection):
+def test_measurement_history_keeps_confidence_for_both_results_across_undo(collection, monkeypatch):
     api = collection
     columns, rows = app.read_catalogue(api.library)
+    (api.library / "images").mkdir()
+    for face, color in (("front", "blue"), ("back", "red")):
+        rows[0][face + "_file"] = f"images/{face}.png"
+        Image.new("RGB", (130, 180), color).save(api.library / rows[0][face + "_file"])
+    sites = "|".join(f"{side} {corner} corner" for side in ("front", "back") for corner in condition.CORNERS)
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(measured_sites=sites))
     rows[0].update(dpi="600", ai_grade="9", condition_grade="8", scan_grade="8")
     app.write_catalogue(api.library, columns, rows)
     run = run_review(api, scope="card", card_id="0")

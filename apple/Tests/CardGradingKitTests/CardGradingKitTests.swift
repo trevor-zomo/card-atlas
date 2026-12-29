@@ -760,6 +760,7 @@ struct CardGradingKitTests {
          "outcomes":[{"card_id":"B","action":"aside"}],
          "current":{"card_id":"A","phase":"result","reason":"Check the cut","message":"Check both sides.",
                     "old":6,"new":9,"old_front":"2","old_back":"","front":"4","back":"3","ok":false,
+                    "backed":7,"jpeg_review":["back top-left"],
                     "locations":["back top-left corner"],"missing":["back top-left corner"]}}
         """
         let state = try JSONDecoder().decode(AppState.self, from: Data("""
@@ -767,6 +768,8 @@ struct CardGradingKitTests {
         """.utf8))
         #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(state)) == state)
         #expect(state.rescanSession?.current?.ok == false && state.identityQueue?.confirmed == 4)
+        #expect(state.rescanSession?.current?.backed == 7)
+        #expect(state.rescanSession?.current?.jpegReview == ["back top-left"])
         #expect(state.guidedRescans)
         let beforeStart = try JSONDecoder().decode(AppState.self, from: Data(#"{"guided_rescans":true}"#.utf8))
         #expect(beforeStart.guidedRescans && beforeStart.rescanSession == nil)
@@ -787,7 +790,9 @@ struct CardGradingKitTests {
             let body: String
             switch url.path {
             case "/api/rescans/session": body = "{\"session\":\(session)}"
-            case "/api/rescans/alignment": body = #"{"half_turn":["front"]}"#
+            case "/api/rescans/alignment":
+                body = url.query?.contains("card_id=C") == true ?
+                    #"{"half_turn":["front"],"print_conflict":["back"]}"# : #"{"half_turn":["front"]}"#
             case "/api/identities": body = detail
             default: body = #"{"confirmed":true,"price":"2.61","price_note":""}"#
             }
@@ -800,6 +805,18 @@ struct CardGradingKitTests {
         try await api.changeSession(.aside, version: current?.version)
         #expect(seen.last(path: "/api/rescans/session")?.json["version"] as? String == "v2")
         #expect(try await api.comparisonHalfTurns(scan: "B", original: "A") == ["front"])
+        #expect(try await api.compareScans(scan: "B", original: "A").printConflict == nil)
+        let conflict = try await api.compareScans(scan: "C", original: "A")
+        #expect(conflict.halfTurn == ["front"] && conflict.printConflict == ["back"])
+        #expect(conflict.warning?.contains("disagree on the back") == true)
+        let noMatch = try JSONDecoder().decode(APIClient.ScanComparison.self,
+                                               from: Data(#"{"half_turn":[],"unaligned":["front"]}"#.utf8))
+        #expect(noMatch.warning?.contains("does not align on the front") == true)
+        let held = try JSONDecoder().decode(MatchResult.self,
+            from: Data(#"{"card_id":"scan","linked":false,"check_pair":true}"#.utf8))
+        #expect(held.checkPair == true && held.separateMessage.contains("both faces"))
+        let older = try JSONDecoder().decode(MatchResult.self, from: Data(#"{"card_id":"scan","linked":false}"#.utf8))
+        #expect(older.checkPair == nil && !older.separateMessage.contains("both faces"))
         let result = try await api.identityDetail("A", query: "#72")
         #expect(result.backRotation == 180 && result.candidates.first?.fields == result.fields)
         #expect(result.item.checkPair == true)
@@ -2295,6 +2312,10 @@ struct AppAppearanceTests {
     #expect(partial.aiEV?.profitChance == nil)
     #expect(AIGradeValue(pProfitable: 0.8, pCovered: 0.7).profitChance == nil)
     #expect(AIGradeValue(pProfitable: 0.8, pCovered: 1).profitChance == 0.8)
+    let hypothetical = try decoder.decode(AIGradeValue.self, from: Data("""
+    {"p_profitable":0.2,"expected_net":379,"p_covered":1,"above_limit":true}
+    """.utf8))
+    #expect(hypothetical.aboveLimit && hypothetical.profitChance == nil && hypothetical.expectedNet == 379)
 }
 
 extension CardGradingKitTests {

@@ -109,7 +109,7 @@ struct GradingRow: View {
                         let gain = !quote.aboveLimit && quote.gain != nil ?
                             " · \(gradeCash(quote.gain, signed: true)) vs. raw after fee" : ""
                         Text(label + " · " + price + gain).font(.note.monospacedDigit())
-                    } else if let gain = item.gain {
+                    } else if card?.aiGradingPaused != true, let gain = item.gain {
                         Text("\(gradeCash(gain, signed: true)) vs. raw before shipping").font(.note.monospacedDigit())
                     }
                 }
@@ -142,11 +142,11 @@ struct GradingDecisionView: View {
                 .font(.note).foregroundStyle(AppColors.muted)
             NoticeBanner(text: FeederReview.displayAdvice(item.reason), tone: .accent)
             GradeFacts([("Your grade", card.ownGrade.isEmpty ? "—" : card.ownGrade),
-                        ("AI estimate", card.gradeReview?.prediction.map(String.init) ?? "—"),
-                        ("Scan limit", card.gradeReview?.ceiling.map(String.init) ?? "—"),
+                        ("AI estimate", card.aiGradingPaused ? "Paused" : card.gradeReview?.prediction.map(String.init) ?? "—"),
+                        ("Scan limit", card.aiGradingPaused ? "—" : card.gradeReview?.ceiling.map(String.init) ?? "—"),
                         ("Raw price", gradeCash(item.raw))])
-            if let reason = card.gradeReview?.limiter, !reason.isEmpty {
-                Text(reason).font(.reading).foregroundStyle(AppColors.muted)
+            if !card.scanLimitReason.isEmpty {
+                Text(card.scanLimitReason).font(.reading).foregroundStyle(AppColors.muted)
             }
             actions
         }
@@ -192,17 +192,18 @@ struct GradingDecisionView: View {
     }
 
     private func comparison(_ copies: PhysicalCopies) -> some View {
-        SectionCard(padding: 16) {
-            if let limit = copies.limit, !copies.leaders.isEmpty {
-                Text(copies.leaders.count > 1 ? "Tied at \(limit)" : "Highest measured limit · \(limit)").font(.heading)
-                Text(copies.leaders.joined(separator: " · ")).font(.item.bold()).foregroundStyle(AppColors.accent)
+        let leaders = store.comparableLeaders(copies)
+        return SectionCard(padding: 16) {
+            if let limit = copies.limit, !leaders.isEmpty {
+                Text(leaders.count > 1 ? "Tied at \(limit)" : "Highest measured limit · \(limit)").font(.heading)
+                Text(leaders.joined(separator: " · ")).font(.item.bold()).foregroundStyle(AppColors.accent)
             } else { Text("Compare copies").font(.heading) }
             Text("\(copies.measured) of \(copies.cardIDs.count) measured. A scan limit is a ceiling. Check the actual wear in hand.")
                 .font(.reading).foregroundStyle(AppColors.muted)
             ForEach(copies.cardIDs, id: \.self) { id in
                 if let other = store.card(withId: id) {
-                    let best = copies.leaders.contains(id)
-                    let note = [other.location?.title, other.gradeReview?.limiter].compactMap { $0 }.joined(separator: " · ")
+                    let best = leaders.contains(id)
+                    let note = [other.location?.title, other.scanLimitReason].compactMap { $0 }.joined(separator: " · ")
                     if id == card.id {
                         VStack(alignment: .leading, spacing: 5) {
                             Text("\(id) · This copy").font(.item.bold())

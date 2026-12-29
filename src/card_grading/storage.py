@@ -113,7 +113,7 @@ def _best_copies(cards, blocked):
         # The best observed limit is a reason to compare. It cannot predict the final grade.
         measured = {c["card_id"]: c["grade_review"]["ceiling"] for c in group
                     if c["card_id"] not in blocked and c["grade_review"]["ceiling"] is not None
-                    and not c["grade_review"]["conflict"]}
+                    and not c["grade_review"]["conflict"] and not c["grade_review"].get("ai_paused")}
         limit = max(measured.values()) if len(measured) >= 2 else None
         result.append({"card_ids": [c["card_id"] for c in group], "measured": len(measured),
                        "leaders": [cid for cid, value in measured.items() if value == limit], "limit": limit})

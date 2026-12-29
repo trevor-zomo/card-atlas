@@ -238,7 +238,7 @@ public enum CardLogic {
         if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
             return own
         }
-        guard !card.automaticGradingPaused else { return nil }
+        guard !card.aiGradingPaused else { return nil }
         if let ai = card.aiGradeNumber, (1 ... 10).contains(ai) {
             return ai
         }
@@ -249,7 +249,7 @@ public enum CardLogic {
     }
 
     public static func scanEstimateLabel(_ card: Card) -> String? {
-        guard !card.automaticGradingPaused, let n = Int(card.scanGrade) else { return nil }
+        guard !card.aiGradingPaused, let n = Int(card.scanGrade) else { return nil }
         return "ceiling \(n)"
     }
 
@@ -403,8 +403,8 @@ public enum CardLogic {
             case .unread: card.unread
             case .unidentified: card.cardCode.isEmpty
             case .top: (primaryGrade(of: card) ?? 0) >= 9
-            case .worth: card.worthGrading
-            case .longshot: card.longShot
+            case .worth: !card.aiGradingPaused && card.worthGrading
+            case .longshot: !card.aiGradingPaused && card.longShot
             case .alert: !watchedAlert(card).isEmpty
             case .undecided: isUndecidedDuplicate(card)
             case .priced: hasAnyPrice(card)
@@ -412,7 +412,7 @@ public enum CardLogic {
             case .graded: !card.ownGrade.isEmpty
             case .ungraded: card.ownGrade.isEmpty
             case .aiGraded: card.hasAIGrade
-            case .notAIGraded: !card.isProtected && !card.hasAIGrade
+            case .notAIGraded: !card.aiGradingPaused && !card.hasAIGrade
             case .protected: card.isProtected
             case .lowConfidence: card.gradeReview?.level == "low"
             case .edgeChanges: card.gradeReview?.edgeStatus == "sensitive"
@@ -455,6 +455,7 @@ public enum CardLogic {
         case .gradingGain:
             // The server says which cards are worth grading and what each earns: this only orders them.
             func tier(_ c: Card) -> Int {
+                if c.aiGradingPaused { return 0 }
                 if c.worthGrading { return 3 }
                 if c.longShot { return 2 }
                 if c.gradingGainAmount != nil || c.longGainAmount != nil { return 1 }
@@ -484,7 +485,7 @@ public enum CardLogic {
                 if let own = Int(c.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
                     return (own, 3, Double(own))
                 }
-                guard !c.automaticGradingPaused else { return (-1, 0, -1) }
+                guard !c.aiGradingPaused else { return (-1, 0, -1) }
                 if let ai = c.aiGradeNumber, (1 ... 10).contains(ai) {
                     return (ai, 2, c.aiExpectedGrade ?? Double(ai))
                 }
@@ -521,23 +522,23 @@ public extension Card {
     var worthAmount: Double { CardLogic.amount(worth) ?? 0 }
 
     /// What grading earns at the grade the card is judged by, after the fee; `nil` when the server gives none.
-    var gradingGainAmount: Double? { CardLogic.amount(gradingGain) }
+    var gradingGainAmount: Double? { aiGradingPaused ? nil : CardLogic.amount(gradingGain) }
 
     /// What grading earns one grade higher, after the fee; `nil` when the server gives none.
-    var longGainAmount: Double? { CardLogic.amount(longGain) }
+    var longGainAmount: Double? { aiGradingPaused ? nil : CardLogic.amount(longGain) }
 
     /// The AI grader has graded the card.
-    var hasAIGrade: Bool { !automaticGradingPaused && !aiGrade.isEmpty }
+    var hasAIGrade: Bool { !aiGradingPaused && !aiGrade.isEmpty }
 
     /// The grade that the AI grader holds most likely, 1 to 10; `nil` when it has not graded the card.
-    var aiGradeNumber: Int? { automaticGradingPaused ? nil : Int(aiGrade.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    var aiGradeNumber: Int? { aiGradingPaused ? nil : Int(aiGrade.trimmingCharacters(in: .whitespacesAndNewlines)) }
 
     /// The grade that the AI grader expects on average; `nil` when it has not graded the card.
-    var aiExpectedGrade: Double? { automaticGradingPaused ? nil : CardLogic.amount(aiExpected) }
+    var aiExpectedGrade: Double? { aiGradingPaused ? nil : CardLogic.amount(aiExpected) }
 
     /// How likely the AI grader holds each grade from 1 to 10 (0 to 1), in that order; empty when it has not graded the card.
     var aiProbabilities: [Double] {
-        guard !automaticGradingPaused, !aiProbMap.isEmpty else { return [] }
+        guard !aiGradingPaused, !aiProbMap.isEmpty else { return [] }
         return (1 ... 10).map { aiProbMap[String($0)] ?? 0 }
     }
 }

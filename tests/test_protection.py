@@ -110,13 +110,20 @@ def test_detection_rejects_print_missing_tips_wrong_sizes_multiple_objects_and_u
     assert not note and not dpi and crop.width < 800
 
 
+def loose_scan(color=(210, 106, 45)):
+    image = Image.new("RGB", (778, 1078), BACKING)
+    image.paste((245, 245, 238), (14, 14, 764, 1064))
+    image.paste(color, (54, 54, 724, 1024))
+    return image
+
+
 def test_mixed_pairs_keep_exact_pages_and_exclude_both_faces_from_grading(tmp_path, monkeypatch):
     scan, plain = tmp_path / "page.tif", tmp_path / "other.png"
     page().save(scan, dpi=(300, 300))
-    paper().save(plain, dpi=(300, 300))
+    loose_scan().save(plain, dpi=(300, 300))
     monkeypatch.setattr(capture, "backs_first", lambda margins: [True, False])
     back = tmp_path / "back.png"
-    paper((64, 57, 81)).save(back, dpi=(300, 300))
+    loose_scan((64, 57, 81)).save(back, dpi=(300, 300))
     held, loose = capture.import_cards([capture.CardScan(plain, scan), capture.CardScan(plain, back)],
                                        tmp_path, "Box")
     assert held["protection"] == "detected" and held["status"] == "ok"
@@ -130,6 +137,8 @@ def test_mixed_pairs_keep_exact_pages_and_exclude_both_faces_from_grading(tmp_pa
     assert (tmp_path / held["back_original"]).read_bytes() == scan.read_bytes()
     capture.swap_sides(tmp_path, held)
     assert (tmp_path / held["front_original"]).read_bytes() == scan.read_bytes()
+    assert not grader.batch_eligible(held) and not grader.batch_eligible(loose)
+    app_cards.measure_centering(tmp_path, [held, loose])
     assert not grader.batch_eligible(held) and grader.batch_eligible(loose)
     assert not app_cards.measured_row(tmp_path, held)
     rows = [loose, held | {"duplicate": "rescan", "same_as": loose["card_id"], "dpi": "600",
@@ -199,9 +208,9 @@ def test_photo_checks_import_and_retake_use_the_same_inner_crop_without_dpi(tmp_
 
 def test_manual_flag_excludes_stale_evidence_and_keeps_identification_and_guide_prices(tmp_path, serve_library):
     original = tmp_path / "scan.png"
-    paper().save(original, dpi=(300, 300))
+    loose_scan().save(original, dpi=(300, 300))
     back = tmp_path / "back.png"
-    paper((64, 57, 81)).save(back, dpi=(300, 300))
+    loose_scan((64, 57, 81)).save(back, dpi=(300, 300))
     row, = capture.import_cards([capture.CardScan(original, back)], tmp_path, "Box")
     cid = row["card_id"]
     row.update(centering_worst="52", corners_seen="4", back_corners_seen="4", scan_grade="9",
@@ -246,7 +255,10 @@ def test_manual_flag_excludes_stale_evidence_and_keeps_identification_and_guide_
         assert not old["review_summary"]["grade"] and not old["judged_grade"] and not old["long_grade"]
         view = service.update_card(cid, {"protection": "", "_version": view["edit_version"]})
         assert view["own_grade"] == "7" and view["price_psa8"] == "23.00" and not view.get("ai_grade")
-        assert grader.batch_eligible(view)
+        # Removing the flag takes fresh measurements, without reviving the old estimate.
+        assert not view["grade_review"]["ai_paused"]
+        refreshed, = app.read_catalogue(tmp_path)[1]
+        assert grader.batch_eligible(refreshed) and not refreshed["ai_grade"]
 
 
 def test_upload_originals_preview_rotation_swap_backup_and_access_control(tmp_path, serve_library):

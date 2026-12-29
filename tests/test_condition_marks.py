@@ -131,7 +131,12 @@ def test_a_thin_tinted_transition_at_the_backing_does_not_supply_a_patch(dpi):
 def test_a_clean_border_can_still_be_measured_at_the_minimum_rgb_separation():
     # Red differs by exactly twice the tolerance. The warmth contrast is only 19.
     scan = _scan(_card(), (189, 195, 201), 600)
-    result = condition.assess(scan, dpi=600)
+    one = condition.assess(scan, dpi=600)
+    assert one.corners_seen == 4 and one.marks == 0 and one.grade == 9
+    back = _card()
+    back.paste((72, 101, 81), (86, 89, 659, 971))
+    result = condition.assess(scan, _scan(back, (189, 195, 201), 600), dpi=600)
+    assert result.back_corners_seen == 4
     assert result.grade == 10 and result.corners_seen == 4 and result.marks == 0
 
 

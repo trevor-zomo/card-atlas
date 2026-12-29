@@ -11,9 +11,11 @@ from card_grading import (
     app,
     backup,
     catalogue,
+    grader,
     guided,
     measurement_review,
     prices,
+    scan_backing,
     scanner_reference,
     specimens,
 )
@@ -28,14 +30,22 @@ def api(tmp_path):
     for i in range(3):
         row = dict(card_id=f"c{i}", batch="box", position=str(i), scanned_at="2026-01-01", status="ok",
                    year="1975", brand="TOPPS MINI", card_number="228", player="TEST NAME", dpi="300",
-                   own_grade="9", ai_grade="7", ai_model="frozen-1", triage="submit")
+                   own_grade="9", ai_grade="7", ai_model="frozen-1", triage="submit",
+                   condition_grade="8", centering_worst="52", corners_seen="4", back_corners_seen="4",
+                   feed_edge_ceilings="[]")
         for side in ("front", "back"):
             name = f"images/c{i}_{side}.jpg"
             (library / name).write_bytes(name.encode())
             row[side + "_file"] = name
+        row[grader.AI_MEDIA] = grader.pair_digest(library, row)
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
         rows.append(row)
     rows[1].update(same_as="c0", duplicate="rescan", dpi="600")
     rows[2].update(same_as="c0", duplicate="copy")
+    joint = "|".join(sorted(grader.measurement_key(library, r) for r in rows[:2]))
+    for row in rows[:2]:
+        row[scan_backing.MEASURE_MEDIA] = joint
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     app.write_catalogue(library, list(rows[0]), rows)
     return app.CardApp(library, url="http://127.0.0.1:9")
 
@@ -163,6 +173,7 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
 
     for cid in ("c0", "c2"):
         api.update_card(cid, {"price_ungraded": "20", "price_psa9": "150"})
+    for cid in ("c0", "c1", "c2"):
         catalogue.upsert_card(api.library, {   # three corners of its front do not show
             "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
             "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
@@ -205,7 +216,7 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
     catalogue.upsert_card(api.library, {"card_id": "c0", "own_grade": "", "ai_grade": "", "condition_grade": "",
                                         "centering_worst": "", "price_psa8": "120"})
     row = app.read_catalogue(api.library)[1][0]
-    assert any("could be worth grading" in reason for reason in prices.set_aside_reasons(row))
+    assert not any("worth grading" in reason for reason in prices.set_aside_reasons(row))
     assert card()["set_aside"] == back["set_aside"]
     assert api.set_triage({"card_ids": ["c0"], "triage": "evaluate"})["changed"] == 1
 

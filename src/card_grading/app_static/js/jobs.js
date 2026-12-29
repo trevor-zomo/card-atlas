@@ -301,18 +301,22 @@ function renderPipeline() {
   const kept = cards.filter(card => !isRescan(card));
   const count = number => number.toLocaleString();
   const fronts = cards.filter(card => card.front_file && !card.protection);
+  const eligible = kept.filter(canBatchAIGrade);
   const waits = {
     measure: fronts.filter(card => !card.corners_seen).length,
     read: cards.filter(isUnread).length,
-    grade: kept.filter(card => card.front_file && !card.protection && !card.ai_grade).length
+    grade: eligible.filter(card => !card.ai_grade).length
   };
+  const busyNow = busy("work") || disconnected();
+  $("aigrade").disabled = busyNow || !eligible.some(needsAIGrade);
+  $("aigradeall").disabled = busyNow || !eligible.length;
   const known = kept.filter(card => card.year && card.brand && card.card_number).length;
   const priced = kept.filter(hasPrices).length;
   const done = {
     measure: `${count(fronts.length - waits.measure)} measured`,
     read: `${count(cards.length - waits.read)} read`,
     price: known ? `${count(priced)} of ${count(known)} identified cards have prices` : "No identified cards yet",
-    grade: `${count(kept.filter(card => card.ai_grade).length)} graded`
+    grade: `${count(kept.filter(hasAIGrade).length)} graded`
   };
   const reader = state.reader || {}, graderNow = state.grader || {};
   const servers = {
@@ -362,8 +366,15 @@ $("grader-check").onclick = () => checkGrader(true);
 $("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
 $("assess").onclick = () => previewMeasurements("waiting", {batch: $("tbatch").value});
 $("assessall").onclick = () => previewMeasurements("all", {batch: $("tbatch").value});
-$("aigrade").onclick = () => run("/api/ai_grade", { batch: $("tbatch").value });
-confirmed($("aigradeall"), batch => run("/api/ai_grade", { batch, redo: true }));
+function needsAIGrade(card) {
+  return !card.ai_grade || !Object.keys(card.ai_prob_map || {}).length;
+}
+function gradeBatch(batch, redo = false) {
+  if (!state.cards.some(card => (!batch || card.batch === batch) && canBatchAIGrade(card) && (redo || needsAIGrade(card)))) return;
+  return run("/api/ai_grade", redo ? { batch, redo } : { batch });
+}
+$("aigrade").onclick = () => gradeBatch($("tbatch").value);
+confirmed($("aigradeall"), batch => gradeBatch(batch, true));
 $("remeasureall").onclick = () => previewMeasurements("stale", {batch: $("tbatch").value || undefined});
 function lookUpPrices(batch, redo) {
   return run(batch ? "/api/prices/box" : "/api/prices", { batch, redo });

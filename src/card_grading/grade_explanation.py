@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from card_grading import condition, miscut, prices, protection
+from card_grading import condition, miscut, prices, protection, scan_backing
 
 PAIR_ADVICE = "Compare both images with the physical card before relying on these measurements."
 PAIR_SUPPORT = "The images may not show opposite sides of the same card. Treat this result as provisional."
@@ -18,6 +18,12 @@ def _split(row):
 
 def _centering(row, cap):
     if cap is None:
+        if row.get("centering_worst") and scan_backing.review_advice(row):
+            if inferred := row.get("centering_inferred"):
+                return f"The {inferred} border width was inferred from the design. Check the original before grading."
+            if cropped := row.get("centering_cropped"):
+                return f"The {cropped} border may be clipped. Check the original before grading."
+            return "The saved centering measurement is under review."
         return "The printed border on the front hasn’t been measured."
     split = _split(row)
     if inferred := row.get("centering_inferred"):
@@ -64,6 +70,8 @@ def _condition(first, cap, front, back, dpi, calibrated):
         if back is not None and back < 4:
             return f"only {back} of 4 back corners measured", "corners", "back"
         return "incomplete corner coverage", "corners", ""
+    if cap == 9 and (back is None or back < 4):
+        return ("the back is missing" if back is None else f"only {back} of 4 back corners measured"), "corners", "back"
     if cap == 9 and calibrated and dpi < condition.FINE_DPI:
         return "limited image resolution", "findings", ""
     return "a saved condition limit without a recorded cause", "findings", ""
@@ -97,6 +105,8 @@ def limits(row, front, back, ceiling, dpi):
                 break
     for factor in factors:
         factor["binding"] = ceiling is not None and ceiling < 10 and factor["limit"] == ceiling
+    if advice := scan_backing.review_advice(row):
+        return advice, factors
     if not row.get("front_file") and ceiling is None:
         return "Add a front image to check centering and condition.", factors
     if center is None and shape is None:
@@ -223,9 +233,15 @@ def require_pair(view):
     """Conflicting scans take priority over suggestions to grade, price or rescan."""
     review = view["grade_review"]
     review.update(action="verify", level="low" if review["level"] != "unrated" else "unrated",
-                  advice=PAIR_ADVICE)
-    review["explanation"].update(support=PAIR_SUPPORT, outlook=PAIR_OUTLOOK)
-    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None)
+                  advice=PAIR_ADVICE, ai_paused=True, prediction=None, within_one=None, ceiling=None,
+                  edge_status="pending", edge_ceilings=[], conflict=False, warnings=[], limiter=PAIR_SUPPORT,
+                  front_corners=None, back_corners=None)
+    review["explanation"].update(basis=PAIR_ADVICE, support=PAIR_SUPPORT, outlook=PAIR_OUTLOOK, factors=[])
+    own = prices.own_grade(view)
+    view["review_summary"].update(recommendation="Check the scan pair", reason=review["advice"], comparison=None,
+                                  source="owner" if own else "none", grade=own, interval=None)
+    view.update(ai_grade="", ai_expected="", ai_probs="", ai_model="", ai_prob_map={},
+                scan_grade="", condition_grade="", centring_grade="")
     # A staged identity check can discover a conflict after the price view was built.
     view.update(worth_grading=False, long_shot=False, closer_look="", ai_ev=None, grading_gain="", long_gain="",
                 judged_grade="", judged_price="", long_grade="", long_price="",

@@ -17,6 +17,7 @@ interface InspectionCard {
   protection?: string;
   grade_review?: {
     action: string;
+    ai_paused?: boolean;
     advice?: string;
     front_corners: number | null;
     back_corners: number | null;
@@ -97,6 +98,15 @@ function backingCoverage(card: InspectionCard) {
   return {front, back, supported, unsupported, review, conflicts, inconsistent, held};
 }
 
+// Only an explicit boolean false releases a supplied hold. Keep legacy backing and pair checks.
+function aiGradingPaused(card: InspectionCard): boolean {
+  const review = card.grade_review;
+  return !!(card.protection || card.miscut || review?.action === "verify" ||
+    (review !== undefined && (!review || typeof review !== "object" || Array.isArray(review) ||
+      Object.hasOwn(review, "ai_paused") && review.ai_paused !== false)) ||
+    backingCoverage(card)?.held);
+}
+
 // Row counts mark boundaries between pixels. Never stretch the saved TIFF
 // to cover the full JPEG, or infer a paper end from the size of either file.
 function paperGuides(page: IncomingPage, height: number) {
@@ -109,8 +119,8 @@ function paperGuides(page: IncomingPage, height: number) {
 }
 
 function limitingTip(card: InspectionCard) {
-  if (card.protection || card.miscut || card.grade_review?.action === "verify") return null;
-  const factor = card.grade_review?.explanation?.factors.find(f => f.binding && f.area === "corners");
+  if (aiGradingPaused(card)) return null;
+  const factor = card.grade_review?.explanation?.factors?.find?.(f => f.binding && f.area === "corners");
   if (!factor?.side || !factor.corner || !scanTarget(card, "corners", factor.side).available) return null;
   return {side: factor.side, code: factor.corner};
 }
@@ -166,8 +176,8 @@ function scanTarget(card: InspectionCard, area: ConditionArea, preferred: ScanFa
 }
 
 function inspectionTarget(card: InspectionCard, area: ConditionArea, active: ScanFace) {
-  const factor = card.miscut || card.grade_review?.action === "verify" ? null :
-    card.grade_review?.explanation?.factors.find(item => item.binding && item.area === area);
+  const factor = aiGradingPaused(card) ? null :
+    card.grade_review?.explanation?.factors?.find?.(item => item.binding && item.area === area);
   // An unattributed limit can be explored from either face.
   const target = scanTarget(card, area, factor?.side || active);
   return {...target, limit: factor?.limit ?? null, limitSide: factor?.side || ""};

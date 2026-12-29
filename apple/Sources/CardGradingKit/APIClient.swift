@@ -854,15 +854,31 @@ public struct APIClient: Sendable {
         return reply.cleanup
     }
 
-    public func comparisonHalfTurns(scan: String, original: String) async throws -> Set<String> {
-        struct Result: Decodable {
-            let halfTurn: Set<String>
-            enum CodingKeys: String, CodingKey { case halfTurn = "half_turn" }
+    public struct ScanComparison: Decodable, Sendable {
+        public let halfTurn: Set<String>
+        public let printConflict: Set<String>?
+        public let unaligned: Set<String>?
+        enum CodingKeys: String, CodingKey { case halfTurn = "half_turn", printConflict = "print_conflict", unaligned }
+
+        public var warning: String? {
+            let order = ["front", "back"]
+            let conflicts = order.filter { printConflict?.contains($0) == true }
+            let unmatched = order.filter { unaligned?.contains($0) == true }
+            guard !conflicts.isEmpty || !unmatched.isEmpty else { return nil }
+            let what = conflicts.isEmpty ? "The artwork does not align on the " + unmatched.joined(separator: " and ")
+                : "Printed details disagree on the " + conflicts.joined(separator: " and ")
+            return what + ". Check the card number and image order. Keep different copies separate."
         }
-        let result: Result = try await sendJSON(path: "/api/rescans/alignment", query: [
+    }
+
+    public func compareScans(scan: String, original: String) async throws -> ScanComparison {
+        try await sendJSON(path: "/api/rescans/alignment", query: [
             URLQueryItem(name: "card_id", value: scan), URLQueryItem(name: "target_id", value: original)
         ])
-        return result.halfTurn
+    }
+
+    public func comparisonHalfTurns(scan: String, original: String) async throws -> Set<String> {
+        try await compareScans(scan: scan, original: original).halfTurn
     }
 
     public func identityDetail(_ cardID: String, query: String = "") async throws -> IdentityDetail {

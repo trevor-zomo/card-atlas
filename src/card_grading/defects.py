@@ -181,7 +181,7 @@ def _limiters(ceiling: int | None, caps: dict, centre, looks: dict, dpi: float, 
             limits.append({"side": None, "metric": "resolution", "location": ""})
         for side in ("front", "back"):
             look = looks.get(side)
-            if look and (side == "front" or cut_off) and len(look.wear) < len(condition.CORNERS):
+            if (look and len(look.wear) < len(condition.CORNERS)) or (not look and not limits):
                 limits.append({"side": side, "metric": "coverage", "location": ""})
     return limits
 
@@ -234,7 +234,8 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             other: Image.Image | None = None, *, missing_pair: bool = False, suspect_pair: bool = False,
             rescans: Iterable[tuple[Image.Image, float, bool] | None] | None = None,
             profile: dict | None = None, copies: Iterable[tuple[str, Image.Image]] = (),
-            with_severity: bool = False, with_recovery: bool = False, limits_of: dict | None = None) -> dict:
+            with_severity: bool = False, with_recovery: bool = False, limits_of: dict | None = None,
+            projection_held: bool = False) -> dict:
     """Explain a capture without changing grades or using rescans as the opposite face.
 
     ``limits_of`` is the report on the same faces at the scale that the saved limit is measured at, when that is
@@ -251,7 +252,7 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
     looks, caps = {side: look}, {side: limits}
     pairing = {"status": "missing_pair" if missing_pair else "single"}
     if other is not None:
-        other_view, other_outline, looks[opposite], _, caps[opposite], _ = _measure(
+        other_view, other_outline, looks[opposite], _, caps[opposite], other_plan = _measure(
             other, dpi, opposite, cut_off, recovery=recovery)
         if suspect_pair or missing_pair:
             pairing = {"status": "pair_warning"}
@@ -265,9 +266,17 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
         start = centering.scan_start(source) if cut_off and min(source.size) >= 100 else ""
         centre = centering.measure_centering(source, start)
 
+    check = None
+    if centre is not None and centre.framed or recovery is not None:
+        # The same header disagreement applies to both sides and every hypothetical trial.
+        if side == "front":
+            check = print_frame.check_front(image, plan, view["cut_edge_candidates"], centre)
+        elif other is not None:
+            check = print_frame.check_front(other, other_plan, other_view["cut_edge_candidates"], centre)
+    if missing_pair or suspect_pair or projection_held or (check and check.get("conflict")):
+        centre, limits_of = None, None
+
     def ceiling(trial: condition.Look | None) -> int | None:
-        if missing_pair:
-            return None
         return severity.scan_ceiling(looks | {side: trial}, centre, dpi, cut_off)
 
     baseline = ceiling(look)
@@ -320,8 +329,6 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             {side: view, opposite: other_view}, {side: outline, opposite: other_outline}, looks, centre, dpi, cut_off)
     if recovery is not None:
         report["recovery"] = edge_recovery.combine(recovery, report["precision"], looks, centre)
-        # Compare with the same front reference used for the ceiling, even if the outline failed.
-        check = print_frame.check_front(image, plan, view["cut_edge_candidates"], centre)
         if check and check.get("paths"):
             report["print_frame"] = check
     # Only the evidence assessment sees repeats. Do not fold them into the

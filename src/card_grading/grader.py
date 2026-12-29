@@ -6,6 +6,7 @@ Prepare scans locally with Pillow and NumPy and send them to Spark #2 over LAN.
 from __future__ import annotations
 
 import base64
+import hashlib
 import http.client
 import io
 import json
@@ -21,12 +22,15 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import confidence, duplicates, miscut, prices, protection, rgb
+from card_grading import confidence, miscut, prices, protection, rgb, scan_backing, scanner_evidence
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
 DEFAULT_GRADER_MODEL = "convnext-v2-large-v2"
-AI_GRADE_COLUMNS = ["ai_grade", "ai_expected", "ai_probs", "ai_model"]
+AI_OUTPUTS = ("ai_grade", "ai_expected", "ai_probs", "ai_model")
+AI_MEDIA = "ai_media_sha256"
+AI_EVIDENCE = "ai_evidence_sha256"
+AI_GRADE_COLUMNS = [*AI_OUTPUTS, AI_MEDIA, AI_EVIDENCE]
 MAX_SEND_SIDE = 1600
 DEFAULT_TIMEOUT = 15.0
 
@@ -39,10 +43,9 @@ class ScanPreparationError(GraderError):
     """A local image failed before a request could reach the model."""
 
 
-def batch_eligible(row: dict) -> bool:
-    """Allow provisional estimates on ordinary single-sided scans, never on disputed or obscured captures."""
-    return (bool(row.get("front_file")) and not confidence.repeated_image(row) and duplicates.original(row)
-            and not miscut.held(row) and not protection.held(row) and not confidence.capture_issue(row))
+def batch_eligible(row: dict, *, has_photo: bool = False) -> bool:
+    """Only send a measured, intact duplex pair that supports this card on its own."""
+    return not confidence.ai_issue(row, has_photo=has_photo)
 
 
 def _endpoint_url(base_url: str, suffix: str) -> str:
@@ -126,6 +129,75 @@ def image_revision(library: Path, row: dict) -> tuple:
     return row.get("scanned_at"), version("front_file"), version("back_file")
 
 
+def pair_digest(library: Path, row: dict) -> str:
+    """Bind the ordered pair, including older working files without archived crop hashes."""
+    try:
+        root = library.resolve()
+        digests = []
+        for side in ("front", "back"):
+            relative = Path(row.get(side + "_file") or "")
+            path = root / relative
+            if not relative.is_relative_to("images") or ".." in relative.parts or path.resolve() != path:
+                return ""
+            stamp = scanner_evidence.file_stamp(path)
+            if not stamp or not (digest := scanner_evidence._digest_at(path, stamp)):
+                return ""
+            digests.append(digest)
+        if digests[0] == digests[1]:
+            return ""
+        return hashlib.sha256("".join(digests).encode()).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return ""
+
+
+def archived_pair(row: dict) -> bool:
+    """Original pages and both crop receipts predate the AI-specific checksum in some libraries."""
+    return bool((row.get("source_digest") or row.get("folder_originals"))
+                and row.get("front_crop_sha256") and row.get("back_crop_sha256"))
+
+
+def measurement_key(library: Path, row: dict) -> str:
+    """Bind a legacy working pair to its calibration, without treating it as an archived original."""
+    if not (media := pair_digest(library, row)):
+        return ""
+    parts = [media, *(row.get(k) or "" for k in ("card_id", "front_file", "back_file", "dpi", "image_revision"))]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def _evidence(row: dict, *, result: bool = False) -> str:
+    """Prices and owner edits do not change the evidence for a model estimate."""
+    keys = ("scanned_at", "image_revision", "front_file", "back_file", "capture_source", "card_size",
+            "source_digest", "folder_originals", "scan_pairing", "front_original", "back_original",
+            "front_backing", "back_backing", scan_backing.ASSESSMENT)
+    if result:
+        keys += (*AI_OUTPUTS, AI_MEDIA)
+    parts = [scan_backing.assessment_key(row, row), *(row.get(k) or "" for k in keys)]
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def grade_revision(library: Path, row: dict) -> tuple:
+    """Compare the same input images and measurements before dispatch and publication."""
+    return image_revision(library, row), _evidence(row), pair_digest(library, row)
+
+
+def current_estimate(row: dict) -> bool:
+    """Keep older estimates with intact crop receipts. Never relabel an unknown prediction as current."""
+    if row.get(AI_EVIDENCE):
+        return row[AI_EVIDENCE] == _evidence(row, result=True)
+    return not row.get(AI_MEDIA) and archived_pair(row)
+
+
+def completed(row: dict) -> bool:
+    """An estimate for earlier measurements remains in history, but the current pair is waiting."""
+    return bool(row.get("ai_grade") and row.get("ai_probs") and current_estimate(row))
+
+
+def bind_legacy_estimate(row: dict) -> None:
+    """Pin an older estimate to the pre-edit readings so undo can restore it without regrading."""
+    if not row.get(AI_EVIDENCE) and row.get("ai_grade") and current_estimate(row):
+        row[AI_EVIDENCE] = _evidence(row, result=True)
+
+
 def _release_jpeg(pixels: np.ndarray) -> str:
     ok, image = cv2.imencode(".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 93])
     if not ok:
@@ -185,7 +257,9 @@ def prepare_grade_images(front_path: Path, back_path: Path | None = None, *, rel
     if not front_path.is_file():
         raise ScanPreparationError(f"Front scan missing: {front_path}")
     paths = {"front": front_path}
-    if back_path is not None and back_path.is_file():
+    if back_path is not None:
+        if not back_path.is_file():
+            raise ScanPreparationError(f"Back scan missing: {back_path}")
         paths["back"] = back_path
 
     def render(side: str, raw: Image.Image) -> dict:
@@ -302,12 +376,14 @@ def format_probs(probs: dict[int | str, float]) -> str:
     return json.dumps(clean, separators=(",", ":"))
 
 
-def apply_grade_to_row(row: dict, result: dict) -> None:
+def apply_grade_to_row(row: dict, result: dict, *, media: str = "") -> None:
     """Write AI grader fields onto a catalogue row dictionary."""
     row["ai_grade"] = str(int(result["grade"]))
     row["ai_expected"] = f"{float(result['expected_grade']):.2f}"
     row["ai_probs"] = format_probs(result["probs"])
     row["ai_model"] = str(result.get("model") or DEFAULT_GRADER_MODEL)
+    row[AI_MEDIA] = media
+    row[AI_EVIDENCE] = _evidence(row, result=True)
 
 
 def clear_grade_from_row(row: dict) -> None:
@@ -324,16 +400,12 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
     """
     if not probs or protection.held(row) or miscut.held(row) or confidence.capture_issue(row):
         return None
-    if ("front_file" in row or "back_file" in row) and (
-            not row.get("front_file") or not row.get("back_file") or confidence.repeated_image(row)
-            or row.get("capture_source") == "photo" or not row.get("dpi")):
+    if confidence.scan_record(row) and confidence.projection_issue(row):
         return None
-    # A model can still estimate a newly imported image before measurement.
-    # Once measurements exist, don't project a payout across unseen tips.
-    measured = ("corners_seen", "back_corners_seen", "condition_grade", "centering_worst",
-                "measured_sites", prices.SCAN_GRADE_COLUMN, confidence.EDGE_COLUMN)
-    if any(row.get(key) not in (None, "") for key in measured) and confidence.projection_issue(row):
-        return None
+    # Do not fund a submission with impossible grades or silently redistribute
+    # their probabilities. The unmodified model distribution stays in the review.
+    limit = prices.scan_grade(row) if confidence.scan_record(row) else None
+    above = limit is not None and any(g > limit and p > 0 for g, p in probs.items())
     graded_prices = {g: prices._price(row, col) for g, col in prices.GRADED_FIELDS.items()}
     if not any(price > 0 for price in graded_prices.values()):
         return None
@@ -374,4 +446,5 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
         "p_8_plus": round(p_8_plus, 4),
         "p_9_plus": round(p_9_plus, 4),
         "p_covered": round(p_covered, 4),
+        "above_limit": above,
     }

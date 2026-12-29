@@ -275,7 +275,7 @@ struct ToolsView: View {
         PipelineStep(
             id: "grade", number: 4, title: "AI grade", icon: "rosette",
             what: "Estimate the likelihood of each PSA grade using both sides and the corners.",
-            run: "AI grade", redo: "Grade every card again"
+            run: "AI grade", redo: "Grade eligible cards again"
         ),
     ]
 
@@ -631,9 +631,11 @@ struct ToolsView: View {
                 // (four of them under one another: the small size keeps the steps from reading as a column of buttons)
                 .controlSize(.small)
                 #endif
-                .disabled(blocked)
+                .disabled(blocked || (step.id == "grade" && !scopedCards.contains {
+                    $0.canBatchAIGrade && (!$0.hasAIGrade || $0.aiProbMap.isEmpty)
+                }))
 
-                moreMenu(blocked: blocked) {
+                moreMenu(blocked: blocked || (step.id == "grade" && !scopedCards.contains(where: \.canBatchAIGrade))) {
                     if step.id == "read" {
                         Button("Read unread cards on this \(store.deviceReaderName)") {
                             store.startDeviceRead(batch: store.toolsBatch)

@@ -223,9 +223,9 @@ function showCopies(card) {
     copies.length > 1 && centerButton("Compare side by side", () => showPair(card, copies.filter(c => c !== card))),
     ...copies.map(c => h("article", {className:"pull-row"}, centerPhoto(c),
       h("div", {className:"pull-copy"}, h("strong", {}, copyName(c)), h("small", {}, c.card_id + " · " + place(c)),
-        h("p", {}, [c.own_grade && "Your grade " + c.own_grade, c.ai_grade && "AI " + c.ai_grade,
-          c.scan_grade ? "Scan limit " + c.scan_grade : "No scan limit"].filter(Boolean).join(" · ")),
-        centerText(c.grade_review?.limiter || c.condition_note || "No measurements yet")),
+        h("p", {}, [c.own_grade && "Your grade " + c.own_grade, hasAIGrade(c) && "AI " + c.ai_grade,
+          aiGradingPaused(c) ? "AI grading paused" : c.scan_grade ? "Scan limit " + c.scan_grade : "No scan limit"].filter(Boolean).join(" · ")),
+        centerText(scanLimitReason(c) || "No measurements yet")),
       h("div", {className:"center-actions"}, centerButton("Open card", () => centerDetail(c)),
         centerButton("Prepare rescan", () => showRescanSetup(c), "primary")))));
 }
@@ -245,7 +245,7 @@ function drawMatches() {
 function pairSummary(card, side, includeCopy = true) {
   const seen = side === "back" ? card.back_corners_seen : card.corners_seen;
   const count = seen === "" || seen == null ? card.grade_review?.[side + "_corners"] : seen;
-  const limit = card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
+  const limit = aiGradingPaused(card) ? "AI grading paused" : card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
   return [includeCopy && copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
 }
 // Each table belongs to one rendering of the pair. A late response only
@@ -321,6 +321,8 @@ function showPair(scan, otherCopies, initialFace = "") {
     h("option", {value:""}, "Whole card"), ...CORNERS.map(([code, , name]) => h("option", {value:code}, name + " corner")),
     h("option", {value:"detail"}, "Print detail"));
   const flipped = new Set(), manual = new Set();
+  const printNotice = h("p", {className:"review-warning", hidden:true});
+  let printConflict = false;
   let request = 0;
   const flip = centerButton("Turn right image", () => {
     manual.add(face);
@@ -336,7 +338,7 @@ function showPair(scan, otherCopies, initialFace = "") {
     flip.setAttribute("aria-pressed", String(flipped.has(side)));
     flip.textContent = flipped.has(side) ? "Reset right image" : "Turn right image";
     const figure = (card, label) => h("div", {className:"match-face"},
-      h("strong", {}, label, linked && card?.ai_grade && " · AI " + card.ai_grade),
+      h("strong", {}, label, linked && card && hasAIGrade(card) && " · AI " + card.ai_grade),
       card?.[side + "_file"] ? comparisonImage(card, side, region.value, label, card === scan && flipped.has(side))
         : h("div", {className:"match-art"}, card ? "No " + side : "No original"),
       card && !linked && h("b", {}, cardTitle(card)),
@@ -357,7 +359,7 @@ function showPair(scan, otherCopies, initialFace = "") {
       foot.append(centerButton("Back to session", () => openCenter("session")));
     if (!linked && !otherCopies) {
       const confirm = centerButton("Confirm same copy", () => resolveMatch(scan, original), "primary");
-      confirm.disabled = !original || !possible.includes(original.card_id);
+      confirm.disabled = printConflict || !original || !possible.includes(original.card_id);
       foot.append(confirm, centerButton("Keep separate", () => resolveMatch(scan, null)));
       if (confirm.disabled) foot.append(centerButton("Edit new scan", () => centerDetail(scan, true)));
     }
@@ -366,6 +368,9 @@ function showPair(scan, otherCopies, initialFace = "") {
     const selection = ++request, target = pick.value;
     flipped.clear();
     manual.clear();
+    printConflict = false;
+    printNotice.hidden = true;
+    printNotice.textContent = "";
     display(face);
     if (!target) return;
     try {
@@ -373,7 +378,17 @@ function showPair(scan, otherCopies, initialFace = "") {
       const result = await api(url);
       if (!centerDialog.open || centerState.version !== version || selection !== request) return;
       for (const side of result.half_turn || []) if (!manual.has(side)) flipped.add(side);
-      if (flipped.has(face) && !manual.has(face)) display(face);
+      const different = ["front", "back"].filter(s => result.print_conflict?.includes(s));
+      const unaligned = ["front", "back"].filter(s => result.unaligned?.includes(s));
+      if (different.length || unaligned.length) {
+        printConflict = true;
+        const what = different.length ? "Printed details disagree on the " + different.join(" and ") :
+          "The artwork does not align on the " + unaligned.join(" and ");
+        printNotice.textContent = what + ". Check the card number and the order of the images. Keep different copies separate." +
+          (linked || otherCopies ? "" : " Check both faces before grading the new card.");
+        printNotice.hidden = false;
+      }
+      if (printConflict || (flipped.has(face) && !manual.has(face))) display(face);
     } catch (_) { /* The manual turn control also works with older servers. */ }
   };
   pick.onchange = align;
@@ -382,19 +397,21 @@ function showPair(scan, otherCopies, initialFace = "") {
     : item?.reason || "Check both sides before combining measurements."),
     ...(item?.facts?.length ? [h("div", {className:"reading-facts"}, item.facts.map(f => h("span", {}, f)))] : []),
     h("div", {className:"pair-controls"}, ids.length > 1 && pick, pass, h("div", {className:"center-actions"}, front, back), region, flip),
-    results, ...(linked ? [measurements] : []), foot);
+    results, ...(linked ? [measurements] : []), printNotice, foot);
   return align();
 }
 async function resolveMatch(scan, original) {
   if (centerState.busy) return;
+  const separateMessage = result => result.check_pair ?
+    "Kept separate. Check that both faces belong to this card before grading." : "Kept as a separate copy.";
   const submit = () => api("/api/rescans/match", {card_id:scan.card_id, stamp:scan.scanned_at,
     decision:original ? "link" : "separate", target_id:original?.card_id, target_stamp:original?.scanned_at,
     code:scan.card_code, ...(state.home?.inbox && {library_key:state.home.source.key,
       _versions:Object.fromEntries([scan,original].filter(Boolean).map(c => [c.card_id,c.edit_version]))})});
   if (inboxDialog.open && state.rescan_session?.current?.scan_id !== scan.card_id) {
     centerDialog.close();
-    return saveFlow(reviewFlow, submit, () => original ?
-      "Linked rescan. Check measurement history for proposed changes." : "Kept as a separate copy.");
+    return saveFlow(reviewFlow, submit, result => original ?
+      "Linked rescan. Check measurement history for proposed changes." : separateMessage(result));
   }
   const version = centerState.version;
   centerState.busy = true;
@@ -406,7 +423,7 @@ async function resolveMatch(scan, original) {
     if (state.rescan_session?.current?.scan_id === scan.card_id || state.rescan_session?.current?.phase === "separate")
       openCenter("session");
     else if (answer.run_id) await openRun(answer.run_id);
-    else { openCenter("matches"); centerMessage("Saved as a separate card."); }
+    else { openCenter("matches"); centerMessage(separateMessage(answer)); }
   } catch (e) { if (version === centerState.version) centerMessage(e.message); }
   finally { centerState.busy = false; }
 }

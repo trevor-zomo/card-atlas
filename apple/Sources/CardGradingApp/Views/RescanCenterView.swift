@@ -380,7 +380,7 @@ struct RescanCenterView: View {
                             Text(card.copyLabel.isEmpty ? card.cardId : card.copyLabel).font(.heading)
                             Text(card.boxLocation).font(.fine).foregroundStyle(AppColors.muted)
                             Text(card.scanSummary).font(.item.weight(.medium))
-                            Text(card.gradeReview?.limiter ?? card.conditionNote).font(.note)
+                            Text(card.scanLimitReason).font(.note)
                         }
                     }
                     FlowLayout(spacing: 8) {
@@ -413,8 +413,12 @@ extension Card {
     var scanSummary: String {
         var facts = [String]()
         if !ownGrade.isEmpty { facts.append("Your grade \(ownGrade)") }
-        if !aiGrade.isEmpty { facts.append("AI estimate \(aiGrade)") }
-        facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
+        if aiGradingPaused {
+            facts.append("AI grading paused")
+        } else {
+            if hasAIGrade { facts.append("AI estimate \(aiGrade)") }
+            facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
+        }
         if !cornersSeen.isEmpty { facts.append("\(cornersSeen)/4 front corners") }
         if let back = gradeReview?.backCorners { facts.append("\(back)/4 back corners") }
         return facts.joined(separator: " · ")

@@ -1,8 +1,9 @@
 """A storage change must never relabel scans, lose an outstanding pull or move a different copy."""
 
 import pytest
+from PIL import Image
 
-from card_grading import activity, app, capture, rescan_center, storage
+from card_grading import activity, app, capture, grader, rescan_center, scan_backing, storage
 
 
 @pytest.fixture
@@ -18,6 +19,15 @@ def api(tmp_path, monkeypatch):
         dict(card_id="pending", second_look="review", position="4"),
         dict(card_id="c", card_code="other", position="10"),
     ]
+    (tmp_path / "images").mkdir()
+    for i, row in enumerate(rows):
+        row.update(dpi="600", feed_edge_ceilings="[]")
+        for side, shade in (("front", 15), ("back", 150)):
+            row[side + "_file"] = f"images/{i}-{side}.png"
+            Image.new("RGB", (40, 50), (20, shade, 15 * i)).save(tmp_path / row[side + "_file"])
+        row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, row)
+    combined = "|".join(sorted(rows[i][scan_backing.MEASURE_MEDIA] for i in (0, 2)))
+    rows[0][scan_backing.MEASURE_MEDIA] = rows[2][scan_backing.MEASURE_MEDIA] = combined
     app.write_catalogue(tmp_path, [], [base | row for row in rows])
     return app.CardApp(tmp_path)
 

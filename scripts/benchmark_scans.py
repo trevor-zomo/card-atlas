@@ -73,7 +73,10 @@ def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
         raise ValueError("An imported scan could not be measured")
     hashes["assess"] = _digest(measurements)
 
-    pairs = [(library / r["front_file"], library / r["back_file"]) for r in rows if grader.batch_eligible(r)]
+    # The benchmark measures in memory. Apply the same eligibility test to
+    # those results that the queue applies after measurements have been saved.
+    pairs = [(library / r["front_file"], library / r["back_file"])
+             for r, measured in zip(rows, measurements, strict=True) if grader.batch_eligible(r | measured)]
     for renderer in ("standard", "v7"):
         elapsed = 0.0
         fingerprints = []

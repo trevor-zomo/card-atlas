@@ -89,9 +89,13 @@ api("/api/settings", {auto:false}).then(async value => {
 def test_pricing_display_without_exact_prices(js_runtime):
     source = (ROOT / "src/card_grading/app_static/js/detail.js").read_text()
     panel = source[source.index("function renderAiPanel("):source.index("function renderLadder(")]
-    subprocess.run([js_runtime, "-"], input=panel + """
+    inspection = (ROOT / "src/card_grading/app_static/js/inspection.ts").read_text()
+    gate = inspection[inspection.index("function aiGradingPaused("):inspection.index("// Row counts mark")]
+    gate = gate.replace("card: InspectionCard): boolean", "card)")
+    subprocess.run([js_runtime, "-"], input=gate + panel + """
 const assert = require("node:assert/strict");
 const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String, amount = Number;
+const backingCoverage = () => null;
 let result;
 function h(tag, attrs, ...parts) { return parts.join(" "); }
 function $() { return {replaceChildren(...parts) { result = parts.join(" "); }}; }
@@ -113,4 +117,7 @@ assert.ok(result.includes("Unknown / 100%"));
 card.ai_ev.p_covered = 1;
 renderAiPanel(card);
 assert.ok(result.includes("100% / 100%"));
+card.ai_ev.above_limit = true;
+renderAiPanel(card);
+assert.ok(result.includes("hypothetical") && !result.includes("100% / 100%"));
 """, text=True, check=True)

@@ -119,7 +119,14 @@ public struct MatchResult: Decodable, Sendable {
     public let cardID: String
     public let linked: Bool
     public let runID, activityID: String?
-    enum CodingKeys: String, CodingKey { case cardID = "card_id", linked, runID = "run_id", activityID = "activity_id" }
+    public let checkPair: Bool?
+    public var separateMessage: String {
+        checkPair == true ? "Kept separate. Check that both faces belong to this card before grading." :
+            "Kept as a separate card."
+    }
+    enum CodingKeys: String, CodingKey {
+        case cardID = "card_id", linked, runID = "run_id", activityID = "activity_id", checkPair = "check_pair"
+    }
 }
 
 public enum MeasurementScope: Sendable, Hashable {

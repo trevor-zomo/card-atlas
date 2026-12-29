@@ -267,6 +267,16 @@ def conflicting_dpi(image: Image.Image, declared: float = 0) -> bool:
                 or declared and any(abs(d / declared - 1) > .01 for d in (x, y)))
 
 
+def calibrated_size(image: Image.Image, dpi: float | None) -> str:
+    """A tight two-axis fit can distinguish standard and Mini stock. Abstain on camera density."""
+    stated = stated_dpi(image)
+    if not dpi or not 200 <= dpi <= 2400 or not stated:
+        return ""
+    if any(abs(axis / dpi - 1) > 0.01 for axis in image.info["dpi"]):
+        return ""
+    return card_size(*sorted(image.size), dpi, tolerance=0.049) or ""
+
+
 def scale_conflict(row: dict, *images: Image.Image | None) -> bool:
     """Check an unresized crop against both axes of its recorded physical size, in either orientation."""
     if row.get("capture_source") == "photo":
@@ -275,11 +285,16 @@ def scale_conflict(row: dict, *images: Image.Image | None) -> bool:
     if not declared and row.get("dpi") not in (None, ""):
         return True
     inches = CARD_SIZES_INCHES.get(row.get("card_size"))
+    size = row.get("card_size") if inches else ""
     for image in images:
         if image is None:
             continue
         if conflicting_dpi(image, declared):
             return True
+        if observed := calibrated_size(image, declared):
+            if size and observed != size:
+                return True
+            size = observed
         if inches and (dpi := declared or stated_dpi(image)):
             if any(abs(px / (length * dpi) - 1) > SIZE_TOLERANCE
                    for px, length in zip(sorted(image.size), inches, strict=True)):

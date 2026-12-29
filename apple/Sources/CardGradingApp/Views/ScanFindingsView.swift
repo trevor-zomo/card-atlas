@@ -201,7 +201,7 @@ struct ScanFindingsView: View {
                 .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
             if let note = report.comparisonNote(savedLimit: Int(card.scanGrade),
                                                 needsMeasurement: card.gradeReview?.action == "measure",
-                                                savedCorners: savedCorners) {
+                                                savedCorners: savedCorners, gradingPaused: card.aiGradingPaused) {
                 Text(note)
                     .font(.note).fixedSize(horizontal: false, vertical: true)
             }

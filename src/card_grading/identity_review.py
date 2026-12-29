@@ -40,7 +40,15 @@ READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_f
 
 
 def _eligible(row: dict) -> bool:
-    return duplicates.original(row) and (not row.get("card_code") or capture_quality.pair_flagged(row))
+    return duplicates.original(row) and (
+        not row.get("card_code") or capture_quality.pair_flagged(row) or bool(_saved_conflict(row)))
+
+
+def _saved_conflict(row: dict) -> str:
+    """A code or a second reading cannot silently clear a dispute on the recorded faces."""
+    if row.get("read_by") != identify.BY_HAND and row.get("card_code"):
+        return _pair_problem(row)
+    return ""
 
 
 def _pair_problem(reading: dict, size: str = "") -> str:
@@ -64,7 +72,9 @@ def _reading(row: dict, record: dict) -> dict:
 
 def needs_pair_check(library, row: dict, *, records=None) -> bool:
     """Check before the first field edit, while staged evidence still matches the original row."""
-    if not _eligible(row):
+    if _saved_conflict(row):
+        return True
+    if not _eligible(row) and not (row.get("duplicate") == duplicates.RESCAN and not row.get("card_code")):
         return False
     record = identity_drafts.current(library, row, identity_drafts.records(library) if records is None else records)
     return bool(_pair_problem(_reading(row, record), match_evidence.scan_size(library, row)))
@@ -82,7 +92,7 @@ def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
     elif record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND:
         status = "suggested" if record.get("suggestions") and not _warning(reading) else "review"
     return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
-            "check_pair": bool(_pair_problem(reading, size or "")),
+            "check_pair": bool(_saved_conflict(row) or _pair_problem(reading, size or "")),
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
@@ -283,7 +293,7 @@ def _stage(app, options: dict, row: dict) -> dict:
 def apply_identity(app, row, record, fields, *, checked_pair=False):
     """Change a validated row in memory. The caller reconciles copy links and commits once."""
     size = match_evidence.scan_size(app.library, row)
-    if _pair_problem(_reading(row, record), size) and checked_pair is not True:
+    if (_saved_conflict(row) or _pair_problem(_reading(row, record), size)) and checked_pair is not True:
         raise ApiError("Check that both scans belong to this physical card before confirming.")
     if not isinstance(fields, dict) or set(fields) != set(CODE_FIELDS):
         raise ApiError("Enter year, maker, number and player.")

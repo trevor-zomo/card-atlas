@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 pytest.importorskip("cv2")
 
@@ -347,7 +347,9 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
     scans = tmp_path / "scans"
     scans.mkdir()
     if blank:
-        Image.new("RGB", (750, 1050), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
+        # Keep the same calibrated Mini size in both cases. This control
+        # isolates missing print detail from a declared-size contradiction.
+        Image.new("RGB", (675, 937), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
     else:
         # A priced printing needs a usable capture before the app can show a grading scenario.
         for name, ink, spacing in [("card1", (170, 60, 70), 19), ("card1_b", (40, 80, 90), 14)]:
@@ -355,7 +357,8 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
             card.paste(ink, (38, 41, 637, 896))
             for y in range(45, 867, spacing):
                 card.paste((232, 196, 77), (55, y, 620, y + 8))
-            card.save(scans / f"{name}.jpg", dpi=(300, 300))
+            card = ImageOps.expand(card, 14, (198, 207, 215))
+            card.save(scans / f"{name}.jpg", dpi=(300, 300), quality=98, subsampling=0)
     library = tmp_path / "library"
     capture.import_folder(scans, library, "box01", single_sided=blank)
     columns, rows = app.read_catalogue(library)
@@ -380,6 +383,9 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
         raise AssertionError("job did not finish")
 
     with serve_library(library) as (_, base):
+        if not blank:
+            status, measured = call("/api/card/box01-0001/measure", {})
+            assert status == 200 and not measured["grade_review"]["ai_paused"]
         scp_csv = tmp_path / "scp.csv"
         scp_csv.write_text("console-name,product-name,loose-price,new-price,graded-price\n"
                            "Baseball Cards 1975 Topps Mini,George Brett #228 [RC],$70.00,$1100.00,$2800.00\n")

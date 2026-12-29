@@ -217,7 +217,7 @@ extension AppStore {
         switch step {
         case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.isProtected && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
         case "read": return cards.filter(\.unread).count
-        case "grade": return cards.filter { !$0.frontFile.isEmpty && !CardLogic.isRescan($0) && !$0.automaticGradingPaused && !$0.hasAIGrade }.count
+        case "grade": return cards.filter { $0.canBatchAIGrade && !$0.hasAIGrade }.count
         default: return 0
         }
     }
@@ -994,6 +994,9 @@ extension AppStore {
     /// Has the AI grader grade the cards of the chosen box (or of all) that it has not graded; with `redo`, all of them.
     public func startAIGrade(redo: Bool) async {
         let batch = toolsBatch
+        guard state.cards.contains(where: {
+            (batch.isEmpty || $0.batch == batch) && $0.canBatchAIGrade && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
+        }) else { return }
         await startTool("AI grade cards") { try await $0.startAIGrade(batch: batch, redo: redo) }
     }
 

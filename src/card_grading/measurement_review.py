@@ -19,6 +19,7 @@ from card_grading import (
     confidence,
     duplicates,
     evidence_checks,
+    grader,
     prices,
     protection,
     scan_backing,
@@ -121,8 +122,14 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
     lost = [site for site in _limit_sites(old) if site not in coverage]
     if new.get(scan_backing.COLUMN) == "scale":
         return scan_backing.SCALE_ADVICE, lost
+    if new.get(scan_backing.COLUMN) == "print":
+        return scan_backing.PRINT_ADVICE, lost
+    if new.get(scan_backing.COLUMN) == "alignment":
+        return scan_backing.ALIGNMENT_ADVICE, lost
     if not new.get("corners_seen"):
         return "The saved images could not be measured. Check the files or capture both faces again.", lost
+    if before and (advice := scan_backing.review_advice(new)):
+        return advice, lost
     if before and not after:
         return "The new scan cannot support a limit. The earlier measurement is preserved.", lost
     if before and lost:
@@ -138,7 +145,8 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
     return "", []
 
 
-def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None) -> dict | None:
+def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
+            reconfirm: bool = False) -> dict | None:
     row = scans[0]
     signature = _signature(library, scans)
     copies = [s.copy() for s in scans]
@@ -146,7 +154,9 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     new = copies[0]
     after = {k: new.get(k) or "" for k in MEASURE_COLUMNS}
     # New location metadata alone does not require a decision on a previously measured card.
-    if not guided and all(all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
+    # A previously protected recheck needs an explicit confirmation, even if the original readings return.
+    if not guided and not reconfirm and all(
+            all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
         return None
     # A personal grade or model estimate does not strengthen or weaken physical evidence.
     has_photo = any(scan.get("capture_source") == "photo" for scan in scans)
@@ -216,6 +226,19 @@ def active(row: dict, record: dict) -> bool:
                 record.get("revision", "") == (row.get("measurement_revision") or ""))
 
 
+def grading_hold(row: dict, record: dict) -> bool:
+    """Only a protected recheck against this measurement revision pauses a projection."""
+    return active(row, record) and bool(record.get("grading_hold") or (
+        not record.get("manual") and record.get("limit") and record.get("priority") == 0))
+
+
+def _hold_id(row: dict, records: dict) -> str:
+    record = records.get(row["card_id"], {})
+    if not grading_hold(row, record):
+        return ""
+    return record.get("hold_run") or "legacy"
+
+
 def queue_records(library: Path) -> dict[str, dict]:
     return {cid: json.loads(data) for cid, data in catalogue.review_data(library, "SELECT card_id, record "
                                                                                 "FROM rescan_queue")}
@@ -241,7 +264,10 @@ def _record_protected(db, run: dict, groups: dict) -> None:
         record = json.loads(existing[0]) if existing else {}
         if record.get("stamp") != row.get("scanned_at"):
             record = {"stamp": row.get("scanned_at")}
+        record["grading_hold"] = bool(c["old"])
+        record["hold_run"] = run["id"]
         if record.get("manual") and active(row, record):
+            save_record(db, cid, record)
             continue
         record.pop("manual", None)
         record.update(reason=c["reason"], locations=c["locations"], priority=0 if c["old"] and not c["new"] else 2,
@@ -249,7 +275,7 @@ def _record_protected(db, run: dict, groups: dict) -> None:
         save_record(db, cid, record)
 
 
-def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") -> None:
+def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *, records=None) -> None:
     expected = change["before"]
     if undo_id:
         expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
@@ -258,6 +284,12 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") ->
     defaults = dict.fromkeys((scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT,
                               scan_backing.ASSESSMENT, *scan_backing.OPTIONAL_READINGS), "")
     expected = {cid: defaults | values for cid, values in expected.items()}
+    # A later protected attempt can leave every saved measurement unchanged.
+    # Neither an old preview nor undo can clear that newer warning.
+    if group:
+        current = _hold_id(group[0], queue_records(library) if records is None else records)
+        if current != ("" if undo_id else change.get("hold_run", "")):
+            raise ApiError("A newer measurement check changed this review. Preview it again.", HTTPStatus.CONFLICT)
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
             or _signature(library, group) != change["signature"]):
         raise ApiError(f"{change['card_id']} changed since this review. No changes applied. Preview it again.",
@@ -266,6 +298,7 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") ->
 
 def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) -> None:
     for row in group:
+        grader.bind_legacy_estimate(row)
         if undo:
             row.update(change["before"][row["card_id"]])
             if not any(row.get(k) for k in MEASURE_COLUMNS):
@@ -301,9 +334,10 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 raise ApiError("The evidence changed since this review. Check both sides and the original files.",
                                HTTPStatus.CONFLICT)
             groups = _groups(rows)
+            records = queue_records(app.library)
             for c in chosen:
                 group = groups.get(c["card_id"], [])
-                _check(app.library, c, group, run["id"] if action == "undo" else "")
+                _check(app.library, c, group, run["id"] if action == "undo" else "", records=records)
                 _assign(c, group, run["id"], action == "undo")
             update = columns, rows
         def persist(db):
@@ -331,6 +365,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
               and held.get(g[0]["card_id"]) != "pair"]
     dpi = finest_scans(rows)
     changes, centred = [], 0
+    records = queue_records(app.library)
     guided = {s["same_as"]: s for s in rows if linked and s["card_id"] in wanted and s.get("rescan_step")}
     if job:
         job.at(STEP_MEASURE, 0, len(groups))
@@ -338,12 +373,15 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         if job and job.stop.is_set():
             return 0, {}
         cid = group[0]["card_id"]
-        change = _change(app.library, group, dpi[cid], guided.get(cid))
-        if (linked and change and change["after"].get(scan_backing.COLUMN) == "alignment"
-                and any(r.get("source_digest") for r in group)):
-            raise ApiError("The artwork does not align. Verify both faces and the physical copy before linking.",
-                           HTTPStatus.CONFLICT)
+        change = _change(app.library, group, dpi[cid], guided.get(cid),
+                         reconfirm=grading_hold(group[0], records.get(cid, {})))
+        outcome = (change["after"] if change else group[0]).get(scan_backing.COLUMN)
+        if linked and outcome == "print":
+            raise ApiError(scan_backing.PRINT_ADVICE, HTTPStatus.CONFLICT)
+        if linked and outcome == "alignment" and any(r.get("source_digest") for r in group):
+            raise ApiError(scan_backing.ALIGNMENT_ADVICE, HTTPStatus.CONFLICT)
         if change:
+            change["hold_run"] = _hold_id(group[0], records)
             changes.append(change)
         centred += bool((change["after"] if change else group[0]).get("centering_worst"))
         if job:
@@ -362,9 +400,10 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         if evidence_checks.holds(app.library, current, wanted) != held:
             raise ApiError("The scan evidence changed while measuring. Check the saved scans.", HTTPStatus.CONFLICT)
         update = linked
+        current_records = queue_records(app.library)
         for change in changes:
             group = fresh.get(change["card_id"], [])
-            _check(app.library, change, group)
+            _check(app.library, change, group, records=current_records)
             if not preview and change["card_id"] not in guided and change["state"] == "pending" and (
                     change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
                     or (linked and change["old"] is None)):

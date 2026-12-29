@@ -11,6 +11,8 @@ import hashlib
 import os
 import re
 import stat
+import struct
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -44,6 +46,21 @@ def _read(fd: int) -> str:
     return raw.decode().strip()
 
 
+def _busy(fd: int) -> bool:
+    if sys.platform == "darwin":
+        # Darwin reports flock conflicts to F_GETLK. Query the lock without
+        # taking a shared lease that could reject a worker's only attempt.
+        # struct flock in sys/fcntl.h: start, length, pid, type, whence.
+        layout = struct.Struct("qqihh")
+        query = layout.pack(0, 0, 0, fcntl.F_RDLCK, os.SEEK_SET)
+        return layout.unpack(fcntl.fcntl(fd, fcntl.F_GETLK, query))[3] != fcntl.F_UNLCK
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    return False
+
+
 def last_pass() -> str:
     """No file is created by a poll. A new lock has the same state as no previous pass."""
     if fcntl is None:
@@ -53,11 +70,11 @@ def last_pass() -> str:
         try:
             # A review opened during another server's pass must not still
             # authorise a load when that process (or its surviving child) exits.
-            try:
-                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            except BlockingIOError:
+            if _busy(fd):
                 return "busy"
             mark = _read(fd)
+            if sys.platform == "darwin" and _busy(fd):
+                return "busy"
             return "unavailable" if mark.startswith("CardTrial ") else mark
         finally:
             os.close(fd)

@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -2126,6 +2126,8 @@ async function verifyPaperGuides() {
           corners:{tl:tip,tr:tip,bl:clipped,br:clipped}})};
       }
       if (url.startsWith("/api/rescans/alignment?")) {
+        if (url.includes("card_id=conflict&")) return {ok:true, json:async () => ({half_turn:[],print_conflict:["back"]})};
+        if (url.includes("card_id=swapped&")) return {ok:true, json:async () => ({half_turn:[],unaligned:["front"]})};
         result.alignment = url;
         return {ok:true, json:async () => ({half_turn:["front"]})};
       }
@@ -2191,6 +2193,20 @@ async function verifyPaperGuides() {
     result.reset = sources(pair);
     await settled();
     result.afterTurn = reading();
+    await run('showPair({...state.cards[0], card_id:"conflict", same_as:state.cards[0].card_id, duplicate:""})');
+    const pairButton = label => pair.children.find(n => n.className === "center-actions").children
+      .find(n => n.tagName === "BUTTON" && content(n).trim() === label);
+    assert.match(content(pair), /Printed details disagree on the back/);
+    assert.match(content(pair), /Check both faces before grading the new card/);
+    assert.equal(pairButton("Confirm same copy").disabled, true);
+    assert.ok(!pairButton("Keep separate").disabled);
+    await run('showPair({...state.cards[0], card_id:"swapped", same_as:state.cards[0].card_id, duplicate:""})');
+    assert.match(content(pair), /artwork does not align on the front/);
+    assert.equal(pairButton("Confirm same copy").disabled, true);
+    await run('showPair({...state.cards[0], card_id:"again", same_as:state.cards[0].card_id, duplicate:""})');
+    assert.doesNotMatch(content(pair), /Printed details disagree/);
+    assert.doesNotMatch(content(pair), /artwork does not align/);
+    assert.ok(!pairButton("Confirm same copy").disabled);
     run('openCenter()');
     await getElementById("remeasureall").onclick();
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
@@ -2466,6 +2482,97 @@ async function verifyPaperGuides() {
   report.tiles = getElementById("grid").children.length;
   if (testFeeder && !errors.length) report.feeder = await verifyFeeder(html);
   if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.paper = await verifyPaperGuides();
+  if ((flags.includes("--grade-holds") || sample && !flags.length) && !errors.length) {
+    const run = expression => vm.runInContext(expression, page), $ = getElementById;
+    const {aiGradingPaused, gradeSummary, renderCardReview, renderGradeReview, renderAiPanel,
+      FILTER_TESTS, tile, renderTable, expectedNet, requiresNonFeeder, aiGradeCurrentCard, bulkAiGrade} =
+      run("({aiGradingPaused, gradeSummary, renderCardReview, renderGradeReview, renderAiPanel, FILTER_TESTS," +
+          "tile, renderTable, expectedNet, requiresNonFeeder, aiGradeCurrentCard, bulkAiGrade})");
+    const review = {action:"inspect", level:"high", prediction:10, ceiling:10, front_corners:4, back_corners:2,
+      advice:"Review two back corners.", warnings:["AI grade 10"], explanation:{support:"Stale", basis:"Stale",
+        factors:[{name:"Back corners", detail:"Two tips measured", area:"corners", side:"back", binding:true, limit:10}]}};
+    const card = {card_id:"held", batch:"A", front_file:"f.jpg", back_file:"b.jpg", grade_review:{...review, ai_paused:true}};
+    const stale = {...card, ai_grade:"10", ai_expected:"9.8", ai_prob_map:{"10":1}, scan_grade:"10",
+      ai_ev:{expected_net:888}, worth_grading:true, grading_gain:"888", price_ungraded:"2", value:"4",
+      review_summary:{source:"ai", grade:10, interval:{low:9,high:10,share:1}, recommendation:"Consider grading",
+        reason:"Stale", comparison:{grade:10,price:88800,gain:88800}}};
+    const allowed = {...card, card_id:"allowed", batch:"B", grade_review:{...review, ai_paused:false}};
+    const noScore = /AI (?:estimate |grade )?10|Scan (?:limit |≤)10|Up to 10|Get AI grade|Grade again|Consider grading|Stale|888|High confidence/;
+    assert.equal(aiGradingPaused({...card,grade_review:review}), false);
+    assert.equal(aiGradingPaused(allowed), false);
+    const hypothetical = {...allowed, ai_grade:"9", ai_prob_map:{"9":.8,"10":.2}, price_ungraded:"4",
+      ai_ev:{above_limit:true, expected_net:379, p_covered:1, p_profitable:.2}};
+    assert.equal(expectedNet(hypothetical),null);
+    renderAiPanel(hypothetical);
+    assert.match(words($("ai-panel")), /above the scan limit.*hypothetical.*excluded/);
+    assert.doesNotMatch(words(tile(hypothetical)), /379|\bEV\b/);
+    assert.equal(aiGradingPaused({...allowed,grade_review:{...allowed.grade_review,action:"verify"}}), true);
+    assert.equal(aiGradingPaused({...allowed,backing_sites:"none"}), true);
+    assert.equal(aiGradingPaused({...allowed,miscut:"review"}), true);
+    assert.equal(aiGradingPaused({...allowed,protection:"manual"}), true);
+    assert.equal(requiresNonFeeder(card), requiresNonFeeder({...allowed,card_id:card.card_id,batch:card.batch}));
+    for (const value of [true,null,0,1,"false",{},[]]) {
+      const held = {...stale,grade_review:{...review,ai_paused:value}};
+      assert.ok(aiGradingPaused(held));
+      assert.equal(gradeSummary(held).source,"none");
+      assert.equal(gradeSummary(held).grade,null);
+      assert.ok(!FILTER_TESTS.aigraded(held) && !FILTER_TESTS.unaigraded(card) && !FILTER_TESTS.top(held));
+      assert.equal(expectedNet(held),null);
+      renderCardReview(held);
+      renderGradeReview(held);
+      renderAiPanel(held);
+      renderTable([held],[held.card_id]);
+      assert.match(words($("review-summary")), /AI grading paused.*Review two back corners/);
+      assert.match(words($("grade-review")), /Back tips 2\/4.*Two tips measured/);
+      assert.ok($("ai-panel").hidden && !$("ai-panel").children.length);
+      for (const node of [tile(held,[held.card_id]), $("tablewrap"), $("review-summary"), $("price-summary"), $("grade-review")])
+        assert.doesNotMatch(words(node),noScore);
+    }
+    renderCardReview({...stale,own_grade:"6"});
+    assert.match(words($("review-summary")), /Your grade 6/);
+    assert.match(words($("price-summary")), /Your value \$4\.00/);
+    assert.doesNotMatch(words($("review-summary")),noScore);
+    renderCardReview(allowed);
+    assert.match(words($("review-summary")),/Get AI grade/);
+    const posted = [], ordinary = page.fetch;
+    page.fetch = async (url,options) => {
+      if (options?.method !== "POST") return ordinary(url,options);
+      posted.push([url,JSON.parse(options.body)]);
+      return {ok:true,json:async () => ({})};
+    };
+    page.holdCards = [card,allowed];
+    run('state.cards = holdCards; selected = "held"; $("tbatch").value = "A"; renderPipeline()');
+    assert.ok($("aigrade").disabled && $("aigradeall").disabled);
+    assert.equal(run('comparableLeaders({leaders:["held","allowed"]}).length'),0);
+    assert.equal(run('comparableLeaders({leaders:["allowed"]}).length'),1);
+    assert.equal(run('findingComparison(current(),{side:"front",ceiling:10,corners_seen:4})'),"");
+    assert.match(words($("pstat-grade")),/0 graded.*none waiting/);
+    run('selectedIds.clear(); selectedIds.add("held"); renderSelectBar()');
+    assert.match(words($("selectbar")), /AI grading paused/);
+    await aiGradeCurrentCard();
+    await bulkAiGrade(["missing","held"]);
+    await run('gradeBatch("A",true)');
+    assert.deepEqual(posted,[]);
+    run('selectedIds.add("allowed"); renderSelectBar()');
+    assert.match(words($("selectbar")), /AI Grade \(1 of 2\)/);
+    await bulkAiGrade(["held","allowed"]);
+    assert.deepEqual(posted,[["/api/ai_grade",{card_ids:["allowed"]}]]);
+    // A response for an earlier image must not undo a hold received while grading.
+    run('selected = "allowed"');
+    let release;
+    page.fetch = async url => {
+      if (url !== "/api/card/allowed/ai_grade") return ordinary(url);
+      return new Promise(resolve => { release = () => resolve({ok:true,json:async () => ({...allowed,ai_grade:"10"})}); });
+    };
+    const pending = aiGradeCurrentCard();
+    run('state.cards = [{...current(),grade_review:{ai_paused:true,action:"inspect"}}]');
+    release();
+    await pending;
+    assert.ok(run("aiGradingPaused(current()) && !current().ai_grade"));
+    assert.match($("own-grade-help").textContent,/Automatic grading stays paused/);
+    page.fetch = ordinary;
+    report.gradeHolds = {held:true, selected:posted[0][1].card_ids, lateIgnored:true};
+  }
   if (flags.length && feedRequests.length) report.feedRequests = feedRequests;
   report.errors = errors;
   if (errors.length) process.exitCode = 1;

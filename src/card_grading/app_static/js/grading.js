@@ -105,7 +105,7 @@ function gradeQueueButton() {
 function gradeRow(item, cards = centerCards()) {
   const id = item.card_id, card = cards.get(id);
   const label = [card && cardTitle(card),card?.year,card && nice(card.brand)].filter(Boolean).join(" · ");
-  const summary = card?.review_summary, quote = summary?.comparison;
+  const summary = card && gradeSummary(card), quote = summary?.comparison;
   const showQuote = quote?.grade != null && !["hold", "recorded", "rescan"].includes(item.group) &&
     card.edit_version === item.edit_version;
   return h("button",{type:"button",className:"change-row grade-row",onclick:() => gradeGo("card",id)},
@@ -232,11 +232,11 @@ function gradeCard(id) {
     h("div",{}, h("h3",{},cardTitle(card)), centerText([card.year,nice(card.brand),id].filter(Boolean).join(" · "))),
     h("strong",{},gradeGroups[item.group])),
     centerText(cardLocation(card)),h("div",{className:"grade-advice"},item.reason),
-    gradeFacts([["Your grade",card.own_grade || "—"],["AI estimate",review.prediction ?? "—"],
-      ["Scan limit",review.ceiling ?? "—"],["Raw price",gradeCash(item.raw)]]),
-    centerText(review.limiter),tools);
+    gradeFacts([["Your grade",card.own_grade || "—"],["AI estimate",aiGradingPaused(card) ? "Paused" : review.prediction ?? "—"],
+      ["Scan limit",aiGradingPaused(card) ? "—" : review.ceiling ?? "—"],["Raw price",gradeCash(item.raw)]]),
+    centerText(scanLimitReason(card)),tools);
   if (item.copies) {
-    const group = item.copies;
+    const group = {...item.copies, leaders:comparableLeaders(item.copies)};
     const title = group.leaders.length > 1 ? "Tied at " + group.limit :
       group.leaders.length ? "Highest measured limit · " + group.limit : "Compare copies";
     const note = group.leaders.length ? group.leaders.join(", ") + " · " + group.measured + " of " +
@@ -244,7 +244,7 @@ function gradeCard(id) {
       "At least two measured copies without unresolved checks are needed to name a leader.";
     const compare = h("details",{className:"grade-fold"},h("summary",{},title),centerText(note));
     for (const c of cardsFor(group.card_ids)) compare.append(homeLink("compare", c.card_id + (id === c.card_id ? " · This copy" : ""),
-      [cardLocation(c),c.grade_review.limiter].filter(Boolean).join(" · "),() => gradeGo("card",c.card_id)));
+      [cardLocation(c),scanLimitReason(c)].filter(Boolean).join(" · "),() => gradeGo("card",c.card_id)));
     gradingBody.append(compare);
   }
   const context = included ? " including its share of shipping and insurance" : " before shipping and insurance";

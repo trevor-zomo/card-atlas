@@ -43,7 +43,7 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from card_grading import identity_drafts, miscut, pricedb, protection, scan_backing
+from card_grading import duplicates, identity_drafts, miscut, pricedb, protection, scan_backing
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, pair_flagged, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
 
@@ -319,6 +319,8 @@ def centring_grade(row: dict) -> int | None:
     """The highest grade that the centring of a card's front allows; ``None`` when it was not measured."""
     if miscut.held(row) or protection.held(row) or pair_flagged(row) or scan_backing.unverified(row):
         return None
+    if duplicates.pending(row) or scan_backing.review_advice(row):
+        return None
     try:
         worst = float(row.get("centering_worst") or "")
     except (TypeError, ValueError, OverflowError):
@@ -339,15 +341,27 @@ def max_judged_grade(row: dict) -> int:
     return MAX_JUDGED_GRADE_OLDER if year.isdigit() and int(year) < OLDER_BEFORE_YEAR else MAX_JUDGED_GRADE
 
 
-def condition_grade(row: dict) -> int | None:
+def recorded_condition(row: dict) -> int | None:
     """The highest grade that the corners and the border of a card allow, as its scans show them.
 
     See ``condition.assess``. ``None`` when they were not looked at.
     """
     if miscut.held(row) or protection.held(row) or pair_flagged(row) or scan_backing.unverified(row):
         return None
+    if duplicates.pending(row) or scan_backing.review_advice(row):
+        return None
     grade = str(row.get("condition_grade") or "").strip()
     return int(grade) if grade.isdecimal() and len(grade) <= 2 and 1 <= int(grade) <= 10 else None
+
+
+def condition_grade(row: dict) -> int | None:
+    """Keep visible damage. An unsupported clean reading cannot establish a perfect condition."""
+    from card_grading import confidence
+
+    grade = recorded_condition(row)
+    if grade == 10 and confidence.scan_record(row) and confidence.ai_issue(row):
+        return None
+    return grade
 
 
 # the catalogue's column for ``scan_grade``: filled in whenever a card's centring and condition are measured
@@ -377,14 +391,22 @@ def own_grade(row: dict) -> int | None:
 
 def ai_grade(row: dict) -> int | None:
     """The AI grader's most likely PSA grade (1 to 10); ``None`` when not graded."""
+    from card_grading import confidence
+
+    text = str(row.get("ai_grade") or "").strip()
+    if not text.isdecimal() or len(text) > 2 or not 1 <= int(text) <= 10:
+        return None
     if miscut.held(row) or protection.held(row) or pair_flagged(row) or scan_backing.advice(row):
         return None
-    text = str(row.get("ai_grade") or "").strip()
-    if text.isdigit():
-        value = int(text)
-        if 1 <= value <= 10:
-            return value
-    return None
+    if scan_backing.review_advice(row):
+        return None
+    if confidence.scan_record(row):
+        from card_grading import grader
+
+        if not grader.current_estimate(row) or confidence.ai_issue(row) or (
+                int(text) == 10 and not confidence.fine_scale(row)):
+            return None
+    return int(text)
 
 
 def primary_grade(row: dict) -> int | None:
@@ -414,11 +436,7 @@ def _grading_hold(row: dict) -> str:
         return protection.PAUSED
     if issue := confidence.capture_issue(row):
         return issue.advice
-    # Guide-only rows acquire blank measurement columns on export. A scan record
-    # has image fields (even when a file went missing) or actual saved evidence.
-    if not own_grade(row) and ai_grade(row) and (
-            "front_file" in row or "back_file" in row or row.get("ai_probs")
-            or any(row.get(k) not in (None, "") for k in ("corners_seen", "back_corners_seen"))):
+    if not own_grade(row) and confidence.scan_record(row):
         return confidence.projection_issue(row)
     return ""
 
@@ -452,6 +470,11 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     explicit = own_grade(row) or ai_grade(row)
     if explicit is not None:
         next_grade = explicit + 1
+        if not own_grade(row):
+            from card_grading import confidence
+
+            if confidence.scan_record(row) and next_grade > ruled_out_above(row):
+                return None
         column = GRADED_FIELDS.get(next_grade)
         if column and (amount := _price(row, column)) > 0:
             return next_grade, amount
@@ -687,7 +710,16 @@ def main(argv: list[str] | None = None) -> None:
     except (PriceError, pricedb.PriceDbError, OSError) as error:
         raise SystemExit(str(error)) from error
 
-    _, rows = read_catalogue(args.library / CATALOGUE_FILE)
+    from card_grading import app_cards, evidence_checks, specimens
+
+    with catalogue_lock(args.library):
+        _, catalogue_rows = read_catalogue(args.library / CATALOGUE_FILE)
+        holds = evidence_checks.holds(args.library, catalogue_rows, grading=True)
+        photos = app_cards.photo_groups(catalogue_rows)
+        sent = specimens.sent_in(args.library, catalogue_rows)
+        rows = [app_cards.for_review(r | {"capture_source": "photo"} if r["card_id"] in photos else r,
+                                     holds.get(r["card_id"], "")) for r in catalogue_rows
+                if duplicates.original(r) and r["card_id"] not in sent]
 
     def listed(title: str, gain, grade) -> None:
         gains = [(gain(row), row) for row in rows]

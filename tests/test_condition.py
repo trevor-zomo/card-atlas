@@ -111,7 +111,7 @@ def test_a_card_whose_outline_cannot_be_told_gets_no_estimate():
         assert found.columns()["corners_seen"] == "0"                          # it was measured: none was seen
     # a back that cannot be looked at leaves the front's estimate standing, and says so
     found = condition.assess(scan_of(make_card()), make_card(), dpi=600)
-    assert found.grade == 10 and found.notes == ("the back could not be looked at",)
+    assert found.grade == 9 and found.notes == ("the back could not be looked at",)
     assert condition.assess(scan_of(make_card()), make_card(), dpi=300).grade == 9
 
 
@@ -167,7 +167,7 @@ def test_a_border_of_two_colours_is_measured_to_the_white_line_around_the_pictur
 
 
 def test_a_card_with_a_border_of_two_colours_is_looked_at_by_its_colour():
-    clean = condition.assess(scan_of(framed_card()), None, dpi=600)
+    clean = condition.assess(scan_of(framed_card()), scan_of(make_card()), dpi=600)
     assert clean.grade == 10 and clean.corner_wear < 0.05
     worn = condition.assess(rounded(scan_of(framed_card()), ["top-right"], 8), None, dpi=300)
     assert worn.corner_wear == pytest.approx(0.28, abs=0.06) and "front top-right corner worn back" in worn.notes[0]
@@ -619,7 +619,7 @@ def test_wide_dark_sides_need_a_sustained_white_frame_on_all_four_edges():
 
 
 def test_a_black_bordered_card_tells_chipped_corners_from_missing_ones():
-    clean = condition.assess(scan_of(black_framed_card()), None, dpi=600)
+    clean = condition.assess(scan_of(black_framed_card()), scan_of(make_card()), dpi=600)
     assert clean.grade == 10 and clean.corner_wear < 0.05
     # physically rounded corner revealing the bluish backing counts as corner wear
     worn = condition.assess(rounded(scan_of(black_framed_card()), ["top-right"], 8), None, dpi=300)
@@ -651,7 +651,9 @@ def test_600_dpi_second_look_unlocks_grade_ten_and_uncentred_backs_still_measure
     # a 300 dpi first scan combined with a 600 dpi rescan is no longer capped at grade 9
     front300 = scan_of(make_card())
     front600 = scan_of(make_card(size=(1500, 2100)), margin=28)
-    combined = condition.assess_scans([(front300, None, False, None, 300), (front600, None, False, None, 600)], dpi=300)
+    back600 = scan_of(make_card((246, 241, 217), size=(1500, 2100)), margin=28)
+    combined = condition.assess_scans([(front300, None, False, None, 300),
+                                       (front600, back600, False, None, 600)], dpi=300)
     assert combined.grade == 10
     # a back without a measurable border (e.g. heavy print right to the edge) still measures worn corners
     back = Image.new("RGB", (750, 1050), (235, 225, 200))
@@ -708,7 +710,8 @@ def _pixels(runs):
 def test_repeating_shadow_is_a_separate_trial_and_tracks_the_same_edge_after_rotation(dpi):
     scan = scan_of(_shaded_card(dpi))
     before = condition.assess(scan, dpi=dpi)
-    views = [defects.inspect(scan.transpose(turn) if turn is not None else scan, dpi, "front")
+    views = [defects.inspect(scan.transpose(turn) if turn is not None else scan, dpi, "front",
+                             other=scan_of(make_card()))
              for turn in (None, Image.Transpose.ROTATE_180, Image.Transpose.ROTATE_90)]
     counts = []
     for view, code, side in zip(views, ["bl", "tr", "br"], ["bottom", "top", "right"], strict=True):
@@ -874,7 +877,7 @@ def test_frame_preserves_corner_loupe_coordinates_on_the_original_and_missing_ed
 
 def test_corner_analysis_distinguishes_arc_from_straight_loss_and_preserves_allowance():
     scan = rounded(scan_of(make_card()), ["top-left"], 16)
-    report = defects.inspect(scan, 600, "front")["defects"]
+    report = defects.inspect(scan, 600, "front", other=scan_of(make_card()))["defects"]
     tl = report["corner_analysis"]["tl"]
     assert tl["findings"] == [{"kind": "rounding"}] and tl["confidence"] == "high"
     assert tl["wear_cap"] == report["ceiling"] == 7  # 6 plus the one-corner allowance
@@ -922,7 +925,7 @@ def test_local_notch_follows_the_corner_and_contour_without_changing_the_grade()
     for turn, key, side in [(None, "tl", "left"), (Image.Transpose.ROTATE_180, "br", "right"),
                             (Image.Transpose.ROTATE_90, "bl", "bottom")]:
         image = scan.transpose(turn) if turn is not None else scan
-        report = defects.inspect(image, 600, "front")["defects"]
+        report = defects.inspect(image, 600, "front", other=scan_of(make_card()))["defects"]
         analysis = report["corner_analysis"][key]
         cue, = analysis["findings"]
         assert cue["kind"] == "ding" and cue["edge"] == side and cue["depth_mm"] == pytest.approx(.254, abs=.01)
@@ -962,3 +965,16 @@ def test_missing_and_ambiguous_feed_evidence_never_implies_clean_corners():
     tl = defects.inspect(clipped, 600, "front")["defects"]["corner_analysis"]["tl"]
     assert "range_limit" in tl["flags"] and tl["confidence"] == "low"
     assert tl["findings"] == [{"kind": "tip_wear"}]
+
+
+def test_front_alone_keeps_visible_measurements_and_never_establishes_a_perfect_card():
+    front = scan_of(make_card())
+    missing = condition.assess(front, dpi=600)
+    assert missing.grade == 9 and missing.corners_seen == 4 and missing.back_corners_seen is None
+    assert "the back is missing" in missing.notes
+    clean = scan_of(make_card((246, 241, 217)))
+    assert condition.assess(front, clean, dpi=600).grade == 10
+    clipped = clean.crop((0, 14, *clean.size))
+    incomplete = condition.assess(front, clipped, dpi=600)
+    assert incomplete.grade == 9 and incomplete.corners_seen == 4 and incomplete.back_corners_seen == 2
+    assert "only 2 of the back's 4 corners were seen" in incomplete.notes

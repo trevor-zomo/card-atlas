@@ -37,20 +37,33 @@ def artwork_turns(reference: Image.Image, candidate: Image.Image) -> int | None:
     None when that is not clear. Never evidence of the same copy. No two passes of a card are cut
     and tilted alike, so the middle of the print is looked for around its place, not only at it.
     """
+    return artwork_registration(reference, candidate)[0]
+
+
+def artwork_registration(reference: Image.Image, candidate: Image.Image) -> tuple[int | None, bool]:
+    """Return the turn, or distinguish a failed print match from insufficient interior detail."""
     size = tuple(max(1, round(side * ARTWORK_LONG / max(reference.size))) for side in reference.size)
     lies = [width > height for width, height in (reference.size, candidate.size)]
     odd = lies[0] != lies[1]   # a card that stands in one scan and lies in the other: a quarter turn
     whole, other = _artwork(reference, size), _artwork(candidate, size[::-1] if odd else size)
     x, y = (round(side * (1 - ARTWORK_MIDDLE) / 2) for side in size)
-    scores = []
+    scores, reflected = [], []
     for turns in (1, 3) if odd else (0, 2):
         middle = np.rot90(other, turns)[y:size[1] - y, x:size[0] - x]
         if min(whole.std(), middle.std()) < 4:
-            return None   # nothing printed there
+            return None, False   # nothing printed there
         found = cv2.matchTemplate(whole, np.ascontiguousarray(middle), cv2.TM_CCOEFF_NORMED)
         scores.append((float(found.max()), turns))
+        # A rotation can never mirror printed text. Compare the reflected
+        # alternatives only to reject a false orientation on a shared frame.
+        mirrored = cv2.matchTemplate(whole, np.ascontiguousarray(middle[:, ::-1]), cv2.TM_CCOEFF_NORMED)
+        reflected.append(float(mirrored.max()))
     (second, _), (best, turns) = sorted(scores)
-    return turns if best >= .6 and best - second >= .1 else None
+    if best >= .6 and best - second >= .1 and max(reflected) - best < .1:
+        return turns, False
+    # A uniform centre with a contrasting border cannot contradict a different scan.
+    detailed = whole[y:size[1] - y, x:size[0] - x].std() >= 4
+    return None, bool(detailed)
 
 
 def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi: float,

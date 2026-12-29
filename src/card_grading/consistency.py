@@ -83,6 +83,8 @@ def select(library: Path, exclude: list[Path], *, sets: tuple[str, ...] = (), pe
             raise ValueError(f"Repeated image on {row['card_id']}")
         seen.update(hashes.values())
         counts[group] += 1
+        if counts[group] <= ai_per_set:
+            grade_calibration.measured_candidate(library, row)
         cards.append({k: row[k] for k in ("card_id", "year", "brand", "card_number", "player", "front_file",
                                          "back_file")} | hashes | {
             "dpi": int(row["dpi"]), "cut": capture.is_cut_off(row), "ai": counts[group] <= ai_per_set})
@@ -160,11 +162,16 @@ def model_id(state: dict) -> dict:
 def infer(library: Path, cards: list[dict], state: dict, path: Path) -> None:
     """Serial real predictions through the app's preprocessing. No catalogue assignments or uploads to training."""
     signature = model_id(state)
+    rows = {r["card_id"]: r for r in grade_calibration._rows(library / "cards.csv")}
     with tempfile.TemporaryDirectory(prefix="card-consistency-") as folder, path.open("x", encoding="utf-8") as f:
         front, back = Path(folder) / "front.bmp", Path(folder) / "back.bmp"
         for card in cards:
             if not card["ai"]:
                 continue
+            current = rows.get(card["card_id"])
+            if not current or any(current.get(k) != card[k] for k in ("front_file", "back_file")):
+                raise ValueError(f"Scan changed for {card['card_id']}")
+            grade_calibration.measured_candidate(library, current)
             for case, a, b, _ in trials(library, card):
                 # Lossless staging for the path-based grader avoids a second JPEG generation.
                 a.save(front)
@@ -197,7 +204,8 @@ def _measure(library: Path, card: dict) -> list[dict]:
     records = []
     for case, front, back, dpi in trials(library, card):
         columns = app_cards.measure_images([(front, back, card["cut"], dpi)], dpi)
-        evidence = confidence.review(columns | {"front_file": card["front_file"]}, dpi, {})
+        evidence = confidence.review(columns | {"front_file": card["front_file"], "back_file": card["back_file"],
+                                                "dpi": dpi}, dpi, {})
         feed = [centering.scan_start(face) for face in (front, back)] if card["cut"] else ["", ""]
         records.append({"card_id": card["card_id"], "case": case, "dpi": dpi,
                         "ceiling": prices.scan_grade(columns), "level": evidence["level"],

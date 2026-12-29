@@ -13,11 +13,24 @@ function borderShare(card) {
 }
 
 function gradeSummary(card) {
+  if (aiGradingPaused(card)) {
+    return {source: card.own_grade ? "owner" : "none", grade: card.own_grade || null,
+      recommendation: "AI grading paused",
+      reason: captureAdvice(typeof card.grade_review?.advice === "string" && card.grade_review.advice ||
+        "Review both images and check the saved measurements.")};
+  }
   return card.review_summary || {
     source: card.own_grade ? "owner" : card.ai_grade ? "ai" : card.scan_grade ? "scan" : "none",
     grade: card.own_grade || card.ai_grade || card.scan_grade || null,
     recommendation: "Review before grading", reason: "Check the scans and available prices before deciding."
   };
+}
+function scanLimitReason(card) {
+  return aiGradingPaused(card) ? gradeSummary(card).reason : card.grade_review?.limiter || card.condition_note;
+}
+function comparableLeaders(copies) {
+  const cards = centerCards();
+  return copies.leaders.every(id => cards.has(id) && !aiGradingPaused(cards.get(id))) ? copies.leaders : [];
 }
 const gradeNames = {owner: "Your grade", ai: "AI estimate", scan: "Scan limit", none: "No grade yet"};
 const reviewPrice = price => amount(price) > 0 ? money(price) : "—";
@@ -77,12 +90,13 @@ function gradeFactor(card, factor) {
   const {name, area, side, detail, binding, limit} = factor;
   const target = scanTarget(card, area, side || loupeSide);
   const canOpen = !card.miscut && target.available;
-  const row = h(canOpen ? "button" : "div", {className: "grade-factor" + (binding ? " limiting" : "")},
+  const paused = aiGradingPaused(card);
+  const row = h(canOpen ? "button" : "div", {className: "grade-factor" + (!paused && binding ? " limiting" : "")},
     h("span", {className: "grade-factor-top"},
       h("strong", {}, name),
-      h("span", {className: "grade-cap"}, card.miscut ? "Paused" : limit == null ? "Unknown" : "Up to " + limit)),
+      h("span", {className: "grade-cap"}, paused ? "Paused" : limit == null ? "Unknown" : "Up to " + limit)),
     h("span", {className: "grade-evidence"}, detail),
-    binding && h("span", {className: "grade-binding"}, "Sets the scan limit"));
+    !paused && binding && h("span", {className: "grade-binding"}, "Sets the scan limit"));
   if (canOpen) {
     row.type = "button";
     row.onclick = () => inspectCondition(area, scanTarget(card, area, side || loupeSide).side);
@@ -170,6 +184,7 @@ function backingAdvice(card, evidence, linked) {
   if (card.backing_sites === "missing") return "Restore the missing or changed original transfer before measuring.";
   if (card.backing_sites === "scale") return "Check the resolution of both faces and the card size before measuring.";
   if (card.backing_sites === "alignment") return "Check the artwork on both sides of the linked scans.";
+  if (card.backing_sites === "print") return "Printed details disagree. Check both faces and each card number before linking.";
   for (const [side, page] of [["front", front], ["back", back]]) {
     if (!page) continue;
     if (page.issue === "dpi") return "Check the " + side + " original. Its scanner resolution is inconsistent.";
@@ -224,32 +239,32 @@ function scanBacking(card, includeRescan = false) {
 
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
-  const needsPair = r.action === "verify";
+  const needsPair = r.action === "verify", paused = aiGradingPaused(card);
   const {source, interval} = summary;
   const grade = needsPair ? null : summary.grade;
   const score = (label, value) => h("div", {className:"grade-reading"},
     h("span", {}, label), h("strong", {}, value));
   const title = needsPair ? "Check the scan pair" : card.protection && !grade ? "Protected card" :
     card.miscut && !grade ? "Cut review" : gradeNames[source];
-  const confidence = r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
+  const confidence = paused ? "Review scans" : r.level && r.level !== "unrated" ? nice(r.level) + " confidence" : "Not rated";
   const hero = $("review-summary");
   const raw = summary.comparison ? gradeCash(summary.comparison.raw) : reviewPrice(card.price_ungraded);
   const heading = h("div", {className:"review-headline"},
     grade ? score(title, grade) : h("h2", {}, title),
-    grade && source === "owner" && card.ai_grade && score("AI estimate", card.ai_grade),
-    grade && source !== "scan" && !card.miscut && card.scan_grade && score("Scan limit", card.scan_grade),
+    grade && !paused && source === "owner" && card.ai_grade && score("AI estimate", card.ai_grade),
+    grade && !paused && source !== "scan" && card.scan_grade && score("Scan limit", card.scan_grade),
     !card.miscut && !needsPair && raw !== "—" && h("button", {type:"button", className:"grade-reading raw-reading",
       onclick:() => revealReview("price-details")}, h("span", {}, "Raw value", collectionIcon("next")), h("strong", {}, raw)));
   const basis = h("div", {className:"score-source"},
-    h("span", {}, card.protection ? "Automatic grading paused" : grade ? confidence : needsPair ? "Grading on hold" : "Grade evidence"),
+    h("span", {}, card.protection ? "Automatic grading paused" : paused ? "AI grading paused" : grade ? confidence : "Grade evidence"),
     !card.protection && h("button", {type:"button", className:"review-text", ariaLabel:"Why? Explain the grade",
       onclick:() => revealReview("grade-details")}, "Why?"),
-    !needsPair && reviewButton(card.own_grade ? "Edit my grade" : "Set my grade",
+    !needsPair && (!paused || card.own_grade) && reviewButton(card.own_grade ? "Edit my grade" : "Set my grade",
       () => revealReview("owner-panel"), "review-text own-grade-link"));
   const tip = limitingTip(card);
   const reason = needsPair ? r.advice || "Check both scans before comparing grades and prices." :
     card.miscut ? "Standard grading and guide prices are paused for this copy." :
-    r.limiter || card.condition_note || summary.reason;
+    paused ? summary.reason : r.limiter || card.condition_note || summary.reason;
   const next = gradeActionButton(card);
   const paper = backingCoverage(card);
   const immediate = h("div", {className:"review-actions"});
@@ -265,7 +280,7 @@ function renderCardReview(card) {
   } else if (next) {
     // Check the originals before deciding whether another pass is needed.
     if (!paper || r.action !== "rescan") immediate.append(next);
-  } else if (!card.ai_grade && card.front_file && state.grader?.reachable !== false && !paper?.held) {
+  } else if (!paused && !card.ai_grade && card.front_file && state.grader?.reachable !== false) {
     const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
     button.disabled = aiGradingCard;
     immediate.append(button);
@@ -296,7 +311,7 @@ function renderCardReview(card) {
   $("condition-overview").replaceChildren(
     h("div", {className: "icard-head"}, h("h3", {}, "Condition"), reviewButton(confidence + " ›", () => revealReview("grade-details"), "small ghost confidence-note")),
     h("p", {className: "review-limit"}, reason || "Check the corners, edges and centering."),
-    r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
+    !paused && r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
       area("centering", "Centering", card.miscut ? "Paused" : ratios || "Check borders"),
       area("corners", "Corners", cornerCoverage(card)),
@@ -348,8 +363,8 @@ function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed
   $("compare-result").replaceChildren(h("div", {className: "comparison-pair"}, ...pair.map(picture)),
     h("table", {ariaLabel: "Card measurements and prices"},
       h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Card"), ...pair.map(c => h("th", {scope: "col"}, c.card_id)))),
-      h("tbody", {}, row("Your grade", c => c.own_grade), row("AI estimate", c => c.ai_grade),
-        row("Scan limit", c => c.scan_grade), row("Left / right", c => c.centering_left_right),
+      h("tbody", {}, row("Your grade", c => c.own_grade), row("AI estimate", c => aiGradingPaused(c) ? "Paused" : c.ai_grade),
+        row("Scan limit", c => aiGradingPaused(c) ? "" : c.scan_grade), row("Left / right", c => c.centering_left_right),
         row("Top / bottom", c => c.centering_top_bottom), row("Max wear", c => c.corner_wear && c.corner_wear + " mm"),
         row("Raw", c => reviewPrice(c.price_ungraded)), ...[8,9,10].map(g => row("PSA " + g, c => reviewPrice(c["price_psa" + g]))))));
 }
@@ -519,7 +534,7 @@ function findingComparison(card, report) {
   if (Number.isInteger(savedCorners) && Number.isInteger(report.corners_seen) && savedCorners !== report.corners_seen)
     notes.push("This scan shows " + report.corners_seen + " of 4 " + report.side +
       " corners. The saved result used " + savedCorners + " of 4.");
-  if (report.ceiling !== savedLimit)
+  if (!aiGradingPaused(card) && report.ceiling !== savedLimit)
     notes.push((report.ceiling == null ? "This capture alone gives no limit." : "This capture supports up to " + report.ceiling + ".") +
       (savedLimit ? " The saved limit is " + savedLimit + "." : " There is no saved limit."));
   if (!notes.length) return "";

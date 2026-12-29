@@ -201,7 +201,7 @@ def test_an_ai_estimate_and_the_entries_of_earlier_versions_can_be_undone(librar
     with pytest.raises(app.ApiError):
         undo(api, estimate)
     columns, rows = app.read_catalogue(api.library)
-    rows[0].update(ai_grade="9", ai_expected="8.90", ai_probs="8", ai_model="8")
+    rows[0].update(dict.fromkeys(grader.AI_GRADE_COLUMNS, "8"), ai_grade="9", ai_expected="8.90")
     app.write_catalogue(api.library, columns, rows)
     undo(api, estimate)
     assert read(api) == before

@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 from collections import Counter, defaultdict
+from functools import lru_cache
 from http import HTTPStatus
+from itertools import combinations
 from pathlib import Path
 
 from PIL import Image
@@ -24,6 +26,9 @@ from card_grading import (
     miscut,
     prices,
     protection,
+    rescan_print,
+    scan_backing,
+    scanner_evidence,
     scans,
     specimens,
 )
@@ -43,19 +48,58 @@ def alignment(app, card_id: str, target_id: str) -> dict:
         pair = {row["card_id"]: row for row in rows if row["card_id"] in ids}
     if len(pair) != 2:
         raise ApiError("Choose two available scans to compare.", HTTPStatus.NOT_FOUND)
-    root = app.library.resolve()
-    turned = []
+    return _compare_sources(app.library, pair[ids[0]], pair[ids[1]])
+
+
+@lru_cache(maxsize=8192)
+def _compare_files(paths, stamps):
+    """Remember only the verdict for these two file versions. Never retain card pixels."""
+    with Image.open(paths[0]) as a, Image.open(paths[1]) as b:
+        turns, failed = defect_evidence.artwork_registration(a, b)
+        mismatch = failed and a != b
+        conflict = turns is not None and rescan_print.conflicting_print(
+            a, scans.rotated_card(b, -90 * turns) if turns else b)
+    if stamps != tuple(scanner_evidence.file_stamp(path) for path in paths):
+        raise ApiError("A scan changed while comparing. Check both images again.", HTTPStatus.CONFLICT)
+    return turns, mismatch, conflict
+
+
+def _compare_sources(library, original, scan):
+    """Check each side independently. A blank or missing face cannot excuse a conflict on the other."""
+    root = library.resolve()
+    turned, conflicts, unaligned = [], [], []
     for side in ("front", "back"):
         try:
-            paths = [(root / (pair[cid].get(side + "_file") or "")).resolve() for cid in ids]
-            if not all(p.is_relative_to(root) and p.is_file() for p in paths):
+            paths = tuple((root / (row.get(side + "_file") or "")).resolve() for row in (original, scan))
+            stamps = tuple(scanner_evidence.file_stamp(path) for path in paths)
+            if not all(stamps) or not all(p.is_relative_to(root) for p in paths):
                 continue
-            with Image.open(paths[0]) as a, Image.open(paths[1]) as b:
-                if defect_evidence.artwork_turns(a, b) == 2:
-                    turned.append(side)
+            turns, failed, conflict = _compare_files(paths, stamps)
+            if failed:
+                unaligned.append(side)
+            if turns == 2:
+                turned.append(side)
+            if conflict:
+                conflicts.append(side)
         except (OSError, ValueError, Image.DecompressionBombError):
             continue
-    return {"half_turn": turned}
+    result = {"half_turn": turned}
+    if conflicts:
+        result["print_conflict"] = conflicts
+    if unaligned:
+        result["unaligned"] = unaligned
+    return result
+
+
+def group_disagreement(library: Path, group: list[dict]) -> str:
+    """Recheck old inventory links before showing a grade or confirming repeat evidence."""
+    for first, other in combinations(group, 2):
+        check = _compare_sources(library, first, other)
+        if check.get("print_conflict"):
+            return "print"
+        if check.get("unaligned"):
+            return "alignment"
+    return ""
 
 
 def check_closer(library: Path, options: dict, settings: dict) -> None:
@@ -170,9 +214,32 @@ def _link(row: dict, first: dict) -> None:
 def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> dict:
     # An opposite-edge pass may be the first view of adjacent artwork. Only
     # a linked physical copy can inherit that evidence, never a matching code.
+    from card_grading import identity_drafts, identity_review
+
     groups = same_card(rows)
+    records = identity_drafts.records(app.library, ids=[r["card_id"] for cid in ids for r in groups.get(cid, ())])
+    compared = set()
     for cid in ids:
         scans = groups.get(cid, ())
+        # A protected image is excluded from measurement. A legacy photo may
+        # have only one usable side. Check those records before saving a link too.
+        current = next((r for r in scans if r["card_id"] == cid), None)
+        if any(identity_review.needs_pair_check(app.library, r, records=records) for r in scans):
+            raise ApiError("Check both scans in Identify cards before linking.", HTTPStatus.CONFLICT)
+        for earlier in scans:
+            pair = frozenset((cid, earlier["card_id"]))
+            if not current or current is earlier or pair in compared:
+                continue
+            compared.add(pair)
+            # A receipt authenticates a transfer. A partial archived record
+            # may be missing its front and be skipped during measurement.
+            comparison = _compare_sources(app.library, earlier, current)
+            if comparison.get("print_conflict"):
+                raise ApiError(scan_backing.PRINT_ADVICE, HTTPStatus.CONFLICT)
+            if comparison.get("unaligned"):
+                raise ApiError(scan_backing.ALIGNMENT_ADVICE, HTTPStatus.CONFLICT)
+        if conflict := match_evidence.copy_conflict(app.library, scans):
+            raise ApiError(conflict, HTTPStatus.CONFLICT)
         if any(miscut.held(row) for row in scans):
             status = (miscut.MARKED if any(row.get("miscut") == miscut.MARKED for row in scans)
                       else miscut.REVIEW)
@@ -187,8 +254,11 @@ def _different_names(row: dict, other: dict) -> bool:
     return identify._words(row.get("player") or "") != identify._words(other.get("player") or "")
 
 
-def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
+def request_links(library: Path, rows: list[dict], selected: list[dict]) -> set[str]:
     """Handle the legacy duplicate controls without turning a suggested copy into an implicit choice."""
+    from card_grading import identity_drafts, identity_review
+
+    records = identity_drafts.records(library, ids=[r["card_id"] for r in selected])
     by_id = {r["card_id"]: r for r in rows}
     originals = _originals(rows)
     selected_ids = {r["card_id"] for r in selected}
@@ -204,6 +274,9 @@ def request_links(rows: list[dict], selected: list[dict]) -> set[str]:
         if (not other or not duplicates.original(other) or target in selected_ids or cid in confirmed
                 or duplicates.pending(row)):
             raise ApiError("Check the original and its existing links before combining scans.", HTTPStatus.CONFLICT)
+        # Becoming a pending match also changes the draft signature. Check before either transition.
+        if identity_review.needs_pair_check(library, row, records=records):
+            raise ApiError("Check both scans in Identify cards before linking.", HTTPStatus.CONFLICT)
         code = row.get("card_code") or ""
         if code != (other.get("card_code") or ""):
             raise ApiError("Check both card identities before marking a rescan.", HTTPStatus.CONFLICT)
@@ -360,6 +433,31 @@ def _uncertain(row: dict) -> bool:
             or any(note not in optional for note in (row.get("identify_note") or "").split("; ")))
 
 
+def check_separate(library: Path, row: dict, rows: list[dict]) -> None:
+    """Counting a second copy does not resolve conflicting front and back images."""
+    if capture.pair_flagged(row):
+        return
+    originals = _originals(rows)
+    candidates = set(_candidates(row, originals))
+    # An intervening identity edit or a stale selection invalidates permission
+    # to link. It cannot erase a visible contradiction in the intended pair.
+    candidates.update(row.get(key) for key in ("rescan_target", "rescan_suggestion", "same_as") if row.get(key))
+    if not candidates:
+        return
+    groups = same_card(rows)
+    for cid in tuple(candidates):
+        candidates.update(member["card_id"] for member in groups.get(cid, ()))
+    for other in rows:
+        if other is row or other["card_id"] not in candidates:
+            continue
+        check = _compare_sources(library, other, row)
+        if check.get("print_conflict") or check.get("unaligned"):
+            issues = json.loads(row.get("capture_checks") or "[]")
+            issues.append({"code": "pair", "side": ""})
+            row["capture_checks"] = json.dumps(issues)
+            return
+
+
 def resolve(app, options: dict) -> dict:
     cid, decision = _safe_card_id(options.get("card_id")), options.get("decision")
     with app.lock:
@@ -372,6 +470,7 @@ def resolve(app, options: dict) -> dict:
             targets = [cid, _safe_card_id(options.get("target_id"))] if decision == "link" else [cid]
             app._check_selection(rows, targets, options)
         if decision == "separate":
+            check_separate(app.library, row, rows)
             row.update(second_look="", duplicate="", same_as="", rescan_target="", rescan_stamp="", rescan_code="",
                        rescan_reason="", rescan_suggestion="")
             detached = duplicates.mark_same_codes(rows)
@@ -380,7 +479,10 @@ def resolve(app, options: dict) -> dict:
             if row.get("same_as"):
                 row["duplicate"] = duplicates.COPY
             receipt = activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid)
-            return {"card_id": cid, "linked": False, "activity_id": receipt}
+            response = {"card_id": cid, "linked": False, "activity_id": receipt}
+            if capture.pair_flagged(row):
+                response["check_pair"] = True
+            return response
         if decision != "link":
             raise ApiError("Choose the same physical card or keep the scans separate.")
         target = _safe_card_id(options.get("target_id"))
@@ -463,7 +565,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
         if (miscut.held(row) or protection.held(row) or capture.pair_flagged(row)
-                or view.get("backing_sites") in ("pair", "alignment", "missing", "scale")):
+                or view.get(scan_backing.COLUMN) in scan_backing.HOLDS):
             continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),

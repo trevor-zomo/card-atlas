@@ -41,7 +41,22 @@ def test_adjacent_print_requires_two_backed_edges_and_a_paper_gap(scale, turn):
     assert not miscut.edge_band(printed(), None)
 
 
+def measured_pair(tmp_path, batch):
+    scans = tmp_path / "batch"
+    scans.mkdir()
+    for filename, color in (("card.png", (130, 40, 60)), ("card_b.png", (40, 80, 130))):
+        image = Image.new("RGB", (778, 1078), (198, 207, 215))
+        image.paste((245, 245, 238), (14, 14, 764, 1064))
+        image.paste(color, (54, 54, 724, 1024))
+        image.save(scans / filename, dpi=(300, 300))
+    capture.import_folder(scans, tmp_path, batch)
+    row, = app.read_catalogue(tmp_path)[1]
+    app_cards.measure_centering(tmp_path, [row])
+    return row
+
+
 def test_feed_review_preserves_art_and_does_not_block_identification(tmp_path, monkeypatch):
+    control = measured_pair(tmp_path, "clean")
     faces = [printed(), printed(stock=True), printed(), printed(stock=True, stripe=False)]
     # A missing first row is common to both pairs. Only one has adjacent ink on both sides.
     monkeypatch.setattr(capture, "CROP_WORKERS", 1)
@@ -59,9 +74,10 @@ def test_feed_review_preserves_art_and_does_not_block_identification(tmp_path, m
     with Image.open(tmp_path / rows[0]["front_file"]) as image:
         assert image.size == (750, 1050) and scans.feed_edge(image) == "top"
     service = app.CardApp(tmp_path)
-    waiting = service.waiting(rows)
-    assert rows[0] in waiting[app.STEP_READ]
-    assert waiting[app.STEP_GRADE] == rows[1:]
+    waiting = service.waiting([*rows, control])
+    assert all(row in waiting[app.STEP_READ] for row in rows)
+    # Both cut pairs can be identified. Only the complete, measured pair can be graded.
+    assert waiting[app.STEP_GRADE] == [control]
     with pytest.raises(ApiError, match="paused"):
         service.ai_grade_card(rows[0]["card_id"])
 
@@ -92,7 +108,10 @@ def test_review_and_clear_are_reversible_without_losing_manual_fields(tmp_path):
     (tmp_path / prices.GUIDE_FILE).write_text(
         "year,brand,card_number,player,price_ungraded,price_psa8,source,as_of\n"
         "1976,Topps,500,FRAN TARKENTON,17,230,example,2026-11-12\n")
-    row = sample()
+    # Start with an archived duplex capture whose estimate can be verified again after review.
+    row = measured_pair(tmp_path, "box")
+    row.update({k: v for k, v in sample().items() if k not in row or not row[k]})
+    assert prices.ai_grade(row) == 8 and prices.scan_grade(row) == 9
     capture.write_catalogue(tmp_path / "cards.csv", list(row), [row, sample(2)])
     service = app.CardApp(tmp_path)
     cid = row["card_id"]

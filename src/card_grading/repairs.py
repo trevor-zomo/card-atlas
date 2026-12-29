@@ -50,6 +50,8 @@ def _hold_reason(row, hold):
         return "Restore the original files or check the scanner receipt and image scale."
     if row.get(scan_backing.COLUMN) == "alignment":
         return "Check the order and orientation of the linked scans."
+    if row.get(scan_backing.COLUMN) == "print":
+        return scan_backing.PRINT_ADVICE
     return ""
 
 

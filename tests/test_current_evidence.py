@@ -19,6 +19,8 @@ from card_grading import (
     grading_plan,
     identity_drafts,
     identity_review,
+    measurement_review,
+    scan_backing,
     scanner_evidence,
     specimens,
 )
@@ -49,12 +51,13 @@ def saved(tmp_path, monkeypatch):
     lib = tmp_path / "library"
     capture.import_folder(source, lib, "Box")
     columns, (row,) = app.read_catalogue(lib)
-    assert app_cards.intact_sources(lib, row) and grader.batch_eligible(row)
+    assert app_cards.intact_sources(lib, row) and not grader.batch_eligible(row)
     # Simulate a completed assessment and a concentrated model result from a previous session.
     row.update(card_code="1976-TOPPS-303-HIMES", player="DICK HIMES", year="1976", brand="TOPPS",
                card_number="303", price_ungraded="4.00", price_psa9="200.00", triage="submit",
                corners_seen="4", back_corners_seen="4", condition_grade="9", centering_worst="54",
                scan_grade="9", feed_edge_ceilings="[]", ai_grade="9", ai_probs=grader.format_probs({9: 1.0}))
+    assert grader.batch_eligible(row)
     app.write_catalogue(lib, columns, [row])
     api = app.CardApp(lib, "", "")
     api.start = lambda name, work, **kw: work(app.Job(name, False))
@@ -205,6 +208,11 @@ def test_losing_another_linked_original_during_prediction_blocks_publication(sav
     source = api.library / "images" / "peer.jpg"
     shutil.copyfile(api.library / row["back_file"], source)
     peer["back_file"] = "images/peer.jpg"
+    # A combined assessment is current at dispatch. Only the loss of a
+    # participating image during the prediction should block publication.
+    keys = sorted(grader.measurement_key(api.library, r) for r in (row, peer))
+    row[scan_backing.MEASURE_MEDIA] = peer[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+    assert not evidence_checks.holds(api.library, [row, peer], grading=True)
     app.write_catalogue(api.library, columns, [row, peer])
 
     def predict(*args):
@@ -220,3 +228,32 @@ def test_losing_another_linked_original_during_prediction_blocks_publication(sav
     assert not source.exists()
     monkeypatch.setattr(grader, "grade_for_model", forbidden)
     check_hold(api)
+
+
+def test_two_archived_paths_for_one_face_block_saved_grade(saved):
+    api = saved
+    columns, (row,) = app.read_catalogue(api.library)
+    shutil.copyfile(api.library / row["front_file"], api.library / row["back_file"])
+    row["back_crop_sha256"] = scanner_evidence.digest(api.library / row["back_file"])
+    app.write_catalogue(api.library, columns, [row])
+    assert app_cards.intact_sources(api.library, row)
+    assert row["front_file"] != row["back_file"] and not grader.pair_digest(api.library, row)
+    with pytest.raises(app.ApiError):
+        api.ai_grade_card(row["card_id"])
+    view = api.state()["cards"][0]
+    assert not view["ai_grade"] and not view["grading_gain"], (view["ai_grade"], view["grading_gain"])
+
+
+def test_changed_archived_measurement_cannot_adopt_a_legacy_grade(saved, monkeypatch):
+    api = saved
+    row, = app.read_catalogue(api.library)[1]
+    cid = row["card_id"]
+    assert not row.get(grader.AI_EVIDENCE) and grader.current_estimate(row)
+    monkeypatch.setattr(measurement_review, "measure_centering", lambda root, rows, whole:
+                        rows[0].update(centering_worst="59"))
+    view = api.measure_card(cid)
+    assert view["measurement_run"]["saved"] == 1
+    current, = app.read_catalogue(api.library)[1]
+    assert current["ai_grade"] == "9" and current["centering_worst"] == "59"
+    assert not evidence_checks.problem(api.library, [current], cid, grading=True)
+    assert not view["ai_grade"] and not view["grading_gain"], (view["ai_grade"], view["grading_gain"])

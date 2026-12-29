@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from card_grading import activity, app, capture, finding_reviews, load_history, repairs
+from card_grading import activity, app, capture, finding_reviews, grader, load_history, repairs
 
 
 @pytest.fixture
@@ -37,7 +37,9 @@ def test_same_second_receipts_exclude_linked_scans_and_pending_matches(library):
     assert legacy["id"].startswith("legacy-") and legacy["card_ids"] == ["early", "other"]
     assert first["id"] == "first" and first["card_ids"] == ["one", "two"]
     assert (first["added"], first["identified"], first["aside"], first["value"]) == (2, 1, 1, "10.00")
-    assert first["waiting"] == {"measure": 2, "read": 1, "grade": 2}
+    # These two rows have no measurements. Both still belong in the load.
+    assert first["waiting"] == {"measure": 2, "read": 1, "grade": 0}
+    assert all(c["grade_review"]["ai_paused"] for c in state["cards"] if c["load_id"] == "first")
     assert second["id"] == "second" and second["card_ids"] == ["three", "four", "five"]
     assert (second["captured"], second["added"], second["identified"], second["linked"], second["matches"]) == (
         3, 1, 1, 1, 1)
@@ -115,8 +117,14 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     rows[2].update(corners_seen="invalid", back_corners_seen="", back_file="")
     rows[3].update(corners_seen="0", back_corners_seen="0", protection="manual")
     rows[4].update(card_code="", identify_note="Check the name", status="needs_review")
-    rows[20].update(duplicate="rescan", same_as="card-1", card_code="A1", value="400", corners_seen="0")
+    rows[20].update(duplicate="rescan", same_as="card-1", card_code="A1", value="400", corners_seen="0",
+                    back_corners_seen="1")
+    joint = "|".join(sorted(grader.measurement_key(tmp_path, row) for row in (rows[0], rows[20])))
+    rows[0]["measurement_media_sha256"] = rows[20]["measurement_media_sha256"] = joint
     rows[21].update(second_look="review", value="800", corners_seen="0")
+    # Model fifteen eligible pairs separately from the five with review flags.
+    for row in rows[5:20]:
+        row.update(centering_worst="52", scan_grade="8", measurement_media_sha256=grader.measurement_key(tmp_path, row))
     other = rows[0] | dict(card_id="other", load_id="separate")
     app.write_catalogue(tmp_path, [], [other, *reversed(rows)])
     activity.added(tmp_path, rows)
@@ -143,7 +151,7 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     assert report["errors"] == []
     loads = report["loads"]
     assert loads["counts"] == {
-        "captured": "22", "added": "20", "identified": "19", "priced": "1", "held": "2",
+        "captured": "22", "added": "20", "identified": "19", "priced": "1", "held": "4",
         "rescan": "1", "protected": "1", "artifacts": "1",
         "front-all": "16", "front-missing": "1", "front-unknown": "2",
         "back-all": "16", "back-missing": "2", "back-unknown": "1",

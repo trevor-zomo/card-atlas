@@ -7,6 +7,7 @@ import select
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -395,4 +396,173 @@ def test_unverified_adjustment_blocks_all_libraries_until_the_matching_recovery(
     with scanner_guard.session(recovery=record):
         assert scanner_guard.completed_trial(record)
         scanner_guard.trial_finished(record)
+    assert api.jobs_view()["feeder_revision"]
+
+
+@pytest.mark.parametrize("action", ["jobs", "stale request", pytest.param("other server", marks=pytest.mark.skipif(
+    sys.platform != "darwin", reason="Darwin can query the scanner's flock without taking a shared lease"))])
+def test_poll_does_not_cancel_an_accepted_worker(api, action, monkeypatch, tmp_path):
+    """Schedule the worker between a poll opening the receipt and reading its contents."""
+    with capture.scanner_session():
+        pass  # An existing receipt file, even before the first pass.
+    del api.start
+    pending, calls = [], []
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: pending.append(thread))
+    monkeypatch.setattr(capture, "find_scanner", lambda: calls.append("discovery"))
+    request = dict(batch="Box", loose_confirmed=True, request_id="fresh-load",
+                   feeder_revision=api.jobs_view()["feeder_revision"])
+    assert api.scan(request)["state"] == "running"
+    read = scanner_guard._read
+
+    def interleave(fd):
+        if pending:
+            pending.pop().run()
+        return read(fd)
+
+    monkeypatch.setattr(scanner_guard, "_read", interleave)
+    if action == "jobs":
+        snapshot = api.jobs_view()
+        assert snapshot["scan"]["state"] == "running" and not snapshot["feeder_revision"]
+    elif action == "stale request":
+        with pytest.raises(ApiError, match="job changed"):
+            api.scan(request | {"request_id": "other-pass"})
+    else:
+        observer = app.CardApp(tmp_path / "other", "", "")
+        try:
+            observer.library.mkdir()
+            observer.jobs_view()
+        finally:
+            observer.close()
+    if pending:
+        pending.pop().run()
+    assert api.jobs["scan"].state == "failed"
+    assert "The card scanner was not found" in api.jobs["scan"].message
+    assert calls == ["discovery"]
+    with pytest.raises(capture.CaptureError, match="already requested"):
+        api.scan(request)
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["stale", "concurrent"])
+@pytest.mark.parametrize("winner", [0, 1])
+def test_accepted_in_two_apps_only_one_launch(api, tmp_path, monkeypatch, overlap, winner):
+    del api.start
+    second = app.CardApp(tmp_path / "second", "", "")
+    second.library.mkdir()
+    first, other = (api, second) if winner == 0 else (second, api)
+    launches = []
+    discoveries = []
+    entered = threading.Event()
+    release = threading.Event()
+
+    def discovery():
+        discoveries.append("discovery")
+        return [{"device": SCAN["device"], "preferred": True}]
+
+    def simulated(library, *args, **kwargs):
+        kwargs["before_feed"]()
+        scanner_guard.claim_launch()
+        launches.append(library)
+        entered.set()
+        assert release.wait(4)
+        raise capture.CaptureError("simulated pass stopped")
+
+    monkeypatch.setattr(capture, "list_scanners", discovery)
+    monkeypatch.setattr(capture, "scan_into_library", simulated)
+    threads = []
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", lambda thread: threads.append(thread))
+            requests = []
+            for service in [api, second]:
+                request = SCAN | {"feeder_revision": service.jobs_view()["feeder_revision"]}
+                requests.append(request)
+                assert service.scan(request)["state"] == "running"
+            assert len(threads) == 2
+        worker = threads[winner]
+        late = threads[1 - winner]
+        worker.start()
+        try:
+            assert entered.wait(4)
+            assert scanner_guard.last_pass() == "busy"
+            assert all(x.jobs_view()["feeder_revision"] == "" for x in [first, other])
+            if overlap:
+                late.start()
+                late.join(4)
+                assert not late.is_alive() and "busy" in other.jobs["scan"].message
+        finally:
+            release.set()
+            worker.join(4)
+        if not overlap:
+            late.start()
+            late.join(4)
+            assert not late.is_alive() and "Another scanner job" in other.jobs["scan"].message
+        assert first.jobs["scan"].message == "simulated pass stopped"
+        assert launches == [first.library] and discoveries == ["discovery"]
+        for service, req in zip([api, second], requests, strict=True):
+            fresh = service.jobs_view()["feeder_revision"]
+            assert fresh and fresh != req["feeder_revision"]
+            with pytest.raises(capture.CaptureError, match="already requested"):
+                service.scan(req | {"feeder_revision": fresh})
+            with pytest.raises(ApiError, match="job changed"):
+                service.scan(req | {"request_id": "old-view"})
+            with pytest.raises(capture.CaptureError, match="already requested"):
+                service.scan(req | {"request_id": "old-view", "feeder_revision": fresh})
+        assert launches == [first.library] and discoveries == ["discovery"]
+    finally:
+        release.set()
+        second.close()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_duplicate_fd_remains_busy_before_during_and_after_owner(api, monkeypatch, fallback):
+    if fallback:
+        monkeypatch.setattr(scanner_guard, "sys", SimpleNamespace(platform="linux"), raising=False)
+    prior = api.jobs_view()["feeder_revision"]
+    assert prior and not scanner_guard.path().exists()
+    with scanner_guard.session() as fd:
+        scanner_guard.begin_pass("")
+        scanner_guard.claim_launch()
+        inherited = os.dup(fd)
+        assert scanner_guard.last_pass() == "busy"
+    try:
+        assert scanner_guard.last_pass() == "busy"
+        assert api.jobs_view()["feeder_revision"] == ""
+        monkeypatch.setenv(scanner_guard.FD_ENV, str(inherited))
+        with scanner_guard.session(inherit=True):
+            assert scanner_guard.last_pass() == "busy"
+            scanner_guard.claim_launch()
+            with pytest.raises(capture.CaptureError, match="already attempted"):
+                scanner_guard.claim_launch()
+        with pytest.raises(capture.CaptureError, match="busy"), scanner_guard.session():
+            pytest.fail("Parent lost exclusive lease")
+        assert not api.jobs_view()["feeder_revision"]
+    finally:
+        os.close(inherited)
+    assert scanner_guard.last_pass().startswith("CardAtlas ")
+    assert api.jobs_view()["feeder_revision"] not in ["", prior]
+    with pytest.raises(ApiError, match="job changed"):
+        api.scan(SCAN | {"feeder_revision": prior})
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="requires Darwin F_GETLK")
+def test_active_worker_entered_mid_poll_is_never_authorized(api, monkeypatch):
+    with scanner_guard.session():
+        pass
+    entered = []
+    original = scanner_guard._read
+
+    def before_read(fd):
+        monkeypatch.setattr(scanner_guard, "_read", original)
+        with scanner_guard.session() as inner:
+            scanner_guard.claim_launch()
+            entered.append(os.dup(inner))
+        return original(fd)
+
+    monkeypatch.setattr(scanner_guard, "_read", before_read)
+    try:
+        assert api.jobs_view()["feeder_revision"] == ""
+        assert len(entered) == 1 and scanner_guard.last_pass() == "busy"
+    finally:
+        for fd in entered:
+            os.close(fd)
     assert api.jobs_view()["feeder_revision"]

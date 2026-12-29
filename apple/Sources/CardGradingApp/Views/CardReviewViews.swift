@@ -16,6 +16,7 @@ struct CardReviewOverview: View {
     private var explanation: String {
         if card.isProtected { return card.ownGrade.isEmpty ? "Sleeve or holder" : "Your own grade" }
         if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
+        if card.aiGradingPaused { return "Review both images before relying on a grade." }
         return switch card.review.source {
         case .owner: "Used for the price comparison."
         case .ai: card.review.interval?.label ?? "Grade probabilities unavailable."
@@ -25,7 +26,7 @@ struct CardReviewOverview: View {
     }
 
     private var comparison: CardReviewSummary.Comparison? {
-        guard !card.automaticGradingPaused, card.gradeReview?.action != "verify" else { return nil }
+        guard !card.aiGradingPaused else { return nil }
         return card.review.comparison
     }
 
@@ -53,7 +54,7 @@ struct CardReviewOverview: View {
     }
 
     private var reference: String {
-        guard !card.isProtected else { return "" }
+        guard !card.aiGradingPaused else { return "" }
         let source = card.review.source
         return [
             source == .owner && !card.aiGrade.isEmpty ? "AI estimate \(card.aiGrade)" : nil,
@@ -159,8 +160,8 @@ struct ConditionOverview: View {
         return "\(card.cornersSeen)/4 front" + (card.cornerWear.isEmpty || !canSize ? "" : " · \(card.cornerWear) mm max")
     }
     private var reason: String {
-        if let review = card.gradeReview { return review.action == "verify" ? review.advice : review.limiter }
-        return card.conditionNote.isEmpty ? "Measure both scans to check the corners, edges and centering." : card.conditionNote
+        let note = card.scanLimitReason
+        return note.isEmpty ? "Measure both scans to check the corners, edges and centering." : note
     }
 
     private var ratios: String {
@@ -169,7 +170,7 @@ struct ConditionOverview: View {
     }
 
     var body: some View {
-        let confidence = card.gradeReview?.level ?? "unrated"
+        let confidence = card.aiGradingPaused ? "unrated" : card.gradeReview?.level ?? "unrated"
         SectionCard(padding: 16, spacing: 9) {
             HStack {
                 Text("Condition").font(.heading)
@@ -179,7 +180,7 @@ struct ConditionOverview: View {
             }
             Text(reason)
                 .font(.reading).fixedSize(horizontal: false, vertical: true)
-            if card.gradeReview?.conflict == true && card.review.source == .owner {
+            if !card.aiGradingPaused && card.gradeReview?.conflict == true && card.review.source == .owner {
                 Text("The AI estimate exceeds the scan limit.").font(.note).foregroundStyle(AppColors.warn)
             }
             VStack(spacing: 0) {
@@ -209,14 +210,14 @@ struct ConditionOverview: View {
         let canMeasure = !card.frontFile.isEmpty && store.connectionStatus.isOnline
         if let action = card.gradeAction(expanded: false) {
             GradeActionButton(action: action, isMeasuring: isMeasuring, perform: perform)
-        } else if canMeasure && !card.hasCutFlag && card.aiGrade.isEmpty &&
+        } else if canMeasure && card.canRequestAIGrade && !card.hasAIGrade &&
                     store.state.grader != nil && store.state.grader?.reachable != false {
             let grading = store.aiGradingCardIds.contains(card.cardId)
             Button { Task { await store.aiGradeCard(card.cardId) } } label: {
                 Text(grading ? "Grading…" : "Get AI grade").frame(maxWidth: .infinity)
             }
             .buttonStyle(.tonal).disabled(grading)
-        } else {
+        } else if !card.aiGradingPaused {
             Button(action: ownGrade) { Text("Set my grade").frame(maxWidth: .infinity) }
                 .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
         }
@@ -298,8 +299,10 @@ struct CompareCardsSheet: View {
                         SectionCard(padding: 14, spacing: 9) {
                             comparison("Card", card.cardId, other.cardId)
                             comparison("Your grade", card.ownGrade, other.ownGrade)
-                            comparison("AI estimate", card.aiGrade, other.aiGrade)
-                            comparison("Scan limit", card.scanGrade, other.scanGrade)
+                            comparison("AI estimate", card.aiGradingPaused ? "Paused" : card.aiGrade,
+                                       other.aiGradingPaused ? "Paused" : other.aiGrade)
+                            comparison("Scan limit", card.aiGradingPaused ? "" : card.scanGrade,
+                                       other.aiGradingPaused ? "" : other.scanGrade)
                             comparison("Left / right", card.centeringLeftRight, other.centeringLeftRight)
                             comparison("Top / bottom", card.centeringTopBottom, other.centeringTopBottom)
                             comparison("Wear (mm)", card.cornerWear, other.cornerWear)

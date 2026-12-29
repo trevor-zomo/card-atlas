@@ -46,7 +46,11 @@ def test_centered_header_rotates_without_moving_the_print_guides_or_lowering_the
     assert c._sides() == c._ends() == (left, right)
     assert c.left_right == c.top_bottom == "50/50"
     assert c.worst == pytest.approx(50)
-    assert severity.scan_ceiling({"front": look}, c, dpi, False) == ceiling
+    # A centered header does not establish a perfect grade on its own.
+    assert severity.scan_ceiling({"front": look}, c, dpi, False) == 9
+    reverse = scan("black" if style == "colour" else "colour", scale)
+    _, _, _, back = condition.measure_boundary(scans.rotated_card(reverse, turn), dpi, "back", False)
+    assert severity.scan_ceiling({"front": look, "back": back}, c, dpi, False) == ceiling
     inset = 10 * scale
     assert view["print_path"][0] == pytest.approx([inset + expected[0], inset + expected[2]], abs=.5)
     assert view["print_path"][2] == pytest.approx(
@@ -121,6 +125,10 @@ def test_design_inference_is_disclosed_until_a_real_border_is_visible(style):
     assert alone["centering_inferred"] == "left" and not alone.get("centering_cropped")
     review = app_cards.card_view({"card_id": "one", "front_file": "a.jpg", "dpi": "300"} | alone)["grade_review"]
     assert "inferred" in review["explanation"]["factors"][0]["detail"]
+    assert review["ai_paused"]
+    if alone.get("centering_conflict"):
+        assert review["ceiling"] is None and review["explanation"]["factors"][0]["limit"] is None
+        assert review["limiter"] == review["advice"]
     assert any("provisional" in text for text in review["warnings"])
     combined = app_cards.measure_images([first, (whole, None, False, 300)], 300)
     assert not combined.get("centering_inferred") and not combined.get("centering_cropped")

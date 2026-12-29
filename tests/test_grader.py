@@ -10,7 +10,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 cv2 = pytest.importorskip("cv2")
 
@@ -217,7 +217,8 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
             card = Image.new("RGB", (1800, 1260), (239, 231, 215))
             card.paste(color, (65, 70, 1700, 1190))
             card.paste((28, 31, 35), (110, 120, 1000 + 40 * i, 225))
-            card.save(scans / f"c{i}{suffix}.jpg", quality=92, dpi=(600, 600))
+            card = ImageOps.expand(card, 32, (198, 207, 215))
+            card.save(scans / f"c{i}{suffix}.jpg", quality=98, dpi=(600, 600))
     library = tmp_path / "library"
     capture.import_folder(scans, library, "box01")
     app.save_settings(library, {"auto": False, "notify": False})
@@ -243,6 +244,13 @@ def test_app_endpoints_settings_and_batch_ai_grade(tmp_path, serve_library):
         status, updated_settings = _call(base + "/api/settings", {"grader_url": gurl + "/"})
         assert status == 200
         assert updated_settings["grader_url"] == gurl
+
+        # Unassessed pages must be checked locally before either model route can send them.
+        assert _call(base + "/api/card/box01-0001/ai_grade", {})[0] == 409
+        assert not gstate.requests
+        for i in range(1, 4):
+            status, measured = _call(base + f"/api/card/box01-000{i}/measure", {})
+            assert status == 200 and not measured["grade_review"]["ai_paused"]
 
         # Give box01-0001 prices and single-card AI grade it
         status, _ = _call(
@@ -325,7 +333,9 @@ def test_offline_preparation_respects_exif_and_non_rgb_without_rewriting(tmp_pat
     exif[274] = 6
     image.save(front, exif=exif)
     original = front.read_bytes()
-    payload = grader.prepare_grade_images(front, tmp_path / "missing.jpg", release_views=release)
+    with pytest.raises(grader.ScanPreparationError, match="missing.jpg"):
+        grader.prepare_grade_images(front, tmp_path / "missing.jpg", release_views=release)
+    payload = grader.prepare_grade_images(front, release_views=release)
     assert "back_b64" not in payload
     assert ("corners_b64" in payload) is release
     with Image.open(io.BytesIO(base64.b64decode(payload["front_b64"]))) as view:

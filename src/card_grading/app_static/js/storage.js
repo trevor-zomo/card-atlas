@@ -168,17 +168,18 @@ function storageCard(body,actions,data,{cid}) {
     ...neighbors.map(c => physicalRow(c,(c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card") + " · " + c.card_id,
       () => storagePage("card",{cid:c.card_id},true))));
   if (copies) {
-    const lead = copies.leaders.length === 1 ? copies.leaders[0] : "";
+    const leaders = comparableLeaders(copies);
+    const lead = leaders.length === 1 ? leaders[0] : "";
     const n = copies.measured;
     body.append(h("h3", {}, "Compare physical copies"),
-      centerText(!copies.leaders.length ? "More measurements are needed before comparing limits." :
+      centerText(!leaders.length ? "More measurements are needed before comparing limits." :
         (lead ? "Highest measured limit · " + lead : "Tied for highest measured limit") + " · " + copies.limit +
         " across " + n + " measured copies. A scan limit is an upper bound."));
     const blocked = new Set(state.home.inbox.items.map(i => i.card_id));
     for (const c of cardsFor(copies.card_ids)) {
       const limit = c.grade_review?.ceiling;
-      const compare = blocked.has(c.card_id) || c.grade_review?.conflict ? "Needs review before comparing" :
-        limit == null ? "No measured limit" : [copies.leaders.includes(c.card_id) && (lead ? "Highest" : "Tied"),
+      const compare = blocked.has(c.card_id) || aiGradingPaused(c) || c.grade_review?.conflict ? "Needs review before comparing" :
+        limit == null ? "No measured limit" : [leaders.includes(c.card_id) && (lead ? "Highest" : "Tied"),
           c.grade_review.limiter || "Limit " + limit].filter(Boolean).join(" · ");
       const note = [c.card_id === cid && "This copy",c.card_id,compare].filter(Boolean).join(" · ");
       body.append(physicalRow(c,note,() => storagePage("card",{cid:c.card_id},true)));

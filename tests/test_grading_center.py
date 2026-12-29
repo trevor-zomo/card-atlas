@@ -13,6 +13,7 @@ from card_grading import (
     grading_center,
     grading_plan,
     prices,
+    scan_backing,
     specimens,
     storage,
 )
@@ -34,8 +35,10 @@ def api(tmp_path, monkeypatch):
                    price_psa8=str(150 - 25 * n), price_psa10="499.00")
         for side in ("front", "back"):
             rel = f"images/{cid}_{side}.jpg"
-            Image.new("RGB", (40, 50), (40 + n, 100, 50)).save(tmp_path / rel)
+            Image.new("RGB", (40, 50), (40 + n, 100 if side == "front" else 35, 50)).save(tmp_path / rel)
             row[side + "_file"] = rel
+        row[grader.AI_MEDIA] = grader.pair_digest(tmp_path, row)
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
         rows.append(row)
     rows[3].update(triage="submit")
     app.write_catalogue(tmp_path, [], rows)
@@ -58,7 +61,10 @@ def inspect(api, state, cid="a", checks=CLEAR):
 
 def change(api, cid, **fields):
     columns, rows = app.read_catalogue(api.library)
-    next(r for r in rows if r["card_id"] == cid).update(fields)
+    row = next(r for r in rows if r["card_id"] == cid)
+    row.update(fields)
+    if "ai_grade" in fields or "ai_probs" in fields:
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     app.write_catalogue(api.library, columns, rows)
 
 
@@ -287,6 +293,16 @@ def test_cent_inputs_only(api, money):
 def test_ties_limit_suggestions_and_rescans_are_never_independent_copies(api):
     change(api, "b", card_code="card-a", card_number="1", duplicate="copy", same_as="a")
     change(api, "c", card_code="card-a", card_number="1", duplicate="rescan", same_as="a")
+    # Until a combined measurement is approved, these independent scans
+    # cannot establish a tie or support a submission for the linked copy.
+    assert not item(act(api))["copies"]["leaders"]
+    columns, rows = app.read_catalogue(api.library)
+    group = [r for r in rows if r["card_id"] in ("a", "c")]
+    joint = "|".join(sorted(grader.measurement_key(api.library, r) for r in group))
+    for row in group:
+        row[scan_backing.MEASURE_MEDIA] = joint
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    app.write_catalogue(api.library, columns, rows)
     view = inspect(api, inspect(api, act(api)), "b")
     assert {i["card_id"] for i in view["items"]} == {"a", "b", "d"}
     draft = act(api, view, "costs", budget=5000, shipping=0, insurance=0)
@@ -346,7 +362,7 @@ def test_scan_loss_and_unreadable_media_cannot_make_an_inspection_ready(api, mis
         inspect(api, opened)
     saved = inspect(api, act(api))
     assert item(saved)["group"] == "rescan"
-    assert "unreadable" in item(saved)["reason"]
+    assert "original files" in item(saved)["reason"]
     # In-hand notes are useful even if the image is lost. New evidence needs a fresh check.
     assert item(saved)["inspection"]["note"] == "Checked in daylight"
     path.write_bytes(original)

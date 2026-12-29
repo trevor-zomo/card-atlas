@@ -216,7 +216,7 @@ function collectionOverview(host, kept, priced, totals) {
   const load = loads.find(load => load.card_ids.length), count = kept.length;
   const allIDs = load?.card_ids || [];
   const recent = cardsFor(allIDs);
-  const completed = kept.filter(c => c.ai_grade).length;
+  const completed = kept.filter(hasAIGrade).length;
   const latest = h("section", {className:"last-import"},
     h("div", {className:"home-section-head"}, h("h2", {}, "Latest import"),
       centerButton("All imports", () => openInbox("history"))),

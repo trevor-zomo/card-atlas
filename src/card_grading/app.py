@@ -58,6 +58,7 @@ from card_grading import (
     quick_review,
     repairs,
     rescan_center,
+    scan_backing,
     scans,
     sets,
     specimens,
@@ -390,7 +391,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         finest = finest_scans(rows)
         photos = photo_groups(rows)
         if holds is None:
-            holds = evidence_checks.holds(self.library, rows)
+            holds = evidence_checks.holds(self.library, rows, grading=True)
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
                            hold=holds.get(row["card_id"], "")) for row in rows]
         specimens.enrich(self.library, rows, cards, settings)
@@ -421,7 +422,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        holds = evidence_checks.holds(self.library, rows)
+        holds = evidence_checks.holds(self.library, rows, grading=True)
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds)
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
@@ -452,7 +453,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
-            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"], holds),
+            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"], holds,
+                                     photos=photo_groups(rows)),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),
             "stale_by_batch": dict(stale),
@@ -480,7 +482,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""
         with self.lock:
             jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
-            feeder_revision = self._feed_revision()
+            # Use this snapshot. A worker can finish before the response is assembled.
+            scan = jobs[SCAN_LANE]
+            feeder_revision = "" if scan and scan["state"] == "running" else self._feed_revision()
         return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}
 
     def waiting(self, rows: list[dict], *, holds=None) -> dict[str, list[dict]]:
@@ -497,6 +501,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
             if pricable:
                 pending[STEP_PRICE] = pricable
+        photos = photo_groups(rows)
         candidates = {
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
                            and not protection.held(row) and not capture.pair_flagged(row)
@@ -504,14 +509,16 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            and not is_stale(row) and not row.get("measurement_revision")
                            and row["card_id"] not in gave_up_measuring],
             STEP_READ: [row for row in rows if is_unread(row) and row["card_id"] not in held],
-            STEP_GRADE: [row for row in rows if not capture.pair_flagged(row) and grader.batch_eligible(row)
-                         and not (row.get("ai_grade") and row.get("ai_probs"))
+            STEP_GRADE: [row for row in rows if row["card_id"] not in photos and grader.batch_eligible(row)
+                         and not grader.completed(row)
                          and row["card_id"] not in gave_up_grading],
         }
         if holds is None:
             ids = {r["card_id"] for group in candidates.values() for r in group}
-            holds = evidence_checks.holds(self.library, rows, ids) if ids else {}
-        return pending | {k: [r for r in group if r["card_id"] not in holds] for k, group in candidates.items()}
+            holds = evidence_checks.holds(self.library, rows, ids, grading=True) if ids else {}
+        return pending | {k: [r for r in group if r["card_id"] not in holds
+                              or (k != STEP_GRADE and holds[r["card_id"]] == scan_backing.RECHECK)]
+                          for k, group in candidates.items()}
 
     def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None,
                     *, waiting: dict | None = None) -> dict:

@@ -196,11 +196,12 @@ def test_no_substitution_after_device_selection(api, monkeypatch, devices):
 def test_recorded_crease_excludes_a_physical_copy_but_keeps_file_import(api, monkeypatch, selection, pilot):
     # Address a specific inexpensive card using each rescan path. Nothing may reach scan_pages.
     monkeypatch.setattr(api, "grader_state", lambda: {"reachable": False})
-    api.library.mkdir(exist_ok=True)
+    (api.library / "images").mkdir(parents=True, exist_ok=True)
     for face, color in (("front", "green"), ("back", "tan")):
-        Image.new("RGB", (160, 225), color).save(api.library / (face + ".png"))
+        Image.new("RGB", (1500, 2100), color).save(api.library / "images" / (face + ".png"), dpi=(600, 600))
     row = dict(card_id="1", card_code="sample-1", player="SAMPLE", batch="Box", scanned_at="1", status="ok",
-               dpi="600", front_file="front.png", back_file="back.png", corners_seen="2", back_corners_seen="2",
+               dpi="600", front_file="images/front.png", back_file="images/back.png",
+               corners_seen="2", back_corners_seen="2",
                feed_edge_ceilings="[]", centering_worst="53", condition_grade="6", scan_grade="6", own_grade="7",
                price_ungraded="0.15")
     app.write_catalogue(api.library, [], [row])

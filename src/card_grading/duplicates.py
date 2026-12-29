@@ -196,6 +196,8 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
     what their fingerprint said. Return the IDs of scans separated from a confirmed group so
     callers can replace measurements that depended on a different physical card.
     """
+    from card_grading import match_evidence
+
     codes = {row["card_id"]: row.get("card_code") or "" for row in rows}
     originals = {row["card_id"]: row for row in rows if original(row)}
     detached = set()
@@ -207,7 +209,8 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
         if row.get(DUPLICATE_COLUMN) == RESCAN:
             # Correcting an identity must never silently transfer a rescan to another physical copy.
             target = row.get(SAME_AS_COLUMN)
-            if target not in originals or codes.get(target) != code:
+            if (target not in originals or codes.get(target) != code
+                    or match_evidence.player_conflict(originals[target], row)):
                 row.update(rescan_target=target or "", rescan_stamp=originals.get(target, {}).get("scanned_at") or "",
                            rescan_code=codes.get(target) or "")
                 hold(row, "The card identity changed. Check both scans before linking them again.")

@@ -9,9 +9,12 @@ from card_grading import app, app_cards, capture, centering, condition, confiden
 
 
 def measured(**changes):
-    return {"card_id": "one", "front_file": "f.png", "back_file": "b.png", "dpi": "600",
+    row = {"card_id": "one", "front_file": "f.png", "back_file": "b.png", "dpi": "600",
             "corners_seen": "4", "back_corners_seen": "4", "centering_worst": "56", "condition_grade": "8",
             "condition_note": "front top-left corner discoloured", "feed_edge_ceilings": "[]"} | changes
+    if row.get("ai_grade"):
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    return row
 
 
 def review(**changes):
@@ -209,7 +212,9 @@ def test_a_ten_takes_every_front_corner_from_a_fine_scan(tmp_path):
     last = measured(**drawn(tmp_path, "last.png", 2, (14, 0, 778, 1078)), dpi="600", note=capture.NOTE_CUT_OFF,
                     card_id="three", duplicate="rescan", same_as="one")
     row.update(app_cards.measured_row(tmp_path, first, (again, last)))
-    assert prices.scan_grade(row) == 10 and app_cards.closer_look(row, settings, 600) == ""
+    assert row["condition_grade"] == "10"  # Combined observations remain available.
+    assert prices.scan_grade(row) is None and app_cards.closer_look(row, settings, 600) == ""
+    assert not grader.batch_eligible(row)  # The actual pair here is still a cropped 300 dpi scan.
 
 
 @pytest.mark.parametrize("reverse", [False, True])

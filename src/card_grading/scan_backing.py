@@ -22,11 +22,32 @@ COLUMN = "backing_sites"
 EXTRA = "backing_review"
 CONFLICT = "backing_conflicts"
 ASSESSMENT = "backing_assessment_sha256"
-HOLDS = ("missing", "alignment", "pair", "scale")
+HOLDS = ("missing", "alignment", "print", "pair", "scale")
+ALIGNMENT_ADVICE = "The artwork does not align. Verify both faces and the physical copy before linking."
+PRINT_ADVICE = ("Printed details disagree. Check both faces, the card number and the scan order before linking. "
+                "Use separate copies if the cards differ.")
 SCALE_ADVICE = "Check the scan resolution, both DPI axes and the card size before measuring."
-OPTIONAL_READINGS = ("centering_inferred", "centering_cropped")
+PRINT_CONFLICT = "centering_conflict"
+FRAME_ADVICE = "The printed header and measured borders disagree. Check the orientation before grading."
+REVIEW_SIGNALS = {
+    PRINT_CONFLICT: FRAME_ADVICE,
+    "edge_review": "Check the flagged edges before grading.",
+    "corner_tip_review": "Check the flagged corner tips before grading.",
+}
+MEASURE_MEDIA = "measurement_media_sha256"
+MERGED_TIPS = "merged_corner_sites"
+OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS)
+RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
+RECHECK_ADVICE = "The current scans do not confirm the saved measurements. Check the findings and measure again."
 _READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", "centering_top_bottom",
              "centering_worst", "feed_edge_ceilings", *condition.CONDITION_COLUMNS)
+
+
+def review_advice(row: dict) -> str:
+    """Keep physical observations visible while a disputed result has no numeric projection."""
+    if row.get(RECHECK):
+        return RECHECK_ADVICE
+    return next((why for field, why in REVIEW_SIGNALS.items() if row.get(field)), "")
 
 
 @lru_cache(maxsize=8192)
@@ -212,7 +233,8 @@ def _supported(data: dict, marker: str) -> set[str]:
     # Rotate the aligned corner back to the incoming frame, never a guessed feed edge.
     result = set()
     ends = data.get("ends", {})
-    if not isinstance(ends, dict):
+    shadows = data.get("shadows", [])
+    if not isinstance(ends, dict) or not isinstance(shadows, list) or any(edge not in EDGES for edge in shadows):
         return set()
     for corner, pair in condition.CORNERS.items():
         axes = [EDGES[(AXES.index(edge) - AXES.index(marker)) % 4] for edge in pair]
@@ -223,7 +245,7 @@ def _supported(data: dict, marker: str) -> set[str]:
                 if not isinstance(readings, list) or len(readings) != 2:
                     break
                 retained = readings[int(neighbour in ("right", "trailing"))]
-            if ((edge == "leading" and data.get("cut")) or overhang.get(edge)
+            if (edge in shadows or (edge == "leading" and data.get("cut")) or overhang.get(edge)
                     or type(clearance) is not int or type(retained) is not int
                     or clearance * 25.4 < capture.EXTRACT_SURROUND_MM * data["dpi"]
                     or retained < condition.MIN_SURROUND_PIXELS):
@@ -231,6 +253,14 @@ def _supported(data: dict, marker: str) -> set[str]:
         else:
             result.add(corner)
     return result
+
+
+def pair_supported(row: dict) -> bool:
+    """Merged coverage cannot supply a missing corner in the actual pair requested by the model."""
+    if not row.get("front_backing") and not row.get("back_backing"):
+        return True
+    # A rotation only permutes the four corners. All four must be supported on each page.
+    return all(len(_supported(read(row, side), "top")) == len(condition.CORNERS) for side in ("front", "back"))
 
 
 def support(rows: list[dict] | None, images: list[tuple]) -> list[dict[str, set[str]]] | None:
@@ -284,6 +314,8 @@ def advice(row: dict) -> tuple[str, str] | None:
         return "verify", "Check both faces of the original and all linked captures before grading."
     if sites == "alignment":
         return "verify", "The artwork did not align. Check the front and back of each linked scan."
+    if sites == "print":
+        return "verify", PRINT_ADVICE
     if sites == "scale":
         return "inspect", SCALE_ADVICE
     problem = issue(row)

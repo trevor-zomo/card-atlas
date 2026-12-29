@@ -94,18 +94,36 @@ public extension Card {
                                      reason: gradeReview?.action == "verify" ? "Confirm that both images show this card." :
                                         "Use images of the loose card for automatic grading.")
         }
-        if let reviewSummary { return reviewSummary }
-        let owner = Int(ownGrade), model = Int(aiGrade), limit = Int(scanGrade)
+        let owner = Int(ownGrade)
+        if gradeReview?.action == "verify" {
+            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
+                                     recommendation: "Check both faces", reason: "Confirm that both images show this card.")
+        }
         if hasCutFlag {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
                                      recommendation: miscut == "review" ? "Check for a miscut" : "Marked as a miscut",
                                      reason: "Inspect both faces for a strip of a neighboring design.")
         }
+        if aiGradingPaused {
+            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
+                                     recommendation: "AI grading paused", reason: gradeReviewAdvice)
+        }
+        if let reviewSummary { return reviewSummary }
+        let model = Int(aiGrade), limit = Int(scanGrade)
         return CardReviewSummary(
             source: owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none,
             grade: owner ?? model ?? limit, interval: nil, recommendation: "Review before grading",
             reason: "Check the scans and available prices before deciding."
         )
+    }
+
+    var gradeReviewAdvice: String {
+        if let advice = gradeReview?.advice, !advice.isEmpty { return advice }
+        return "Review both images and check the saved measurements."
+    }
+
+    var scanLimitReason: String {
+        aiGradingPaused ? FeederReview.displayAdvice(gradeReviewAdvice) : gradeReview?.limiter ?? conditionNote
     }
 
     var borderShare: String? {
@@ -233,12 +251,13 @@ public struct ScanEvidence: Decodable, Sendable, Equatable {
     }
 
     /// The saved limit can predate these checks or combine several captures of the same card.
-    public func comparisonNote(savedLimit: Int?, needsMeasurement: Bool, savedCorners: Int? = nil) -> String? {
+    public func comparisonNote(savedLimit: Int?, needsMeasurement: Bool, savedCorners: Int? = nil,
+                               gradingPaused: Bool = false) -> String? {
         var notes: [String] = []
         if let savedCorners, cornersSeen != savedCorners {
             notes.append("This scan shows \(cornersSeen) of 4 \(side) corners. The saved result used \(savedCorners) of 4.")
         }
-        if ceiling != savedLimit {
+        if !gradingPaused && ceiling != savedLimit {
             notes.append(ceiling.map { "This capture supports up to \($0)." } ?? "This capture alone gives no limit.")
             notes.append(savedLimit.map { "The saved limit is \($0)." } ?? "There is no saved limit.")
         }

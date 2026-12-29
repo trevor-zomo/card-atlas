@@ -20,7 +20,8 @@ from card_grading import (
 
 
 def sample(**changes):
-    return dict(card_id="one", card_code="1976-TOPPS-303-HIMES", year="1976", brand="TOPPS",
+    return dict(card_id="one", folder_originals="yes", front_crop_sha256="a" * 64, back_crop_sha256="b" * 64,
+                card_code="1976-TOPPS-303-HIMES", year="1976", brand="TOPPS",
                 card_number="303", player="DICK HIMES", front_file="front.jpg", back_file="back.jpg",
                 corners_seen="4", back_corners_seen="4", centering_worst="51", condition_grade="9",
                 condition_note="back top-left corner worn back 0.11 mm", corner_wear="0.11", dpi="600",
@@ -51,7 +52,8 @@ def test_a_concentrated_estimate_cannot_fill_missing_tips(side, count):
     field = "corners_seen" if side == "front" else "back_corners_seen"
     row = sample(**{field: count})
     review = check_provisional(row)
-    assert review["prediction"] == review["ceiling"] == 9 and review["within_one"] == 1
+    assert review["ai_paused"] and review["prediction"] is review["within_one"] is None
+    assert review["ceiling"] == 9
     assert review["level"] == "low"
     if count in ("0", "1", "2", "3"):
         assert review[side + "_corners"] == int(count)
@@ -100,8 +102,8 @@ def test_a_saved_prediction_is_provisional_without_a_reliable_limit(fields):
 
 def test_a_lower_estimate_still_needs_coverage_before_recommending_grading():
     review = check_provisional(sample(condition_grade="10", condition_note="", corners_seen="3"))
-    assert review["level"] == "moderate" and review["prediction"] == 9 and review["ceiling"] == 10
-    assert "ceiling" in review["limiter"] and "unchecked" in review["explanation"]["factors"][1]["detail"]
+    assert review["level"] == "low" and review["prediction"] is review["ceiling"] is None
+    assert review["ai_paused"] and any("3 of 4 front corners" in warning for warning in review["warnings"])
     # A genuine lower-resolution scan can support a lower estimate with all tips measured.
     assert decision(app_cards.card_view(sample(dpi="300")))["group"] == "ready"
 
@@ -121,7 +123,7 @@ def test_saved_notes_that_contradict_counts_require_review_without_rewriting_eit
 def test_a_ceiling_alone_can_prompt_a_closer_look_without_promising_the_grade():
     row = sample(ai_grade="", ai_probs="", corners_seen="2")
     view = app_cards.card_view(row)
-    assert view["closer_look"] and "only a ceiling" in view["set_aside"]
+    assert view["closer_look"] and "worth grading" not in view["set_aside"] and not view["grading_gain"]
     assert view["review_summary"]["source"] == "scan" and decision(view)["group"] == "inspect"
     assert decision(view)["gain"] is None
 
@@ -180,7 +182,8 @@ def test_late_pair_warning_retracts_only_the_grading_opportunity():
     assert view["review_summary"]["comparison"] is None
     assert not any(view[k] for k in ("grading_gain", "long_gain", "ai_ev", "worth_grading", "long_shot"))
     assert "worth grading" not in view["set_aside"] and "Favorite player" in view["set_aside"]
-    assert view["scan_grade"] == view["ai_grade"] == "9" and view["price_psa9"] == "180"
+    assert view["scan_grade"] == view["ai_grade"] == "" and view["price_psa9"] == "180"
+    assert view["grade_review"]["ai_paused"]
 
 
 @pytest.mark.parametrize("side", ["front", "back"])
@@ -197,7 +200,7 @@ def test_saved_counts_cannot_substitute_for_an_explicitly_missing_image(side):
 def test_provisional_single_sided_model_input_does_not_establish_a_grading_opportunity():
     row = sample(back_file="", corners_seen="", back_corners_seen="", condition_grade="",
                  centering_worst="", condition_note="", feed_edge_ceilings="")
-    assert grader.batch_eligible(row)
+    assert not grader.batch_eligible(row)
     assert check_provisional(row)["ceiling"] is None
     assert not grader.batch_eligible(row | {"back_file": row["front_file"], "ai_grade": ""})
     for field in ({"capture_source": "photo"}, {"dpi": ""}):

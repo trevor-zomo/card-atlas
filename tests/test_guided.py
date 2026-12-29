@@ -14,11 +14,12 @@ SITE = "front top-left corner"
 def library(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
     rows = []
+    (tmp_path / "images").mkdir()
     for n in "123":
-        img = f"{n}.png"
-        Image.new("RGB", (160, 225), (40, int(n), 10)).save(tmp_path / img)
-        back = f"{n}_back.png"
-        Image.new("RGB", (160, 225), (20, 50, int(n))).save(tmp_path / back)
+        img = f"images/{n}.png"
+        back = f"images/{n}_back.png"
+        for name, color in ((img, (40, int(n), 10)), (back, (20, 50, int(n)))):
+            Image.new("RGB", (1500, 2100), color).save(tmp_path / name, dpi=(600, 600))
         # These guided-session controls replay the original files. New acquisitions require a copy decision.
         rows.append(dict(card_id=n, batch="a", front_file=img, back_file=back, scanned_at=n, status="ok",
                          front_input_sha256=hashlib.sha256((tmp_path / img).read_bytes()).hexdigest(),
@@ -182,7 +183,7 @@ def test_guided_pending_update_is_atomic(library, monkeypatch):
             act(api, shown, "accept")
     assert current(api) == shown
     assert (api.library / "cards.csv").read_bytes() == before
-    with (api.library / "2.png").open("ab") as file:
+    with (api.library / "images/2.png").open("ab") as file:
         file.write(b"changed")
     with pytest.raises(app.ApiError, match="changed since"):
         act(api, shown, "accept")

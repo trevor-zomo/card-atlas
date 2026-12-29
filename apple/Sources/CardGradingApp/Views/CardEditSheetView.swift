@@ -15,7 +15,7 @@ struct CardQuickGradeSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text(card.isProtected ? "Your grade is a personal record. Automatic grading stays paused." :
+                    Text(card.aiGradingPaused ? "Your grade is a personal record. Automatic grading stays paused." :
                          "Your grade takes priority in the value comparison. Clear it to use the estimate again.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)

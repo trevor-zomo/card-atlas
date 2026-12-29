@@ -188,7 +188,7 @@ struct OrganizerHomeView: View {
 
     private var opportunities: some View {
         let ids = Set(inbox.opportunities)
-        let gains = store.state.cards.lazy.filter { $0.worthGrading && ids.contains($0.id) }.count
+        let gains = store.state.cards.lazy.filter { !$0.aiGradingPaused && $0.worthGrading && ids.contains($0.id) }.count
         return SectionCard {
             HStack {
                 Text("Grading opportunities").font(.heading)

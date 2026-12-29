@@ -44,6 +44,7 @@ from card_grading.app_cards import (
     is_unread,
     load_places,
     measure_centering,
+    photo_groups,
     set_aside,
 )
 from card_grading.app_settings import (
@@ -355,6 +356,7 @@ class PipelineMixin:
                 return 0
             for row in rows:
                 if row["card_id"] in valid:
+                    grader.bind_legacy_estimate(row)
                     row.update(results[row["card_id"]])
             self._gave_up[STEP_MEASURE] |= {cid for cid in valid if not results[cid].get("corners_seen")}
             write_catalogue(self.library, columns, rows)
@@ -369,7 +371,7 @@ class PipelineMixin:
         """
         total, graded, in_a_row = len(todo), 0, 0
         # Rotating an image or swapping sides can replace a file without changing its name.
-        revisions = {row["card_id"]: grader.image_revision(self.library, row) for row in todo}
+        revisions = {row["card_id"]: grader.grade_revision(self.library, row) for row in todo}
         pending: dict[str, dict] = {}
         problems: list[str] = []
         group_revision, peers = None, {}
@@ -389,8 +391,9 @@ class PipelineMixin:
                 group_revision = latest
             key = row["card_id"]
             linked = [catalogue.get_card(self.library, cid) for cid in peers.get(key, ())]
-            return (all(linked) and not evidence_checks.holds(self.library, [row, *linked])
-                    and grader.image_revision(self.library, row) == revisions[key])
+            return (all(linked) and key not in photo_groups([row, *linked])
+                    and not evidence_checks.holds(self.library, [row, *linked], grading=True)
+                    and revisions[key][2] and grader.grade_revision(self.library, row) == revisions[key])
 
         def save() -> None:
             nonlocal graded
@@ -406,7 +409,7 @@ class PipelineMixin:
                     if not same_grader or not still_current(row):
                         problems.append(f"{key}: card, review status or grader changed, discarded stale grade")
                         continue
-                    grader.apply_grade_to_row(row, result)
+                    grader.apply_grade_to_row(row, result, media=revisions[key][2])
                     accepted += 1
                 if accepted:
                     write_catalogue(self.library, columns, rows)
@@ -430,10 +433,9 @@ class PipelineMixin:
                         job.at(STEP_GRADE, index, total)
                         continue
                     front = self.library / current["front_file"]
-                    back = self.library / current["back_file"] if current.get("back_file") else None
+                    back = self.library / current["back_file"]
                 try:
-                    result = grader.grade_for_model(
-                        front, back if back is not None and back.is_file() else None, state)
+                    result = grader.grade_for_model(front, back, state)
                     pending[key] = result
                     in_a_row = 0
                 except grader.ScanPreparationError as error:
@@ -529,7 +531,8 @@ class PipelineMixin:
     def _feed_mark(self) -> tuple[Job | None, bool, str]:
         # Snapshot before validation. A busy job might end or be replaced while a request is being checked.
         previous = self.jobs[SCAN_LANE]
-        return previous, previous is not None and previous.state == "running", scanner_guard.last_pass()
+        busy = previous is not None and previous.state == "running"
+        return previous, busy, "busy" if busy else scanner_guard.last_pass()
 
     def _start_feed(self, mark: tuple[Job | None, bool, str], name: str, work, kind: str,
                     options: dict) -> dict:
@@ -882,12 +885,14 @@ class PipelineMixin:
         settings = self.settings()
         _, rows = read_catalogue(self.library)
         places = load_places(rows)
-        holds = evidence_checks.holds(self.library, rows)
+        holds = evidence_checks.holds(self.library, rows, grading=True)
+        photos = photo_groups(rows)
         aside = [row for row in rows
                  if (new is None or row["card_id"] in new)
                  and (batch is None or row["batch"] == batch)
                  and row.get(KEPT_APART_COLUMN) != "yes"
-                 and set_aside(for_review(row, holds.get(row["card_id"], "")), settings)
+                 and set_aside(for_review(row | {"capture_source": "photo"} if row["card_id"] in photos else row,
+                                          holds.get(row["card_id"], "")), settings)
                  and duplicates.original(row)]   # a second scan is no further card
         if aside:
             cards = [f"card {places[row['card_id']][0]} of {places[row['card_id']][1]} "
@@ -1097,11 +1102,13 @@ class PipelineMixin:
             # An explicit selection requests a fresh grade. Skip file and network checks
             # for completed cards when only outstanding work was requested.
             candidates = [r for r in scoped if duplicates.original(r)
-                          and (redo or wanted_ids is not None or not (r.get("ai_grade") and r.get("ai_probs")))]
-            holds = evidence_checks.holds(self.library, rows, {r["card_id"] for r in candidates})
+                          and (redo or wanted_ids is not None or not grader.completed(r))]
+            holds = evidence_checks.holds(self.library, rows, {r["card_id"] for r in candidates}, grading=True)
             disputed = [r["card_id"] for r in candidates if r["card_id"] in holds]
-            todo = [r for r in candidates if r["card_id"] not in holds and grader.batch_eligible(r)
-                    and (self.library / r["front_file"]).is_file()]
+            photos = photo_groups(rows)
+            todo = [r for r in candidates if r["card_id"] not in holds and r["card_id"] not in photos
+                    and grader.batch_eligible(r) and (self.library / r["front_file"]).is_file()
+                    and (self.library / r["back_file"]).is_file()]
             if disputed:
                 job.say(f"Check the saved files and paired faces for {', '.join(disputed[:5])}.")
             if not todo:
@@ -1112,8 +1119,8 @@ class PipelineMixin:
                 if any(miscut.held(row) for row in scoped):
                     return "No cards are ready for AI grading. Standard grades are paused for possible miscuts."
                 if wanted_ids is not None:
-                    return "None of the selected cards can be graded. Choose an original card with a front scan."
-                return "No eligible cards with a front scan need an AI grade."
+                    return "None of the selected cards can be graded. Check both faces and their measurements."
+                return "No measured image pairs are ready for an AI grade."
             state = self.grader_state(refresh=True)
             if not state["reachable"]:
                 raise grader.GraderError(f"The AI grader does not answer ({state['detail']})")

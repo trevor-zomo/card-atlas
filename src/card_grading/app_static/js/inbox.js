@@ -249,6 +249,7 @@ function loadGroups(load,items) {
     held:{title:"Held for review", cards:added.filter(c => {
       const check = checks.get(c.card_id);
       return c.needs_look || c.miscut || c.grade_review?.action === "verify" || c.grade_review?.conflict ||
+        !c.protection && aiGradingPaused(c) ||
         check && (check.later || !["waiting","rescan"].includes(check.kind));
     })},
     rescan:{title:"Rescan needed", cards:loose.filter(c => !c.grading_status && !c.miscut && c.grade_review?.action === "rescan")},
@@ -351,7 +352,7 @@ function drawLoadCards(body,actions,load,items,filter) {
     const reason = card.duplicate === "rescan" ? "Linked to " + card.same_as : awaitingMatch(card) ? "Awaiting match" :
       filter === "rescan" ? captureAdvice(review.advice) : filter === "priced" ? money(card.worth) :
       check ? reviewName(check.kind) : card.protection ? "Protected" : card.miscut ? "Check the cut" :
-      review?.conflict ? "Conflicting estimates" : card.needs_look ? "Check the scan" : card.card_code;
+      review?.conflict ? "Conflicting estimates" : aiGradingPaused(card) ? "Review scans" : card.needs_look ? "Check the scan" : card.card_code;
     const row = h("div", {className:"load-card"},
       h("button", {type:"button",className:"load-card-title",id:"load-card-" + cid,onclick:open},
         h("span", {ariaLabel:"Position " + card.load_place}, String(card.load_place)),

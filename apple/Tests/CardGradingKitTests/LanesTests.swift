@@ -2487,6 +2487,94 @@ struct LanesTests {
         #expect(Activity.plain("Reading 40 cards ...") == "Reading 40 cards")
     }
 
+    @Test("A grade hold survives caching, suppresses stale estimates and leaves personal values and the feeder alone")
+    func gradeHold() throws {
+        func decoded(_ flag: String, action: String = "inspect") throws -> Card {
+            let json = #"""
+            {"card_id":"held","front_file":"front.jpg","back_file":"back.jpg","batch":"box",
+             "ai_grade":"10","ai_expected":"9.8","ai_prob_map":{"10":1},"scan_grade":"10",
+             "price_ungraded":"8.00","value":"11.00","grading_status":"returned",
+             "worth_grading":true,"grading_gain":"100","long_shot":true,"long_gain":"300",
+             "review_summary":{"source":"ai","grade":10,"recommendation":"Consider grading","reason":"Stale",
+               "interval":{"low":9,"high":10,"share":1},
+               "comparison":{"grade":10,"fee":2000,"above_limit":false,"gain":9000}},
+             "grade_review":{"action":"\#(action)","front_corners":4,"back_corners":2,"prediction":10,
+               "advice":"Check both back corners.","explanation":{"factors":false}\#(flag)}}
+            """#
+            let card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+            return try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        }
+        let ordinary = try decoded("")
+        #expect(ordinary.gradeReview?.aiPaused == nil && ordinary.hasAIGrade && ordinary.review.grade == 10)
+        #expect(ordinary.review.comparison?.gain == 9000)
+        let permitted = try decoded(#","ai_paused":false"#)
+        #expect(permitted.gradeReview?.aiPaused == false && permitted.canRequestAIGrade)
+        let verify = try decoded(#","ai_paused":false"#, action: "verify")
+        #expect(verify.aiGradingPaused && !verify.hasAIGrade && verify.review.grade == nil)
+        #expect(verify.gradeAction(expanded: false) == .verify)
+        for value in ["true", "null", "0", "1", #""false""#, "[]", "{}"] {
+            var card = try decoded(#","ai_paused":\#(value)"#)
+            #expect(card.gradeReview?.aiPaused == true && card.gradeReview?.backCorners == 2)
+            #expect(card.aiGradingPaused && !card.automaticGradingPaused)
+            #expect(!card.canRequestAIGrade && !card.canBatchAIGrade && !card.hasAIGrade)
+            #expect(card.aiGradeNumber == nil && card.aiExpectedGrade == nil && card.aiProbabilities.isEmpty)
+            #expect(card.review.source == .none && card.review.grade == nil && card.review.interval == nil)
+            #expect(card.review.comparison == nil && card.review.reason == "Check both back corners.")
+            #expect(CardLogic.primaryGrade(of: card) == nil && CardLogic.scanEstimateLabel(card) == nil)
+            let eligible = Card(cardId: "other", frontFile: "other.jpg", aiGrade: "7")
+            #expect(card.gradingGainAmount == nil && card.longGainAmount == nil)
+            for filter in [CardFilter.top, .notAIGraded, .aiGraded, .worth, .longshot] {
+                let matches = CardLogic.filterAndSort(cards: [card], search: "", batch: "", filter: filter,
+                                                      sort: .scan, activeSet: nil)
+                #expect(matches.isEmpty)
+            }
+            for sort in [CardSort.grade, .aiGrade] {
+                let sorted = CardLogic.filterAndSort(cards: [card, eligible], search: "", batch: "", filter: .all,
+                                                     sort: sort, activeSet: nil)
+                #expect(sorted.first?.cardId == "other")
+            }
+            card.ownGrade = "6"
+            #expect(card.review.source == .owner && card.review.grade == 6 && CardLogic.primaryGrade(of: card) == 6)
+            #expect(card.value == "11.00" && card.priceUngraded == "8.00" && card.gradingStatus == "returned")
+        }
+    }
+
+    @Test("Held copies are excluded from per-box AI work and a late response cannot lift a hold")
+    @MainActor func gradeHoldRequests() async throws {
+        try await withStore { store in
+            let json = #"""
+            {"cards":[{"card_id":"a","batch":"box","front_file":"f","grade_review":{"ai_paused":true}},
+                      {"card_id":"b","batch":"box","front_file":"f","grade_review":{"action":"verify"}},
+                      {"card_id":"c","batch":"box","front_file":"f","grade_review":{"ai_paused":"false"}},
+                      {"card_id":"d","batch":"box","front_file":"f","miscut":"marked"},
+                      {"card_id":"e","batch":"box","front_file":"f","protection":"detected"},
+                      {"card_id":"f","batch":"other","front_file":"f","grade_review":{"ai_paused":false}}]}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+            store.connectionStatus = .online
+            store.toolsBatch = "box"
+            let group = PhysicalCopies(cardIDs: ["a","f"], leaders: ["a","f"], measured: 2, limit: 10)
+            #expect(store.comparableLeaders(group).isEmpty)
+            #expect(store.waitingCount(step: "grade", batch: "box") == 0)
+            #expect(store.waitingCount(step: "grade") == 1)
+            #expect(store.waitingCount(step: "measure", batch: "box") == 4)
+            for id in ["a", "b", "c", "d", "e", "missing"] {
+                #expect(await store.aiGradeCard(id) == false)
+                #expect(LaneServer.requests(to: "/api/card/\(id)/ai_grade").isEmpty)
+            }
+            await store.startAIGrade(redo: false)
+            await store.startAIGrade(redo: true)
+            #expect(LaneServer.requests(to: "/api/ai_grade").isEmpty)
+            var delayed = LaneServer.delayNext("/api/card/f/ai_grade").makeAsyncIterator()
+            let request = Task { await store.aiGradeCard("f") }
+            let finish = try #require(await delayed.next())
+            store.state.cards[5].gradeReview = store.state.cards[0].gradeReview
+            finish(200, #"{"card_id":"f","front_file":"f","ai_grade":"10"}"#)
+            #expect(await request.value == false)
+            #expect(store.state.cards[5].aiGradingPaused && store.aiGradingCardIds.isEmpty)
+        }
+    }
+
     @Test("Cards are filtered and sorted by their AI grade")
     func aiGradeFiltersAndSort() {
         let cards = [

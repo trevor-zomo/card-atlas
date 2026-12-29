@@ -17,6 +17,7 @@ struct RescanPairView: View {
     @State private var region = ""
     @State private var turnedFaces = Set<String>()
     @State private var manuallyTurned = Set<String>()
+    @State private var printWarning: String?
 
     private var linked: Bool { scan.duplicate == "rescan" }
     private var side: String { back ? "back" : "front" }
@@ -37,7 +38,7 @@ struct RescanPairView: View {
     var body: some View {
         let choices = originals
         let original = choices.first(where: { $0.cardId == selection }) ?? choices.first
-        let eligible = original.map { item?.candidates.contains($0.cardId) == true } ?? false
+        let eligible = printWarning == nil && original.map { item?.candidates.contains($0.cardId) == true } == true
         VStack(alignment: .leading, spacing: 14) {
             if inSession {
                 Button("Back to session") { navigate(.session) }.buttonStyle(.tonal)
@@ -81,6 +82,7 @@ struct RescanPairView: View {
                 face(original, label: compareCopies ? original?.copyLabel ?? "Copy" : "Original")
                 face(scan, label: compareCopies ? scan.copyLabel : "New scan")
             }
+            if let printWarning { NoticeBanner(text: printWarning, tone: .warn) }
             if let errorMessage { NoticeBanner(text: errorMessage, tone: .alert) }
             if !linked && !compareCopies {
                 FlowLayout(spacing: 10) {
@@ -97,13 +99,16 @@ struct RescanPairView: View {
                     .font(.note).foregroundStyle(AppColors.muted)
             }
         }
-        .task(id: original?.cardId) {
+        .task(id: [scan.cardId, original?.cardId ?? "", scan.imageRevision ?? "", original?.imageRevision ?? ""]) {
             turnedFaces.removeAll()
             manuallyTurned.removeAll()
+            printWarning = nil
+            errorMessage = nil
             guard let original, let client = store.client, store.connectionStatus.isOnline else { return }
-            let turns = try? await client.comparisonHalfTurns(scan: scan.cardId, original: original.cardId)
-            guard let turns, !Task.isCancelled else { return }
-            turnedFaces.formUnion(turns.subtracting(manuallyTurned))
+            let comparison = try? await client.compareScans(scan: scan.cardId, original: original.cardId)
+            guard let comparison, !Task.isCancelled else { return }
+            printWarning = comparison.warning
+            turnedFaces.formUnion(comparison.halfTurn.subtracting(manuallyTurned))
         }
         .sheet(item: $enlarged) { card in
             ZoomableImageSheet(relativePath: path(card), title: "\(card.rescanTitle) · \(card.cardId)",
@@ -179,9 +184,12 @@ struct RescanPairView: View {
         do {
             let result = try await client.resolveRescan(scan, original: card)
             await store.refresh()
-            if fromSession { navigate(.session) }
+            if fromSession {
+                navigate(.session)
+                if result.checkPair == true { store.showToast(result.separateMessage) }
+            }
             else if let run = result.runID { navigate(.run(run)) }
-            else { navigate(.matches); store.showToast("Saved as a separate card.") }
+            else { navigate(.matches); store.showToast(result.separateMessage) }
         } catch { errorMessage = error.localizedDescription }
     }
 }

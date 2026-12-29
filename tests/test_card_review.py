@@ -14,7 +14,10 @@ def report(**changes):
     row = dict(card_id="card-1", card_code="EXAMPLE", front_file="f.jpg", back_file="b.jpg", dpi="600",
                corners_seen="4", back_corners_seen="4", centering_worst="56", condition_grade="8",
                feed_edge_ceilings="[]", price_ungraded="10.00", price_psa8="100.00", price_psa9="125.00")
-    return app_cards.card_view(row | changes)["review_summary"]
+    row.update(changes)
+    if row.get("ai_grade"):
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    return app_cards.card_view(row)["review_summary"]
 
 
 def test_each_card_view_reuses_one_outlook_and_refreshes_after_edits():

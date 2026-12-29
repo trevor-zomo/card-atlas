@@ -311,10 +311,10 @@ const amount = text => text === "" || text == null ? null : Number(text);
 const worth = card => amount(card.worth) || 0;
 const valued = card => [card.worth, card.value, card.price_ungraded].some(field => amount(field) !== null);
 const hasPrices = card => (card.ladder || []).some(rung => rung.price !== "");
-const gain = card => amount(card.grading_gain);
-const worthGrading = card => !!card.worth_grading;
-const gain10 = card => amount(card.long_gain);
-const longShot = card => !!card.long_shot;
+const gain = card => aiGradingPaused(card) ? null : amount(card.grading_gain);
+const worthGrading = card => !!card.worth_grading && !aiGradingPaused(card);
+const gain10 = card => aiGradingPaused(card) ? null : amount(card.long_gain);
+const longShot = card => !!card.long_shot && !aiGradingPaused(card);
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
 const needsAttention = card => needsLook(card) || undecided(card);
@@ -339,13 +339,17 @@ const WELL_KNOWN = "well-known player: check what this card sells for";
 const watched = card => (card.alert || "").split("; ").filter(reason => reason && (reason !== WELL_KNOWN || !card.price_product)).join("; ");
 
 // the graded price that says most about a card without an ungraded one: the grade it is judged by, else its long shot
-const gradedPrice = card => (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
+const gradedPrice = card => aiGradingPaused(card) ? null : (card.ladder || []).find(rung => rung.mark === "judged") || (card.ladder || []).find(rung => rung.mark === "long") || null;
 const triageLabel = val => ({ evaluate: "Evaluate", submit: "PSA queue", pass: "Pass" }[val] || "");
 // the cards to scan once more for a closer look: the server says which, and why (closer_look in app.py)
 const closerLook = card => !!card.closer_look;
 // what grading the card could earn: as it is judged when that is enough, else as its long shot
 const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
-const expectedNet = card => card.ai_ev && card.ai_ev.expected_net != null ? Number(card.ai_ev.expected_net) : gain(card);
+const expectedNet = card => aiGradingPaused(card) || card.ai_ev?.above_limit ? null :
+  card.ai_ev?.expected_net != null ? Number(card.ai_ev.expected_net) : amount(card.grading_gain);
+const hasAIGrade = card => !!card.ai_grade && !aiGradingPaused(card);
+const canBatchAIGrade = card => !!card?.front_file && !isRescan(card) && !aiGradingPaused(card);
+const primaryGrade = card => Number(card.own_grade || (!aiGradingPaused(card) && (card.ai_grade || card.scan_grade)) || 0);
 const loadOf = card => card.batch + "|" + (card.load_id || card.scanned_at || "");
 const scannedAt = card => (card.scanned_at || "").slice(0, 10) === new Date().toLocaleDateString("sv")
   ? "today " + (card.scanned_at || "").slice(11, 16)
@@ -375,9 +379,9 @@ const FILTER_TESTS = {
   kept: card => card.kept_apart === "yes",
   undecided,
   rescans: isRescan,
-  top: card => Number(card.own_grade || card.ai_grade || card.scan_grade || 0) >= 9,
-  aigraded: card => !!card.ai_grade,
-  unaigraded: card => !isRescan(card) && !card.protection && !card.ai_grade,
+  top: card => primaryGrade(card) >= 9,
+  aigraded: hasAIGrade,
+  unaigraded: card => !isRescan(card) && !aiGradingPaused(card) && !card.ai_grade,
   protected: card => !!card.protection,
   lowconfidence: card => card.grade_review?.level === "low",
   edgechanges: card => card.grade_review?.edge_status === "sensitive",

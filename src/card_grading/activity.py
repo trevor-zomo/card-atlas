@@ -28,7 +28,7 @@ SUMMARY = "a.seq, a.id, a.created, a.kind, a.title, a.card_id, a.player, a.quant
 REVIEWS = ("identity_reviews", "rescan_queue", "grading_checks")
 INTERNAL = {"fingerprint", "measurement_revision", "measured_sites", "feed_edge_ceilings", "rescan_step",
             "rescan_run", "rescan_sites", "rescan_stamp", "rescan_moved", "card_id", "image_revision", "capture_checks",
-            "load_id"}
+            "load_id", grader.AI_MEDIA, grader.AI_EVIDENCE, "measurement_media_sha256"}
 ORDER = ("player", "year", "brand", "card_number", "price_ungraded", "value", "own_grade", "scan_grade",
          "duplicate", "same_as", "triage", "note", "status", "identify_note", "price_note")
 LABELS = {"brand": "Maker", "card_number": "Number", "price_ungraded": "Ungraded price", "value": "My value",

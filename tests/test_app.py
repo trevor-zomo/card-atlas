@@ -37,19 +37,53 @@ def library(tmp_path, request):
     """A library with three scanned cards, and the folder their scans were imported from."""
     scans = tmp_path / "scans"
     scans.mkdir()
+    fixture = getattr(request, "param", "")
+    dpi = 600 if fixture == "fine" else 300
+    saving = dict(dpi=(dpi, dpi))
+    if fixture == "fine":
+        saving.update(quality=99, subsampling=0)
+
+    def page(color):
+        if fixture == "fine":
+            return ImageOps.expand(make_card(color, size=(1500, 2100), left=80, right=80), 28, (198, 207, 215))
+        if fixture in ("measured", "backed", "legacy_duplex"):
+            return ImageOps.expand(make_card(color), 30, (198, 207, 215))
+        return make_card(color)
+
     for number, color in enumerate([(180, 40, 40), (40, 90, 170), (60, 140, 70)], start=1):
-        make_card(color).save(scans / f"card{number}.jpg", dpi=(300, 300))
+        page(color).save(scans / f"card{number}.jpg", **saving)
         # Give each pair its own back. Reusing a single digital file now puts all three on hold.
-        make_card((90 + (number - 1) * 3,) * 3).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
+        page((90 + (number - 1) * 3,) * 3).save(scans / f"card{number}_b.jpg", **saving)
     library = tmp_path / "library"
-    if getattr(request, "param", "") == "legacy":
+    if fixture in ("legacy", "legacy_duplex"):
         # These tests replace working JPEGs directly to simulate an older, editable library.
         capture.import_cards(capture.pair_scans(list(scans.iterdir())), library, "box01")
     else:
         capture.import_folder(scans, library, "box01")
     # the tests say themselves when cards are to be read after a scan, and nothing is to pop up on the Mac
     app.save_settings(library, {"auto": False, "notify": False})
+    if fixture == "measured":
+        measure_for_grading(library)
     return library
+
+
+def measure_for_grading(library):
+    from card_grading import app_cards
+
+    columns, rows = app.read_catalogue(library)
+    app_cards.measure_centering(library, rows, rows)
+    assert all(grader.batch_eligible(row) for row in rows)
+    app.write_catalogue(library, columns, rows)
+
+
+def shared_fixture_readings(library, original, repeat):
+    """Model an approved combined measurement for pricing and CSV fixtures."""
+    from card_grading import app_cards, scan_backing
+
+    keys = sorted(grader.measurement_key(library, r) for r in (original, repeat))
+    assert all(keys) and keys[0] != keys[1]
+    original[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+    repeat.update({key: original.get(key, "") for key in app_cards.MEASURE_COLUMNS})
 
 
 # where the app of the tests has its card reader: nothing answers there (and see conftest.py)
@@ -404,9 +438,11 @@ def test_a_corrected_card_loses_the_prices_of_the_card_it_was_taken_for(server, 
     columns, rows = app.read_catalogue(library)
     rows[0].update(year="1981", brand="FLEER", card_number="140", player="FERNANDO VALENZUELA",
                    card_code="1981-FLEER-140-VALENZUELA", price_psa9="60.00", price_psa10="668.81",
-                   price_product="price guide: FERNANDO VALENZUELA #140", priced_at="2026-11-16")
+                   price_product="price guide: FERNANDO VALENZUELA #140", priced_at="2026-11-16",
+                   own_grade="9")
+    rows[1]["own_grade"] = "9"
     app.write_catalogue(library, columns, rows)
-    # the page is told what grading the card is judged by: a 9 at most, whatever a 10 sells for
+    # An explicit grade on each card isolates price correction from scan coverage.
     card = call(server + "/api/state")[1]["cards"][0]
     assert (card["judged_grade"], card["judged_price"], card["centring_grade"]) == ("9", "60.00", "")
 
@@ -703,18 +739,24 @@ def test_reading_that_goes_wrong_leaves_the_cards_unread_and_the_rest_is_done(se
     assert wait_for_job(server)["problem"] == ""
 
 
-def test_grade_review_uses_current_images_and_keeps_the_owners_grade(server, library):
+@pytest.mark.parametrize(("library", "supported"), [("measured", True), ("legacy", False)], indirect=["library"])
+def test_grade_review_uses_current_images_and_keeps_the_owners_grade(server, library, supported):
     columns, rows = app.read_catalogue(library)
     rows[0].update(own_grade="7", ai_grade="8", ai_probs=grader.format_probs({8: 1}), ai_model="test")
     app.write_catalogue(library, columns, rows)
     route = server + "/api/card/box01-0001"
     first = call(route + "/measure", {})[1]
-    assert first["grade_review"]["prediction"] == 8 and first["grade_review"]["edge_status"] == "clear"
-    assert first["grade_review"]["back_corners"] == 0
+    review = first["grade_review"]
+    assert review["prediction"] == (8 if supported else None) and review["edge_status"] == "clear"
+    assert review["back_corners"] == (4 if supported else 0) and review["ai_paused"] == (not supported)
+    assert app.read_catalogue(library)[1][0]["ai_grade"] == "8" and first["own_grade"] == "7"
     assert call(server + "/api/state")[1]["cards"][0]["grade_review"] == first["grade_review"]
     assert "feed_edge_ceilings" not in first
-    assert call(route, {"note": capture.NOTE_CUT_OFF})[1]["grade_review"]["edge_status"] == "stable"
-    assert call(route, {"note": ""})[1]["grade_review"]["edge_status"] == "clear"
+    cut = call(route, {"note": capture.NOTE_CUT_OFF})[1]["grade_review"]
+    assert cut["edge_status"] == ("clear" if supported else "stable")
+    assert cut["ai_paused"] and cut["prediction"] is None
+    restored = call(route, {"note": ""})[1]["grade_review"]
+    assert restored["edge_status"] == "clear" and restored["prediction"] == (8 if supported else None)
     turned = call(route + "/rotate", {"side": "front", "degrees": 180})[1]
     assert turned["grade_review"]["prediction"] is None and turned["ai_grade"] == ""
     assert turned["own_grade"] == "7"
@@ -1638,6 +1680,7 @@ def test_grading_desk_keeps_each_measurement_with_its_face(js_runtime, server, t
     assert desk["empty"] == ["No scan available", 0, True, 0, "card"]
 
 
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_card_review_distinguishes_grade_sources_and_ignores_a_late_scan(js_runtime, server, tmp_path):
     report = _load_page(js_runtime, server, tmp_path, "--review")
     assert not report["errors"]
@@ -2157,9 +2200,13 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
     front, back = (library / rows[0][key] for key in ("front_file", "back_file"))
-    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
+    def page(color):
+        card = make_card(color, size=(1500, 2100), left=60, right=100)
+        return ImageOps.expand(card, 28, fill=(198, 207, 215))
+
+    scan = page((180, 40, 40))
     scan.save(front, dpi=(600, 600), quality=95)
-    scan.transpose(Image.Transpose.ROTATE_270).save(back, quality=95)
+    page((60, 90, 170)).transpose(Image.Transpose.ROTATE_270).save(back, quality=95)
     rows[0].update(dpi="", note="", sides=capture.SIDES_CHECKED, status=capture.STATUS_OK)
     app.write_catalogue(library, columns, rows)
     files = [library / "cards.csv", front, back]
@@ -2205,6 +2252,7 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert call(server + "/image/" + rows[0]["back_file"] + "?sha256=" + old_back)[0] == 409
     status, same = call(url + "?side=front&defects=1")
     assert status == 200 and same["defects"]["duplex"] == {"status": "pair_warning"}
+    assert same["defects"]["ceiling"] is None
     assert "lines" not in same["defects"]
     assert "texture" not in same["defects"]
     assert "severity" not in same["defects"]
@@ -2213,6 +2261,7 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
 
     rows[0].update(dpi="300", note=capture.NOTE_CUT_OFF)
     app.write_catalogue(library, columns, rows)
+    scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
     scan.crop((14, 0, scan.width, scan.height)).save(front, dpi=(300, 300), quality=95)
     status, view = call(url + "?side=front")
     assert status == 200 and view["cut_edge"] == "left" and view["dpi"] == 300
@@ -2405,8 +2454,17 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
     status, unmeasured = call(server + "/api/card/box01-0003/inspect")
     assert status == 200 and unmeasured == {"measured": False, "width": 750, "height": 1050}
 
-    # Submission CSV: exports only non-rescan cards with triage == "submit"
+    # The geometry inputs above had no scanner backing. Give this distinct CSV case a complete pair.
+    from card_grading import app_cards
+
     columns, rows = app.read_catalogue(library)
+    for side, color in (("front", (175, 60, 85)), ("back", (60, 165, 95))):
+        page = ImageOps.expand(make_card(color, left=40, right=40), 14, (198, 207, 215))
+        for r in rows[:2]:
+            page.save(library / r[side + "_file"], dpi=(300, 300), quality=99, subsampling=0)
+    app_cards.measure_centering(library, [rows[0]])
+    assert grader.batch_eligible(rows[0])
+    # Submission CSV: exports only non-rescan cards with triage == "submit"
     rows[0].update(
         year="1975", brand="TOPPS MINI", card_number="228", player="GEORGE BRETT",
         card_code="1975-TOPPSMINI-228-BRETT",
@@ -2419,6 +2477,7 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
         duplicate="rescan", same_as="box01-0001", triage="submit",
     )
     rows[2].update(year="1981", brand="FLEER", card_number="650", player="REGGIE JACKSON", triage="evaluate")
+    shared_fixture_readings(library, rows[0], rows[1])
     app.write_catalogue(library, columns, rows)
 
     import csv as csv_mod
@@ -2495,13 +2554,20 @@ def test_legacy_assess_protects_measurements_when_evidence_disappears(server, li
         assert "corners_seen" in app.read_catalogue(library)[0]
     # The single-card endpoint and the automatic pipeline cannot bypass this rule.
     one = call(server + "/api/card/box01-0001/measure", {})[1]
-    assert one["scan_grade"] == "9" and one["measurement_run"]["protected"] == 1
+    assert app.read_catalogue(library)[1][0]["scan_grade"] == "9"
+    assert not one["scan_grade"] and one["measurement_run"]["protected"] == 1
+    assert one["grade_review"]["ai_paused"] and not one["grading_gain"]
     assert call(server + "/api/state")[1]["queue"]["waiting"]["measure"] == 0
 
 
+@pytest.mark.parametrize("library", ["fine"], indirect=True)
 def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(server, library):
     """Three calculators answered "is it worth grading" and disagreed: prices.py is the one, and the server sends it."""
+    from card_grading import app_cards
+
     columns, rows = app.read_catalogue(library)
+    app_cards.measure_centering(library, rows[:2])
+    assert all(grader.batch_eligible(row) for row in rows[:2])
     # a card of 1981, centred well and with sharp corners as far as its scan showed
     rows[0].update(year="1981", brand="FLEER", card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN",
                    centering_worst="55", condition_grade="10", corners_seen="4", price_ungraded="12.00",
@@ -2509,8 +2575,13 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     # a card of before 1980 that the guide only has a grade 9 price for, and one that was read without a code
     rows[1].update(year="1975", brand="TOPPS MINI", card_number="590", player="CESAR CEDENO",
                    card_code="1975-TOPPSMINI-590-CEDENO", price_ungraded="2.38", price_psa9="1495.00", value="4")
-    rows[2].update(identify_note="no year could be read", player="SOMEONE", duplicate="rescan", same_as="box01-0001",
+    rows[2].update(identify_note="no year could be read", player="NOLAN RYAN", duplicate="rescan", same_as="box01-0001",
                    triage="submit", price_ungraded="12.00")
+    app.write_catalogue(library, columns, rows)
+    unmeasured = call(server + "/api/state")[1]["cards"]
+    assert unmeasured[0]["grade_review"]["ai_paused"] and not unmeasured[0]["grading_gain"]
+    assert unmeasured[2]["corners_seen"] == ""
+    shared_fixture_readings(library, rows[0], rows[2])
     app.write_catalogue(library, columns, rows)
     state = call(server + "/api/state")[1]
     ryan, cedeno, unsure = state["cards"]
@@ -2535,7 +2606,7 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     rows[1]["value"] = "0"   # given by its owner, whatever the guide says
     app.write_catalogue(library, columns, rows)
     assert call(server + "/api/state")[1]["cards"][1]["worth"] == ""
-    assert (unsure["unread"], unsure["needs_look"], unsure["corners_seen"]) == (False, True, "")
+    assert (unsure["unread"], unsure["needs_look"], unsure["corners_seen"]) == (False, True, "4")
     assert call(server + "/api/card/box01-0003", {"note": "x"})[1]["needs_look"]      # a changed card is sent whole
 
     # the totals leave a rescan out, and the cards to send in are added up at the library's fee
@@ -2552,6 +2623,7 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     # what was measured on its scans rules grades out: the card is judged by the highest that is left
     columns, rows = app.read_catalogue(library)
     rows[0].update(condition_grade="8", condition_note="front top-left corner worn back 0.15 mm")
+    shared_fixture_readings(library, rows[0], rows[2])
     app.write_catalogue(library, columns, rows)
     ryan = call(server + "/api/state")[1]["cards"][0]
     assert (ryan["scan_grade"], ryan["judged_grade"], ryan["grading_gain"]) == ("8", "8", "-32.00")
@@ -2568,13 +2640,16 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     assert "judged_price) - " not in html and "long_price) - " not in html
 
 
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(server, library, tmp_path):
     """One list in place of the second-look box, the 600 dpi choice, the rescan mark and its queue."""
     settings = app.DEFAULT_SETTINGS
     card = {"card_id": "a", "year": "1981", "price_ungraded": "12.00", "price_psa9": "120.00", "dpi": "600",
             "centering_worst": "55", "condition_grade": "9", "corners_seen": "2"}
     assert app.closer_look(card, settings, 600) == "2 of 4 front corners seen"
-    assert app.closer_look(card | {"corners_seen": "0", "condition_grade": ""}, settings, 300) == (
+    unseen = card | {"corners_seen": "0", "condition_grade": ""}
+    assert not app.closer_look(unseen, settings, 300)
+    assert app.closer_look(unseen | {"own_grade": "9"}, settings, 300) == (
         "no corner of the front seen; scanned at 300 dpi only")
     assert app.closer_look(card | {"corners_seen": ""}, settings, 600) == "not measured yet"
     assert app.closer_look(card | {"corners_seen": "4"}, settings, 300) == "scanned at 300 dpi only"
@@ -2586,12 +2661,12 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert app.closer_look(card | {"price_psa9": "40.00"}, settings, 600) == ""
     assert app.closer_look(card | {"duplicate": "rescan", "same_as": "b"}, settings, 600) == ""
     # a long shot counts: a card of before 1980 that only pays as a 9
-    older = {"card_id": "c", "year": "1975", "price_ungraded": "2.00", "price_psa9": "150.00", "corners_seen": "2"}
+    older = card | {"card_id": "c", "year": "1975", "price_ungraded": "2.00", "price_psa9": "150.00"}
     assert app.closer_look(older, settings, 600) == "2 of 4 front corners seen"
 
     columns, rows = app.read_catalogue(library)
     common = dict(year="1981", brand="FLEER", price_ungraded="12.00", price_psa9="120.00", centering_worst="55",
-                  condition_grade="9")
+                  condition_grade="9", back_corners_seen="4", feed_edge_ceilings="[]")
     rows[0].update(common, card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN", corners_seen="2",
                    price_psa9="320.00")
     rows[1].update(common, card_number="200", player="TOM SEAVER", card_code="1981-FLEER-200-SEAVER", corners_seen="4")
@@ -2601,15 +2676,23 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     cards = call(server + "/api/state")[1]["cards"]
     assert [card["closer_look"] for card in cards] == [
         "2 of 4 front corners seen; scanned at 300 dpi only", "scanned at 300 dpi only", ""]
-    assert [card["grading_gain"] for card in cards] == ["283.00", "83.00", "-7.00"]
+    assert [card["grading_gain"] for card in cards] == ["", "83.00", "-7.00"]
+    assert cards[0]["grade_review"]["ai_paused"] and not cards[0]["worth_grading"]
 
     # Seaver went through once more at 600 dpi, as a second look that was joined to him: his list entry is gone
+    folder = tmp_path / "fine-pass"
+    folder.mkdir()
+    for filename, shade in (("card.jpg", (40, 90, 170)), ("card_b.jpg", (93, 93, 93))):
+        face = make_card(shade, size=(1500, 2100), left=60, right=100)
+        ImageOps.expand(face, 28, (198, 207, 215)).save(folder / filename, dpi=(600, 600), quality=99, subsampling=0)
+    capture.import_folder(folder, library, "box01")
     columns, rows = app.read_catalogue(library)
-    rows.append(rows[1] | {"card_id": "box01-0004", "position": "4", "dpi": "600", "duplicate": "rescan",
-                           "same_as": "box01-0002", "scanned_at": "2026-11-20T23:00:00"})
+    rows[-1].update(duplicate="rescan", same_as="box01-0002", scanned_at="2026-11-20T23:00:00")
+    shared_fixture_readings(library, rows[1], rows[-1])
     app.write_catalogue(library, columns, rows)
     cards = call(server + "/api/state")[1]["cards"]
     assert [card["closer_look"] for card in cards] == ["2 of 4 front corners seen; scanned at 300 dpi only", "", "", ""]
+    assert not cards[1]["grade_review"]["ai_paused"] and cards[1]["grading_gain"] == "83.00"
     # a card that is changed is sent with what the list says of it
     assert call(server + "/api/card/box01-0001", {"note": "pulled"})[1]["closer_look"].startswith("2 of 4")
 
@@ -2832,6 +2915,7 @@ def _scan_lane_done(server):
     raise AssertionError("the scan did not finish")
 
 
+@pytest.mark.parametrize("library", ["backed"], indirect=True)
 def test_the_next_stack_is_scanned_while_the_cards_of_the_last_are_read(server, library, tmp_path, monkeypatch):
     reading, go_on = threading.Event(), threading.Event()
 
@@ -2861,7 +2945,11 @@ def test_the_next_stack_is_scanned_while_the_cards_of_the_last_are_read(server, 
         assert _scan_lane_done(server)["message"].startswith("1 card added to box02")
         assert call(server + "/api/card/box01-0001", {"note": "mine"})[0] == 200
         queue = call(server + "/api/state")[1]["queue"]
-        assert queue["waiting"] == {"measure": 1, "read": 5, "grade": 5} and queue["cards"] == 5
+        # Both new stacks have only a front. They wait for the reader but must
+        # never enter the model lane alongside the three measured duplex pairs.
+        assert queue["waiting"] == {"measure": 1, "read": 5, "grade": 3} and queue["cards"] == 5
+        assert [r["card_id"] for r in app.read_catalogue(library)[1] if grader.batch_eligible(r)] == [
+            "box01-0001", "box01-0002", "box01-0003"]
         # ... while a tool has to wait for the lane that the cards are read in, and there is no scan to stop
         status, refused = call(server + "/api/prices", {})
         assert status == 409 and refused["error"] == "'Label and score' is still running"
@@ -2877,6 +2965,8 @@ def test_the_next_stack_is_scanned_while_the_cards_of_the_last_are_read(server, 
     assert rows[0]["note"] == "mine"
     queue = call(server + "/api/state")[1]["queue"]
     assert (queue["waiting"]["measure"], queue["waiting"]["read"]) == (0, 0)
+    assert queue["waiting"]["grade"] == 3
+    assert not any(grader.batch_eligible(r) for r in rows[3:])
     # (the AI grader of the tests does not answer: its cards wait for it, and that is said)
     assert queue["state"] == "waiting" and queue["blocked"] == [
         {"step": "grade", "reason": "the AI grader does not answer"}]
@@ -2918,6 +3008,7 @@ def test_the_job_behind_the_scenes_can_be_stopped_and_a_stack_still_goes_through
     assert call(server + "/api/state")[1]["queue"]["waiting"]["read"] == 0
 
 
+@pytest.mark.parametrize("library", ["backed"], indirect=True)
 def test_cards_that_wait_for_the_reader_are_read_by_themselves_once_it_answers(library, monkeypatch, serve_library):
     monkeypatch.setattr(app, "PIPELINE_START_SECONDS", 0.05)
     monkeypatch.setattr(app, "PIPELINE_RETRY_SECONDS", 0.05)
@@ -2993,7 +3084,7 @@ def test_empty_and_held_batches_skip_the_grader_health_check(server, library, mo
     assert calls == []
 
 
-@pytest.mark.parametrize("library", ["legacy"], indirect=True)
+@pytest.mark.parametrize("library", ["legacy_duplex"], indirect=True)
 def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
     sent = []
 
@@ -3038,14 +3129,23 @@ def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library
     sent.clear()
     assert call(server + "/api/ai_grade", {"card_ids": ["box01-0003"]})[0] == 200
     job = wait_for_job(server, "work")
-    assert job["state"] == "done" and job["message"].startswith("None of the selected cards can be graded")
+    assert job["state"] == "done" and job["message"].startswith("Check the saved images")
     assert sent == []
 
 
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(server, library, tmp_path,
                                                                              monkeypatch):
     """The AI grader takes about a second a card: a stack must not wait for a thousand cards to be graded."""
     grading, go_on, sent, read = threading.Event(), threading.Event(), [], []
+
+    def duplex_stack(name, color, back):
+        folder = tmp_path / name
+        folder.mkdir()
+        for filename, shade in (("card.jpg", color), ("card_b.jpg", back)):
+            image = ImageOps.expand(make_card(shade), 30, (198, 207, 215))
+            image.save(folder / filename, dpi=(300, 300))
+        return {"batch": "box02", "folder": str(folder)}
 
     def grade(front, back=None, url="", timeout=0.0):
         sent.append(front.name)
@@ -3067,10 +3167,12 @@ def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(se
     columns, rows = app.read_catalogue(library)
     app.write_catalogue(library, columns, [row | {"scanned_at": "2026-01-01T09:00:00"} for row in rows])
     try:
-        assert call(server + "/api/import", _stack(tmp_path, "first"))[0] == 200
+        first = duplex_stack("first", (30, 90, 170), (90, 90, 110))
+        assert call(server + "/api/import", first)[0] == 200
         assert grading.wait(5)                     # read and priced: the grader is at the first of four cards
         assert read[0] == "box02-0001"             # the stack that just went through was read first
-        assert call(server + "/api/import", _stack(tmp_path, "second", (150, 60, 30)))[0] == 200
+        second = duplex_stack("second", (150, 60, 30), (74, 85, 120))
+        assert call(server + "/api/import", second)[0] == 200
         assert _scan_lane_done(server)["state"] == "done"
     finally:
         go_on.set()
@@ -3220,6 +3322,7 @@ def test_receipt_survives_history_write_failure(server, library, monkeypatch):
     assert len(answer["card_ids"]) == 1
 
 
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
     state = app.CardApp(library)
     key = "box01-0002"
@@ -3240,6 +3343,7 @@ def test_swap_while_grading_drops_the_old_grade(library, monkeypatch):
 @pytest.mark.parametrize("change", [
     "rotate_front", "replace_back", "delete", "switch_grader", "miscut", "rescan", "protected",
 ])
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_background_grader_discards_late_changes(library, monkeypatch, change):
     state = app.CardApp(library)
     key = "box01-0002"
@@ -3274,6 +3378,7 @@ def test_background_grader_discards_late_changes(library, monkeypatch, change):
 
 
 @pytest.mark.parametrize("change", ["miscut", "second_look", "swap", "grader", "protection"])
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, change):
     state = app.CardApp(library)
     _, rows = app.read_catalogue(library)
@@ -3305,8 +3410,10 @@ def test_queued_grade_checks_for_edits_before_sending(library, monkeypatch, chan
 
 
 @pytest.mark.parametrize("damaged", [True, False])
+@pytest.mark.parametrize("library", ["measured"], indirect=True)
 def test_only_model_failures_stop_a_grading_batch(library, monkeypatch, damaged):
     capture.import_folder(library.parent / "scans", library, "box02")
+    measure_for_grading(library)
     _, rows = app.read_catalogue(library)
     state = app.CardApp(library)
     requested = {"url": state.settings()[app.GRADER_URL]}
@@ -3513,17 +3620,25 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     assert call(server + "/api/rescans/pull", pull | {"pulled": "yes"})[0] == 400
     assert call(server + "/api/rescans/pull", pull | {"stamp": "old"})[0] == 409
     assert call(server + "/api/rescans/pull", pull | {"pulled": False})[0] == 200
+    from card_grading import condition
+
+    sites = "|".join(f"{side} {tip} corner" for side in ("front", "back") for tip in condition.CORNERS)
     monkeypatch.setattr(app, "measured_row", lambda *a: dict(centering_worst="53", condition_grade="8",
-                        corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]",
-                        measured_sites="back bottom-left corner"))
+                        corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]", measured_sites=sites))
     call(path + "/preview", {"scope": "card", "card_id": first["card_id"]})
     latest = wait_for_job(server)
-    assert call(server + "/api/state")[1]["cards"][0]["scan_grade"] == "7"
+    assert app.read_catalogue(library)[1][0]["scan_grade"] == "7"
+    pending = call(server + "/api/state")[1]["cards"][0]
+    assert not pending["scan_grade"] and pending["grade_review"]["ai_paused"]
     decision = {"run_id": latest["run_id"], "card_ids": [first["card_id"]], "action": "apply"}
     assert call(path + "/decide", decision)[1]["saved"] == 1
-    assert call(server + "/api/state")[1]["rescan_center"] == []
+    approved = call(server + "/api/state")[1]
+    assert approved["rescan_center"] == []
+    assert approved["cards"][0]["scan_grade"] == "8" and not approved["cards"][0]["grade_review"]["ai_paused"]
     assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1
-    assert call(server + "/api/state")[1]["rescan_center"][0] == first
+    restored = call(server + "/api/state")[1]
+    assert restored["rescan_center"][0] == first
+    assert not restored["cards"][0]["scan_grade"] and restored["cards"][0]["grade_review"]["ai_paused"]
 
 
 def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_out_of_the_library(

@@ -1072,18 +1072,28 @@ function renderGradeReview(card) {
   panel.replaceChildren();
   if (panel.hidden) return;
   const label = { high: "High", moderate: "Moderate", low: "Low", unrated: "Unrated" }[r.level];
-  const why = r.explanation;
+  const why = Array.isArray(r.explanation?.factors) ? r.explanation : null;
   const action = { verify: "Check the scan pair", rescan: "Rescan recommended", optional: "Rescan optional",
     inspect: "Inspect in hand", measure: "Check saved scans" }[r.action];
   const metric = (name, value) => h("div", {}, h("dt", {}, name), h("dd", {}, value ?? "—"));
   const count = n => n == null ? "—" : n + "/4";
+  if (aiGradingPaused(card)) {
+    const factors = why?.factors || [];
+    panel.append(h("h3", {}, "Review scan evidence"), h("p", {}, gradeSummary(card).reason),
+      h("dl", {className:"review-metrics"}, metric("Front tips", count(r.front_corners)),
+        metric("Back tips", count(r.back_corners)), metric("Resolution", r.dpi ? Math.round(r.dpi) + " dpi" : null)),
+      h("div", {className:"grade-factors"}, ...factors.map(factor => gradeFactor(card, factor))));
+    const next = gradeActionButton(card, true);
+    if (next) panel.append(next);
+    return;
+  }
   const heading = h("div", { className: "icard-head" },
     h("span", { className: "icard-title" }, r.prediction == null ? "Scan confidence" : "Grade confidence"),
     h("span", { className: "grade-level " + r.level }, label));
   const evidence = h("dl", { className: "review-metrics" },
     metric("AI estimate", r.prediction), metric("Scan limit", r.ceiling),
     metric("Front tips", count(r.front_corners)), metric("Back tips", count(r.back_corners)));
-  const warnings = r.warnings.map(text => h("div", { className: "review-warning" }, captureAdvice(text)));
+  const warnings = (Array.isArray(r.warnings) ? r.warnings : []).map(text => h("div", { className: "review-warning" }, captureAdvice(text)));
   const range = modelRangeText(card.review_summary?.interval);
   const detail = h("details", { className: "review-detail" },
     h("summary", {}, "How to read this" + (r.dpi ? " · " + Math.round(r.dpi) + " dpi" : "")),
@@ -1113,8 +1123,7 @@ function renderGradeReview(card) {
 }
 
 function renderAiPanel(card) {
-  const checkPair = card.grade_review?.action === "verify";
-  $("ai-panel").hidden = !!card.protection || !!card.miscut || checkPair || !!backingCoverage(card)?.held;
+  $("ai-panel").hidden = aiGradingPaused(card);
   if ($("ai-panel").hidden) {
     $("ai-panel").replaceChildren();
     return;
@@ -1182,7 +1191,11 @@ function renderAiPanel(card) {
   }));
 
   const ev = card.ai_ev;
-  const evNode = ev && amount(card.price_ungraded) > 0 ? h("div", { className: "ai-ev" },
+  const evNode = ev?.above_limit && amount(card.price_ungraded) > 0 ?
+    h("div", {className:"review-warning"}, "The model includes grades above the scan limit. Its hypothetical gain of ",
+      ev.expected_net < 0 ? "−" : "", money(Math.abs(ev.expected_net)),
+      " after fees is excluded from submission recommendations.") :
+    ev && amount(card.price_ungraded) > 0 ? h("div", { className: "ai-ev" },
     h("div", { className: "ai-ev-item" },
       h("div", { className: "k" }, "Expected graded value"),
       h("div", { className: "v" }, money(ev.expected_value))),
@@ -1211,7 +1224,7 @@ function renderLadder(card) {
     const price = amount(rung.price), net = amount(rung.net), raw = rung.grade === "raw";
     const above = rung.ruled_out || (Number(card.scan_grade) > 0 && Number(rung.grade) > Number(card.scan_grade));
     const matched = !raw && String(summary.grade) === rung.grade;
-    const upside = !above && !matched && rung.mark === "long";
+    const upside = !aiGradingPaused(card) && !above && !matched && rung.mark === "long";
     let netText = "\u2014", netCls = "";
     if (raw) netText = price ? "Baseline" : "No raw price";
     else if (price > 0 && net !== null && amount(card.price_ungraded) > 0) {
@@ -1263,8 +1276,8 @@ function fillDetail(fields) {
   $("card-grading").hidden = !state.home?.grading_center || isRescan(card) || !!card.protection;
   $("remeasure").hidden = !!card.protection;
   $("change-protection").textContent = card.protection ? "Confirm loose card" : "Mark as protected";
-  $("own-grade-help").textContent = card.protection
-    ? "Your grade is a personal record. Automatic estimates stay paused for protected images."
+  $("own-grade-help").textContent = aiGradingPaused(card)
+    ? "Your grade is a personal record. Automatic grading stays paused."
     : "Your grade takes priority in the value comparison. Clear it to use the estimate again.";
   $("card-grading").onclick = () => openGradingCenter(card.card_id);
   $("find-card").hidden = !state.home?.storage || isRescan(card);
@@ -1322,7 +1335,7 @@ function fillDetail(fields) {
       h("button", {type:"button", className:"small", onclick:() => reviewDraft(card.card_id)}, "Review both scans")) : "",
     card.set_aside ? h("div", { className: "notice alert" }, (card.kept_apart === "yes" ? "Kept apart: " : `Set aside${place(card) ? " (" + place(card) + ")" : ""}: `) + card.set_aside + " ",
       h("button", { className: "small", onclick: () => keptApart([card], card.kept_apart === "yes" ? "" : "yes") }, card.kept_apart === "yes" ? "Undo" : "Done")) : "",
-    (card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
+    (aiGradingPaused(card) || card.grade_review || card.own_grade || card.ai_grade) ? "" : (card.scan_grade ? h("div", { className: "notice" }, h("b", {}, Number(card.scan_grade) >= 10 ? "From the scan: looks like a 9 or 10. " : `From the scan: looks like a PSA ${card.scan_grade} at most. `),
       (card.centring_grade && card.condition_grade && card.centring_grade !== card.condition_grade
         ? `Lower of centering (${allows(card.centring_grade)}) and corners/border (${allows(card.condition_grade)}). ` : "")
       + "Found: " + scanLimits(card) + (cornersSeen(card) ? " (" + cornersSeen(card) + ")" : "") + ". A scan cannot show surface gloss or fine scratches.")
@@ -1372,7 +1385,7 @@ function renderDuplicateCompare(card) {
       : h("div", { className: "dup-thumb" }, "No front scan"),
     h("div", { className: "dup-meta" },
       h("b", {}, `${label} (${item.card_id})`),
-      [item.batch, item.dpi && `${item.dpi} dpi`, item.ai_grade && `AI ${item.ai_grade}`, item.scanned_at && scannedAt(item)].filter(Boolean).join(" \u00b7 ")));
+      [item.batch, item.dpi && `${item.dpi} dpi`, hasAIGrade(item) && `AI ${item.ai_grade}`, item.scanned_at && scannedAt(item)].filter(Boolean).join(" \u00b7 ")));
 
   const statusText = card.duplicate === "rescan"
     ? "Marked as rescan (hidden from library)"
@@ -1660,16 +1673,18 @@ async function remeasureCard() {
 }
 async function aiGradeCurrentCard() {
   const cardId = selected, target = current();
-  if (!target || aiGradingCard || target.miscut || target.protection || target.grade_review?.action === "verify" ||
-      backingCoverage(target)?.held) return;
+  if (!target?.front_file || aiGradingCard || aiGradingPaused(target)) return;
   aiGradingCard = true;
   renderCardReview(current());
   if ($("aigrade-card")) $("aigrade-card").disabled = true;
   try {
     const card = await api(`/api/card/${encodeURIComponent(cardId)}/ai_grade`, {});
+    const latest = centerCards().get(cardId);
+    if (!latest || card.card_id !== cardId || aiGradingPaused(latest)) return;
     replaceCard(card);
-    if (selected === cardId) showEditStatus(cardId, "AI estimate " + card.ai_grade);
-    else toast((nice(card.player) || cardId) + " · AI estimate " + card.ai_grade);
+    const result = hasAIGrade(card) ? "AI estimate " + card.ai_grade : gradeSummary(card).reason;
+    if (selected === cardId) showEditStatus(cardId, result);
+    else toast((nice(card.player) || cardId) + " · " + result);
   } catch (error) { toast(error.message); }
   finally {
     aiGradingCard = false;

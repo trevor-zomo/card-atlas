@@ -280,11 +280,16 @@ def _context(library, rows, cid):
                     or any(saved[k] != (row.get(k) or "") for k in (*IDENTITY, "dpi"))):
                 block = "The scans or identification changed. Check the original submission before recording a grade."
     captures = [dict(card_id=i, capture_id=v["capture_id"]) for i, v in links.items() if v["specimen_id"] == sid]
-    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link, block],
+    hold = evidence_checks.problem(library, rows, cid, grading=True)
+    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link, block, hold],
                                       sort_keys=True).encode()).hexdigest()
+    from card_grading.app_cards import for_review, photo_groups
+
+    projection = for_review(row | {"capture_source": "photo"} if cid in photo_groups(rows) else row, hold)
     return row, hashes, dict(specimen_id=sid, capture_id=link["capture_id"], original_card_id=link["original_card_id"],
                              card_id=cid, version=token, records=entries, captures=captures, blocked=block,
-                             today=dt.date.today().isoformat(), ai_grade="" if block else row.get("ai_grade") or "")
+                             today=dt.date.today().isoformat(), ai_grade="" if block else str(
+                                 prices.ai_grade(projection) or ""))
 
 
 def detail(app, card_id):
@@ -346,9 +351,16 @@ def record(app, body):
             ref = body.get("reference", "")
             if not isinstance(ref, str) or len(ref) > 80 or (ref and not ref.isprintable()):
                 raise ApiError("Use a submission reference of up to 80 characters.")
+            from card_grading.app_cards import for_review, photo_groups
+
+            projection = for_review(row | {"capture_source": "photo"} if cid in photo_groups(rows) else row,
+                                    evidence_checks.problem(app.library, rows, cid, grading=True))
             snap = {k: row.get(k) or "" for k in SNAPSHOT}
+            if not info["ai_grade"]:
+                snap.update(ai_grade="", ai_expected="", ai_probs="", ai_model="")
             snap.update(reference=ref.strip(), hashes=hashes, recorded_at=now,
-                        scan_grade=str(prices.scan_grade(row) or ""))
+                        condition_grade=str(prices.condition_grade(projection) or ""),
+                        scan_grade=str(prices.scan_grade(projection) or ""))
             if row.get("triage") == "submit":
                 row["triage"] = ""
                 update = (columns, rows)

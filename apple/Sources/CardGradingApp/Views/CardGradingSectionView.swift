@@ -72,11 +72,11 @@ struct CardGradeReviewSection: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text(factor.name).font(.item.weight(.semibold))
                         Spacer(minLength: 4)
-                        Text(card.hasCutFlag ? "Paused" : (factor.limit.map { "Up to \($0)" } ?? "Unknown"))
+                        Text(card.aiGradingPaused ? "Paused" : (factor.limit.map { "Up to \($0)" } ?? "Unknown"))
                             .font(.note.weight(.semibold)).monospacedDigit()
                     }
                     Text(factor.detail).font(.note)
-                    if factor.binding {
+                    if !card.aiGradingPaused && factor.binding {
                         Text("Sets the scan limit").font(.fine.weight(.semibold)).foregroundStyle(AppColors.accent)
                     }
                 }
@@ -87,7 +87,7 @@ struct CardGradeReviewSection: View {
                 }
             }
             .padding(12)
-            .background(factor.binding ? AppColors.accentSoft : AppColors.chipBackground,
+            .background(!card.aiGradingPaused && factor.binding ? AppColors.accentSoft : AppColors.chipBackground,
                         in: RoundedRectangle(cornerRadius: 12))
             .contentShape(Rectangle())
         }
@@ -98,17 +98,25 @@ struct CardGradeReviewSection: View {
     var body: some View {
         SectionCard(spacing: 10) {
             HStack {
-                Text(review.prediction == nil ? "Scan confidence" : "Grade confidence").font(.heading)
+                Text(card.aiGradingPaused ? "Review scan evidence" :
+                     review.prediction == nil ? "Scan confidence" : "Grade confidence").font(.heading)
                 Spacer()
-                PillBadge(text: review.level.capitalized, tone: tone)
+                if !card.aiGradingPaused { PillBadge(text: review.level.capitalized, tone: tone) }
             }
             HStack(alignment: .top, spacing: 6) {
-                metric("AI estimate", review.prediction)
-                metric("Scan limit", review.ceiling)
+                if !card.aiGradingPaused {
+                    metric("AI estimate", review.prediction)
+                    metric("Scan limit", review.ceiling)
+                }
                 metric("Front tips", review.frontCorners, corners: true)
                 metric("Back tips", review.backCorners, corners: true)
             }
-            if let why = review.explanation {
+            if card.aiGradingPaused {
+                Text(FeederReview.displayAdvice(card.gradeReviewAdvice)).font(.reading)
+                if let why = review.explanation {
+                    ForEach(why.factors) { factor in factorRow(factor) }
+                }
+            } else if let why = review.explanation {
                 Text(why.support).font(.note).foregroundStyle(AppColors.muted)
                 Text(why.basis).font(.reading)
                 ForEach(why.factors) { factor in factorRow(factor) }
@@ -129,9 +137,9 @@ struct CardGradeReviewSection: View {
             }
             DisclosureGroup("How to read this" + (review.dpi.map { " · \($0.formatted(.number.precision(.fractionLength(0)))) dpi" } ?? "")) {
                 VStack(alignment: .leading, spacing: 8) {
-                    if review.explanation != nil { warnings }
+                    if !card.aiGradingPaused && review.explanation != nil { warnings }
                     Text("Confidence depends on corner visibility, resolution and how much the result changes when a feed edge is excluded."
-                        + (review.prediction == nil ? "" : " It also accounts for how widely the model spreads its predictions."))
+                        + (card.aiGradingPaused || review.prediction == nil ? "" : " It also accounts for how widely the model spreads its predictions."))
                     if let range = card.review.interval {
                         Text(range.label + ". This is the narrowest range around the estimate containing at least 80% of the model’s probability. Actual grades can fall outside it.")
                     }
@@ -348,7 +356,7 @@ struct CardAIGradeSectionView: View {
     var body: some View {
         let grading = store.aiGradingCardIds.contains(card.cardId)
         let noGrader = store.connectionStatus.isOnline && store.state.grader == nil
-        let canGrade = store.connectionStatus.isOnline && !noGrader && !card.frontFile.isEmpty
+        let canGrade = store.connectionStatus.isOnline && !noGrader && card.canRequestAIGrade
 
         SectionCard {
             HStack(alignment: .top, spacing: 10) {
@@ -374,7 +382,7 @@ struct CardAIGradeSectionView: View {
                 }
                 .buttonStyle(.tonal)
                 .controlSize(.small)
-                .disabled(!canGrade || grading || card.gradeReview?.action == "verify")
+                .disabled(!canGrade || grading)
             }
 
             if let grade = card.aiGradeNumber {
@@ -413,7 +421,13 @@ struct CardAIGradeSectionView: View {
                     AIGradeBars(probabilities: probabilities, likeliest: grade)
                 }
 
-                if let value = card.aiEV, (CardLogic.amount(card.priceUngraded) ?? 0) > 0 {
+                if let value = card.aiEV, value.aboveLimit, (CardLogic.amount(card.priceUngraded) ?? 0) > 0 {
+                    NoticeBanner(
+                        text: "The model includes grades above the scan limit. Its hypothetical gain of "
+                            + "\(CollectorStyle.signedMoney(value.expectedNet)) after fees is excluded from submission recommendations.",
+                        tone: .warn
+                    )
+                } else if let value = card.aiEV, (CardLogic.amount(card.priceUngraded) ?? 0) > 0 {
                     NoticeBanner(
                         text: "The model’s average gain is \(CollectorStyle.signedMoney(value.expectedNet)) after the \(CardLogic.formatMoney(value.fee)) fee "
                             + "and a starting value of \(CardLogic.formatMoney(value.rawValue)). Exact prices cover \(percent(value.pCovered)) of outcomes."
@@ -541,7 +555,7 @@ struct CardValueLadderSectionView: View {
                 }
             }
 
-            if card.reviewSummary == nil { gradingVerdict(card) }
+            if !card.aiGradingPaused && card.reviewSummary == nil { gradingVerdict(card) }
 
             if !query.isEmpty,
                let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),

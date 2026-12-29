@@ -14,6 +14,7 @@ struct CardTileView: View {
             return ("My \(card.ownGrade)", .gold, false)
         }
         if card.isProtected { return ("Protected", .neutral, true) }
+        if card.aiGradingPaused { return nil }
         let low = card.gradeReview?.level == "low"
         if let grade = card.aiGradeNumber {
             return ("AI \(grade)", low ? .warn : (grade >= 9 ? .good : .accent), false)
@@ -34,7 +35,8 @@ struct CardTileView: View {
         if CardLogic.isToSetAside(card) {
             return ("Set aside", .alert)
         }
-        if card.worthGrading {
+        if card.aiGradingPaused && !card.isProtected { return ("Check scans", .warn) }
+        if !card.aiGradingPaused && card.worthGrading {
             return ("Grade ROI", .good)
         }
         if CardLogic.isUndecidedDuplicate(card) {

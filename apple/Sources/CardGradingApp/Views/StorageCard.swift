@@ -78,11 +78,12 @@ struct StorageCard: View {
     }
 
     private func measuredCopies(_ copies: PhysicalCopies) -> some View {
-        SectionCard {
+        let leaders = store.comparableLeaders(copies)
+        return SectionCard {
             Text("Physical copies · \(copies.cardIDs.count)").font(.heading)
-            if let limit = copies.limit {
-                Text(copies.leaders.count == 1 ? "Best measured copy · \(copies.leaders[0])" :
-                        "\(copies.leaders.count) tied for the highest scan limit")
+            if let limit = copies.limit, !leaders.isEmpty {
+                Text(leaders.count == 1 ? "Best measured copy · \(leaders[0])" :
+                        "\(leaders.count) tied for the highest scan limit")
                     .font(.item.bold()).foregroundStyle(AppColors.accent)
                 Text("A scan limit of \(limit) is an upper bound. Check the surface and edges in person before grading.")
                     .font(.reading)
@@ -93,9 +94,9 @@ struct StorageCard: View {
                 .font(.note).foregroundStyle(AppColors.muted)
             ForEach(copies.cardIDs, id: \.self) { id in
                 if let copy = store.card(withId: id) {
-                    let mark = copies.leaders.contains(id) ? (copies.leaders.count > 1 ? "Tied" : "Highest") : ""
-                    let limit = copy.gradeReview?.ceiling.map { "Limit \($0)" } ?? "No limit"
-                    let text = [mark, limit, copy.gradeReview?.limiter ?? "", id].filter { !$0.isEmpty }
+                    let mark = leaders.contains(id) ? (leaders.count > 1 ? "Tied" : "Highest") : ""
+                    let limit = copy.aiGradingPaused ? "" : copy.gradeReview?.ceiling.map { "Limit \($0)" } ?? "No limit"
+                    let text = [mark, limit, copy.scanLimitReason, id].filter { !$0.isEmpty }
                     if id == card.id {
                         Text("This copy · \(text.joined(separator: " · "))").font(.item.weight(.medium))
                     } else { row(id, note: text.joined(separator: " · ")) }
