@@ -108,10 +108,10 @@ struct GradingRow: View {
                         let label = card.review.source.title + " \(grade)"
                         let price = quote.aboveLimit ? "Scan limit " + card.scanGrade :
                             (quote.price == nil ? "No quote" : gradeCash(quote.price))
-                        let gain = !quote.aboveLimit && quote.gain != nil ?
+                        let gain = item.supportsProceeds(for: card) && !quote.aboveLimit && quote.gain != nil ?
                             " · \(gradeCash(quote.gain, signed: true)) vs. raw after fee" : ""
                         Text(label + " · " + price + gain).font(.note.monospacedDigit())
-                    } else if card?.aiGradingPaused != true, let gain = item.gain {
+                    } else if let card, item.supportsProceeds(for: card), let gain = item.gain {
                         Text("\(gradeCash(gain, signed: true)) vs. raw before shipping").font(.note.monospacedDigit())
                     }
                 }
@@ -225,6 +225,7 @@ struct GradingDecisionView: View {
 
     private var scenarios: some View {
         SectionCard(padding: 16) {
+            let supported = item.supportsProceeds(for: card)
             Text("Grading vs. raw").font(.heading)
             Text(gradeCash(item.cost) + (included ? " including this copy’s share of shipping and insurance." :
                     " grading fee before shipping and insurance."))
@@ -238,20 +239,26 @@ struct GradingDecisionView: View {
                         Text("Vs. raw")
                     }.font(.note.bold()).foregroundStyle(AppColors.muted)
                     ForEach(item.ladder) { row in
+                        let above = item.aboveLimit(row, for: card)
                         GridRow {
-                            Text("\(row.grade)" + (row.aboveLimit ? "*" : ""))
+                            Text("\(row.grade)" + (above ? "*" : ""))
                             Text(gradeCash(row.price))
-                            Text(gradeCash(row.aboveLimit ? nil : row.net))
-                            Text(gradeCash(row.aboveLimit ? nil : row.gain, signed: true)).fontWeight(.semibold)
-                        }.font(.item.monospacedDigit()).foregroundStyle(row.aboveLimit ? AppColors.muted : AppColors.ink)
+                            Text(gradeCash(supported && !above ? row.net : nil))
+                            Text(gradeCash(supported && !above ? row.gain : nil, signed: true)).fontWeight(.semibold)
+                        }.font(.item.monospacedDigit()).foregroundStyle(above ? AppColors.muted : AppColors.ink)
                           .accessibilityElement(children: .combine)
                     }
                 }.fixedSize(horizontal: true, vertical: false).padding(.bottom, 4)
             }
-            GradeFacts([("Break even", item.breakEven.map { "PSA \($0)" } ?? "—"),
-                        ("Gain of \(gradeCash(data.target))", item.targetGrade.map { "PSA \($0)" } ?? "—")])
-            Text("First quoted grades within the scan limit. A dash means no supported value." +
-                 (item.ladder.contains(where: \.aboveLimit) ? " * Above the measured limit." : ""))
+            if supported {
+                GradeFacts([("Break even", item.breakEven.map { "PSA \($0)" } ?? "—"),
+                            ("Gain of \(gradeCash(data.target))", item.targetGrade.map { "PSA \($0)" } ?? "—")])
+            } else {
+                Text("Guide prices only. The current evidence cannot support a grading gain or a target grade.")
+                    .font(.reading).foregroundStyle(AppColors.muted)
+            }
+            Text("A dash means no supported value." +
+                 (item.ladder.contains { item.aboveLimit($0, for: card) } ? " * Above the measured limit." : ""))
                 .font(.note).foregroundStyle(AppColors.muted)
         }
     }

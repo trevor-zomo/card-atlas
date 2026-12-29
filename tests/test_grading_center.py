@@ -154,6 +154,7 @@ def test_ladder_distinguishes_unknowns_limits_and_partial_checks(api):
     assert six["net"] == 300 and six["gain"] == -700 and seven["gain"] == 0
     assert eight["gain"] == first["gain"] == 11500
     assert nine["price"] is nine["net"] is nine["gain"] is None and ten["above_limit"]
+    assert ten["price"] == 49900 and ten["net"] is None and ten["gain"] is None
     partial = inspect(api, before, checks={"edges": "ok", "gloss": "issue"})
     assert "gloss" in item(partial)["reason"] and item(partial)["group"] == "inspect"
     assert item(act(app.CardApp(api.library))) == item(partial)
@@ -388,6 +389,37 @@ def test_ties_limit_suggestions_and_rescans_are_never_independent_copies(api):
     view = act(api)
     assert item(view)["copies"]["leaders"] == ["a"] and view["plan"]["proposed"] == ["a"]
     assert "higher measured limit" in item(view, "b")["reason"]
+
+
+@pytest.mark.parametrize("hold", ["unreadable", "absent", "protection", "missing_tip", "pair", "no_grade", "sent"])
+def test_removing_grade_support_cannot_make_a_price_above_the_limit_look_profitable(api, hold):
+    before = item(act(api))
+    assert before["gain"] == 11500 and before["break_even"] == 7 and before["target_grade"] == 8
+    path = api.library / "images/a_back.jpg"
+    original = path.read_bytes()
+    if hold == "absent":
+        path.unlink()
+    elif hold == "unreadable":
+        path.write_bytes(b"broken")
+    elif hold == "sent":
+        info = specimens.detail(api, "a")
+        specimens.record(api, dict(action="submit", card_id="a", version=info["version"], submitted=info["today"]))
+    else:
+        change(api, "a", **{"protection": {"protection": "manual"}, "missing_tip": {"corners_seen": "3"},
+                            "pair": {"capture_checks": '[{"code":"pair"}]'},
+                            "no_grade": {"own_grade": "", "ai_grade": ""}}[hold])
+    state = act(api)
+    held = item(state)
+    assert not state["plan"]["can_queue"] and held["gain"] is None and held["group"] != "ready"
+    assert held["break_even"] is None and held["target_grade"] is None
+    assert {rung["grade"]: rung["price"] for rung in held["ladder"]} == {
+        rung["grade"]: rung["price"] for rung in before["ladder"]}
+    assert all(rung["net"] is None and rung["gain"] is None for rung in held["ladder"])
+    assert item(state, "b")["target_grade"] == 8
+    if hold in ("absent", "unreadable"):
+        path.write_bytes(original)
+        restored = item(act(api))
+        assert restored["ladder"] == before["ladder"] and restored["gain"] == before["gain"]
 
 
 def test_no_estimate_is_inferred_from_scan_and_no_missing_price_is_invented(api):

@@ -135,8 +135,13 @@ def scenario(card: dict, grade: int | None, raw: int | None, cost: int) -> dict:
                 above_limit=limit is not None and grade is not None and grade > limit)
 
 
-def scenarios(card, raw, cost):
-    return [scenario(card, grade, raw, cost) for grade in prices.display_grades(card)]
+def scenarios(card, raw, cost, *, supported):
+    """A guide quote may outlive the measurement which supported the grading decision."""
+    ladder = [scenario(card, grade, raw, cost) for grade in prices.display_grades(card)]
+    for row in ladder:
+        if not supported or row["above_limit"]:
+            row.update(net=None, gain=None)
+    return ladder
 
 
 def _first_grade(ladder, minimum):
@@ -180,7 +185,11 @@ def estimate(plan, items, cards, fee, target):
     shares = {cid: share + int(i < spare) for i, cid in enumerate(ids)}
     for cid, entry in items.items():
         cost = fee + shares.get(cid, 0)
-        ladder = scenarios(cards[cid], entry["raw"], cost)
+        # A disappeared scan also removes its ceiling. Never turn a previously
+        # excluded quote into proceeds or a new target through that omission.
+        supported = (entry["gain"] is not None and entry["group"] in ("ready", "inspect", "raw")
+                     and cards[cid].get("submission_eligible") is True)
+        ladder = scenarios(cards[cid], entry["raw"], cost, supported=supported)
         entry.update(cost=cost, ladder=ladder, break_even=_first_grade(ladder, 0),
                      target_grade=_first_grade(ladder, target))
     blocked = []

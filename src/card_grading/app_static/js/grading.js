@@ -11,7 +11,7 @@ function gradeDecision(item, cards) {
   if (!item || (item.group !== "ready" && item.gain == null)) return item;
   const card = cards.get(item.card_id), grade = card && quotedGrade(card);
   const gain = grade && (card.own_grade ? quoteComparison(card, grade)?.gain : modelQuote(card)?.gain);
-  if (grade && !card.grading_status && !productConflict(card) && card.edit_version === item.edit_version &&
+  if (grade && supportsProceeds(item,card) && !productConflict(card) &&
       gain != null && gain === item.gain && grading.data.target === quoteCents(state.settings?.min_gain) &&
       item.raw === quoteCents(rawQuote(card)) && grading.data.fee === quoteCents(state.settings?.fee) &&
       (item.group !== "ready" || gradeSummary(card).recommendation === "Consider grading")) return item;
@@ -133,7 +133,8 @@ function gradeRow(item, cards = centerCards()) {
       h("small",{},[id, gradeGroups[item.group], item.queued && "Queued",grading.data.plan.ids.includes(id) && "In draft"].filter(Boolean).join(" · ")),
       showQuote && h("small",{},[gradeNames[summary.source] + " " + quote.grade,
         quote.above_limit ? "Scan limit " + card.scan_grade : quote.price == null ? "No quote" : gradeCash(quote.price),
-        !quote.above_limit && quote.gain != null && gradeGain(quote.gain) + " vs. raw after fee"].filter(Boolean).join(" · ")),
+        supportsProceeds(item,card) && !quote.above_limit && quote.gain != null &&
+          gradeGain(quote.gain) + " vs. raw after fee"].filter(Boolean).join(" · ")),
       h("small",{},showQuote && quote.above_limit && card.grade_review?.limiter || item.reason)), collectionIcon("next"));
 }
 function gradeList() {
@@ -168,15 +169,36 @@ function gradeList() {
     h("div",{className:"grade-filters"},filter,search),list);
   gradeActions(gradeQueueButton(),centerButton("Plan a submission",() => gradeGo("plan"),"primary"));
 }
+function supportsProceeds(item, card) {
+  const review = card.grade_review;
+  if (!quotedGrade(card) || card.grading_status || card.grading_conflict || review?.ai_paused !== false ||
+      !Number.isInteger(review.ceiling) || review.ceiling < 1 || review.ceiling > 10 ||
+      ["measure", "verify", "rescan"].includes(review.action) || review.conflict ||
+      review.front_corners !== 4 || review.back_corners !== 4 || card.submission_eligible !== true) return false;
+  if (!item.card_id || item.card_id !== card.card_id ||
+      typeof item.edit_version !== "string" || !item.edit_version.trim() || item.edit_version !== card.edit_version ||
+      !["ready", "raw", "inspect"].includes(item.group) || !Number.isSafeInteger(item.gain) ||
+      !Number.isSafeInteger(item.cost) || item.cost < 0 || item.cost > 100000000000 ||
+      !Number.isSafeInteger(item.raw) || item.raw !== quoteCents(rawQuote(card))) return false;
+  return Array.isArray(item.ladder) && item.ladder.length > 0 && item.ladder.every(s => {
+    if (!Number.isInteger(s.grade) || s.grade < 1 || s.grade > 10 ||
+        s.price !== quoteCents(priceAt(card, s.grade))) return false;
+    if (s.above_limit || aboveScanLimit(card, s.grade)) return true;
+    if (s.price == null) return s.net == null && s.gain == null;
+    return Number.isSafeInteger(s.price) && s.net === s.price - item.cost && s.gain === s.net - item.raw;
+  });
+}
 function gradeLadder(item, card) {
+  const supported = supportsProceeds(item, card);
   const table = h("table",{className:"grade-ladder",ariaLabel:"Price and gain by PSA grade"});
   table.append(h("thead",{},h("tr",{},["PSA","Price","After fees","vs. raw"].map(t => h("th",{scope:"col"},t)))),
     h("tbody",{},item.ladder.map(s => {
       const above = s.above_limit || aboveScanLimit(card, s.grade);
+      const show = supported && !above;
       return h("tr",{className:above ? "over-limit" : ""},
         h("th",{scope:"row"},String(s.grade) + (above ? "*" : "")),
-        h("td",{},gradeCash(s.price)),h("td",{},gradeCash(above ? null : s.net)),
-        h("td",{},gradeGain(above ? null : s.gain)));
+        h("td",{},gradeCash(s.price)),h("td",{},gradeCash(show ? s.net : null)),
+        h("td",{},gradeGain(show ? s.gain : null)));
     })));
   return table;
 }
@@ -278,11 +300,16 @@ function gradeCard(id) {
   if (unconfirmed) gradingBody.append(centerText("Verify the player and set before using the guide match."));
   else if (pricesChanged) gradingBody.append(centerText("Prices or fees changed. Reload for an updated comparison."),
     centerButton("Reload",() => gradingRequest("open")));
-  else gradingBody.append(centerText(gradeCash(item.cost) + " in costs" + context + ". The table uses the local ungraded price."),
-    gradeLadder(item, card),
-    centerText(["First quoted break-even grade · " + (item.break_even || "None in range"),
-      gradeCash(grading.data.target) + " gain target · " + (item.target_grade || "None in range")].join("   /   ")),
-    centerText("— No quote available. " + (item.ladder.some(s => s.above_limit || aboveScanLimit(card, s.grade)) ? "* Above the measured limit." : "")));
+  else {
+    const supported = supportsProceeds(item, card);
+    gradingBody.append(centerText(gradeCash(item.cost) + " in costs" + context + ". The table uses the local ungraded price."),
+      gradeLadder(item, card),
+      centerText(supported ? ["First quoted break-even grade · " + (item.break_even || "None in range"),
+        gradeCash(grading.data.target) + " gain target · " + (item.target_grade || "None in range")].join("   /   ") :
+        "Guide prices only. The current evidence cannot support a grading gain or a target grade."),
+      centerText("— No supported amount. " + (item.ladder.some(s => s.above_limit || aboveScanLimit(card, s.grade)) ?
+        "* Above the measured limit." : "")));
+  }
   if (inspection) gradingBody.append(inspection);
   const change = (title, action, message) => centerButton(title,() => gradeNavigate(() =>
     gradingRequest(action,{card_id:id},null,message)), action === "add" && item.group !== "ready" ? "" : "primary");

@@ -3803,27 +3803,44 @@ function checkGuideTitles(run) {
     const planner = run("gradeLadder");
     const low = {grade:9, price:3500, net:1000, gain:0, above_limit:false};
     const high = {grade:10, price:50000, net:47500, gain:46500, above_limit:false};
-    const allowed = {...next, scan_grade:"10", grade_review:{...next.grade_review, ceiling:10}};
+    const currentReceipt = card => ({...card, submission_eligible:true, edit_version:"v8",
+      grade_review:{...card.grade_review,front_corners:4,back_corners:4}});
+    const allowed = currentReceipt({...next, scan_grade:"10", grade_review:{...next.grade_review, ceiling:10}});
     const marked = {...allowed, review_summary:{comparison:{grade:10, above_limit:true}}};
     assert.equal(gain10(marked),null);
-    for (const [card, row] of [[next, high], [marked, high], [allowed, {...high, above_limit:true}]]) {
-      const output = words(planner({ladder:[low, row]}, card));
+    const oldPlan = {card_id:allowed.card_id, group:"inspect", raw:1000, cost:2500, gain:0,
+      ladder:[low, high], edit_version:allowed.edit_version};
+    for (const [card, row] of [[currentReceipt(next), high], [marked, high], [allowed, {...high, above_limit:true}]]) {
+      const output = words(planner({...oldPlan,ladder:[low, row]}, card));
       assert.match(output, /9 +\$35.00 +\$10.00 +\$0.00 +10\* +\$500.00 +— +—/);
       assert.doesNotMatch(output, /\$475|\$465/);
     }
-    assert.match(words(planner({ladder:[high]}, allowed)), /\$475.00 +\+\$465.00/);
+    assert.match(words(planner({...oldPlan,ladder:[high]}, allowed)), /\$475.00 +\+\$465.00/);
+    assert.doesNotMatch(words(planner({ladder:[high]}, allowed)), /\$475|\$465/);
+    assert.match(words(planner(oldPlan, allowed)), /\$475.00 +\+\$465.00/);
+    for (const update of [{protection:"manual"}, {grading_status:"submitted"}, {grading_conflict:"Check the return"},
+                          {back_file:""}, {submission_eligible:false}, {grade_review:{...allowed.grade_review, front_corners:3}},
+                          {grade_review:{ai_paused:true, ceiling:null, action:"verify"}}]) {
+      const shown = words(planner(oldPlan, {...allowed, ...update}));
+      assert.match(shown, /\$500.00 +— +—/);
+      assert.doesNotMatch(shown, /\$475|\$465/);
+    }
+    for (const update of [{group:"hold"}, {group:"rescan"}, {gain:null}, {edit_version:"older"}, {cost:2501},
+        {cost:null},{cost:-1},{card_id:""},{edit_version:""},{ladder:[{...low,gain:100},high]}])
+      assert.doesNotMatch(words(planner({...oldPlan, ...update}, allowed)), /\$475|\$465/);
     // Keep the server's proposal intact. A stale or partially priced offer must
     // be reloaded, even if the library changed after the confirmation appeared.
     const oldGrading = run("({...grading})"), fetchBefore = page.fetch, sent = [];
     const id = estimate.card_id;
-    const item = {card_id:id,raw:1000,gain:11500,group:"ready",in_focus:true,reason:"Gain $115",
+    const item = {card_id:id,edit_version:"v8",raw:1000,gain:11500,group:"ready",in_focus:true,reason:"Gain $115",
       inspection:{checks:{},note:""}, ladder:[{grade:8,price:15000,net:12500,gain:11500}],cost:2500};
     const proposal = {fee:2500,target:5000,items:[item],plan:{ids:[],proposed:[id],shipping:0,insurance:0,total:0,
       can_queue:false,blocked:[],changed:[]}};
     const draft = {...proposal,plan:{...proposal.plan,ids:[id],can_queue:true,total:2500,gain:11500}};
     const showPlan = (data, card) => {
       page.testPlan = data;
-      page.planCard = card;
+      page.planCard = {...currentReceipt(card),...card,
+        grade_review:{...currentReceipt(card).grade_review, ...card.grade_review}};
       run('state.cards=[planCard]; Object.assign(grading,{data:testPlan,page:"plan",library:state.home.source.key}); drawGrading()');
       return words($("grading-actions"));
     };

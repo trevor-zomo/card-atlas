@@ -117,6 +117,30 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
         }
     }
     public var canAdd: Bool { !queued && group != "hold" && group != "recorded" }
+
+    /// A cached planner response may predate a missing scan, a new review or a price edit.
+    public func supportsProceeds(for card: Card) -> Bool {
+        guard card.id == id, !editVersion.isEmpty, card.editVersion == editVersion,
+              ["ready", "raw", "inspect"].contains(group), gain != nil, (0...100_000_000_000).contains(cost),
+              card.submissionEligible == true, card.hasSubmissionQuote, !card.aiGradingPaused,
+              (card.gradingStatus ?? "").isEmpty, let review = card.gradeReview, review.aiPaused == false,
+              !["verify", "rescan", "measure"].contains(review.action), !review.conflict,
+              review.frontCorners == 4, review.backCorners == 4, let ceiling = card.priceCeiling,
+              (1...10).contains(ceiling), let raw, raw == CardLogic.cents(card.rawQuoteAmount) else { return false }
+        return ladder.allSatisfy { row in
+            guard (1...10).contains(row.grade) else { return false }
+            let current = CardLogic.cents(CardLogic.amount(card.gradeQuotes[row.grade - 1]))
+            guard row.price == current, row.aboveLimit || row.grade <= ceiling else { return false }
+            if row.aboveLimit { return true }
+            guard let price = row.price else { return row.net == nil && row.gain == nil }
+            return price > 0 && row.net == price - cost && row.gain == price - cost - raw
+        }
+    }
+
+    public func aboveLimit(_ row: Scenario, for card: Card) -> Bool {
+        row.aboveLimit || row.grade > (card.priceCeiling ?? 10)
+    }
+
     public func matches(_ key: String, card: Card? = nil) -> Bool {
         if card?.hasGradingConflict == true { return key == "all" || key == "hold" }
         return key == "all" || (key == "focus" ? inFocus : key == group)

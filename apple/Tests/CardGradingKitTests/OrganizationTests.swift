@@ -316,6 +316,34 @@ struct SubmissionEligibilityTests {
         return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
     }
 
+    @Test("A previously excluded grade cannot become profitable after losing evidence")
+    func plannerProceeds() throws {
+        let payload = """
+        {"card_id":"scan","edit_version":"shown","group":"inspect","in_focus":true,"reason":"","queued":false,
+         "raw":1000,"cost":2500,"gain":11500,"target_grade":8,"break_even":8,
+         "ladder":[{"grade":8,"price":15000,"net":12500,"gain":11500,"above_limit":false},
+                   {"grade":10,"price":50000,"net":47500,"gain":46500,"above_limit":true}],
+         "inspection":{"checks":{},"note":"","stale":false}}
+        """
+        let plan = try JSONDecoder().decode(GradeDecision.self, from: Data(payload.utf8))
+        let current = try card(["edit_version": "shown"])
+        #expect(plan.supportsProceeds(for: current))
+        #expect(plan.aboveLimit(plan.ladder[1], for: current))
+        let changes: [[String: Any]] = [["edit_version": "later"], ["front_file": ""], ["protection": "manual"],
+                                        ["submission_eligible": false], ["price_psa8": "151"], ["price_ungraded": "11"],
+                                        ["grading_status": "submitted"], ["grading_conflict": "Check return"],
+                                        ["back_corners_seen": "3"], ["grade_review": ["action": "verify"]]]
+        for fields in changes {
+            let held = try card(fields.merging(["edit_version": "shown"]) { old, _ in old })
+            #expect(!plan.supportsProceeds(for: held))
+        }
+        for edit in [("\"inspect\"", "\"rescan\""), ("11500", "null"), ("47500", "null"), ("12500", "13500")] {
+            let altered = payload.replacingOccurrences(of: edit.0, with: edit.1)
+            let response = try JSONDecoder().decode(GradeDecision.self, from: Data(altered.utf8))
+            #expect(response.supportsProceeds(for: current) == (edit.0 == "47500"))
+        }
+    }
+
     @Test("Number-only candidates never become another player's raw price or editable quotes")
     func numberOnly() throws {
         for note in [Self.numberNote, "no sales; " + Self.numberNote + "; check printing"] {
