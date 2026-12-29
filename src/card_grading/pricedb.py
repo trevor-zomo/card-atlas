@@ -804,6 +804,7 @@ class SqliteChecklist(_SqliteView):
         self._cache_sets: dict[tuple[str, str], list[dict]] = {}
         self._cache_cards: dict[tuple[str, str, str], dict | None] = {}
         self._cache_numbered: dict[str, list[dict]] = {}
+        self._cache_year_numbered: dict[tuple[str, str], list[dict]] = {}
         self._price_products: dict[tuple[str, str], list[dict]] = {}
         self._guide_numbers: dict[tuple[str, str], dict[tuple[str, ...], set[str]]] = {}
         self._guide_ready: bool | None = None
@@ -834,6 +835,18 @@ class SqliteChecklist(_SqliteView):
                 self._guide_numbers[product] = numbers
             numbers = self._guide_numbers[product].get(tuple(title), set())
             return (listed or key[2] in numbers) and bool(numbers - {key[2]})
+
+    def numbered_in_year(self, year: str, number: str) -> list[dict]:
+        """All series and sports with this normalized number in the requested year."""
+        if not self._has_db:
+            return []
+        key = year, number
+        with self._lock:
+            if key not in self._cache_year_numbered:
+                self._cache_year_numbered[key] = self._query(
+                    """SELECT year, brand, card_number, player, source, as_of
+                       FROM checklist WHERE year=? AND number_key=?""", key)
+            return self._cache_year_numbered[key]
 
     def price_only_products(self, year: str, number: str) -> list[dict]:
         """Extra titles can warn about an ambiguous product, never supply a checklist identity."""

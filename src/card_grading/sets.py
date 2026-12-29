@@ -686,8 +686,11 @@ def product_warning(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -
     publisher = {"opc": "opeechee", "hoops": "nbahoops"}.get(publisher, publisher)
     products = set()
     # Consult other known products only to rule out an ambiguous match. A quote is not a checklist.
-    extras = checklist.price_only_products(year, number) if isinstance(checklist, pricedb.SqliteChecklist) else ()
-    for entry in (*checklist.numbered.get(number, ()), *extras):
+    if isinstance(checklist, pricedb.SqliteChecklist):
+        entries = checklist.numbered_in_year(year, number) + checklist.price_only_products(year, number)
+    else:
+        entries = checklist.numbered.get(number, ())
+    for entry in entries:
         if entry["year"] != year or entry["brand"].upper().endswith(MINI_BRAND):
             continue
         aliases = [identify._words(alias) for alias in entry["player"].split(NAMES_SEPARATOR)]
