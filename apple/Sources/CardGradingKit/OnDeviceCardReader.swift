@@ -273,6 +273,11 @@ public enum OnDeviceCardReader {
             ownedSets: ownedSets,
             deviceName: deviceName
         )
+        // A supplied image with no readable text is still part of a pair.
+        // Keep the separate back-only path for calls with no front data.
+        if frontData != nil, frontOut.result.lines.isEmpty, reading.isIdentifiable {
+            return reviewPair(reading)
+        }
         if reading.confidence == .ocrOnly, let image = backOut.uprightImage {
             let initialYear = reading.year
             checkSmallPrint(&reading, front: frontOut.result, back: backOut.result) { isFront, region, scale, gray in
@@ -392,6 +397,7 @@ public enum OnDeviceCardReader {
         let frontTexts = front.lines.map(\.text)
         let backTexts = back.lines.map(\.text)
         let allTexts = frontTexts + backTexts
+        let paired = !front.lines.isEmpty && !back.lines.isEmpty
         let team = extractTeam(from: frontTexts, backLines: backTexts)
         let position = extractPosition(from: frontTexts + backTexts)
         let frontParsed = OnDeviceVisionEngine.parseCardText(lines: frontTexts)
@@ -508,6 +514,19 @@ public enum OnDeviceCardReader {
                 )
                 reading.evidence = proof
                 reading.suggestions = Array(matched.candidates.prefix(5))
+
+                // A name and number from the same back can win the ranking even
+                // when the supplied front is a club or an unrecognized player.
+                if paired, !proof.warning.isEmpty, !top.card.names.contains(proof.front) {
+                    // A numbered team heading can confirm a club-only front.
+                    // Keep its warning for the separate copy-linking decision.
+                    let records = matched.isTeamRecords && top.evidence.name == .team
+                    guard proof.front.isEmpty, proof.sure, proof.number == top.card.number,
+                          top.evidence.number == .printed, records || proof.back == playerName,
+                          GuideMatcher.teamFront(front.lines, player: frontParsed.player, matches: playerName) else {
+                        return reviewPair(reading)
+                    }
+                }
                 return reading
             }
         }
@@ -566,7 +585,49 @@ public enum OnDeviceCardReader {
             reading.evidence = FaceEvidence(front: frontParsed.player, back: backParsed.player,
                                             number: reading.cardNumber, warning: reading.identifyNote)
         }
+        if complete, paired, heading == nil,
+           !supportsOCRPair(player: player, front: front.lines, back: back.lines) {
+            return reviewPair(reading)
+        }
         return reading
+    }
+
+    /// For unlisted cards, the longest name on either face is just a proposal.
+    /// Require it on the front and check for a different name in the back heading.
+    /// The numbered position headings above have their own small-print check.
+    private static func supportsOCRPair(player: String, front: [ReadLine], back: [ReadLine]) -> Bool {
+        let name = GuideMatcher.words(player)
+        guard GuideMatcher.isPersonName(name),
+              front.contains(where: { GuideMatcher.words($0.text).starts(with: name) }) else { return false }
+
+        let header = backHeader(back)
+        var labels = header.map(\.text)
+        // Some headings stack the given name and surname on two centered lines.
+        for (first, last) in zip(header, header.dropFirst()) {
+            guard first.text.allSatisfy(\.isLetter), last.text.allSatisfy(\.isLetter),
+                  abs(first.x + first.width / 2 - last.x - last.width / 2) <= 0.1,
+                  abs(first.y - last.y) <= 2 * max(first.height, last.height) else { continue }
+            labels.append(first.text + " " + last.text)
+        }
+        // A fuzzy match can be a different athlete. This path has no
+        // independent crop to resolve a spelling difference.
+        let other = GuideMatcher.words(OnDeviceVisionEngine.parseCardText(lines: labels).player)
+        return !GuideMatcher.isPersonName(other) || other == name
+    }
+
+    /// Review drafts also receive unreadable results. Keep the actual evidence,
+    /// rotations and suggestions, without presenting a candidate as a saved player.
+    private static func reviewPair(_ reading: DeviceCardReading) -> DeviceCardReading {
+        var review = reading
+        review.confidence = .unreadable
+        review.player = ""
+        review.team = ""
+        review.playerPosition = ""
+        review.cardNumber = review.evidence?.number ?? ""
+        review.identifyNote = "The front does not confirm this identity. Check the scan pair."
+        review.evidence?.warning = review.identifyNote
+        review.evidence?.sure = false
+        return review
     }
 
     // MARK: - Field Helpers
@@ -579,11 +640,15 @@ public enum OnDeviceCardReader {
         return GuideMatcher.lettersApart(Array(left.utf8), Array(right.utf8), limit: 1) != nil
     }
 
+    private static func backHeader(_ lines: [ReadLine]) -> [ReadLine] {
+        lines.prefix(6).filter { $0.y <= 0.25 }
+    }
+
     /// A separate number above a player and position (e.g. “NAME • QB”).
     /// Keep dates and draft picks in the biography out of card numbers.
     private static func playerHeading(back: [ReadLine], frontName: String) -> (name: String, number: String)? {
         guard GuideMatcher.isPersonName(GuideMatcher.words(frontName)) else { return nil }
-        let header = back.prefix(6).filter { $0.y <= 0.25 }
+        let header = backHeader(back)
         let numbers = header.prefix(3).compactMap { GuideMatcher.loneNumber($0.text) }
         guard numbers.count == 1, let number = numbers.first else { return nil }
         for line in header {

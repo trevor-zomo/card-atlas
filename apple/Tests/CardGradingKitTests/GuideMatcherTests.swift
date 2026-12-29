@@ -333,9 +333,15 @@ struct GuideMatcherTests {
         let back = [line("442", 0.05, 0.08, 0.08, 0.035),
                     line("ANGELS TEAM RECORDS", 0.2, 0.08, 0.74, 0.04), line("BATTING"),
                     line("Games"), line("156"), line("BART JOHNSON"), line("© TOPPS")]
-        let match = GuideMatcher(guide: list).match(sides: [[line("ANGELS")], back])
+        let matcher = GuideMatcher(guide: list)
+        let match = matcher.match(sides: [[line("ANGELS")], back])
         #expect(match.candidates.first?.card.number == "442")
         #expect(match.candidates.first?.evidence.number == .printed)
+        let reading = OnDeviceCardReader.interpret(
+            front: SideOCRResult(lines: [line("ANGELS")]), back: SideOCRResult(lines: back), matcher: matcher
+        )
+        #expect(reading.isIdentifiable && reading.confidence == .sure && reading.player == "CALIFORNIA ANGELS")
+        #expect(reading.evidence?.number == "442" && reading.evidence?.warning.isEmpty == false)
     }
 
     @Test("Team records date the achievements, even when the card has no copyright year")
@@ -359,8 +365,22 @@ struct GuideMatcherTests {
         let reading = OnDeviceCardReader.interpret(
             front: SideOCRResult(lines: front), back: SideOCRResult(lines: back), matcher: matcher
         )
+        #expect(reading.isIdentifiable && reading.confidence == .sure)
         #expect(reading.player == "BRAVES TEAM" && reading.year == "1971")
         #expect(reading.evidence?.number == "652" && reading.evidence?.back != "HANK AARON")
+        #expect(reading.evidence?.front == "" && reading.evidence?.warning.isEmpty == false)
+        for fragment in ["lettering O", "blur O E", "Злани Вкатна,"] {
+            let noisy = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: front + [line(fragment)]), back: SideOCRResult(lines: back), matcher: matcher
+            )
+            #expect(noisy.isIdentifiable && noisy.player == "BRAVES TEAM" && noisy.evidence == reading.evidence)
+        }
+        for extra in ["HANK AARONN", "UNLISTED PLAYER", "YANKEES"] {
+            let mixed = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: front + [line(extra)]), back: SideOCRResult(lines: back), matcher: matcher
+            )
+            #expect(!mixed.isIdentifiable && mixed.evidence?.sure == false)
+        }
 
         let conflict = matcher.match(sides: [front, back + [line("© 1972 TOPPS")]])
         #expect(conflict.confidence == .unsure && conflict.candidates.first?.evidence.year == .conflict)
@@ -519,6 +539,15 @@ struct GuideMatcherTests {
         for sides in [[team, back("A. MESSERSMITH")], [[team[1]], back("ANDY MESSERSMITH")], [back("ANDY MESSERSMITH")]] {
             let angels = lists.match(sides: sides)
             #expect(angels.confidence == .sure && angels.candidates.first?.id == "1975|topps|442")
+        }
+        // A club-only front also supports an ordinary numbered team heading.
+        // It cannot support a different club, even with a strong checklist match.
+        for front in ["ANGELS", "YANKEES"] {
+            let read = OnDeviceCardReader.interpret(front: SideOCRResult(lines: [line(front)]),
+                back: SideOCRResult(lines: back("ANDY MESSERSMITH")), matcher: lists)
+            #expect(read.isIdentifiable == (front == "ANGELS"))
+            #expect(read.evidence?.sure == (front == "ANGELS"))
+            #expect(read.evidence?.warning.isEmpty == false)
         }
         let misread = lists.match(sides: [back("ANDY MESSERSMITH", of: "CALIFORNIA ANGEIS")])
         #expect(misread.confidence != .unsure && misread.candidates.first?.id == "1975|topps|442")

@@ -544,6 +544,29 @@ public struct GuideMatcher: Sendable {
         return last != "BLUE" && clubs.contains(last)
     }
 
+    /// A team card can print just the club on the front, e.g. ANGELS for
+    /// CALIFORNIA ANGELS. A second club or a player label makes that ambiguous.
+    static func teamFront(_ front: [ReadLine], player: String, matches title: String) -> Bool {
+        guard isTeam(title) else { return false }
+        // Stray lettering on a team photo can look like words followed by
+        // isolated initials. Require a readable surname before treating it as a player.
+        let name = words(player)
+        if isPersonName(name), let last = surname(of: name), last.count > 1 { return false }
+        func label(_ text: String) -> [String] { words(text).filter { $0 != "TEAM" && $0 != "CARD" } }
+        let club = label(title)
+        var found = false
+        for line in front {
+            let text = label(line.text)
+            guard !text.isEmpty else { continue }
+            if club.suffix(text.count).elementsEqual(text) || text.suffix(club.count).elementsEqual(club) {
+                found = true
+            } else if !clubs.isDisjoint(with: text) {
+                return false
+            }
+        }
+        return found
+    }
+
     /// What one photographed side says.
     private struct Side {
         var isBack = false
