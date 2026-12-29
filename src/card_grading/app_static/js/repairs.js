@@ -220,6 +220,17 @@ async function showRepair(cardId, around = "") {
     const identity = repairIdentityButton(cardId);
     repairBody.replaceChildren(nav, repairHeadline(entry),
       h("div", {className:"repair-pair"}, repairFace(entry,"front"), repairFace(entry,"back")));
+    // Repair responses can be newer than the open library. Only attach
+    // evidence to the same pair, never to neighbors or a proposed swap.
+    const card = centerCards().get(entry.card_id);
+    if (card && ["front_file", "back_file", "image_revision"].every(key => (card[key] || "") === (entry[key] || ""))) {
+      const summary = scanBacking(card);
+      if (summary) repairBody.append(summary);
+      else if (card.protection || card.grade_review?.action === "verify") {
+        const originals = originalButtons(card);
+        if (originals.length) repairBody.append(h("div", {className:"original-actions"}, originals));
+      }
+    }
     if (issues.length) repairBody.append(captureIssues(issues));
     if (data.suggestion) repairBody.append(repairSuggestion(entry,data.suggestion));
     if (data.can_dismiss) {

@@ -710,6 +710,7 @@
         <div class="stage-bar" id="stage-bar" hidden></div>
         <section id="findings-panel" aria-label="Scan findings" hidden></section>
         <div id="boundary-info" role="status" hidden></div>
+        <div id="scan-backing" class="scan-backing" hidden></div>
         <section id="loupe-panel" aria-label="Magnified corners" hidden>
           <div class="icard-head">
             <h3 id="loupe-title"></h3>
@@ -1097,10 +1098,11 @@
   </footer>
 </dialog>
 
-<dialog id="lightbox">
+<dialog id="lightbox" aria-labelledby="lightboxcap">
   <div class="lightbox-stage" id="lightboxstage">
     <div id="lightbox-media"><img id="lightboximg" alt="" draggable="false"></div>
   </div>
+  <div id="original-data" aria-live="polite" hidden></div>
   <div class="bar">
     <span id="lightboxcap"></span>
     <div class="lightbox-tools">

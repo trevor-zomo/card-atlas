@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -56,6 +56,7 @@ function element(id, given) {
     setAttribute(name, value) { kept[name] = String(value); },
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 0, height: 0 }),
     replaceChildren(...nodes) { kept.children = nodes; }, append(...nodes) { kept.children.push(...nodes); },
+    prepend(...nodes) { kept.children.unshift(...nodes); },
   }, given);
   return new Proxy(kept, {
     get: (target, name) => name in target ? target[name] : typeof name === "symbol" || name === "then" ? undefined : () => undefined,
@@ -541,6 +542,146 @@ async function verifyFeeder(html) {
   page.fetch = fixtureFetch;
   return {confirmed:attempts.length, pilot:attempts.filter(path => path === pilotPath).length,
     calibration:attempts.filter(path => path === "/api/calibration").length, protected:protectedCount};
+}
+
+// Keep the saved, aligned result independent of the raw scanner direction,
+// the open crop and the extra rows in a single original JPEG.
+async function verifyPaperGuides() {
+  const run = expression => vm.runInContext(expression, page), $ = getElementById;
+  const {backingCoverage, scanBacking, paperGuides, incomingReadings, renderInspection, renderCardReview,
+    renderAiPanel, aiGradeCurrentCard, openLightbox, openOriginal} = run(`({backingCoverage, scanBacking,
+      paperGuides, incomingReadings, renderInspection, renderCardReview, renderAiPanel, aiGradeCurrentCard,
+      openLightbox, openOriginal})`);
+  const back = {paired:true, dpi:600, cut:true, raw:{leading:0, trailing:7, left:510, right:513},
+    saved:{leading:0, trailing:3, left:14, right:13}, overhang:{leading:9, trailing:1},
+    shadows:["leading"], paper_end:2151, retained:2151, extra:211};
+  const front = {...back, extra:0, retained:2362};
+  const supported = "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right";
+  const review = "back bottom-left|back bottom-right";
+  const card = {card_id:"pass 2", duplicate:"rescan", same_as:"copy-A", front_file:"f.jpg", back_file:"b.jpg",
+    dpi:"600", front_original:"f.tif", back_original:"b.tif", front_backing:JSON.stringify(front),
+    back_backing:JSON.stringify(back), backing_sites:supported, backing_review:review,
+    grade_review:{action:"inspect", front_corners:4, back_corners:4}};
+  const changed = edits => ({...card, ...edits});
+  const summary = edits => words(scanBacking(changed(edits)));
+  const all = changed({backing_sites:supported + "|" + review, backing_review:""});
+  const saved = run("({cards:state.cards, selected, stageMode, reviewPanel, loupeSide})");
+  page.paperCards = [changed({card_id:"copy-A", duplicate:"", same_as:"other"}), card,
+    changed({card_id:"other", duplicate:"", same_as:"copy-A"})];
+  run('state.cards = paperCards; selected = "pass 2"; stageMode = "card"; reviewPanel = "review"; loupeSide = "back"');
+  const dialog = $("lightbox"), image = $("lightboximg"), media = $("lightbox-media"), panel = $("original-data");
+  dialog.showModal = () => { dialog.open = true; };
+  media.style.setProperty = (name, value) => { media.style[name] = value; };
+  media.querySelector = selector => {
+    const found = media.children.find(node => "." + node.className === selector);
+    if (found) found.remove = () => { media.children = media.children.filter(n => n !== found); };
+    return found;
+  };
+  page.getComputedStyle = () => ({width:"324px", height:"295.25px"});
+  $("lightboxstage").getBoundingClientRect = () => ({width:350, height:400});
+  $("lb-guides").getAttribute = name => $("lb-guides")[name];
+  Object.assign(image, {src:"", naturalWidth:2592, naturalHeight:2362, decode:async () => {}});
+  const find = (node, tag) => !node?.children ? [] : [node, ...node.children.flatMap(n => find(n, tag))]
+    .filter(n => n.tagName === tag);
+  const before = requests;
+  renderInspection(card);
+  renderCardReview(card);
+  renderAiPanel(card);
+  await aiGradeCurrentCard();
+  assert.equal(requests, before);
+  assert.equal(image.src, "", "No originals on initial card render");
+  const text = words($("scan-backing"));
+  for (const label of ["8/8 measured", "6/8 supported", "primary copy-A", "Back bottom-left, bottom-right",
+    "AI grading paused", "211 unverified rows"]) assert.ok(text.includes(label), label);
+  assert.ok(!words($("review-summary")).includes("Get AI grade") && $("ai-panel").hidden);
+  assert.ok(!words($("loupe-grid")).includes("Unsupported"), "No primary-axis labels on unaligned crops");
+  assert.equal(scanBacking({}), null);
+  assert.equal(scanBacking({backing_conflicts:"none", backing_review:"none"}), null);
+  assert.equal(scanBacking(changed({protection:"detected"})), null);
+  assert.equal(scanBacking(changed({grade_review:{action:"verify"}})), null);
+  assert.match(summary({backing_sites:"none"}), /0\/8 supported/);
+  assert.match(summary({backing_sites:"missing"}), /Restore the missing/);
+  assert.match(summary({backing_sites:"unverified"}), /Support unknown.*original Epson/);
+  assert.match(summary({backing_sites:"", backing_review:""}), /Measure the saved scans/);
+  assert.match(summary({back_backing:JSON.stringify(front)}), /extra JPEG rows in the linked originals/);
+  assert.match(summary({front_original:"", back_original:""}), /No originals available/);
+  assert.match(summary({backing_sites:"back leftish"}), /Support unknown.*check the saved corner/i);
+  assert.match(summary({backing_sites:supported + "|front top-left"}), /6\/8 supported/);
+  assert.match(summary({backing_review:"front top-left"}), /Support unknown.*check the saved corner/i);
+  assert.match(summary({grade_review:{front_corners:0}}), /0\/4 front measured/);
+  assert.match(summary({backing_conflicts:"back top-left|front centering|back left"}), /Front centering.*Back top-left, left/);
+  assert.equal(backingCoverage(all).held, false);
+  assert.ok(backingCoverage({...all, backing_conflicts:"back top-left"}).held);
+  assert.ok(backingCoverage({...all, grade_review:{advice:"AI grading stays paused because this pair is incomplete."}}).held);
+  for (const broken of ["[", "null", "{}", "[]", "false"]) assert.match(summary({front_backing:broken}), /could not be read/);
+  for (const [record, problem] of [[{dpi:300}, /resolution/], [{issue:"outline"}, /single outline/],
+    [{issue:"padding"}, /padding/], [{paired:false}, /original Epson/]])
+    assert.match(summary({front_backing:JSON.stringify({...front, ...record})}), problem);
+  assert.match(words(incomingReadings({raw:{leading:0, trailing:null, left:-1, right:"99"}})), /0 px.*—/);
+  assert.doesNotMatch(words(incomingReadings({raw:{left:-1, right:"99"}})), /-1|99|undefined|NaN/);
+
+  for (const invalid of [{paired:false}, {paired:"true"}, {extra:-1}, {extra:212}, {extra:"211"}, {retained:0},
+    {paper_end:0}, {paper_end:2152}, {paper_end:1.5}, {retained:undefined}])
+    assert.equal(paperGuides({...back, ...invalid}, 2362), null);
+  assert.equal(paperGuides({...back, paper_end:null}, 2362).end, null);
+  assert.equal(paperGuides({paired:true, paper_end:2151, extra:0}, 2362).end, 2151);
+  assert.equal(paperGuides(front, 2362).extra, 0);
+  const original = find($("scan-backing"), "BUTTON").find(b => words(b).includes("Original back"));
+  await original.onclick();
+  assert.equal(image.src, "/image/original/pass%202/back");
+  assert.equal(find(panel, "A")[0].href, image.src);
+  assert.equal(find(panel,"OPTION").length, 4, "A possible duplicate is a different physical card");
+  assert.match(words(panel), /Paper and TIFF end · 2151 rows.*211 extra JPEG rows · unverified/);
+  assert.match(words(panel), /Leading 0 px 0 px 9 px Trailing 7 px 3 px 1 px/);
+  assert.match(words(panel), /Possible shadow/);
+  const guide = () => media.querySelector(".paper-guide");
+  assert.equal(guide().children.length, 2);
+  assert.equal(guide().children[0].style.height, 211 / 2362 * 100 + "%");
+  assert.equal(guide().children[1].style.top, 2151 / 2362 * 100 + "%");
+  $("lb-guides").onclick();
+  assert.equal($("lb-guides")["aria-pressed"], "false");
+  find(panel, "BUTTON").find(b => words(b).includes("Trailing")).onclick();
+  assert.equal($("lb-zoom").textContent, "100%");
+  assert.match(media.style.transform, /scale\(8\)/);
+  await openOriginal(card, "front", front);
+  assert.match(words(panel), /Paper end · 2151 rows.*TIFF end · 2362 rows/);
+  assert.ok(guide().children.every(n => n.className !== "paper-tail"));
+  await openOriginal(card, "back", {...back, extra:1});
+  assert.ok(!guide() && $("lb-guides").hidden && words(panel).includes("disagree"));
+  await openOriginal(card, "back", {...back, paired:false});
+  assert.ok(!guide() && !words(panel).includes("Leading 1:1") && words(panel).includes("No matching Epson transfer"));
+  image.decode = async () => { throw Error("Missing original"); };
+  await openOriginal(card, "back", back);
+  assert.match(words(panel), /Couldn’t load.*Retry/);
+  assert.ok(!guide());
+  let release;
+  image.decode = () => new Promise(resolve => { release = resolve; });
+  const late = openOriginal(card, "back", back);
+  openLightbox("/image/corner/p/face/tl", "A different scan");
+  release();
+  await late;
+  assert.ok(panel.hidden && !guide() && $("lb-guides").hidden);
+  assert.equal(image.src, "/image/corner/p/face/tl");
+  const fetch = page.fetch, repair = $("repair-dialog");
+  const entry = {card_id:"copy-A", front_file:"f.jpg", back_file:"b.jpg", image_revision:"", place:1, total:1};
+  page.fetch = async url => {
+    assert.equal(url, "/api/repairs?card_id=copy-A");
+    return {ok:true, json:async () => ({card:entry, issues:[], neighbors:[]})};
+  };
+  repair.open = true;
+  await run('showRepair("copy-A")');
+  assert.match(words($("repair-body")), /6\/8 supported.*Original front.*Original back/);
+  entry.image_revision = "new";
+  await run('showRepair("copy-A")');
+  assert.doesNotMatch(words($("repair-body")), /supported|Original front|Original back/);
+  assert.match(words($("repair-body")), /Replace front/);
+  repair.open = false;
+  page.fetch = fetch;
+  renderInspection({front_file:"legacy.jpg", grade_review:{front_corners:2}});
+  assert.ok($("scan-backing").hidden && !$("scan-backing").children.length);
+  page.savedPaperState = saved;
+  run("state.cards = savedPaperState.cards; ({selected, stageMode, reviewPanel, loupeSide} = savedPaperState)");
+  return {measured:8, supported:6, unverified:211};
 }
 
 (async () => {
@@ -1803,6 +1944,7 @@ async function verifyFeeder(html) {
   if (moment && !errors.length) report.wrong = await moment();
   report.tiles = getElementById("grid").children.length;
   if (testFeeder && !errors.length) report.feeder = await verifyFeeder(html);
+  if ((flags.includes("--paper") || sample && !flags.length) && !errors.length) report.paper = await verifyPaperGuides();
   if (flags.length && feedRequests.length) report.feedRequests = feedRequests;
   report.errors = errors;
   if (errors.length) process.exitCode = 1;
