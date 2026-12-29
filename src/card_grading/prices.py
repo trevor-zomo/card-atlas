@@ -834,15 +834,19 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
     from card_grading import match_evidence
 
+    # A disputed amount from a legacy catalogue might have been entered by hand.
+    # Keep it off the current card and out of the totals without deleting the value during refresh.
+    unattributed = not row.get("price_product") and row.get("price_binding") == "review"
     if pair_flagged(row) or match_evidence.pair_hold(row):
-        forget_prices(row)
+        if not unattributed:
+            forget_prices(row)
         return True
     if row.get("card_code") or not row.get("card_id"):
         return False
     if drafts is None:
         drafts = identity_drafts.records(library, ids=[row["card_id"]])
     record = identity_drafts.current(library, row, drafts)
-    if disputed_reading(record):
+    if disputed_reading(record) and not unattributed:
         forget_prices(row)
     return bool(record)
 

@@ -20,6 +20,7 @@ from card_grading import (
     identity_drafts,
     identity_review,
     measurement_review,
+    prices,
     scan_backing,
     scanner_evidence,
     specimens,
@@ -70,7 +71,7 @@ def saved(tmp_path, monkeypatch):
         api.close()
 
 
-def check_hold(api):
+def check_hold(api, *, disputed_prices=False):
     _, rows = app.read_catalogue(api.library)
     row, cid = rows[0], rows[0]["card_id"]
     state = api.state()
@@ -80,7 +81,12 @@ def check_hold(api):
         assert not any(result.get(k) for k in ("condition_grade", "scan_grade", "ai_grade", "ai_ev",
                                                "grading_gain", "long_gain", "judged_grade", "corners_seen"))
         assert not result["grade_review"]["prediction"] and not result["grade_review"]["ceiling"]
-        assert result["price_ungraded"] == "4.00" and result["price_psa9"] == "200.00"
+        assert row["price_ungraded"] == "4.00" and row["price_psa9"] == "200.00"
+        if disputed_prices:
+            assert row["price_binding"] == "review" and result["price_unconfirmed"]
+            assert not result["price_ungraded"] and not result["price_psa9"]
+        else:
+            assert result["price_ungraded"] == "4.00" and result["price_psa9"] == "200.00"
         assert result["edit_version"] == activity.version(row)
     assert state["submission"]["net"] == "-25.00"
     line, = csv.DictReader(io.StringIO(api.submission_csv().decode()))
@@ -140,10 +146,13 @@ def test_old_indirect_links_cannot_hide_a_missing_page_from_the_original(saved):
     check_hold(api)
 
 
-def test_identification_conflict_is_a_real_hold_before_any_model_or_export(saved):
+@pytest.mark.parametrize("hand", [False, True])
+def test_identification_conflict_is_a_real_hold_before_any_model_or_export(saved, hand):
     api = saved
     columns, (row,) = app.read_catalogue(api.library)
     row.update(dict.fromkeys((*app_cards.CODE_FIELDS, "card_code"), ""))
+    if hand:
+        row.update(price_product=prices.BY_HAND)
     app.write_catalogue(api.library, columns, [row])
     row, = app.read_catalogue(api.library)[1]
     cid = row["card_id"]
@@ -151,11 +160,16 @@ def test_identification_conflict_is_a_real_hold_before_any_model_or_export(saved
                                     version=identity_drafts.version(api.library, row, {}),
                                     reading={"evidence": {"front": "ALPHA AARON", "back": "BRAVO BROWN"}}))
     assert identity_review.needs_pair_check(api.library, row)
-    check_hold(api)
+    check_hold(api, disputed_prices=not hand)
     with pytest.raises(app.ApiError):
         api.measure_card(cid)
     api.assess({"redo": True})
-    check_hold(api)
+    check_hold(api, disputed_prices=not hand)
+    for redo in (False, True):
+        retained, = app.read_catalogue(api.library)[1]
+        assert not prices.price_row(retained, api.library, redo=redo)
+        assert retained["price_ungraded"] == "4.00" and retained["price_psa9"] == "200.00"
+        assert prices.unconfirmed_price(retained) == (not hand)
 
 
 def test_an_unresolved_print_cannot_override_the_feed_edge(saved, monkeypatch):
