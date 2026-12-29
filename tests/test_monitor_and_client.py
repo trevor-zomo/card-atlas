@@ -94,7 +94,7 @@ def test_pricing_display_without_exact_prices(js_runtime):
     inspection = (ROOT / "src/card_grading/app_static/js/inspection.ts").read_text()
     rim = inspection[inspection.index("function hasRimChecks("):inspection.index("// Saved labels use")]
     gate = rim.replace("row?: RimChecks): boolean", "row)") + inspection[
-        inspection.index("function aiGradingPaused("):inspection.index("// Row counts mark")]
+        inspection.index("function disputedReturn("):inspection.index("// Row counts mark")]
     gate = gate.replace("card: InspectionCard): boolean", "card)")
     subprocess.run([js_runtime, "-"], input=gate + quotes + panel + """
 const assert = require("node:assert/strict");
@@ -102,7 +102,8 @@ const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, mone
 const backingCoverage = () => null;
 let result;
 function h(tag, attrs, ...parts) { return parts.join(" "); }
-function $() { return {replaceChildren(...parts) { result = parts.join(" "); }}; }
+const aiPanel = {replaceChildren(...parts) { result = parts.join(" "); }};
+function $(id) { assert.equal(id, "ai-panel"); return aiPanel; }
 const state = {settings:{fee:20}};
 const card = {card_id:"priced", price_product:"entered by hand", ai_grade:9,
   ai_prob_map:Object.fromEntries(Array.from({length:10}, (_, i) => [i+1,i === 8 ? 1 : 0]))};
@@ -141,6 +142,15 @@ card.front_file = "front.jpg";
 card.back_file = "back.jpg";
 renderAiPanel(card);
 assert.ok(result.includes("Expected gain vs. raw"));
+for (const dispute of [{grading_status:"conflict"}, {grading_conflict:"Check original"},
+                       {grading_status:"returned", specimen_id:"copy1"}]) {
+  renderAiPanel({...card, ...dispute});
+  assert.equal(aiPanel.hidden, true);
+  assert.equal(result, "");
+  renderAiPanel(card);
+  assert.equal(aiPanel.hidden, false);
+  assert.ok(result.includes("Expected gain vs. raw"));
+}
 // A tiny unquoted tail cannot round up to full coverage, even with a stale true flag.
 card.ai_prob_map[9] = .99999;
 card.ai_prob_map[10] = .00001;
