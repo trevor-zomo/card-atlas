@@ -123,13 +123,21 @@ def _files(library: Path, row: dict) -> tuple[bytes, bytes]:
     return read(paths[0]), read(paths[1])
 
 
-def _repeated(front: bytes, back: bytes) -> bool:
+def _repeated(front: bytes, back: bytes, *, saved: bool = False) -> bool:
+    """The Mac helper receives JPEG only. In-place review can include legacy single-frame PNGs."""
     with Image.open(io.BytesIO(front)) as a, Image.open(io.BytesIO(back)) as b:
+        identical = front == back
+        previews = []
         for image in (a, b):
-            if image.format != "JPEG" or image.width * image.height > 32_000_000:
-                raise ApiError("Check the two saved JPEGs.")
+            png = saved and image.format == "PNG" and image.n_frames == 1
+            if (image.format != "JPEG" and not png) or image.width * image.height > 32_000_000:
+                raise ApiError("Check both saved images." if saved else "Check the two saved JPEGs.")
             image.load()
-        return front == back or reader_pair.repeated_face(a, b)
+            # Retain the detector's exact thumbnail and release full pixels before the next decode.
+            if not identical:
+                previews.append(Image.fromarray(reader_pair._grey(image)))
+            image.close()
+        return identical or reader_pair.repeated_face(*previews)
 
 
 def _wrong_sport(reading: dict) -> bool:

@@ -28,26 +28,38 @@ def _prior_pair(root: Path, files: tuple, stamps: tuple) -> str:
 
     row = {side + "_file": path for side, (path, _) in zip(("front", "back"), files, strict=True)}
     images = local_reader._files(root, row)
-    if any(hashlib.sha256(data).hexdigest() != expected for data, (_, expected) in zip(images, files, strict=True)):
+    if any(expected and hashlib.sha256(data).hexdigest() != expected
+           for data, (_, expected) in zip(images, files, strict=True)):
         return REVIEW
-    return match_evidence.REPEATED_FACE if local_reader._repeated(*images) else ""
+    return match_evidence.REPEATED_FACE if local_reader._repeated(*images, saved=True) else ""
+
+
+def managed_pair(row: dict) -> bool:
+    """External clients return labels for working pictures stored under images/."""
+    return all(isinstance(name, str) and name.startswith("images/")
+               for name in (row.get("front_file"), row.get("back_file")))
 
 
 def previous_pair_issue(library: Path, row: dict) -> str:
-    """Older archived Mac reads predate the full-panel check and the media receipt.
+    """Older device reads can predate both the full-panel check and scanner receipts.
 
     Reconsider the actual pair, never other copies with the same printed identity.
     A negative test cannot identify a card or authorize a rescan link.
     """
-    if (row.get(MEDIA) or row.get("read_source") != "device" or row.get("read_by") != "Mac"
-            or not row.get("card_code") or not (row.get("folder_originals") or row.get("source_digest")
-                                                or row.get("scan_pairing") == "direct")):
+    if row.get("read_source") != "device" or row.get("read_by") == "hand" or not row.get("card_code"):
+        return ""
+    return working_pair_issue(library, row)
+
+
+def working_pair_issue(library: Path, row: dict) -> str:
+    """A text confirmation cannot establish a second face when the pixels contradict it."""
+    if not managed_pair(row):
         return ""
     from card_grading import app_cards
 
     try:
         root = library.resolve()
-        files = tuple((row[side + "_file"], row[side + "_crop_sha256"]) for side in ("front", "back"))
+        files = tuple((row[side + "_file"], row.get(side + "_crop_sha256") or "") for side in ("front", "back"))
         if not app_cards.intact_sources(root, row):
             return REVIEW
         stamps = tuple(scanner_evidence.file_stamp(root / path) for path, _ in files)
@@ -57,6 +69,20 @@ def previous_pair_issue(library: Path, row: dict) -> str:
     except (ApiError, Image.DecompressionBombError, KeyError, OSError, RuntimeError, TypeError, ValueError, cv2.error):
         pass
     return REVIEW
+
+
+def device_pair(library: Path, row: dict) -> tuple[ReadPair, bool]:
+    """Tie a returned reading to the current pair. This is not proof of what a remote reader saw."""
+    from card_grading import local_reader
+
+    try:
+        images = local_reader._files(library, row)
+        observed = ReadPair(library, row, images, lambda: None)
+        repeated = local_reader._repeated(*images, saved=True)
+        observed.check()
+        return observed, repeated
+    except (Image.DecompressionBombError, OSError, RuntimeError, TypeError, ValueError, cv2.error) as exc:
+        raise ApiError(REVIEW, HTTPStatus.CONFLICT) from exc
 
 
 def _media_key(library: Path, row: dict) -> str:

@@ -501,7 +501,7 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
 def apply_identity(app, row, record, fields, *, checked_pair=False):
     """Change a validated row in memory. The caller reconciles copy links and commits once."""
     size = match_evidence.scan_size(app.library, row)
-    if issue := reader_images.previous_pair_issue(app.library, row):
+    if issue := reader_images.working_pair_issue(app.library, row):
         raise ApiError(issue + " Correct the images in Scan repair before confirming.")
     if (_saved_conflict(app.library, row) or _pair_problem(_reading(row, record), size)) and checked_pair is not True:
         raise ApiError("Check that both scans belong to this physical card before confirming.")

@@ -32,7 +32,8 @@ def studio(tmp_path, monkeypatch):
     monkeypatch.setattr(identify, "_ask", unexpected)
     (tmp_path / "images").mkdir()
     for side in ("front", "back"):
-        Image.new("RGB", (300, 420), "blue").save(tmp_path / "images" / f"{side}.jpg")
+        color = "red" if side == "front" else "blue"
+        Image.new("RGB", (300, 420), color).save(tmp_path / "images" / f"{side}.jpg")
     sets.add_sets(tmp_path, [
         ("1996", "Topps Basketball", ["Alex Smith #138|3|20|55"] +
          [f"Other Player #{n}|1" for n in range(1, 8)], "base"),

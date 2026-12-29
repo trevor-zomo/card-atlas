@@ -431,7 +431,8 @@ def test_price_only_size_alternative_can_veto_but_not_confirm_a_printing(local, 
                                            (f"1975,{listed},320,PETE ROSE\n" if listed else ""))
     for side, filename in FILES.items():
         mini = size == "mini" or (size == "mixed" and side == "back_file")
-        Image.new("RGB", (680, 950) if mini else (750, 1050), "red").save(root / filename, dpi=(300, 300))
+        color = "red" if side == "front_file" else "blue"
+        Image.new("RGB", (680, 950) if mini else (750, 1050), color).save(root / filename, dpi=(300, 300))
     columns, (row,) = read_catalogue(root)
     row.update(dpi="300", capture_source="photo" if size == "photo" else "scanner",
                card_size=size if size in {"standard", "mini"} else "")
@@ -515,7 +516,8 @@ def test_an_incomplete_guide_cannot_overrule_an_independently_measured_size(loca
         f"year,brand,card_number,player,price_ungraded,source,as_of\n1975,{edition},320,PETE ROSE,30,fixture,\n")
     for side, filename in FILES.items():
         mini = measured == "mini" or (measured == "mixed" and side == "back_file")
-        Image.new("RGB", (680, 950) if mini else (750, 1050), "blue").save(root / filename, dpi=(300, 300))
+        color = "red" if side == "front_file" else "blue"
+        Image.new("RGB", (680, 950) if mini else (750, 1050), color).save(root / filename, dpi=(300, 300))
     columns, (blank,) = read_catalogue(root)
     blank.update(capture_source="scanner", dpi="300", card_size=saved)
     code = identify.card_code(*(card[field] for field in identify.CODE_FIELDS))
@@ -547,8 +549,8 @@ def test_measured_mini_can_use_its_own_checklist_without_a_standard_listing(loca
     (root / sets.CHECKLIST_FILE).write_text("year,brand,card_number,player\n1975,TOPPS MINI,320,PETE ROSE\n")
     (root / prices.GUIDE_FILE).write_text(
         "year,brand,card_number,player,price_ungraded,source,as_of\n1975,TOPPS MINI,320,PETE ROSE,700,mini,\n")
-    for filename in FILES.values():
-        Image.new("RGB", (680, 950), "red").save(root / filename, dpi=(300, 300))
+    for filename, color in zip(FILES.values(), ("red", "blue"), strict=True):
+        Image.new("RGB", (680, 950), color).save(root / filename, dpi=(300, 300))
     columns, (row,) = read_catalogue(root)
     row.update(dpi="300", capture_source="scanner", card_size="mini")
     write_catalogue(root, columns, [row])
@@ -565,8 +567,8 @@ def test_measured_mini_can_use_its_own_checklist_without_a_standard_listing(loca
 
 def test_explicit_mini_cannot_select_an_unlisted_edition_on_a_measured_standard_pair(local):
     root = local.library
-    for filename in FILES.values():
-        Image.new("RGB", (750, 1050), "blue").save(root / filename, dpi=(300, 300))
+    for filename, color in zip(FILES.values(), ("red", "blue"), strict=True):
+        Image.new("RGB", (750, 1050), color).save(root / filename, dpi=(300, 300))
     columns, (row,) = read_catalogue(root)
     row.update(dpi="300", capture_source="scanner", card_size="standard")
     write_catalogue(root, columns, [row])

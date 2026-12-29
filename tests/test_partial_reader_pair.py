@@ -17,8 +17,8 @@ from card_grading import (
     reader_images,
     reader_pair,
 )
+from test_device_review import ROSE, rows
 from test_device_review import api as fixture_api
-from test_device_review import rows
 from test_local_reader import answer, post, wait
 from test_reader_pair import _back
 
@@ -124,3 +124,64 @@ def test_saved_partial_pair_stops_before_reading_and_pricing(service, monkeypatc
     assert not draft["suggestions"]
     item, = service.state()["identity_queue"]["items"]
     assert item["check_pair"] and not item["can_read_local"]
+
+
+def external():
+    return ROSE | dict(read_by="OfflineQA", evidence=dict(front="PETE ROSE", back="PETE ROSE",
+                                                       number="320", warning="", sure=False, twin=False))
+
+
+@pytest.mark.parametrize("identical", [False, True])
+def test_duplicate_panels_block_saved_external_read_before_adoption(service, identical):
+    root = service.library
+    service.mac_reader = root / "fixture-reader"
+    source = _back(3)
+    panel = source if identical else partial(source, True)
+    (root / "images/A-front.jpg").write_bytes(encoded(panel))
+    (root / "images/A-back.jpg").write_bytes(encoded(source))
+    before = rows(service)
+    with pytest.raises(app.ApiError, match="same side"):
+        service.device_read_card("A", external())
+    assert rows(service) == before
+    draft = identity_drafts.records(root)["A"]
+    assert draft["reading"]["read_warning"] == match_evidence.REPEATED_FACE
+    item, = service.state()["identity_queue"]["items"]
+    assert item["check_pair"] and not item["can_read_local"]
+    with pytest.raises(app.ApiError, match="Scan repair"):
+        identity_review.apply_identity(service, before[0], draft, ROSE, checked_pair=True)
+
+
+@pytest.mark.parametrize("reader", ["Mac", "OfflineQA"])
+@pytest.mark.parametrize("repeat", [False, True])
+def test_before_media_receipts_even_a_pair_without_crop_hashes_needs_two_sides(service, repeat, reader):
+    root = service.library
+    (root / "images/A-front.jpg").write_bytes(encoded(partial(_back(3), True)))
+    (root / "images/A-back.jpg").write_bytes(encoded(_back(3 if repeat else 4)))
+    columns, saved = app.read_catalogue(root)
+    first = saved[0]
+    assert not first.get("front_crop_sha256") and not first.get(reader_images.MEDIA)
+    first.update(ROSE, card_code="1975-TOPPS-320-ROSE", read_by=reader, read_source="device",
+                 read_front="PETE ROSE", read_back="PETE ROSE", read_number="320", sides="checked",
+                 price_ungraded="2.50", price_product="price guide: PETE ROSE #320")
+    app.write_catalogue(root, columns, saved)
+    for refresh in (True, False):
+        with closing(app.CardApp(root, "", "")) as api:
+            card = next(c for c in api.state()["cards"] if c["card_id"] == "A")
+            assert bool(card["card_code"]) is not repeat
+            assert bool(card["price_ungraded"]) is not repeat
+            if refresh:
+                prices.price_library(root, redo=True)
+            after = rows(api)[0]
+            assert after["card_code"] == first["card_code"] and bool(after["price_ungraded"]) is not repeat
+
+
+def test_saved_external_read_rechecks_media_after_replacement(service):
+    root = service.library
+    service.device_read_card("A", external())
+    row = rows(service)[0]
+    assert row[reader_images.MEDIA] and reader_images.current(root, row)
+    assert row["price_ungraded"] == "2.50"
+    (root / row["back_file"]).write_bytes((root / row["front_file"]).read_bytes())
+    assert not reader_images.current(root, row)
+    card = next(c for c in service.state()["cards"] if c["card_id"] == "A")
+    assert not card["card_code"] and not card["price_ungraded"]

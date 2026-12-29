@@ -747,6 +747,10 @@ class CardOpsMixin:
             candidate = row | cleaned | {"read_by": read_by, "identify_note": note}
             files = {key: row.get(key) for key in ("front_file", "back_file")}
             conflict = match_evidence.device_conflict(files | cleaned, proof, note)
+            if not observed and reader_images.managed_pair(row):
+                observed, repeated = reader_images.device_pair(self.library, row)
+                if repeated:
+                    conflict = match_evidence.REPEATED_FACE
             if (not conflict and proof and not proof["number"] and not proof["sure"] and not proof["warning"]
                     and not proof["twin"] and row.get("card_code")
                     and all(row.get(key) == cleaned.get(key) for key in CODE_FIELDS)):

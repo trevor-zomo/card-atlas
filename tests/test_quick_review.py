@@ -22,7 +22,7 @@ def api(tmp_path, monkeypatch):
         row = dict(card_id=str(i), batch="A" if i < 5 else "B", scanned_at="old", status="ok")
         for side in ("front", "back"):
             name = f"images/{i}_{side}.jpg"
-            Image.new("RGB", (240, 320), "gray").save(tmp_path / name)
+            Image.new("RGB", (240, 320), "gray" if side == "front" else "tan").save(tmp_path / name)
             row[side + "_file"] = name
         rows.append(row)
     rows[3].update(price_product=prices.BY_HAND, price_ungraded="99.00")
