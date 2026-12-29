@@ -94,7 +94,7 @@ def _records(db: sqlite3.Connection) -> dict[str, Reservation]:
     return values
 
 
-def records(library: Path, *, settled: bool = False) -> dict[str, Reservation]:
+def records(library: Path, *, settled: bool = False, _check=None) -> dict[str, Reservation]:
     """Read even a historical backup without migrating, rebuilding or creating a catalogue."""
     file = library / catalogue.CATALOGUE_DB_FILE
     try:
@@ -108,6 +108,8 @@ def records(library: Path, *, settled: bool = False) -> dict[str, Reservation]:
         if not before:
             if file.exists() or not closed:
                 raise CaptureError(_INVALID)
+            if _check:
+                _check(None, set(), {})
             return {}
         def snapshot(immutable: bool):
             uri = file.absolute().as_uri() + "?mode=ro" + ("&immutable=1" if immutable else "")
@@ -117,7 +119,10 @@ def records(library: Path, *, settled: bool = False) -> dict[str, Reservation]:
                 if (settled and "import_publications" in tables and db.execute(
                         "SELECT 1 FROM import_publications WHERE slot IN ('pending','committed')").fetchone()):
                     raise CaptureError("An interrupted import needs review. Keep both libraries.")
-                return _records(db) if "pilot_recoveries" in tables else {}
+                known = _records(db) if "pilot_recoveries" in tables else {}
+                if _check:
+                    _check(db, tables, known)
+                return known
 
         def current():
             stamp = evidence.file_stamp(file)
@@ -250,34 +255,79 @@ def check_pages(library: Path, checksums: set[str]) -> None:
     _check_archives(library, records(library), checksums)
 
 
-def _unclaimed(library: Path, item: Reservation, rows: list[dict], known: dict[str, Reservation]) -> None:
-    previous = known.get(item.load_id)
-    if previous is not None and item != previous:
-        raise CaptureError(_USED)
-    active = {value for _, value in item.claims}
+_DELETES = "SELECT payload FROM activity WHERE kind='delete' AND undone_by=''"
+
+
+def _owners(load_id: str, active: set[str], rows, deletions) -> None:
     for row in rows:
-        if row.get("load_id") == item.load_id or any(row.get(f"{side}_input_sha256") in active
-                                                      for side in ("front", "back")):
+        if not isinstance(row, dict):
+            raise CaptureError(_INVALID)
+        if row.get("load_id") == load_id or any(row.get(f"{s}_input_sha256") in active for s in ("front", "back")):
             raise CaptureError(_USED)
     # A deletion keeps an undoable card and all of its original evidence.
     # Recovering those same bytes first would make undo count a card twice.
-    for (raw,) in catalogue.review_data(library, "SELECT payload FROM activity "
-                                                "WHERE kind='delete' AND undone_by=''"):
+    for (raw,) in deletions:
         try:
             for change in json.loads(raw)["cards"].values():
                 if "index" not in change:
                     continue
                 old = {key: pair[0] for key, pair in change["values"].items()}
-                if (old.get("load_id") == item.load_id or any(
+                if (old.get("load_id") == load_id or any(
                         old.get(side + "_input_sha256") in active for side in ("front", "back"))):
                     raise CaptureError(_USED)
         except (TypeError, AttributeError, ValueError, KeyError, IndexError, RecursionError) as error:
             raise CaptureError(_INVALID) from error
+
+
+def _other_packages(library: Path, load_id: str, pages: set[str], active: set[str],
+                    known: dict[str, Reservation]) -> None:
     # Two separate interruptions can produce identical empty fragments. They
     # cannot supply evidence, even when their bytes happen to match a page.
-    if any(sha in active for key, other in known.items() if key != item.load_id for _, sha in other.pages):
+    if any(sha in active for key, other in known.items() if key != load_id for _, sha in other.pages):
         raise CaptureError(_USED)
-    _check_archives(library, known, {sha for _, sha in item.pages}, item.load_id)
+    _check_archives(library, known, pages, load_id)
+
+
+def preflight(library: Path, load_id: str, sealed, fragments) -> None:
+    """Reject known conflicts before physical review. Never migrate a CSV, reserve or publish here."""
+    originals = {name: sha for name, sha in sealed if evidence.PAGE.fullmatch(name)}
+    pages = set(originals.values())
+    if len(pages) != len(originals):
+        raise CaptureError("The same saved image appears more than once. Check the physical positions.")
+    parts = dict(fragments)
+    active = pages | set(parts.values())
+
+    def check(db, tables, known):
+        prior = known.get(load_id)
+        if prior and (dict(prior.pages) != originals or dict(prior.fragments) != parts):
+            raise CaptureError(_USED)
+        if prior and prior.published:
+            check_outcome(library, load_id, prior)
+            return  # Compare verifies and returns the permanent receipt instead of offering Add.
+        for table in ("import_acks", "upload_media"):
+            if table in tables and db.execute(f"SELECT 1 FROM {table} WHERE load_id=?", (load_id,)).fetchone():
+                raise CaptureError(_USED)
+        if "cards" in tables:
+            rows = (json.loads(raw) for raw, in db.execute("SELECT data_json FROM cards"))
+        else:
+            path = library / catalogue.CATALOGUE_FILE
+            if path.is_symlink():
+                raise CaptureError(_INVALID)
+            _, rows = catalogue._read_csv_raw(path)
+        _owners(load_id, active, rows, db.execute(_DELETES) if "activity" in tables else ())
+
+    known = records(library, _check=check)
+    if load_id not in known or not known[load_id].published:
+        _other_packages(library, load_id, pages, active, known)
+
+
+def _unclaimed(library: Path, item: Reservation, rows: list[dict], known: dict[str, Reservation]) -> None:
+    previous = known.get(item.load_id)
+    if previous is not None and item != previous:
+        raise CaptureError(_USED)
+    active = {value for _, value in item.claims}
+    _owners(item.load_id, active, rows, catalogue.review_data(library, _DELETES))
+    _other_packages(library, item.load_id, {sha for _, sha in item.pages}, active, known)
 
 
 def reserve(library: Path, source, decision: dict, *,

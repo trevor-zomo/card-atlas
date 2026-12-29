@@ -80,6 +80,7 @@ def compare(library: Path, name: str, load_id: str) -> dict:
         elif before.revision != revision:
             raise CaptureError(_REVIEW)
     if not before or not before.published:
+        recovery_reservations.preflight(library, load_id, source.sealed, source.observed_fragments)
         positions = _positions(library / capture.FAILED_SCANS_DIR / name, source)
         result.update(published=False, source_revision=revision, positions=positions)
     source.verify_unchanged(library, review.pairs)

@@ -7,6 +7,7 @@ import hashlib
 import threading
 import time
 import traceback
+from functools import partial
 from http import HTTPStatus
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from card_grading import (
     prices,
     protection,
     recovery_inventory,
+    recovery_reservations,
     recovery_transfer,
     rescan_center,
     scanner_evidence,
@@ -800,7 +802,8 @@ class PipelineMixin:
 
     def inspect_failed_scan(self, options: dict) -> dict:
         """Account for an interrupted pilot on disk without reserving the feeder or importing pages."""
-        return self._read_failed_scan(options, recovery_inventory.inspect_saved_pilot)
+        inspect = partial(recovery_inventory.inspect_saved_pilot, _preflight=recovery_reservations.preflight)
+        return self._read_failed_scan(options, inspect)
 
     def compare_failed_scan(self, options: dict) -> dict:
         """Show just the intact pairs with a decision bound to this library and its entire saved load."""
@@ -873,6 +876,13 @@ class PipelineMixin:
             current()
             if self._inspection_lock.locked():
                 raise ApiError("Wait for the current comparison to finish.", HTTPStatus.CONFLICT)
+            try:
+                prior = recovery_reservations.records(self.library).get(load_id)
+                recovery_reservations.check_outcome(self.library, load_id, prior)
+            except capture.CaptureError as error:
+                raise ApiError(str(error), HTTPStatus.CONFLICT) from error
+            if prior and prior.published:
+                raise ApiError("These positions were already added. Check the original load.", HTTPStatus.CONFLICT)
             return self.start(f"Add saved pairs from {name}", work, writes_catalogue=False,
                               lane=SCAN_LANE, kind="import", recovery_id=load_id)
 

@@ -673,6 +673,30 @@ async function verifyFeeder(html) {
   await expectNoPass(guided);
   selectDevice(net);
   const currentStep = run("state.rescan_session.current");
+  // A pending second look has no local-reader action. The model may be explicitly disabled.
+  const queue = run("state.identity_queue"), controls = () => $("center-content").children
+    .find(n => n.className?.includes("session-options")).children;
+  const originalCards = run("state.cards");
+  run('state.cards = [...state.cards, {...state.cards[0], card_id:"waiting-scan", card_code:"", second_look:"yes"}]');
+  Object.assign(currentStep, {phase:"identify", scan_id:"waiting-scan"});
+  run("state.identity_queue = {items:[]}; drawSession()");
+  assert.ok(controls().some(b => words(b) === "Identify this scan"));
+  run("state.identity_queue = {items:[], local_reader:true, external_reader:true}; drawSession()");
+  const previousRead = controls().find(b => words(b) === "Identify with model");
+  assert.ok(previousRead);
+  run("state.identity_queue.external_reader = false; drawSession()");
+  assert.doesNotMatch(words($("center-content")), /Identify (this scan|with model)|Accept & continue/);
+  const enter = controls().find(b => words(b) === "Enter details");
+  assert.match(enter.className, /primary/);
+  assert.ok(controls().some(b => words(b) === "Compare scans"));
+  await expectNoPass(previousRead.onclick);
+  await expectNoPass(enter.onclick);
+  assert.equal(run("selected"), currentStep.scan_id);
+  assert.ok($("edit-details").open);
+  run("closeDetail()");
+  run("state").identity_queue = queue;
+  run("state").cards = originalCards;
+  delete currentStep.scan_id;
   for (const phase of ["compare", "identify", "multiple", "changed"]) {
     currentStep.phase = phase;
     run("drawSession()");
@@ -1127,6 +1151,7 @@ async function verifyFeeder(html) {
   assert.doesNotMatch(words(row(0)), /Retry import|Discard|Set aside/);
   for (const fault of [{name:"other"}, {load_id:"b".repeat(32)}, {review_only:false}, {verified_prefix:2},
     {verified_positions:[1,2]}, {unassigned:0}, {issue:"Receipt mismatch"}, {expected_positions:10},
+    {recovery_issue:" "}, {recovery_issue:false},
     {positions:[valid.positions[0],valid.positions[0],valid.positions[2]]}]) {
     inspectionReply = {...valid, ...fault};
     await expectNoPass(inspect);
@@ -1261,6 +1286,12 @@ async function verifyPilotComparison({stopped, valid, setStopped, row, inspect, 
   const verified = position => entry(position, ...[2*position-1,2*position].map(page =>
     ({page, status:"verified", files:blocked(page).files, channel:page%2 ? "front" : "back"})));
   assert.doesNotMatch(words(row(0)), /Compare cards/);
+  const overlap = "These pages overlap an earlier import or recovery.";
+  const priorRequests = requests.length;
+  await setup(scan, {...report, recovery_issue:overlap});
+  assert.match(words(row(0)), /1 of 3 file pairs verified.*overlap an earlier import.*Don’t feed them again.*Position 1/);
+  assert.doesNotMatch(words(row(0)), /Compare cards|compare both sides by hand|Retry import|Discard|Set aside/);
+  assert.deepEqual(requests.slice(priorRequests).map(r => r.url), ["/api/failed_scans/inspect"]);
   for (const [item, evidence] of [[stopped, valid], [{...scan, protected:true}, report], [{...scan, protected:"false"}, report],
     [scan, {...report, version:2}], [scan, {...report, issue:"Readback failed"}], [scan, {...report, protected:true}],
     [scan, {...report, positions:[first, entry(2, {...blocked(3), status:"failed"}, second.pages[1]), last]}],
@@ -1278,7 +1309,7 @@ async function verifyPilotComparison({stopped, valid, setStopped, row, inspect, 
   const wrongPage = changes => [{...pair, pages:[{...pair.pages[0],...changes},pair.pages[1]]}, partial, missing];
   const published = {...comparison, positions:undefined, source_revision:undefined, published:true, card_ids:["box-7"], complete_positions:1};
   for (const bad of [{name:"changed"}, {library_key:"elsewhere"}, {load_id:"1".repeat(32)}, {version:2},
-    {review_only:false}, {protected:true}, {published:0}, {source_revision:"a".repeat(63)}, {source_revision:["1".repeat(64)]},
+    {review_only:false}, {protected:true}, {published:0}, {recovery_issue:overlap}, {source_revision:"a".repeat(63)}, {source_revision:["1".repeat(64)]},
     {expected_positions:4}, {positions:[]}, {positions:[pair,partial,partial]}, {positions:[pair,missing,partial]},
     {positions:[pair,{...partial, pages:pair.pages},missing]}, {positions:[pair,{...partial,status:"missing"},missing]},
     {positions:wrongPage({page:2})}, {positions:wrongPage({preview:"https://example.invalid/preview.jpg"})},

@@ -94,7 +94,9 @@ function scanSession(card, step) {
 }
 
 async function readSessionScan(scan) {
-  if (centerState.busy || busy("work")) return;
+  const current = state.rescan_session?.current;
+  if (centerState.busy || busy("work") || identityQueue().external_reader === false ||
+      current?.phase !== "identify" || current.scan_id !== scan.card_id) return;
   centerState.busy = true;
   try {
     const job = await api("/api/identities/read", {card_id:scan.card_id});
@@ -180,8 +182,10 @@ function drawSession() {
     else if (!blocked) for (const [source, label] of [["photos","Choose photos"], ["folder","Import folder"]])
       if (!protectedImport(source)) actions.append(button(label, () => prepareRescan(source, card, session.step), !scanner && source === "photos"));
   } else if (item.phase === "identify" && scan) {
-    actions.append(button("Identify this scan", () => readSessionScan(scan), true),
-      centerButton("Enter details", () => centerDetail(scan, true)));
+    const model = identityQueue().external_reader !== false;
+    if (model) actions.append(button(identityQueue().local_reader === true ? "Identify with model" : "Identify this scan",
+      () => readSessionScan(scan), true));
+    actions.append(button("Enter details", () => centerDetail(scan, true), !model));
   } else if (item.phase === "multiple") actions.append(centerButton("Check matches", () => openCenter("matches"), "primary"));
   if (item.ok) actions.append(commit("Accept & continue", "accept", true));
   if (scan) actions.append(centerButton("Compare scans", () => showPair(scan), item.phase === "compare" ? "primary" : ""));

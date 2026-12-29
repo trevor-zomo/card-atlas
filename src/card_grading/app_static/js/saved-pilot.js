@@ -5,7 +5,7 @@ const pilotLoadKey = item => JSON.stringify([state.home.source.key, state.librar
 const pilotRevision = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const loosePilot = data => data.protected === undefined || data.protected === false;
 const pilotEvidence = data => validEnvelope(data) && data.review_only === true && loosePilot(data) &&
-  data.issue === undefined && (data.version === undefined || data.version === 1) &&
+  data.issue === undefined && data.recovery_issue === undefined && (data.version === undefined || data.version === 1) &&
   (data.library_key === undefined || data.library_key === state.home?.source?.key);
 
 // Only the first interrupted position may have a fragment or a single

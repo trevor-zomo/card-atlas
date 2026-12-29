@@ -179,6 +179,7 @@ function matchesPositions(report, item) {
   }
   const incomplete = item.incomplete ?? 0;
   return (report.issue === undefined || (!verified.length && typeof report.issue === "string" && report.issue.trim())) &&
+    (report.recovery_issue === undefined || (typeof report.recovery_issue === "string" && report.recovery_issue.trim())) &&
     report.verified_prefix === prefix && JSON.stringify(verified) === JSON.stringify(report.verified_positions) &&
     missing === (item.missing ?? 0) && 2 * report.positions.length - missing === item.pages &&
     Number.isInteger(incomplete) && partial <= incomplete && incomplete <= item.pages - 2 * verified.length;
@@ -207,7 +208,9 @@ function positionSummary(check) {
   const labels = {partial:"Incomplete", blocked:"Unverified", failed:"Check files", missing:"Missing"};
   return h("div", {className:"position-check", role:"status"},
     h("b", {}, report.verified_positions.length + " of " + report.expected_positions + " file pairs verified"),
-    h("p", {}, "This check covers only the files and receipts. Keep the cards in order and compare both sides by hand. Don’t feed them again."),
+    h("p", {}, report.recovery_issue
+      ? report.recovery_issue + " Keep the cards in order. Don’t feed them again."
+      : "This check covers only the files and receipts. Keep the cards in order and compare both sides by hand. Don’t feed them again."),
     report.issue && h("p", {}, report.issue),
     !!report.unassigned && h("p", {}, "One fragment has no page number. Keep it with this load."),
     ...report.positions.map(pair => {

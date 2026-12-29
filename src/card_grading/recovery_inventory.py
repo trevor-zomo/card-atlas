@@ -140,7 +140,7 @@ def _page(folder: Path, number: int, names: set[str], hashes: dict, records: lis
 
 
 def inspect_saved_pilot(library: Path, name: str, *, load_id: str | None = None,
-                        _checks: _PairChecks | None = None) -> dict:
+                        _checks: _PairChecks | None = None, _preflight=None) -> dict:
     """Inspect one stopped load on demand. Return JSON-safe evidence, never an import or retry token."""
     if (not isinstance(name, str) or not name or name.startswith(".") or name != name.strip()
             or "/" in name or "\\" in name or "\0" in name):
@@ -178,11 +178,19 @@ def inspect_saved_pilot(library: Path, name: str, *, load_id: str | None = None,
                         del page["channel"]
                         page.update(status="blocked", reason="The other page in this position did not verify.")
             positions.append({"position": position, "pages": pair})
+        advisory = {}
+        if _preflight and 0 < prefix == len(verified) < count and "unassigned.part" not in names:
+            # Keep the file verdicts even when a prior transfer owns one page of the prefix.
+            fragments = [(path, evidence.digest(folder / path)) for path in names if path.endswith(".part")]
+            try:
+                _preflight(library, meta["load_id"], hashes.items(), fragments)
+            except CaptureError as error:
+                advisory["recovery_issue"] = str(error)
         if (before != _snapshot(folder)
                 or not evidence.same_settings((meta, intent), _metadata(library, folder))):
             raise CaptureError("The saved scan changed during review. Check the current files again.")
         return {"review_only": True, "expected_positions": count, "verified_positions": verified,
                 "verified_prefix": prefix, "unassigned": int("unassigned.part" in names),
-                "positions": positions, **({"issue": issue} if issue else {})}
+                "positions": positions, **advisory, **({"issue": issue} if issue else {})}
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, OverflowError) as error:
         raise CaptureError("Cannot verify this saved scan. Keep the original files together for review.") from error
