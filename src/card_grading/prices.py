@@ -507,11 +507,16 @@ def ai_grade(row: dict) -> int | None:
 
 
 def primary_grade(row: dict) -> int | None:
-    """The card's single headline grade: owner override first, then AI grade, then scan ceiling."""
+    """An owner grade, a current prediction or a supported scan ceiling for the headline."""
+    from card_grading import confidence
+
     if (own := own_grade(row)) is not None:
         return own
     if (ai := ai_grade(row)) is not None:
         return ai
+    # Keep a partial limit in scan_grade and the evidence review, off the headline.
+    if confidence.scan_record(row) and confidence.ai_issue(row):
+        return None
     return scan_grade(row)
 
 
@@ -657,14 +662,22 @@ class GradingOutlook:
         return reasons
 
 
+def _quoted_gain(row: dict, quote: tuple[int, float] | None, fee: float) -> float | None:
+    """Only a standalone guide calculation may assume a zero basis."""
+    from card_grading import confidence
+
+    raw = _price(row, "price_ungraded")
+    return _gain(quote, raw, fee) if raw or not confidence.scan_record(row) else None
+
+
 def grading_gain(row: dict, fee: float) -> float | None:
-    """Estimated gain at the judged grade. A missing raw quote counts as zero here."""
-    return _gain(judged_grade(row), _price(row, "price_ungraded"), fee)
+    """Estimated gain at the judged grade."""
+    return _quoted_gain(row, judged_grade(row), fee)
 
 
 def long_shot_gain(row: dict, fee: float) -> float | None:
     """What grading could earn at the higher grade returned by long_shot."""
-    return _gain(long_shot(row), _price(row, "price_ungraded"), fee)
+    return _quoted_gain(row, long_shot(row), fee)
 
 
 def grading_note(row: dict) -> str:

@@ -50,7 +50,7 @@ CORNER_CROP_FRACTION = 0.22
 SUBMISSION_COLUMNS = [
     "card_id", "batch", "year", "brand", "card_number", "player", "scan_grade",
     "centering_left_right", "centering_top_bottom", "price_ungraded",
-    "judged_grade", "judged_price", "est_fee", "est_net_gain", "note",
+    "judged_grade", "judged_price", "est_fee", "est_net_gain", "note", "scan_limit", "judged_basis",
 ]
 CODE_FIELDS = identify.CODE_FIELDS
 EDITABLE_FIELDS = (*CODE_FIELDS, "team", "player_position", "status", "note", "own_grade", "value", "rarity",
@@ -186,7 +186,7 @@ def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: fl
     if not any(earned is not None and earned >= min_gain for earned in (outlook.gain, outlook.long_gain)):
         # An incomplete inspection can justify another look without valuing the copy at a forecast grade.
         cap = prices.scan_grade(row)
-        if (not cap or row.get("ai_grade") or prices.own_grade(row) or confidence.capture_issue(row)
+        if (not outlook.raw or not cap or row.get("ai_grade") or prices.own_grade(row) or confidence.capture_issue(row)
                 or not any(grade <= cap and prices._price(row, column) >= outlook.raw + outlook.fee + min_gain
                            for grade, column in prices.GRADED_FIELDS.items())):
             return ""
@@ -319,17 +319,20 @@ def submission(rows: list[dict], fee: float, holds: dict[str, str] | None = None
                photos: set[str] | None = None) -> dict:
     """What the cards that are marked to be sent in for grading come to (``triage`` says "submit").
 
-    ``graded_value`` takes every card in the grade that grading it is judged by; a card without
-    a price for such a grade counts as what it sells for ungraded, so it only costs its fee.
+    Count an increase over raw only when both prices are available. Otherwise the
+    card contributes its known raw value on both sides and still costs its fee.
     ``net`` is what is left of that after the cards' ungraded prices and the fees.
     """
     photos = photo_groups(rows) if photos is None else photos
     cards = [for_review(row | {"capture_source": "photo"} if row.get("card_id") in photos else row,
                         (holds or {}).get(row.get("card_id"), "")) for row in rows
              if (row.get(TRIAGE_COLUMN) or "") == "submit"]
-    raw = sum(prices._price(row, "price_ungraded") for row in cards)
-    graded = sum(judged[1] if (judged := prices.judged_grade(row)) else prices._price(row, "price_ungraded")
-                 for row in cards)
+    raw = graded = 0.0
+    for row in cards:
+        ungraded = prices._price(row, "price_ungraded")
+        raw += ungraded
+        judged = prices.judged_grade(row) if ungraded else None
+        graded += judged[1] if judged else ungraded
     return {"cards": len(cards), "fees": money(len(cards) * fee), "raw_value": money(raw),
             "graded_value": money(graded), "net": money(graded - raw - len(cards) * fee)}
 

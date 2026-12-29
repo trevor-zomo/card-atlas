@@ -474,9 +474,18 @@ class CardOpsMixin:
             if row["card_id"] in photos:
                 row = row | {"capture_source": "photo"}
             scanned = prices.scan_grade(row)
+            limit = f"At most {scanned} from visible areas." if scanned is not None else ""
+            if limit and (issue := confidence.ai_issue(row)):
+                # A bare number in a spreadsheet could be read as a grade on an incomplete scan.
+                limit += f" AI grading paused. {issue.advice}"
+                scanned = None
             paused = miscut.held(row) or protection.held(row)
             outlook = prices.GradingOutlook(row, fee)
             judged, gain = outlook.judged, outlook.gain
+            basis = ""
+            if judged:
+                basis = ("Owner grade" if prices.own_grade(row) else
+                         "AI estimate" if prices.ai_grade(row) else "Scan ceiling")
             writer.writerow({
                 "card_id": row.get("card_id", ""),
                 "batch": row.get("batch", ""),
@@ -485,6 +494,8 @@ class CardOpsMixin:
                 "card_number": row.get("card_number", ""),
                 "player": row.get("player", ""),
                 "scan_grade": "" if scanned is None else str(scanned),
+                "scan_limit": limit,
+                "judged_basis": basis,
                 "centering_left_right": "" if paused else row.get("centering_left_right", ""),
                 "centering_top_bottom": "" if paused else row.get("centering_top_bottom", ""),
                 "price_ungraded": row.get("price_ungraded", ""),

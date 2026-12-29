@@ -68,7 +68,8 @@ def outcomes(library):
     for snapshot, result in catalogue.review_data(library, "SELECT snapshot,result FROM grading_submissions "
             "WHERE result IS NOT NULL AND voided_at IS NULL ORDER BY rowid DESC"):
         saved, returned = json.loads(snapshot), json.loads(result)
-        grade, estimate = returned["grade"], prices.ai_grade(saved)
+        # A frozen prediction was validated at submission. It has no live pair to reassess.
+        grade, estimate = returned["grade"], prices.ai_grade({"ai_grade": saved.get("ai_grade")})
         model = saved.get("ai_model") or "Unspecified model"
         delta = float(grade) - estimate if estimate else None
         if delta is not None:

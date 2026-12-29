@@ -422,3 +422,19 @@ def test_recompressed_back_cannot_replace_the_sixth_pixel_of_backing(tmp_path, q
     else:
         assert not row.get("front_backing") and not row.get("back_backing")
         assert prices.scan_grade(result) and grader.batch_eligible(result)
+
+
+@pytest.mark.parametrize("mode,quality", [("symmetric", 80), ("wrap", 75)])
+def test_jpeg_preserves_evidence_of_two_copied_rows(tmp_path, mode, quality):
+    import numpy as np
+
+    original = page(1, (764, 1064))
+    # Keep the same five inner pixels of backing and the same JPEG block grid.
+    # Only the two outside rows and columns change.
+    trimmed = np.asarray(original)[2:-2, 2:-2]
+    edited = Image.fromarray(np.pad(trimmed, ((2, 2), (2, 2), (0, 0)), mode=mode))
+    for image, held_back in ((original, False), (edited, True)):
+        path = tmp_path / "export.jpg"
+        image.save(path, quality=quality, dpi=(300, 300))
+        with Image.open(path) as decoded:
+            assert bool(scan_backing.export_hold(decoded, scans.stated_dpi(decoded))) == held_back

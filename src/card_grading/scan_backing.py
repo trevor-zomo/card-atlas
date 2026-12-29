@@ -213,6 +213,17 @@ def _copied_rim(pixels: np.ndarray, depth: int) -> bool:
             energy = np.sqrt((first**2).sum(axis=(1, 2)) * (other**2).sum(axis=(1, 2)))
             if np.count_nonzero((first * other).sum(axis=(1, 2)) > threshold * energy) >= 3:
                 return True
+            # JPEG can redistribute texture between neighbouring rows while
+            # preserving their combined brightness. Check the same along-edge
+            # changes after pooling, but require the cross-strip gradients
+            # to agree in the copied order too. A smooth ramp reverses sign.
+            if width > 1:
+                a, b = first.sum(axis=1), other.sum(axis=1)
+                norm = np.sqrt((a**2).sum(axis=1) * (b**2).sum(axis=1))
+                follows = (a * b).sum(axis=1) > threshold * norm
+                direction = (np.diff(first, axis=1) * np.diff(other, axis=1)).sum(axis=(1, 2))
+                if np.count_nonzero(follows & (direction > 0)) >= 3:
+                    return True
     return False
 
 

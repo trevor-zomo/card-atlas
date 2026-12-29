@@ -154,16 +154,21 @@ def _measurement_issue(row: dict) -> CaptureIssue | None:
             or (back and "the back could not be looked at" in notes)
             or (front == back == 4 and condition.NOTE_CUT_OFF in notes)):
         return CaptureIssue("measure", "The saved notes and corner counts disagree. Measure the saved scans again.")
+    sites = row.get("measured_sites")
+    if front == back == 4 and sites and not {s + " corner" for s in scan_backing.SITES}.issubset(sites.split("|")):
+        return CaptureIssue("measure", "The corner counts and measured locations disagree. Measure both images again.")
     if row.get("status") == capture.STATUS_REVIEW and front and back:
         return CaptureIssue("inspect", "This scan is marked for review. Check both images before relying on the grade.")
     return None
 
 
 def scan_record(row: dict) -> bool:
-    """Price guides and frozen PSA returns have no live image inputs."""
+    """A saved measurement still belongs to its scan after image columns are omitted."""
     return ("front_file" in row or "back_file" in row or bool(row.get("capture_source"))
             or bool(row.get("card_id") and any(row.get(k) not in (None, "") for k in (
-                "corners_seen", "back_corners_seen", "measured_sites"))))
+                "corners_seen", "back_corners_seen", "measured_sites", "scan_grade", "condition_grade",
+                "centering_worst", "scan_limit", EDGE_COLUMN, scan_backing.COLUMN, scan_backing.MEASURE_MEDIA,
+                scan_backing.ASSESSMENT, "source_digest", "folder_originals"))))
 
 
 def pair_issue(row: dict, *, has_photo: bool = False) -> CaptureIssue | None:
@@ -204,9 +209,6 @@ def ai_issue(row: dict, *, has_photo: bool = False) -> CaptureIssue | None:
         return CaptureIssue("measure", "Measure both images before grading.")
     if counts != [4, 4] or coarse_corners(row):
         return CaptureIssue("inspect", "Check all four corners on each face before grading.")
-    sites = row.get("measured_sites")
-    if sites and not {s + " corner" for s in scan_backing.SITES}.issubset(sites.split("|")):
-        return CaptureIssue("measure", "The corner counts and measured locations disagree. Measure both images again.")
     center, shape = prices.centring_grade(row), prices.recorded_condition(row)
     if center is None or shape is None:
         return CaptureIssue("measure", "Check centering and condition on both images before grading.")
