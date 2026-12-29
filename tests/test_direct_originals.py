@@ -83,7 +83,9 @@ def test_direct_sources_survive_review_and_changed_files_pause_grading(tmp_path,
         assert api.library_revision() != revision
         assert measurement_review.initial_sources(library, rows, {cid}) != snapshot
         problem = evidence_checks.problem(library, rows, cid, grading=True)
-        assert problem == (scan_backing.RECHECK if damage == "working" else "missing")
+        assert problem == "missing"  # Every original and the committed working pair have independent receipts.
+        if damage == "working":
+            assert app_cards.intact_originals(library, row) and not app_cards.intact_sources(library, row)
         assert not api._card_result(row, rows)["scan_grade"]
         with pytest.raises(app.ApiError):
             api.ai_grade_card(cid)

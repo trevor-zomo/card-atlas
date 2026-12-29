@@ -655,6 +655,8 @@ def test_cards_from_before_the_sides_were_told_apart_are_put_right(tmp_path):
     # as the first card was saved before: its back as its front, and no word about its sides
     for row in rows:
         row["sides"] = ""
+        for side in ("front", "back"):
+            assert row.pop(side + "_crop_sha256")
     front, back = (library / rows[0][side] for side in ("front_file", "back_file"))
     front.rename(front.with_suffix(".tmp"))
     back.rename(front)

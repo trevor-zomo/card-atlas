@@ -60,6 +60,11 @@ def library(tmp_path, request):
     if fixture in ("legacy", "legacy_duplex"):
         # These tests replace working JPEGs directly to simulate an older, editable library.
         capture.import_cards(capture.pair_scans(list(scans.iterdir())), library, "box01")
+        columns, rows = app.read_catalogue(library)
+        for row in rows:
+            for side in ("front", "back"):
+                assert row.pop(side + "_crop_sha256")
+        app.write_catalogue(library, columns, rows)
     else:
         capture.import_folder(scans, library, "box01")
     # the tests say themselves when cards are to be read after a scan, and nothing is to pop up on the Mac
@@ -3679,7 +3684,8 @@ def test_prepared_rescan_mismatch_never_redirects_to_other_copy(server, library,
     scans = tmp_path / "second"
     scans.mkdir()
     make_card((50, 90, 150)).save(scans / "card.jpg")
-    make_card((90, 90, 90)).save(scans / "card_b.jpg")
+    # A fresh back. Reusing Ryan's exact pixels would stop the import before the number comparison.
+    make_card((102, 102, 102)).save(scans / "card_b.jpg")
     body = {"batch": "box01", "folder": str(scans), "second_look": True, "rescan_target": "box01-0001"}
     assert call(server + "/api/import", body)[0] == 200
     wait_for_job(server)

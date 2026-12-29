@@ -57,6 +57,7 @@ from card_grading import (
     card_driver,
     duplicates,
     miscut,
+    page_identity,
     protection,
     rgb,
     sane_client,
@@ -2423,10 +2424,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             contested = conflicting_pairs(ordered, existing)
         elif folder_upload:
             contested = folder_conflicts(ordered, existing, mispaired)
+            named = [pair if card.pairing == "named" else [None, None]
+                     for pair, card in zip(ordered, card_scans, strict=True)]
+            contested.update(page_identity.incoming(library, named[:mispaired], existing))
         elif direct_pairs:
             # Keep positions aligned while excluding fragments and photos.
             candidates = [pair if i in direct_pairs else [None, None] for i, pair in enumerate(ordered)]
             contested = folder_conflicts(candidates, existing, mispaired)
+            contested.update(page_identity.incoming(library, candidates[:mispaired], existing))
         else:
             contested = set()
         for index, sides in enumerate(ordered):
@@ -2473,7 +2478,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
-                if transfer or recovery or folder_upload:
+                if transfer or recovery or folder_upload or index in direct:
                     row[f"{side}_crop_sha256"] = checksum
                 if scanned.surround:
                     recorded = scanned.surround | {"paired": paired}

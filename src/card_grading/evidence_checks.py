@@ -16,6 +16,7 @@ from card_grading import (
     duplicates,
     identity_drafts,
     match_evidence,
+    page_identity,
     protection,
     recovery_archive,
     scan_backing,
@@ -70,7 +71,7 @@ def _editable_margin(library: Path, row: dict) -> str:
     if (row.get("capture_source") or row.get("folder_originals") or row.get("source_digest")
             or (row.get("scan_pairing") and not direct)
             or any(bool(row.get(side + "_original")) != direct or row.get(side + "_backing")
-                   or row.get(side + "_crop_sha256")
+                   or (not direct and row.get(side + "_crop_sha256"))
                    for side in ("front", "back"))):
         return ""
     # A partial measurement can retain its existing bound. A claim of all eight
@@ -226,6 +227,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
     copied = {cid for cid, _ in reused_photos(library, rows)}
+    copied.update(page_identity.disputed(library, rows))
     groups, blocked = {}, {}
     expected, present, members = {}, {}, {}
     for row in rows:
