@@ -358,7 +358,8 @@ def _companions(manifest: Path, stamp: tuple) -> tuple[Path, ...]:
     if not isinstance(files, dict):
         return ()
     return tuple(manifest.parent / name for name in sorted(files)
-                 if scanner_evidence.PAGE.fullmatch(name) or name in scanner_evidence.RECEIPTS)
+                 if scanner_evidence.PAGE.fullmatch(name) or name in scanner_evidence.RECEIPTS
+                 or scanner_evidence.DIAGNOSTIC.fullmatch(name))
 
 
 def media_revision(library: Path, revision: str) -> str:

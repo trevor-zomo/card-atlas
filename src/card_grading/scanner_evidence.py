@@ -30,7 +30,7 @@ DIAGNOSTIC = re.compile(r"(?:crop_\d+\.jpg|(?:saved|raw)_\d+\.png)")
 ACQUISITION = "acquisition.json"
 SPOOL_ORIGIN = ".spool.json"
 FAILED_META_FILE = ".failed_scans_meta.json"
-RECEIPTS = (ACQUISITION, SPOOL_ORIGIN, "request.json", "sane.json", "transfer.json", "report.json")
+RECEIPTS = (ACQUISITION, SPOOL_ORIGIN, "request.json", "sane.json", "transfer.json", "report.json", "restored.json")
 CAPTURE_FIELDS = ("dpi", "single_sided", "turned_sides", "pilot_cards")
 RESCAN_FIELDS = ("second_look", "rescan_target", "rescan_stamp", "rescan_code", "rescan_step", "rescan_sites")
 MEDIA_PATH = re.compile(r"images/([A-Za-z0-9][A-Za-z0-9_.-]*)/\1-\d{4,}_(front|back)\.jpg")
@@ -794,7 +794,19 @@ def numbered(paths: list[Path]) -> bool:
 
 
 def _receipts(folder: Path) -> list[str]:
-    return [name for name in RECEIPTS if (folder / name).exists() or (folder / name).is_symlink()]
+    names = [name for name in RECEIPTS if (folder / name).exists() or (folder / name).is_symlink()]
+    # Standalone transfer receipts may have unrelated thumbnails. A measured pass
+    # instead needs its original inspection images for replay, including on reopen.
+    if ("report.json" in names or "request.json" in names
+            or ("sane.json" in names and "transfer.json" not in names and ACQUISITION not in names)):
+        for path in folder.iterdir():
+            label = path.name.lower().lstrip(".")
+            if (path.name.startswith(".receipt-") or label in ("pending.json", "sane.json.original")
+                    or (path.name.startswith(".") and label.startswith("page_"))):
+                raise CaptureError("Incomplete calibration receipt. Keep the folder for diagnostic review.")
+            if DIAGNOSTIC.fullmatch(path.name):
+                names.append(path.name)
+    return names
 
 
 def _pages(folder: Path) -> tuple[list[str], list[str]]:
@@ -930,6 +942,89 @@ def _private_readback(driver: dict, request: dict, report: dict, dpi: int, count
                 and driver.get("verified_color_bits") == 24)
 
 
+def _check_restoration(folder: Path, request: dict, report: dict) -> None:
+    """Only the documented, restored full-width trials can supply an offline pair."""
+    from card_grading import calibration, capture, epson_trial
+
+    # calibration_files.intact checks all three typed code pairs, IDs, device and
+    # reference in the legacy receipts. Do not extend that exception to other profiles.
+    restored = read_object(folder / "restored.json")
+    driver = report.get("driver", {})
+    if ({"evidence_version", "evidence"} & report.keys() or "trial_top_codes" not in request
+            or not all(isinstance(request.get(k), str) and calibration.ID.fullmatch(request[k])
+                       for k in ("inspection_id", "reference"))
+            or request["reference"] == request["id"] or not re.fullmatch("[0-9a-f]{16}", restored.get("scanner_id", ""))
+            or restored.get("original") != [0, 0]
+            or restored.get("trial") not in (list(epson_trial.EARLY_CODES), [40, 40])
+            or request["profile"] != "600-overscan-end" or request["card_count"] != 1
+            or request["feed"] != "short" or request["edge"] != "A" or request["flipped"] is not False
+            or request.get("area_mm") != [110, 100] or request.get("crop_margin_mm") != capture.EXTRACT_SURROUND_MM
+            or request.get("readback_required") is not True or request.get("driver_crop_requested") is not False
+            or card_driver.Options.from_request(request) != card_driver.Options(detail=True)
+            or driver.get("verified_window_px") != epson_trial.WINDOW
+            or any(p.get("jpeg_lines") != epson_trial.WINDOW[3] for p in driver.get("pages", []))):
+        raise CaptureError("Cannot verify restoration and original trial settings. Keep this pass for review.")
+    # The history reader permits a diagnostic preview. Import requires the
+    # strict decoder used by _check_pair for both JPEG 100 streams.
+    try:
+        strict_jpeg.decoder()
+    except strict_jpeg.Unavailable as error:
+        raise CaptureError(f"Cannot verify the original trial JPEGs. {error}") from error
+
+
+def _check_calibration(folder: Path, request: dict, report: dict, hashes: dict, count: int, meta: dict) -> None:
+    """A calibration is importable only if its original pair and saved measurements still agree."""
+    trial = "restored.json" in hashes or any(
+        "trial_top_codes" in data or "restored_top_codes" in data for data in (request, report))
+    if not (trial or {"session", "edge", "evidence_version"} & request.keys()
+            or {"session", "edge", "pages", "summary", "evidence_version"} & report.keys()
+            or any(DIAGNOSTIC.fullmatch(name) for name in hashes)):
+        return
+    from card_grading import calibration, calibration_files
+
+    issues = report.get("issues", [])
+    edge = report.get("edge")
+    reason = "Incomplete or inconsistent calibration. Keep the originals and check both faces before importing."
+    required = {"session", "id", "profile", "card_count", "dpi", "edge", "device", "captured", "feed", "flipped"}
+    if (meta.get("single_sided") or not required <= request.keys() <= report.keys()
+            or not all(isinstance(report[k], str) and report[k] for k in ("device", "captured"))
+            or not all(isinstance(report[k], str) and calibration.ID.fullmatch(report[k]) for k in ("session", "id"))
+            or edge not in calibration.EDGES or report["profile"] not in calibration.PROFILES
+            or report["dpi"] != calibration.PROFILES[report["profile"]][0]
+            or not calibration.valid_setup(report["card_count"], report.get("feed"), report.get("flipped"))
+            or calibration._receipts(report, report["session"], report["id"]) is None
+            or report.get("usable") is not (not issues) or count != len(report["pages"])
+            or not isinstance(report.get("summary"), dict)):
+        raise CaptureError(reason)
+    if trial:
+        _check_restoration(folder, request, report)
+    if issues and not any(
+            issues == [f"The other edge went in first at position {i}. Turn it 180° and repeat edge {edge}."]
+            for i in range(1, count // 2 + 1)):
+        raise CaptureError(reason)
+    pages = report["pages"]
+    order = [page.get("side") for page in pages[:2]]
+    if (order not in (["front", "back"], ["back", "front"])
+            or any(p.get("pair_issue") or p.get("feed") != report["feed"] or p.get("side") != order[i % 2]
+                   or p.get("status") not in ("clear", "thin", "contact", "crop")
+                   for i, p in enumerate(pages))):
+        raise CaptureError(reason)
+    positions = [p.get("card", i // 2 + 1) for i, p in enumerate(pages)]
+    if (any(type(n) is not int for n in positions) or positions[::2] != positions[1::2]
+            or sorted(positions[::2]) != list(range(1, count // 2 + 1))):
+        raise CaptureError(reason)
+    coverage = []
+    if not calibration_files.intact(folder, report, coverage_issues=coverage):
+        raise CaptureError(reason)
+    if coverage:
+        raise CaptureError(coverage[0])
+    summary = calibration._summary(pages)
+    recorded = report["summary"]
+    if (not {"sides", "corners", "clear"} <= recorded.keys()
+            or any(not same_settings(recorded[k], summary[k]) for k in recorded.keys() & summary.keys())):
+        raise CaptureError(reason)
+
+
 def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
               meta: dict) -> tuple[int | None, bool, bool]:
     """Validate a private transfer against every available receipt before using a single page."""
@@ -968,6 +1063,7 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
         raise CaptureError("The calibration report flagged this pass. Keep it for diagnostics and check both faces "
                            "before importing any verified pairs.")
     count = len(tifs)
+    _check_calibration(folder, request, report, hashes, count, meta)
     for record in (report, request):
         if "card_count" in record and (type(record["card_count"]) is not int or record["card_count"] * 2 != count):
             raise CaptureError("The saved request and received page count disagree. Reconcile the load before pairing.")
@@ -995,6 +1091,8 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
         if not dpi or count % 2 or meta.get("single_sided") or not jpgs:
             raise CaptureError("A private duplex transfer needs both original JPEGs and TIFFs for every card.")
         verified = _private_readback(driver, request, report, dpi, count, pilot=bool(pilot))
+    if "trial_top_codes" in report and not verified:
+        raise CaptureError("The trial lacks verified scanner settings. Keep this pass for review.")
     if pilot and (not verified or driver.get("pilot_cards") != pilot or driver.get("img_reader") != "v2"):
         raise CaptureError("The Epson did not confirm an uncropped 600 dpi transfer.")
     if "transfer.json" in hashes:
@@ -1362,7 +1460,7 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
                     and requires_backing(root / name, file_stamp(root / name))):
                 return False
         numbers = {int(PAGE.fullmatch(name)[1]) for name in names}
-        related = {n for n in files if n in RECEIPTS or
+        related = {n for n in files if n in RECEIPTS or DIAGNOSTIC.fullmatch(n) or
                    ((match := PAGE.fullmatch(n)) and int(match[1]) in numbers)}
         if not names <= related:
             return False
