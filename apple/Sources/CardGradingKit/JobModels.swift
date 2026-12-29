@@ -107,6 +107,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var protectedCards = false
     public var targetedRescans = false
     public var guidedRescans = false
+    public var feederConfirmation = false
     public var ff680wPilot = false
 
     enum CodingKeys: String, CodingKey {
@@ -117,6 +118,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case protectedCards = "protected_cards"
         case targetedRescans = "targeted_rescans"
         case guidedRescans = "guided_rescans"
+        case feederConfirmation = "feeder_confirmation"
         case ff680wPilot = "ff680w_pilot"
     }
 
@@ -152,6 +154,8 @@ public struct PingInfo: Codable, Sendable, Equatable {
         protectedCards = c.decodeFlexibleBool(.protectedCards, default: false)
         targetedRescans = c.decodeFlexibleBool(.targetedRescans, default: false)
         guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: false)
+        // A string or number is never an affirmative hardware capability.
+        feederConfirmation = (try? c.decode(Bool.self, forKey: .feederConfirmation)) ?? false
         ff680wPilot = (try? c.decode(Bool.self, forKey: .ff680wPilot)) ?? false
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
@@ -216,6 +220,9 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
     public var isRunning: Bool { state == "running" }
     public var isFailed: Bool { state == "failed" }
     public var isDone: Bool { state == "done" }
+    public var isFeederJob: Bool {
+        kind == "scan" || kind == "calibration" || (kind.isEmpty && name.hasPrefix("Scan into "))
+    }
 
     /// The job is over and did not fail outright, but part of it did.
     public var finishedWithProblem: Bool {
@@ -521,13 +528,20 @@ public struct ScannersResponse: Codable, Sendable, Equatable {
 public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     public var id: String { name }
     public var name: String
+    /// Assigned page numbers include incomplete transfers. Fragments without
+    /// a page number are separate files and must never increase this count.
     public var pages: Int
+    public var incomplete: Int?
+    public var unassigned: Int?
     public var batch: String
     public var dpi: Int?
 
-    public init(name: String, pages: Int, batch: String = "", dpi: Int? = nil) {
+    public init(name: String, pages: Int, batch: String = "", dpi: Int? = nil,
+                incomplete: Int? = nil, unassigned: Int? = nil) {
         self.name = name
         self.pages = pages
+        self.incomplete = incomplete
+        self.unassigned = unassigned
         self.batch = batch
         self.dpi = dpi
     }
@@ -535,8 +549,40 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         name = c.decodeFlexibleString(.name)
-        pages = c.decodeFlexibleInt(.pages) ?? 0
+        if let text = try? c.decode(String.self, forKey: .pages), let count = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            pages = count
+        } else {
+            pages = try c.decode(Int.self, forKey: .pages)
+        }
+        incomplete = try c.decodeIfPresent(Int.self, forKey: .incomplete)
+        unassigned = try c.decodeIfPresent(Int.self, forKey: .unassigned)
         batch = c.decodeFlexibleString(.batch)
         dpi = c.decodeFlexibleInt(.dpi)
+    }
+
+    var validInventory: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && pages >= 0 && (0...pages).contains(incomplete ?? 0)
+            && (unassigned ?? 0) >= 0 && (pages > 0 || (unassigned ?? 0) > 0)
+    }
+
+    public var canProcessFiles: Bool { validInventory && pages > (incomplete ?? 0) }
+
+    public var pageSummary: String {
+        guard validInventory else { return "Page counts unavailable" }
+        var summary = "\(pages) \(pages == 1 ? "page" : "pages")"
+        if let incomplete, incomplete > 0 { summary += " (\(incomplete) incomplete)" }
+        if let unassigned, unassigned > 0 {
+            summary += " · \(unassigned) unassigned \(unassigned == 1 ? "fragment" : "fragments")"
+        }
+        return summary
+    }
+
+    public var transferWarning: String? {
+        guard validInventory else { return "Check the saved files before continuing." }
+        guard (incomplete ?? 0) > 0 || (unassigned ?? 0) > 0 else { return nil }
+        return canProcessFiles
+            ? "Transfer interrupted. Check the saved pages and their order before processing."
+            : "Transfer interrupted. No complete pages are confirmed. Keep the files for diagnosis."
     }
 }

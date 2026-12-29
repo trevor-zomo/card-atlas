@@ -13,15 +13,20 @@ struct CardShowScannerView: View {
     @EnvironmentObject private var store: AppStore
     let engine: OnDeviceVisionEngine
     var onSelectOwnedCard: ((Card) -> Void)? = nil
-    /// Keeps the photographed card (its front and, when one was taken, its back) to add it to the
-    /// library; returns whether it was kept.
-    var onUploadNewCard: ((Data, Data?, Bool) async -> Bool)? = nil
+
+    // Pin the destination before the camera or picker can suspend. A late back
+    // may only attach to the front that requested it.
+    private enum PhotoRequest {
+        case front(CaptureDraft)
+        case back(UUID)
+    }
+    @State private var draft: CaptureDraft?
+    @State private var pickerRequest: PhotoRequest?
 
     @State private var indexStats: OnDeviceIndexStats = .empty
     @State private var indexingProgress: (done: Int, total: Int)?
     @State private var isScanning: Bool = false
     @State private var isUploadingNewCard: Bool = false
-    @State private var protectedPhoto = false
     @StateObject private var reviewer = PhotoCheckController()
     @State private var lastScannedImageData: Data?
     @State private var scanResult: OnDeviceCardScanResult?
@@ -42,24 +47,14 @@ struct CardShowScannerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CardCameraController()
     @State private var autoScanEnabled: Bool = false
+    @State private var showPhotoPicker = false
     @State private var photoPickerItem: PhotosPickerItem?
     @State private var lockStartedAt: Date?
     @State private var lastAutoScanAt: Date = .distantPast
     #elseif os(macOS)
     @State private var showFileImporter: Bool = false
-    @State private var showBackImporter = false
     @State private var isDropTargeted: Bool = false
     #endif
-
-    init(
-        engine: OnDeviceVisionEngine,
-        onSelectOwnedCard: ((Card) -> Void)? = nil,
-        onUploadNewCard: ((Data, Data?, Bool) async -> Bool)? = nil
-    ) {
-        self.engine = engine
-        self.onSelectOwnedCard = onSelectOwnedCard
-        self.onUploadNewCard = onUploadNewCard
-    }
 
     private var needsIndexing: Bool {
         indexStats.totalCachedCount > 0 && indexStats.indexedCount < indexStats.totalCachedCount
@@ -134,6 +129,7 @@ struct CardShowScannerView: View {
                         }
                         .scrollDismissesKeyboard(.interactively)
                     }
+                    .disabled(isScanning || isUploadingNewCard)
                     .padding(.horizontal, 12)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
@@ -161,10 +157,16 @@ struct CardShowScannerView: View {
         .onChange(of: autoScanEnabled) { _, _ in
             handleCardLockTransition(locked: camera.isCardLocked)
         }
+        .photosPicker(isPresented: $showPhotoPicker, selection: $photoPickerItem, matching: .images)
         .onChange(of: photoPickerItem) { _, item in
-            guard let item else { return }
-            Task { await analyzePickedPhoto(item) }
+            guard let item, let request = pickerRequest else { return }
+            Task { await analyzePickedPhoto(item, for: request) }
         }
+    }
+
+    private var nextPhoto: PhotoRequest {
+        if isWaitingForBack, let draft { return .back(draft.id) }
+        return .front(store.captureDraft())
     }
 
     private var unavailableStage: some View {
@@ -294,7 +296,11 @@ struct CardShowScannerView: View {
 
     private var iosBottomControlsBar: some View {
         HStack(spacing: 18) {
-            PhotosPicker(selection: $photoPickerItem, matching: .images) {
+            Button {
+                lockStartedAt = nil
+                pickerRequest = nextPhoto
+                showPhotoPicker = true
+            } label: {
                 VStack(spacing: 4) {
                     Image(systemName: "photo.on.rectangle")
                         .font(.title3)
@@ -310,7 +316,8 @@ struct CardShowScannerView: View {
 
             // Primary Shutter Button
             Button {
-                Task { await captureAndAnalyzeFromCamera() }
+                let request = nextPhoto
+                Task { await captureAndAnalyzeFromCamera(for: request) }
             } label: {
                 ZStack {
                     // (the shutter is white; it is the accent once a card is held in the frame)
@@ -362,30 +369,32 @@ struct CardShowScannerView: View {
     }
 
     private func handleCardLockTransition(locked: Bool) {
-        guard autoScanEnabled, locked, scanResult == nil || isWaitingForBack, !isScanning, !isUploadingNewCard, camera.cameraAvailable else {
+        guard autoScanEnabled, locked, scanResult == nil || isWaitingForBack, !isScanning, !isUploadingNewCard,
+              !showPhotoPicker, camera.cameraAvailable else {
             lockStartedAt = nil
             return
         }
         let now = Date()
         guard now.timeIntervalSince(lastAutoScanAt) >= 2.2 else { return }
         lockStartedAt = now
+        let request = nextPhoto
 
         Task {
             try? await Task.sleep(for: .milliseconds(650))
             guard !Task.isCancelled,
                   autoScanEnabled,
                   camera.isCardLocked, scanResult == nil || isWaitingForBack,
-                  !isScanning, !isUploadingNewCard,
+                  !isScanning, !isUploadingNewCard, !showPhotoPicker,
                   lockStartedAt == now else {
                 return
             }
             lastAutoScanAt = Date()
-            await captureAndAnalyzeFromCamera()
+            await captureAndAnalyzeFromCamera(for: request)
         }
     }
 
-    private func captureAndAnalyzeFromCamera() async {
-        guard !isScanning else { return }
+    private func captureAndAnalyzeFromCamera(for request: PhotoRequest) async {
+        guard !isScanning, !isUploadingNewCard else { return }
         isScanning = true
         errorMessage = nil
         defer { isScanning = false }
@@ -394,11 +403,12 @@ struct CardShowScannerView: View {
             errorMessage = "Could not capture frame. Try tapping again or pick a photo."
             return
         }
-        await analyzeImageBytes(data)
+        await analyzeImageBytes(data, for: request)
     }
 
-    private func analyzePickedPhoto(_ item: PhotosPickerItem) async {
+    private func analyzePickedPhoto(_ item: PhotosPickerItem, for request: PhotoRequest) async {
         defer { photoPickerItem = nil }
+        guard !isScanning, !isUploadingNewCard else { return }
         isScanning = true
         errorMessage = nil
         defer { isScanning = false }
@@ -412,7 +422,7 @@ struct CardShowScannerView: View {
             errorMessage = "Couldn’t open that photo. Choose another image."
             return
         }
-        await analyzeImageBytes(jpeg)
+        await analyzeImageBytes(jpeg, for: request)
     }
     #endif
 
@@ -432,6 +442,7 @@ struct CardShowScannerView: View {
 
                 if let result = scanResult {
                     resultCard(result)
+                        .disabled(isScanning || isUploadingNewCard)
                 }
             }
             .frame(maxWidth: 920)
@@ -439,24 +450,11 @@ struct CardShowScannerView: View {
             .padding(18)
         }
         .background(AppColors.pageBackground)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.image],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let url = urls.first {
-                    Task { await analyzeMacFileURL(url) }
-                }
-            case .failure(let error):
-                errorMessage = error.localizedDescription
-            }
-        }
-        .fileImporter(isPresented: $showBackImporter, allowedContentTypes: [.image]) { result in
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.image]) { result in
             switch result {
             case .success(let url):
-                Task { await analyzeMacFileURL(url, asBack: true) }
+                guard let request = pickerRequest else { return }
+                Task { await analyzeMacFileURL(url, for: request) }
             case .failure(let error):
                 errorMessage = error.localizedDescription
             }
@@ -490,6 +488,7 @@ struct CardShowScannerView: View {
 
             HStack(spacing: 10) {
                 Button {
+                    pickerRequest = .front(store.captureDraft())
                     showFileImporter = true
                 } label: {
                     Label("Choose card photo\u{2026}", systemImage: "photo")
@@ -517,12 +516,14 @@ struct CardShowScannerView: View {
 
                 if store.keptCards.contains(where: { !$0.frontFile.isEmpty }) {
                     Button {
-                        Task { await testCachedLibraryCard() }
+                        let draft = store.captureDraft()
+                        guard draft.target == nil else { return }
+                        Task { await testCachedLibraryCard(draft) }
                     } label: {
                         Label("Try a saved card", systemImage: "sparkles")
                     }
                     .buttonStyle(.tonal)
-                    .disabled(isScanning)
+                    .disabled(isScanning || store.preparedTarget != nil)
                 }
 
                 lookingThroughMenu
@@ -641,12 +642,13 @@ struct CardShowScannerView: View {
                 errorMessage = "Drop one card photo at a time. Use Add cards to import a folder."
                 return false
             }
-            Task { await analyzeMacFileURL(url) }
+            let request = PhotoRequest.front(store.captureDraft())
+            Task { await analyzeMacFileURL(url, for: request) }
             return true
         } isTargeted: { isDropTargeted = $0 }
     }
 
-    private func analyzeMacFileURL(_ url: URL, asBack: Bool = false) async {
+    private func analyzeMacFileURL(_ url: URL, for request: PhotoRequest) async {
         guard !isScanning && !isUploadingNewCard else { return }
         isScanning = true
         errorMessage = nil
@@ -661,18 +663,18 @@ struct CardShowScannerView: View {
             errorMessage = "Could not read image file \(url.lastPathComponent)."
             return
         }
-        isWaitingForBack = asBack
-        await analyzeImageBytes(data)
+        await analyzeImageBytes(data, for: request)
     }
 
-    private func testCachedLibraryCard() async {
+    private func testCachedLibraryCard(_ draft: CaptureDraft) async {
+        guard !isScanning, !isUploadingNewCard else { return }
         isScanning = true
         errorMessage = nil
         defer { isScanning = false }
 
         for card in store.keptCards where !card.frontFile.isEmpty {
             if let data = await store.loadImageData(relativePath: card.frontFile, width: 360) {
-                await analyzeImageBytes(data)
+                await analyzeImageBytes(data, for: .front(draft))
                 return
             }
         }
@@ -780,38 +782,42 @@ struct CardShowScannerView: View {
                 .font(.note.weight(.medium))
                 .foregroundStyle(AppColors.good)
                 .fixedSize(horizontal: false, vertical: true)
-        } else if let imageData = lastScannedImageData, let onUploadNewCard {
+        } else if let fields = Binding($draft), lastScannedImageData != nil {
+            let photo = fields.wrappedValue
+            let conflict = store.captureConflict(photo)
             VStack(spacing: 8) {
-                if let target = store.preparedTarget {
+                if let target = photo.target {
                     Label("Rescanning \(target.cardID). Use photos of this physical copy.", systemImage: "viewfinder")
                         .font(.note.weight(.medium))
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                CaptureConflictNotice(draft: fields)
                 backControls
+                    .disabled(conflict != nil)
                 HStack {
                     Text("Box").font(.note.weight(.medium))
-                    TextField("Box name", text: $store.scanBatch)
+                    TextField("Box name", text: fields.batch)
                         .textFieldStyle(.roundedBorder)
                         .autocorrectionDisabled()
                         .accessibilityLabel("Box name")
                     if !store.batches.isEmpty {
                         Menu("Boxes") {
                             ForEach(store.batches, id: \.self) { box in
-                                Button(box) { store.scanBatch = box }
+                                Button(box) { fields.batch.wrappedValue = box }
                             }
                         }
                         .fixedSize()
                     }
                 }
-                .disabled(store.preparedTarget != nil)
-                BoxNameHelp(name: $store.scanBatch)
-                if store.preparedTarget == nil {
-                    Toggle("In a sleeve or holder · pause grading", isOn: $protectedPhoto).font(.note)
+                .disabled(photo.target != nil)
+                BoxNameHelp(name: fields.batch).disabled(photo.target != nil)
+                if photo.target == nil || photo.protectedCards {
+                    Toggle("In a sleeve or holder · pause grading", isOn: fields.protectedCards).font(.note)
                 }
-                addPhotoButton(imageData, primary: primary, upload: onUploadNewCard)
-                    .disabled(isWaitingForBack || CardLogic.boxNameError(store.scanBatch) != nil)
+                addPhotoButton(primary: primary)
+                    .disabled(conflict != nil || isWaitingForBack || CardLogic.boxNameError(photo.batch) != nil
+                              || (photo.target?.step != nil && backPhotoData == nil))
             }
-            .disabled(isUploadingNewCard || isScanning)
         }
     }
 
@@ -848,7 +854,9 @@ struct CardShowScannerView: View {
         } else {
             Button {
                 #if os(macOS)
-                showBackImporter = true
+                guard let draft else { return }
+                pickerRequest = .back(draft.id)
+                showFileImporter = true
                 #else
                 lockStartedAt = nil
                 errorMessage = nil
@@ -862,26 +870,26 @@ struct CardShowScannerView: View {
         }
     }
 
-    private func addPhotoButton(_ imageData: Data, primary: Bool, upload: @escaping (Data, Data?, Bool) async -> Bool) -> some View {
+    private func addPhotoButton(primary: Bool) -> some View {
         Button {
+            guard let draft, let front = lastScannedImageData, !isUploadingNewCard, !isScanning else { return }
+            let photo = CapturedCard(front: front, back: backPhotoData)
+            isUploadingNewCard = true
+            errorMessage = nil
             Task {
-                isUploadingNewCard = true
                 defer { isUploadingNewCard = false }
-                let target = store.preparedTarget, source = store.collectionSource, batch = store.scanBatch
-                let photo = CapturedCard(front: imageData, back: backPhotoData)
-                guard let checked = await reviewer.review([photo], store: store)?.first else { return }
-                guard target == store.preparedTarget, source == store.collectionSource, batch == store.scanBatch else {
-                    errorMessage = "The destination or selected copy changed. Review the photos again."
-                    return
-                }
-                if await upload(checked.front, checked.back, protectedPhoto && target == nil) {
-                    if let destination = store.captureDestination {
-                        keptNote = "Saved for \(batch) in \(destination.label). Check uploads in Add cards."
+                do {
+                    let kept = try await store.keepCapture(draft, cards: [photo], singleSided: photo.back == nil) { cards, second, target in
+                        await reviewer.review(cards, store: store, secondLook: second, target: target)
+                    }
+                    guard kept else { return }
+                    if let destination = draft.destination {
+                        keptNote = "Saved for \(draft.batch) in \(destination.label). Check uploads in Add cards."
                     } else {
                         keptNote = "Saved on this device. Choose a destination in Add cards → Check uploads."
                     }
-                } else {
-                    errorMessage = store.toastMessage ?? "Couldn’t save this card. Check the box name in Add cards and try again."
+                } catch {
+                    if store.captureConflict(draft) == nil { errorMessage = error.localizedDescription }
                 }
             }
         } label: {
@@ -893,7 +901,7 @@ struct CardShowScannerView: View {
                 }
                 Text(isUploadingNewCard
                     ? "Saving\u{2026}"
-                    : store.preparedTarget != nil ? "Save rescan"
+                    : draft?.target != nil ? "Save rescan"
                     : (backPhotoData == nil ? "Add to Library" : "Add to Library (Front and Back)"))
             }
             .frame(maxWidth: .infinity)
@@ -902,7 +910,7 @@ struct CardShowScannerView: View {
     }
 
     private func clearResult() {
-        protectedPhoto = false
+        draft = nil
         lastScannedImageData = nil
         errorMessage = nil
         scanResult = nil
@@ -1233,8 +1241,10 @@ struct CardShowScannerView: View {
 
     // MARK: - Engine Execution Helpers
 
-    private func analyzeImageBytes(_ data: Data) async {
-        if isWaitingForBack, scanResult != nil {
+    private func analyzeImageBytes(_ data: Data, for request: PhotoRequest) async {
+        switch request {
+        case .back(let id):
+            guard draft?.id == id, scanResult != nil, keptNote == nil else { return }
             // the second photo of the same card: its back, where the card number is
             backPhotoData = data
             backLines = await Task.detached(priority: .userInitiated) { @VisionActor in
@@ -1245,9 +1255,10 @@ struct CardShowScannerView: View {
             await matchAgainstLists()
             signalResult()
             return
+        case .front(let selection):
+            clearResult()
+            draft = selection
         }
-
-        clearResult()
         lastScannedImageData = data
         let result = await engine.analyzeCardImage(
             data,
