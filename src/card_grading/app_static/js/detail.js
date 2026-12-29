@@ -1412,50 +1412,84 @@ function fillDetail(fields) {
   fillEditFields(card, fields);
 }
 
+function reviewPossibleCopies() {
+  if (!view.length) return;
+  openDetail(view[0].card_id,view.map(c => c.card_id));
+  selectReviewPanel("details");
+  $("dup-compare").scrollIntoView({block:"start"});
+}
+
 function renderDuplicateCompare(card) {
   const panel = $("dup-compare");
   if (!panel) return false;
   const other = card.same_as && centerCards().get(card.same_as);
-  // (emptied as well as hidden: its buttons decide for the card that is open, whichever card they were made for)
   if (!other) { panel.hidden = true; panel.replaceChildren(); return false; }
   panel.hidden = false;
 
-  const sideBox = (label, item) => h("div", { className: "dup-side" },
-    item.front_file
-      ? h("img", {
-          className: "dup-thumb", alt: label,
-          src: imageUrl(item, "front", 500),
-          title: "Click to inspect full resolution",
-          onclick: () => openLightbox(imageUrl(item, "front"), `${label}: ${nice(item.player) || item.card_id}`)
-        })
-      : h("div", { className: "dup-thumb" }, "No front scan"),
-    h("div", { className: "dup-meta" },
-      h("b", {}, `${label} (${item.card_id})`),
-      [item.batch, item.dpi && `${item.dpi} dpi`, hasAIGrade(item) && `AI ${item.ai_grade}`, item.scanned_at && scannedAt(item)].filter(Boolean).join(" \u00b7 ")));
+  const sideBox = (label, item) => h("div", {className:"dup-side"},
+    h("div", {className:"dup-meta"}, h("b", {}, label), item.card_id),
+    ...["front","back"].map(side => {
+      const title = label + " · " + item.card_id + " · " + nice(side);
+      if (!item[side + "_file"]) return centerText("Missing " + side);
+      return h("button", {type:"button",className:"dup-face",ariaLabel:title,
+        onclick:() => openLightbox(imageUrl(item,side),title)},
+        h("img", {className:"dup-thumb",alt:title,src:imageUrl(item,side,500)}),nice(side));
+    }),
+    h("div", {className:"dup-meta"}, [item.batch, item.dpi && `${item.dpi} dpi`,
+      item.scanned_at && scannedAt(item)].filter(Boolean).join(" · ")));
 
-  const statusText = card.duplicate === "rescan"
-    ? "Marked as rescan (hidden from library)"
-    : card.duplicate === "copy"
-      ? "Marked as 2nd copy (both kept)"
-      : "Possible duplicate — compare scans side-by-side";
-
-  const actions = card.duplicate
-    ? [
-        h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "" }) }, "Undo decision"),
-        h("button", { type: "button", className: "small ghost", onclick: () => openDetail(other.card_id) }, "Open matched card")
-      ]
-    : [
-        h("button", { type: "button", className: "small primary", onclick: () => save({ duplicate: "rescan" }) }, "Same cardboard (rescan)"),
-        h("button", { type: "button", className: "small", onclick: () => save({ duplicate: "copy" }) }, "2nd copy (keep both)"),
-        h("button", { type: "button", className: "small ghost", onclick: () => openDetail(other.card_id) }, "Open matched card")
-      ];
-
-  panel.replaceChildren(
-    h("div", { className: "icard-head", style: "margin-bottom:0" },
-      h("span", { className: "icard-title" }, "Duplicate comparison"),
-      h("span", { className: "muted", style: "font-size:12px" }, statusText)),
-    h("div", { className: "dup-grid" }, sideBox("This card", card), sideBox("Matched card", other)),
-    h("div", { className: "dup-actions" }, ...actions));
+  const status = card.duplicate === "rescan" ? "Linked rescan. Only the original counts." :
+    card.duplicate === "copy" ? "Separate copies. Both count." : "Similar design. Physical copy unconfirmed.";
+  const message = centerText("Compare the front and back for matching wear and print marks. Keep both if unsure.");
+  const actions = h("div", {className:"dup-actions"});
+  const selection = freezeCards([card.card_id]), comparison = freezeCards([other.card_id]);
+  const ready = () => selected === card.card_id && current()?.same_as === other.card_id &&
+    !cardEdits.has(card.card_id) && !cardEdits.has(other.card_id) &&
+    sameSelection(selection,[card.card_id]) && sameSelection(comparison,[other.card_id]);
+  async function decide(duplicate) {
+    if (!ready()) {
+      message.textContent = "One of these cards changed. Check both again before deciding.";
+      return;
+    }
+    actions.replaceChildren(centerText("Saving…"));
+    try {
+      const outcome = await confirmCards("/api/duplicates/confirm",selection,[card.card_id],
+        {duplicate,comparison:comparison._versions});
+      await refreshAfterSave("Copy decision saved");
+      if (selected === card.card_id && current()) fillDetail(false);
+      offerUndo(outcome.to_confirm ? "Choose the original in Rescan Center." :
+        duplicate === "copy" ? "Kept both copies." : "Rescan linked to " + other.card_id + ".",outcome.activity_id);
+    } catch (error) {
+      await selectionError(error);
+      if (selected === card.card_id && current()) renderDuplicateCompare(current());
+    }
+  }
+  if (card.duplicate) {
+    actions.append(centerButton("Undo decision", () => save({duplicate:""})));
+  } else {
+    const canCompare = [card,other].every(c => c.front_file && c.back_file);
+    const sameCode = (card.card_code || "") === (other.card_code || "");
+    if (!canCompare) message.textContent = "Check the missing faces in Scan repair before linking.";
+    else if (!sameCode) message.textContent = "Check both identities before linking these scans.";
+    else actions.append(centerButton("Same card", () => {
+      message.textContent = "Only link " + card.card_id + " to " + other.card_id +
+        " if you verified these are two scans of the same physical card. Only the original will count.";
+      actions.replaceChildren(centerButton("Confirm rescan", () => decide("rescan"), "primary"),
+        centerButton("Cancel", () => renderDuplicateCompare(current())));
+    }));
+    actions.append(centerButton("Separate copy", () => decide("copy")));
+  }
+  actions.append(centerButton("Open earlier card", () => openDetail(other.card_id),"ghost"));
+  const files = fileComparison(card);
+  if (files && card.same_files_as !== other.card_id) {
+    files.append(" ", h("button", {type:"button",className:"small",
+      onclick:() => openDetail(card.same_files_as)}, "View " + card.same_files_as));
+  }
+  panel.replaceChildren(h("div", {className:"icard-head"},h("span", {className:"icard-title"}, "Compare copies")),
+    centerText(status), ...(files ? [files] : []),
+    h("div", {className:"dup-grid"}, sideBox("This scan",card),sideBox("Earlier card",other)));
+  if (!card.duplicate) panel.append(message);
+  panel.append(actions);
   return true;
 }
 
@@ -1466,24 +1500,22 @@ function sameNotice(card) {
     return h("div", { className: "notice" }, "A rescan of ", other, ": hidden from the library. ", decide("Undo", ""));
   if (card.duplicate === "copy")
     return h("div", { className: "notice" }, "Another copy of ", other, ". ", decide("Undo", ""));
-  return h("div", { className: "notice warn" }, "Looks like the same card as ", other, ". ",
-    decide("It is a rescan", "rescan", "The same piece of cardboard, scanned again: hide it"),
-    " ", decide("It is another copy", "copy", "A second copy of the same card: keep both"));
+  return h("div", {className:"notice warn"}, "Similar design to ", other,
+    ". Reload both records to compare them before linking scans.");
 }
 
-function askAll(duplicate) {
+function askKeepCopies() {
   const ids = view.map(card => card.card_id);
   const proposal = freezeCards(ids);
-  const what = duplicate === "rescan" ? "rescans: they are hidden from the library" : "other copies: they stay cards of their own";
-  $("bulk").replaceChildren(`Mark ${ids.length} ${ids.length === 1 ? "card" : "cards"} as ${what}? `,
-    h("button", { className: "primary small", onclick: () => decideAll(proposal, duplicate) }, "Yes, mark them"), " ",
+  $("bulk").replaceChildren("Keep " + cardsOf(ids.length) + " as separate physical copies? ",
+    h("button", { className:"primary small", onclick:() => keepCopies(proposal) }, "Keep separate"), " ",
     h("button", { className: "small", onclick: renderGrid }, "Cancel"));
 }
 
-async function decideAll(proposal, duplicate) {
+async function keepCopies(proposal) {
   try {
-    const answer = await confirmCards("/api/duplicates/confirm", proposal, view.map(c => c.card_id), {duplicate});
-    toast(answer.to_confirm ? answer.to_confirm + " to confirm in Rescan Center" : cardsOf(answer.changed) + " updated");
+    const answer = await confirmCards("/api/duplicates/confirm", proposal, view.map(c => c.card_id), {duplicate:"copy"});
+    offerUndo(cardsOf(answer.changed) + " kept separately.", answer.activity_id);
     await refreshAfterSave();
   } catch (error) { await selectionError(error); }
 }

@@ -717,9 +717,9 @@ function renderGrid() {
 
   $("bulk").hidden = filter !== "undecided" || !view.length;
   if (!$("bulk").hidden) $("bulk").replaceChildren(
-    `${view.length} card(s) look like an earlier card. If this was one stack that went through twice, decide them all at once: `,
-    h("button", { className: "small", onclick: () => askAll("rescan") }, "All are rescans"), " ",
-    h("button", { className: "small", onclick: () => askAll("copy") }, "All are other copies"));
+    cardsOf(view.length) + " to compare. Verify each physical copy before linking scans. ",
+    h("button", { className:"small", onclick:reviewPossibleCopies }, "Compare copies"), " ",
+    h("button", { className:"small", onclick:askKeepCopies }, "All are other copies"));
 
   const viewIds = view.map(card => card.card_id);
   const slice = view.slice(0, shown);

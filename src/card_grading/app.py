@@ -435,6 +435,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         "last_import": ""}
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds,
                                                                       price_issues=price_issues)
+        # A repeated file pair is a clue for inspection only. Keep it outside
+        # the catalogue, match candidates, action payloads and selection state.
+        comparisons = duplicates.file_comparisons(rows, holds=holds)
+        for view in cards:
+            if other := comparisons.get(view["card_id"]):
+                view["same_files_as"] = other
         if self.mac_reader is not None:
             local_reader.annotate(self, identities, rows, settings)
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}

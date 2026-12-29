@@ -4137,6 +4137,52 @@ function checkGuideTitles(run) {
     run("state=beforeGrade");
     page.fetch = ordinary;
     report.returnHistory = {conflicts:4, historicalOnly:true, changedWhileOpen:true};
+    // Matching both source files can point to a third record. Only the two
+    // explicitly compared versions may enter a decision.
+    const compare = run("renderDuplicateCompare"), dup = $("dup-compare");
+    const first = {...allowed,card_id:"design",edit_version:"v1",same_as:"",duplicate:""};
+    const earlier = {...first,card_id:"files",same_as:"design",edit_version:"v2"};
+    const copy = {...first,card_id:"again",same_as:"design",same_files_as:"files",edit_version:"v3"};
+    const setGroup = (a,b,c) => {
+      page.group = [a,b,c];
+      run("state={...beforeGrade,home:{source:{key:'private-copy-review'}},cards:group};selected='again'");
+      compare(c);
+    };
+    const action = name => allHistory(dup).find(n => n.tagName === "BUTTON" && words(n) === name);
+    setGroup(first,earlier,copy);
+    assert.match(words(dup),/Physical copy unconfirmed.*files.*different record/);
+    assert.ok(action("View files"));
+    const shownImages = allHistory(dup).filter(n => n.tagName === "IMG");
+    assert.equal(shownImages.length,4);
+    for (const id of ["design","again"]) for (const face of ["Front","Back"]) {
+      assert.equal(shownImages.filter(n => n.alt.includes(id) && n.alt.endsWith(face)).length,1);
+    }
+    const confirmations = [];
+    page.fetch = async (url,opts) => {
+      if (url === "/api/duplicates/confirm") {
+        confirmations.push(JSON.parse(opts.body));
+        return response({changed:0,to_confirm:1});
+      }
+      if (url === "/api/state") return response(page.beforeGrade);
+      return ordinary(url,opts);
+    };
+    assert.ok(!action("Confirm rescan"));
+    action("Same card").onclick();
+    assert.ok(action("Confirm rescan"));
+    assert.deepEqual(confirmations,[]);
+    run("state.cards=[{...group[0],edit_version:'changed'},group[1],group[2]]");
+    await action("Confirm rescan").onclick();
+    assert.deepEqual(confirmations,[]);
+    setGroup(first,earlier,{...copy,back_file:""});
+    assert.ok(!action("Same card"));
+    setGroup(first,earlier,copy);
+    action("Same card").onclick();
+    await action("Confirm rescan").onclick();
+    assert.deepEqual(confirmations,[{library_key:"private-copy-review",card_ids:["again"],
+      _versions:{again:"v3"},duplicate:"rescan",comparison:{design:"v1"}}]);
+    run("state=beforeGrade;selected=null");
+    page.fetch = ordinary;
+    report.replayHint = {compared:4,staleIgnored:true,target:"design"};
   }
   if (flags.includes("--local-reader") && !errors.length) {
     const run = script => vm.runInContext(script, page), $ = getElementById;

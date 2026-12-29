@@ -396,6 +396,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                                                  captured=confidence.has_capture(valuation))
     # Never echo a stored proof. A successful check can have an empty warning map.
     view.pop("price_authority", None)
+    view.pop("same_files_as", None)
     if isinstance(price_issues, prices.PriceIssues) and (proof := price_issues.authority(view)):
         view["price_authority"] = proof
     return view

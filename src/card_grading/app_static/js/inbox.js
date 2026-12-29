@@ -139,6 +139,7 @@ function refreshInbox() {
   const first = current && centerCards().get(current.card_id);
   const key = JSON.stringify([scope,page,filter,disconnected(),state.rescan_session?.version,
     page === "review" && current ? [current.version, list.length, first?.image_revision,
+      first?.same_files_as,
       current.target_id && centerCards().get(current.target_id)?.edit_version] : state.jobs?.revision,
     load, state.queue?.state, page === "history" && [state.failed_scans,state.jobs?.scan?.number,state.jobs?.scan?.state]]);
   if (reviewFlow.displayed === key) return;
@@ -541,6 +542,15 @@ async function reviewEvidence({serial,card,pending,evidence,reason,full,kind}) {
   }
 }
 
+function fileComparison(card) {
+  const earlier = card.same_files_as;
+  if (!earlier || earlier === card.card_id || !centerCards().has(earlier) || !undecided(card)) return null;
+  return h("p", {className:"notice warn"},
+    "Both files match " + earlier + ". " +
+    (earlier === card.same_as ? "Repeated images cannot identify a physical copy." :
+      "The design points to a different record. Check all three before linking."));
+}
+
 function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   if (!other) return body.append(centerText("The earlier copy is no longer available. Reload to check this card."));
   const sideBySide = h("div", {className:"copy-pair"});
@@ -568,8 +578,11 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
     button.setAttribute("aria-pressed",String(side === "front"));
     sides.append(button);
   }
-  const hint = centerText("Choose Separate copy to count both. Choose Same card to combine the scans.");
-  body.append(h("div", {className:"issue-heading"},h("div", {}, h("h3", {}, "Compare copies"),centerText(cardTitle(card))),sides),sideBySide,hint);
+  const hint = centerText("Check both faces for matching wear and print marks. Keep separate copies if unsure.");
+  body.append(h("div", {className:"issue-heading"},h("div", {}, h("h3", {}, "Compare copies"),centerText(cardTitle(card))),sides));
+  const files = fileComparison(card);
+  if (files) body.append(files);
+  body.append(sideBySide,hint);
   const selected = freezeCards([card.card_id]), comparison = freezeCards([other.card_id])._versions;
   const save = choice => saveFlow(flow,
     () => confirmCards("/api/duplicates/confirm",selected,[card.card_id],{duplicate:choice,comparison}),
@@ -584,7 +597,8 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
     return;
   }
   const rescan = centerButton("Same card", () => {
-    hint.textContent = "Link " + card.card_id + " to " + other.card_id + " as a rescan? Only the original will count toward value.";
+    hint.textContent = "Only link " + card.card_id + " to " + other.card_id +
+      " if you verified both scans belong to the same physical card. Only the original will count toward value.";
     rescan.textContent = "Confirm rescan";
     rescan.onclick = () => save("rescan");
     rescan.classList.add("primary");

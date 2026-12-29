@@ -16,7 +16,9 @@ card differ by less than two scans of one copy do.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable
+from itertools import combinations
 from pathlib import Path
 
 import numpy as np
@@ -41,6 +43,61 @@ def pending(row: dict) -> bool:
 
 def original(row: dict) -> bool:
     return row.get(DUPLICATE_COLUMN) != RESCAN and not pending(row)
+
+
+def _comparison_files(row: dict) -> bool:
+    """Only ordinary archived pairs with receipts for both displayed images."""
+    if (row.get("recovery_position") or row.get("capture_source") == "photo"
+            or not (row.get("source_digest") or row.get("folder_originals") == "yes"
+                    or row.get("scan_pairing") == "direct")):
+        return False
+    for side in ("front", "back"):
+        crop = row.get(side + "_crop_sha256")
+        if (not row.get(side + "_original") or not row.get(side + "_file")
+                or not isinstance(crop, str) or not re.fullmatch("[0-9a-f]{64}", crop)):
+            return False
+    return row["front_crop_sha256"] != row["back_crop_sha256"]
+
+
+def file_comparisons(rows: list[dict], *, holds: dict[str, str]) -> dict[str, str]:
+    """For display only, name the first scan with the same two original files.
+
+    Pass the whole catalogue in order and its current, full evidence_checks.holds result,
+    which checks both archived pages and working files. Never persist these hints or use
+    them as link targets. Replaying the same files cannot confirm a physical copy.
+    """
+    from card_grading import match_evidence
+
+    seen, excluded = {}, set(holds)
+    for row in rows:
+        cid, target = row["card_id"], row.get(SAME_AS_COLUMN)
+        if not cid or cid in seen:
+            return {}
+        if row.get(DUPLICATE_COLUMN) or pending(row):
+            excluded.update((cid, target, row.get("rescan_target"), row.get("rescan_suggestion")))
+        if row.get("protection") or (target and (target not in seen or seen[target].get(SAME_AS_COLUMN))):
+            excluded.add(cid)
+        seen[cid] = row
+
+    first, hints = {}, {}
+    for row in rows:
+        cid, target = row["card_id"], row.get(SAME_AS_COLUMN)
+        pair = row.get("front_input_sha256"), row.get("back_input_sha256")
+        if pair[0] == pair[1] or not all(isinstance(v, str) and re.fullmatch("[0-9a-f]{64}", v) for v in pair):
+            continue
+        # Never substitute another member when the earliest recorded pair is ineligible.
+        earlier = first.setdefault(pair, row)
+        if (earlier is row or not target or {cid, target, earlier["card_id"]} & excluded
+                or (earlier.get(SAME_AS_COLUMN) or earlier["card_id"]) != target):
+            continue
+        if (not _comparison_files(row) or not _comparison_files(earlier)
+                or any(row[key] != earlier[key] for key in ("front_crop_sha256", "back_crop_sha256"))):
+            continue
+        group = (seen[target], earlier, row)
+        if (len({scan.get("card_code") or "" for scan in group}) == 1
+                and not any(match_evidence.identity_conflict(a, b) for a, b in combinations(group, 2))):
+            hints[cid] = earlier["card_id"]
+    return hints
 
 
 def waiting_targets(rows: list[dict], saved: Iterable[dict] = ()) -> set[str]:

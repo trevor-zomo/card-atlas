@@ -726,8 +726,14 @@ body.detail-open { overflow: hidden; }
 
 /* Side-by-side duplicate comparison */
 .dup-compare { border-color: var(--warn-ring); background: color-mix(in srgb, var(--warn-solid) 6%, var(--panel)); display: grid; gap: 10px; }
-.dup-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.dup-side { display: grid; gap: 6px; text-align: center; }
+.dup-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 12px; }
+.dup-side { display: grid; min-width: 0; gap: 6px; text-align: center; align-content: start; }
+.dup-compare, .copy-pair { overflow-wrap: anywhere; }
+.dup-compare .notice { margin: 0; }
+.dup-compare button { white-space: normal; }
+.dup-compare .dup-face { display: grid; gap: 4px; padding: 0; min-width: 0; color: var(--muted); background: transparent; font-size: 13px; }
+.dup-compare .dup-face:focus-visible { outline: 2px solid var(--accent); }
+.dup-compare .dup-thumb { height: clamp(112px, 18dvh, 190px); }
 .dup-thumb {
   width: 100%; aspect-ratio: 5 / 7; object-fit: contain; background: var(--stage);
   border-radius: 8px; padding: 6px; cursor: zoom-in; display: block;

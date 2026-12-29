@@ -331,6 +331,10 @@
   /* Give the editor more space when a field has focus. */
   #detail:has(#card-details :is(input,textarea):focus) .detail-info { height: min(76dvh, 620px, calc(100dvh - 125px)); }
   #detail:not([data-panel=review]) .detail-info { height: min(59dvh, 600px); }
+  /* Leave room to check four faces together, with each available at full size. */
+  #detail[data-panel=details]:has(#dup-compare:not([hidden])) .detail-info {
+    height: min(79dvh, calc(100dvh - 180px));
+  }
 }
 @media (max-width: 760px) {
   #detail { --pad: 16px; }
