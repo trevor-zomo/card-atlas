@@ -69,14 +69,20 @@ def decision(view):
     return grading_plan.decision(view, None, check, None, 2500, 5000, True)
 
 
-def check_provisional(row):
+def check_provisional(row, *, disputed_guide=False):
     original = row.copy()
     view = app_cards.card_view(row)
     assert row == original
     assert view["review_summary"]["recommendation"] != "Consider grading"
     assert not view["worth_grading"] and not view["long_shot"] and view["ai_ev"] is None
     assert "worth grading" not in view["set_aside"]
-    assert view["price_ungraded"] == "12" and view["price_psa9"] == "180"
+    assert row["price_ungraded"] == "12" and row["price_psa9"] == "180"
+    if disputed_guide:
+        assert view["price_note"] == prices.PAIR_QUOTE and view["price_unconfirmed"]
+        assert not view["price_ungraded"] and not view["price_psa9"] and not view["worth"]
+        assert not any(r["price"] or r["net"] for r in view["ladder"])
+    else:
+        assert view["price_ungraded"] == "12" and view["price_psa9"] == "180"
     assert decision(view)["group"] != "ready" and decision(view)["gain"] is None
     return view["grade_review"]
 
@@ -197,10 +203,13 @@ def test_obscured_capture_is_for_review_and_does_not_prove_damage(code):
     {"read_number": "46"},
     {"read_warning": identity_review.SIZE_WARNING},
 ])
-def test_disputed_pairs_take_priority_over_model_prices_and_capture_issues(fields):
+@pytest.mark.parametrize("owner", [False, True])
+def test_disputed_pairs_take_priority_over_model_prices_and_capture_issues(fields, owner):
     row = sample(**fields)
+    if owner:
+        row["price_product"] = prices.BY_HAND
     assert not grader.batch_eligible(row)
-    review = check_provisional(row)
+    review = check_provisional(row, disputed_guide=not owner)
     assert review["action"] == "verify" and review["level"] == "low"
     assert review["prediction"] is review["ceiling"] is review["within_one"] is None
     view = app_cards.card_view(row)
@@ -209,8 +218,12 @@ def test_disputed_pairs_take_priority_over_model_prices_and_capture_issues(field
     assert decision(app_cards.card_view(row))["group"] == "hold"
 
 
-def test_late_pair_warning_retracts_only_the_grading_opportunity():
-    view = app_cards.card_view(sample(alert="Favorite player"))
+@pytest.mark.parametrize("owner", [False, True])
+def test_late_pair_warning_preserves_owner_values_and_retracts_guide_and_grading(owner):
+    row = sample(alert="Favorite player")
+    if owner:
+        row["price_product"] = prices.BY_HAND
+    view = app_cards.card_view(row)
     assert decision(view)["group"] == "ready" and view["worth_grading"] and view["ai_ev"]
     assert view["submission_eligible"] and view["corners_seen"] == view["back_corners_seen"] == "4"
     view["grade_review"]["evidence_limit"] = 9
@@ -221,7 +234,14 @@ def test_late_pair_warning_retracts_only_the_grading_opportunity():
     assert view["review_summary"]["comparison"] is None
     assert not any(view[k] for k in ("grading_gain", "long_gain", "ai_ev", "worth_grading", "long_shot"))
     assert "worth grading" not in view["set_aside"] and "Favorite player" in view["set_aside"]
-    assert view["scan_grade"] == view["ai_grade"] == "" and view["price_psa9"] == "180"
+    assert view["scan_grade"] == view["ai_grade"] == "" and row["price_psa9"] == "180"
+    if owner:
+        assert view["price_psa9"] == "180" and view["price_ungraded"] == "12"
+        assert not any(r["net"] for r in view["ladder"])
+    else:
+        assert view["price_unconfirmed"] and view["price_note"] == prices.PAIR_QUOTE
+        assert not any(view.get(k) for k in (*prices.PRICE_FIELDS, "price_dearest", "worth", "ladder"))
+        assert "$" not in view["set_aside"]
     assert view["grade_review"]["ai_paused"]
 
 

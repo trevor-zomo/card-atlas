@@ -72,7 +72,7 @@ def saved(tmp_path, monkeypatch):
         api.close()
 
 
-def check_hold(api, *, disputed_prices=False):
+def check_hold(api, *, disputed_prices=False, disputed_pair=False):
     _, rows = app.read_catalogue(api.library)
     row, cid = rows[0], rows[0]["card_id"]
     state = api.state()
@@ -83,7 +83,11 @@ def check_hold(api, *, disputed_prices=False):
                                                "grading_gain", "long_gain", "judged_grade", "corners_seen"))
         assert not result["grade_review"]["prediction"] and not result["grade_review"]["ceiling"]
         assert row["price_ungraded"] == "4.00" and row["price_psa9"] == "200.00"
-        if disputed_prices:
+        if disputed_pair:
+            assert not row.get("price_binding")
+            assert result["price_unconfirmed"] and result["price_note"] == prices.PAIR_QUOTE
+            assert not result["price_ungraded"] and not result["price_psa9"] and not result["worth"]
+        elif disputed_prices:
             assert row["price_binding"] == "review" and result["price_unconfirmed"]
             assert not result["price_ungraded"] and not result["price_psa9"]
         else:
@@ -138,13 +142,19 @@ def test_restoring_manifest_without_a_catalogue_edit_resumes_tracking_companion_
     check_hold(api)
 
 
-def test_old_indirect_links_cannot_hide_a_missing_page_from_the_original(saved):
+@pytest.mark.parametrize("owner", [False, True])
+def test_old_indirect_links_cannot_hide_a_missing_page_from_the_original(saved, owner):
     api = saved
     cols, (row,) = app.read_catalogue(api.library)
+    if owner:
+        row["price_product"] = prices.BY_HAND
     mid = row | dict(card_id="Box-0002", duplicate="rescan", same_as=row["card_id"], triage="")
     stale = mid | dict(card_id="Box-0003", same_as=mid["card_id"], front_file="images/absent.jpg")
     app.write_catalogue(api.library, cols, [row, mid, stale])
-    check_hold(api)
+    check_hold(api, disputed_pair=not owner)
+    line, = csv.DictReader(io.StringIO(api.submission_csv().decode()))
+    assert line["price_ungraded"] == ("4.00" if owner else "")
+    assert api.state()["totals"]["value"] == ("4.00" if owner else "0.00")
 
 
 @pytest.mark.parametrize("hand", [False, True])

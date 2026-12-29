@@ -881,13 +881,21 @@ def _local_prices(row: dict, guide: pricedb.SqliteGuide, checklist: pricedb.Sqli
     return guide_prices(row, guide)
 
 
+def _disputed_pair(row: dict) -> bool:
+    """Use the same face checks when reading a guide quote and when refreshing one."""
+    from card_grading import confidence, match_evidence
+
+    return bool(pair_flagged(row) or match_evidence.pair_hold(row)
+                or confidence.repeated_image(row) or scan_backing.moved_pair(row))
+
+
 def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None) -> dict[str, str]:
     """Recheck saved automatic quotes against the current local lists, independent of when they were restored.
 
     This projection does not change a row's edit version. A stale catalogue, undo or interrupted price import
     can each leave a perfectly bound price for a series the current evidence no longer establishes.
     """
-    from card_grading import match_evidence, offline, page_identity
+    from card_grading import offline, page_identity
 
     quoted = [r for r in rows if r.get("card_id") and r.get("price_product") and r["price_product"] != BY_HAND]
     if not quoted:
@@ -896,8 +904,7 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
     # still depends on having the correct physical front and back.
     disputed = (page_identity.disputed(library, rows) if holds is None
                 else {cid for cid, reason in holds.items() if reason == "pair"})
-    withheld = {r["card_id"]: PAIR_QUOTE for r in quoted
-                if r["card_id"] in disputed or pair_flagged(r) or match_evidence.pair_hold(r)}
+    withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
                   and r.get(identify.READ_BY_COLUMN) != identify.BY_HAND]
     if not candidates:
@@ -937,7 +944,7 @@ def disputed_reading(record: dict) -> bool:
 def _review_hold(library: Path, row: dict, drafts: dict | None = None,
                  *, disputed_pages: set[str] | None = None) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
-    from card_grading import match_evidence, page_identity
+    from card_grading import page_identity
 
     if row.get("front_input_sha256") and row.get("back_input_sha256"):
         if disputed_pages is None:
@@ -962,7 +969,7 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None,
     # A disputed amount from a legacy catalogue might have been entered by hand.
     # Keep it off the current card and out of the totals without deleting the value during refresh.
     unattributed = not row.get("price_product") and row.get("price_binding") == "review"
-    if (pair_flagged(row) or match_evidence.pair_hold(row)
+    if (_disputed_pair(row)
             or any(NOTE_PRODUCT in (row.get(field) or "") for field in ("identify_note", "read_warning"))):
         if not unattributed:
             forget_prices(row)

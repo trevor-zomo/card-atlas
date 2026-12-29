@@ -249,6 +249,40 @@ def test_changed_retained_image_rolls_back_the_whole_exchange(library, monkeypat
     assert not catalogue.review_data(root, "SELECT files FROM image_recovery")
 
 
+@pytest.mark.parametrize("owner", [False, True])
+def test_guide_price_cannot_follow_a_recovered_page_to_another_position(library, owner, monkeypatch):
+    from card_grading import identify, sets
+
+    monkeypatch.setattr(library, "reader_state", lambda *a, **kw: {"reachable": False})
+    monkeypatch.setattr(library, "grader_state", lambda *a, **kw: {"reachable": False})
+    _edit(library, FIRST, "front")
+    root = library.library
+    sets.add_set(root, "1996", "Topps", ["Alex Smith #250|10|||150"], "base")
+    columns, rows = read_catalogue(root)
+    row = next(r for r in rows if r["card_id"] == FIRST)
+    row.update(card_code=identify.card_code("1996", "TOPPS", "250", "ALEX SMITH"),
+               player="ALEX SMITH", card_number="250", year="1996", brand="TOPPS",
+               read_by=identify.BY_HAND, price_product=prices.BY_HAND if owner else "price guide: ALEX SMITH #250",
+               price_ungraded="10.00", price_psa9="150.00", triage="submit")
+    assert not prices.unconfirmed_price(row)
+    app.write_catalogue(root, columns, rows)
+    before = read_catalogue(root)[1]
+    saved = _read(root)[FIRST]
+    assert scan_backing.moved_pair(saved) and app_cards.intact_sources(root, saved)
+    state = library.state()
+    assert any(i["kind"] == "pair" and i["card_id"] == FIRST for i in state["scan_repairs"])
+    expected = "10.00" if owner else ""
+    for view in (app_cards.card_view(saved), library._card_result(saved, before),
+                 next(r for r in state["cards"] if r["card_id"] == FIRST)):
+        assert view["price_ungraded"] == expected and view["price_unconfirmed"] is not owner
+        assert not view["grading_gain"] and not view["submission_eligible"]
+    assert state["totals"]["value"] == (expected or "0.00")
+    assert state["submission"]["raw_value"] == (expected or "0.00")
+    assert read_catalogue(root)[1] == before
+    prices.price_library(root, redo=True)
+    assert _read(root)[FIRST]["price_ungraded"] == expected
+
+
 def test_an_entire_other_position_is_held_but_reversing_the_correct_faces_is_safe(library):
     library.swap_card(FIRST)
     assert not scan_backing.moved_pair(_read(library.library)[FIRST])

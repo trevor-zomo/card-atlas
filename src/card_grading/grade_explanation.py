@@ -258,7 +258,14 @@ def require_pair(view):
     view.update(worth_grading=False, long_shot=False, closer_look="", ai_ev=None, grading_gain="", long_gain="",
                 judged_grade="", judged_price="", long_grade="", long_price="",
                 grading_note=protection.PAUSED if protection.held(view) else PAIR_ADVICE)
+    if view.get("price_product") and view["price_product"] != prices.BY_HAND:
+        # No automatic guide amount follows a disputed face. Rebuild the
+        # watchlist and handling notes without repeating stale dollar values.
+        view.update(dict.fromkeys((*prices.PRICE_FIELDS, "price_dearest", "worth"), ""))
+        view.update(price_unconfirmed=True, price_note=prices.PAIR_QUOTE, ladder=[])
+        view["set_aside"] = "; ".join(prices.set_aside_reasons(view))
+        return
     for rung in view.get("ladder", ()):
-        rung["mark"] = ""
+        rung["mark"] = rung["net"] = ""
     view["set_aside"] = "; ".join(reason for reason in view.get("set_aside", "").split("; ")
                                   if not reason.removeprefix("could be ").startswith("worth grading: about "))

@@ -109,9 +109,13 @@ def test_qualified_estimates_manual_grades_and_wear_remain_distinct():
     owner = app_cards.card_view(wear | {"own_grade": "9"})
     assert owner["own_grade"] == "9" and owner["review_summary"]["source"] == "owner"
     assert owner["review_summary"]["recommendation"] == "Check the grade" and not owner["ai_grade"]
-    grade_explanation.require_pair(view)
-    withheld(view)
-    assert view["price_ungraded"] == "4" and view["price_psa10"] == "200"
+    owner_prices = app_cards.card_view(row | {"price_product": prices.BY_HAND})
+    for result in (view, owner_prices):
+        grade_explanation.require_pair(result)
+        withheld(result)
+    assert row["price_ungraded"] == "4" and row["price_psa10"] == "200"
+    assert view["price_unconfirmed"] and not view["price_ungraded"] and not view["price_psa10"]
+    assert owner_prices["price_ungraded"] == "4" and owner_prices["price_psa10"] == "200"
 
 
 def test_held_scan_cannot_lead_a_copy_comparison():
