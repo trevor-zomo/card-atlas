@@ -37,6 +37,7 @@ from card_grading import (
     catalogue,
     cleanup,
     condition,
+    copy_positions,
     dashboard,
     duplicates,
     evidence_checks,
@@ -391,20 +392,23 @@ class CardApp(CardOpsMixin, PipelineMixin):
                   self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
-    def review_cards(self, rows, settings, places, *, holds=None, price_issues=None):
+    def review_cards(self, rows, settings, places, *, holds=None, price_issues=None, copies=None):
         """Use the same scan and identity safeguards in Home and the grading planner."""
-        finest = finest_scans(rows)
-        photos = photo_groups(rows)
+        copies = copies or copy_positions.Inventory(self.library, rows)
+        finest = finest_scans(copies.rows)
+        photos = photo_groups(copies.rows)
         if holds is None:
             holds = evidence_checks.holds(self.library, rows, grading=True)
         if price_issues is None:
             price_issues = prices.price_issues(self.library, rows, holds=holds)
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
-                           hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in rows]
+                           hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in copies.rows]
         specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
         rescans = rescan_center.center(rows, cards, records, library=self.library)
+        for saved, view in zip(rows, cards, strict=True):
+            copies.explain(view, saved)
         checks = repairs.queue(rows, identities, holds=holds)
         flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
         for view in cards:
@@ -420,10 +424,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
         _, rows = read_catalogue(self.library)
         groups = load_history._groups(self.library, rows)
         settings, places = self.settings(), load_places(rows, groups=groups)
-        kept = [row for row in rows if duplicates.original(row)]
+        copies = copy_positions.Inventory(self.library, rows)
+        kept = [row for row in copies.rows if duplicates.original(row)]
         holds = evidence_checks.holds(self.library, rows, grading=True)
         price_issues = prices.price_issues(self.library, rows, holds=holds)
-        inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], "")) for row in rows]
+        inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
+                     for row in copies.rows]
         try:
             held = sets.inventory(inventory, sets.load_checklist(self.library))
         except sets.SetError:
@@ -434,7 +440,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds,
-                                                                      price_issues=price_issues)
+                                                                      price_issues=price_issues, copies=copies)
         # A repeated file pair is a clue for inspection only. Keep it outside
         # the catalogue, match candidates, action payloads and selection state.
         comparisons = duplicates.file_comparisons(rows, holds=holds)
@@ -445,7 +451,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             local_reader.annotate(self, identities, rows, settings)
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
-        home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
+        home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places)
         waiting = self.waiting(rows, holds=holds)
@@ -614,7 +620,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "library_key": dashboard.source(self.library)["key"],
             "library": str(resolved),
             "host": socket.gethostname(),
-            "cards": sum(1 for row in rows if duplicates.original(row)),
+            "cards": sum(1 for row in copy_positions.Inventory(self.library, rows).rows if duplicates.original(row)),
             "scanner": capture.scanner_installed(),
             "auth_required": auth_required,
         }

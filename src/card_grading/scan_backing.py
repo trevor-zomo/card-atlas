@@ -23,7 +23,10 @@ COLUMN = "backing_sites"
 EXTRA = "backing_review"
 CONFLICT = "backing_conflicts"
 ASSESSMENT = "backing_assessment_sha256"
-HOLDS = ("missing", "alignment", "print", "pair", "scale")
+POSITIONS = "positions"
+POSITIONS_ADVICE = ("The linked scans do not establish one physical card. "
+                    "Check the original feeder positions and review the copy links before grading.")
+HOLDS = ("missing", "alignment", "print", "pair", "scale", POSITIONS)
 ALIGNMENT_ADVICE = "The artwork does not align. Verify both faces and the physical copy before linking."
 PRINT_ADVICE = ("Printed details disagree. Check both faces, the card number and the scan order before linking. "
                 "Use separate copies if the cards differ.")
@@ -651,6 +654,8 @@ def advice(row: dict) -> tuple[str, str] | None:
         return None
     if sites == "pair":
         return "verify", "Check both faces of the original and all linked captures before grading."
+    if sites == POSITIONS:
+        return "verify", POSITIONS_ADVICE
     if sites == "alignment":
         return "verify", "The artwork did not align. Check the front and back of each linked scan."
     if sites == "print":

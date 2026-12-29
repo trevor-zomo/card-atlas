@@ -21,6 +21,7 @@ from card_grading import (
     duplicates,
     evidence_checks,
     grade_explanation,
+    grader,
     identify,
     identity_drafts,
     match_evidence,
@@ -34,9 +35,8 @@ from card_grading import (
     scans,
     specimens,
 )
-from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
+from card_grading.app_cards import MEASURE_COLUMNS, borders_apart, cards_of, remeasure_groups, same_card
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
-from card_grading.storage import COLUMNS as STORAGE_COLUMNS
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
 NO_ORIGINAL = "No original found. Check the identity or keep separately."
@@ -226,8 +226,7 @@ def _link(row: dict, first: dict) -> None:
     row.update(same_as=first["card_id"], duplicate=duplicates.RESCAN, second_look="",
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
     moved = []
-    for fields in (("own_grade",), ("value",), ("rarity",), ("category",), ("triage",), ("kept_apart",),
-                   STORAGE_COLUMNS):
+    for fields in copy_positions.owner_fields():
         if any(row.get(field) for field in fields) and not any(first.get(field) for field in fields):
             moved.append({field: row.get(field) or "" for field in fields})
             first.update(moved[-1])
@@ -492,6 +491,53 @@ def check_separate(library: Path, row: dict, rows: list[dict]) -> None:
             issues.append({"code": "pair", "side": ""})
             row["capture_checks"] = json.dumps(issues)
             return
+
+
+def reopen(app, options: dict) -> dict:
+    """Separate one complete, proven conflict. No individual capture, owner or history is discarded."""
+    ids = options.get("card_ids")
+    if not isinstance(ids, list) or not ids:
+        raise ApiError("Select all the scans from one copy review.")
+    with app.lock:
+        app._require_idle_writer()
+        columns, rows = read_catalogue(app.library)
+        app._check_selection(rows, ids, options)
+        selected = set(ids)
+        copies = copy_positions.Inventory(app.library, rows, selected)
+        plan = copies.plans.get(ids[0])
+        changed = "The copy review changed. Refresh and check the original positions again."
+        if not plan or plan["members"] != sorted(ids) or plan != options.get("position_review"):
+            raise ApiError(changed, HTTPStatus.CONFLICT)
+        if copies.invalid:
+            raise ApiError(copy_positions.OWNER_REVIEW, HTTPStatus.CONFLICT)
+        originals = [r for r in rows if r["card_id"] in selected]
+
+        def media():
+            return [(grader.grade_revision(app.library, row), specimens._sources(app.library, row))
+                    for row in originals]
+
+        before = media()
+        for row in copies.rows:
+            if row["card_id"] in selected:
+                # The former group may have informed every projected grade. Activity
+                # retains the superseded values, independent PSA records stay in place.
+                grader.clear_grade_from_row(row)
+                row.update(dict.fromkeys((*MEASURE_COLUMNS, "measurement_revision"), ""))
+        remeasure_groups(app.library, copies.rows, selected)
+        _, current = read_catalogue(app.library)
+        app._check_selection(current, ids, options)
+        if current != rows:
+            raise ApiError(changed, HTTPStatus.CONFLICT)
+
+        def verify():
+            # The catalogue lock cannot prevent a file being replaced outside the app.
+            fresh = copy_positions.Inventory(app.library, rows, selected)
+            if fresh.plans.get(ids[0]) != plan or fresh.invalid or before != media():
+                raise ApiError(changed, HTTPStatus.CONFLICT)
+
+        receipt = activity.commit(app.library, "Separated cards from one feeder pass", (columns, copies.rows),
+                                  kind="positions", focus=plan["counted"][0], subjects=selected, before_commit=verify)
+        return dict(counted=plan["counted"], unassigned=plan["unassigned"], activity_id=receipt)
 
 
 def resolve(app, options: dict) -> dict:

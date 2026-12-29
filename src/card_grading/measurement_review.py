@@ -366,6 +366,9 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 c["state"] = dst
         else:
             columns, rows = read_catalogue(app.library)
+            if action == "undo":
+                from card_grading import copy_positions
+                copy_positions.require(app.library, rows, wanted)
             if action == "apply" and evidence_checks.holds(app.library, rows, wanted):
                 raise ApiError("The evidence changed since this review. Check both sides and the original files.",
                                HTTPStatus.CONFLICT)
@@ -409,7 +412,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
     if linked and held:
         raise ApiError("Check the original files and paired faces before linking these scans.", HTTPStatus.CONFLICT)
     groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)
-              and held.get(g[0]["card_id"]) not in ("pair", "protected")]
+              and held.get(g[0]["card_id"]) not in ("pair", "protected", scan_backing.POSITIONS)]
     dpi = finest_scans(rows)
     changes, centred = [], 0
     records = queue_records(app.library)
@@ -517,7 +520,7 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
     for row in rows:
         cid = row["card_id"]
         if ((batch and row.get("batch") != batch) or not duplicates.original(row) or protection.held(row)
-                or capture.pair_flagged(row) or holds.get(cid) in ("pair", "protected")
+                or capture.pair_flagged(row) or holds.get(cid) in ("pair", "protected", scan_backing.POSITIONS)
                 or active(row, records.get(cid, {}))):
             continue
         if (is_stale(row) or (waiting and not row.get("corners_seen"))

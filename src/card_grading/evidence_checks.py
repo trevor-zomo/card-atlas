@@ -220,7 +220,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     The returned map is for this operation only. In particular, do not write its projection back
     to the catalogue. Restoring the original files must restore the saved readings and history.
     """
-    from card_grading import app_cards, confidence, grader, identity_review, specimens
+    from card_grading import app_cards, confidence, copy_positions, grader, identity_review, specimens
 
     originals = specimens.original_cards(rows)
     roots = {originals[cid]["card_id"] for cid in only if cid in originals} if only is not None else None
@@ -269,10 +269,16 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             blocked.setdefault(root, "missing")
         elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
             blocked.setdefault(root, "scale")
+    joined = {root for root, group in all_captures.items() if len(group) > 1}
+    conflicts = copy_positions.Positions(library, rows, joined).blocked if joined else {}
     for root, group in all_captures.items():
         if len(group) > 1 and (any(scan_backing.moved_pair(r) for r in group)
                                or match_evidence.copy_conflict(library, group)):
             blocked[root] = "pair"
+        elif root in conflicts:
+            # The pair itself may still support its own identity and catalogue quote.
+            # Never let a different member or a pooled grade stand in for this scan.
+            blocked.setdefault(root, scan_backing.POSITIONS)
     for root, checksums in expected.items():
         if checksums != present[root]:
             blocked.setdefault(root, "missing")
@@ -345,8 +351,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     # Plastic excludes measurement. It cannot make an unresolved pair
     # reliable for identification, pricing, or later removal of the label.
     for root, captures in all_captures.items():
-        if blocked.get(root) == "pair":
-            result.update((row["card_id"], "pair") for row in captures)
+        if blocked.get(root) in ("pair", scan_backing.POSITIONS):
+            result.update((row["card_id"], blocked[root]) for row in captures)
     return result
 
 

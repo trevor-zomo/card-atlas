@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from http import HTTPStatus
 
-from card_grading import activity, duplicates
+from card_grading import activity, copy_positions, duplicates
 from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
 
 FIELDS = ("box", "row", "divider", "binder", "page", "slot")
@@ -79,6 +79,7 @@ def move(app, options: dict) -> dict:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
         app._check_selection(rows, ids, options)
+        copy_positions.check_change(app.library, rows, set(ids))
         originals = {r["card_id"]: r for r in rows if duplicates.original(r)}
         if not all(cid in originals for cid in ids):
             raise ApiError("Move the original copy after resolving any matches.", HTTPStatus.CONFLICT)

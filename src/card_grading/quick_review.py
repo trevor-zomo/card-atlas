@@ -129,6 +129,9 @@ def _commit(app, session, options):
                 raise ApiError(STALE, HTTPStatus.CONFLICT)
             confirmed.append(cid)
     if confirmed:
+        from card_grading import copy_positions
+
+        copy_positions.check_change(app.library, rows, set(confirmed))
         identity_review.refresh_links(app.library, rows)
 
     def save(db):

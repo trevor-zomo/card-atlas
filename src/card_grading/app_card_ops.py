@@ -21,6 +21,7 @@ from card_grading import (
     card_evidence,
     condition,
     confidence,
+    copy_positions,
     dashboard,
     defects,
     duplex_index,
@@ -318,7 +319,7 @@ class CardOpsMixin:
                             if abs((scale := dpi / resolution) - 1) > .03:
                                 other = candidate.resize([round(length * scale) for length in candidate.size])
                     problem = evidence_checks.problem(self.library, rows, card_id, grading=True)
-                    suspect = (problem == "pair" or capture.pair_flagged(row)
+                    suspect = (problem in ("pair", scan_backing.POSITIONS) or capture.pair_flagged(row)
                                or "may be of different cards" in (row.get("note") or ""))
                     if other is not None:
                         suspect = suspect or source == other_source
@@ -463,6 +464,8 @@ class CardOpsMixin:
         _, rows = read_catalogue(self.library)
         holds = evidence_checks.holds(self.library, rows, grading=True)
         queued = {r["card_id"] for r in rows if r.get(TRIAGE_COLUMN) == "submit"}
+        copies = copy_positions.Inventory(self.library, rows, queued)
+        queued.update(r["card_id"] for r in copies.rows if r.get(TRIAGE_COLUMN) == "submit")
         records = specimens.projections(self.library, rows, selected=queued)
         price_issues = prices.price_issues(self.library, rows, holds=holds)
         photos = photo_groups(rows)
@@ -470,11 +473,11 @@ class CardOpsMixin:
         output = io.StringIO()
         writer = csv.DictWriter(output, fieldnames=SUBMISSION_COLUMNS, extrasaction="ignore", lineterminator="\n")
         writer.writeheader()
-        for row in rows:
+        for row in copies.rows:
             if not duplicates.original(row):
                 continue
             record = records.get(row["card_id"])
-            if row["card_id"] not in queued or (record and record.status == "submitted"):
+            if row.get(TRIAGE_COLUMN) != "submit" or (record and record.status == "submitted"):
                 continue
             row = for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
             if row["card_id"] in photos:
@@ -489,6 +492,8 @@ class CardOpsMixin:
                       or "front" in scan_backing.FRAME_RECHECKS.get(row.get(scan_backing.RECHECK), ()))
             judged = prices.judged_grade(row)
             reason = prices.submission_hold(row, judged)
+            if row["card_id"] in copies.blocked:
+                scanned, limit, reason = None, "", copies.blocked[row["card_id"]]
             if record and record.conflict:
                 scanned, limit, reason = None, "", record.conflict
             if reason:
@@ -529,18 +534,21 @@ class CardOpsMixin:
         settings = self.settings()
         cid = row["card_id"]
         hold = evidence_checks.problem(self.library, rows, cid, grading=True)
-        view = card_view(row, settings, load_places(rows, self.library), finest_scans(rows),
-                         has_photo=row["card_id"] in photo_groups(rows),
+        copies = copy_positions.Inventory(self.library, rows, {cid})
+        current = next((r for r in copies.rows if r["card_id"] == cid), row) if copies.plans else row
+        view = card_view(current, settings, load_places(rows, self.library), finest_scans(copies.rows),
+                         has_photo=cid in photo_groups(copies.rows),
                          price_issues=prices.price_issues(self.library, [row], holds={cid: hold}), hold=hold)
         specimens.enrich(self.library, rows, [view], settings)
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,
                              library=self.library)
+        copies.explain(view, row)
         if duplicates.original(row) and identity_review.needs_pair_check(self.library, row):
             grade_explanation.require_pair(view)
         return view
 
     def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,
-              *, title="Edited card", version=None, separate=False) -> dict:
+              *, title="Edited card", version=None, separate=False, mark_protected=False) -> dict:
         """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
 
         ``new_code`` says that the card's code may have changed, and with it which cards are the same.
@@ -552,6 +560,8 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
+            if not mark_protected:
+                copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
@@ -669,8 +679,9 @@ class CardOpsMixin:
         title = ("Updated card protection" if "protection" in changes else
                  "Corrected identity" if new_code else "Changed copy decision" if "duplicate" in changes else
                  "Edited prices" if set(cleaned) & {*prices.PRICE_FIELDS, "value"} else "Edited card")
+        mark_only = changes.keys() == {"protection"} and protection.held(cleaned)
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version,
-                          separate="duplicate" in cleaned)
+                          separate="duplicate" in cleaned, mark_protected=mark_only)
 
     def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None,
                          observed: reader_images.ReadPair | None = None) -> dict:
@@ -741,6 +752,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
+            copy_positions.check_change(self.library, rows, {card_id})
             if observed:
                 observed.check()
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
@@ -909,6 +921,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
+            copy_positions.check_change(self.library, rows, {card_id})
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
             if not intact_sources(self.library, row):
@@ -940,6 +953,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
+            copy_positions.check_change(self.library, rows, {card_id})
             if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
@@ -975,6 +989,7 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if protection.check_image(self.library, rows, card):
                 raise ApiError(protection.PAUSED)
+            copy_positions.require(self.library, rows, {card_id})
             if capture.pair_flagged(card) or evidence_checks.problem(self.library, rows, card_id) == "pair":
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             _, run = measurement_review.measure(self, rows, {card_id}, f"One card · {card_id}", preview=False)
@@ -1003,6 +1018,8 @@ class CardOpsMixin:
             if problem := evidence_checks.problem(self.library, rows, card_id, grading=True):
                 if problem == scan_backing.RETURN_REVIEW:
                     raise ApiError(scan_backing.RETURN_ADVICE, HTTPStatus.CONFLICT)
+                if problem == scan_backing.POSITIONS:
+                    raise ApiError(scan_backing.POSITIONS_ADVICE, HTTPStatus.CONFLICT)
                 if problem == scan_backing.UNCLEAR_MARGIN:
                     raise ApiError(scan_backing.CLEARANCE_ADVICE, HTTPStatus.CONFLICT)
                 if problem == scan_backing.REPEATED_MARGIN:
@@ -1079,6 +1096,7 @@ class CardOpsMixin:
                     raise ApiError(f"No card {ids[0]}", HTTPStatus.NOT_FOUND)
                 activity.check_version(row, version)
             wanted = set(ids)
+            copy_positions.check_change(self.library, rows, wanted)
             before = same_card(rows)
             removed = [r for r in rows if r["card_id"] in wanted]
             remaining = [r for r in rows if r["card_id"] not in wanted]
@@ -1149,6 +1167,7 @@ class CardOpsMixin:
                     raise ApiError("This comparison changed. Open the two copies again.", HTTPStatus.CONFLICT)
                 self._check_selection(rows, [selected["same_as"]], options | {"_versions": comparison})
             wanted_ids = set(map(str, wanted))
+            copy_positions.check_change(self.library, rows, wanted_ids)
             changed = [row for row in rows if row["card_id"] in wanted_ids
                        and row.get(duplicates.SAME_AS_COLUMN)]
             # a rescan is measured together with the card that it is a scan of, and no longer when it is not one
@@ -1192,6 +1211,7 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
+            copy_positions.check_change(self.library, rows, wanted_set)
             changed = 0
             for row in rows:
                 if row["card_id"] in wanted_set and (row.get(KEPT_APART_COLUMN) or "") != value:
@@ -1211,6 +1231,7 @@ class CardOpsMixin:
         with self.lock:
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
+            copy_positions.check_change(self.library, rows, wanted_set)
             away = wanted_set & specimens.at_psa(self.library, rows) if value == "submit" else set()
             if away == wanted_set:
                 raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)

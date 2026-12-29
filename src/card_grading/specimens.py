@@ -22,6 +22,7 @@ from card_grading import (
     pricedb,
     prices,
     protection,
+    scan_backing,
     scanner_evidence,
 )
 from card_grading.app_settings import DEFAULT_SETTINGS, ApiError, _safe_card_id, read_catalogue
@@ -70,9 +71,12 @@ def registry(library, rows, *, allocate=True):
         with capture.catalogue_lock(library):
             catalogue.commit_review(library, add)
     originals = original_cards(rows)
+    from card_grading import copy_positions
+
+    conflicts = copy_positions.Positions(library, rows).blocked
     result = {}
     for row in rows:
-        root = originals[row["card_id"]]
+        root = row if row["card_id"] in conflicts else originals[row["card_id"]]
         cap, own = keys[_key(row)]
         result[row["card_id"]] = dict(capture_id=cap, specimen_id=keys[_key(root)][1],
                                       original_card_id=root["card_id"], own_specimen_id=own)
@@ -351,7 +355,7 @@ def projections(library, rows, *, links=None, selected=None):
             current[sid] = _Projection(day, conflict=LINK_CONFLICT)
         else:
             graded = json.loads(result)
-            if (cap != links[cid]["capture_id"] or holds.get(cid) in ("pair", "missing")
+            if (cap != links[cid]["capture_id"] or holds.get(cid) in ("pair", "missing", scan_backing.POSITIONS)
                     or not _supports_return(library, cards[cid], json.loads(saved), graded)):
                 current[sid] = _Projection(day, conflict=RETURN_CONFLICT)
             else:

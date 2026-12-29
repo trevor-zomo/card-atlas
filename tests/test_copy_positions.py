@@ -1,11 +1,23 @@
 """One specimen cannot occupy different card positions of one feeder pass."""
 
+import json
 from contextlib import closing
 from itertools import permutations
 
 import pytest
 
-from card_grading import acquisition_positions, activity, app, copy_positions, duplicates, rescan_center
+from card_grading import (
+    acquisition_positions,
+    activity,
+    app,
+    copy_positions,
+    dashboard,
+    duplicates,
+    evidence_checks,
+    rescan_center,
+    scan_backing,
+    specimens,
+)
 from card_grading.app_settings import ApiError
 from test_rescan_identity import _card, _resolve, _save
 
@@ -133,10 +145,145 @@ def _resolve_separate(service, row):
 
 def test_activity_undo_cannot_reinstate_a_contradictory_link(tmp_path, monkeypatch):
     pair(tmp_path, duplicate="rescan")
-    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
     with closing(app.CardApp(tmp_path, "", "")) as service:
         result = service.update_card("B", {"duplicate": "copy"})
         before = app.read_catalogue(tmp_path)[1]
+        # This decision predates the discovery of their shared feed.
+        positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
         with pytest.raises(ApiError, match="same feeder pass"):
             activity.undo(service, {"id": result["activity_id"]})
         assert app.read_catalogue(tmp_path)[1] == before
+
+
+def selection(service, *ids):
+    cards = {v["card_id"]: v for v in service.state()["cards"]}
+    return dict(card_ids=list(ids), position_review=cards[ids[0]]["position_review"],
+                library_key=dashboard.source(service.library)["key"],
+                _versions={cid: cards[cid]["edit_version"] for cid in ids})
+
+
+def test_historical_group_restores_owners_and_withholds_measurements_before_one_explicit_repair(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    first, donor = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", value="4", storage_box="West")
+    rescan_center._link(donor, first)
+    first.update(value="12")  # later independent owner decision
+    before = _save(tmp_path, [first, donor])
+    csv = (tmp_path / "cards.csv").read_bytes()
+    assert before[0]["storage_box"] == "West" and not before[1]["storage_box"]
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        state = service.state()
+        assert service.ping()["cards"] == state["totals"]["cards"] == 2
+        a, b = state["cards"]
+        assert a["specimen_id"] != b["specimen_id"]
+        assert [v["value"] for v in (a, b)] == ["12", "4"]
+        assert not a["location"]["custom"] and b["location"]["box"] == "West"
+        assert not a["triage"] and b["triage"] == "submit"
+        assert a["position_review"] == b["position_review"] == {
+            "members": ["A", "B"], "counted": ["A", "B"], "unassigned": []}
+        for v, saved in zip((a, b), before, strict=True):
+            assert v["edit_version"] == activity.version(saved)
+            assert v[scan_backing.COLUMN] == scan_backing.POSITIONS
+            assert v["grade_review"]["action"] == "verify" and v["feeder_hold"]
+            assert not any(v.get(k) for k in ("corners_seen", "back_corners_seen", "scan_grade", "condition_grade"))
+            assert specimens.detail(service, v["card_id"])["blocked"]
+        for change in (lambda: service.update_card("A", {"value": "13"}),
+                       lambda: service.update_card("B", {"duplicate": "copy"}),
+                       lambda: service.delete_card("A"), lambda: service.measure_card("A"),
+                       lambda: service.rotate_card("A", "front", 180), lambda: service.swap_card("B"),
+                       lambda: service.set_triage(dict(card_ids=["A"], triage="pass")),
+                       lambda: service.set_kept_apart(dict(card_ids=["B"], kept_apart="yes")),
+                       lambda: service.decide_duplicates(dict(card_ids=["B"], duplicate="copy"))):
+            with pytest.raises(ApiError, match="feeder positions|same feeder pass"):
+                change()
+        exported = service.submission_csv().decode()
+        assert "A,A," not in exported and "B,A," in exported and "same feeder pass" in exported
+        assert (tmp_path / "cards.csv").read_bytes() == csv and app.read_catalogue(tmp_path)[1] == before
+        body = selection(service, "A", "B")
+        result = rescan_center.reopen(service, body)
+        assert result["counted"] == ["A", "B"] and result["unassigned"] == []
+        assert activity.recent(tmp_path)["items"][0]["can_undo"] is False
+        with pytest.raises(ApiError):
+            activity.undo(service, {"id": result["activity_id"]})
+        with pytest.raises(ApiError):
+            rescan_center.reopen(service, body)
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        aa, bb = service.state()["cards"]
+        assert [v["specimen_id"] for v in (aa, bb)] == [v["specimen_id"] for v in (a, b)]
+        assert all("position_review" not in v for v in (aa, bb))
+        after = app.read_catalogue(tmp_path)[1]
+        assert [v["storage_box"] for v in after] == ["", "West"]
+        assert [v["value"] for v in after] == ["12", "4"]
+        assert not any(v["rescan_moved"] for v in after)
+        assert not evidence_checks.holds(tmp_path, after)
+
+
+def test_protection_can_be_added_but_not_silently_removed_during_copy_review(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    pair(tmp_path, duplicate="rescan")
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        assert service.update_card("B", {"protection": "manual"})["protection"] == "manual"
+        with pytest.raises(ApiError, match="feeder positions"):
+            service.update_card("B", {"protection": ""})
+        rescan_center.reopen(service, selection(service, "A", "B"))
+        second = service.state()["cards"][1]
+        assert second["protection"] == "manual"
+        assert not any(second.get(k) for k in ("corners_seen", "back_corners_seen", "scan_grade", "condition_grade"))
+
+
+def test_later_pass_with_two_copies_does_not_identify_the_earlier_scan(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "earlier"), B=position(3, "later"), C=position(2, "later"))
+    original = _card(tmp_path, "A")
+    later = [_card(tmp_path, cid, same_as="A", duplicate="rescan") for cid in "BC"]
+    stored = _save(tmp_path, [original, *later])
+    plan = {"members": ["A", "B", "C"], "counted": ["C", "B"], "unassigned": ["A"]}
+    for order in permutations(stored):
+        projected = copy_positions.Inventory(tmp_path, list(order))
+        assert projected.plans == dict.fromkeys("ABC", plan)
+        assert {r["card_id"] for r in projected.rows if duplicates.original(r)} == {"B", "C"}
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        body = selection(service, "C", "A", "B")
+        assert body["position_review"] == plan
+        for altered in (selection(service, "A", "B"), body | {"position_review": plan | {"counted": ["A"]}},
+                        body | {"library_key": "another"}, body | {"_versions": body["_versions"] | {"B": "old"}}):
+            with pytest.raises(ApiError) as err:
+                rescan_center.reopen(service, altered)
+            assert err.value.status == 409
+        assert app.read_catalogue(tmp_path)[1] == stored
+        assert rescan_center.reopen(service, body)["unassigned"] == ["A"]
+        saved = app.read_catalogue(tmp_path)[1]
+        assert duplicates.pending(saved[0]) and not saved[0].get("same_as")
+        assert all(duplicates.original(r) for r in saved[1:])
+        assert service.state()["totals"]["cards"] == 2
+
+
+@pytest.mark.parametrize("transfer", ["null", '["A",null]', '["A",[{"front_file":"gone"}]]',
+                                       '["C",[{"value":"100"}]]', '["A",[{"value":4}]]'])
+def test_inconsistent_owner_data_is_never_applied(tmp_path, monkeypatch, transfer):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    rows = pair(tmp_path, duplicate="rescan", rescan_moved=transfer)
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        for v in service.state()["cards"]:
+            assert "position_review" not in v and copy_positions.OWNER_REVIEW in v["rescan_blocked"]
+        plan = copy_positions.Inventory(tmp_path, rows).plans["A"]
+        body = dict(card_ids=["A", "B"], position_review=plan, library_key=dashboard.source(tmp_path)["key"],
+                    _versions={v["card_id"]: activity.version(v) for v in rows})
+        with pytest.raises(ApiError, match="copy details"):
+            rescan_center.reopen(service, body)
+    assert rows == app.read_catalogue(tmp_path)[1]
+
+
+def test_position_recheck_rolls_back_catalogue_and_history_if_files_change(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    rows = pair(tmp_path, duplicate="rescan", rescan_moved=json.dumps(["A", [{"value": "4"}]]))
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        body = selection(service, "A", "B")
+        before = (tmp_path / "cards.csv").read_bytes()
+        history = activity.recent(tmp_path)
+        def changed(*_):
+            path = tmp_path / rows[-1]["back_file"]
+            path.write_bytes(path.read_bytes() + b"changed")
+        monkeypatch.setattr(rescan_center, "remeasure_groups", changed)
+        with pytest.raises(ApiError, match="copy review changed"):
+            rescan_center.reopen(service, body)
+        assert activity.recent(tmp_path) == history
+        assert before == (tmp_path / "cards.csv").read_bytes() and app.read_catalogue(tmp_path)[1] == rows

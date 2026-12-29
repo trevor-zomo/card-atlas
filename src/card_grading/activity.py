@@ -399,6 +399,7 @@ def _summary(row) -> dict:
     reason = ("Restored" if kind == "delete" else "Undone") if undone else (
         "View the cards" if kind == "add" else "Reversed" if kind == "undo" else
         "Measurement history" if kind == "measure" else "Grading record" if kind == "grading" else
+        "Separate feeder positions" if kind == "positions" else
         "Old file kept" if kind == "notice" else
         "Newer changes" if newer else "")
     return dict(seq=seq, id=key, created=created, kind=kind, title=title, card_id=cid, player=player, count=count,

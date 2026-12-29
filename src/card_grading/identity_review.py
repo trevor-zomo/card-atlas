@@ -555,6 +555,9 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         elif action in ("later", "resume"):
             record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
         elif action == "confirm":
+            from card_grading import copy_positions
+
+            copy_positions.check_change(app.library, rows, {cid})
             record = apply_identity(app, row, record, options.get("fields"), checked_pair=options.get("checked_pair"))
             refresh_links(app.library, rows)
             update = columns, rows

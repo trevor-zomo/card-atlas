@@ -793,6 +793,10 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             images.append((front, back, cut_off, resolution))
             sources.append(scan)
             fine_faces.append(fine)
+        if rescans:
+            from card_grading import copy_positions
+            if copy_positions.dispute(library, [row, *rescans]):
+                return {scan_backing.COLUMN: scan_backing.POSITIONS}
         columns = measure_images(images, images[0][3], sources=sources, fine_faces=fine_faces)
         if keys and all(keys):
             if keys != [grader.measurement_source(library, scan) for scan in sources]:
