@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
-from card_grading import duplicates, miscut, prices, protection, rgb
+from card_grading import confidence, duplicates, miscut, prices, protection, rgb
 from card_grading.boundary import grading_view
 
 DEFAULT_GRADER_URL = "http://192.168.4.213:8002"
@@ -40,9 +40,9 @@ class ScanPreparationError(GraderError):
 
 
 def batch_eligible(row: dict) -> bool:
-    """Keep miscuts, unresolved second looks and repeat scans out of standard grading batches."""
-    return (bool(row.get("front_file")) and duplicates.original(row)
-            and not miscut.held(row) and not protection.held(row))
+    """Allow provisional estimates on ordinary single-sided scans, never on disputed or obscured captures."""
+    return (bool(row.get("front_file")) and not confidence.repeated_image(row) and duplicates.original(row)
+            and not miscut.held(row) and not protection.held(row) and not confidence.capture_issue(row))
 
 
 def _endpoint_url(base_url: str, suffix: str) -> str:
@@ -322,7 +322,17 @@ def expected_grading_ev(probs: dict[int, float], row: dict, fee: float = 25.0) -
     A missing lower grade falls back to raw for this projection only. Recommendations
     check coverage separately and individual grade comparisons never use fallbacks.
     """
-    if not probs:
+    if not probs or protection.held(row) or miscut.held(row) or confidence.capture_issue(row):
+        return None
+    if ("front_file" in row or "back_file" in row) and (
+            not row.get("front_file") or not row.get("back_file") or confidence.repeated_image(row)
+            or row.get("capture_source") == "photo" or not row.get("dpi")):
+        return None
+    # A model can still estimate a newly imported image before measurement.
+    # Once measurements exist, don't project a payout across unseen tips.
+    measured = ("corners_seen", "back_corners_seen", "condition_grade", "centering_worst",
+                "measured_sites", prices.SCAN_GRADE_COLUMN, confidence.EDGE_COLUMN)
+    if any(row.get(key) not in (None, "") for key in measured) and confidence.projection_issue(row):
         return None
     graded_prices = {g: prices._price(row, col) for g, col in prices.GRADED_FIELDS.items()}
     if not any(price > 0 for price in graded_prices.values()):

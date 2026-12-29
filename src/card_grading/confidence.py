@@ -5,13 +5,23 @@ from __future__ import annotations
 import json
 from itertools import product
 from math import prod
+from typing import NamedTuple
 
-from card_grading import centering, condition, grade_explanation, miscut, prices, protection
+from card_grading import capture, centering, condition, grade_explanation, identify, miscut, prices, protection
 
 # A single duplex scan has at most four plausible feed edges per face. Avoid exponential
 # work for repeated scans. Never label an incomplete search stable.
 MAX_EDGE_COMBINATIONS = 16
 EDGE_COLUMN = "feed_edge_ceilings"
+
+
+class CaptureIssue(NamedTuple):
+    action: str
+    advice: str
+
+
+SCALE_ISSUE = CaptureIssue("inspect", "Check the scan resolution before relying on the wear measurements.")
+PAIR_ISSUE = CaptureIssue("verify", grade_explanation.PAIR_ADVICE)
 
 
 def check_edges(scans: list[tuple], dpi: float, ceiling: int | None) -> str:
@@ -56,6 +66,90 @@ def _count(raw: str | None) -> int | None:
     return int(raw) if str(raw) in ("0", "1", "2", "3", "4") else None
 
 
+def _dpi(value) -> float:
+    """Use the same plausible density range as scans.stated_dpi, including for old CSVs."""
+    try:
+        dpi = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return dpi if 150 <= dpi <= 2400 else 0.0
+
+
+def _suspect_scale(row: dict) -> bool:
+    return row.get("capture_source") != "photo" and row.get("dpi") not in (None, "") and not _dpi(row["dpi"])
+
+
+def capture_issue(row: dict) -> CaptureIssue | None:
+    """Check intake evidence without opening files or confusing an ordinary feed edge with damage."""
+    # Intake and identity modules also load app_settings, which registers our catalogue columns.
+    if row.get("read_by") != identify.BY_HAND and (row.get("read_front") or row.get("read_number")
+                                                   or row.get("read_warning")):
+        from card_grading import identity_review
+
+        if identity_review._pair_problem(row):
+            return PAIR_ISSUE
+    if row.get("capture_checks") or row.get("note"):
+        from card_grading import capture_quality
+
+        if capture_quality.pair_flagged(row):
+            return PAIR_ISSUE
+        for check in capture_quality.recorded(row):
+            if check["code"] in ("blur", "glare", "corner", "edge", "missing"):
+                side = check["side"] if check["side"] in ("front", "back") else "card"
+                advice = f"{check['title']}. Check the {side} in Scan repair before relying on the grade."
+                return CaptureIssue("inspect", advice)
+    return SCALE_ISSUE if _suspect_scale(row) else None
+
+
+def repeated_image(row: dict) -> bool:
+    return bool(row.get("front_file") and row.get("back_file") == row["front_file"])
+
+
+def _measurement_issue(row: dict) -> CaptureIssue | None:
+    """Check the context of a saved assessment without changing its counts or wear."""
+    if not row.get("front_file") or not row.get("back_file"):
+        return None  # Ask for the missing image before comparing counts.
+    notes = row.get("condition_note") or ""
+    front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
+    if ((front and condition.NOTE_FRONT_UNSEEN in notes)
+            or (back and "the back could not be looked at" in notes)
+            or (front == back == 4 and condition.NOTE_CUT_OFF in notes)):
+        return CaptureIssue("measure", "The saved notes and corner counts disagree. Measure the saved scans again.")
+    if row.get("status") == capture.STATUS_REVIEW and front and back:
+        return CaptureIssue("inspect", "This scan is marked for review. Check both images before relying on the grade.")
+    return None
+
+
+def projection_issue(row: dict) -> str:
+    """Do not let a saved prediction earn a payout from missing evidence."""
+    if repeated_image(row):
+        return PAIR_ISSUE.advice
+    if not row.get("front_file") or not row.get("back_file"):
+        return "Check both images before comparing gains."
+    if issue := _measurement_issue(row):
+        return issue.advice
+    if any(_count(row.get(key)) != 4 for key in ("corners_seen", "back_corners_seen")) or coarse_corners(row):
+        return "Check all four corners on each face before using the AI estimate to compare gains."
+    dpi = _dpi(row.get("dpi"))
+    prediction = prices.ai_grade(row)
+    if row.get("capture_source") == "photo" or not dpi or (prediction == 10 and dpi < condition.FINE_DPI):
+        return SCALE_ISSUE.advice
+    ceiling = prices.scan_grade(row)
+    if ceiling is None:
+        return "Check the centering and condition measurements before comparing gains."
+    if prediction is not None and prediction > ceiling:
+        return "The AI estimate exceeds the scan ceiling. Check the grade before comparing gains."
+    if _edge_results(row.get(EDGE_COLUMN), ceiling)[0] not in ("clear", "stable"):
+        return "Check the saved feed-edge measurements before comparing gains."
+    return ""
+
+
+def coarse_corners(row: dict) -> bool:
+    """A finer linked scan need not have shown every corner of this copy."""
+    return (" corner (coarse)" in (row.get("measured_sites") or "")
+            or "seen too coarsely to tell a 10 from a 9" in (row.get("condition_note") or ""))
+
+
 def _edge_results(raw: str | None, ceiling: int | None) -> tuple[str, list]:
     """Reject stale, inconsistent or malformed evidence without making an old library unreadable."""
     try:
@@ -79,8 +173,9 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     above that ceiling outweigh model concentration. A lower prediction is consistent with a cap.
     """
     # Phone images can contain a nominal export DPI unrelated to the physical card.
-    if has_photo or row.get("capture_source") == "photo":
-        dpi = 0
+    photo = has_photo or row.get("capture_source") == "photo"
+    invalid_scale = not photo and (_suspect_scale(row) or (dpi not in (0, None, "") and not _dpi(dpi)))
+    dpi = 0 if photo or invalid_scale else _dpi(dpi)
     predicted = prices.ai_grade(row)
     ceiling = prices.scan_grade(row)
     front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
@@ -100,6 +195,7 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
                 "front_corners": front, "back_corners": back, "dpi": dpi or None,
                 "explanation": {"basis": basis, "support": "Cut review", "factors": factors,
                                 "outlook": "A scan alone cannot establish whether a cut is original."}}
+    issue = capture_issue(row) or (SCALE_ISSUE if invalid_scale else _measurement_issue(row))
     edge, options = _edge_results(row.get(EDGE_COLUMN), ceiling)
     within = None
     if predicted is not None and probabilities:
@@ -108,8 +204,27 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     pending = edge == "pending" or front is None
     unstable = edge in ("sensitive", "incomplete")
     scarce = (front or 0) < 2 or not back
-    complete = front == back == 4 and dpi >= condition.FINE_DPI and edge == "clear"
+    # Standalone measurement records may have counts but no image-path columns.
+    missing_face = not row.get("front_file") or (not row.get("back_file")
+                                                and ("back_file" in row or predicted is not None))
+    # A single image can still carry measurements. It cannot independently confirm two faces.
+    repeated = repeated_image(row)
+    coarse = coarse_corners(row)
+    partial = front != 4 or back != 4
+    complete = not partial and not coarse and not repeated and dpi >= condition.FINE_DPI and edge == "clear"
     warnings = []
+    if issue:
+        warnings.append(issue.advice)
+    if repeated:
+        warnings.append("The same image is listed for both sides.")
+    if missing_face and (front is not None or back is not None):
+        warnings.append("The front image is missing." if not row.get("front_file") else "The back image is missing.")
+    for side, count in (("front", front), ("back", back)):
+        if count is not None and count < 4:
+            warnings.append(f"Only {count} of 4 {side} corners were measured." if count else
+                            f"No {side} corners could be measured.")
+    if coarse:
+        warnings.append("Some corners were measured only on a lower-resolution scan.")
     if edge == "sensitive":
         values = [str(g) if g is not None else "no estimate" for g in options]
         choices = " or ".join(values) if len(values) == 2 else ", ".join(values[:-1]) + ", or " + values[-1]
@@ -120,25 +235,37 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
         warnings.append("The feed edge is ambiguous. All tested choices give the same result.")
     if conflict:
         warnings.append(f"AI grade {predicted} exceeds the scan ceiling of {ceiling}.")
-    if front is not None and not pending and back is None:
-        warnings.append("The back hasn’t been measured." if row.get("back_file")
-                        else "No back scan was available to measure.")
+    if front is None and row.get("front_file") and (ceiling is not None or predicted is not None):
+        warnings.append("The saved front corner count is missing or invalid.")
+    if front is not None and back is None and row.get("back_file"):
+        warnings.append("The back hasn’t been measured.")
     if predicted is not None and within is None:
         warnings.append("Model probabilities are unavailable.")
     elif within is not None and within < 0.5:
         warnings.append("The model puts less than half its probability within one grade of its prediction.")
 
+    # A partial inspection can set a limit. An estimate right at that limit has no
+    # margin for any wear on the unchecked tips. A 10 also needs fine detail.
+    uncertain = predicted is not None and (not dpi or coarse or repeated or (predicted == ceiling and partial)
+                                            or (predicted == 10 and dpi < condition.FINE_DPI))
     if predicted is None and ceiling is None:
         level = "unrated"
-    elif pending or unstable or scarce or conflict or ceiling is None or (within is not None and within < 0.5):
+    elif (issue or missing_face or pending or unstable or scarce or conflict or ceiling is None
+          or uncertain or (within is not None and within < 0.5)):
         level = "low"
     elif complete and (predicted is None or (within is not None and within >= 0.8)):
         level = "high"
     else:
         level = "moderate"
 
-    if not row.get("front_file"):
+    if repeated:
+        action, advice = PAIR_ISSUE
+    elif issue:
+        action, advice = issue
+    elif not row.get("front_file"):
         action, advice = "rescan", "Capture the front and back before grading."
+    elif missing_face and (front is not None or back is not None or predicted is not None):
+        action, advice = "rescan", "Add a clear image of the back to check the saved measurements."
     elif pending:
         action, advice = "measure", "Re-measure the saved scans to check both faces and possible feed edges."
     elif unstable:
@@ -148,8 +275,10 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
                           else ("rescan", "Add a scan of the back so its wear can be checked."))
     elif scarce or (ceiling is None and front < 4):
         action, advice = "rescan", "Scan both sides again at 600 dpi with the opposite edge first."
-    elif front < 4 or back < 4 or dpi < condition.FINE_DPI:
+    elif partial or coarse or dpi < condition.FINE_DPI:
         action, advice = "optional", "A 600 dpi scan with all edges visible could clarify wear."
+    elif ceiling is None:
+        action, advice = "measure", "Check the saved images for missing centering or condition measurements."
     else:
         action, advice = "inspect", "Check the card in hand. Another scan is unlikely to add detail."
     limiter, factors = grade_explanation.limits(row, front, back, ceiling, dpi)
@@ -157,5 +286,6 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
               "limiter": limiter, "warnings": warnings, "action": action, "advice": advice,
               "edge_status": edge, "edge_ceilings": options, "conflict": conflict,
               "front_corners": front, "back_corners": back, "dpi": dpi or None}
-    result["explanation"] = grade_explanation.explain(row, result, probabilities, factors)
+    result["explanation"] = grade_explanation.explain(row, result, probabilities, factors, issue=issue,
+                                                       coarse=coarse, missing_face=missing_face)
     return result
