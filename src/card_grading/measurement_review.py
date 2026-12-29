@@ -398,7 +398,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
     if linked and held:
         raise ApiError("Check the original files and paired faces before linking these scans.", HTTPStatus.CONFLICT)
     groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)
-              and held.get(g[0]["card_id"]) != "pair"]
+              and held.get(g[0]["card_id"]) not in ("pair", "protected")]
     dpi = finest_scans(rows)
     changes, centred = [], 0
     records = queue_records(app.library)

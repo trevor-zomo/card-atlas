@@ -687,6 +687,7 @@ def apply(app, options) -> dict:
                 drafts[cid] = draft
             # Never measure against a linked scan that may now be of a different physical copy.
             affected = set(ids)
+            protection.mark_repeats(app.library, rows, affected)
             for row in rows:
                 if row.get("duplicate") == duplicates.RESCAN and row.get("same_as") in destinations:
                     row["rescan_target"] = row["same_as"]

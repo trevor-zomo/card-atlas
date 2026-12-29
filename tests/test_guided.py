@@ -309,17 +309,38 @@ def test_guided_ready_rechecks_pull_after_an_independent_link(library, monkeypat
     assert current(api)["current"]["phase"] == "changed"
 
 
-def test_guided_saved_result_cannot_accept_after_losing_a_capture(library, monkeypatch):
+@pytest.mark.parametrize("same_input", [False, True])
+def test_guided_saved_result_cannot_accept_after_losing_a_capture(library, monkeypatch, same_input):
     api = library
     scan = add(api, start(api, ["1"]))
+    if not same_input:
+        # Make separate source files for the independent rescan control.
+        columns, rows = app.read_catalogue(api.library)
+        for side in ("front", "back"):
+            path = api.library / f"images/new_{side}.png"
+            with Image.open(api.library / scan[side + "_file"]) as img:
+                img.putpixel((0, 0), (0, 0, 0))
+                img.save(path, dpi=(600, 600))
+            rows[-1][side + "_file"] = str(path.relative_to(api.library))
+            rows[-1][side + "_input_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        app.write_catalogue(api.library, columns, rows)
     shown = join(api)
+    if not same_input:
+        assert shown["current"]["phase"] == "compare"
+        rescan_center.resolve(api, dict(card_id=scan["card_id"], stamp="new", decision="link", target_id="1",
+                                        target_stamp="1", code=scan["card_code"]))
+        shown = current(api)
     measurement_review.decide(api, dict(action="apply", run_id=shown["current"]["run_id"], card_ids=["1"]))
     saved = current(api)
     assert saved["current"]["state"] == "saved" and saved["current"]["ok"]
     monkeypatch.setattr(app, "measured_row", lambda *a: measured(
         corners_seen="2", back_corners_seen="2", measured_sites="back bottom-right corner", condition_grade="6"))
     api.update_card(scan["card_id"], {"protection": "manual"})
-    assert app.read_catalogue(api.library)[1][0]["corners_seen"] == "2"
+    original = app.read_catalogue(api.library)[1][0]
+    if same_input:
+        assert original["protection"] == "reused" and not original["corners_seen"]
+    else:
+        assert not original.get("protection") and original["corners_seen"] == "2"
     with pytest.raises(app.ApiError):
         act(api, saved, "accept")
     assert not current(api)["current"].get("ok")

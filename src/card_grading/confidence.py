@@ -186,7 +186,8 @@ def scan_record(row: dict) -> bool:
 def pair_issue(row: dict, *, has_photo: bool = False) -> CaptureIssue | None:
     """Reject incomplete or disputed inputs before checking measurement coverage."""
     if protection.held(row):
-        return CaptureIssue("inspect", protection.ADVICE)
+        return CaptureIssue("inspect", protection.REUSE_ADVICE if row["protection"] == protection.REUSED
+                            else protection.ADVICE)
     if miscut.held(row):
         return CaptureIssue("inspect", "Standard AI grades are paused for a possible miscut.")
     if not duplicates.original(row):
@@ -339,8 +340,9 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     ceiling = prices.scan_grade(row)
     front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
     if protection.held(row):
+        advice = protection.REUSE_ADVICE if row["protection"] == protection.REUSED else protection.ADVICE
         return {"level": "unrated", "ai_paused": True, "prediction": None, "ceiling": None, "within_one": None,
-                "limiter": protection.REASON, "warnings": [], "action": "inspect", "advice": protection.ADVICE,
+                "limiter": protection.REASON, "warnings": [], "action": "inspect", "advice": advice,
                 "edge_status": "pending", "edge_ceilings": [], "conflict": False,
                 "front_corners": None, "back_corners": None, "dpi": dpi or None,
                 "explanation": {"basis": protection.REASON, "support": "Protected card", "factors": [],

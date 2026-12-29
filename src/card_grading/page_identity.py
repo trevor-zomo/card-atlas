@@ -205,6 +205,33 @@ class _Index:
                 if crop and key and crop != key}
 
 
+def protected_copies(library: Path, rows: list[dict], *, include_repeats=False) -> dict[str, dict[str, str]]:
+    """Map reused input digests to their owners. Compare exact files or full rasters, never similar artwork."""
+    from card_grading import protection
+
+    index = _Index(library, rows)
+    owners = {}
+    for row in rows:
+        if protection.held(row) and (include_repeats or row["protection"] != protection.REUSED):
+            cid = row["card_id"]
+            marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL else ""
+            raw = [row.get(side + "_input_sha256") for side in SIDES]
+            for i in (0, 1):
+                if marked and marked in raw and raw[i] != marked:
+                    continue
+                for key in (index.sources[cid][i], index.crops.get(cid, ("", ""))[i]):
+                    if key:
+                        owners.setdefault(key, cid)
+    copies = {}
+    for row in rows:
+        cid = row["card_id"]
+        if not protection.held(row) or row["protection"] == protection.REUSED:
+            for side, key in zip(SIDES, index.sources[cid], strict=True):
+                if key in owners and owners[key] != cid:
+                    copies.setdefault(cid, {})[row[side + "_input_sha256"]] = owners[key]
+    return copies
+
+
 def conflicts(library: Path, pairs: list[tuple[str, str]], rows: list[dict], decoded: dict[str, str]) -> set[int]:
     """Compare partners in one identity space. A new wrapper cannot add or remove a partner."""
     if not pairs:

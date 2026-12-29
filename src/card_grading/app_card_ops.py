@@ -284,7 +284,7 @@ class CardOpsMixin:
         """Keep ordinary overlays single-sided. Only the defect inspector needs the opposing face."""
         _, rows = read_catalogue(self.library)
         row, path = self._resolve_card_image(rows, card_id, side)
-        if protection.held(row):
+        if protection.check_image(self.library, rows, row):
             raise ApiError(protection.PAUSED)
         if scan_backing.issue(row) or not intact_sources(self.library, row):
             raise ApiError("Check the original pages and scanner resolution before measuring.", HTTPStatus.CONFLICT)
@@ -404,7 +404,7 @@ class CardOpsMixin:
         with self.lock:
             _, rows = read_catalogue(self.library)
             row, path = self._resolve_card_image(rows, card_id, side)
-            if protection.held(row):
+            if protection.check_image(self.library, rows, row):
                 raise ApiError(protection.PAUSED)
             source = path.read_bytes()
             with Image.open(io.BytesIO(source)) as image:
@@ -416,8 +416,9 @@ class CardOpsMixin:
         row, path = self._resolve_card_image(rows, card_id, "front")
         with Image.open(path) as front:
             width, height = front.size
-            if protection.held(row):
-                return {"measured": False, "width": width, "height": height, "protection": row["protection"]}
+            if protection.check_image(self.library, rows, row):
+                return {"measured": False, "width": width, "height": height,
+                        "protection": row.get("protection") or protection.REUSED}
             if miscut.held(row):
                 return {"measured": False, "width": width, "height": height, "miscut": row["miscut"]}
             if scan_backing.issue(row) or not intact_sources(self.library, row):
@@ -550,11 +551,20 @@ class CardOpsMixin:
             was_disputed = capture.pair_flagged(row)
             previous_cut = row.get("miscut", "")
             was_protected = protection.held(row)
+            previous_protection = row.get("protection")
             if separate and row.get("same_as"):
                 rescan_center.check_separate(self.library, row, rows)
             change(row)
             protection_changed = was_protected != protection.held(row)
+            if protection.held(row) and row["protection"] != previous_protection:
+                protection.mark_repeats(self.library, rows, {card_id})
+            elif previous_protection == protection.REUSED and not protection.held(row):
+                if owner := protection.shared(self.library, rows).get(card_id):
+                    raise ApiError(f"Check the protected image on {owner} before marking this copy loose.",
+                                   HTTPStatus.CONFLICT)
             if protection_changed:
+                if row.get("protected_input_sha256"):
+                    row["protected_input_sha256"] = ""
                 grader.clear_grade_from_row(row)
                 row.update(dict.fromkeys((*MEASURE_COLUMNS, "measurement_revision"), ""))
             queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
@@ -953,7 +963,7 @@ class CardOpsMixin:
             card = next((r for r in rows if r["card_id"] == card_id), None)
             if card is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            if protection.held(card):
+            if protection.check_image(self.library, rows, card):
                 raise ApiError(protection.PAUSED)
             if capture.pair_flagged(card) or evidence_checks.problem(self.library, rows, card_id) == "pair":
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
@@ -970,7 +980,7 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
-            if protection.held(row):
+            if protection.check_image(self.library, rows, row):
                 raise ApiError(protection.PAUSED)
             if capture.pair_flagged(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)

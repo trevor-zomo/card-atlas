@@ -141,7 +141,7 @@ def prepare(library: Path, options: dict, *, feeder_settings: dict | None = None
     if cid in specimens.sent_in(library, rows):
         raise ApiError("This card was submitted for grading. Keep holders out of the feeder. Use Photos or Import.",
                        HTTPStatus.PRECONDITION_FAILED)
-    if protection.held(row):
+    if protection.check_image(library, rows, row):
         raise ApiError("This card has protected images. Use loose-card images for a grading rescan.",
                        HTTPStatus.PRECONDITION_FAILED)
     if feeder_settings is not None:

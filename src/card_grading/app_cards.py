@@ -230,6 +230,8 @@ def for_review(row: dict, hold: str = "") -> dict:
         row = row | {"front_file": "", "back_file": ""}
     if not hold:
         return row
+    if hold == "protected":
+        return row | {"protection": protection.REUSED} | dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
     if (hold in ("missing", "pair") and row.get("card_code") and row.get("read_by") != identify.BY_HAND
             and (row.get(reader_images.MEDIA) or row.get("read_source") in ("reader", "device")
                  or hold == "pair" and row.get("read_by") and row.get("front_input_sha256")
@@ -271,7 +273,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
-                              "front_page_pixels", "back_page_pixels",
+                              "front_page_pixels", "back_page_pixels", "protected_input_sha256",
                               "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
                               scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, reader_images.MEDIA,
                               duplicates.MOVED_COLUMN)}

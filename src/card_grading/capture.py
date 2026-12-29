@@ -2446,6 +2446,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                    "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             if protected or any(p and p.protected for p in sides):
                 row["protection"] = protection.MANUAL if protected else protection.DETECTED
+                detected = [p.input_sha256 for p in sides if p and p.protected]
+                if not protected and len(detected) == 1:
+                    # The whole pair pauses, but only the observed side can
+                    # carry this detection to a different capture.
+                    row["protected_input_sha256"] = detected[0]
             if not archived and (folder_upload or index in direct or row.get("protection")):
                 _keep_sources(library, row, loaded[index], swaps[index], publish)
                 if folder_upload:
@@ -2565,6 +2570,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         # that other commands have added columns to keeps those
         flush(rows)
         catalogue = existing + rows
+        protection.mark_repeats(library, catalogue, {r["card_id"] for r in rows})
         duplicates.mark_look_alikes(library, catalogue, prepared=fingerprints)
         columns = columns or list(CATALOGUE_COLUMNS)
         columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN, "load_id",

@@ -770,7 +770,7 @@ def original_intact(path: Path, key: str) -> bool:
     try:
         record = read_object(path.parent / "manifest.json")
         return (record.get("load_id") == key and isinstance(record.get("files"), dict)
-                and record["files"].get(path.name) == digest(path))
+                and matches(path, record["files"].get(path.name)))
     except (CaptureError, OSError):
         return False
 

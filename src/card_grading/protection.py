@@ -9,6 +9,9 @@ from card_grading import scans
 
 DETECTED = "detected"
 MANUAL = "manual"
+REUSED = "reused"
+REUSE_ADVICE = ("This image also appears in a protected capture. Check the original protection label before "
+                "confirming loose paper. Keep holders out of the feeder.")
 REASON = "A sleeve or holder can hide the card’s edges and make reflections look like wear."
 ADVICE = "You can identify the card and check prices. Use clear images of the loose card for grading."
 PAUSED = "Automatic grading is paused for protected cards."
@@ -18,6 +21,36 @@ PAIR_REVIEW = "Check this physical copy before linking. Images through plastic w
 def held(row: dict) -> bool:
     """Protection describes the images in this capture, independent of the card's identity or cut."""
     return bool(row.get("protection"))
+
+
+def shared(library, rows: list[dict]) -> dict[str, str]:
+    """Map exact reuses to their declared or detected source, independent of name or physical copy."""
+    if len(rows) < 2 or not any(held(r) and r["protection"] != REUSED for r in rows):
+        return {}
+    from card_grading.page_identity import protected_copies
+    return {cid: next(iter(matches.values())) for cid, matches in protected_copies(library, rows).items()}
+
+
+def mark_repeats(library, rows: list[dict], changed: set[str]) -> None:
+    """Persist the warning with the import or edit, so losing the donor cannot unlock the copy."""
+    if len(rows) < 2 or not any(held(r) for r in rows):
+        return
+    from card_grading.page_identity import protected_copies
+    copies = protected_copies(library, rows, include_repeats=True)
+    for row in rows:
+        cid = row["card_id"]
+        matches = copies.get(cid)
+        if not matches or held(row) or (cid not in changed and changed.isdisjoint(matches.values())):
+            continue
+        row["protection"] = REUSED
+        # A shared front does not turn a different back into a protected source.
+        if len(matches) == 1:
+            row["protected_input_sha256"] = next(iter(matches))
+
+
+def check_image(library, rows: list[dict], row: dict) -> bool:
+    """Also cover older catalogues which never copied the warning."""
+    return held(row) or row["card_id"] in shared(library, rows)
 
 
 def nested(pixels: np.ndarray, mask: np.ndarray, inner: tuple, dpi: float | None,

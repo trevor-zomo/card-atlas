@@ -229,13 +229,14 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     records = identity_drafts.records(library, ids=unresolved)
     copied = {cid for cid, _ in reused_photos(library, rows)}
     copied.update(page_identity.disputed(library, rows))
+    shared = protection.shared(library, rows)
     groups, blocked = {}, {}
-    expected, present, members = {}, {}, {}
+    expected, present, all_captures = {}, {}, {}
     for row in rows:
         root = originals[row["card_id"]]["card_id"]
         if roots is not None and root not in roots:
             continue
-        members.setdefault(root, []).append(row)
+        all_captures.setdefault(root, []).append(row)
         cid = row["card_id"]
         # Plastic rules out measuring a photo. A dispute about which faces belong
         # together still applies to every linked scan of the physical card.
@@ -247,6 +248,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         if protection.held(row):
             continue
         groups[cid] = root
+        if cid in shared and blocked.get(root) != "pair":
+            blocked[root] = "protected"
         if blocked.get(root) == "pair":
             continue
         if row.get(scan_backing.ASSESSMENT):
@@ -266,7 +269,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             blocked.setdefault(root, "missing")
         elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
             blocked.setdefault(root, "scale")
-    for root, group in members.items():
+    for root, group in all_captures.items():
         if len(group) > 1 and (any(scan_backing.moved_pair(r) for r in group)
                                or match_evidence.copy_conflict(library, group)):
             blocked[root] = "pair"
@@ -314,7 +317,13 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                             and (issue := _editable_margin(library, row))):
                         blocked[root] = issue
                         break
-    return {cid: blocked[root] for cid, root in groups.items() if root in blocked}
+    result = {cid: blocked[root] for cid, root in groups.items() if root in blocked}
+    # Plastic excludes measurement. It cannot make an unresolved pair
+    # reliable for identification, pricing, or later removal of the label.
+    for root, captures in all_captures.items():
+        if blocked.get(root) == "pair":
+            result.update((row["card_id"], "pair") for row in captures)
+    return result
 
 
 def problem(library: Path, rows: list[dict], cid: str, *, grading: bool = False) -> str:
