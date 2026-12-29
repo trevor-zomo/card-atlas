@@ -532,8 +532,8 @@ class PipelineMixin:
             if pilot:
                 device = self._calibration_device(chosen_device)
             elif chosen_device:
-                if not any(s["device"] == chosen_device for s in capture.list_scanners()):
-                    raise ApiError("The selected scanner is unavailable. Check the reviewed load and refresh devices.")
+                if sum(s["device"] == chosen_device for s in capture.list_scanners()) != 1:
+                    raise ApiError("The selected scanner is unavailable or ambiguous. Refresh the device list.")
                 device = chosen_device
             else:
                 # Without the card scanner, scanimage would take whatever scanner it finds first (a printer

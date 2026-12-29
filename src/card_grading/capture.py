@@ -1474,6 +1474,21 @@ def failed_batch(name: str) -> str:
     return re.sub(r"-\d{8}-\d{6}(?:-\d{6})?$", "", name)
 
 
+def saved_targets(library: Path, rows: list[dict]) -> set[str]:
+    """A stopped load awaiting recovery can already contain the requested rescan."""
+    saved = []
+    for folder in library.glob(f"{FAILED_SCANS_DIR}/*"):
+        try:
+            if folder.is_symlink() or not folder.is_dir() or not is_saved_scan(folder):
+                continue
+            meta = _load_failed_meta(library, folder)
+            if meta.get("rescan_target") and any(scanner_evidence.page_inventory(folder)):
+                saved.append(meta)
+        except (OSError, CaptureError):
+            continue  # An unreadable receipt cannot establish which physical card is here.
+    return duplicates.waiting_targets(rows, saved)
+
+
 def _load_failed_meta(library: Path, folder: Path) -> dict:
     """Follow a portable receipt first. Only legacy saved scans use a folder name for lookup."""
     saved = folder.resolve().parent == library.resolve() / FAILED_SCANS_DIR
@@ -1930,6 +1945,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             return []
         if transfer:
             scanner_evidence.recover_publication(library, transfer, existing)
+        expired_request = False
         if rescan and rescan.get("rescan_step"):
             # Re-check under the catalogue lock, after the feeder and crop work. A queued
             # upload or a second device may have filled this slot in the meantime.
@@ -1937,7 +1953,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             session = json.loads(states[0][0]) if states else {}
             if (session.get("step") != rescan["rescan_step"]
                     or any(r.get("rescan_step") == rescan["rescan_step"] for r in existing)):
-                raise CaptureError("This session moved on. Check the saved capture before trying again.")
+                if (not transfer or transfer.source.resolve().parent != library.resolve() / FAILED_SCANS_DIR
+                        or not is_saved_scan(transfer.source)
+                        or _rescan_settings(transfer.record["settings"]) != rescan):
+                    raise CaptureError("This session moved on. Check the saved capture before trying again.")
+                # A saved transfer can outlive its guided step. Keep the original intent in the archive
+                # and require a new copy decision. Never reuse or replace the active step.
+                expired_request = True
+                rescan = {k: v for k, v in rescan.items() if k not in ("rescan_step", "rescan_sites")}
         batch = existing_batch(library, batch, existing)
         position = _next_position(library, batch, existing)
         image_dir = library / "images" / batch
@@ -2040,7 +2063,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             if rescan:
                 # Save the intended physical card in the same transaction as the scan and upload receipt.
                 row.update(rescan)
-                if rescan.get("rescan_target") and len(loaded) != 1:
+                if expired_request:
+                    duplicates.hold(row, "The session moved on. Check both saved faces and confirm the physical copy.")
+                elif rescan.get("rescan_target") and len(loaded) != 1:
                     duplicates.hold(row, "Several scans arrived for one card. Confirm each copy separately.")
             rows.append(row)
 
@@ -2258,7 +2283,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
             if on_saved:
                 on_saved(folder.name)
             if unassigned or incomplete:
-                raise CaptureError(f"{error}. The scanner returned {count} assigned page(s), {incomplete} incomplete, "
+                raise CaptureError(f"{str(error).rstrip('.')}. The scanner returned {count} assigned page(s), "
+                                   f"{incomplete} incomplete, "
                                    f"and {unassigned} unassigned fragment(s). Files were kept in {folder}. "
                                    "Stop and reconcile the load. Keep the files for inspection.") from error
             if pages is None:

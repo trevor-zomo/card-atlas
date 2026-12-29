@@ -43,6 +43,14 @@ def original(row: dict) -> bool:
     return row.get(DUPLICATE_COLUMN) != RESCAN and not pending(row)
 
 
+def waiting_targets(rows: list[dict], saved: Iterable[dict] = ()) -> set[str]:
+    """Defer only a specific, unchanged original. A suggested match can be a different copy."""
+    targets = {(row.get("rescan_target"), row.get("rescan_stamp")) for row in rows if pending(row)}
+    targets.update((meta.get("rescan_target"), meta.get("rescan_stamp")) for meta in saved)
+    return {row["card_id"] for row in rows if row.get("scanned_at")
+            and (row["card_id"], row["scanned_at"]) in targets}
+
+
 def hold(row: dict, reason: str) -> None:
     """An unresolved second scan is never a duplicate suggestion that bulk actions can accept."""
     row.update(second_look=SECOND_LOOK_REVIEW, same_as="", duplicate="", rescan_reason=reason)

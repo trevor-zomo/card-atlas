@@ -375,7 +375,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         specimens.enrich(self.library, rows, cards)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
-        rescans = rescan_center.center(rows, cards, records)
+        rescans = rescan_center.center(rows, cards, records, library=self.library)
         checks = repairs.queue(rows, identities, holds=holds)
         flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
         for view in cards:

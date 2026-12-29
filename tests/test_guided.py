@@ -189,3 +189,152 @@ def test_guided_pending_update_is_atomic(library, monkeypatch):
     assert current(api) == shown
     assert act(api, shown, "retry")["retries"] == 1
     assert measurement_review.history(api.library, shown["current"]["run_id"])["dismissed"] == 1
+
+
+@pytest.mark.parametrize("protect_original", [False, True])
+def test_guided_protected_capture_can_be_reviewed_after_restart(library, protect_original):
+    api = library
+    shown = start(api, ["1"])
+    scan = add(api, shown)
+    api.update_card("1" if protect_original else scan["card_id"], {"protection": "manual"})
+    assert join(api)["current"]["phase"] in ("compare", "changed")
+    with pytest.raises(app.ApiError, match="protected") as exc:
+        rescan_center.resolve(api, dict(card_id=scan["card_id"], stamp="new", decision="link", target_id="1",
+                                        target_stamp="1", code=scan["card_code"]))
+    assert exc.value.status == 409
+    api = app.CardApp(api.library)
+    resumed = current(api)
+    assert resumed["current"]["phase"] != "ready"
+    assert not resumed["current"].get("ok")
+    assert act(api, resumed, "skip")["skipped"] == 1
+
+
+def test_guided_ready_rechecks_pull_after_an_independent_link(library, monkeypatch):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    extra = rows[0] | dict(card_id="4", scanned_at="again", same_as="1")
+    app.write_catalogue(api.library, columns, rows + [extra])
+    shown = start(api, ["1"])
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(condition_grade="6"))
+    assert api.update_card("4", {"duplicate": "rescan"})["measurement_run"]["saved"] == 1
+    original = app.read_catalogue(api.library)[1][0]
+    assert original["corners_seen"] == original["back_corners_seen"] == "4"
+    assert not measurement_review.active(original, measurement_review.queue_records(api.library)["1"])
+    with pytest.raises(app.ApiError):
+        rescan_center.prepare(api.library, dict(batch="a", second_look=True, rescan_target="1",
+                                                rescan_step=shown["step"]), feeder_settings=api.settings())
+    assert current(api)["current"]["phase"] == "changed"
+
+
+def test_guided_saved_result_cannot_accept_after_losing_a_capture(library, monkeypatch):
+    api = library
+    scan = add(api, start(api, ["1"]))
+    shown = join(api)
+    measurement_review.decide(api, dict(action="apply", run_id=shown["current"]["run_id"], card_ids=["1"]))
+    saved = current(api)
+    assert saved["current"]["state"] == "saved" and saved["current"]["ok"]
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(
+        corners_seen="2", back_corners_seen="2", measured_sites="back bottom-right corner", condition_grade="6"))
+    api.update_card(scan["card_id"], {"protection": "manual"})
+    assert app.read_catalogue(api.library)[1][0]["corners_seen"] == "2"
+    with pytest.raises(app.ApiError):
+        act(api, saved, "accept")
+    assert not current(api)["current"].get("ok")
+
+
+@pytest.mark.parametrize("history", ["missing", "empty", "unrelated"])
+def test_reopen_and_skip_an_old_guided_session_with_no_usable_change(library, history):
+    add(library, start(library, ["1"]))
+    shown = join(library)
+    key = shown["current"]["run_id"]
+    if history == "missing":
+        catalogue.commit_review(library.library, lambda db: db.execute(
+            "DELETE FROM measurement_runs WHERE id=?", (key,)))
+    else:
+        run = measurement_review._load(library.library, key)
+        if history == "empty":
+            run["changes"].clear()
+        else:
+            run["changes"][0]["before"].pop("4")
+        catalogue.commit_review(library.library, lambda db: measurement_review._store(run, db))
+    api = app.CardApp(library.library)
+    try:
+        resumed = current(api)
+        assert resumed["current"]["phase"] == "changed"
+        assert not resumed["current"].get("ok")
+        with pytest.raises(app.ApiError, match="missing evidence"):
+            act(api, resumed, "accept")
+        assert act(api, resumed, "skip")["skipped"] == 1
+    finally:
+        api.close()
+
+
+def test_guided_never_counts_an_unsupported_tip_as_a_resolved_request(library, monkeypatch):
+    from card_grading import scan_backing
+
+    target = SITE.removesuffix(" corner")
+    partial = measured(measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES)),
+                       backing_sites="|".join(sorted(scan_backing.SITES - {target})), backing_review=target)
+    assert measurement_review.missing_sites(partial) == [SITE]
+    monkeypatch.setattr(app, "measured_row", lambda *a: partial)
+    add(library, start(library, ["1"]))
+    shown = join(library)
+    result = shown["current"]
+    assert result["state"] == "protected" and result["missing"] == [SITE] and not result["ok"]
+    assert "original Epson JPEG" in result["message"]
+    with pytest.raises(app.ApiError, match="missing evidence"):
+        act(library, shown, "accept")
+
+
+def test_next_card_changed_during_another_step_is_not_requested_again(library):
+    first = start(library, ["1", "2"])
+    columns, rows = app.read_catalogue(library.library)
+    rows[1].update(measurement_revision="other-session")
+    app.write_catalogue(library.library, columns, rows)
+    shown = act(library, first, "skip")
+    assert shown["current"]["phase"] == "changed"
+    with pytest.raises(app.ApiError, match="moved on"):
+        add(library, shown)
+
+
+@pytest.mark.parametrize("value", ["", "0.25"])
+def test_guided_price_guard_remains_active_when_sorting_is_off(library, value):
+    columns, rows = app.read_catalogue(library.library)
+    rows[0].update(price_ungraded="199.00", value=value)
+    app.write_catalogue(library.library, columns, rows)
+    shown = start(library, ["1"])
+    assert not shown["current"]["feeder_allowed"] and "Photos" in shown["current"]["message"]
+    options = dict(batch="a", second_look=True, rescan_target="1", rescan_step=shown["step"])
+    with pytest.raises(app.ApiError, match="rollers"):
+        rescan_center.prepare(library.library, options, feeder_settings=library.settings() | {"keep_value": 0})
+    assert rescan_center.prepare(library.library, options)["rescan_target"] == "1"
+
+
+@pytest.mark.parametrize("known", [False, True])
+def test_wait_for_comparison_before_allowing_another_pass(library, known):
+    shown = start(library, ["1"])
+    scan = add(library, shown, known)
+    with pytest.raises(app.ApiError, match="waiting scans"):
+        act(library, current(library), "retry")
+    rescan_center.resolve(library, dict(card_id=scan["card_id"], stamp="new", decision="separate"))
+    assert act(library, current(library), "retry")["current"]["phase"] == "ready"
+
+
+@pytest.mark.parametrize("stamp,target,holds", [("1", "1", True), ("old", "1", False), ("1", "", False)])
+def test_defer_only_the_original_with_a_pending_targeted_capture(library, stamp, target, holds):
+    columns, rows = app.read_catalogue(library.library)
+    scan = rows[0] | dict(card_id="4", scanned_at="another", second_look="review", rescan_target=target,
+                          rescan_stamp=stamp, rescan_suggestion="1")
+    app.write_catalogue(library.library, columns, rows + [scan])
+    items = library.review_cards(rows + [scan], library.settings(), {})[3]
+    assert any(i["kind"] == "match" and i["card_id"] == "4" for i in items)
+    assert any(i["kind"] == "capture" and i["card_id"] == "1" for i in items) != holds
+    assert ("1" in measurement_review.requests(library.library, rows + [scan])) != holds
+    if holds:
+        with pytest.raises(app.ApiError, match="pull list changed"):
+            start(library, ["1"])
+        with pytest.raises(app.ApiError, match="Matches"):
+            rescan_center.prepare(library.library, dict(batch="a", second_look=True, rescan_target="1"),
+                                  feeder_settings=library.settings())
+    else:
+        assert start(library, ["1"])["current"]["phase"] == "ready"

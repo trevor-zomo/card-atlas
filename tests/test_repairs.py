@@ -508,6 +508,7 @@ def test_repair_paths_and_revision_are_frozen_with_the_preview_version(library):
 
 def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatch):
     api = library
+    monkeypatch.setattr(capture, "list_scanners", lambda: [dict(device="stub", preferred=True)])
 
     def feed(folder, *args, **kwargs):
         pages = [folder / "page_0001.tif", folder / "page_0002.tif"]

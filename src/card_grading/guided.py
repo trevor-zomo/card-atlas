@@ -14,9 +14,20 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, cleanup, duplicates, evidence_checks, measurement_review, rescan_center, specimens
+from card_grading import (
+    capture,
+    catalogue,
+    cleanup,
+    duplicates,
+    evidence_checks,
+    measurement_review,
+    protection,
+    rescan_center,
+    scan_backing,
+    specimens,
+)
 from card_grading.app_cards import card_view, finest_scans
-from card_grading.app_settings import SCAN_LANE, ApiError, read_catalogue
+from card_grading.app_settings import SCAN_LANE, ApiError, load_settings, read_catalogue
 
 
 def _load(library: Path) -> dict | None:
@@ -31,6 +42,15 @@ def _store(db, session: dict | None) -> None:
         db.execute("INSERT OR REPLACE INTO rescan_session VALUES (1, ?)", (json.dumps(session),))
 
 
+def _requests(library: Path, rows: list[dict], selected: list[dict], settings: dict) -> list[dict]:
+    finest = finest_scans(rows)
+    views = [card_view(row, settings, finest=finest) for row in selected]
+    specimens.enrich(library, rows, views)
+    items = rescan_center.center(selected, views, measurement_review.queue_records(library), catalogue_rows=rows,
+                                 library=library)
+    return [item for item in items if item["kind"] == "capture"]
+
+
 def _start(app, rows: list[dict], ids: list[str]) -> dict:
     if (not isinstance(ids, list) or not ids or not all(isinstance(cid, str) for cid in ids)
             or len(set(ids)) != len(ids)):
@@ -39,10 +59,7 @@ def _start(app, rows: list[dict], ids: list[str]) -> dict:
     selected = [cards[cid] for cid in ids if cid in cards]
     if evidence_checks.holds(app.library, rows, set(ids)):
         raise ApiError("Check the scans and their original files before preparing another pass.", HTTPStatus.CONFLICT)
-    finest, settings = finest_scans(rows), app.settings()
-    views = [card_view(row, settings, finest=finest) for row in selected]
-    specimens.enrich(app.library, rows, views)
-    items = rescan_center.center(selected, views, measurement_review.queue_records(app.library), catalogue_rows=rows)
+    items = _requests(app.library, rows, selected, app.settings())
     if len(items) != len(ids):
         raise ApiError("The pull list changed. Refresh and select the cards again.", HTTPStatus.CONFLICT)
     by_id = {item["card_id"]: item for item in items}
@@ -52,14 +69,15 @@ def _start(app, rows: list[dict], ids: list[str]) -> dict:
         requests.append({"card_id": row["card_id"], "stamp": row.get("scanned_at") or "",
                          "code": row.get("card_code") or "", "old": measurement_review._limit(row),
                          "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
-                         "reason": item["reason"], "locations": item["locations"]})
+                         "reason": item["reason"], "locations": item["locations"], "requested": item["requested"],
+                         "revision": row.get("measurement_revision") or "", "image": row.get("image_revision") or ""})
     return {"requests": requests, "outcomes": [], "retries": 0, "step": uuid.uuid4().hex}
 
 
 def _current(library, rows, session) -> dict:
     request = session["requests"][len(session["outcomes"])]
     cid = request["card_id"]
-    current = {k: v for k, v in request.items() if k not in ("stamp", "code")}
+    current = {k: v for k, v in request.items() if k not in ("stamp", "code", "revision", "image", "requested")}
     original = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
     if (not original or (original.get("scanned_at") or "") != request["stamp"]
             or (request["code"] and request["code"] != original.get("card_code"))):
@@ -67,8 +85,27 @@ def _current(library, rows, session) -> dict:
     if evidence_checks.problem(library, rows, cid):
         return current | {"phase": "changed", "message": "Check the existing scans and original files first."}
     captures = [r for r in rows if r.get("rescan_step") == session["step"]]
+    if protection.held(original) or any(protection.held(r) for r in captures):
+        return current | {"phase": "changed", "message": "A protected image cannot confirm paper edges. "
+                          "Keep the card out of the feeder. Check it in Photos or Import."}
+    if cid in specimens.sent_in(library, rows):
+        return current | {"phase": "changed", "message": "This card was submitted for grading. Skip this step."}
     if not captures:
-        return current | {"phase": "ready", "message": "Feed the opposite edge first. Include both sides."}
+        if cid in capture.saved_targets(library, rows):
+            return current | {"phase": "changed", "message": "A capture is waiting. Check Matches and saved scans "
+                              "before handling this card again."}
+        settings = load_settings(library)
+        items = _requests(library, rows, [original], settings)
+        if (not items or any(k in request and request[k] != (original.get(column) or "")
+                             for k, column in (("revision", "measurement_revision"), ("image", "image_revision")))
+                or request.get("requested", items[0]["requested"]) != items[0]["requested"]
+                or set(request["locations"]) != set(items[0]["locations"])):
+            return current | {"phase": "changed", "message": "This request changed or was resolved. "
+                              "Skip it and check the current pull list before handling the card."}
+        keep = rescan_center.keep_out_of_feeder(original, settings)
+        message = ("Keep this card out of the feeder. Use Photos or Import to check both faces." if keep
+                   else "For a suitable loose card, use the opposite edge first. Include both sides.")
+        return current | {"phase": "ready", "message": message, "feeder_allowed": not keep}
     paired = [r for r in captures if r.get("duplicate") == duplicates.RESCAN and r.get("same_as") == cid]
     pending = [r for r in captures if duplicates.pending(r)]
     if len(paired) > 1 or (len(paired) + len(pending) > 1):
@@ -83,13 +120,26 @@ def _current(library, rows, session) -> dict:
     if not paired or not paired[0].get("rescan_run"):
         return current | {"phase": "separate", "message": "No link to this copy. Scan again or set it aside."}
     scan = paired[0]
-    run = measurement_review._load(library, scan["rescan_run"])
-    change = next(c for c in run["changes"] if c["card_id"] == cid)
+    unavailable = current | {"phase": "changed", "message": "This comparison is unavailable or changed. "
+                             "Skip this step and check the saved images in Measurement history."}
+    try:
+        run = measurement_review._load(library, scan["rescan_run"])
+        change = next((c for c in run["changes"] if c["card_id"] == cid), None)
+        if not change or scan["card_id"] not in change["before"]:
+            return unavailable
+        group = measurement_review._groups(rows).get(cid, [])
+        if change["state"] == "saved":
+            measurement_review._check(library, change, group, run["id"])
+        if (change["state"] == "pending"
+                and {r["card_id"]: measurement_review._snapshot(r) for r in group} != change["before"]):
+            return unavailable
+    except (ApiError, KeyError, TypeError, ValueError):
+        return unavailable
     state = change["state"]
-    missing = [site for site in current["locations"]
-               if site not in (change["after"].get("measured_sites") or "").split("|")]
-    if state == "saved" and original.get("measurement_revision") != run["id"]:
-        state = "superseded"
+    seen = measurement_review.supported_sites(change["after"])
+    missing = [site for site in current["locations"] if site not in seen]
+    if change["after"].get(scan_backing.COLUMN):
+        missing = list(dict.fromkeys([*missing, *measurement_review.missing_sites(change["after"])]))
     ok = state in ("saved", "pending") and not missing
     message = change["reason"]
     if ok:
@@ -159,6 +209,9 @@ def update(app, options: dict) -> dict:
                 if action == "retry":
                     if current["phase"] in ("ready", "changed"):
                         raise ApiError("Open the current card before scanning.")
+                    if current["phase"] in ("compare", "identify", "multiple"):
+                        raise ApiError("Review or keep the waiting scans separate before another pass.",
+                                       HTTPStatus.CONFLICT)
                     session["retries"] += 1
                 elif action in ("skip", "aside", "accept"):
                     if action == "accept" and not current.get("ok"):

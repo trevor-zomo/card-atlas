@@ -153,8 +153,9 @@ def test_rescan_rechecks_eligibility_after_discovery(api, monkeypatch, change):
     assert not list((api.library / capture.FAILED_SCANS_DIR).glob("*"))
 
 
-def test_no_substitution_after_device_selection(api, monkeypatch):
-    monkeypatch.setattr(capture, "list_scanners", lambda: [dict(device="epsonds:libusb:001:002", preferred=True)])
+@pytest.mark.parametrize("devices", [["epsonds:libusb:001:002"], [ENDPOINT, ENDPOINT]])
+def test_no_substitution_after_device_selection(api, monkeypatch, devices):
+    monkeypatch.setattr(capture, "list_scanners", lambda: [dict(device=item, preferred=True) for item in devices])
     with pytest.raises(ApiError, match="unavailable"):
         api.scan(OPTIONS)
     with pytest.raises(capture.CaptureError, match="already requested"):

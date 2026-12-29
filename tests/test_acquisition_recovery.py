@@ -205,6 +205,31 @@ def test_ambiguous_replay_leaves_no_unlinked_third_archive(tmp_path, monkeypatch
     assert set((lib / evidence.ARCHIVES).iterdir()) == before and len(rows(lib)) == 2
 
 
+def test_expired_guided_step_recovers_saved_transfer_for_copy_review_only(tmp_path, monkeypatch):
+    from card_grading import duplicates, rescan_center
+    from card_grading.app_settings import DEFAULT_SETTINGS, ApiError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "scan_pages", pages)
+        original, = capture.scan_into_library(tmp_path, "Box", operator_confirmed=True, request_id="first-pass")
+    cid = original["card_id"]
+    target = {"second_look": "yes", "rescan_target": cid, "rescan_stamp": original["scanned_at"],
+              "rescan_step": "expired", "rescan_sites": "front top-right corner"}
+    saved = interrupted(tmp_path, monkeypatch, rescan=target)
+    assert capture.saved_targets(tmp_path, rows(tmp_path)) == {cid}
+    with pytest.raises(ApiError, match="capture for this copy"):
+        rescan_center.prepare(tmp_path, dict(batch="Box", second_look=True, rescan_target=cid),
+                              feeder_settings=DEFAULT_SETTINGS)
+    scan, = capture.import_folder(saved, tmp_path, "Box")
+    assert scan["second_look"] == duplicates.SECOND_LOOK_REVIEW and scan["rescan_target"] == cid
+    assert not scan.get("rescan_step") and not scan.get("same_as") and not scan.get("rescan_sites")
+    assert capture.import_folder(saved, tmp_path, "Box") == []
+    capture.retire_saved_scan(tmp_path, saved)
+    assert not saved.exists() and len(rows(tmp_path)) == 2
+    receipt = evidence.read_object(tmp_path / evidence.ARCHIVES / scan["load_id"] / "manifest.json")
+    assert all(receipt["settings"][k] == value for k, value in target.items())
+
+
 def test_concurrent_copies_of_one_request_publish_once(tmp_path, monkeypatch):
     lib = tmp_path / "lib"
     saved = interrupted(lib, monkeypatch)

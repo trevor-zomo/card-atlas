@@ -28,7 +28,7 @@ from card_grading import (
     specimens,
 )
 from card_grading.app_cards import borders_apart, cards_of, remeasure_groups, same_card
-from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
+from card_grading.app_settings import DEFAULT_SETTINGS, ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 from card_grading.storage import COLUMNS as STORAGE_COLUMNS
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
@@ -58,6 +58,16 @@ def alignment(app, card_id: str, target_id: str) -> dict:
     return {"half_turn": turned}
 
 
+def keep_out_of_feeder(row: dict, settings: dict) -> bool:
+    """An edited value or a disabled sorting threshold must not hide an expensive guide match."""
+    from card_grading import app_cards
+
+    threshold = settings.get("keep_value") or DEFAULT_SETTINGS["keep_value"]
+    return bool(row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row)
+                or protection.held(row) or prices._price(row, "price_ungraded") >= threshold
+                or app_cards.set_aside(row, settings | {"keep_value": threshold}))
+
+
 def prepare(library: Path, options: dict, *, feeder_settings: dict | None = None) -> dict | None:
     target = options.get("rescan_target")
     if options.get("rescan_step") and not target:
@@ -82,14 +92,14 @@ def prepare(library: Path, options: dict, *, feeder_settings: dict | None = None
         raise ApiError("This card has protected images. Use loose-card images for a grading rescan.",
                        HTTPStatus.PRECONDITION_FAILED)
     if feeder_settings is not None:
-        from card_grading import app_cards
-
         if options.get("single_sided"):
             raise ApiError("A targeted feeder rescan needs both sides of one loose card.")
-        if (row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row)
-                or app_cards.set_aside(row, feeder_settings)):
+        if keep_out_of_feeder(row, feeder_settings):
             raise ApiError("Keep this selected card out of the rollers. Review its value, condition or submission "
                            "status and use Photos or Import instead.", HTTPStatus.PRECONDITION_FAILED)
+        if cid in capture.saved_targets(library, rows):
+            raise ApiError("A capture for this copy is waiting. Review Matches and saved scans before another pass.",
+                           HTTPStatus.PRECONDITION_FAILED)
     if capture.pair_flagged(row):
         raise ApiError(capture_quality.PAIR, HTTPStatus.PRECONDITION_FAILED)
     if evidence_checks.problem(library, rows, cid):
@@ -134,6 +144,9 @@ def _link(row: dict, first: dict) -> None:
     """
     if capture.pair_flagged(row) or capture.pair_flagged(first):
         raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
+    if row.get("rescan_step") and (protection.held(row) or protection.held(first)):
+        raise ApiError("A protected image cannot supply a guided grading measurement. Keep it separate "
+                       "and review the card without feeding it.", HTTPStatus.CONFLICT)
     row.update(same_as=first["card_id"], duplicate=duplicates.RESCAN, second_look="",
                rescan_reason="", rescan_target="", rescan_stamp="", rescan_code="")
     moved = []
@@ -383,8 +396,11 @@ def pull(app, options: dict) -> dict:
     return {"card_id": cid, "pulled": pulled}
 
 
-def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, catalogue_rows=None) -> list[dict]:
-    originals = _originals(catalogue_rows if catalogue_rows is not None else rows)
+def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, catalogue_rows=None,
+           library: Path | None = None) -> list[dict]:
+    all_rows = catalogue_rows if catalogue_rows is not None else rows
+    originals = _originals(all_rows)
+    waiting = capture.saved_targets(library, all_rows) if library is not None else duplicates.waiting_targets(all_rows)
     by_id = {r["card_id"]: r for group in originals.values() for r in group}
     copies = {r["card_id"]: (i, len(group)) for group in originals.values() for i, r in enumerate(group, 1)}
     items = []
@@ -415,7 +431,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
                                  "reason": reason, "candidates": candidates, "facts": match_evidence.facts(row)})
             continue
-        if view.get("grading_status"):   # it is at PSA, or back in a holder that no scanner takes
+        if cid in waiting or view.get("grading_status"):
             continue
         review = view["grade_review"]
         record = records.get(cid, {})

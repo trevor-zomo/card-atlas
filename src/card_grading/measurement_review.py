@@ -97,11 +97,20 @@ def _limit_sites(row: dict) -> list[str]:
     return sites
 
 
+def supported_sites(row: dict) -> set[str]:
+    """A visible tip on a full scanner frame still needs its own backing evidence."""
+    seen = set((row.get("measured_sites") or "").split("|"))
+    if row.get(scan_backing.COLUMN):
+        covered = set(row[scan_backing.COLUMN].split("|")) & scan_backing.SITES
+        seen -= {site + " corner" for site in scan_backing.SITES - covered}
+    return seen
+
+
 def missing_sites(row: dict) -> list[str]:
     """Only name a specific corner when its absence was actually measured."""
     if not row.get("measured_sites"):
         return []
-    seen = set(row["measured_sites"].split("|"))
+    seen = supported_sites(row)
     return [f"{side} {site} corner" for side in ("front", "back") for site in condition.CORNERS
             if f"{side} {site} corner" not in seen and (side == "front" or row.get("back_corners_seen"))]
 
@@ -144,11 +153,15 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
     if guided:
-        seen = set(after["measured_sites"].split("|"))
+        seen = supported_sites(after)
         missing = [s for s in (guided.get("rescan_sites") or "").split("|") if s and s not in seen]
+        if after.get(scan_backing.COLUMN):
+            missing = list(dict.fromkeys([*missing, *missing_sites(after)]))
         if missing:
             sites = missing
-            blocked = "The new scan still misses a requested area. Keep the saved assessment."
+            blocked = ("Check the extra rows of the original Epson JPEG before handling this card again. "
+                       "The requested corners still lack verified backing." if after.get(scan_backing.EXTRA)
+                       else "The new scan still misses a requested area or its backing. Keep the saved assessment.")
         elif not all((library / (guided.get(f) or "")).is_file() for f in ("front_file", "back_file")):
             blocked = "The new scan needs both sides. Keep the saved assessment."
         elif not _limit(new):
@@ -208,7 +221,7 @@ def queue_records(library: Path) -> dict[str, dict]:
 
 def requests(library: Path, rows: list[dict]) -> dict[str, dict]:
     """The records that ask for a card to be scanned: not of one at PSA, or back in a holder that no scanner takes."""
-    sent = specimens.sent_in(library, rows)
+    sent = set(specimens.sent_in(library, rows)) | capture.saved_targets(library, rows)
     return {cid: record for cid, record in queue_records(library).items() if cid not in sent}
 
 
@@ -332,6 +345,9 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         centred += bool((change["after"] if change else group[0]).get("centering_worst"))
         if job:
             job.at(STEP_MEASURE, i, len(groups))
+    if set(guided) - {change["card_id"] for change in changes}:
+        raise ApiError("Both faces of this copy must be available for a guided comparison. "
+                       "Check the images and keep protected cards out of the feeder.", HTTPStatus.CONFLICT)
     run = _new_run(label, len(groups), changes)
     for scan in guided.values():
         scan["rescan_run"] = run["id"]

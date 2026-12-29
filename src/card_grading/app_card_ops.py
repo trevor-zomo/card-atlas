@@ -450,7 +450,8 @@ class CardOpsMixin:
                          has_photo=row["card_id"] in photo_groups(rows),
                          hold=evidence_checks.problem(self.library, rows, row["card_id"]))
         specimens.enrich(self.library, rows, [view])
-        rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows)
+        rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,
+                             library=self.library)
         if duplicates.original(row) and identity_review.needs_pair_check(self.library, row):
             grade_explanation.require_pair(view)
         return view
