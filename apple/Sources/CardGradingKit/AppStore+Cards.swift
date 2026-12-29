@@ -134,7 +134,7 @@ extension AppStore {
     }
 
     public var worthGradingCount: Int {
-        keptCards.filter { !$0.aiGradingPaused && $0.worthGrading }.count
+        keptCards.filter { $0.meetsGradingTarget }.count
     }
 
     /// Never promote another copy based on a stale or disputed leader.

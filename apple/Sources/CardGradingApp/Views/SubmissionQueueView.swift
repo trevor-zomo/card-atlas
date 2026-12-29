@@ -271,7 +271,7 @@ struct SubmissionQueueView: View {
 
                         HStack(spacing: 6) {
                             if !card.ownGrade.isEmpty {
-                                PillBadge(text: "My PSA \(card.ownGrade)", tone: .gold, compact: true)
+                                PillBadge(text: "My grade \(card.ownGrade)", tone: .gold, compact: true)
                             } else if let grade = card.aiGradeNumber {
                                 PillBadge(text: "AI \(grade)", tone: card.gradeReview?.level == "low" ? .warn :
                                             (grade >= 9 ? .good : .accent), compact: true)
@@ -281,7 +281,7 @@ struct SubmissionQueueView: View {
 
                             if let g = netGain {
                                 PillBadge(
-                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) net",
+                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) vs. raw",
                                     tone: g >= 0 ? .good : .alert,
                                     compact: true
                                 )

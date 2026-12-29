@@ -1512,7 +1512,7 @@ struct ScanView: View {
     private func closerLookGain(_ card: Card) -> some View {
         if let gain = card.gradingGainAmount {
             PillBadge(
-                text: "\(CollectorStyle.signedMoney(gain, compact: true)) net",
+                text: "\(CollectorStyle.signedMoney(gain, compact: true)) vs. raw",
                 tone: gain >= 0 ? .good : .alert,
                 compact: true
             )

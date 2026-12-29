@@ -376,6 +376,8 @@ public struct GradeReview: Codable, Sendable, Equatable {
     public let level: String
     public let prediction: Int?
     public let ceiling: Int?
+    /// An explicitly validated bound on visible wear. Never an estimate or an input to pricing.
+    public let evidenceLimit: Int?
     public let withinOne: Double?
     public let limiter: String
     public let warnings: [String]
@@ -394,6 +396,7 @@ public struct GradeReview: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case level, prediction, ceiling, limiter, warnings, action, advice, conflict, dpi, explanation
         case aiPaused = "ai_paused"
+        case evidenceLimit = "evidence_limit"
         case withinOne = "within_one"
         case edgeStatus = "edge_status"
         case edgeCeilings = "edge_ceilings"
@@ -409,6 +412,15 @@ public struct GradeReview: Codable, Sendable, Equatable {
         level = (try? c?.decode(String.self, forKey: .level)) ?? "unrated"
         prediction = try? c?.decode(Int.self, forKey: .prediction)
         ceiling = try? c?.decode(Int.self, forKey: .ceiling)
+        let evidence = try? c?.decode(Int.self, forKey: .evidenceLimit)
+        if let evidence, (1...9).contains(evidence), evidence == ceiling,
+           (try? c?.decode(Bool.self, forKey: .aiPaused)) == true,
+           (try? c?.decode(Bool.self, forKey: .conflict)) == false,
+           let step = try? c?.decode(String.self, forKey: .action), ["rescan", "inspect", "optional"].contains(step) {
+            evidenceLimit = evidence
+        } else {
+            evidenceLimit = nil
+        }
         withinOne = try? c?.decode(Double.self, forKey: .withinOne)
         limiter = (try? c?.decode(String.self, forKey: .limiter)) ?? ""
         warnings = (try? c?.decode([String].self, forKey: .warnings)) ?? []
@@ -504,7 +516,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     /// A review can pause predictions without changing the rules for handling the physical card.
     public var aiGradingPaused: Bool {
         automaticGradingPaused || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
-            !edgeReview.isEmpty || !cornerTipReview.isEmpty
+            !edgeReview.isEmpty || !cornerTipReview.isEmpty || backingHeld
     }
     public var canRequestAIGrade: Bool { !aiGradingPaused && !frontFile.isEmpty }
     public var canBatchAIGrade: Bool { canRequestAIGrade && !CardLogic.isRescan(self) }
@@ -538,6 +550,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var longShot: Bool
     public var gradingNote: String
     public var cornersSeen: String
+    public var backingSites: String?
+    public var backingReview: String?
+    public var backingConflicts: String?
+    public var centeringConflict: String?
+    public var measurementHold: String?
     public var closerLook: String
     public var ladder: [LadderRow]
 
@@ -627,6 +644,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case longShot = "long_shot"
         case gradingNote = "grading_note"
         case cornersSeen = "corners_seen"
+        case backingSites = "backing_sites"
+        case backingReview = "backing_review"
+        case backingConflicts = "backing_conflicts"
+        case centeringConflict = "centering_conflict"
+        case measurementHold = "measurement_hold"
         case closerLook = "closer_look"
     }
 
@@ -886,6 +908,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         longShot = c.decodeFlexibleBool(.longShot, default: false)
         gradingNote = c.decodeFlexibleString(.gradingNote)
         cornersSeen = c.decodeFlexibleString(.cornersSeen)
+        backingSites = try? c.decode(String.self, forKey: .backingSites)
+        backingReview = try? c.decode(String.self, forKey: .backingReview)
+        backingConflicts = try? c.decode(String.self, forKey: .backingConflicts)
+        centeringConflict = try? c.decode(String.self, forKey: .centeringConflict)
+        measurementHold = try? c.decode(String.self, forKey: .measurementHold)
         closerLook = c.decodeFlexibleString(.closerLook)
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
         aiGrade = c.decodeFlexibleString(.aiGrade)

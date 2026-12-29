@@ -37,7 +37,7 @@ struct CardTileView: View {
             return ("Set aside", .alert)
         }
         if card.aiGradingPaused && !card.isProtected { return ("Check scans", .warn) }
-        if !card.aiGradingPaused && card.worthGrading {
+        if card.meetsGradingTarget {
             return ("Grade ROI", .good)
         }
         if CardLogic.isUndecidedDuplicate(card) {

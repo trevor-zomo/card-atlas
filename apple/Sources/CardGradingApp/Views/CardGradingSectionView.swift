@@ -51,10 +51,10 @@ struct CardGradeReviewSection: View {
         }
     }
 
-    private func metric(_ label: String, _ value: Int?, corners: Bool = false) -> some View {
+    private func metric(_ label: String, _ value: Int?, total: Int? = nil) -> some View {
         VStack(spacing: 3) {
             Text(label).font(.fine).foregroundStyle(AppColors.muted)
-            Text(value.map { corners ? "\($0)/4" : String($0) } ?? "—")
+            Text(value.map { n in total.map { "\(n)/\($0)" } ?? String(n) } ?? "—")
                 .font(.item.weight(.semibold)).monospacedDigit()
         }
         .frame(maxWidth: .infinity)
@@ -108,11 +108,20 @@ struct CardGradeReviewSection: View {
                     metric("AI estimate", review.prediction)
                     metric("Scan limit", review.ceiling)
                 }
-                metric("Front tips", review.frontCorners, corners: true)
-                metric("Back tips", review.backCorners, corners: true)
+                metric("Front tips", review.frontCorners, total: 4)
+                metric("Back tips", review.backCorners, total: 4)
+                if card.aiGradingPaused, let count = card.measuredBackingCount {
+                    metric("Backing", count, total: 8)
+                }
             }
             if card.aiGradingPaused {
+                if let bound = card.visibleEvidenceLimit {
+                    Text("Visible evidence · upper bound \(bound)/10").font(.item.weight(.semibold))
+                    Text("Grading stays paused. Wear outside the measured areas could lower this limit.")
+                        .font(.note).foregroundStyle(AppColors.warn)
+                }
                 Text(FeederReview.displayAdvice(card.gradeReviewAdvice)).font(.reading)
+                if card.visibleEvidenceLimit != nil { warnings }
                 if let why = review.explanation {
                     ForEach(why.factors) { factor in factorRow(factor) }
                 }
@@ -152,8 +161,8 @@ struct CardGradeReviewSection: View {
     }
 
     private var warnings: some View {
-        ForEach(review.warnings, id: \.self) { warning in
-            Text(warning).font(.note).foregroundStyle(AppColors.warn)
+        ForEach(review.warnings.filter { $0 != review.advice }, id: \.self) { warning in
+            Text(FeederReview.displayAdvice(warning)).font(.note).foregroundStyle(AppColors.warn)
         }
     }
 }
@@ -421,16 +430,16 @@ struct CardAIGradeSectionView: View {
                     AIGradeBars(probabilities: probabilities, likeliest: grade)
                 }
 
-                if let value = card.aiEV, value.aboveLimit, (CardLogic.amount(card.priceUngraded) ?? 0) > 0 {
+                if let value = card.aiEV, value.aboveLimit, let basis = card.modelPriceBasis {
                     NoticeBanner(
                         text: "The model includes grades above the scan limit. Its hypothetical gain of "
-                            + "\(CollectorStyle.signedMoney(value.expectedNet)) after fees is excluded from submission recommendations.",
+                            + "\(CollectorStyle.signedMoney(value.expectedNet)) against \(basis) after fees is excluded from submission recommendations.",
                         tone: .warn
                     )
-                } else if let value = card.aiEV, (CardLogic.amount(card.priceUngraded) ?? 0) > 0 {
+                } else if let value = card.aiEV, let basis = card.modelPriceBasis {
                     NoticeBanner(
                         text: "The model’s average gain is \(CollectorStyle.signedMoney(value.expectedNet)) after the \(CardLogic.formatMoney(value.fee)) fee "
-                            + "and a starting value of \(CardLogic.formatMoney(value.rawValue)). Exact prices cover \(percent(value.pCovered)) of outcomes."
+                            + "against \(basis) of \(CardLogic.formatMoney(value.rawValue)). Exact prices cover \(percent(value.pCovered)) of outcomes."
                             + (value.profitChance.map { " Estimated chance of profit is \(percent($0))." }
                                 ?? " Profit chance is unknown. The average uses the nearest lower grade with a price, or the raw price."),
                         tone: .neutral,
@@ -536,7 +545,8 @@ struct CardValueLadderSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Price by grade")
                         .font(.heading)
-                    Text("Net vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
+                    Text(card.aiGradingPaused ? "Guide prices only. Grading is paused." :
+                         "Net vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -608,8 +618,9 @@ struct CardValueLadderSectionView: View {
         let source = row.source(for: card)
         let above = row.aboveLimit(for: card)
         let highlight = !above && source != nil
-        let price = CardLogic.amount(row.price).flatMap { $0 > 0 ? $0 : nil }
-        let net = (CardLogic.amount(card.priceUngraded) ?? 0) > 0 && price != nil ? CardLogic.amount(row.net) : nil
+        let price = row.isRaw ? card.rawQuoteAmount : CardLogic.amount(row.price).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let net = !card.aiGradingPaused && !row.isRaw && card.rawQuoteAmount != nil && price != nil
+            ? CardLogic.amount(row.net) : nil
         let amounts = Group {
             Text(price.map(CardLogic.formatMoney) ?? "\u{2014}")
                 .font(.item.weight(.semibold).monospacedDigit())
@@ -635,7 +646,7 @@ struct CardValueLadderSectionView: View {
                     .foregroundStyle(above ? AppColors.muted : AppColors.ink)
                 if let source {
                     PillBadge(text: source.title, tone: .accent, compact: true)
-                } else if row.isLong && !above {
+                } else if !card.aiGradingPaused && row.isLong && !above {
                     PillBadge(text: "Long shot", tone: .neutral, compact: true)
                 }
                 if above {

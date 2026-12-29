@@ -181,9 +181,7 @@ public enum CardLogic {
     }
 
     public static func bestPricedGrade(_ card: Card) -> Int? {
-        let prices = [card.pricePsa1, card.pricePsa2, card.pricePsa3, card.pricePsa4, card.pricePsa5,
-                      card.pricePsa6, card.pricePsa7, card.pricePsa8, card.pricePsa9, card.pricePsa10]
-        return prices.lastIndex { (Double($0) ?? 0) > 0 }.map { $0 + 1 }
+        card.gradeQuotes.lastIndex { (Double($0) ?? 0) > 0 }.map { $0 + 1 }
     }
 
     public static func triageStatus(of card: Card) -> TriageStatus {
@@ -403,8 +401,8 @@ public enum CardLogic {
             case .unread: card.unread
             case .unidentified: card.cardCode.isEmpty
             case .top: (primaryGrade(of: card) ?? 0) >= 9
-            case .worth: !card.aiGradingPaused && card.worthGrading
-            case .longshot: !card.aiGradingPaused && card.longShot
+            case .worth: card.meetsGradingTarget
+            case .longshot: card.meetsHigherTarget
             case .alert: !watchedAlert(card).isEmpty
             case .undecided: isUndecidedDuplicate(card)
             case .priced: hasAnyPrice(card)
@@ -456,14 +454,14 @@ public enum CardLogic {
             // The server says which cards are worth grading and what each earns: this only orders them.
             func tier(_ c: Card) -> Int {
                 if c.aiGradingPaused { return 0 }
-                if c.worthGrading { return 3 }
-                if c.longShot { return 2 }
+                if c.meetsGradingTarget { return 3 }
+                if c.meetsHigherTarget { return 2 }
                 if c.gradingGainAmount != nil || c.longGainAmount != nil { return 1 }
                 return 0
             }
             func score(_ c: Card) -> Double {
-                if c.worthGrading { return c.gradingGainAmount ?? -1e9 }
-                if c.longShot { return c.longGainAmount ?? -1e9 }
+                if c.meetsGradingTarget { return c.gradingGainAmount ?? -1e9 }
+                if c.meetsHigherTarget { return c.longGainAmount ?? -1e9 }
                 return c.gradingGainAmount ?? c.longGainAmount ?? -1e9
             }
             result.sort { a, b in
@@ -521,11 +519,45 @@ public extension Card {
     /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
     var worthAmount: Double { CardLogic.amount(worth) ?? 0 }
 
-    /// What grading earns at the grade the card is judged by, after the fee; `nil` when the server gives none.
-    var gradingGainAmount: Double? { aiGradingPaused ? nil : CardLogic.amount(gradingGain) }
+    fileprivate var gradeQuotes: [String] {
+        [pricePsa1, pricePsa2, pricePsa3, pricePsa4, pricePsa5,
+         pricePsa6, pricePsa7, pricePsa8, pricePsa9, pricePsa10]
+    }
 
-    /// What grading earns one grade higher, after the fee; `nil` when the server gives none.
-    var longGainAmount: Double? { aiGradingPaused ? nil : CardLogic.amount(longGain) }
+    /// A personal valuation belongs in collection totals, never in a field labelled Raw.
+    var rawQuoteAmount: Double? {
+        guard let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 else { return nil }
+        return raw
+    }
+
+    /// The model's weighted scenario can use a different starting amount than the exact-grade comparison.
+    var modelPriceBasis: String? {
+        guard !aiGradingPaused, let raw = rawQuoteAmount, let basis = aiEV?.rawValue else { return nil }
+        if let personal = CardLogic.amount(value), personal > 0, personal == basis { return "your value" }
+        return raw == basis ? "the raw quote" : nil
+    }
+
+    /// Older servers could price a lower grade when the requested grade had no quote.
+    /// Keep the guide ladder visible, without attributing that fallback to the owner or model.
+    private func supportedGain(higher: Bool) -> Double? {
+        guard !aiGradingPaused, let amount = CardLogic.amount(higher ? longGain : gradingGain),
+              amount.isFinite else { return nil }
+        if frontFile.isEmpty && backFile.isEmpty && gradeReview == nil { return amount }
+        guard rawQuoteAmount != nil else { return nil }
+        if let explicit = Int(ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)) ?? aiGradeNumber {
+            guard (1...10).contains(explicit) else { return nil }
+            let target = explicit + (higher ? 1 : 0)
+            guard target <= 10, Int(higher ? longGrade : judgedGrade) == target,
+                  let price = CardLogic.amount(gradeQuotes[target - 1]), price.isFinite, price > 0,
+                  CardLogic.amount(higher ? longPrice : judgedPrice) == price else { return nil }
+        }
+        return amount
+    }
+
+    var gradingGainAmount: Double? { supportedGain(higher: false) }
+    var longGainAmount: Double? { supportedGain(higher: true) }
+    var meetsGradingTarget: Bool { worthGrading && gradingGainAmount != nil }
+    var meetsHigherTarget: Bool { longShot && longGainAmount != nil }
 
     /// The AI grader has graded the card.
     var hasAIGrade: Bool { !aiGradingPaused && !aiGrade.isEmpty }

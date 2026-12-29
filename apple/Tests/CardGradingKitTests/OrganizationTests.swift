@@ -5,6 +5,119 @@ import Testing
 
 @Suite("Shared review, import history and storage")
 struct OrganizationTests {
+    @Test("A paused scan can show a verified upper bound only in the evidence review")
+    func partialScanEvidence() throws {
+        func cached(_ fields: [String: Any] = [:]) throws -> Card {
+            var review: [String: Any] = [
+                "ai_paused": true, "action": "rescan", "conflict": false, "dpi": 600,
+                "front_corners": 2, "back_corners": 2, "ceiling": 6, "evidence_limit": 6,
+                "warnings": ["Check both original pages."],
+            ]
+            review.merge(fields) { _, new in new }
+            let payload: [String: Any] = [
+                "card_id": "c", "front_file": "front.tif", "back_file": "back.tif",
+                "backing_sites": "front bottom-left|back top-right", "grade_review": review,
+                "scan_grade": "6", "ai_grade": "10", "grading_gain": "450.00", "worth_grading": true,
+            ]
+            let card = try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: payload))
+            return try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+        }
+        let partial = try cached()
+        #expect(partial.measuredBackingCount == 2 && partial.visibleEvidenceLimit == 6)
+        let perfect = try cached(["ceiling": 10, "evidence_limit": 10])
+        #expect(perfect.gradeReview?.evidenceLimit == nil && perfect.visibleEvidenceLimit == nil)
+        #expect(partial.gradeReview?.warnings == ["Check both original pages."])
+        #expect(partial.aiGradingPaused && !partial.hasAIGrade && !partial.canRequestAIGrade)
+        #expect(partial.review.grade == nil && partial.review.comparison == nil)
+        #expect(CardLogic.primaryGrade(of: partial) == nil && CardLogic.scanEstimateLabel(partial) == nil)
+        #expect(partial.gradingGainAmount == nil && !partial.meetsGradingTarget)
+        #expect(!LadderRow(grade: "7", ruledOut: true).aboveLimit(for: partial))
+        for value: Any in [NSNull(), "6", true, 0, -1, 6.5, 7, 11] as [Any] {
+            let card = try cached(["evidence_limit": value])
+            #expect(card.visibleEvidenceLimit == nil && card.aiGradingPaused)
+        }
+        let disputed: [[String: Any]] = [
+            ["action": "verify"], ["action": "measure"], ["action": "unknown"], ["conflict": true],
+            ["prediction": 6], ["front_corners": 5], ["back_corners": NSNull()], ["dpi": 0],
+            ["ceiling": 7], ["ai_paused": "true"], ["front_corners": 0, "back_corners": 0],
+        ]
+        for changes in disputed {
+            let card = try cached(changes)
+            #expect(card.visibleEvidenceLimit == nil)
+        }
+        for field in [\Card.protection, \Card.edgeReview, \Card.cornerTipReview, \Card.scanGrade] {
+            var card = partial
+            card[keyPath: field] = "other"
+            #expect(card.visibleEvidenceLimit == nil)
+        }
+        let legacy = #"{"card_id":"old","scan_grade":"9","ai_grade":"9","backing_sites":"none","grade_review":{"ai_paused":false}}"#
+        let old = try JSONDecoder().decode(Card.self, from: Data(legacy.utf8))
+        #expect(old.aiGradingPaused && old.visibleEvidenceLimit == nil && old.review.grade == nil)
+        let noBound = #"{"card_id":"old","grade_review":{"ai_paused":true,"ceiling":9,"conflict":false,"action":"rescan"}}"#
+        let held = try JSONDecoder().decode(Card.self, from: Data(noBound.utf8))
+        #expect(held.gradeReview?.evidenceLimit == nil && held.visibleEvidenceLimit == nil)
+        var card = partial
+        card.backingReview = "back top-right"
+        #expect(card.measuredBackingCount == nil && card.visibleEvidenceLimit == nil)
+        card = partial
+        card.backingSites = "front top-left|front top-right|front bottom-left"
+        #expect(card.measuredBackingCount == nil && card.visibleEvidenceLimit == nil)
+        card.backingSites = "none"
+        #expect(card.measuredBackingCount == 0)
+        for sites in ["", "missing", "alignment", "pair", "unverified", "front top-left|front top-left"] {
+            card.backingSites = sites
+            #expect(card.measuredBackingCount == nil && card.visibleEvidenceLimit == nil)
+        }
+        card = partial
+        card.measurementHold = "yes"
+        #expect(card.visibleEvidenceLimit == nil)
+        card = partial
+        card.backingConflicts = "front bottom-left"
+        #expect(card.visibleEvidenceLimit == nil)
+        card = partial
+        card.backFile = card.frontFile
+        #expect(card.visibleEvidenceLimit == nil)
+    }
+
+    @Test("Scanned cards require owner-first, exact quotes and a separate raw price")
+    func scanPriceSources() throws {
+        let json = #"""
+        {"card_id":"c","front_file":"a","back_file":"b","own_grade":"8","ai_grade":"7",
+         "price_ungraded":"10.00","price_psa7":"125.00","value":"30.00","worth":"30.00",
+         "judged_grade":"7","judged_price":"125.00","grading_gain":"90.00","worth_grading":true,
+         "review_summary":{"source":"ai","grade":7,"recommendation":"Consider grading","reason":"Stale",
+             "comparison":{"grade":7,"raw":1000,"price":12500,"gain":9000,"fee":2500,"above_limit":false}}}
+        """#
+        var card = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        #expect(card.review.source == .owner && card.review.grade == 8 && card.review.comparison == nil)
+        #expect(card.gradingGainAmount == nil && !card.meetsGradingTarget)
+        #expect(LadderRow(grade: "7", mark: "judged").source(for: card) == nil)
+        #expect(card.rawQuoteAmount == 10 && card.worthAmount == 30)
+        card.ownGrade = ""
+        #expect(card.gradingGainAmount == 90 && card.meetsGradingTarget)
+        card.aiGrade = "8"
+        #expect(card.gradingGainAmount == nil && card.review.comparison == nil && card.review.grade == 8)
+        card.ownGrade = "8"
+        card.aiGrade = "7"
+        card.pricePsa8 = "150.00"
+        card.judgedGrade = "8"
+        card.judgedPrice = "150.00"
+        card.gradingGain = "115.00"
+        #expect(card.gradingGainAmount == 115)
+        card.aiEV = AIGradeValue(rawValue: 30)
+        #expect(card.modelPriceBasis == "your value")
+        card.aiEV?.rawValue = 10
+        #expect(card.modelPriceBasis == "the raw quote")
+        card.aiEV?.rawValue = 40
+        #expect(card.modelPriceBasis == nil)
+        card.aiEV?.rawValue = 30
+        for invalid in ["", "0", "-1", "NaN", "inf"] {
+            card.priceUngraded = invalid
+            #expect(card.modelPriceBasis == nil && card.rawQuoteAmount == nil)
+            #expect(card.gradingGainAmount == nil && !card.meetsGradingTarget)
+        }
+    }
+
     private func library() throws -> AppState {
         let snapshot = """
         {"library":"Sports","home":{"source":{"key":"a","name":"Sports","host":"home","label":"Mac"},

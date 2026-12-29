@@ -155,13 +155,62 @@ public extension Card {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
                                      recommendation: "AI grading paused", reason: gradeReviewAdvice)
         }
-        if let reviewSummary { return reviewSummary }
+        // A cached AI comparison must not stand in for a newly saved personal grade.
         let model = Int(aiGrade), limit = Int(scanGrade)
+        if let summary = reviewSummary {
+            let selected = owner ?? model
+            if selected == nil || (summary.grade == selected && summary.source == (owner != nil ? .owner : .ai) &&
+                                    (summary.comparison?.grade == nil || summary.comparison?.grade == selected)) {
+                return summary
+            }
+        }
         return CardReviewSummary(
             source: owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none,
             grade: owner ?? model ?? limit, interval: nil, recommendation: "Review before grading",
             reason: "Check the scans and available prices before deciding."
         )
+    }
+
+    /// The server's supported sites can be fewer than the tips measured in the cropped images.
+    /// Unknown evidence must stay distinct from a confirmed count of zero.
+    var measuredBackingCount: Int? {
+        guard !isProtected, gradeReview?.action != "verify", let backingSites, !backingSites.isEmpty else { return nil }
+        let sites = backingSites == "none" ? [] : backingSites.components(separatedBy: "|")
+        let extra = backingReview ?? ""
+        let uncertain = extra.isEmpty || extra == "none" ? [] : extra.components(separatedBy: "|")
+        let all = sites + uncertain
+        guard Set(all).count == all.count, all.allSatisfy({ Self.cornerSites.contains($0) }) else { return nil }
+        if let review = gradeReview, let front = review.frontCorners, let back = review.backCorners {
+            let frontCount = sites.filter { $0.hasPrefix("front ") }.count
+            guard frontCount <= front, sites.count - frontCount <= back else { return nil }
+        }
+        return sites.count
+    }
+
+    private static let cornerSites = Set(["front", "back"].flatMap { side in
+        ["top-left", "top-right", "bottom-left", "bottom-right"].map { side + " " + $0 }
+    })
+
+    private var disputedEvidence: Bool {
+        [backingConflicts, centeringConflict, measurementHold].contains { ($0 ?? "") != "" }
+    }
+
+    internal var backingHeld: Bool {
+        disputedEvidence || ((backingSites?.isEmpty == false || backingReview?.isEmpty == false) && measuredBackingCount != 8)
+    }
+
+    /// Only the expanded evidence review may use this value. Keep all predictions and gains paused.
+    var visibleEvidenceLimit: Int? {
+        guard let review = gradeReview, review.aiPaused == true, review.prediction == nil,
+              let bound = review.evidenceLimit, bound == Int(scanGrade),
+              !automaticGradingPaused, edgeReview.isEmpty, cornerTipReview.isEmpty,
+              !disputedEvidence,
+              !frontFile.isEmpty, !backFile.isEmpty, frontFile != backFile,
+              let dpi = review.dpi, dpi.isFinite, dpi > 0,
+              let front = review.frontCorners, (0...4).contains(front),
+              let back = review.backCorners, (0...4).contains(back), front + back > 0,
+              let supported = measuredBackingCount, supported <= front + back else { return nil }
+        return bound
     }
 
     var gradeReviewAdvice: String {
@@ -196,11 +245,12 @@ public extension Card {
 public extension LadderRow {
     /// A lower-priced fallback is a quote for its own grade, never the grade shown on the card.
     func source(for card: Card) -> CardReviewSummary.Source? {
-        guard let number = Int(grade), number == card.review.grade else { return nil }
+        guard !card.aiGradingPaused, let number = Int(grade), number == card.review.grade else { return nil }
         return card.review.source
     }
 
     func aboveLimit(for card: Card) -> Bool {
+        guard !card.aiGradingPaused else { return false }
         guard let number = Int(grade), let limit = Int(card.scanGrade), limit > 0 else { return ruledOut }
         return ruledOut || number > limit
     }
