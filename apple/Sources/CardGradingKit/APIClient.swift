@@ -24,6 +24,16 @@ private struct ErrorEnvelope: Decodable {
     let error: String?
 }
 
+private struct RestoredScan: Decodable {
+    let name: String
+    enum CodingKeys: String, CodingKey { case restored }
+
+    init(from decoder: Decoder) throws {
+        guard try captureSucceeded(decoder) else { throw APIError.decodeError("Unconfirmed restore.") }
+        name = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .restored)
+    }
+}
+
 /// The scan endpoints can omit ok. A contradictory HTTP 200 must never authorize a
 /// pass or make an uncertain submission look successful.
 func captureSucceeded(_ decoder: Decoder) throws -> Bool {
@@ -376,7 +386,7 @@ public struct APIClient: Sendable {
     }
 
     public func fetchFailedScans() async throws -> [FailedScan] {
-        try await sendJSON(path: "/api/failed_scans")
+        try await execute(feederRead("/api/failed_scans", scannerKey: nil), delegate: FeederRedirectPolicy())
     }
 
     private func feederRead(_ path: String, scannerKey: String?) throws -> URLRequest {
@@ -1262,6 +1272,18 @@ public struct APIClient: Sendable {
         try await validate?()
         try Task.checkCancellation()
         return try await execute(request, delegate: FeederRedirectPolicy())
+    }
+
+    func restoreSetAsideScan(_ scan: SetAsideScan) async throws {
+        guard scan.canRestore, let id = scan.id, let revision = scan.revision else {
+            throw APIError.httpError(412, "Check the saved pages and receipt in Originals.")
+        }
+        try Task.checkCancellation()
+        let reply: RestoredScan = try await sendEncodable(path: "/api/failed_scans/restore",
+                                                         body: ["id": id, "revision": revision])
+        guard reply.name.utf8.elementsEqual(scan.name.utf8) else {
+            throw APIError.decodeError("The server did not confirm this load. Check Saved scans.")
+        }
     }
 
     public func deleteFailedScan(name: String, revision: String? = nil) async throws -> DeletedResponse {

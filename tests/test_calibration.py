@@ -420,6 +420,9 @@ def test_calibration_speeds_require_matching_check_and_separate_results(tmp_path
         calls.append(options["card_speed"])
         (folder / "sane.json").write_text(json.dumps({
             "backend": "epsonds-card-v1", "mode": "native", "overscan_requested": False, "speed": calls[-1],
+            **({"img_reader": "v2", "applied_speed": calls[-1], "applied_double_feed": "unreported",
+                "advertised_modes": ["native"], "verified_window_px": [625, 0, 1296, 1181]}
+               if calls[-1] != "default" else {}),
             "pages": [{"expected_lines": 1182, "received_lines": 1182}] * 2,
         }))
         return [page(folder / f"page_{n:04d}.tif", turn=len(calls) > 1, seed=50 + n) for n in (1, 2)]
@@ -436,7 +439,7 @@ def test_calibration_speeds_require_matching_check_and_separate_results(tmp_path
     profiles = {p["id"] for p in calibration.history(tmp_path)["profiles"]}
     assert "300-native-fast" in profiles and "300-native-slow" not in profiles
     first = calibration.scan_pass(tmp_path, "new", "300-native-fast", "A", DEVICE, operator_confirmed=True)
-    assert first["inspection_id"] == report["id"]
+    assert first["inspection_id"] == report["id"] and first["readback_required"]
     calibration.scan_pass(tmp_path, first["session"], "300-native", "B", DEVICE, operator_confirmed=True)
     assert not calibration.history(tmp_path)["comparison"]["pairs"]
     calibration.scan_pass(tmp_path, first["session"], "300-native-fast", "B", DEVICE, operator_confirmed=True)

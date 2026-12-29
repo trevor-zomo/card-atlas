@@ -571,6 +571,41 @@ public struct ScannersResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// A retained load is separate from the import queue. Damaged receipts have only a display name.
+public struct SetAsideScan: Codable, Sendable, Equatable {
+    public let name: String
+    public let id, revision: String?
+    public let pages: Int?
+    public let reviewRequired: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name, id, revision, pages
+        case reviewRequired = "review_required"
+    }
+
+    public init(from decoder: Decoder) throws {
+        // Keep malformed rows visible for review without losing the other retained loads.
+        let c = try? decoder.container(keyedBy: CodingKeys.self)
+        name = (try? c?.decode(String.self, forKey: .name)) ?? ""
+        id = try? c?.decode(String.self, forKey: .id)
+        revision = try? c?.decode(String.self, forKey: .revision)
+        pages = try? c?.decode(Int.self, forKey: .pages)
+        reviewRequired = c?.contains(.reviewRequired) == true
+            ? (try? c?.decode(Bool.self, forKey: .reviewRequired)) ?? true : false
+    }
+
+    public var canRestore: Bool {
+        func validHex(_ value: String?, length: Int) -> Bool {
+            guard let value, value.utf8.count == length else { return false }
+            return value.allSatisfy { $0.isASCII && $0.isHexDigit && !$0.isUppercase }
+        }
+        return !reviewRequired && (pages ?? 0) > 0 && validHex(id, length: 32) && validHex(revision, length: 64)
+            && !name.isEmpty && name == name.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !name.hasPrefix(".") && !name.contains("/") && !name.contains("\\")
+            && name.rangeOfCharacter(from: .controlCharacters) == nil
+    }
+}
+
 public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     public var id: String { name }
     public var name: String

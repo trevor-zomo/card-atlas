@@ -335,6 +335,7 @@ function currentPass(build) {
   const pass = build();
   return pass && listedScanner(pass.body.device) && {...pass, library, revision, root:state.library, source:addSource, discovery:scannerDiscovery,
     feederRevision, last:scanStamp(lanes.scan),
+    retained:state.set_aside_scans,
     saved:state.failed_scans?.map(s => [s.name,s.pages,s.incomplete,s.unassigned,s.missing,s.review_required,s.revision])};
 }
 

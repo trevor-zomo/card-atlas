@@ -33,6 +33,8 @@ Epson maps [DFL1, DFL2 and DFL3](https://github.com/mfeldheim/epsonscan2/blob/30
 
 With either option selected, even in Card native, the backend verifies the feeder, window, 24-bit color, both resolution axes, transfer format and JPEG quality in one active `RESA` before issuing `TRDT`. Missing fields, repeated flags, conflicting sensitivity settings or unexpected scanner edits stop the pass before feeding. There is no automatic fallback or retry. The capture options are stored with the pass and never written to the scanner's maintenance settings.
 
+An explicit speed also requires active readback, including in Card native. Rebuild the normal driver for `sane_epsonds_card_applied_v1` before selecting a speed or double-feed sensitivity. New readbacks report `applied_speed` and `applied_double_feed`. An absent flag is `unreported`. Only an explicit DFL0 records `off`. No speed field establishes the state of the physical Slow Mode lamp.
+
 ### Pilot capture checks
 
 The supervised 600 dpi pilot requires a rebuilt normal module with `sane_epsonds_card_pilot_v1`. Its centered window must be `[1251, 0, 2592, 2362]` in left, top, width, height order. The backend checks the calculated area before sending scan parameters and verifies the active area before starting a transfer. Older pilot receipts with this same window remain readable.

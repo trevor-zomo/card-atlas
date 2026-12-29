@@ -381,6 +381,28 @@ def test_existing_double_feed_blocks_capture_without_retry(loopback, tmp_path, w
         assert not any(c.startswith(b"PARA") for c in commands)
 
 
+@pytest.mark.parametrize("flag,expected", [(b"", "unreported"), (b"DFL0", "off")])
+def test_speed_alone_requires_active_readback_and_distinguishes_detection(loopback, tmp_path, flag, expected):
+    run, commands = loopback
+    run(tmp_path, "native", card_speed="slow", speed=b"#ADFSLOW",
+        readback=b"#ADFDPLXSLOW" + flag + COLOR_300 + WINDOW_300)
+    receipt = json.loads((tmp_path / "sane.json").read_text())
+    assert receipt["applied_speed"] == "slow" and receipt["applied_double_feed"] == expected
+    assert commands[commands.index(b"TRDTx0000000") - 1] == RESULT
+    assert receipt["verified_window_px"] == [625, 0, 1296, 1181]
+    assert card_driver.confirmed(receipt, "native", "slow", 300, 1, require_readback=False)
+    for key, value in (("applied_speed", "fast"), ("img_reader", "v1"), ("verified_window_px", None)):
+        assert not card_driver.confirmed(receipt | {key: value}, "native", "slow", 300, 1, require_readback=False)
+
+
+def test_coerced_native_speed_does_not_feed(loopback, tmp_path):
+    run, commands = loopback
+    with pytest.raises(capture.CaptureError, match="did not confirm"):
+        run(tmp_path, "native", card_speed="slow", speed=b"#ADFSLOW",
+            readback=b"#ADFDPLXFAST" + COLOR_300 + WINDOW_300)
+    assert not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
+
+
 def test_speed_is_sent_only_in_the_scan_request(loopback, tmp_path):
     run, commands = loopback
     run(tmp_path, "overscan", card_speed="fast", speed=b"#ADFFAST")
@@ -711,6 +733,39 @@ def test_archived_overscan_confirmation_cannot_replace_a_verified_pass():
     assert card_driver.confirmed(report, *args, require_readback=True)
     for pages in (None, [None, None], [{}, {}], [{"expected_lines": 1080}] * 2):
         assert not card_driver.confirmed(report | {"pages": pages}, *args, require_readback=True)
+
+
+@pytest.mark.parametrize("speed,level", [("slow", "default"), ("default", "low")])
+def test_old_reader_cannot_apply_unverified_feeder_settings(speed, level):
+    settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600}
+    lib = SimpleNamespace(sane_epsonds_card_read_v2=Mock(), sane_epsonds_card_prepare_v2=Mock())
+    with pytest.raises(RuntimeError, match="verify feeder controls.*No feed"):
+        card_driver.prepare(lib, None, "native", settings, speed, card_driver.Options(double_feed=level))
+    lib.sane_epsonds_card_prepare_v2.assert_not_called()
+
+
+@pytest.mark.parametrize("flags,expected", [((2, -1), "unreported"), ((2, 0), "off"), ((2, 128), "low")])
+def test_native_receipt_checks_applied_feed_fields(flags, expected):
+    def window(handle, values):
+        values[:] = card_driver.PILOT_WINDOW
+        return 1
+
+    def applied(handle, values):
+        values[:] = flags
+        return 0
+
+    lib = SimpleNamespace(sane_epsonds_card_window_v1=Mock(side_effect=window),
+                          sane_epsonds_card_applied_v1=Mock(side_effect=applied))
+    options = card_driver.Options(double_feed="low" if expected == "low" else "default")
+    report = {"backend": "epsonds-card-v1", "mode": "native", "speed": "slow", "img_reader": "v2",
+              "overscan_requested": False, "advertised_modes": ["native"], "settings": {"resolution": 600},
+              **options.fields(), "pages": [{"expected_lines": 1080, "received_lines": 1080}] * 2}
+    card_driver.record_window(lib, None, report, True)
+    assert report["applied_speed"] == "slow" and report["applied_double_feed"] == expected
+    args = ("native", "slow", 600, 1)
+    assert card_driver.confirmed(report, *args, require_readback=False, options=options)
+    for key, value in (("applied_speed", "fast"), ("applied_double_feed", "high"), ("verified_window_px", None)):
+        assert not card_driver.confirmed(report | {key: value}, *args, require_readback=False, options=options)
 
 
 def test_old_binary_cannot_silently_run_unverified_overscan():

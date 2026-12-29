@@ -20,6 +20,7 @@ from card_grading import (
     rescan_center,
     sane_client,
     scanner_evidence,
+    strict_jpeg,
 )
 from card_grading.app_settings import ApiError, Job
 
@@ -45,6 +46,7 @@ def isolate(monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: True)
     monkeypatch.setattr(sane_client, "_load_libsane", forbidden)
     monkeypatch.setattr(card_driver, "pilot_available", lambda: True)
+    monkeypatch.setattr(strict_jpeg, "decoder", lambda: forbidden)
     monkeypatch.setattr(app.CardApp, "_go_on", lambda self: None)
     monkeypatch.setattr(app.CardApp, "grader_state", forbidden)
     monkeypatch.setattr(app.CardApp, "reader_state", forbidden)
@@ -68,6 +70,17 @@ def pair(folder):
             card.paste((220, 210, 105), (88, y, 657, y + 2))
         card.save(folder / f"page_{i:04d}.tif", dpi=(300, 300))
     return folder
+
+
+def test_pilot_missing_strict_decoder_fails_before_discovery_or_confirmation(api, monkeypatch):
+    def unavailable():
+        raise strict_jpeg.Unavailable("Strict JPEG check unavailable.")
+
+    monkeypatch.setattr(strict_jpeg, "decoder", unavailable)
+    with pytest.raises(ApiError, match="Strict JPEG check unavailable.*No feed started"):
+        api.scan(OPTIONS | {"pilot_cards": 1}, pilot=True)
+    assert not (api.library / ".scan_requests").exists()
+    assert not (api.library / capture.FAILED_SCANS_DIR).exists()
 
 
 @pytest.mark.parametrize("abbreviation", ["--c", "--confirm", "--confirm-loos"])

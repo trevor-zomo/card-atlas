@@ -82,6 +82,7 @@ public struct AppState: Codable, Sendable, Equatable {
     public var job: JobStatus?
     public var scanner: Bool
     public var failedScans: [FailedScan]
+    public var setAsideScans: [SetAsideScan] = []
     public var defaults: ServerDefaults
 
     // What the server works out for the whole library. Each is `nil` (or 0) when the server
@@ -130,6 +131,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case reader, grader, jobs, queue, totals, submission
         case priceDb = "price_db"
         case failedScans = "failed_scans"
+        case setAsideScans = "set_aside_scans"
         case staleMeasurements = "stale_measurements", staleByBatch = "stale_by_batch"
         case rescanCenter = "rescan_center"
         case guidedRescans = "guided_rescans", rescanSession = "rescan_session", identityQueue = "identity_queue"
@@ -186,6 +188,7 @@ public struct AppState: Codable, Sendable, Equatable {
         job = try? c.decodeIfPresent(JobStatus.self, forKey: .job)
         scanner = (try? c.decode(Bool.self, forKey: .scanner)) ?? false
         failedScans = (try? c.decode([FailedScan].self, forKey: .failedScans)) ?? []
+        setAsideScans = (try? c.decode([SetAsideScan].self, forKey: .setAsideScans)) ?? []
         defaults = (try? c.decode(ServerDefaults.self, forKey: .defaults)) ?? .defaults
         reader = try? c.decodeIfPresent(ReaderStatus.self, forKey: .reader)
         grader = try? c.decodeIfPresent(GraderStatus.self, forKey: .grader)

@@ -33,6 +33,7 @@ from card_grading import (
     scanner_guard,
     sets,
     specimens,
+    strict_jpeg,
 )
 from card_grading.app_cards import (
     KEPT_APART_COLUMN,
@@ -576,6 +577,10 @@ class PipelineMixin:
             if not card_driver.pilot_available():
                 raise ApiError("Build the current FF-680W driver with verified duplex headers on the library "
                                "computer and check its exports with nm. No feed started.")
+            try:
+                strict_jpeg.decoder()
+            except strict_jpeg.Unavailable as exc:
+                raise ApiError(f"{exc} No feed started.", HTTPStatus.CONFLICT) from exc
         elif "pilot_cards" in options:
             raise ApiError("Use the dedicated FF-680W pilot action. No feed started.")
         batch = str(options.get("batch") or "").strip()
@@ -797,7 +802,8 @@ class PipelineMixin:
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
             summary = self._added(job, rows) if rows else capture.ALREADY_ADDED
-            capture.retire_saved_scan(self.library, folder)
+            receipt.check()
+            capture.retire_saved_scan(self.library, folder, selection=revision)
             return summary
         # Resolve the folder and reserve the lane under the same lock as discard. The worker
         # can then wait for a quality decision without holding the catalogue lock.
@@ -819,6 +825,16 @@ class PipelineMixin:
                     options.get("name") or "", options.get("revision", ""))
                 capture.set_aside_saved_scan(self.library, folder, meta, revision)
             return {"deleted": folder.name}
+
+    def restore_failed_scan(self, options: dict) -> dict:
+        with self.lock:
+            if self.running(SCAN_LANE):
+                raise ApiError("Wait for the current import to finish before restoring pages.", HTTPStatus.CONFLICT)
+            try:
+                name = capture.restore_saved_scan(self.library, options.get("id"), options.get("revision"))
+            except (OSError, capture.CaptureError, ValueError) as exc:
+                raise ApiError(f"Couldn’t restore the saved load. {exc}", HTTPStatus.CONFLICT) from exc
+            return {"restored": name}
 
     @staticmethod
     def _cropping(job: Job, done: int, total: int) -> None:

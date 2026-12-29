@@ -48,6 +48,61 @@ def paths(tmp_path):
     return tmp_path / "a/library", tmp_path / "b/library", disk, disk / "library"
 
 
+@pytest.mark.parametrize("has_catalogue", [False, True])
+def test_set_aside_restore_and_incremental_backup_do_not_duplicate_transfers(tmp_path, has_catalogue):
+    library, _, disk, target = paths(tmp_path)
+    folder = saved(library)
+    meta = capture._load_failed_meta(library, folder)
+    initial = {p.name: p.read_bytes() for p in folder.iterdir()}
+    if has_catalogue:
+        seed(library)
+    backup.back_up(library, disk)
+    revision = evidence.saved_revision(library, folder, meta)
+    capture.set_aside_saved_scan(library, folder, meta, revision)
+    retained, = capture.set_aside_scans(library)
+    assert retained["revision"] == revision
+    backup.back_up(library, disk)
+    assert capture.set_aside_scans(target) == [retained]
+    assert not (target / folder.relative_to(library)).exists()
+    assert capture.restore_saved_scan(library, retained["id"], revision) == folder.name
+    backup.back_up(library, disk)
+    assert capture.set_aside_scans(target) == []
+    for root in (target, library):
+        location = root / folder.relative_to(library)
+        assert {p.name: p.read_bytes() for p in location.iterdir()} == initial
+        assert capture._load_failed_meta(root, location) == meta
+    assert capture.read_catalogue(library / "cards.csv")[1] == capture.read_catalogue(target / "cards.csv")[1]
+
+
+@pytest.mark.parametrize("fault", ["receipt", "first", "truncated", "redirect"])
+def test_damaged_set_aside_load_cannot_replace_last_recoverable_copy(tmp_path, fault):
+    library, _, disk, target = paths(tmp_path)
+    folder = saved(library)
+    meta = capture._load_failed_meta(library, folder)
+    revision = evidence.saved_revision(library, folder, meta)
+    capture.set_aside_saved_scan(library, folder, meta, revision)
+    retained, = capture.set_aside_scans(library)
+    backup.back_up(library, disk)
+    entry = library / capture.SET_ASIDE / retained["id"]
+    page = entry / "pages/page_0001.tif"
+    if fault == "receipt":
+        (entry / "recovery.json").write_text("{}")
+    elif fault == "first":
+        page.write_bytes((entry / "pages/page_0002.tif").read_bytes())
+    elif fault == "truncated":
+        page.write_bytes(page.read_bytes()[:-30])
+    else:
+        page.unlink()
+        page.symlink_to("page_0002.tif")
+    with pytest.raises(capture.CaptureError):
+        capture.restore_saved_scan(library, retained["id"], revision)
+    with pytest.raises(backup.BackupError):
+        backup.back_up(library, disk)
+    assert capture.set_aside_scans(target) == [retained]
+    assert capture.restore_saved_scan(target, retained["id"], revision) == folder.name
+    assert evidence.saved_revision(target, target / folder.relative_to(library), meta) == revision
+
+
 @pytest.mark.parametrize("fault", ["request", "intent", "marker", "metadata", "page", "crash", "renamed"])
 @pytest.mark.parametrize("has_catalogue", [False, True])
 def test_damaged_saved_load_cannot_replace_a_recoverable_backup(tmp_path, fault, has_catalogue):

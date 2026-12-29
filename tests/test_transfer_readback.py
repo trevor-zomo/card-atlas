@@ -130,3 +130,23 @@ def test_pilot_needs_the_current_normal_exports_before_discovery(tmp_path, monke
         assert api.ping()["ff680w_pilot"]
     finally:
         api.close()
+
+
+def test_pilot_rejects_contradictory_capabilities_but_allows_unrecorded_legacy_fields():
+    driver = dict(backend="epsonds-card-v1", mode="overscan-end", speed="default", pilot_cards=1,
+                  overscan_requested=True, advertised_modes=["overscan-end"], img_reader="v2",
+                  verified_dpi=600, verified_color_bits=24, verified_window_px=list(card_driver.PILOT_WINDOW),
+                  settings={"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100,
+                            "resolution": 600, "adf-crp": 0, "adf-skew": 0},
+                  pages=[dict(transfer="JPEG", expected_lines=1600, received_lines=1600)] * 2,
+                  **card_driver.Options(detail=True).fields())
+
+    def readback(fields):
+        return evidence._private_readback(driver | fields, {}, {}, 600, 2, pilot=True)
+
+    assert readback({})
+    assert readback({"formats": ["RAW", "JPEG"], "jpeg_range": [1, 100], "overscan_advertised": True})
+    for change in ({"formats": ["RAW"]}, {"formats": "JPEG"}, {"jpeg_range": [1, 90]}, {"jpeg_range": None},
+                   {"jpeg_range": [True, 100]}, {"overscan_advertised": False}, {"extended_window": True}):
+        with pytest.raises(evidence.CaptureError, match="capabilities"):
+            readback(change)

@@ -454,6 +454,11 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         device = device.removeprefix("epsonds:")
         try:
             lib = _load_libsane(str(card_driver.PLUGIN))
+            # Recheck the module actually loaded by this process, including direct helper calls.
+            if any(hasattr(lib, name) for name in ("sane_epsonds_trial_move_v1", "sane_epsonds_trial_move_v2",
+                                                 "sane_epsonds_trial_control_v1")):
+                print("Use the normal FF-680W driver. No feed started.", file=sys.stderr)
+                return 1
         except (OSError, AttributeError) as error:
             print(f"Rebuild the private FF-680W driver. {error}", file=sys.stderr)
             return 1
@@ -508,6 +513,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             for option in ("adf-crp", "adf-skew"):
                 options = _set_option(lib, handle, options, option, False, required=False)
             settings = _calibration_settings(lib, handle, options)
+            # The pilot archive requires explicit zeroes. An unavailable GET cannot supply that evidence.
+            if args.pilot_cards and any(settings.get(key) != 0 for key in ("adf-crp", "adf-skew")):
+                raise RuntimeError("Could not verify that automatic crop and skew are off. No feed started.")
             if settings.get("adf-crp") or settings.get("adf-skew"):
                 raise RuntimeError("Disable automatic cropping and skew correction for calibration")
             if settings.get("resolution", args.resolution) != args.resolution:

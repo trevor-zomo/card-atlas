@@ -109,6 +109,13 @@ def _valid_window(window: object, dpi: int) -> bool:
             and window[0] >= 0 and window[1:] == [0, round(110 * dpi / 25.4) & ~7, round(100 * dpi / 25.4)])
 
 
+def _applied_matches(report: dict, speed: str, detection: str) -> bool:
+    """Compare active RESA with the per-pass request, preserving unknown device defaults."""
+    speeds = ("unreported", *SPEEDS) if speed == "default" else (speed,)
+    levels = ("unreported", "off") if detection == "default" else (detection,)
+    return report.get("applied_speed") in speeds and report.get("applied_double_feed") in levels
+
+
 def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, require_readback: bool,
               options: Options = DEFAULT_OPTIONS) -> bool:
     """Match the receipt against the requested pass, including both faces of every card."""
@@ -123,12 +130,17 @@ def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, requ
         return False
     # Older saved passes predate the reader marker. Never promote an explicitly
     # labelled legacy control to a newly verified pass.
-    native_control = mode == "native" and not options and not require_readback and not report.get("pilot_cards")
+    native_control = (mode == "native" and not options and speed == "default"
+                      and not require_readback and not report.get("pilot_cards"))
     readers = ("v1", "v2") if native_control else ("v2",)
     if "img_reader" in report and report["img_reader"] not in readers:
         return False
+    explicit = speed != "default" or options.double_feed != "default"
+    if ("applied_speed" in report or "applied_double_feed" in report or explicit and "img_reader" in report):
+        if not _applied_matches(report, speed, options.double_feed):
+            return False
     # Archived OVSN passes only recorded the request. They remain measurable.
-    if require_readback or mode in EXTRA_MODES or options:
+    if require_readback or mode in EXTRA_MODES or options or ("img_reader" in report and speed != "default"):
         advertised = report.get("advertised_modes")
         if not (isinstance(advertised, list) and mode in advertised
                 and _valid_window(report.get("verified_window_px"), dpi)):
@@ -266,7 +278,10 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", opti
     if mode not in MODES or any(settings.get(k) != v for k, v in (
             ("tl-x", 0), ("tl-y", 0), ("br-x", 110), ("br-y", 100))):
         raise RuntimeError("The FF-680W did not confirm the card scan area. No feed started.")
-    native_control = mode == "native" and not options
+    # Older modules can request a speed but omit the active readback in Card native.
+    if (speed != "default" or options.double_feed != "default") and not hasattr(lib, "sane_epsonds_card_applied_v1"):
+        raise RuntimeError("Rebuild the FF-680W card driver to verify feeder controls. No feed started.")
+    native_control = mode == "native" and not options and speed == "default"
     reader, version = _image_reader(lib, native_control=native_control)
     configure = getattr(lib, "sane_epsonds_card_prepare_v2", None)
     if configure is None or not hasattr(lib, "sane_epsonds_card_window_v1"):
@@ -344,12 +359,26 @@ def record_window(lib, handle, report: dict, started: bool) -> None:
                                "and quality. No feed started.")
         raise RuntimeError("sane_start: The Epson did not confirm the feeder mode and scan area. "
                            "No feed started. Check the scanner or choose Card native.")
-    if started and (report["overscan_requested"] or report.get("capture_options")):
+    if started and (report["overscan_requested"] or report.get("capture_options")
+                    or report.get("speed", "default") != "default"):
         if result != 1:
             raise RuntimeError("The FF-680W did not return a verified scan area")
         if report.get("pilot_cards") and tuple(area) != PILOT_WINDOW:
             raise RuntimeError("Unexpected FF-680W pilot window. Stop and reconcile the load.")
         report["verified_window_px"] = list(area)
+        applied = getattr(lib, "sane_epsonds_card_applied_v1", None)
+        if applied is not None:
+            applied.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+            applied.restype = ctypes.c_int
+            values = (ctypes.c_int * 2)()
+            if applied(handle, values):
+                raise RuntimeError("No active feeder readback. Stop and reconcile the load.")
+            speeds = {0: "unreported", 1: "fast", 2: "slow"}
+            detection = {bit: name for name, bit in DOUBLE_FEED.items() if bit}
+            report["applied_speed"] = speeds.get(values[0])
+            report["applied_double_feed"] = {-1: "unreported", 0: "off", **detection}.get(values[1])
+            if not _applied_matches(report, report["speed"], Options.from_request(report).double_feed):
+                raise RuntimeError("Conflicting active feeder settings. Stop and reconcile the load.")
         if report.get("capture_options"):
             report.update(verified_dpi=report["settings"]["resolution"], verified_color_bits=24)
 
@@ -554,6 +583,7 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
     from card_grading.scanner_evidence import atomic_json, digest
 
     legacy_control = (report.get("img_reader") == "v1" and report.get("mode") == "native"
+                      and report.get("speed", "default") == "default"
                       and not report.get("capture_options") and not report.get("pilot_cards"))
     reader, version = _image_reader(lib, native_control=legacy_control)
     buffers = [bytearray(), bytearray()]

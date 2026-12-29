@@ -229,7 +229,7 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 	if (!p.accepted)
 		return SANE_STATUS_INVAL;
 	s->card_check = 0;
-	if (!s->card_flags && !s->card_detail && !s->card_dfd)
+	if (!s->card_flags && !s->card_detail && !s->card_dfd && !s->card_speed)
 		return SANE_STATUS_GOOD;
 
 	/* The unit answers a filtered request with just #ADF and #ACQ.
@@ -243,6 +243,10 @@ card_set_parameters(epsonds_scanner *s, char *parameters, int len)
 		return status;
 	if (p.seen != p.required || !card_matching_adf(&p))
 		return SANE_STATUS_INVAL;
+	/* No DFL field and an explicit DFL0 carry different evidence. An
+	 * omitted speed flag says nothing about the physical Slow Mode lamp. */
+	s->card_applied_dfd = p.detection ? p.adf & (CARD_DFL1 | CARD_DFL2 | CARD_DFL3) : -1;
+	s->card_applied_speed = (p.adf & CARD_FAST) ? 1 : (p.adf & CARD_SLOW) ? 2 : 0;
 	s->card_check = 1;
 	return SANE_STATUS_GOOD;
 }

@@ -32,9 +32,12 @@ from card_grading.capture import (
     FAILED_META_FILE,
     FAILED_SCANS_DIR,
     LOCK_FILE,
+    SET_ASIDE,
+    _retained_receipt,
     catalogue_lock,
     is_saved_scan,
     recover_import,
+    retained_folders,
 )
 
 # what is not worth a place in the backup: it is made again from the rest
@@ -61,15 +64,17 @@ def _saved_loads(library: Path, *, destination: bool = False) -> dict[Path, set[
     root = library / FAILED_SCANS_DIR
     if root.is_symlink():
         raise BackupError(f"Cannot back up linked saved scans in {library}")
-    if not root.exists():
-        return {}
     loads = {}
-    for item in root.iterdir():
+    try:
+        retained = retained_folders(library)
+    except (OSError, scanner_evidence.CaptureError) as error:
+        raise BackupError(f"Check the retained pages in Originals. {error}") from error
+    for item in [*root.glob("*"), *retained]:
         if item.name.startswith("."):
             continue   # an interrupted removal
         if item.is_symlink():
             raise BackupError(f"Cannot back up a linked saved scan: {item}")
-        if item.is_dir() and not is_saved_scan(item):
+        if item.is_dir() and not is_saved_scan(item / "pages" if item in retained else item):
             if destination:
                 raise BackupError(f"A scan is running in {library}. Close the destination library first")
             continue
@@ -94,7 +99,7 @@ def _recovery_files(library: Path, loads: dict[Path, set[Path]], stage: Path) ->
         except scanner_evidence.CaptureError as error:
             raise BackupError(str(error)) from error
         # A retry may already have renamed its folder while waiting on the catalogue lock.
-        names = {load.name for load in loads}
+        names = {load.name for load in loads if load.parent == Path(FAILED_SCANS_DIR)}
         saved = {name: value for name, value in settings.items() if name in names}
         if not saved:
             del sources[FAILED_META_FILE]
@@ -122,7 +127,7 @@ def _recovery_snapshot(library: Path, target: Path, stage: Path, history: Path):
         if files == previous.get(load) and all(_same(library / name, target / name) for name in files):
             continue
         changed.add(load)
-        (stage / load).parent.mkdir(exist_ok=True)
+        (stage / load).parent.mkdir(parents=True, exist_ok=True)
         if (library / load).is_dir():
             shutil.copytree(library / load, stage / load, symlinks=True)
         else:
@@ -275,6 +280,9 @@ def _saved_receipts(library: Path, *, destination: bool) -> dict[Path, Path]:
     known, unknown = {}, {}
     for load in _saved_loads(library, destination=destination):
         folder = library / load
+        if load.parent == SET_ASIDE:
+            _retained_receipt(library, folder)
+            folder = folder / "pages"
         if not folder.is_dir():
             continue
         try:
@@ -415,7 +423,8 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         if not has_catalogue:
             # A jam on the first pass can leave the only copy of the pages in the
             # recovery queue. Never manufacture a catalogue in the source library.
-            if not any((library / load).is_dir() and any(scanner_evidence.page_inventory(library / load))
+            if not any(load.parent == SET_ASIDE or
+                       (library / load).is_dir() and any(scanner_evidence.page_inventory(library / load))
                        for load in _saved_loads(library)):
                 raise BackupError(f"{library} has no catalogue or saved pages: there is nothing to back up")
         elif not csv.exists():
@@ -428,6 +437,8 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         for source in sources:
             relative = source.relative_to(library)
             if (not source.is_file() or relative.parts[0] in (*SKIPPED_FOLDERS, FAILED_SCANS_DIR, *RECOVERY_FILES)
+                    or (relative.is_relative_to(SET_ASIDE) and len(relative.parts) > 3
+                        and len(relative.parts[2]) == 32)
                     or any(part.startswith((".transfer-", ".receipt-")) for part in relative.parts)
                     or source.name.endswith((".tmp", ".swap", *catalogue_store.DB_TRANSIENT_SUFFIXES))
                     or source.name == LOCK_FILE

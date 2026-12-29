@@ -199,6 +199,7 @@ struct ScanView: View {
             VStack(alignment: .leading, spacing: 16) {
                 if store.needsFeederCheck { FeederCheckPanel() }
                 if !store.state.failedScans.isEmpty { failedScansCard }
+                if !store.state.setAsideScans.isEmpty { retainedScansCard }
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
                 let recent = store.lastLoadCards
@@ -1015,6 +1016,43 @@ struct ScanView: View {
                 Text("Move \(selection.scan.name) · \(selection.scan.pageSummary) out of Saved scans. All files will be kept together in Originals.")
             } else {
                 Text("This permanently deletes \(selection.scan.name) · \(selection.scan.pageSummary). Back up the originals first.")
+            }
+        }
+    }
+
+    private var retainedScansCard: some View {
+        let scans = store.state.setAsideScans
+        let source = store.collectionSource
+        return SectionCard {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("These pages are in Originals. Restore returns them to Saved scans for review. It never starts an import or the feeder.")
+                        .font(.note).foregroundStyle(AppColors.muted)
+                    ForEach(Array(scans.enumerated()), id: \.offset) { _, item in
+                        Divider()
+                        Text(item.name.isEmpty ? "Set-aside load" : item.name).font(.item.weight(.semibold))
+                        if item.canRestore, let pages = item.pages {
+                            Text("\(pages) \(pages == 1 ? "page" : "pages")").font(.note).foregroundStyle(AppColors.muted)
+                            if store.state.failedScans.contains(where: { $0.name == item.name }) {
+                                Text("This name is already in Saved scans. Check both copies.").font(.note).foregroundStyle(AppColors.warn)
+                            } else {
+                                Button(store.restoringScanID == item.id ? "Restoring…" : "Restore") {
+                                    Task { await store.restoreSetAsideScan(item, source: source) }
+                                }
+                                .buttonStyle(.tonal)
+                                .controlSize(.small)
+                                .disabled(!store.canRestoreSetAsideScan(item))
+                                .accessibilityLabel("Restore \(item.name) to Saved scans")
+                            }
+                        } else {
+                            Text("Check the retained pages and receipt in Originals.").font(.note).foregroundStyle(AppColors.warn)
+                        }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            } label: {
+                Label("Set aside · \(scans.count) \(scans.count == 1 ? "load" : "loads")", systemImage: "archivebox")
+                    .font(.heading).foregroundStyle(AppColors.ink)
             }
         }
     }

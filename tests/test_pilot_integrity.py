@@ -135,3 +135,43 @@ def test_archived_pilot_requires_exact_origin_and_strict_data_even_if_hashes_agr
         archive("lost")
     assert (folder / "page_0001.jpg").read_bytes() == damaged
     assert not list((tmp_path / "lost").rglob("manifest.json"))
+
+
+@pytest.mark.parametrize("fault", ["adf-crp", "adf-skew", "trial_move_v1", "trial_move_v2", "trial_control_v1"])
+def test_pilot_requires_explicit_crop_readings_and_normal_loaded_driver(
+        tmp_path, monkeypatch, capsys, sane_profile, fault):
+    def open_stub(device, handle):
+        handle._obj.value = 1
+        return 0
+
+    def formats(handle, limits):
+        limits[0], limits[1] = 1, 100
+        return card_driver.FORMATS["JPEG"]
+
+    settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600, "adf-crp": 0, "adf-skew": 0}
+    lib = SimpleNamespace(sane_init=Mock(return_value=0), sane_open=open_stub, sane_close=Mock(), sane_exit=Mock(),
+                          sane_start=Mock(side_effect=AssertionError("No feed without a verifiable pilot profile")),
+                          sane_epsonds_card_prepare_v2=Mock(return_value=7), sane_epsonds_card_window_v1=Mock(),
+                          sane_epsonds_card_formats_v1=Mock(side_effect=formats),
+                          sane_epsonds_card_options_v1=Mock(return_value=0), sane_epsonds_card_read_v2=Mock(),
+                          sane_epsonds_card_pilot_v1=Mock(return_value=0))
+    if fault.startswith("trial"):
+        setattr(lib, "sane_epsonds_" + fault, Mock(side_effect=AssertionError("No adjustment calls")))
+    else:
+        del settings[fault]
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
+    monkeypatch.setattr(sane_client, "_calibration_settings", lambda *args: settings)
+    monkeypatch.setattr(strict_jpeg, "decoder", Mock())
+    args = ["scan", "--confirm-loose", "--device", "epsonds:libusb:stub", "--output-dir", str(tmp_path),
+            "--width-mm", "110", "--height-mm", "100", "--calibration", "--resolution", "600",
+            "--card-driver", "overscan-end", "--card-detail", "--pilot-cards", "1"]
+    assert sane_client.main(args) == 1
+    assert "No feed started" in capsys.readouterr().err
+    lib.sane_start.assert_not_called()
+    lib.sane_epsonds_card_pilot_v1.assert_not_called()
+    if fault.startswith("trial"):
+        lib.sane_init.assert_not_called()
+    else:
+        lib.sane_close.assert_called_once()
+        lib.sane_exit.assert_called_once()
+    assert not list(tmp_path.iterdir())

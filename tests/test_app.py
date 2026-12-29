@@ -1305,6 +1305,19 @@ def test_saved_scan_decisions_track_bytes_and_set_aside_keeps_an_original(server
     assert (aside / "pages" / first.name).read_bytes() == original
     assert json.loads((aside / "recovery.json").read_text()) == {
         "version": 1, "settings": {"dpi": 300}, "name": folder.name, "revision": current["revision"]}
+    retained, = call(server + "/api/state")[1]["set_aside_scans"]
+    assert retained == {"name": folder.name, "pages": 1, "revision": current["revision"], "id": aside.name}
+    restore = server + "/api/failed_scans/restore"
+    assert call(restore, retained | {"revision": initial["revision"]})[0] == 409
+    assert call(restore, retained | {"id": "../images"})[0] == 409
+    folder.mkdir()
+    assert call(restore, retained)[0] == 409
+    folder.rmdir()
+    assert call(restore, retained) == (200, {"restored": folder.name})
+    assert call(restore, retained)[0] == 409
+    assert call(server + "/api/failed_scans")[1] == [current]
+    assert call(server + "/api/state")[1]["set_aside_scans"] == []
+    assert first.read_bytes() == original
 
 
 def test_saved_retry_detects_replaced_page_after_reservation(server, library, monkeypatch):

@@ -90,6 +90,8 @@ const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.libr
   item.batch, item.dpi, item.protected === true, item.revision]);
 const savedLoadAvailable = key => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
   state.failed_scans?.some(scan => savedLoadKey(scan) === key && !interruptedTransfer(scan));
+const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
+  headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
 async function retrySavedScan(item, key) {
   const available = () => savedLoadAvailable(key);
   if (submitting || !available()) return;
@@ -105,8 +107,7 @@ async function retrySavedScan(item, key) {
     if (!available() || batch !== (item.batch || $("batch").value) ||
         throughPlastic !== (item.protected === true || protectedRetries.has(key)))
       throw new Error("The saved load changed. Check its pages and protection setting.");
-    trackJob(await requestJSON("/api/failed_scans/retry", {method:"POST", redirect:"error",
-      headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)}));
+    trackJob(await savedLoadAction("retry", body));
   } catch (error) {
     toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : error.message);
   } finally {
@@ -115,6 +116,35 @@ async function retrySavedScan(item, key) {
   }
 }
 function renderFailedScans() {
+  const retained = state.set_aside_scans || [];
+  $("retainedscans").hidden = !retained.length;
+  $("retainedlist").replaceChildren(...retained.map(item => {
+    const ready = (item.review_required === undefined || item.review_required === false) &&
+      /^[a-f0-9]{32}$/.test(item.id) && /^[a-f0-9]{64}$/.test(item.revision) &&
+      Number.isInteger(item.pages) && item.pages > 0;
+    const originalSource = state.home?.source?.key;
+    const restore = async event => {
+      if (!ready || submitting || busy("scan") || disconnected() || feedPosting || feedReview ||
+          originalSource !== state.home?.source?.key || event.currentTarget.disabled ||
+          !state.set_aside_scans?.some(s => s.id === item.id && s.revision === item.revision &&
+            s.name === item.name && s.pages === item.pages && !s.review_required)) return;
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const restored = await savedLoadAction("restore", {id:item.id, revision:item.revision});
+        if (restored?.restored !== item.name) throw new Error("Check Saved scans before trying again.");
+        await refresh();
+        toast("Load returned to Saved scans");
+      } catch (error) {
+        toast(error instanceof TypeError ? "Couldn’t confirm the restore. Check Saved scans." : error.message);
+        if (!(error instanceof TypeError)) button.disabled = false;
+      }
+    };
+    return h("div", {className:"failrow"},
+      h("div", {className:"grow"}, h("b", {}, item.name),
+        h("small", {}, ready ? savedScanCounts(item) : "Check the retained pages and receipt in originals.")),
+      ready && h("button", {className:"small", onclick:restore}, "Restore"));
+  }));
   const items = state.failed_scans || [];
   const keys = new Set(items.map(savedLoadKey));
   for (const key of protectedRetries) if (!keys.has(key)) protectedRetries.delete(key);
@@ -149,7 +179,7 @@ function renderFailedScans() {
           return;
         }
         btn.dataset.confirm = "";
-        return api("/api/failed_scans/delete", { name:item.name, revision:item.revision }).then(result => {
+        return savedLoadAction("delete", {name:item.name, revision:item.revision}).then(result => {
           if (result?.deleted !== item.name) throw new Error("Check the saved pages. The selected load wasn’t confirmed.");
           toast(item.revision ? "Saved pages moved to originals" : "Saved scan discarded");
           return refresh();

@@ -16,6 +16,7 @@ private struct FeederPass: Equatable {
     let lastScan: JobStatus?
     let feederRevision: String?
     let savedScans: [FailedScan]
+    let setAsideScans: [SetAsideScan]
     let batch: String
     let device: String
     let resolution: Int
@@ -99,7 +100,7 @@ extension AppStore {
     /// Cards are coming in (the feeder, a folder of scans, an upload): nothing else can come in
     /// until that is done. The cards of the last stack being read does not count.
     public var isScanLaneBusy: Bool {
-        hasLanes ? jobs.scan?.isRunning == true : isAnyJobRunning
+        restoringScanID != nil || (hasLanes ? jobs.scan?.isRunning == true : isAnyJobRunning)
     }
 
     public var changingServerWouldInterruptCapture: Bool {
@@ -433,7 +434,7 @@ extension AppStore {
     /// Recovery is read-only. A refresh or a successful reconnect must never replay the pass
     /// or silently acknowledge the results on the operator's behalf.
     public func checkFeederStatus() async {
-        guard needsFeederCheck, !isCheckingFeeder, connectionStatus.isOnline, let client else { return }
+        guard needsFeederCheck, !isCheckingFeeder, restoringScanID == nil, connectionStatus.isOnline, let client else { return }
         let before = jobs
         isCheckingFeeder = true
         feederCheckComplete = false
@@ -535,7 +536,7 @@ extension AppStore {
         return FeederPass(purpose: purpose, profile: feederProfile, connection: client.instanceID, generation: feederGeneration,
                           destination: destination, scannerKey: scannerKey, scannerReceipts: scannerReceipts,
                           lastScan: jobs.scan, feederRevision: jobs.feederRevision ?? state.jobs?.feederRevision,
-                          savedScans: state.failedScans,
+                          savedScans: state.failedScans, setAsideScans: state.setAsideScans,
                           batch: batch, device: device,
                           resolution: pilot || directed ? Self.closerLookResolution : scanResolution,
                           fullArea: !pilot && scanFullArea, flip: scanFlip,
@@ -688,7 +689,7 @@ extension AppStore {
     @discardableResult
     public func startImportFolder(_ path: String, draft: CaptureDraft, singleSided: Bool,
                                   review: PhotoReviewer? = nil) async throws -> Bool {
-        guard !isPreparingFolder, !isSubmittingFeeder else { return false }
+        guard !isPreparingFolder, !isSubmittingFeeder, restoringScanID == nil else { return false }
         try validateFolder(draft, singleSided: singleSided)
         let batch = draft.batch.trimmingCharacters(in: .whitespacesAndNewlines)
         let folder = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -776,6 +777,47 @@ extension AppStore {
         } catch {
             showError(error, from: client)
         }
+    }
+
+    public func canRestoreSetAsideScan(_ item: SetAsideScan) -> Bool {
+        item.canRestore && canTakeCardsIn && !isCheckingFeeder && !isLoadingScanners && !isUploadingCaptures
+            && !pollDisconnected && !state.failedScans.contains { $0.name == item.name }
+            && state.setAsideScans.filter { $0.id == item.id } == [item]
+    }
+
+    /// Restore only returns original files to Saved scans. Import and protection remain separate decisions.
+    public func restoreSetAsideScan(_ item: SetAsideScan, source: String) async {
+        guard source == collectionSource else { return }
+        guard canRestoreSetAsideScan(item), let client else {
+            showToast("Check the current set-aside load and wait for any active import to finish.")
+            return
+        }
+        let before = state.failedScans
+        restoringScanID = item.id
+        defer { if isCurrent(client) { restoringScanID = nil } }
+        do {
+            try await client.restoreSetAsideScan(item)
+        } catch {
+            guard isCurrent(client), source == collectionSource else { return }
+            if case APIError.httpError(409, let reason) = error, !reason.isEmpty {
+                showToast(reason)
+            } else {
+                showToast("Couldn’t confirm the restore. Check Saved scans and the retained files in Originals.")
+            }
+            return
+        }
+        guard isCurrent(client), source == collectionSource, state.setAsideScans.contains(item) else { return }
+        // The retained record does not include the original box or settings. Read them from the queue.
+        let queue = try? await client.fetchFailedScans()
+        guard isCurrent(client), source == collectionSource, state.setAsideScans.contains(item) else { return }
+        guard let queue, queue.allSatisfy(\.validInventory), before == state.failedScans,
+              queue.contains(where: { $0.name == item.name && $0.revision == item.revision && $0.pages == item.pages }) else {
+            recordRestoredScan(item, queue: nil)
+            showToast("The server restored the files. Refresh Saved scans to check the pages.")
+            return
+        }
+        recordRestoredScan(item, queue: queue)
+        showToast("Load returned to Saved scans")
     }
 
     // MARK: - Duplicates & Settings

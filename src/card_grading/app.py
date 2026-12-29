@@ -471,6 +471,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "job": self.job.as_dict() if self.job else None,
             "scanner": capture.scanner_installed(),
             "failed_scans": list_failed_scans(self.library),
+            "set_aside_scans": capture.set_aside_scans(self.library),
             # whether this computer can show a notification of cards to set aside (see ``notify``)
             "can_notify": sys.platform == "darwin" and shutil.which("osascript") is not None,
             # what the app was started with: the reader's address and model are the library's settings now

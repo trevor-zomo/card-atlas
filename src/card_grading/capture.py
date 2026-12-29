@@ -1499,6 +1499,9 @@ def _load_id_of(folder: Path) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, folder.name).hex
 
 
+SET_ASIDE = Path(ORIGINALS_DIR) / "set-aside"
+
+
 def set_aside_saved_scan(library: Path, folder: Path, meta: dict, revision: str) -> None:
     """Remove an operator-selected load from the queue without deleting its only copy."""
     with catalogue_lock(library):
@@ -1507,8 +1510,8 @@ def set_aside_saved_scan(library: Path, folder: Path, meta: dict, revision: str)
                 or not scanner_evidence.same_settings(meta, _load_failed_meta(library, folder))
                 or scanner_evidence.saved_revision(library, folder, meta) != revision):
             raise CaptureError("The saved scan changed. Check the pages before setting them aside.")
-        root = library / ORIGINALS_DIR / "set-aside"
-        if root.resolve() != library.resolve() / ORIGINALS_DIR / root.name:
+        root = library / SET_ASIDE
+        if root.resolve() != library.resolve() / SET_ASIDE:
             raise CaptureError("Keep the set-aside pages in this library.")
         target = root / uuid.uuid4().hex
         target.mkdir(parents=True)
@@ -1520,14 +1523,131 @@ def set_aside_saved_scan(library: Path, folder: Path, meta: dict, revision: str)
         _save_failed_meta(library, folder.name, None)
 
 
-def discard_saved_scan(library: Path, folder: Path) -> None:
+def retained_folders(library: Path) -> list[Path]:
+    """Whole transfers in Originals. Ordinary card images may also use a batch called set-aside."""
+    root = library / SET_ASIDE
+    if root.resolve() != library.resolve() / SET_ASIDE:
+        raise CaptureError("Keep the set-aside pages in this library.")
+    entries = []
+    for entry in root.glob("*"):
+        if not re.fullmatch("[a-f0-9]{32}", entry.name):
+            continue
+        if entry.is_symlink() or (entry / "pages").is_symlink():
+            raise CaptureError("Check the original set-aside folder. Linked pages cannot be restored.")
+        if (entry / "pages").is_dir():
+            entries.append(entry)
+    return entries
+
+
+def _retained_receipt(library: Path, entry: Path) -> dict:
+    """Check every retained file against the decision, including the original folder name and settings."""
+    info = scanner_evidence.read_object(entry / "recovery.json")
+    name, meta = info.get("name"), info.get("settings")
+    if (not isinstance(name, str) or not name or name != name.strip() or name.startswith(".")
+            or Path(name).name != name or "\\" in name or not isinstance(meta, dict)
+            or type(info.get("version")) is not int or info["version"] != 1
+            or set(info) != {"version", "name", "revision", "settings"}):
+        raise CaptureError("Check the set-aside load receipt in Originals.")
+    source = entry / "pages"
+    if "load_id" not in meta:
+        _legacy_scan_settings(meta)
+    if (not is_saved_scan(source) or ("load_id" in meta) != (source / scanner_evidence.ACQUISITION).is_file()
+            or scanner_evidence.saved_revision(library, source, meta, original_name=name) != info["revision"]):
+        raise CaptureError("The retained pages or receipt changed. Keep the files in Originals for review.")
+    return info
+
+
+def set_aside_scans(library: Path) -> list[dict]:
+    """List recoverable items separately. They do not represent any new pass or catalogue row."""
+    try:
+        entries = retained_folders(library)
+    except (CaptureError, OSError, ValueError):
+        return [{"name": "Set-aside folder", "review_required": True}]
+    result = []
+    for entry in entries:
+        try:
+            info = _retained_receipt(library, entry)
+            result.append({"name": info["name"], "id": entry.name, "revision": info["revision"],
+                           "pages": scanner_evidence.page_count(entry / "pages")})
+        except (CaptureError, OSError, ValueError):
+            result.append({"name": entry.name, "review_required": True})
+    return sorted(result, key=lambda row: (row["name"], row.get("id", "")), reverse=True)
+
+
+def restore_saved_scan(library: Path, key: str, revision: str) -> str:
+    """Return a verified set-aside load to the file queue. Never import it or touch the scanner."""
+    with catalogue_lock(library):
+        entry = next((p for p in retained_folders(library) if p.name == key), None)
+        if entry is None:
+            raise CaptureError("The set-aside load is no longer available. Refresh the saved pages.")
+        info = _retained_receipt(library, entry)
+        if info["revision"] != revision:
+            raise CaptureError("The set-aside load changed. Refresh the saved pages.")
+        target = library / FAILED_SCANS_DIR / info["name"]
+        if target.parent.is_symlink() or target.is_symlink() or target.exists():
+            raise CaptureError("A saved load already uses that name. Check both copies before continuing.")
+        path = library / FAILED_META_FILE
+        stored = scanner_evidence.read_object(path) if path.exists() or path.is_symlink() else {}
+        if target.name in stored and not scanner_evidence.same_settings(stored[target.name], info["settings"]):
+            raise CaptureError("The recorded settings have changed. Keep both copies for review.")
+        target.parent.mkdir(exist_ok=True)
+        # Write any legacy settings first. A crash on either side of the rename leaves
+        # one complete directory. A leftover receipt by itself never requeues pages.
+        if info["settings"]:
+            _save_failed_meta(library, target.name, info["settings"])
+        (entry / "pages").rename(target)
+        return target.name
+
+
+def _spool_snapshot(folder: Path) -> tuple[tuple, dict]:
+    """Only these regular files in this directory may be retired once verified."""
+    if folder.is_symlink():
+        raise CaptureError("Cannot retire a linked saved scan.")
+    info = folder.lstat()
+    files = {p.name: scanner_evidence.file_stamp(p) for p in folder.iterdir()}
+    if not all(files.values()):
+        raise CaptureError("Unexpected files in the saved scan. Keep all pages for review.")
+    return (info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", 0)), files
+
+
+def discard_saved_scan(library: Path, folder: Path, expected: tuple | None = None) -> None:
     """Remove the pages of a scan in ``failed_scans``, and what was noted of it."""
     # out of sight first: what is left of a folder that is half removed would pass for a scan with other pages
     if folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR:
         raise CaptureError("Cannot discard files outside this library's saved scans.")
+    current = _spool_snapshot(folder)
+    if expected is not None and current != expected:
+        raise CaptureError("The saved scan changed during retirement. Keep the new files for review.")
     removed = folder.with_name(f".{folder.name}-{uuid.uuid4().hex}")
     folder.rename(removed)
-    shutil.rmtree(removed, ignore_errors=True)
+    try:
+        if _spool_snapshot(removed) != current:
+            raise CaptureError("The saved scan was replaced during retirement. Keep both copies.")
+    except (CaptureError, OSError):
+        # A different folder may have arrived even between the final check and rename.
+        if not folder.exists() and not folder.is_symlink():
+            removed.rename(folder)
+        else:
+            removed.rename(folder.with_name(f"review-{uuid.uuid4().hex}"))
+        raise
+    # Never recursively remove new files that arrived after the verified inventory.
+    try:
+        for name, stamp in current[1].items():
+            page = removed / name
+            if scanner_evidence.file_stamp(page) != stamp:
+                raise CaptureError(f"The saved scan changed during retirement. Keep the files in {removed}.")
+            page.unlink()
+        removed.rmdir()
+    except (CaptureError, OSError) as error:
+        # An open directory handle can still deliver bytes after the rename. Preserve them
+        # outside the queue so a partially retired load cannot be offered for pairing.
+        keep = library / ORIGINALS_DIR / "interrupted-removals"
+        if (keep.resolve() != library.resolve() / ORIGINALS_DIR / keep.name
+                or removed.is_symlink() or not removed.is_dir()):
+            raise
+        keep.mkdir(parents=True, exist_ok=True)
+        retained = removed.rename(keep / removed.name[1:])
+        raise CaptureError(f"Retirement interrupted. Review the retained files in {retained}.") from error
     # A previous version used a leading dot as its deletion marker. Only
     # finish those removals when every remaining item belongs to that scan.
     for old in folder.parent.glob(".*"):
@@ -1550,13 +1670,15 @@ def _running_scan(folder: Path):
     """Give the scanner worker the same open file description as the parent."""
     marker = folder / RUNNING_SCAN_FILE
     held = marker.open("x")
+    opened = os.fstat(held.fileno())
     try:
         with held:
             if fcntl is not None:
                 fcntl.flock(held, fcntl.LOCK_EX)
             yield held.fileno()
     finally:
-        if is_saved_scan(folder):
+        if (scanner_evidence.file_stamp(marker)[:2] == (opened.st_dev, opened.st_ino)
+                and is_saved_scan(folder)):
             marker.unlink(missing_ok=True)
 
 
@@ -2080,6 +2202,10 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             if uploaded := catalogue_store.upload_receipt(library, upload_id):
                 check_upload(library, uploaded, existing)
                 return []
+        # Ordinary folder retries check their full inventory in ImportSession.replay().
+        # Named and unnamed uploads and direct page imports must obey the same ownership rule.
+        if not transfer and not (receipt.inventory and receipt.folder_inputs):
+            scanner_evidence.check_saved_pages(library, {p.input_sha256 for pair in loaded for p in pair if p})
         if transfer:
             scanner_evidence.recover_publication(library, transfer, existing)
         expired_request = False
@@ -2349,18 +2475,21 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
     return rows
 
 
-def retire_saved_scan(library: Path, folder: Path) -> None:
+def retire_saved_scan(library: Path, folder: Path, *, selection: str = "") -> None:
     """Delete a temporary spool only after verifying the archive and the current source again."""
     with catalogue_lock(library):
         if folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR:
             raise CaptureError("Cannot retire files outside this library's saved scans.")
+        expected = _spool_snapshot(folder)
         key, meta, confirmed = _recovery_intent(library, folder, saved=True, numbered=True)
         manifest = scanner_evidence.verify_before_removal(folder, library, key)
+        if selection and scanner_evidence.saved_selection(folder.name, meta, manifest["files"]) != selection:
+            raise CaptureError("The selected saved scan changed. Keep the current pages for review.")
         if confirmed:
             if not scanner_evidence.same_settings(meta, manifest.get("settings")):
                 raise CaptureError("The saved settings and archived scan disagree. Keep the original pages.")
             scanner_evidence.confirm_publication(library, manifest, read_catalogue(library / CATALOGUE_FILE)[1])
-        discard_saved_scan(library, folder)
+        discard_saved_scan(library, folder, expected)
         if "load_id" in meta and meta["spool"] != folder.name and not (folder.parent / meta["spool"]).exists():
             _save_failed_meta(library, meta["spool"], None)
 
@@ -2414,6 +2543,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     turned_sides = ("back",) if flip else ("front",)
     folder = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
     folder.mkdir(parents=True)
+    original_dir = _spool_snapshot(folder)[0]
     load_id = uuid.uuid4().hex
     meta = {"load_id": load_id, "batch": batch, "spool": folder.name, "dpi": resolution,
             "turned_sides": list(turned_sides), "single_sided": single_sided, **(rescan or {})}
@@ -2478,16 +2608,21 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
         finally:
             if rows is not None:
                 try:
+                    if _spool_snapshot(folder)[0] != original_dir:
+                        raise CaptureError("The scan folder was replaced. Keep both copies.")
                     retire_saved_scan(library, folder)
                 except (OSError, CaptureError) as error:
                     if on_saved:
                         on_saved(folder.name)
                     raise CaptureError(f"Cards were added. The transfer changed or could not be removed ({error}). "
                                        "Reconcile the saved scan without feeding again.") from error
-            elif not any(p.name not in (RUNNING_SCAN_FILE, "request.json", scanner_evidence.ACQUISITION)
-                         for p in folder.iterdir()):
+            else:
                 with contextlib.suppress(OSError, CaptureError):
-                    discard_saved_scan(library, folder)
+                    empty = _spool_snapshot(folder)
+                    allowed = {RUNNING_SCAN_FILE, "request.json", scanner_evidence.ACQUISITION,
+                               scanner_evidence.SPOOL_ORIGIN}
+                    if empty[0] == original_dir and empty[1].keys() <= allowed:
+                        discard_saved_scan(library, folder, empty)
     return rows
 
 

@@ -309,6 +309,13 @@ async function verifyFeeder(html) {
       return fixtureFetch(url, options);
     }
     if (url === "/api/session") return reply({});
+    if (url === "/api/failed_scans/restore" || url === "/api/failed_scans/delete") {
+      assert.equal(options.redirect, "error");
+      assert.equal(options.headers["X-Card-Library"], state.home.source.key);
+      const body = JSON.parse(options.body);
+      imports.push({url, body});
+      return url.endsWith("/restore") ? reply({restored:"kept"}) : reply({deleted:body.name});
+    }
     if (["/api/upload","/api/import","/api/capture/check","/api/failed_scans/retry"].includes(url)) {
       assert.equal(options.redirect, "error");
       const body = JSON.parse(options.body);
@@ -1059,6 +1066,23 @@ async function verifyFeeder(html) {
   await expectNoPass(() => retry(0));
   assert.equal(imports.at(-1).body.revision, "b".repeat(64));
   finish();
+  run(`state.set_aside_scans = [{name:"kept", pages:2, id:"9".repeat(32), revision:"c".repeat(64)},
+    {name:"bad", review_required:true}]; renderFailedScans()`);
+  assert.ok(!$("retainedscans").hidden);
+  const retainedRow = index => $("retainedlist").children[index];
+  assert.match(words(retainedRow(0)), /Restore/);
+  assert.doesNotMatch(words(retainedRow(1)), /Restore|Retry import/);
+  const beforeRestores = imports.length;
+  const oldRestore = retainedRow(0).children[1];
+  run('state.set_aside_scans[0] = {...state.set_aside_scans[0],revision:"d".repeat(64)}; renderFailedScans()');
+  await expectNoPass(() => oldRestore.onclick({currentTarget:oldRestore}));
+  assert.equal(imports.length, beforeRestores);
+  const restore = retainedRow(0).children[1];
+  await expectNoPass(() => restore.onclick({currentTarget:restore}));
+  assert.deepEqual(imports.slice(beforeRestores), [{url:"/api/failed_scans/restore",
+    body:{id:"9".repeat(32),revision:"d".repeat(64)}}]);
+  run('state.set_aside_scans = []; renderFailedScans()');
+  assert.ok($("retainedscans").hidden);
   run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"protected"}])');
   change("protected-input", true);
   const captureFetch = page.fetch;

@@ -101,7 +101,9 @@ public final class AppStore: ObservableObject {
 
     @Published public internal(set) var state: AppState = .empty {
         didSet {
-            if feederCheckComplete && state.failedScans != oldValue.failedScans { feederCheckComplete = false }
+            if feederCheckComplete && (state.failedScans != oldValue.failedScans || state.setAsideScans != oldValue.setAsideScans) {
+                feederCheckComplete = false
+            }
             if state.library != oldValue.library || state.home?.source.key != oldValue.home?.source.key {
                 if preparedRescanID != nil { scanSecondLook = false }
                 if !oldValue.library.isEmpty { selectedDevice = "" }
@@ -147,6 +149,7 @@ public final class AppStore: ObservableObject {
     }
 
     @Published public internal(set) var isCheckingFeeder = false
+    @Published public internal(set) var restoringScanID: String?
     @Published public internal(set) var feederCheckComplete = false
     @Published public internal(set) var isPreparingFolder = false
     @Published public internal(set) var isCheckingReader: Bool = false
@@ -510,6 +513,7 @@ public final class AppStore: ObservableObject {
         imageVersions = [:]
         resetScanners()
         isCheckingFeeder = false
+        restoringScanID = nil
         feederCheckComplete = false
         isCheckingReader = false
         isCheckingGrader = false
@@ -675,6 +679,15 @@ public final class AppStore: ObservableObject {
                 scheduleUploadRetry()
             }
         }
+    }
+
+    /// Update only file recovery. A normal refresh can also launch unrelated waiting uploads.
+    func recordRestoredScan(_ item: SetAsideScan, queue: [FailedScan]?) {
+        refreshGeneration += 1
+        var updated = state
+        updated.setAsideScans.removeAll { $0 == item }
+        if let queue { updated.failedScans = queue }
+        state = updated
     }
 
     func replaceCard(_ updated: Card) {

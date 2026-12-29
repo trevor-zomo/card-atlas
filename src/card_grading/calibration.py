@@ -750,7 +750,7 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
               "crop_margin_mm": capture.EXTRACT_SURROUND_MM, "driver_crop_requested": False, **card_options.fields()}
     if check:
         report["inspection_id"] = check["id"]
-    if (mode and mode != "native") or card_options:
+    if (mode and mode != "native") or card_options or speed != "default":
         report["readback_required"] = True
     if request_id:
         report["request_id"] = request_id

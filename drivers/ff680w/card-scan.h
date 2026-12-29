@@ -72,6 +72,18 @@ sane_epsonds_card_pilot_v1(SANE_Handle handle)
 	return SANE_STATUS_GOOD;
 }
 
+/* A cached active RESA, never the idle capabilities or the requested flags. */
+SANE_Status
+sane_epsonds_card_applied_v1(SANE_Handle handle, SANE_Int feed[2])
+{
+	const epsonds_scanner *s = handle;
+	if (!s || !feed || !s->card_mode || s->card_check != 1)
+		return SANE_STATUS_INVAL;
+	feed[0] = s->card_applied_speed;
+	feed[1] = s->card_applied_dfd;
+	return SANE_STATUS_GOOD;
+}
+
 /* Preserve the original boolean ABI for an existing client. */
 SANE_Int
 sane_epsonds_card_prepare_v1(SANE_Handle handle, SANE_Bool overscan)

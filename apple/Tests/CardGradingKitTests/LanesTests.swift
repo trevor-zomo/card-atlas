@@ -24,6 +24,8 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
         lock.withLock { asked.filter { $0.path == path }.map(\.library) }
     }
 
+    static var routes: [String] { lock.withLock { asked.map { "\($0.method) \($0.path)" } } }
+
     /// The servers that were asked something, each with the access tokens that it got to see.
     static var tokensSeen: [String: Set<String>] {
         lock.withLock { Dictionary(grouping: asked.map { $0.access.components(separatedBy: " ") }, by: { $0[0] })
@@ -1571,6 +1573,162 @@ struct LanesTests {
             try #require(requests.count == 2)
             #expect(requests[0]["revision"] as? String == revision && requests[1]["revision"] == nil)
             #expect(requests.allSatisfy { $0["name"] as? String == "saved" })
+        }
+    }
+
+    private let retainedID = String(repeating: "a0", count: 16)
+    private let retainedRevision = String(repeating: "bc12", count: 16)
+    private let restorePath = "/api/failed_scans/restore"
+    private var retainedRow: String {
+        #"{"name":"saved","id":"\#(retainedID)","revision":"\#(retainedRevision)","pages":3}"#
+    }
+
+    private func retainedState(_ rows: [String]) throws -> AppState {
+        let payload = """
+        {"library":"/cards","home":{"source":{"key":"A","label":"Mac","host":"home","name":"Cards"},
+         "tasks":[],"boxes":[],"batch":"Box","recent":[]},"set_aside_scans":[\(rows.joined(separator: ","))]}
+        """
+        return try JSONDecoder().decode(AppState.self, from: Data(payload.utf8))
+    }
+
+    @Test("Retained rows keep strict IDs, receipts and page counts without hiding damaged or legacy records")
+    @MainActor func restoreSetAsideRecords() async throws {
+        try await withStore { store in
+            let old = try JSONDecoder().decode(AppState.self, from: Data(#"{"library":"/cards"}"#.utf8))
+            #expect(old.setAsideScans.isEmpty)
+            let invalid = [
+                #"{"name":"check","review_required":true}"#, "null",
+                retainedRow.replacingOccurrences(of: retainedID, with: retainedID.uppercased()),
+                retainedRow.replacingOccurrences(of: retainedRevision, with: retainedRevision.uppercased()),
+                retainedRow.replacingOccurrences(of: retainedID, with: "short"),
+                retainedRow.replacingOccurrences(of: retainedRevision, with: "wrong"),
+                retainedRow.replacingOccurrences(of: "saved", with: "../other"),
+                retainedRow.replacingOccurrences(of: ":3}", with: ":0}"),
+                retainedRow.replacingOccurrences(of: ":3}", with: ":1.5}"),
+                retainedRow.replacingOccurrences(of: "}", with: #","review_required":true}"#),
+                retainedRow.replacingOccurrences(of: "}", with: #","review_required":"false"}"#)
+            ]
+            store.state = try retainedState([retainedRow] + invalid)
+            store.connectionStatus = .online
+            let rows = store.state.setAsideScans
+            try #require(rows.count == invalid.count + 1)
+            #expect(rows.first?.canRestore == true)
+            #expect(!store.canRestoreSetAsideScan(rows[0])) // ambiguous retained ID
+            for row in rows.dropFirst() {
+                #expect(!row.canRestore)
+                await store.restoreSetAsideScan(row, source: store.collectionSource)
+            }
+            let snapshot = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(store.state))
+            #expect(snapshot.setAsideScans == rows && LaneServer.routes.isEmpty)
+        }
+    }
+
+    @Test("Restore is a single library-bound move and a read of Saved scans, never a new job or an upload")
+    @MainActor func restoreSetAsideLoad() async throws {
+        try await withStore { store in
+            store.state = try retainedState([retainedRow, #"{"name":"check","review_required":true}"#])
+            store.connectionStatus = .online
+            store.protectedFolder = true
+            let item = try #require(store.state.setAsideScans.first)
+            let source = store.collectionSource
+            let active = job(7, "Import", lane: "scan", kind: "import")
+            store.jobs.scan = try JSONDecoder().decode(JobStatus.self, from: Data(active.utf8))
+            await store.restoreSetAsideScan(item, source: source)
+            store.jobs.scan = nil
+            await store.restoreSetAsideScan(item, source: "another library")
+            store.state.failedScans = [FailedScan(name: "saved", pages: 1)]
+            await store.restoreSetAsideScan(item, source: source)
+            store.state.failedScans = []
+            let changed = retainedRow.replacingOccurrences(of: retainedRevision, with: String(repeating: "0", count: 64))
+            store.state = try retainedState([changed])
+            await store.restoreSetAsideScan(item, source: source)
+            #expect(LaneServer.routes.isEmpty)
+
+            store.state = try retainedState([retainedRow, #"{"name":"check","review_required":true}"#])
+            let queue = #"[{"name":"saved","pages":3,"batch":"Box","dpi":600,"revision":"\#(retainedRevision)"}]"#
+            LaneServer.handler = { method, path, _ in
+                method == "GET" && path == "/api/failed_scans" ? (200, queue) : (400, "{}")
+            }
+            try #require(store.canRestoreSetAsideScan(item))
+            var request = LaneServer.delayNext(restorePath).makeAsyncIterator()
+            let move = Task { await store.restoreSetAsideScan(item, source: source) }
+            let finish = try #require(await request.next())
+            #expect(store.isScanLaneBusy && !store.canRestoreSetAsideScan(item) && !store.canTakeCardsIn)
+            await store.restoreSetAsideScan(item, source: source)
+            finish(200, #"{"restored":"saved"}"#)
+            await move.value
+            #expect(LaneServer.routes == ["POST \(restorePath)", "GET /api/failed_scans"])
+            #expect(LaneServer.destinations(for: restorePath) == ["A"])
+            #expect(LaneServer.destinations(for: "/api/failed_scans") == ["A"])
+            let body = try #require(LaneServer.requests(to: restorePath).first as? [String: String])
+            #expect(body == ["id": retainedID, "revision": retainedRevision])
+            #expect(store.state.setAsideScans.map(\.name) == ["check"])
+            #expect(store.state.failedScans == [FailedScan(name: "saved", pages: 3, batch: "Box", dpi: 600, revision: retainedRevision)])
+            #expect(!store.isScanLaneBusy && store.jobs.scan == nil && store.protectedFolder)
+            #expect(store.toastMessage == "Load returned to Saved scans")
+        }
+    }
+
+    @Test("A conflict, ambiguous reply or late response cannot claim a restore for the wrong load")
+    @MainActor func restoreSetAsideFailures() async throws {
+        try await withStore { store in
+            store.state = try retainedState([retainedRow])
+            store.connectionStatus = .online
+            let item = try #require(store.state.setAsideScans.first)
+            let source = store.collectionSource
+            for (status, reply) in [
+                (409, #"{"error":"Check both copies."}"#), (URLError.networkConnectionLost.rawValue, ""),
+                (200, "{}"), (200, #"{"restored":"Saved"}"#), (200, #"{"restored":"saved","ok":false}"#),
+                (200, #"{"restored":"saved","error":"Check the receipt."}"#)
+            ] {
+                LaneServer.forget()
+                LaneServer.handler = { _, _, _ in (status, reply) }
+                await store.restoreSetAsideScan(item, source: source)
+                #expect(LaneServer.routes == ["POST \(restorePath)"])
+                #expect(store.state.setAsideScans == [item] && store.state.failedScans.isEmpty)
+                #expect(store.toastMessage != "Load returned to Saved scans" && !store.isScanLaneBusy)
+            }
+            LaneServer.forget()
+            var request = LaneServer.delayNext(restorePath).makeAsyncIterator()
+            let move = Task { await store.restoreSetAsideScan(item, source: source) }
+            let finish = try #require(await request.next())
+            store.state.home = nil
+            finish(200, #"{"restored":"saved"}"#)
+            await move.value
+            #expect(LaneServer.routes == ["POST \(restorePath)"])
+            #expect(store.state.setAsideScans == [item] && store.state.failedScans.isEmpty && !store.isScanLaneBusy)
+        }
+    }
+
+    @Test("Lost queue reads never invent saved file settings or repeat a confirmed restore")
+    @MainActor func restoreSetAsideQueueRead() async throws {
+        try await withStore { store in
+            store.state = try retainedState([retainedRow])
+            store.connectionStatus = .online
+            let item = try #require(store.state.setAsideScans.first)
+            let current = FailedScan(name: "other", pages: 1, batch: "Box")
+            store.state.failedScans = [current]
+            let path = restorePath
+            LaneServer.handler = { _, route, _ in
+                route == path ? (200, #"{"restored":"saved"}"#) : (URLError.networkConnectionLost.rawValue, "")
+            }
+            await store.restoreSetAsideScan(item, source: store.collectionSource)
+            #expect(store.state.failedScans == [current] && store.state.setAsideScans.isEmpty)
+            #expect(store.toastMessage?.contains("Refresh Saved scans") == true)
+            await store.restoreSetAsideScan(item, source: store.collectionSource)
+            #expect(LaneServer.routes == ["POST \(path)", "GET /api/failed_scans"])
+        }
+    }
+
+    @Test("A retained load change expires an open feeder confirmation")
+    @MainActor func restoreSetAsideConfirmation() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let review = try #require(store.reviewFeeder())
+            store.state.setAsideScans = try retainedState([retainedRow]).setAsideScans
+            LaneServer.forget()
+            await store.startScan(confirmed: review)
+            #expect(LaneServer.routes.isEmpty)
         }
     }
 
