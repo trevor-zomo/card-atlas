@@ -311,7 +311,8 @@ def scale_conflict(row: dict, *images: Image.Image | None) -> bool:
     for image in images:
         if image is None:
             continue
-        if conflicting_dpi(image, declared):
+        # A replacement camera photo cannot inherit the scanner calibration of this row.
+        if (declared and _from_camera(image)) or conflicting_dpi(image, declared):
             return True
         if observed := calibrated_size(image, declared):
             if size and observed != size:

@@ -5,6 +5,7 @@ import json
 import sqlite3
 
 import pytest
+from PIL import Image
 
 from card_grading import (
     activity,
@@ -35,7 +36,9 @@ def api(tmp_path):
                    feed_edge_ceilings="[]")
         for side in ("front", "back"):
             name = f"images/c{i}_{side}.jpg"
-            (library / name).write_bytes(name.encode())
+            # Valid, distinct images are required even when legacy rows lack capture receipts.
+            color = (40 + 50 * i, 60 if side == "front" else 180, 85)
+            Image.new("RGB", (75, 105), color).save(library / name)
             row[side + "_file"] = name
         row[grader.AI_MEDIA] = grader.pair_digest(library, row)
         row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
@@ -83,6 +86,13 @@ def test_copy_rescan_reversibility_and_backup(api, tmp_path):
     backup.back_up(api.library, destination)
     restored = app.CardApp(destination / "library")
     assert specimens.detail(restored, "c0") == value
+
+
+def test_unreadable_legacy_face_cannot_supply_a_prediction(api):
+    (api.library / "images/c0_front.jpg").write_bytes(b"c0_front.jpg")
+    view = next(card for card in api.state()["cards"] if card["card_id"] == "c0")
+    assert not view["ai_grade"] and not view["worth_grading"]
+    assert app.read_catalogue(api.library)[1][0]["ai_grade"] == "7"
 
 
 def test_evidence_stale_writes_frozen_prediction_and_corrections(api):

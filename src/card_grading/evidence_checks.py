@@ -47,14 +47,14 @@ def _scale_reading(path: Path, stamp: tuple, dpi: str, card_size: str) -> tuple[
 
 
 @lru_cache(maxsize=8192)
-def _repeated_margin(path: Path, stamp: tuple) -> str:
-    """Look for repeated outer rows on the current JPEG. Never infer the original clearance."""
+def _repeated_margin(path: Path, stamp: tuple, recorded_dpi: float = 0) -> str:
+    """An edit can lose its density tag without changing the pixels along the border."""
     try:
         if not stamp or path.resolve() != path:
             return "missing"
         with Image.open(path) as image:
-            dpi = scans.stated_dpi(image)
-            repeated = (image.format == "JPEG" and dpi and not scans.feed_edge(image)
+            dpi = scans.stated_dpi(image) or recorded_dpi
+            repeated = (image.format in ("JPEG", "TIFF") and dpi and not scans.feed_edge(image)
                         and scan_backing.export_hold(image, dpi, copies_only=True))
         if scanner_evidence.file_stamp(path) != stamp:
             return scan_backing.RECHECK
@@ -69,14 +69,14 @@ def _editable_margin(library: Path, row: dict) -> str:
     if (row.get("capture_source") or row.get("folder_originals") or row.get("source_digest")
             or (row.get("scan_pairing") and not direct)
             or any(bool(row.get(side + "_original")) != direct or row.get(side + "_backing")
-                   or row.get(side + "_crop_sha256") or not row.get(side + "_input_sha256")
+                   or row.get(side + "_crop_sha256")
                    for side in ("front", "back"))):
         return ""
     for side in ("front", "back"):
         relative = Path(row.get(side + "_file") or "")
         if relative.is_relative_to("images") and ".." not in relative.parts:
             path = library.resolve() / relative
-            if issue := _repeated_margin(path, scanner_evidence.file_stamp(path)):
+            if issue := _repeated_margin(path, scanner_evidence.file_stamp(path), scans.valid_dpi(row.get("dpi"))):
                 return issue
     return ""
 

@@ -154,8 +154,8 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
     images = tmp_path / "images"
     images.mkdir()
-    (images / "f.jpg").write_bytes(b"front")
-    (images / "b.jpg").write_bytes(b"back")
+    Image.new("RGB", (75, 105), (180, 38, 27)).save(images / "f.jpg")
+    Image.new("RGB", (75, 105), (40, 65, 110)).save(images / "b.jpg")
     rows = [dict(card_id=f"card-{i}", batch="Box", load_id="twenty", scanned_at="2026-11-01T12:00:00",
                  status="ok", front_file="images/f.jpg", back_file="images/b.jpg", position=i, card_code=f"A{i}",
                  corners_seen="4", back_corners_seen="4", condition_grade="8", feed_edge_ceilings="[]", dpi="600")

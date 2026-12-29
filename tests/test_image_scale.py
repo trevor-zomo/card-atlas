@@ -99,3 +99,20 @@ def test_additional_site_notes_are_bound_without_invalidating_older_seals():
     old = scan_backing.assessment_key(row, {})
     assert old == scan_backing.assessment_key(row, {"centering_inferred": ""})
     assert old != scan_backing.assessment_key(row, {"centering_inferred": "bottom"})
+
+
+@pytest.mark.parametrize("source", ["", "scanner"])
+@pytest.mark.parametrize("print_density", [False, True])
+def test_camera_replacement_cannot_inherit_a_scanner_scale(tmp_path, source, print_density):
+    row = scanner_row(tmp_path) | dict(capture_source=source, back_file="images/back.jpg")
+    exif = Image.Exif()
+    exif.get_ifd(0x8769)[0x829A] = 0.01  # ExposureTime
+    options = {"dpi": (300, 300)} if print_density else {}
+    path = tmp_path / row["back_file"]
+    with Image.open(tmp_path / "images/back.png") as back:
+        back.save(path, exif=exif, **options)
+    with Image.open(path) as back:
+        assert scans._from_camera(back)
+        assert not scans.scale_conflict(row | {"capture_source": "photo"}, back)
+    assert evidence_checks.problem(tmp_path, [row], "old") == "scale"
+    assert app_cards.measured_row(tmp_path, row) == {scan_backing.COLUMN: "scale"}

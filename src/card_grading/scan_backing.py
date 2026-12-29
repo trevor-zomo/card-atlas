@@ -190,7 +190,56 @@ def flat_rim(image: Image.Image, *, stop: int | None = None, card_sized: bool = 
     return False
 
 
-def _copied_outer_pair(pixels: np.ndarray) -> bool:
+def _filled_outer_pair(light: np.ndarray, changes: np.ndarray) -> bool:
+    """Test for a two-row extension on three sides, allowing some JPEG bleed."""
+    from card_grading import capture
+
+    # Compare the outer two rows with their immediate neighbours in brightness units.
+    light, changes = light / 3, changes / 3
+    means = light.mean(axis=2)
+    texture = np.sqrt((changes**2).mean(axis=2))
+    outside, inside = texture[:, :2], texture[:, 2:]
+    flat = outside.sum(axis=1) < .75 * inside.sum(axis=1)
+    level = means[:, :2].mean(axis=1)
+    contrast = np.sqrt(((light[:, 2:] - level[:, None, None])**2).mean(axis=2))
+    backing = contrast.max(axis=1) < capture.BACKING_MIN_CONTRAST
+    # Subpixel noise on a nearly uniform backing can vanish into JPEG blocks.
+    textured = np.median(inside.mean(axis=1)) > .5 and inside.mean() >= 1
+    if textured and np.count_nonzero(flat & backing) >= 3:
+        return True
+
+    # A copied row repeats its texture two rows out. Smooth backing may also correlate
+    # there, but should continue to do so one row in. A print boundary changes brightness.
+    energy = outside * inside
+    dot = (changes[:, :2] * changes[:, 2:]).mean(axis=2)
+    outer, inner = (dot / np.where(energy > 0, energy, 1)).T
+    similar = abs(means[:, 0] - means[:, 2]) < 3
+    copied = (outer > .6) & (outer > inner + .1) & similar
+    exact = (inside[:, 0] > 0) & (light[:, :2] == light[:, 2:3]).all(axis=(1, 2))
+    strength = np.median(outside.mean(axis=1))
+    # Smooth shading can mimic the same weak correlation. Only use it on mixed
+    # edges if their difference exceeds variation along three of the strips.
+    spread = np.ptp(level)
+    varied = spread > 12 and np.count_nonzero(spread > 6 * light.std(axis=2).max(axis=1)) >= 3
+    if (strength >= 3 or varied) and np.count_nonzero(copied | exact) >= 3:
+        return True
+
+    # Only consider weaker JPEG signatures on low-texture strips. A repeated edge
+    # concentrates texture in the outer rows and shifts the first step to row three.
+    if strength >= 3:
+        return False
+    first, middle, last = abs(np.diff(means, axis=1)).T
+    step = (last < 6) & (np.maximum(first, middle) < .75 * last)
+    if (varied and np.count_nonzero(step) >= 3 and np.any(similar & (outer > .5) & (outer > inner))
+            and np.median(outside.mean(axis=1) - 1.1 * inside.mean(axis=1)) > 0):
+        return True
+    # A common flat strip around dissimilar edges leaves an abrupt step after row two.
+    seam = (middle > 6) & (middle > first + last)
+    return bool(textured and np.ptp(level) < 3 and np.ptp(means[:, 2:].mean(axis=1)) > 12
+                and np.count_nonzero(seam) >= 3 and np.count_nonzero(seam & backing) >= 2)
+
+
+def _copied_outer_pair(pixels: np.ndarray, *, check_fill: bool = False) -> bool:
     """Look for the two outer pixels repeated around a neutral surround.
 
     A JPEG block can obscure the seam on one edge. Keep every position
@@ -206,6 +255,8 @@ def _copied_outer_pair(pixels: np.ndarray) -> bool:
     # compare changes over the full four-pixel seam to reduce JPEG noise.
     for step, threshold in ((1, .75), (4, .50)):
         changes = light[:, :, step:] - light[:, :, :-step]
+        if step == 4 and check_fill and _filled_outer_pair(light, changes):
+            return True
         outer, inner = changes[:, :2], changes[:, 2:][:, ::-1]
         if step == 4:
             inner = inner[[1, 0, 3, 2]]
@@ -289,7 +340,7 @@ def _thin_surround(image: Image.Image, dpi: float, *, copies_only: bool = False)
     if np.count_nonzero(neutral & (abs(bands - colour).max(axis=1) < capture.BACKING_MIN_CONTRAST)) < 3:
         return False
     if copies_only:
-        return _copied_outer_pair(pixels)
+        return _copied_outer_pair(pixels, check_fill=True)
     gaps = calibration._margins(calibration._edges(pixels, colour, dpi), "tight_px")
     required = ceil(capture.EXTRACT_SURROUND_MM * dpi / 25.4)
     if any(px is None or px < required for px in gaps.values()) or _copied_rim(pixels, required):
@@ -315,7 +366,7 @@ def export_hold(image: Image.Image, dpi: float | None, *, copies_only: bool = Fa
 
     if not dpi:
         return {"issue": "dpi"} if scans.feed_edge(image) else None
-    # Direct imports have no folder or acquisition receipt. Only veto an observed two-row copy here.
+    # Direct imports have no folder or acquisition receipt. Only veto observed two-row copying or fill.
     if copies_only and not scans.feed_edge(image):
         return {"dpi": round(dpi)} if _thin_surround(image, dpi, copies_only=True) else None
     short, long = sorted(image.size)
