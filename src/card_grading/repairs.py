@@ -621,6 +621,7 @@ def apply(app, options) -> dict:
         drafts, retained = {}, []
         ids = list(destinations)
         sources = _repair_sources(app.library, selected, proposal)
+        additions = {}
         with activity.media(app.library, activity.image_paths(selected, [side]) | sources.keys()) as saved:
             for rel, data in sources.items():
                 activity.write_image(activity._path(app.library, rel), data)
@@ -629,8 +630,15 @@ def apply(app, options) -> dict:
                 rel = destinations[cid]
                 if saved[rel]:
                     capture.keep_original(app.library, rel)
-                activity.write_image(activity._path(app.library, rel), proposal.pictures[cid][side])
-                scanner_evidence.record_crop(app.library, row, side)
+                reviewed = proposal.pictures[cid][side]
+                activity.write_image(activity._path(app.library, rel), reviewed)
+                if not saved[rel] and row.get("scan_pairing") == "direct" and proposal.sources[cid] is None:
+                    # A missing face had no crop receipt to update. Bind only the newly reviewed photo.
+                    row[side + "_crop_sha256"] = hashlib.sha256(reviewed).hexdigest()
+                    additions[rel] = row[side + "_crop_sha256"]
+                    additions[row[side + "_original"]] = row[side + "_input_sha256"]
+                else:
+                    scanner_evidence.record_crop(app.library, row, side)
                 _refresh(app.library, row, proposal, checked["issues"])
                 if row.get("read_by") == identify.BY_HAND:
                     retained.append(cid)
@@ -660,14 +668,18 @@ def apply(app, options) -> dict:
                 for key, draft in drafts.items():
                     identity_drafts.store(db, key, draft)
 
-            def verify_exchange():
+            def verify_repair():
                 _check_direct_exchange(app.library, selected, proposal.sources, side, previewed=proposal.pictures)
+                for path, expected in additions.items():
+                    if not scanner_evidence.matches(activity._path(app.library, path), expected):
+                        raise ApiError(CHANGED, HTTPStatus.CONFLICT)
 
             title = f"Exchanged {side} scans" if len(ids) > 1 else f"Replaced {side} scan"
             if proposal.suggestions:
                 title = f"Repaired {len(ids)} scan pairs"
             event = activity.commit(app.library, title, (columns, rows), review=save, kind="repair", subjects=ids,
-                                    focus=ids[0], images=saved, before_commit=verify_exchange if len(ids) > 1 else None)
+                                    focus=ids[0], images=saved,
+                                    before_commit=verify_repair if len(ids) > 1 or additions else None)
         with app._thumbnails_lock:
             app._thumbnails.clear()
         return {"activity_id": event, "card_ids": ids, "manual": retained, "quotes": quotes,

@@ -312,7 +312,12 @@ def _stage(library: Path, source: Path, temp: Path, relative: str, record: dict)
     except OSError as error:
         if error.errno != errno.EXDEV:
             raise
-        with source.open("rb") as src, temp.open("xb") as dst:
+        def create(path, flags):
+            # Cross-volume copies cannot inherit the original's private inode.
+            mode = os.fstat(src.fileno()).st_mode & 0o600 if _ORIGINAL.fullmatch(relative) else 0o666
+            return os.open(path, flags, mode)
+
+        with source.open("rb") as src, open(temp, "xb", opener=create) as dst:
             opened = os.fstat(dst.fileno())
             identity = _identity(temp)
             if identity[:2] != [opened.st_dev, opened.st_ino]:

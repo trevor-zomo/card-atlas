@@ -2180,6 +2180,10 @@ def _stage_sources(pages: list[CroppedPage | None]) -> None:
             raise CaptureError("Cannot archive this image format. Save the pages as JPEG, PNG or TIFF.")
         staged = page.path.with_suffix(f".source.{suffix}")
         shutil.copyfile(page.source, staged)
+        # The copy is private to the importing account. Honour a read-only
+        # source and any stricter creation mask before publishing the inode.
+        owner = 0o400 | (page.source.stat().st_mode & 0o200)
+        staged.chmod(staged.stat().st_mode & owner)
         if (_source_stamp(page.source) != page.source_stamp
                 or not scanner_evidence.matches(staged, page.input_sha256)):
             raise CaptureError("An original image changed during import. Check the folder and try again.")
@@ -2332,9 +2336,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         root = library.resolve()
         for i, scan in enumerate(card_scans):
             sides = loaded[i]
-            if scan.replacement or any(p and (p.camera or p.protected) for p in sides):
+            if scan.replacement or any(p and p.protected for p in sides):
                 continue
-            if scan.back and all(p and p.path for p in sides):
+            # Exposure metadata excludes a pair from paper comparisons.
+            # Keep both original pages if either belongs to an external caller.
+            if scan.back and all(p and p.path and not p.camera for p in sides):
                 direct_pairs.add(i)
             # Unreadable sides are already frozen fragments. Determine ownership
             # from the submitted paths, never the temporary fragment locations.
