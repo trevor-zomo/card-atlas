@@ -25,7 +25,7 @@ def build(work: Path, archive: Path | None, *, lead_trial: bool = False) -> None
         raise SystemExit(f"Wrong checksum for {RELEASE}. Existing driver left in place.")
     subprocess.run(["tar", "-xzf", archive, "-C", work], check=True)
     source = work / RELEASE
-    for header in ("card-inspect.h", "card-params.h", "card-scan.h"):
+    for header in ("card-inspect.h", "card-params.h", "card-img.h", "card-scan.h"):
         shutil.copy(HERE / header, source / "backend")
     # The app's plugin must never contain the maintenance setter.
     target = TRIAL_TARGET if lead_trial else TARGET
@@ -57,7 +57,7 @@ def build(work: Path, archive: Path | None, *, lead_trial: bool = False) -> None
     for name in ("sane_init", "sane_open", "sane_epsonds_card_prepare_v1", "sane_epsonds_card_read_v1",
                  "sane_epsonds_card_inspect_v1", "sane_epsonds_card_speed_v1",
                  "sane_epsonds_card_flags_v1", "sane_epsonds_card_prepare_v2", "sane_epsonds_card_window_v1",
-                 "sane_epsonds_card_formats_v1", "sane_epsonds_card_options_v1"):
+                 "sane_epsonds_card_formats_v1", "sane_epsonds_card_options_v1", "sane_epsonds_card_read_v2"):
         getattr(plugin, name)
     # Publish only after the patch, build, dynamic dependencies and ABI have all checked out.
     if hasattr(plugin, "sane_epsonds_trial_move_v1"):

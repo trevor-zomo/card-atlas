@@ -30,6 +30,7 @@ PILOT_COUNTS = (1, 3, 4, 5, 10)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
+MAX_CHUNK = 4 * 1024 * 1024
 JPEG_BLOCK_SLACK = 15
 
 
@@ -92,6 +93,12 @@ def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, requ
             or report.get("capture_options") != options.fields().get("capture_options")):
         return False
     if options and (report.get("verified_dpi") != dpi or report.get("verified_color_bits") != 24):
+        return False
+    # Older saved passes predate the reader marker. Never promote an explicitly
+    # labelled legacy control to a newly verified pass.
+    native_control = mode == "native" and not options and not require_readback and not report.get("pilot_cards")
+    readers = ("v1", "v2") if native_control else ("v2",)
+    if "img_reader" in report and report["img_reader"] not in readers:
         return False
     # Archived OVSN passes only recorded the request. They remain measurable.
     if require_readback or mode in EXTRA_MODES or options:
@@ -217,20 +224,32 @@ class _Chunk(ctypes.Structure):
     ]
 
 
+def _image_reader(lib, *, native_control: bool):
+    """Require per-reply evidence before a verified pass can reach sane_start."""
+    reader = getattr(lib, "sane_epsonds_card_read_v2", None)
+    if reader is not None:
+        return reader, "v2"
+    if native_control and hasattr(lib, "sane_epsonds_card_read_v1"):
+        return lib.sane_epsonds_card_read_v1, "v1"
+    raise RuntimeError("Rebuild the FF-680W card driver for verified duplex image headers. No feed started.")
+
+
 def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", options: Options = DEFAULT_OPTIONS) -> dict:
     """Check the scanner's CAPA response before sane_start can feed a card."""
     if mode not in MODES or any(settings.get(k) != v for k, v in (
             ("tl-x", 0), ("tl-y", 0), ("br-x", 110), ("br-y", 100))):
         raise RuntimeError("The FF-680W did not confirm the card scan area. No feed started.")
+    native_control = mode == "native" and not options
+    reader, version = _image_reader(lib, native_control=native_control)
     configure = getattr(lib, "sane_epsonds_card_prepare_v2", None)
     if configure is None or not hasattr(lib, "sane_epsonds_card_window_v1"):
-        if mode != "native":
-            raise RuntimeError("Rebuild the FF-680W card driver for verified overscan. No feed started.")
+        if not native_control:
+            raise RuntimeError("Rebuild the FF-680W card driver for verified settings. No feed started.")
         configure = lib.sane_epsonds_card_prepare_v1
     configure.argtypes = [ctypes.c_void_p, ctypes.c_int]
     configure.restype = ctypes.c_int
-    lib.sane_epsonds_card_read_v1.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Chunk)]
-    lib.sane_epsonds_card_read_v1.restype = ctypes.c_int
+    reader.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Chunk)]
+    reader.restype = ctypes.c_int
     requested = MODE_FLAGS[mode]
     supported = configure(handle, requested)
     if supported < 0:
@@ -258,7 +277,7 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", opti
         apply_options.restype = ctypes.c_int
         if apply_options(handle, options.detail, DOUBLE_FEED[options.double_feed]):
             raise RuntimeError("The capture options are unavailable for this transfer format. No feed started.")
-    return {"backend": "epsonds-card-v1", "mode": mode, "advertised_modes": _modes(supported),
+    return {"backend": "epsonds-card-v1", "img_reader": version, "mode": mode, "advertised_modes": _modes(supported),
             **formats, **options.fields(),
             "overscan_advertised": bool(supported & OVSN),  # The original OVSN flag for earlier clients.
             "overscan_requested": bool(requested), "speed": speed, "settings": settings, "pages": []}
@@ -376,6 +395,57 @@ def _backing_after_end(image: Image.Image, end: int) -> bool:
     return textured_rows(image.crop((0, end - 1, width, image.height))) and not _suspect_join(image, end)
 
 
+def check_jpeg_stream(data: bytes | bytearray) -> None:
+    """Require one bounded JPEG stream, allowing only NUL padding after its true end.
+
+    Pillow can decode the first image of a joined transfer. Walk the framing
+    separately, skipping length-delimited metadata (including thumbnails) and
+    byte-stuffed entropy. The decoder still checks the image itself.
+    """
+    if len(data) > MAX_BYTES:
+        raise RuntimeError("Invalid FF-680W JPEG transfer size")
+    if not data.startswith(b"\xff\xd8"):
+        raise RuntimeError("Incomplete JPEG data from the FF-680W")
+    pos = 2
+    in_scan = saw_scan = False
+    while pos < len(data):
+        if in_scan:
+            pos = data.find(b"\xff", pos)
+            if pos < 0:
+                break
+        if data[pos] != 0xFF:
+            break
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos == len(data):
+            break
+        marker = data[pos]
+        pos += 1
+        if marker == 0xD8:
+            raise RuntimeError("A second FF-680W JPEG started before the first image ended")
+        if marker == 0xD9:
+            if not saw_scan:
+                break
+            if data.count(0, pos) != len(data) - pos:
+                raise RuntimeError("Unexpected data after the end of the FF-680W JPEG")
+            return
+        if marker == 0x01:  # Standalone TEM marker.
+            continue
+        if marker == 0 or 0xD0 <= marker <= 0xD7:
+            if in_scan:
+                continue  # Stuffed FF byte or a restart marker.
+            break
+        if pos + 2 > len(data):
+            break
+        size = (data[pos] << 8) | data[pos + 1]
+        if size < 2 or pos + size > len(data):
+            break
+        pos += size
+        in_scan = marker == 0xDA  # SOS, including subsequent progressive scans.
+        saw_scan |= in_scan
+    raise RuntimeError("Incomplete JPEG data or malformed markers from the FF-680W")
+
+
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
             *, measurements: dict | None = None, paper_window: tuple[int, int] | None = None) -> Image.Image:
     """Use page end unless a verified paper-end scan also returned backing within the requested window."""
@@ -386,8 +456,7 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
         if not 0 <= dummy <= 1024 or len(data) != stride * height:
             raise RuntimeError("Incomplete or inconsistent RGB data from the FF-680W")
         return Image.frombytes("RGB", (width, height), bytes(data), "raw", "RGB", stride, 1)
-    if not data.startswith(b"\xff\xd8") or not data.rstrip(b"\0").endswith(b"\xff\xd9"):
-        raise RuntimeError("Incomplete JPEG data from the FF-680W")
+    check_jpeg_stream(data)
     try:
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
             # Some encoders finish the last block beyond the reported page end.
@@ -409,14 +478,39 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
         raise RuntimeError("Unreadable FF-680W JPEG data") from error
 
 
+def _chunk_bytes(block: _Chunk) -> bytes:
+    if not block.data or not 0 < block.size <= MAX_CHUNK:
+        raise RuntimeError("Invalid FF-680W transfer size")
+    return ctypes.string_at(block.data, block.size)
+
+
+def _keep_unassigned(folder: Path, block: _Chunk) -> None:
+    """Keep a rejected, length-checked block separate from both originals."""
+    if block.size:
+        chunk = _chunk_bytes(block)
+        with (folder / "unassigned.part").open("xb") as stream:
+            stream.write(chunk)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+
 def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: float, started: float) -> None:
     """Keep the device's side order even if chunks interleave or the back finishes first."""
-    from card_grading.sane_client import SANE_STATUS_EOF, SANE_STATUS_GOOD, SANE_STATUS_JAMMED, _strstatus
+    from card_grading.sane_client import (
+        SANE_STATUS_EOF,
+        SANE_STATUS_GOOD,
+        SANE_STATUS_IO_ERROR,
+        SANE_STATUS_JAMMED,
+        _strstatus,
+    )
     from card_grading.scanner_evidence import atomic_json, digest
 
+    legacy_control = (report.get("img_reader") == "v1" and report.get("mode") == "native"
+                      and not report.get("capture_options") and not report.get("pilot_cards"))
+    reader, version = _image_reader(lib, native_control=legacy_control)
     buffers = [bytearray(), bytearray()]
     first = [None, None]
-    padding = [0, 0]
+    padding = [None, None]
     pages = report["pages"]
     window = report.get("verified_window_px")
     paper_window = ((window[2], window[3]) if report.get("mode") == "overscan-end" and _valid_window(window, dpi)
@@ -426,12 +520,16 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
     deadline = time.monotonic() + 90
     while None in pages[offset:]:
         block = _Chunk()
-        rc = lib.sane_epsonds_card_read_v1(handle, ctypes.byref(block))
+        rc = reader(handle, ctypes.byref(block))
         now = time.monotonic()
         if rc == SANE_STATUS_JAMMED:
             raise RuntimeError(f"FF-680W image transfer failed at pair {offset // 2 + 1}. "
                                "Check the feeder for a jam or double feed and separate the cards. "
                                "Any completed pages were kept.")
+        if rc == SANE_STATUS_IO_ERROR and version == "v2" and block.back == -1:
+            _keep_unassigned(folder, block)
+            raise RuntimeError("FF-680W image transfer failed. Missing or conflicting duplex image headers. "
+                               "Check the saved data and both faces before pairing.")
         if rc not in (SANE_STATUS_GOOD, SANE_STATUS_EOF):
             raise RuntimeError(f"FF-680W image transfer failed. {_strstatus(lib, rc)}")
         if now > deadline:
@@ -442,20 +540,24 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
             continue
         side = block.back
         if side not in (0, 1) or pages[offset + side] is not None:
+            _keep_unassigned(folder, block)
             raise RuntimeError("Unexpected page in the FF-680W duplex transfer")
         if block.dummy >= 0:
+            if padding[side] is not None and padding[side] != block.dummy:
+                _keep_unassigned(folder, block)
+                raise RuntimeError("Conflicting FF-680W row padding for the same face")
             padding[side] = block.dummy
         data = buffers[side]
         ordinal = offset + side + 1
         name = f"page_{ordinal:04d}"
         part = folder / f"{name}.part"
         if block.size:
-            if not block.data or not 0 < block.size <= 4 * 1024 * 1024 or len(data) + block.size > MAX_BYTES:
+            if len(data) + block.size > MAX_BYTES:
                 raise RuntimeError("Invalid FF-680W transfer size")
             if not data:
                 first[side] = now
             # Preserve accepted chunks even if the next read, JPEG decode, or TIFF write fails.
-            chunk = ctypes.string_at(block.data, block.size)
+            chunk = _chunk_bytes(block)
             with part.open("ab" if data else "xb") as stream:
                 stream.write(chunk)
                 if rc == SANE_STATUS_EOF:
@@ -465,7 +567,7 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         if rc != SANE_STATUS_EOF:
             continue
         measurements = {}
-        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side],
+        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side] or 0,
                         measurements=measurements, paper_window=paper_window)
         if not data:
             raise RuntimeError("The FF-680W returned an empty page")
