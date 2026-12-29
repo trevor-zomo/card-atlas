@@ -35,13 +35,17 @@ def test_submission_csv_labels_visible_limits_and_withholds_stale_readings(tmp_p
     assert prices.judged_grade(partial | {"price_psa8": "500"}) is None
     row.update(corners_seen="4", back_corners_seen="4", backing_sites="", backing_review="")
     complete = export()
-    assert complete["scan_grade"] == complete["judged_grade"] == "8"
-    assert complete["judged_basis"] == "Scan ceiling" and complete["est_net_gain"] == "474.08"
+    assert complete["scan_grade"] == "8"
+    assert not any(complete[k] for k in ("judged_grade", "judged_basis", "judged_price", "est_net_gain"))
+    assert "limit alone" in complete["submission_note"]
     grader.apply_grade_to_row(row, dict(grade=8, expected_grade=8, probs={8: 1}),
                               media=grader.pair_digest(tmp_path, row))
-    assert export()["judged_basis"] == "AI estimate"
+    estimate = export()
+    assert estimate["judged_basis"] == "AI estimate" and estimate["judged_grade"] == "8"
+    assert estimate["judged_price"] == "500.00" and estimate["est_net_gain"] == "474.08"
     row["own_grade"] = "8"
-    assert export()["judged_basis"] == "Owner grade"
+    chosen = export()
+    assert chosen["judged_basis"] == "Owner grade" and chosen["est_net_gain"] == "474.08"
     row.update(own_grade="", measurement_media_sha256="changed")
     stale = export()
     assert not any(stale[k] for k in ("scan_grade", "scan_limit", "judged_grade", "judged_basis", "est_net_gain"))

@@ -265,7 +265,7 @@ def _archived_group(library, pattern, face, opposite_cut):
         row = source() | dict(card_id=cid, batch="A", position=str(number), scanned_at="2026-01-03", status="ok",
                               card_code="1991-TOPPS-1", player="TEST PLAYER", year="1991", brand="TOPPS",
                               card_number="1", load_id=str(number)*32, source_digest=str(number)*64,
-                              price_product=prices.BY_HAND, price_ungraded="4", price_psa9="100")
+                              price_product=prices.BY_HAND, price_ungraded="4", price_psa9="100", own_grade="9")
         if number == 2:
             row.update(duplicate="rescan", same_as=rows[0]["card_id"])
         archive = library / scanner_evidence.ARCHIVES / row["load_id"]
