@@ -342,12 +342,22 @@ def test_backup_copies_sqlite_db_cleanly_without_wal_files(tmp_path):
         conn.close()
 
 
-def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve_library):
+@pytest.mark.parametrize("blank", [False, True])
+def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve_library, blank):
     scans = tmp_path / "scans"
     scans.mkdir()
-    Image.new("RGB", (750, 1050), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
+    if blank:
+        Image.new("RGB", (750, 1050), (245, 245, 238)).save(scans / "card1.jpg", dpi=(300, 300))
+    else:
+        # A priced printing needs a usable capture before the app can show a grading scenario.
+        for name, ink, spacing in [("card1", (170, 60, 70), 19), ("card1_b", (40, 80, 90), 14)]:
+            card = Image.new("RGB", (675, 937), (245, 245, 238))
+            card.paste(ink, (38, 41, 637, 896))
+            for y in range(45, 867, spacing):
+                card.paste((232, 196, 77), (55, y, 620, y + 8))
+            card.save(scans / f"{name}.jpg", dpi=(300, 300))
     library = tmp_path / "library"
-    capture.import_folder(scans, library, "box01", single_sided=True)
+    capture.import_folder(scans, library, "box01", single_sided=blank)
     columns, rows = app.read_catalogue(library)
     rows[0].update(year="1975", brand="TOPPS MINI", card_number="228", player="GEORGE BRETT",
                    card_code="1975-TOPPSMINI-228-BRETT", card_size="mini")
@@ -381,7 +391,11 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
         state = call("/api/state")[1]
         assert state["price_db"]["guide_rows"] == 1 and state["price_db"]["psa8_rows"] == 1
         assert state["cards"][0]["price_psa8"] == "1100.00"
-        assert state["cards"][0]["judged_grade"] == "8"
+        if blank:
+            assert not state["cards"][0]["judged_grade"]
+            assert "Soft detail" in state["cards"][0]["grade_review"]["advice"]
+        else:
+            assert state["cards"][0]["judged_grade"] == "8"
 
         # PriceCharting API endpoint (mocked fetch)
         monkeypatch.setattr(pricedb, "SECONDS_BETWEEN_CALLS", 0)
