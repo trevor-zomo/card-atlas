@@ -146,7 +146,7 @@ def _edits(library: Path, extra):
                     extra[cid, load, scanned].extend(decode(text))
                 continue
             if (not isinstance(event.get("originals"), dict) or not isinstance(event.get("images"), dict)
-                    or not (event["images"] or event["originals"])):
+                    or not (kind == "delete" or event["images"] or event["originals"])):
                 continue
             cards = {cid: item["values"] for cid, item in event["cards"].items()}
             if all(isinstance(value, list) and len(value) == 2 and all(isinstance(s, str) for s in value)
@@ -185,7 +185,9 @@ def _read(library: Path, stamps: tuple):
                             group.add(value)
         retired = inputs[index] - inputs[1 - index]
         for digest in retired:
-            first_retired[digest] = seq
+            # Deleting a card cannot verify a competing pair, even one already
+            # present when the card disappeared. Only a repair can do that.
+            first_retired[digest] = 0 if removed else min(seq, first_retired.get(digest, seq))
         for cid, values in cards.items():
             if values.keys() & {"front_input_sha256", "back_input_sha256", "load_id", "scanned_at"}:
                 last_change.setdefault(cid, seq)
@@ -196,9 +198,9 @@ def _read(library: Path, stamps: tuple):
                    if k in ("load_id", "scanned_at", "front_input_sha256", "back_input_sha256")):
                 continue
             row.update({k: pair[index] for k, pair in values.items()})
-            if removed:
-                if not row.get("protection"):
-                    continue
+            if removed and values.get("card_id") == [cid, ""]:
+                # Deletion also updates links on surviving rows. Only the
+                # missing owner supplies history here, with or without plastic.
                 deleted[cid] = dict(row)
             elif COLUMN in values:
                 # New edits already carry a verified snapshot in the row or the undo event.
