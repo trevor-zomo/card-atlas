@@ -168,11 +168,7 @@ class Load:
 
     def supports_margins(self) -> bool:
         """Require original JPEGs, matching decoded pages, sensor geometry and density readback."""
-        if not self.verified_transfer or self.dpi not in (300, 600):
-            return False
-        driver = read_object(self.pages[0].parent / "sane.json")
-        return (driver.get("verified_dpi") == self.dpi and driver.get("verified_color_bits") == 24
-                and card_driver._valid_window(driver.get("verified_window_px"), self.dpi))
+        return self.verified_transfer and self.dpi in (300, 600)
 
     def verify(self) -> None:
         """A review may have paused for minutes. Verify both copies again before publication."""
@@ -309,9 +305,12 @@ def _checked_tail(raw: Image.Image, end: int, info: dict, *, trial: bool) -> boo
             and epson_trial.crosses_paper_end(raw, end))
 
 
-def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: bool, trial: bool = False) -> None:
+def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: bool, trial: bool = False,
+                window: list[int] | None = None, detail: bool = False) -> None:
     """Epson may supply extra trailing rows beyond paper end. Match the actual retained prefix."""
     try:
+        with jpeg.open("rb") as stream:
+            card_driver.check_jpeg_stream(stream.read(card_driver.MAX_BYTES + 1))
         with Image.open(page) as saved, Image.open(jpeg) as raw:
             paper_end = info.get("expected_lines")
             if (raw.format != "JPEG" or saved.format != "TIFF" or saved.n_frames != 1
@@ -323,27 +322,74 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                                   or info.get("bytes") != jpeg.stat().st_size
                                   or info.get("jpeg_lines", raw.height) != raw.height))
                     or (paper_end is not None and (type(paper_end) is not int or not 0 < paper_end <= saved.height))
-                    or (pilot and (saved.width != 2592 or raw.height > 2362 + card_driver.JPEG_BLOCK_SLACK
-                                   or paper_end is None or saved.height > 2362
-                                   or info.get("jpeg_table_match") != 100
-                                   or raw.quantization != card_driver._jpeg_tables(100)))):
+                    or (window and (saved.width != window[2] or saved.height > window[3]
+                                    or raw.height > window[3] + card_driver.JPEG_BLOCK_SLACK))
+                    or (pilot and (saved.width != 2592 or saved.height > 2362 or paper_end is None))
+                    or ((detail or pilot) and (info.get("jpeg_table_match") != 100
+                                                or raw.quantization != card_driver._jpeg_tables(100)))):
                 raise CaptureError(f"{page.name} disagrees with the Epson image, DPI or transfer receipt.")
             if ImageChops.difference(raw.crop((0, 0, *saved.size)), saved).getbbox() is not None:
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
-            if (paper_end and paper_end < saved.height and raw.size == (2592, 2362)
-                    and (saved.size != raw.size or not _checked_tail(raw, paper_end, info, trial=trial))):
+            if (paper_end and paper_end < saved.height
+                    and (not window or saved.size != tuple(window[2:]) or saved.size != raw.size
+                         or not _checked_tail(raw, paper_end, info, trial=trial))):
                 raise CaptureError(f"{page.name} includes rows beyond paper end without confirmed backing. "
                                    "Keep both originals for inspection.")
+    except RuntimeError as error:
+        raise CaptureError(f"Invalid Epson JPEG for {page.name}. {error}. Keep both originals for review.") from error
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise CaptureError(f"Unreadable scanner data for {page.name}. Keep both originals for review.") from error
 
 
-def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict, meta: dict) -> tuple[int | None, bool]:
+def _private_readback(driver: dict, request: dict, report: dict, dpi: int, count: int, *, pilot: bool) -> bool:
+    """Require coherent scanner geometry before treating alternating pages as a verified pair.
+
+    An old private transfer can lack the readback. Keep it inspectable, withhold its automatic
+    pairing and margin credit. Contradictory evidence is a transfer error at any vintage.
+    """
+    settings = driver.get("settings", {})
+    mode, speed = driver.get("mode"), driver.get("speed", "default")
+    area = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": dpi, "adf-crp": 0, "adf-skew": 0}
+    for name, expected in area.items():
+        if name in settings and (type(settings[name]) not in (int, float) or settings[name] != expected):
+            raise CaptureError("Scanner crop, deskew or scan area disagrees with the original card window.")
+    if ((mode is not None and mode not in card_driver.MODES) or speed not in ("default", *card_driver.SPEEDS)
+            or ("verified_window_px" in driver and not card_driver._valid_window(driver["verified_window_px"], dpi))
+            or ("verified_color_bits" in driver and driver["verified_color_bits"] != 24)):
+        raise CaptureError("The scanner mode, color or verified window is inconsistent.")
+    profile = f"{dpi}-{mode}" + (f"-{speed}" if speed != "default" else "")
+    for saved in (request, report):
+        if (("profile" in saved and saved["profile"] != profile)
+                or saved.get("area_mm", [110, 100]) != [110, 100]
+                or saved.get("driver_crop_requested", False) is not False
+                or saved.get("capture_options", driver.get("capture_options")) != driver.get("capture_options")):
+            raise CaptureError("The saved scan profile disagrees with the Epson readback. Review both pages.")
+    pages = driver["pages"]
+    if mode == "overscan-end" and any(
+            a.get("expected_lines") != b.get("expected_lines") for a, b in zip(pages[::2], pages[1::2], strict=True)):
+        raise CaptureError("The front paper end disagrees with the back. Check both saved faces before pairing.")
+    options = card_driver.Options(detail=True) if pilot else card_driver.Options.from_request(request or driver)
+    confirmed = (mode in card_driver.MODES and card_driver.confirmed(
+        driver, "overscan-end" if pilot else mode, "default" if pilot else speed, 600 if pilot else dpi,
+        count // 2, require_readback=True, options=options))
+    if (pilot or request.get("readback_required") or report.get("readback_required")
+            or driver.get("capture_options")) and not confirmed:
+        raise CaptureError("The scanner did not confirm the requested duplex settings. Keep the saved files.")
+    return bool(confirmed and all(key in settings for key in area) and driver.get("verified_dpi") == dpi
+                and driver.get("verified_color_bits") == 24)
+
+
+def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
+              meta: dict) -> tuple[int | None, bool, bool]:
     """Validate a private transfer against every available receipt before using a single page."""
     def get(name: str) -> dict:
         return read_object(folder / name) if name in hashes else {}
 
     report, request, driver = get("report.json"), get("request.json"), get("sane.json")
+    if ("driver" in report and report["driver"] != driver) or any(
+            key in report and report[key] != value for key, value in request.items()):
+        raise CaptureError("The calibration report, scanner request and driver receipt disagree. "
+                           "Keep the complete original transfer together and check the pairing.")
     pilot = meta.get("pilot_cards", 0) or request.get("pilot_cards", 0) or driver.get("pilot_cards", 0)
     if pilot and (type(pilot) is not int or pilot not in card_driver.PILOT_COUNTS
                   or any(k.get("pilot_cards", pilot) != pilot for k in (meta, request, driver))):
@@ -378,19 +424,14 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict, meta
                    or not all(isinstance(p, dict) and p for p in pages)):
         raise CaptureError("The scanner receipt is incomplete or has an unexpected page count.")
     private = driver.get("backend") == "epsonds-card-v1"
-    if request.get("readback_required") and not private:
+    if (request.get("readback_required") or report.get("readback_required")) and not private:
         raise CaptureError("Missing verified FF-680W scanner readback. Keep this transfer for review.")
+    verified = False
     if private or pilot:
         if not dpi or count % 2 or meta.get("single_sided") or not jpgs:
             raise CaptureError("A private duplex transfer needs both original JPEGs and TIFFs for every card.")
-        if pilot or request.get("readback_required") or driver.get("capture_options"):
-            options = card_driver.Options(detail=True) if pilot else card_driver.Options.from_request(request or driver)
-            if not card_driver.confirmed(driver, "overscan-end" if pilot else driver.get("mode"),
-                                         "default" if pilot else driver.get("speed", "default"),
-                                         600 if pilot else dpi, count // 2, require_readback=True, options=options):
-                raise CaptureError("The scanner did not confirm the requested duplex settings. Keep the saved files.")
-    if pilot and (driver.get("pilot_cards") != pilot or settings.get("adf-crp") != 0 or settings.get("adf-skew") != 0
-                  or settings.get("resolution") != 600 or driver.get("verified_dpi") != 600):
+        verified = _private_readback(driver, request, report, dpi, count, pilot=bool(pilot))
+    if pilot and (not verified or driver.get("pilot_cards") != pilot or driver.get("img_reader") != "v2"):
         raise CaptureError("The Epson did not confirm an uncropped 600 dpi transfer.")
     if "transfer.json" in hashes:
         files = get("transfer.json").get("files")
@@ -437,10 +478,12 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict, meta
                          and driver.get("verified_window_px") == epson_trial.WINDOW
                          and report.get("trial_top_codes") == request.get("trial_top_codes")
                          == list(epson_trial.EARLY_CODES))
-            _check_pair(folder / name, folder / jpeg, info, dpi, pilot=bool(pilot), trial=trial)
+            _check_pair(folder / name, folder / jpeg, info, dpi, pilot=bool(pilot), trial=trial,
+                        window=driver.get("verified_window_px") if private else None,
+                        detail=private and card_driver.Options.from_request(driver).detail)
         elif info.get("transfer") == "JPEG":
             raise CaptureError(f"Missing the original JPEG for {name}.")
-    return dpi, private
+    return dpi, private, verified
 
 
 def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bool = False) -> Load:
@@ -491,7 +534,7 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
                     or digest(origin) != hashes[name]):
                 raise CaptureError(f"{name} changed during transfer. Check the original pages.")
         try:
-            dpi, private = _validate(temp, tifs, jpgs, hashes, meta)
+            dpi, private, verified = _validate(temp, tifs, jpgs, hashes, meta)
         except (TypeError, ValueError, KeyError, OverflowError) as error:
             raise CaptureError("Unreadable scanner receipt. Check the saved transfer.") from error
         # Reimporting the same numbered transfer from another folder is a replay.
@@ -505,7 +548,7 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
         record = {"version": 1, "load_id": key, "files": hashes, "pages": tifs, "settings": meta, "dpi": dpi,
                   "source_digest": fingerprint,
                   "cards": len(tifs) if meta.get("single_sided") else (len(tifs) + 1) // 2}
-        load = Load(key, tuple(target / n for n in tifs), dpi, private, bool(jpgs and private),
+        load = Load(key, tuple(target / n for n in tifs), dpi, private, verified,
                     folder, record, external, external or retry)
         atomic_json(temp / "manifest.json", record)
         if target.is_symlink():

@@ -107,21 +107,44 @@ struct card_chunk {
 	SANE_Int size, back, jpeg, dummy, width, height;
 };
 
+/* v2 requires this IMG's own side for pixels, row metadata and PEN.
+ * An empty poll supplies no evidence for the next reply. On ambiguous
+ * headers only, return the length-checked payload with back = -1 so a
+ * client can retain it separately without assigning it to either page. */
 SANE_Status
-sane_epsonds_card_read_v1(SANE_Handle handle, struct card_chunk *out)
+sane_epsonds_card_read_v2(SANE_Handle handle, struct card_chunk *out)
 {
 	epsonds_scanner *s = (epsonds_scanner *)handle;
 	SANE_Status status;
 	if (!s || !out || !s->card_mode || !s->scanning)
 		return SANE_STATUS_INVAL;
+	*out = (struct card_chunk){0};
+	s->card_img_typed = s->card_img_invalid = SANE_FALSE;
 	s->dummy = -1;
 	s->width_temp = s->height_temp = 0;
 	status = esci2_img(s, &out->size);
+	if (status != SANE_STATUS_GOOD && status != SANE_STATUS_EOF)
+		return status;
 	out->data = s->buf;
+	if (s->card_img_invalid || (!s->card_img_typed &&
+	    (out->size || s->dummy >= 0 || status == SANE_STATUS_EOF))) {
+		out->back = -1;
+		return SANE_STATUS_IO_ERROR;
+	}
 	out->back = s->backside;
 	out->jpeg = s->mode_jpeg;
 	out->dummy = s->dummy;
 	out->width = s->width_temp;
 	out->height = s->height_temp;
+	return status;
+}
+
+/* Existing clients get the same checks without a new error payload. */
+SANE_Status
+sane_epsonds_card_read_v1(SANE_Handle handle, struct card_chunk *out)
+{
+	SANE_Status status = sane_epsonds_card_read_v2(handle, out);
+	if (out && status != SANE_STATUS_GOOD && status != SANE_STATUS_EOF)
+		*out = (struct card_chunk){0};
 	return status;
 }

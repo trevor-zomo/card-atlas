@@ -502,8 +502,9 @@ class PipelineMixin:
                                                   "extra_options", "scan_area_mm", "profile", "calibration"))):
                 raise ApiError("Confirm a fresh load of 1, 3, 4, 5 or 10 loose cards and select the Epson. "
                                "The pilot uses 600 dpi duplex. A rescan takes one card.")
-            if not card_driver.PLUGIN.is_file():
-                raise ApiError("Install the private FF-680W driver on the library computer. No feed started.")
+            if not card_driver.pilot_available():
+                raise ApiError("Build the current FF-680W driver with verified duplex headers on the library "
+                               "computer and check its exports with nm. No feed started.")
         elif "pilot_cards" in options:
             raise ApiError("Use the dedicated FF-680W pilot action. No feed started.")
         batch = str(options.get("batch") or "").strip()

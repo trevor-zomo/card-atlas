@@ -245,6 +245,7 @@ def test_stale_replay_is_rejected_before_discovery_even_after_restart(tmp_path, 
     plugin = tmp_path / "mock-plugin"
     plugin.touch()
     monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+    monkeypatch.setattr(card_driver, "pilot_available", lambda: True)
     monkeypatch.setattr(capture, "list_scanners", lambda: [{"device": DEVICE, "preferred": True}])
     monkeypatch.setattr(capture, "scan_pages", jam)
     first = sync_api(tmp_path)
@@ -501,6 +502,7 @@ def test_second_look_target_becoming_protected_stops_before_feed(tmp_path, monke
     plugin = tmp_path / "stub"
     plugin.touch()
     monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+    monkeypatch.setattr(card_driver, "pilot_available", lambda: True)
 
     def change():
         api.update_card(original["card_id"], {"protection": "manual"})

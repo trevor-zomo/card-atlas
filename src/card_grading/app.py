@@ -549,7 +549,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "version": 1,
             "protected_cards": True,
             "feeder_confirmation": True,
-            "ff680w_pilot": card_driver.PLUGIN.is_file(),
+            "ff680w_pilot": card_driver.pilot_available(),
             "targeted_rescans": True,
             "guided_rescans": True,
             "library_name": resolved.name,

@@ -33,7 +33,19 @@ Epson maps [DFL1, DFL2 and DFL3](https://github.com/mfeldheim/epsonscan2/blob/30
 
 With either option selected, even in Card native, the backend verifies the feeder, window, 24-bit color, both resolution axes, transfer format and JPEG quality in one active `RESA` before issuing `TRDT`. Missing fields, repeated flags, conflicting sensitivity settings or unexpected scanner edits stop the pass before feeding. There is no automatic fallback or retry. The capture options are stored with the pass and never written to the scanner's maintenance settings.
 
+### Duplex image evidence
+
+New verified passes, including the 600 dpi pilot, require `sane_epsonds_card_read_v2` before the feed can start. Rebuild the normal module even if the existing `_epsonds_card_v1.so` already supports JPEG 100. The file name and chunk layout stay the same. New receipts identify the reader in `img_reader`. The legacy reader is available only for a Card native control without capture options. Existing receipts without this field remain readable and cannot establish which IMG headers arrived.
+
+The v2 reader requires each reply carrying pixels, row metadata (`#pst`) or a page end (`#pen`) to identify its own side. It uses the existing four-byte `#typ` convention ending in A or B. Matching side labels can repeat. Back-first replies, interleaved fragments, a separately labelled end and empty polls are allowed. A poll cannot assign the next block's side. Row and end fields must contain complete nonnegative `d` or `i` decimals, with positive dimensions at page end.
+
+These are conservative acceptance rules. Saved JPEGs and receipts do not show whether every firmware version repeats `#typ` on continuations or standalone ends. A unit that omits it will stop the transfer.
+
+Conflicting sides, malformed fields, repeated ends and multiple JPEG streams in one face stop the pass without another start. One JPEG can contain a thumbnail and have trailing NUL padding. Completed pages stay in place, unfinished originals remain in `page_*.part`, and a length-checked block rejected for ambiguous headers is saved separately as `unassigned.part` if it contains bytes. Keep the entire folder together for review. The labels associate blocks with sides but cannot prove which physical card supplied them. Check the count and both faces of every pair.
+
 ## Build & Test (macOS)
+
+For an offline build, supply `--archive /path/to/sane-backends-1.4.0.tar.gz` to `build.py`. It checks the same pinned SHA-256 before applying the patch.
 
 Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-turbo`, `libusb`, `sane-backends`), then run from the repository root:
 
@@ -109,6 +121,7 @@ Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearanc
 | [`epsonds-card.patch`](epsonds-card.patch) | Patch applied to the GPL-2.0-only `epsonds` backend |
 | [`card-inspect.h`](card-inspect.h) | Read-only scanner maintenance/capability inspection helper |
 | [`card-params.h`](card-params.h) | Feeder flag parsing and pre-feed parameter verification |
+| [`card-img.h`](card-img.h) | Per-reply duplex side, row metadata and page-end validation |
 | [`card-scan.h`](card-scan.h) | Private scan configuration, confirmed window and duplex data interface |
 | [`lead-trial.h`](lead-trial.h) | Fixed two-channel adjustment and restoration, compiled only with `--lead-trial` |
 | [`lead_trial.py`](lead_trial.py) | Offline plan and analysis, supervised single-card pass and recovery |
