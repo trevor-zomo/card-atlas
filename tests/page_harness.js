@@ -288,11 +288,26 @@ async function verifyFeeder(html) {
     const receipts = feedRequests.length;
     await action();
     assert.equal(attempts.length, before, "Starting a review must not start a pass");
+    const settings = words($("feed-settings"));
     await confirmFeed();
     assert.equal(attempts.length, before + 1, "Expected one POST per confirmed pass");
     assert.equal(feedRequests.length, receipts + 1, "The POST was missing a valid one-use receipt");
     assert.equal(attempts.at(-1), path);
     assert.ok(!dialog.open);
+    if (path === "/api/scan/ff680w/v1") {
+      const {pilot_cards, second_look} = pass();
+      assert.match(settings, /Each pass needs fresh approval.*safe feeding.*scanner, paper and count/);
+      assert.match(settings, /Check count, order, condition and both saved faces after each pass.*Stop on any mismatch/);
+      if (second_look) {
+        assert.match(settings, /same face up.*same copy 180°.*opposite edge.*One approved physical copy.*front to front and back to back/);
+        assert.doesNotMatch(settings, /20 cards|20-card plan/);
+      } else if (pilot_cards === 3) {
+        assert.match(settings, /3-card pass is separate/);
+        assert.doesNotMatch(settings, /then 4/);
+      } else {
+        assert.match(settings, /20 cards.*1 \+ 4 \+ 5 \+ 10 new cards in separate passes.*Never rescan the stack/);
+      }
+    } else assert.doesNotMatch(settings, /20 cards|20-card plan|fresh approval/);
     if (path !== "/api/calibration/v1") assert.equal(pass().check_before_add, true);
   };
   page.document.querySelector = selector => selector === "main" ? $("main") : null;
@@ -377,9 +392,11 @@ async function verifyFeeder(html) {
       request_id:pass().request_id});
   };
   const notice = html.match(/<dialog id="feed-dialog"[\s\S]*?<\/dialog>/)[0];
+  assert.match(notice, /aria-describedby="feed-settings feed-safety feed-stop"/);
   for (const word of ["inexpensive","flat","undamaged","loose","plain","uncoated","paper","plastic","sleeves","protected",
     "holders","valuable","graded","thick stack","bends","resistance","misfeeds","damage","count",
-    "unknown stock","jams","missing cards","saved originals","No automatic retry","Confirm every pass"])
+    "unknown stock","jams","double feeds","lost connection","Do not reload","missing cards","saved originals",
+    "No automatic retry","Confirm every pass"])
     assert.ok(notice.includes(word), "Missing warning about " + word);
   state.scanner = true;
   state.jobs.scan = null;

@@ -534,6 +534,15 @@ function reviewFeed(build) {
     h("strong", {}, [state.home.source.name || state.library, body.batch && "Box " + body.batch, target].filter(Boolean).join(" · ")),
     h("span", {}, detail), h("small", {}, "Scanner · " + body.device),
     body.second_look ? h("small", {}, "Keep the same face up. Rotate the same copy 180° so the opposite edge goes first.") : "");
+  if (body.pilot_cards) {
+    const plan = body.second_look ? "One approved physical copy only. Match front to front and back to back." :
+      count === 3 ? "This 3-card pass is separate from the 20-card plan." :
+      "For 20 cards, use 1 + 4 + 5 + 10 new cards in separate passes. Never rescan the stack.";
+    $("feed-settings").append(
+      h("span", {}, "Each pass needs fresh approval. Verify safe feeding for this scanner, paper and count."),
+      h("span", {}, plan),
+      h("span", {}, "Check count, order, condition and both saved faces after each pass. Stop on any mismatch."));
+  }
   $("feed-load").textContent = count ? "I’ve loaded exactly " + cardsOf(count) + " for this pass." :
     "I’ve loaded only the cards for this pass.";
   const check = $("feed-check"), start = $("feed-start");

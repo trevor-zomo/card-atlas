@@ -212,14 +212,37 @@ def test_backing_and_result_cannot_be_edited_into_stronger_evidence(change):
     assert app_cards.card_view(damaged)["grade_review"]["level"] == "unrated"
 
 
+def backed_pass(library, n):
+    """Record a distinct one-card duplex pass, including its real position receipt."""
+    row = backed_row(n)
+    folder = library / f"Box-20261228-120000-{n:06}"
+    folder.mkdir()
+    (library / ".scan_requests/loads").mkdir(parents=True, exist_ok=True)
+    meta = scanner_evidence.start_acquisition(library, folder, dict(
+        batch="Box", spool=folder.name, load_id=row["load_id"], dpi=600, single_sided=False, turned_sides=["front"]))
+    for i in (1, 2):
+        Image.new("RGB", (47, 59), (n, i, 4)).save(folder / f"page_{i:04d}.tif", dpi=(600, 600))
+    scanner_evidence.record_transfer(library, folder, meta, sorted(folder.glob("*.tif")))
+    load = scanner_evidence.archive(folder, library, {})
+    row.update(scanned_at="2026-12-28T12:00:00", source_digest=load.record["source_digest"],
+               manifest_sha256=scanner_evidence.digest(load.pages[0].parent / "manifest.json"))
+    for face, page in zip(("front", "back"), load.pages, strict=True):
+        assert row[face + "_original"] == page.relative_to(library).as_posix()
+        row[face + "_input_sha256"] = load.record["files"][page.name]
+        row[face + "_backing_sha256"] = scan_backing.page_checksum(row, face)
+    return row
+
+
 def test_backing_belongs_to_the_input_page_and_the_whole_linked_group(tmp_path, monkeypatch):
-    a, b = backed_row(1), backed_row(2)
+    a, b = backed_pass(tmp_path, 1), backed_pass(tmp_path, 2)
     b.update(duplicate="rescan", same_as=a["card_id"])
     combined = full_reading(a, b)
     a.update(combined)
     b.update(combined)
     monkeypatch.setattr(app_cards, "intact_sources", lambda *_: True)
     assert not evidence_checks.holds(tmp_path, [a, b])
+    no_receipt = b | {"manifest_sha256": ""}
+    assert evidence_checks.holds(tmp_path, [a, no_receipt]) == {r["card_id"]: "positions" for r in (a, b)}
     assert evidence_checks.holds(tmp_path, [a]) == {a["card_id"]: "missing"}
     other = b | {k: a[k] for k in ("front_backing", "front_backing_sha256")}
     assert scan_backing.issue(other) == "record"
