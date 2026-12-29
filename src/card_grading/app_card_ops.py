@@ -892,7 +892,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
-            if not intact_sources(self.library, row):
+            if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             with activity.media(self.library, activity.image_paths([row], ("front", "back"))) as saved:

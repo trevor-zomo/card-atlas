@@ -298,11 +298,13 @@ def photo_card(seed):
     return card
 
 
-def print_card():
+def print_card(index):
     """A card whose inside is lines of small print in one ink, as a back is."""
     card = make_card((215, 190, 60))
     for top in range(60, 990, 12):
         card.paste((30, 30, 30), (70, top, 680, top + 5))
+    # The two backs look alike, but each is an independent page in this orientation test.
+    card.paste((30, 30, 30), (80, 80, 120 + index * 30, 84))
     return card
 
 
@@ -325,7 +327,7 @@ def test_assess_puts_cards_right_that_were_saved_back_first(server, library, tmp
     scans.mkdir()
     for number in range(2):
         photo_card(number).save(scans / f"card{number}.jpg", dpi=(300, 300))
-        print_card().save(scans / f"card{number}_b.jpg", dpi=(300, 300))
+        print_card(number).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
     capture.import_cards(capture.pair_scans(list(scans.iterdir())), library, "box02")
     # as a version before this one saved them: back first, read by the model, and no word about the sides
     columns, rows = app.read_catalogue(library)

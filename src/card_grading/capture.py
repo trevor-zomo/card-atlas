@@ -1367,8 +1367,10 @@ def swap_sides(library: Path, row: dict) -> None:
     # That swap is finished and not begun again: the pairs before it have been swapped already
     interrupted = next((i for i, spare in enumerate(spares) if spare.is_file()), None)
     if interrupted is None:
-        for side in ("front", "back"):
+        for side, path in zip(("front", "back"), pairs[0], strict=True):
             scanner_evidence.require_crop(library, row, side)
+            if not scanner_evidence.file_stamp(path):
+                raise CaptureError(f"Restore the saved {side} image before swapping sides.")
     for i, ((front, back), spare) in enumerate(zip(pairs, spares, strict=True)):
         if interrupted is not None and i < interrupted:
             continue
@@ -2317,12 +2319,20 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     folder_upload = any(card.pairing for card in card_scans)
     # The public Python importer also accepts loose pairs without a folder or scanner receipt.
     # Freeze external files only. These remain editable working images with no acquisition claim.
-    direct = set()
+    direct, direct_pairs = set(), set()
     if receipt.channel == "pages" and not (archived or transfer or folder_upload or photo or protected):
         root = library.resolve()
-        direct = {i for i, sides in enumerate(loaded) if not card_scans[i].replacement
-                  and all(p and p.path and p.source and not p.camera and not p.protected
-                          and not p.source.resolve().is_relative_to(root) for p in sides)}
+        for i, scan in enumerate(card_scans):
+            sides = loaded[i]
+            if not scan.back or scan.replacement or any(not p or p.camera or p.protected for p in sides):
+                continue
+            if all(p.path for p in sides):
+                direct_pairs.add(i)
+            # An unreadable side has a temporary fragment as its source. Use the
+            # submitted paths to decide ownership and keep the readable original.
+            if any(p.path for p in sides) and not any(
+                    path.resolve().is_relative_to(root) for path in (scan.front, scan.back)):
+                direct.add(i)
     for index, sides in enumerate(loaded):
         if not archived and (folder_upload or index in direct or protected or any(p and p.protected for p in sides)):
             _stage_sources(sides)
@@ -2402,8 +2412,16 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
         rows, fingerprints = [], {}
         previous_pairs = known_pairs(existing)
-        contested = conflicting_pairs(ordered, existing) if transfer or recovery else (
-            folder_conflicts(ordered, existing, mispaired) if folder_upload else set())
+        if transfer or recovery:
+            contested = conflicting_pairs(ordered, existing)
+        elif folder_upload:
+            contested = folder_conflicts(ordered, existing, mispaired)
+        elif direct_pairs:
+            # Keep positions aligned while excluding fragments and photos.
+            candidates = [pair if i in direct_pairs else [None, None] for i, pair in enumerate(ordered)]
+            contested = folder_conflicts(candidates, existing, mispaired)
+        else:
+            contested = set()
         for index, sides in enumerate(ordered):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
@@ -2478,7 +2496,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             for side, page in zip(("front", "back"), sides, strict=True):
                 warnings = page.warnings if page and page.path else ("missing",) if transfer or recovery or page else ()
                 issues.extend({"code": code, "side": side} for code in warnings)
-            reused = index in contested and card_scans[index].pairing == "named"
+            reused = index in contested and (index in direct_pairs or card_scans[index].pairing == "named")
             if reused and not any(w["code"] == "reuse" for w in issues):
                 issues.append({"code": "reuse", "side": ""})
             warning = pair_warning(sides, previous_pairs) or (REUSED_PAGE if index in contested and not reused else "")

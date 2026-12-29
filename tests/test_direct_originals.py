@@ -1,5 +1,7 @@
 """A loose pair of external inputs gets a byte archive without scanner or replay authority."""
 
+import csv
+import io
 from contextlib import closing
 
 import pytest
@@ -7,15 +9,19 @@ import pytest
 from card_grading import (
     app,
     app_cards,
+    backup,
     capture,
     evidence_checks,
     grader,
+    identify,
     measurement_review,
+    repairs,
     rescan_center,
     scan_backing,
     scanner_evidence,
 )
 from test_export_backing import page
+from test_repairs import card, encoded
 
 
 @pytest.fixture
@@ -142,3 +148,160 @@ def test_changed_staging_cannot_publish_mismatched_originals(tmp_path, pages):
     assert not app.read_catalogue(library)[1]
     assert not list((library / "originals").rglob("*.jpg"))
     assert not list((library / "images").rglob("*.jpg"))
+
+
+@pytest.mark.parametrize("shared", ["front", "back"])
+@pytest.mark.parametrize("when", ["same", "earlier", "during_review"])
+def test_direct_pairs_with_a_reused_page_need_an_independent_image(tmp_path, pages, shared, when):
+    library = tmp_path / "library"
+    alternate = tmp_path / "other.jpg"
+    changed = page(2 if shared == "front" else 1, (778, 1078))
+    changed.paste("teal", (130, 310, 518, 426))
+    changed.save(alternate, quality=98, dpi=(300, 300))
+    old = capture.CardScan(*pages)
+    copy = tmp_path / "copy.jpg"
+    copy.write_bytes((old.front if shared == "front" else old.back).read_bytes())
+    other = capture.CardScan(copy, alternate) if shared == "front" else capture.CardScan(alternate, copy)
+
+    def check(*args):
+        if when == "during_review":
+            capture.import_cards([old], library, "First")
+        return {}
+
+    if when == "earlier":
+        capture.import_cards([old], library, "First")
+    pairs = [old, other] if when == "same" else [other]
+    capture.import_cards(pairs, library, "Box", preserve_sides=True, on_check=check)
+    with closing(app.CardApp(library, "", "")) as api:
+        _, rows = app.read_catalogue(library)
+        assert len(rows) == 2
+        assert [capture.reused_source(r) for r in rows] == [when == "same", True]
+        assert all(app_cards.intact_sources(library, r) and not r.get("duplicate") for r in rows)
+        for row in rows if when == "same" else rows[1:]:
+            cid = row["card_id"]
+            assert not identify.needs_read(row, redo=True) and not grader.batch_eligible(row)
+            assert evidence_checks.problem(library, rows, cid, grading=True) == "pair"
+            with pytest.raises(app.ApiError) as blocked:
+                api.measure_card(cid)
+            assert blocked.value.status == 409
+            api.update_card(cid, {"triage": "submit", "own_grade": "8", "price_psa8": "150"})
+        submitted = list(csv.DictReader(io.StringIO(api.submission_csv().decode())))
+        assert len(submitted) == len(pairs)
+        assert all(not r["scan_grade"] and not r["judged_grade"] and not r["est_net_gain"] for r in submitted)
+
+
+def test_distinct_backs_and_repeated_complete_pairs_stay_separate(tmp_path, pages):
+    library = tmp_path / "library"
+    front, back = pages
+    changed = []
+    for i in (1, 2):
+        path = tmp_path / f"another{i}.jpg"
+        page(i, (778, 1078)).save(path, quality=98, dpi=(300, 300), comment=b"another exposure")
+        changed.append(path)
+    pairs = [capture.CardScan(*pages), capture.CardScan(back, front), capture.CardScan(*changed)]
+    rows = capture.import_cards(pairs, library, "Box", preserve_sides=True)
+    assert len(rows) == 3 and not any(r.get("duplicate") or capture.pair_flagged(r) for r in rows)
+    assert len({r[s + "_original"] for r in rows for s in ("front", "back")}) == 6
+    assert not rescan_center._exact_replay(library, rows[0], rows[1])
+
+
+@pytest.mark.parametrize("lost", ["front", "back"])
+def test_swap_requires_both_working_images_before_moving_either(tmp_path, pages, lost):
+    library = tmp_path / "library"
+    row, = capture.import_cards([capture.CardScan(*pages)], library, "Box")
+    cid = row["card_id"]
+    with closing(app.CardApp(library, "", "")) as api:
+        _, before = app.read_catalogue(library)
+        files = {library / row[s + "_file"]: (library / row[s + "_file"]).read_bytes() for s in ("front", "back")}
+        missing = library / row[lost + "_file"]
+        missing.unlink()
+        with pytest.raises(app.ApiError) as blocked:
+            api.swap_card(cid)
+        assert blocked.value.status == 409
+        with pytest.raises(capture.CaptureError):
+            capture.swap_sides(library, row)
+        assert app.read_catalogue(library)[1] == before
+        assert not missing.exists() and not list(missing.parent.glob("*.swap"))
+        missing.write_bytes(files[missing])
+        assert all(p.read_bytes() == data for p, data in files.items())
+        api.swap_card(cid)
+        swapped, = app.read_catalogue(library)[1]
+        assert swapped["front_original"] == row["back_original"]
+        assert app_cards.intact_sources(library, swapped)
+
+
+@pytest.mark.parametrize("damaged", ["front", "back"])
+def test_a_damaged_direct_pair_keeps_both_inputs_through_backup_and_repair(tmp_path, pages, damaged):
+    library, copies = tmp_path / "library", tmp_path / "copies"
+    copies.mkdir()
+    sides = dict(zip(("front", "back"), pages, strict=True))
+    good = "back" if damaged == "front" else "front"
+    exact = sides[good].read_bytes()
+    fragment = sides[damaged].read_bytes()[:80]
+    sides[damaged].write_bytes(fragment)
+
+    def review(*args):
+        for path in pages:
+            path.unlink()
+        return {}
+
+    row, = capture.import_cards([capture.CardScan(*pages)], library, "Box", preserve_sides=True, on_check=review)
+    assert row["scan_pairing"] == "direct" and capture.unreadable_side(row)
+    assert not row[damaged + "_file"] and not row.get(damaged + "_original")
+    assert not app_cards.intact_sources(library, row)
+    backup.back_up(library, copies)
+    for root in (library, copies / library.name):
+        current, = app.read_catalogue(root)[1]
+        assert capture.pair_flagged(current)
+        assert (root / current[good + "_original"]).read_bytes() == exact
+        assert (root / current[damaged + "_fragment"]).read_bytes() == fragment
+        assert scanner_evidence.matches(root / current[good + "_original"], current[good + "_input_sha256"])
+    cid = row["card_id"]
+    with closing(app.CardApp(library, "", "")) as api:
+        api.reader_state = lambda **kwargs: {"reachable": False}
+        options = dict(card_id=cid, side=damaged, photo=encoded(card(17)),
+                       version=repairs.detail(api, cid)["card"]["version"])
+        preview = repairs.preview(api, options)
+        repairs.apply(api, options | dict(preview=preview["preview"], verified=True))
+        repaired, = app.read_catalogue(library)[1]
+        assert app_cards.intact_sources(library, repaired) and repaired["capture_source"] == "photo"
+        assert (library / repaired[good + "_original"]).read_bytes() == exact
+        assert (library / repaired[damaged + "_fragment"]).read_bytes() == fragment
+
+
+def test_replacing_the_conflicting_face_releases_only_that_hold(tmp_path, pages):
+    library = tmp_path / "library"
+    capture.import_cards([capture.CardScan(*pages)], library, "Box", preserve_sides=True)
+    different = tmp_path / "different.jpg"
+    card(83).save(different, dpi=(300, 300))
+    conflict, = capture.import_cards([capture.CardScan(different, pages[1])], library, "Other", preserve_sides=True)
+    cid = conflict["card_id"]
+    with closing(app.CardApp(library, "", "")) as api:
+        api.reader_state = lambda **kwargs: {"reachable": False}
+        assert capture.reused_source(conflict)
+        options = dict(card_id=cid, side="back", photo=encoded(card(17)),
+                       version=repairs.detail(api, cid)["card"]["version"])
+        with pytest.raises(app.ApiError) as refused:
+            repairs.preview(api, options | {"side": "front"})
+        assert refused.value.status == 409
+        preview = repairs.preview(api, options)
+        repairs.apply(api, options | dict(preview=preview["preview"], verified=True))
+        first, repaired = app.read_catalogue(library)[1]
+        assert not capture.pair_flagged(repaired) and app_cards.intact_sources(library, repaired)
+        assert repaired["capture_source"] == "photo" and not repaired.get("duplicate")
+        assert first["back_input_sha256"] != repaired["back_input_sha256"]
+        assert (library / first["back_original"]).read_bytes() == pages[1].read_bytes()
+        assert (library / conflict["back_original"]).read_bytes() == pages[1].read_bytes()
+
+
+def test_an_incomplete_or_replacement_pair_does_not_dispute_an_intact_direct_pair(tmp_path, pages):
+    library = tmp_path / "library"
+    broken, photo = tmp_path / "bad.jpg", tmp_path / "photo.jpg"
+    broken.write_bytes(b"unfinished page")
+    card(88).save(photo)
+    rows = capture.import_cards([capture.CardScan(*pages), capture.CardScan(broken, pages[1]),
+                                 capture.CardScan(photo, pages[1], replacement=True)],
+                                library, "Box", preserve_sides=True)
+    assert not capture.pair_flagged(rows[0])
+    assert capture.unreadable_side(rows[1]) and not capture.reused_source(rows[1])
+    assert rows[2]["capture_source"] == "photo" and not rows[2].get("front_original")
