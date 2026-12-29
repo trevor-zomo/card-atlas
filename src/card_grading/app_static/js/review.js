@@ -13,7 +13,8 @@ function borderShare(card) {
 }
 
 function gradeSummary(card) {
-  if (disputedReturn(card)) return {source:"none", grade:null, comparison:null, recommendation:"Check PSA history",
+  if (disputedReturn(card)) return {source:"none", grade:null, comparison:null,
+    recommendation:card.grading_status === "submitted" ? "At PSA · Check PSA history" : "Check PSA history",
     reason:card.grading_conflict || "Check the physical copy and the original submission in Card history."};
   if (aiGradingPaused(card)) {
     const comparison = manualQueueComparison(card);

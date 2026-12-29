@@ -212,7 +212,17 @@ def test_only_verified_turns_preserve_a_return_even_through_a_holder(api):
 
 def test_pending_return_still_requires_the_exact_submitted_pair(api):
     submitted = submit(api, A)
+    frozen = ledger(api)
+    assert not view(api)["grading_conflict"]
     change = api.rotate_card(A, "back", 90)
+    present = view(api)
+    assert present["grading_status"] == "submitted"
+    assert present["grading_conflict"] == specimens.PENDING_CONFLICT
+    assert present["location"]["title"].startswith("At PSA · Check PSA history")
+    assert present["grade_review"]["ai_paused"] and not present["grading_gain"]
+    assert not present["submission_eligible"] and present["triage"] != "submit"
+    assert A in specimens.at_psa(api.library, app.read_catalogue(api.library)[1])
+    assert ledger(api) == frozen
     with pytest.raises(app.ApiError, match="changed"):
         specimens.record(api, returned(submitted))
     with pytest.raises(app.ApiError, match="original submission"):
@@ -225,8 +235,11 @@ def test_pending_return_still_requires_the_exact_submitted_pair(api):
     with pytest.raises(app.ApiError, match="original submission"):
         specimens.record(api, returned(specimens.detail(api, A)))
     assert view(api)["grading_status"] == "submitted"
+    assert view(api)["grading_conflict"] == specimens.PENDING_CONFLICT
+    assert ledger(api) == frozen
     original.write_bytes(data)
     catalogue.upsert_card(api.library, {"card_id": A, "back_input_sha256": digest(original)})
+    assert not view(api)["grading_conflict"] and ledger(api) == frozen
     assert specimens.record(api, returned(specimens.detail(api, A)))["records"][0]["status"] == "returned"
 
 

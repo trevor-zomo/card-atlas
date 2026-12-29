@@ -3,18 +3,20 @@
 import pytest
 
 from card_grading import app, catalogue, evidence_checks, prices, specimens
-from test_returned_evidence import ledger, result, view
+from test_returned_evidence import ledger, result, submit, view
 from test_submission_evidence import sample, saved
 
 
-def test_disputed_return_pauses_the_queue_until_current_evidence_is_restored(tmp_path):
+@pytest.mark.parametrize("state", ["returned", "submitted"])
+def test_disputed_return_pauses_the_queue_until_current_evidence_is_restored(tmp_path, state):
     with saved(tmp_path, [sample("1", own_grade="", price_product=prices.BY_HAND)]) as api:
-        result(api, "1")
-        assert view(api, "1")["grading_status"] == "returned"
+        (result if state == "returned" else submit)(api, "1")
+        assert view(api, "1")["grading_status"] == state
         frozen = ledger(api)
         api.update_card("1", {"player": "OTHER PLAYER"})
         _, rows = app.read_catalogue(tmp_path)
-        assert view(api, "1")["grading_status"] == "conflict"
+        assert view(api, "1")["grading_status"] == ("conflict" if state == "returned" else "submitted")
+        assert view(api, "1")["grading_conflict"]
         assert not evidence_checks.holds(tmp_path, rows)
         assert evidence_checks.problem(tmp_path, rows, "1", grading=True)
         assert "PSA" in view(api, "1")["grade_review"]["advice"]
@@ -23,7 +25,8 @@ def test_disputed_return_pauses_the_queue_until_current_evidence_is_restored(tmp
         api.update_card("1", {"player": "TEST PLAYER"})
         _, restored = app.read_catalogue(tmp_path)
         assert not evidence_checks.holds(tmp_path, restored, grading=True)
-        assert view(api, "1")["grading_status"] == "returned"
+        assert view(api, "1")["grading_status"] == state
+        assert not view(api, "1")["grading_conflict"]
         assert ledger(api) == frozen
 
 

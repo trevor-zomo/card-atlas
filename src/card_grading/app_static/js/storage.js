@@ -9,8 +9,10 @@ function cardLocation(card) {
   const place = card?.location?.title || card?.batch || "";
   if (!card || !disputedReturn(card)) return place;
   // A previous server could prefix a stale result directly to the storage title.
-  const actual = place.replace(/^(?:PSA [0-9.]+|Check PSA history)(?: · |$)/, "");
-  return ["Check PSA history",actual].filter(Boolean).join(" · ");
+  const waiting = card.grading_status === "submitted";
+  const title = waiting ? place.replace(/^At PSA(?: · |$)/,"") : place;
+  const actual = title.replace(/^(?:PSA [0-9.]+|Check PSA history)(?: · |$)/, "");
+  return [waiting && "At PSA","Check PSA history",actual].filter(Boolean).join(" · ");
 }
 const pullReasons = item => item.kinds.map(k => pullKinds[k]).join(" · ") || "Return to storage";
 

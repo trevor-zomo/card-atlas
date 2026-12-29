@@ -31,6 +31,8 @@ AT_PSA = "This copy is already at PSA."
 RETURN_CONFLICT = ("The current scans or identification do not confirm this PSA return. "
                    "Check the physical copy against the original submission in Card history.")
 LINK_CONFLICT = "Linked scans have separate PSA returns. Check the copy links and each card’s history."
+PENDING_CONFLICT = ("The scans or identification changed. "
+                    "Check the original submission in Card history before recording a grade.")
 SOURCES = ("PSA holder", "PSA grade report")
 IDENTITY = ("year", "brand", "card_number", "player")
 SNAPSHOT = (*IDENTITY, "card_code", "dpi", "card_id", "scanned_at", "ai_grade", "ai_expected", "ai_probs",
@@ -194,9 +196,12 @@ class _Projection(NamedTuple):
     day: str = ""
     graded: dict | None = None
     conflict: str = ""
+    pending: bool = False
 
     @property
     def status(self):
+        if self.pending:
+            return "submitted"
         if self.conflict:
             return "conflict"
         return "returned" if self.graded else "submitted" if self.day else ""
@@ -293,6 +298,14 @@ def _supports_return(library, row, saved, graded):
         for side, digest in hashes.items())
 
 
+def _pending_matches(library, row, link, capture_id, saved, hashes, sources):
+    """A card still away requires the unchanged submission, including both original pages."""
+    return (link["capture_id"] == capture_id and _key(row) == _key(saved)
+            and len(hashes) == 2 and hashes == saved.get("hashes")
+            and all(saved.get(key) == (row.get(key) or "") for key in (*IDENTITY, "dpi"))
+            and _sources_match(library, row, saved, sources))
+
+
 def projections(library, rows, *, links=None, selected=None):
     """Project the last active submission, checking the capture that actually went to PSA.
 
@@ -318,13 +331,22 @@ def projections(library, rows, *, links=None, selected=None):
         if sid in latest and latest[sid][0] != cid:
             ambiguous.add(sid)
         latest[sid] = cid, cap, day, saved, result
-    returned = {cid for cid, _, _, _, result in latest.values() if result}
-    holds = evidence_checks.holds(library, rows, returned) if returned else {}
+    owned = {cid for cid, *_ in latest.values()}
+    holds = evidence_checks.holds(library, rows, owned) if owned else {}
     cards = {row["card_id"]: row for row in rows}
     current = {}
     for sid, (cid, cap, day, saved, result) in latest.items():
         if result is None:
-            current[sid] = _Projection(day)
+            # Even a disputed pending record must keep the physical handling restrictions.
+            row = cards[cid]
+            if sid in ambiguous:
+                problem = "Linked scans have separate PSA records. Check the copy links and Card history."
+            elif holds.get(cid) or not _pending_matches(library, row, links[cid], cap, json.loads(saved),
+                                                        face_hashes(library, row), _sources(library, row)):
+                problem = PENDING_CONFLICT
+            else:
+                problem = ""
+            current[sid] = _Projection(day, conflict=problem, pending=True)
         elif sid in ambiguous:
             current[sid] = _Projection(day, conflict=LINK_CONFLICT)
         else:
@@ -365,10 +387,10 @@ def enrich(library, rows, views, settings, *, price_issues=None):
             _not_raw(view, *entry)
 
 
-def _not_raw(view, day, graded, conflict):
+def _not_raw(view, day, graded, conflict, pending):
     """Take back what a view says of a raw card in its box: this copy is at PSA, or came back with a grade."""
     if conflict:
-        place, reason = "Check PSA history", conflict
+        place, reason = ("At PSA · Check PSA history" if pending else "Check PSA history"), conflict
         view.update(submission_eligible=False, grading_note=reason, judged_grade="", judged_price="", ai_ev=None,
                     grading_gain="", long_grade="", long_price="", long_gain="")
         for rung in view.get("ladder", ()):
@@ -386,7 +408,7 @@ def _not_raw(view, day, graded, conflict):
         view["set_aside"] = "; ".join(why for why in view["set_aside"].split("; ")
                                       if not why.removeprefix("could be ").startswith(
                                           ("worth grading: about ", "Check the physical card. The quote of ")))
-    else:
+    if pending:
         view.update(set_aside="", triage="" if view["triage"] == "submit" else view["triage"])
 
 
@@ -472,10 +494,8 @@ def _context(library, rows, cid):
                 library, "SELECT capture_id,snapshot FROM grading_submissions "
                          "WHERE specimen_id=? AND result IS NULL AND voided_at IS NULL", (sid,)):
             saved = json.loads(snapshot)
-            if (link["capture_id"] != cap or hashes != saved.get("hashes")
-                    or not _sources_match(library, row, saved, sources)
-                    or any(saved[k] != (row.get(k) or "") for k in (*IDENTITY, "dpi"))):
-                block = "The scans or identification changed. Check the original submission before recording a grade."
+            if not _pending_matches(library, row, link, cap, saved, hashes, sources):
+                block = PENDING_CONFLICT
     if linked_records or any(entry["status"] == "returned" for entry in entries):
         current = projections(library, rows, links=links, selected={cid}).get(cid)
         if current and current.conflict:

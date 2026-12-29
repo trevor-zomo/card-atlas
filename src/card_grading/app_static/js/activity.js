@@ -241,6 +241,24 @@ function submittedCopy(item) {
 }
 
 // This copy's confirmed submissions are separate from its shortlist and editable personal grade.
+function matchingGradingHistory(info,card) {
+  if (!info || !info.version || !info.capture_id || info.capture_id !== card.capture_id ||
+      !info.specimen_id || !info.card_id || info.card_id !== card.card_id ||
+      !Array.isArray(info.captures) || !Array.isArray(info.records)) return false;
+  const ids = new Set();
+  for (const record of info.records) {
+    if (!record?.id || !record.card_id || ids.has(record.id) ||
+        !["submitted","returned","voided"].includes(record.status)) return false;
+    ids.add(record.id);
+  }
+  // An older capture can retain its own blocked ledger after being linked to a different specimen.
+  if (info.specimen_id !== card.specimen_id)
+    return !!info.blocked && !info.captures.length && info.records.length > 0 &&
+      info.records.every(r => r.card_id === card.card_id);
+  const matches = info.captures.filter(c => c?.card_id === card.card_id || c?.capture_id === info.capture_id);
+  return matches.length === 1 && matches[0].card_id === card.card_id && matches[0].capture_id === info.capture_id;
+}
+
 async function gradingPanel(host, card) {
   const panel = {host, key:historyKey(card)};
   historyState.panel = panel;
@@ -251,14 +269,15 @@ async function gradingPanel(host, card) {
   try { info = await api("/api/grading?card_id=" + encodeURIComponent(card.card_id)); }
   catch (error) { if (fresh()) retry(error); return; }
   if (!fresh()) return;
-  // A linked scan can have its own earlier, blocked submission record.
-  if (info.card_id !== card.card_id || (info.specimen_id !== card.specimen_id && !info.blocked) ||
-      info.capture_id !== card.capture_id || panel.key !== historyKey(centerCards().get(card.card_id)))
+  if (!matchingGradingHistory(info,card) || panel.key !== historyKey(centerCards().get(card.card_id)))
     return retry(new Error("The card changed. Check the current copy before using its grading history."));
   const latest = info.records.find(item => item.status !== "voided");
   const waiting = latest?.status === "submitted";
-  const blocked = info.blocked || card.grading_conflict ||
+  const stale = (latest?.status || "") !== (card.grading_status || "") ||
+    (latest && latest.card_id !== card.card_id);
+  const conflict = info.blocked || card.grading_conflict ||
     (disputedReturn(card) && "Check the physical copy against its original PSA submission.");
+  const blocked = conflict || (stale && "The PSA record changed. Reload the collection before editing it.");
   const subject = [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ");
   const heading = h("div", {className:"psa-heading"},
     h("h3", {}, nice(card.player) || "Professional grading"), centerText(subject || card.card_id),
@@ -300,7 +319,7 @@ async function gradingPanel(host, card) {
     else if (!waiting && !blocked)
       actions.append(centerButton(latest ? "Record another submission" : "Record PSA submission",
         () => edit("submit"), "primary"));
-    if (latest?.card_id === card.card_id)
+    if (latest?.card_id === card.card_id && (!stale || conflict))
       actions.append(centerButton(blocked ? "Review voiding this submission" : "Void record", () => edit("void")));
   }
   function edit(action) {

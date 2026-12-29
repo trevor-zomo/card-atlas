@@ -4070,7 +4070,7 @@ function checkGuideTitles(run) {
       capture_id:"scan",specimen_id:"physical",location:{title:"PSA 6 · Box 3"},
       review_summary:{recommendation:"PSA 6",reason:"Certificate 01020304"}};
     const info = {card_id:"item",original_card_id:"item",specimen_id:"physical",capture_id:"scan",
-      records:[sent],captures:[{}],version:"frozen",blocked:""};
+      records:[sent],captures:[{card_id:"item",capture_id:"scan"}],version:"frozen",blocked:""};
     const allHistory = node => node && typeof node === "object" ? [node,...node.children.flatMap(allHistory)] : [];
     const collapsed = node => node.tagName === "DETAILS" && !node.open ? "" :
       typeof node === "object" ? node.children.map(collapsed).join(" ") : String(node);
@@ -4122,6 +4122,29 @@ function checkGuideTitles(run) {
     await preview(row,{capture_id:"other"});
     assert.match(words(history),/card changed/);
     assert.doesNotMatch(words(history),/PSA 6|01020304/);
+    for (const malformed of [{captures:[{}]}, {captures:[...info.captures,...info.captures]},
+      {captures:[{card_id:"item",capture_id:"another"}]}, {records:[sent,sent]},
+      {records:[{...sent,id:""}]}, {records:[{...sent,status:"unknown"}]}, {version:""},
+      {specimen_id:"other",blocked:"Warning",captures:[...info.captures]},
+      {specimen_id:"other",blocked:"Warning",captures:[],records:[{...sent,card_id:"wrong"}]}]) {
+      await preview(row,malformed);
+      assert.match(words(history),/card changed/);
+      assert.doesNotMatch(words(history),/PSA 6|01020304|[Vv]oid|Record returned/);
+    }
+    const sentOnly = {...sent,status:"submitted",grade:"",certificate:""};
+    await preview(row,{records:[sentOnly]});
+    assert.doesNotMatch(words(history),/Record returned|[Vv]oid|Record another submission/);
+    const waiting = {...row,grading_status:"submitted",grading_conflict:"Check this original submission.",
+      location:{title:"At PSA · Check PSA history · Box 3"}};
+    await preview(waiting,{records:[sentOnly],blocked:waiting.grading_conflict});
+    assert.equal(cardLocation(waiting),"At PSA · Check PSA history · Box 3");
+    assert.equal(gradeSummary(waiting).recommendation,"At PSA · Check PSA history");
+    assert.ok(FILTER_TESTS.submitted(waiting) && requiresNonFeeder(waiting) && aiGradingPaused(waiting));
+    assert.doesNotMatch(words(history),/Record returned/);
+    assert.match(words(history),/Review voiding/);
+    await preview({...waiting,grading_conflict:""},{records:[sentOnly]});
+    assert.match(words(history),/Record returned grade/);
+    setHistory(row);
     let finishHistory;
     page.fetch = () => new Promise(resolve => { finishHistory = () => resolve(response(info)); });
     const staleHistory = gradingPanel(history,row);
