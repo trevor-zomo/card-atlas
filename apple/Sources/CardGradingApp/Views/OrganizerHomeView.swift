@@ -85,7 +85,7 @@ struct OrganizerHomeView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.title2.bold()).monospacedDigit()
                     if let session {
-                        Text(session.message).font(.reading)
+                        Text(FeederReview.displayAdvice(session.message)).font(.reading)
                     } else if let next {
                         Text(next.title).font(.reading.weight(.medium))
                         Text(card?.location?.title ?? next.id).font(.note).foregroundStyle(AppColors.muted)

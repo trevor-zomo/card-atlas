@@ -295,7 +295,7 @@ struct RescanCenterView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Button(card.rescanTitle) { open(card) }.font(.item.weight(.semibold)).buttonStyle(.plain)
                     Text(card.physicalLocation).font(.fine).foregroundStyle(AppColors.muted)
-                    Text(item.reason).font(.note).fixedSize(horizontal: false, vertical: true)
+                    Text(FeederReview.displayAdvice(item.reason)).font(.note).fixedSize(horizontal: false, vertical: true)
                     if !item.locations.isEmpty {
                         Text(item.locationSummary).font(.note.weight(.medium))
                             .foregroundStyle(AppColors.accent).fixedSize(horizontal: false, vertical: true)

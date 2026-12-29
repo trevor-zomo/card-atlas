@@ -107,6 +107,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var protectedCards = false
     public var targetedRescans = false
     public var guidedRescans = false
+    public var ff680wPilot = false
 
     enum CodingKeys: String, CodingKey {
         case ok, app, version, library, host, cards, scanner
@@ -116,6 +117,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case protectedCards = "protected_cards"
         case targetedRescans = "targeted_rescans"
         case guidedRescans = "guided_rescans"
+        case ff680wPilot = "ff680w_pilot"
     }
 
     public init(
@@ -150,6 +152,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         protectedCards = c.decodeFlexibleBool(.protectedCards, default: false)
         targetedRescans = c.decodeFlexibleBool(.targetedRescans, default: false)
         guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: false)
+        ff680wPilot = (try? c.decode(Bool.self, forKey: .ff680wPilot)) ?? false
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
         cards = c.decodeFlexibleInt(.cards) ?? 0
@@ -478,6 +481,19 @@ public struct JobsSnapshot: Decodable, Sendable, Equatable {
 }
 
 // MARK: - Scanner & Failed Scan Models
+
+public enum FeederProfile: String, Sendable {
+    case standard, ff680w
+
+    public static let pilotCounts = [1, 3, 4, 5, 10]
+
+    public static func acceptsPilotDevice(_ device: String) -> Bool {
+        ["epsonds:net:", "epsonds:libusb:"].contains { prefix in
+            device.hasPrefix(prefix) && device.count > prefix.count
+                && device.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil
+        }
+    }
+}
 
 public struct ScannerInfo: Codable, Sendable, Equatable, Identifiable {
     public var id: String { device }

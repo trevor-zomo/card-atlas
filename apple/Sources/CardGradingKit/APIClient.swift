@@ -21,6 +21,15 @@ private struct ErrorEnvelope: Decodable {
     let error: String?
 }
 
+/// A redirected POST could start a different feeder or silently switch a pilot to a standard scan.
+private final class FeederRedirectPolicy: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 public struct ChangedResponse: Codable, Sendable {
     public let changed: Int
     public let toConfirm: Int?
@@ -104,6 +113,7 @@ public struct APIClient: Sendable {
         let url = try makeURL(path: path, query: query)
         var req = URLRequest(url: url)
         req.httpMethod = method
+        if path == "/api/ping" { req.cachePolicy = .reloadIgnoringLocalCacheData }
         if let timeout { req.timeoutInterval = timeout }
         // An in-flight request still belongs to the snapshot that created this client.
         // Discovery and an explicit refresh must be able to see a replacement library.
@@ -153,11 +163,11 @@ public struct APIClient: Sendable {
         return try await execute(makeRequest(path: path, method: method, body: encoded, timeout: timeout))
     }
 
-    private func execute<T: Decodable>(_ request: URLRequest) async throws -> T {
+    private func execute<T: Decodable>(_ request: URLRequest, delegate: URLSessionTaskDelegate? = nil) async throws -> T {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: delegate)
         } catch {
             throw APIError.networkError(error.localizedDescription)
         }
@@ -746,9 +756,13 @@ public struct APIClient: Sendable {
 
     /// Older servers ignore unknown fields. Verify support before sending a protected image or a prepared rescan.
     private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool,
-                             destination: CaptureDestination? = nil, protectedCards: Bool = false) async throws {
-        guard target != nil || destination != nil || protectedCards else { return }
+                             destination: CaptureDestination? = nil, protectedCards: Bool = false,
+                             pilot: Bool = false) async throws {
+        guard target != nil || destination != nil || protectedCards || pilot else { return }
         let info = try await ping()
+        if pilot && !info.ff680wPilot {
+            throw APIError.httpError(412, "This server does not support the FF-680W pilot. No scan was submitted.")
+        }
         if protectedCards && !info.protectedCards {
             throw APIError.httpError(412, "Update the library server before importing protected cards.")
         }
@@ -784,6 +798,8 @@ public struct APIClient: Sendable {
 
     // MARK: - Jobs
 
+    /// Only the affirmative action in a feeder confirmation supplies a request ID. Missing
+    /// confirmation fails locally, including on servers that predate the safety check.
     public func startScan(
         batch: String,
         resolution: Int,
@@ -792,18 +808,37 @@ public struct APIClient: Sendable {
         flip: Bool,
         singleSided: Bool,
         secondLook: Bool,
-        target: RescanTarget? = nil
+        target: RescanTarget? = nil,
+        requestID: UUID? = nil,
+        pilotCards: Int? = nil,
+        validatePass: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws -> JobStatus {
-        try await checkTarget(target, batch: batch, secondLook: secondLook)
+        guard let requestID else {
+            throw APIError.httpError(412, "Confirm the loose paper cards loaded for this pass first.")
+        }
+        let pilot = pilotCards != nil
+        if let pilotCards {
+            guard FeederProfile.pilotCounts.contains(pilotCards),
+                  let device, FeederProfile.acceptsPilotDevice(device),
+                  CardLogic.boxNameError(batch) == nil else {
+                throw APIError.httpError(412, "Choose a box, an Epson device and a supported pilot count.")
+            }
+        }
+        try await checkTarget(target, batch: batch, secondLook: secondLook, pilot: pilot)
+        try await validatePass?()
+        try Task.checkCancellation()
         var payload: [String: Any] = [
             "batch": batch,
-            "resolution": resolution,
-            "full_area": fullArea,
+            "loose_confirmed": true,
+            "request_id": requestID.uuidString.lowercased(),
+            "resolution": pilot ? 600 : resolution,
+            "full_area": !pilot && fullArea,
             "check_before_add": true,
             "flip": flip,
-            "single_sided": singleSided,
+            "single_sided": !pilot && singleSided,
             "second_look": secondLook,
         ]
+        if let pilotCards { payload["pilot_cards"] = target == nil ? pilotCards : 1 }
         if let device, !device.isEmpty {
             payload["device"] = device
         }
@@ -811,7 +846,9 @@ public struct APIClient: Sendable {
         payload["rescan_stamp"] = target?.stamp
         payload["rescan_code"] = target?.code
         payload["rescan_step"] = target?.step
-        return try await sendJSON(path: "/api/scan", method: "POST", bodyDict: payload)
+        let request = try makeRequest(path: pilot ? "/api/scan/ff680w" : "/api/scan", method: "POST",
+                                      body: JSONSerialization.data(withJSONObject: payload))
+        return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
     public func startImportFolder(

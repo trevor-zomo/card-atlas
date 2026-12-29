@@ -292,7 +292,7 @@ struct CardDetailView: View {
                 Button("Cancel", role: .cancel) {}
             } message: {
                 if let card {
-                    Text("Find \(card.rescanTitle) · \(card.physicalLocation). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite edge first.")
+                    Text("Find \(card.rescanTitle) · \(card.physicalLocation). Include both sides of this card only. Use photos or files for valuable or protected cards.")
                 }
             }
             .sheet(item: Binding(

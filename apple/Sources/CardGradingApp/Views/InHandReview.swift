@@ -36,7 +36,7 @@ struct InHandReview: View {
                             } else {
                                 CatalogPair(card: card, height: 225)
                             }
-                            Text(item?.reason ?? "Compare both sides with the card you’re holding.").font(.reading)
+                            Text(FeederReview.displayAdvice(item?.reason ?? "Compare both sides with the card you’re holding.")).font(.reading)
                             if !card.setAside.isEmpty { Text(card.setAside).font(.note).foregroundStyle(AppColors.muted) }
                         }
                         controls(card)
@@ -161,7 +161,7 @@ struct PrepareCopyRescan: View {
             } message: { copy in
                 let previous = store.preparedRescanID
                 let warning = previous.map { $0 == copy.id ? "" : " This replaces the setup for \($0)." } ?? ""
-                Text("\(copy.rescanTitle) · \(copy.id). Include both sides of this card only. A feeder scan uses 600 dpi with the opposite edge first.\(warning)")
+                Text("\(copy.rescanTitle) · \(copy.id). Include both sides of this card only. Use photos or files for valuable or protected cards.\(warning)")
             }
     }
 }

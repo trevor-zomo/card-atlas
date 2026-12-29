@@ -95,7 +95,7 @@ struct CardReviewOverview: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(summary.recommendation).font(.item.weight(.semibold))
-                Text(summary.reason).font(.note).foregroundStyle(AppColors.muted)
+                Text(FeederReview.displayAdvice(summary.reason)).font(.note).foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 if card.hasCutFlag && card.gradeReview?.action != "verify" {
                     FlowLayout(spacing: 8) {

@@ -115,14 +115,14 @@ struct CardGradeReviewSection: View {
                 Text("Would another scan help?").font(.item.weight(.semibold))
                 Text(why.outlook).font(.reading)
                 if review.action == "rescan" || review.action == "optional" {
-                    Text(review.advice).font(.note).foregroundStyle(AppColors.muted)
+                    Text(FeederReview.displayAdvice(review.advice)).font(.note).foregroundStyle(AppColors.muted)
                 }
             } else {
                 Text(review.limiter).font(.reading)
                 warnings
                 Divider()
                 Text(action).font(.item.weight(.semibold))
-                Text(review.advice).font(.note).foregroundStyle(AppColors.muted)
+                Text(FeederReview.displayAdvice(review.advice)).font(.note).foregroundStyle(AppColors.muted)
             }
             if let step = card.gradeAction(expanded: true) {
                 GradeActionButton(action: step, isMeasuring: isMeasuring, perform: perform)

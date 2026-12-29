@@ -4,6 +4,60 @@ import Testing
 
 @Suite("CardGradingKit", .serialized)
 struct CardGradingKitTests {
+    @Test("A selected pilot never silently becomes a standard scan after relaunch")
+    @MainActor func feederChoicesSurviveRelaunch() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        #expect(store.feederProfile == .standard && !store.protectedFolder)
+        store.protectedFolder = true
+        store.feederProfile = .ff680w
+        store.pilotDevice = "epsonds:net:pretend"
+        store.pilotCards = 10
+        let reopened = AppStore(userDefaults: defaults)
+        #expect(reopened.protectedFolder && reopened.feederProfile == .ff680w)
+        #expect(reopened.pilotDevice.isEmpty && reopened.pilotCards == 1 && !reopened.canScan)
+    }
+
+    @Test("Legacy scanner guidance never directs an unreviewed card into the feeder")
+    @MainActor func feederAdvice() {
+        for text in ["Feed the opposite edge first. Include both sides.",
+                     "Scan both sides again at 600 dpi with the opposite edge first.",
+                     "Clean the scanner glass and feed this card flat."] {
+            let displayed = FeederReview.displayAdvice(text)
+            #expect(displayed.contains("photos or files") && !displayed.contains("edge first"))
+        }
+        let neutral = "Check the back for an unreadable card number."
+        #expect(FeederReview.displayAdvice(neutral) == neutral)
+    }
+
+    @Test("A redirect cannot replay a confirmed pilot POST on the standard feeder")
+    func feederRedirect() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 3
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        let seen = RequestLog()
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: Data())
+            if url.path == "/api/scan/ff680w" {
+                return (HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil,
+                                        headerFields: ["Location": "http://library.test/api/scan"])!, Data())
+            }
+            let body = url.path == "/api/ping" ? #"{"ff680w_pilot":true}"# : #"{"number":42,"state":"running"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        do {
+            _ = try await api.startScan(batch: "box03", resolution: 600, device: "epsonds:net:pretend",
+                fullArea: false, flip: false, singleSided: false, secondLook: false, requestID: UUID(), pilotCards: 1)
+            Issue.record("The confirmed pilot followed a redirect")
+        } catch APIError.httpError(307, _) {}
+        #expect(seen.last(path: "/api/scan/ff680w") != nil && seen.last(path: "/api/scan") == nil)
+    }
+
     @Test("Protected cards retain prices and an owner grade without offering automatic estimates")
     func protectedCardReview() throws {
         let json = """
@@ -354,7 +408,7 @@ struct CardGradingKitTests {
         #expect(check["second_look"] as? Bool == true)
         #expect((check["cards"] as? [[String: String]])?.first?["back"] == pair.back?.base64EncodedString())
         _ = try await api.startScan(batch: "b", resolution: 300, device: "mock", fullArea: false,
-                                    flip: false, singleSided: false, secondLook: false)
+                                    flip: false, singleSided: false, secondLook: false, requestID: UUID())
         _ = try await api.retryFailedScan(name: "test", batch: "b")
         let job = try await api.startImportFolder(batch: "b", folder: "/mock", singleSided: false, secondLook: false)
         for path in ["/api/scan", "/api/failed_scans/retry", "/api/import"] {
@@ -538,7 +592,7 @@ struct CardGradingKitTests {
         _ = try await client.upload(capture, items: items)
         _ = try await client.startImportFolder(batch: "box01", folder: "/in", singleSided: false, secondLook: true, target: target)
         _ = try await client.startScan(batch: "box01", resolution: 600, device: nil, fullArea: false,
-                                       flip: false, singleSided: false, secondLook: true, target: target)
+                                       flip: false, singleSided: false, secondLook: true, target: target, requestID: UUID())
         for path in ["/api/import", "/api/upload", "/api/scan"] {
             let body = try #require(seen.last(path: path)?.json)
             #expect(body["rescan_target"] as? String == original.cardId)
@@ -594,7 +648,7 @@ struct CardGradingKitTests {
         #expect(seen.last(path: "/api/upload") == nil)
         supportsSteps = true
         _ = try await api.startScan(batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false,
-                                    singleSided: false, secondLook: true, target: target)
+                                    singleSided: false, secondLook: true, target: target, requestID: UUID())
         _ = try await api.startImportFolder(batch: "box01", folder: "/in", singleSided: false,
                                             secondLook: true, target: target)
         let outcome = await UploadQueueRunner.run(queue: reopened, transport: api, retryFailed: false, destination: destination)
@@ -1719,7 +1773,8 @@ struct CardGradingKitTests {
 
         // No request that reads cards says which reader to ask
         _ = try await client.startScan(
-            batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false, singleSided: false, secondLook: true
+            batch: "box01", resolution: 600, device: nil, fullArea: false, flip: false, singleSided: false,
+            secondLook: true, requestID: UUID()
         )
         #expect(seen.last(path: "/api/scan")?.json["resolution"] as? Int == 600)
         #expect(seen.last(path: "/api/scan")?.json["second_look"] as? Bool == true)
@@ -2087,6 +2142,13 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
         }
         do {
             let (response, data) = try handler(request)
+            if response.statusCode == 307, let location = response.value(forHTTPHeaderField: "Location"),
+               let url = URL(string: location) {
+                var redirected = request
+                redirected.url = url
+                client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+                // A delegate that declines the redirect receives the original response.
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

@@ -167,13 +167,13 @@ struct PullListView: View {
                     CatalogPair(card: card, height: 210)
                     Text(next.reasons).font(.reading.weight(.medium))
                     if next.kinds.contains("review"), let item = store.state.home?.inbox?.items.first(where: { $0.id == card.id }) {
-                        Text(item.reason).font(.note).foregroundStyle(AppColors.muted)
+                        Text(FeederReview.displayAdvice(item.reason)).font(.note).foregroundStyle(AppColors.muted)
                     }
                     if next.kinds.contains("aside"), !card.setAside.isEmpty {
                         Text(card.setAside).font(.note).foregroundStyle(AppColors.muted)
                     }
                     if next.kinds.contains("rescan"), let request = store.state.rescanCenter?.first(where: { $0.id == card.id }) {
-                        Text(request.reason).font(.note).foregroundStyle(AppColors.muted)
+                        Text(FeederReview.displayAdvice(request.reason)).font(.note).foregroundStyle(AppColors.muted)
                     }
                     Button("Nearby cards & location") { presented = .storage(.card(card.id)) }.buttonStyle(.tonal)
                 }.frame(maxWidth: 670).frame(maxWidth: .infinity).padding(.horizontal, 16).padding(.bottom, 12)
