@@ -172,12 +172,14 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     rows[21].update(second_look="review", value="800", corners_seen="0")
     # Of these fifteen measured pairs, two still need a backing check.
     for row in rows[5:20]:
-        row.update(centering_worst="52", scan_grade="8", measurement_media_sha256=grader.measurement_key(tmp_path, row))
+        row.update(centering_worst="52", scan_grade="8")
     rows[5].update(card_code="A1", same_as="card-1", backing_sites="front top-left")
     for card in rows[5:7]:
         card.update(front_backing=PAGE, back_backing=PAGE)
     extra = "back bottom-left"
     rows[6].update(backing_sites="|".join(sorted(scan_backing.SITES - {extra})), backing_review=extra)
+    for row in rows[5:20]:
+        row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, row)
     other = rows[0] | dict(card_id="other", load_id="separate")
     app.write_catalogue(tmp_path, [], [other, *reversed(rows)])
     activity.added(tmp_path, rows)

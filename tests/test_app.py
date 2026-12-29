@@ -82,10 +82,10 @@ def shared_fixture_readings(library, original, repeat):
     """Model an approved combined measurement for pricing and CSV fixtures."""
     from card_grading import app_cards, scan_backing
 
+    repeat.update({key: original.get(key, "") for key in app_cards.MEASURE_COLUMNS})
     keys = sorted(grader.measurement_key(library, r) for r in (original, repeat))
     assert all(keys) and keys[0] != keys[1]
-    original[scan_backing.MEASURE_MEDIA] = "|".join(keys)
-    repeat.update({key: original.get(key, "") for key in app_cards.MEASURE_COLUMNS})
+    original[scan_backing.MEASURE_MEDIA] = repeat[scan_backing.MEASURE_MEDIA] = "|".join(keys)
 
 
 # where the app of the tests has its card reader: nothing answers there (and see conftest.py)
@@ -2794,6 +2794,8 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
                    corners_seen="4", own_grade="9")
     rows[2].update(common, card_number="6", player="STEVE CARLTON", card_code="1981-FLEER-6-CARLTON", corners_seen="4",
                    price_psa9="30.00", own_grade="9")
+    for row in rows:
+        row["measurement_media_sha256"] = grader.measurement_key(library, row)
     app.write_catalogue(library, columns, rows)
     cards = call(server + "/api/state")[1]["cards"]
     assert [card["closer_look"] for card in cards] == [

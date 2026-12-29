@@ -156,6 +156,28 @@ def answer():
     return dict(grade=10, expected_grade=10, probs={10: 1.0}, model="fixture", has_back=True)
 
 
+@pytest.mark.parametrize("change", [
+    {"condition_grade": "9"}, {"corner_wear": "0.01"}, {"centering_worst": "54"},
+    {"feed_edge_ceilings": "[7]"}, {"condition_note": ""}, {"measured_sites": ""},
+    {"centering_left_right": "49/51"}, {"border_marks": "1.5"},
+])
+def test_changed_readings_cannot_reuse_a_media_receipt(api, change):
+    columns, (row,) = app.read_catalogue(api.library)
+    sites = "|".join(f"{name} corner" for name in sorted(scan_backing.SITES))
+    row.update(condition_grade="7", scan_grade="7", corner_wear="0.31", measured_sites=sites,
+               condition_note="front top-left corner worn back 0.31 mm")
+    row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(api.library, row)
+    app.write_catalogue(api.library, columns, [row])
+    assert api.waiting([row])["grade"]
+    changed = row | change
+    assert grader.measurement_source(api.library, changed) == grader.measurement_source(api.library, row)
+    app.write_catalogue(api.library, columns, [changed])
+    verify_api_hold(api)
+    assert app.read_catalogue(api.library)[1][0][scan_backing.MEASURE_MEDIA] == row[scan_backing.MEASURE_MEDIA]
+    app.write_catalogue(api.library, columns, [row])
+    assert api.waiting([row])["grade"]
+
+
 def verify_api_hold(api):
     row, *_ = rows = app.read_catalogue(api.library)[1]
     state = api.state()
@@ -466,10 +488,11 @@ def test_a_corner_only_supplied_by_a_second_scan_cannot_certify_the_original_pai
 @pytest.mark.parametrize("signal", ["edge_review", "corner_tip_review", "centering_conflict"])
 def test_a_linked_warning_also_pauses_the_original(api, signal):
     columns, (row,) = app.read_catalogue(api.library)
-    other = row | dict(card_id="A-0002", duplicate="rescan", same_as=row["card_id"], triage="", **{signal: "front"})
+    other = row | dict(card_id="A-0002", duplicate="rescan", same_as=row["card_id"], triage="")
     # Both rows carry the approved measurement for this exact pair of passes.
     keys = sorted(grader.measurement_key(api.library, r) for r in (row, other))
     row[scan_backing.MEASURE_MEDIA] = other[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+    other[signal] = "front"
     app.write_catalogue(api.library, columns, [row, other])
     verify_api_hold(api)
     other[signal] = ""
@@ -489,8 +512,12 @@ def estimate(api, monkeypatch):
 
 
 def recheck(api, monkeypatch, **update):
+    def measure(root, rows, whole):
+        rows[0].update(update)
+        rows[0][scan_backing.MEASURE_MEDIA] = grader.measurement_key(root, rows[0])
+
     with monkeypatch.context() as patch:
-        patch.setattr(measurement_review, "measure_centering", lambda root, rows, whole: rows[0].update(update))
+        patch.setattr(measurement_review, "measure_centering", measure)
         return api.measure_card(CID)
 
 

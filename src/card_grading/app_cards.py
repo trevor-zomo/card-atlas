@@ -672,7 +672,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         images, fine_faces, sources, keys = [], [], [], []
         # A linked reading must cover the whole group, even for archived
         # folder inputs without scanner backing measurements.
-        seal_media = bool(rescans) or not grader.archived_pair(row)
+        seal_media = (bool(rescans) or not grader.archived_pair(row)
+                      or not (row.get("front_backing") or row.get("back_backing")))
         fronts, backs = [], []
         direction = None
         for scan in (row, *rescans):
@@ -690,7 +691,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                     return {}
                 continue
             if seal_media:
-                keys.append(grader.measurement_key(library, scan))
+                keys.append(grader.measurement_source(library, scan))
             front, back = Image.open(library / scan["front_file"]), None
             opened.append(front)
             if scan.get("back_file") and (library / scan["back_file"]).is_file():
@@ -719,9 +720,11 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             fine_faces.append(fine)
         columns = measure_images(images, images[0][3], sources=sources, fine_faces=fine_faces)
         if keys and all(keys):
-            if keys != [grader.measurement_key(library, scan) for scan in sources]:
+            if keys != [grader.measurement_source(library, scan) for scan in sources]:
                 return {scan_backing.COLUMN: "missing"}
-            columns[scan_backing.MEASURE_MEDIA] = "|".join(sorted(keys))
+            seals = (grader.measurement_seal(key, scan, columns)
+                     for key, scan in zip(keys, sources, strict=True))
+            columns[scan_backing.MEASURE_MEDIA] = "|".join(sorted(seals))
         scan_backing.bind_assessment(sources, columns)
         return columns
     except _PrintConflict:

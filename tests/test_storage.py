@@ -25,7 +25,7 @@ def api(tmp_path, monkeypatch):
         for side, shade in (("front", 15), ("back", 150)):
             row[side + "_file"] = f"images/{i}-{side}.png"
             Image.new("RGB", (40, 50), (20, shade, 15 * i)).save(tmp_path / row[side + "_file"])
-        row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, row)
+        row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, base | row)
     combined = "|".join(sorted(rows[i][scan_backing.MEASURE_MEDIA] for i in (0, 2)))
     rows[0][scan_backing.MEASURE_MEDIA] = rows[2][scan_backing.MEASURE_MEDIA] = combined
     app.write_catalogue(tmp_path, [], [base | row for row in rows])

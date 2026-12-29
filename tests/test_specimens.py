@@ -187,6 +187,12 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
         catalogue.upsert_card(api.library, {   # three corners of its front do not show
             "card_id": cid, "condition_grade": "9", "centering_worst": "52", "corners_seen": "1",
             "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
+    # Model the partial inspection of these two copies, including the jointly measured pair.
+    columns, rows = app.read_catalogue(api.library)
+    joint = "|".join(sorted(grader.measurement_key(api.library, r) for r in rows[:2]))
+    rows[0][scan_backing.MEASURE_MEDIA] = rows[1][scan_backing.MEASURE_MEDIA] = joint
+    rows[2][scan_backing.MEASURE_MEDIA] = grader.measurement_key(api.library, rows[2])
+    app.write_catalogue(api.library, columns, rows)
     assert not card()["worth_grading"] and "worth grading" not in card()["set_aside"]
     assert "hypothetical" in card()["set_aside"] and "c0" in pulled()
     assert not card()["grading_gain"] and not card()["submission_eligible"]

@@ -947,7 +947,7 @@ class CardOpsMixin:
 
     def ai_grade_card(self, card_id: str) -> dict:
         """Bind one AI estimate to a checked duplex pair through dispatch and publication."""
-        def checked():
+        def checked(previous=None):
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)
             row = next((other for other in rows if other["card_id"] == card_id), None)
@@ -961,6 +961,8 @@ class CardOpsMixin:
                 raise ApiError("Standard AI grades are paused for a possible miscut.")
             if issue := confidence.ai_issue(row, has_photo=card_id in photo_groups(rows)):
                 raise ApiError(issue.advice, HTTPStatus.CONFLICT)
+            if previous and grader._evidence(row) != previous[1]:
+                raise ApiError("The measurements changed during grading. Check both images again.", HTTPStatus.CONFLICT)
             if problem := evidence_checks.problem(self.library, rows, card_id, grading=True):
                 if problem == scan_backing.REPEATED_MARGIN:
                     raise ApiError(scan_backing.REPEATED_ADVICE, HTTPStatus.CONFLICT)
@@ -980,7 +982,7 @@ class CardOpsMixin:
         try:
             requested = self.grader_state()
             with self.lock:
-                _, _, row, current = checked()
+                _, _, row, current = checked(revision)
                 if (current != revision or self.settings()[GRADER_URL] != grader_url
                         or requested["url"] != grader_url):
                     raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
@@ -990,7 +992,7 @@ class CardOpsMixin:
         except grader.GraderError as error:
             raise ApiError(str(error), HTTPStatus.BAD_GATEWAY) from error
         with self.lock:
-            columns, rows, row, current = checked()
+            columns, rows, row, current = checked(revision)
             if current != revision or self.settings()[GRADER_URL] != grader_url:
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result, media=revision[2])

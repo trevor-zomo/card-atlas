@@ -156,12 +156,24 @@ def archived_pair(row: dict) -> bool:
                 and row.get("front_crop_sha256") and row.get("back_crop_sha256"))
 
 
-def measurement_key(library: Path, row: dict) -> str:
-    """Bind a legacy working pair to its calibration, without treating it as an archived original."""
+def measurement_source(library: Path, row: dict) -> str:
+    """Track the ordered pair and its calibration before and after measurement."""
     if not (media := pair_digest(library, row)):
         return ""
     parts = [media, *(row.get(k) or "" for k in ("card_id", "front_file", "back_file", "dpi", "image_revision"))]
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
+
+
+def measurement_seal(source: str, row: dict, readings: dict) -> str:
+    """A receipt for the files alone cannot vouch for the condition measured from them."""
+    if not source:
+        return ""
+    key = scan_backing.assessment_key(row, readings | {scan_backing.MEASURE_MEDIA: ""})
+    return hashlib.sha256((source + key).encode()).hexdigest()
+
+
+def measurement_key(library: Path, row: dict) -> str:
+    return measurement_seal(measurement_source(library, row), row, row)
 
 
 def _evidence(row: dict, *, result: bool = False) -> str:

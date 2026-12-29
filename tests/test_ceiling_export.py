@@ -34,6 +34,8 @@ def test_submission_csv_labels_visible_limits_and_withholds_stale_readings(tmp_p
     assert "At most 8" in partial["scan_limit"] and "2 of 8" in partial["scan_limit"]
     assert prices.judged_grade(partial | {"price_psa8": "500"}) is None
     row.update(corners_seen="4", back_corners_seen="4", backing_sites="", backing_review="")
+    assert not export()["scan_grade"]  # Counts alone cannot turn the earlier partial result into a complete one.
+    row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, row)
     complete = export()
     assert complete["scan_grade"] == "8"
     assert not any(complete[k] for k in ("judged_grade", "judged_basis", "judged_price", "est_net_gain"))

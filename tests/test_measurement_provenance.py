@@ -105,6 +105,16 @@ def test_low_support_estimates_cannot_promise_a_gain(tmp_path):
     assert not (view["worth_grading"] or view["grading_gain"] or exported["judged_grade"] or exported["est_net_gain"])
 
 
+def test_a_folder_archive_without_backing_still_binds_the_readings(tmp_path):
+    row = _archive(tmp_path)
+    app_cards.measure_centering(tmp_path, [row])
+    assert row.get("measurement_media_sha256") and grader.archived_pair(row)
+    assert not evidence_checks.holds(tmp_path, [row], grading=True)
+    changed = row | {"corner_wear": "0.55"}
+    assert evidence_checks.holds(tmp_path, [changed], grading=True).get(row["card_id"]) == "measurement_hold"
+    assert not evidence_checks.holds(tmp_path, [row | {"own_grade": "5", "price_ungraded": "15"}], grading=True)
+
+
 def test_a_known_code_cannot_clear_a_standard_and_mini_pair(tmp_path):
     row = _archive(tmp_path, mixed=True)
     assert match_evidence.scan_size(tmp_path, row) == "conflict"
