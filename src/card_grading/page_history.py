@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import NamedTuple
 
 from card_grading import catalogue, scanner_evidence
@@ -110,6 +111,29 @@ def surviving_pairs(library: Path, rows, selected, sources, side: str) -> list[t
     return retained
 
 
+_RASTERS: OrderedDict[str, str] = OrderedDict()
+_RASTER_LOCK = Lock()
+
+
+def _saved_raster(digest: str, image) -> str:
+    """Reuse a raster key only after verifying the stored bytes and frame count again."""
+    from PIL import ImageFile
+
+    # A permissive read of a truncated scan must never seed a later strict lookup.
+    if ImageFile.LOAD_TRUNCATED_IMAGES:
+        return pages.raster(image)
+    with _RASTER_LOCK:
+        if digest in _RASTERS:
+            _RASTERS.move_to_end(digest)
+            return _RASTERS[digest]
+    key = pages.raster(image)
+    with _RASTER_LOCK:
+        _RASTERS[digest] = key
+        if len(_RASTERS) > 4096:
+            _RASTERS.popitem(last=False)
+    return key
+
+
 def _saved_pixels(library, digest, cache):
     """An old edit names its exact outgoing file. Never search nearby images for a likely card."""
     import hashlib
@@ -127,7 +151,7 @@ def _saved_pixels(library, digest, cache):
             try:
                 with Image.open(io.BytesIO(body)) as image:
                     if getattr(image, "n_frames", 1) == 1:
-                        cache[digest] = pages.raster(image)
+                        cache[digest] = _saved_raster(digest, image)
             except (OSError, ValueError, OverflowError, SyntaxError, Image.DecompressionBombError):
                 pass
     return cache[digest]
