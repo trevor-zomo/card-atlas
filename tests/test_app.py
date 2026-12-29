@@ -3217,7 +3217,7 @@ def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library
         if "0002" in front.name:
             raise grader.GraderError("AI grader failed (HTTP 500)")
         return {"grade": 8, "expected_grade": 7.6, "model": "test-grader",
-                "probs": {str(g): (0.55 if g == 8 else 0.05) for g in range(1, 11)}}
+                "probs": {str(g): {7: .4, 8: .6}.get(g, 0) for g in range(1, 11)}}
 
     monkeypatch.setattr(grader, "fetch_health", lambda url, timeout=2.0: {"ok": True, "model": "test-grader"})
     monkeypatch.setattr(grader, "grade_card_images", grade)
@@ -3276,7 +3276,7 @@ def test_a_stack_that_comes_in_goes_before_the_grading_of_the_cards_that_wait(se
         grading.set()
         go_on.wait(10)
         return {"grade": 8, "expected_grade": 7.6, "model": "test-grader",
-                "probs": {str(g): (0.55 if g == 8 else 0.05) for g in range(1, 11)}}
+                "probs": {str(g): {7: .4, 8: .6}.get(g, 0) for g in range(1, 11)}}
 
     def reading(row, *args, **more):
         read.append(row["card_id"])

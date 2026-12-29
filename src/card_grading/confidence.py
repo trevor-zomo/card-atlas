@@ -354,6 +354,7 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     if predicted is not None and probabilities:
         within = _within_one(probabilities, predicted)
     conflict = predicted is not None and ceiling is not None and predicted > ceiling
+    stale_estimate = not paused and predicted is None and bool(row.get("ai_grade") or row.get("ai_probs"))
     pending = edge == "pending" or front is None
     unstable = edge in ("sensitive", "incomplete")
     scarce = (front or 0) < 2 or not back
@@ -368,6 +369,8 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
                 and not row.get("centering_cropped")
                 and dpi >= condition.FINE_DPI and edge == "clear")
     warnings = []
+    if stale_estimate:
+        warnings.append("The saved AI result could not be confirmed. Check both scans and request a fresh estimate.")
     if issue:
         warnings.append(issue.advice)
     if repeated:
@@ -419,7 +422,8 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     elif (issue or missing_face or pending or unstable or scarce or conflict or ceiling is None
           or uncertain or (within is not None and within < 0.5)):
         level = "low"
-    elif complete and not paused and (predicted is None or (within is not None and within >= 0.8)):
+    elif (complete and not paused and not stale_estimate
+          and (predicted is None or (within is not None and within >= 0.8))):
         level = "high"
     else:
         level = "moderate"

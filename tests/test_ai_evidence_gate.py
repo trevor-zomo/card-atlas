@@ -98,7 +98,8 @@ def test_qualified_estimates_manual_grades_and_wear_remain_distinct():
     assert view["ai_grade"] == view["scan_grade"] == "10" and view["grading_gain"] == "171.00"
     assert view["review_summary"]["recommendation"] == "Consider grading"
     assert app_cards.submission([row], 25)["net"] == "171.00"
-    coarse = sample(dpi="300", condition_grade="9", ai_grade="9", ai_probs=grader.format_probs({9: 1}))
+    coarse = sample(dpi="300", condition_grade="9", ai_grade="9", ai_expected="9.00",
+                    ai_probs=grader.format_probs({9: 1}))
     assert grader.batch_eligible(coarse) and app_cards.card_view(coarse)["grading_gain"] == "71.00"
     wear = sample(condition_grade="7", corners_seen="2", condition_note="front top-left corner worn back 0.31 mm")
     observed = app_cards.card_view(wear)

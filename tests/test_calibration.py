@@ -190,6 +190,16 @@ def test_offline_replay_is_repeatable_and_leaves_only_original_pages(tmp_path, m
     assert sorted(tmp_path.iterdir()) == pages and [p.read_bytes() for p in pages] == before
 
 
+@pytest.mark.parametrize("change", [{"measurement_media_sha256": ""}, {"corner_wear": "9.99"}])
+def test_replay_checks_every_receipt_before_comparing_loads(tmp_path, replay, monkeypatch, change):
+    for i in (1, 2):
+        page(tmp_path / f"page_{i:04d}.tif", seed=i)
+    measure = replay.app_cards.measured_row
+    monkeypatch.setattr(replay.app_cards, "measured_row", lambda *args: measure(*args) | change)
+    with pytest.raises(ValueError, match="measurement receipt"):
+        replay.benchmark(tmp_path, repeats=1)
+
+
 def test_replay_rejects_incomplete_or_mixed_runs_and_unstable_output(tmp_path, replay, monkeypatch):
     with pytest.raises(ValueError, match="at least one"):
         replay.benchmark(tmp_path, repeats=0)

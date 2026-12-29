@@ -32,6 +32,7 @@ def api(tmp_path):
         row = dict(card_id=f"c{i}", batch="box", position=str(i), scanned_at="2026-01-01", status="ok",
                    year="1975", brand="TOPPS MINI", card_number="228", player="TEST NAME", dpi="300",
                    own_grade="9", ai_grade="7", ai_model="frozen-1", triage="submit",
+                   ai_probs=grader.format_probs({7: 1}),
                    condition_grade="8", centering_worst="52", corners_seen="4", back_corners_seen="4",
                    feed_edge_ceilings="[]")
         for side in ("front", "back"):

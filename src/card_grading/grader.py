@@ -193,7 +193,9 @@ def grade_revision(library: Path, row: dict) -> tuple:
 
 
 def current_estimate(row: dict) -> bool:
-    """Keep older estimates with intact crop receipts. Never relabel an unknown prediction as current."""
+    """An old crop receipt cannot make a contradictory estimate usable."""
+    if not _consistent_prediction(row):
+        return False
     if row.get(AI_EVIDENCE):
         return row[AI_EVIDENCE] == _evidence(row, result=True)
     return not row.get(AI_MEDIA) and archived_pair(row)
@@ -357,13 +359,40 @@ def _validated_prediction(data: object, *, has_back: bool) -> dict:
     }
 
 
+def _consistent_prediction(row: dict) -> bool:
+    values = parse_probs(row.get("ai_probs"))
+    if not values:
+        return False
+    mean = sum(g * p for g, p in values.items())
+    raw = row.get("ai_expected")
+    try:
+        if isinstance(row.get("ai_grade"), bool) or isinstance(raw, bool):
+            return False
+        grade = float(row.get("ai_grade"))
+        expected = float(raw) if raw not in (None, "") else mean
+    except (TypeError, ValueError, OverflowError):
+        return False
+    # The service supplies thousandths, the CSV stores hundredths and the probabilities
+    # are rounded to four decimals. Some older files supply only the distribution.
+    return (grade.is_integer() and 1 <= grade <= 10 and 1 <= expected <= 10
+            and abs(grade - expected) <= 0.5005 and abs(grade - mean) <= 0.5038
+            and abs(expected - mean) <= 0.0083)
+
+
+def _unique_probabilities(pairs: list[tuple]) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate probability")
+    return obj
+
+
 def parse_probs(raw: str | dict | None) -> dict[int, float]:
     """Parse stored `ai_probs` CSV JSON string into `{1: p1, ..., 10: p10}`, or `{}` when absent/invalid."""
     if not raw:
         return {}
     try:
-        parsed = json.loads(raw) if isinstance(raw, str) else raw
-    except (ValueError, TypeError):
+        parsed = json.loads(raw, object_pairs_hook=_unique_probabilities) if isinstance(raw, str) else raw
+    except (ValueError, TypeError, RecursionError):
         return {}
     if not isinstance(parsed, dict) or len(parsed) != 10:
         return {}

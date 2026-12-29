@@ -31,6 +31,7 @@ def api(tmp_path, monkeypatch):
                    card_number=str(n + 1), batch="box", position=str(n + 1), scanned_at="2025-10-11",
                    status="ok", dpi="600", centering_worst="56", condition_grade="8", feed_edge_ceilings="[]",
                    corners_seen="4", back_corners_seen="4", own_grade="8", ai_grade="8", ai_model="frozen-model",
+                   ai_probs=grader.format_probs({8: 1}),
                    price_ungraded="10.00", price_psa6="28.00", price_psa7="35.00",
                    price_psa8=str(150 - 25 * n), price_psa10="499.00")
         for side in ("front", "back"):
@@ -63,6 +64,8 @@ def change(api, cid, **fields):
     columns, rows = app.read_catalogue(api.library)
     row = next(r for r in rows if r["card_id"] == cid)
     row.update(fields)
+    if "ai_grade" in fields and "ai_probs" not in fields:
+        row["ai_probs"] = grader.format_probs({int(row["ai_grade"]): 1}) if row["ai_grade"] else ""
     if "ai_grade" in fields or "ai_probs" in fields:
         row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     app.write_catalogue(api.library, columns, rows)

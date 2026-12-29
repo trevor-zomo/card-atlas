@@ -29,6 +29,40 @@ def sample(**changes):
                 price_ungraded="12", price_psa8="110", price_psa9="180", price_psa10="500") | changes
 
 
+@pytest.mark.parametrize("change", [
+    {"ai_probs": ""}, {"ai_probs": "{"}, {"ai_probs": "[]"}, {"ai_probs": "[" * 1300},
+    {"ai_expected": "1.00"}, {"ai_expected": "NaN"}, {"ai_expected": "inf"},
+    {"ai_grade": "9", "ai_expected": "5.08", "ai_probs": grader.format_probs({9: .51, 1: .49})},
+    {"ai_grade": "9", "ai_expected": "1.00", "ai_probs": grader.format_probs({1: 1})},
+    {"ai_probs": '{"1":0,' + grader.format_probs({9: 1})[1:]},
+])
+@pytest.mark.parametrize("signed", [False, True])
+def test_corrupt_estimate_is_preserved_but_cannot_support_a_sale(change, signed):
+    row = sample(**change)
+    if signed:
+        row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    saved = row.copy()
+    assert not grader.current_estimate(row) and not grader.completed(row)
+    grader.bind_legacy_estimate(row)
+    assert row == saved
+    shown = app_cards.card_view(row)
+    assert not shown["ai_grade"] and not shown["ai_probs"] and not shown["grading_gain"]
+    assert not shown["worth_grading"] and not shown["grade_review"]["ai_paused"]
+    assert any("saved AI" in w for w in shown["grade_review"]["warnings"])
+    assert decision(shown)["gain"] is None
+    assert decision(shown)["group"] != "ready"
+    assert row == saved
+
+
+def test_old_corroborated_estimate_accepts_rounding_but_never_invents_a_probability():
+    for expected in ("", "9", "9.00", "9.01"):
+        row = sample(ai_expected=expected, ai_probs=grader.format_probs({9: .995, 10: .005}))
+        assert grader.completed(row) and prices.ai_grade(row) == 9
+        grader.bind_legacy_estimate(row)
+        assert row.get(grader.AI_EVIDENCE) and grader.completed(row)
+    assert not grader.completed(sample(ai_expected="9.01", ai_probs=grader.format_probs({9: 1})))
+
+
 def decision(view):
     check = dict(stale=False, checks=dict.fromkeys(grading_plan.CHECKS, "ok"))
     return grading_plan.decision(view, None, check, None, 2500, 5000, True)

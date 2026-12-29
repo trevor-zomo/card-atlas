@@ -16,6 +16,7 @@ def report(**changes):
                feed_edge_ceilings="[]", price_ungraded="10.00", price_psa8="100.00", price_psa9="125.00")
     row.update(changes)
     if row.get("ai_grade"):
+        row.setdefault("ai_probs", grader.format_probs({int(row["ai_grade"]): 1}))
         row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     return app_cards.card_view(row)["review_summary"]
 
@@ -48,7 +49,7 @@ def test_owner_model_and_ceiling_are_distinct_and_the_range_is_from_probabilitie
     assert report()["source"] == "scan" and report()["interval"] is None
     assert report(centering_worst="")["source"] == "none" and report(centering_worst="")["grade"] is None
     assert report(ai_grade="7", ai_probs="{}")["interval"] is None
-    probs = grader.format_probs({4: .05, 6: .10, 7: .26, 8: .56, 10: .03})
+    probs = grader.format_probs({4: .05, 6: .10, 7: .11, 8: .71, 10: .03})
     estimate = report(ai_grade="8", ai_probs=probs)
     assert estimate["source"] == "ai" and estimate["grade"] == 8
     assert estimate["interval"] == {"low": 7, "high": 8, "share": .82}

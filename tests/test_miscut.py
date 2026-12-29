@@ -7,7 +7,17 @@ from synthetic_surround import textured_backing
 
 pytest.importorskip("cv2")
 
-from card_grading import app, app_cards, capture, capture_quality, miscut, prices, rescan_center, scans  # noqa: E402
+from card_grading import (  # noqa: E402
+    app,
+    app_cards,
+    capture,
+    capture_quality,
+    grader,
+    miscut,
+    prices,
+    rescan_center,
+    scans,
+)
 from card_grading.app_settings import ApiError, Job  # noqa: E402
 
 
@@ -113,6 +123,8 @@ def test_review_and_clear_are_reversible_without_losing_manual_fields(tmp_path):
     # Start with an archived duplex capture whose estimate can be verified again after review.
     row = measured_pair(tmp_path, "box")
     row.update({k: v for k, v in sample().items() if k not in row or not row[k]})
+    assert prices.ai_grade(row) is None  # A grade alone cannot authenticate the old estimate.
+    row.update(ai_probs=grader.format_probs({8: 1}), ai_expected="8.00")
     assert prices.ai_grade(row) == 8 and prices.scan_grade(row) == 9
     capture.write_catalogue(tmp_path / "cards.csv", list(row), [row, sample(2)])
     service = app.CardApp(tmp_path)
