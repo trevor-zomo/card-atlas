@@ -539,6 +539,46 @@ def measure_aligned(image: Image.Image, start: str = "", *, for_review: bool = F
     return None if measured and measured.landmark_conflict and not for_review else measured
 
 
+def _backing_counted(pixels: np.ndarray, colour: np.ndarray, marks: dict) -> bool:
+    """A cool surround can be within the colour tolerance of warm paper."""
+    from card_grading import condition
+
+    short = min(pixels.shape[:2])
+    if (short < boundary.MIN_SIDE or min(colour) < WHITE_MIN or np.ptp(colour) > WHITE_SPREAD
+            or colour[2] - colour[0] > WHITE_BLUE):
+        return False
+    tolerance = max(MIN_BORDER_LINES, round(short * .002))
+    if all(end - width >= tolerance for width, end in marks.values()):
+        return False
+
+    # Ask where sustained paper starts independently of the picture. Use the
+    # same signed warmth contrast as the corner check, never the fitted width
+    # as a replacement border or evidence of visible stock.
+    depth = round(short * boundary.MAX_INSET) + condition.RUN
+    sides = ("left", "top", "right", "bottom")
+    confirmed, disputed = set(), set()
+    for side, strip in zip(sides, boundary._strips(pixels, depth), strict=True):
+        width, end = marks[side]
+        start = end - width
+        probe = start if start < tolerance else 0
+        cool = strip[:, :, 2] - strip[:, :, 0] - (colour[2] - colour[0])
+        contrast = np.median(cool[:, probe:probe + MIN_BORDER_LINES])
+        if contrast < condition.MIN_WARMTH_CONTRAST:
+            continue
+        paper = (cool < contrast / 2) & (rgb.maximum(np.abs(strip - colour)) <= COLOR_TOLERANCE)
+        run = np.logical_and.reduce([paper[:, i:i + depth - condition.RUN + 1] for i in range(condition.RUN)])
+        edge = boundary._fit(np.where(run.any(axis=1), run.argmax(axis=1), np.nan), short)
+        if edge is None:
+            continue
+        if start < tolerance and min(edge.start, edge.end) >= start + tolerance:
+            disputed.add(side)
+        elif start >= tolerance and max(abs(edge.start - start), abs(edge.end - start)) <= tolerance:
+            confirmed.add(side)
+    # The opposite edge must independently show the backing too. It may
+    # already have been measured correctly when the surround varies across a scan.
+    return any(pair <= confirmed | disputed and pair & disputed for pair in ({"left", "right"}, {"top", "bottom"}))
+
+
 def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -> Centering | None:
     """Measure a plain border of one colour around the picture."""
     pixels = face.pixels
@@ -553,6 +593,8 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
     missing = [side for side in profiles if side not in borders]
     if not missing:
         result = Centering(**borders)
+        if _backing_counted(pixels, border_color, marks):
+            return replace(result, landmark_conflict=True)
         # On light stock, skip the full frame check unless the picture gives
         # way to another band of paper inside the existing frame search.
         if border_color.max() < CARD_DARK or any(

@@ -5,6 +5,7 @@ from PIL import Image, ImageOps
 
 from card_grading import app, app_cards, centering, evidence_checks, grader, prices, scan_backing, scans
 from test_centering_integrity import panel
+from test_centering_paper_edge import _page as pale_backing
 from test_detached_marks import _face as detached_marks
 from test_export_backing import api as service_fixture
 from test_review_receipt_migration import prior_receipt
@@ -58,12 +59,14 @@ def test_native_disagreement_preserves_condition_and_the_other_face(side):
     assert prices.scan_grade(row) is None and not grader.batch_eligible(row)
 
 
-@pytest.mark.parametrize("style", ["title", "solid", "detached"])
-@pytest.mark.parametrize("version", ["stock-frame-v5:", "stock-frame-v6:"])
+@pytest.mark.parametrize("style", ["title", "solid", "detached", "backing"])
+@pytest.mark.parametrize("version", ["stock-frame-v5:", "stock-frame-v6:", "stock-frame-v7:"])
 def test_old_frame_receipt_allows_only_a_quiet_recheck(service, style, version):
     lib = service.library
     (lib / "images").mkdir(parents=True, exist_ok=True)
     front = detached_marks() if style == "detached" else _face(style)
+    if style == "backing":
+        front = pale_backing()
     back = panel((30, 30, 215, 35), letters=False)
     row = dict(card_id="Box-0001", batch="Box", status="ok", dpi="300", card_size="standard",
                note="keep my observations", own_grade="6")
@@ -72,9 +75,11 @@ def test_old_frame_receipt_allows_only_a_quiet_recheck(service, style, version):
         image.save(path, quality=100, subsampling=0, dpi=(300, 300))
         row[side + "_file"] = str(path.relative_to(lib))
     raw = app_cards.measured_row(lib, row)
-    if style in {"title", "detached"}:
+    if style in {"title", "detached", "backing"}:
         assert raw.pop(scan_backing.PRINT_CONFLICT) == "front"
         raw.update(centering_left_right="48/52", centering_top_bottom="53/47", centering_worst="53")
+        if style == "backing":
+            raw.update(centering_left_right="26/74", centering_top_bottom="50/50", centering_worst="74")
     row.update(raw)
     row[scan_backing.MEASURE_MEDIA] = prior_receipt(lib, row, version)
     app.write_catalogue(lib, list(row), [row])
@@ -82,10 +87,12 @@ def test_old_frame_receipt_allows_only_a_quiet_recheck(service, style, version):
     assert grader.measurement_binding(lib, saved) == (row[scan_backing.MEASURE_MEDIA], True)
     issue = evidence_checks.problem(lib, [saved], saved["card_id"], grading=True)
     view = service._card_result(saved, [saved])
-    if style in {"title", "detached"}:
+    if style in {"title", "detached", "backing"}:
         assert scan_backing.FRAME_RECHECKS[issue] == {"front"}
         assert not view["centering_worst"] and not view["grading_gain"]
         assert view["grade_review"]["ai_paused"]
+        if style == "backing":
+            assert "scanner backing" in str(view) and not view["centering_left_right"]
     else:
         assert not issue and view["centering_worst"]
     assert view["note"] == row["note"] and view["own_grade"] == "6"

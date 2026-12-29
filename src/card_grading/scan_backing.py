@@ -31,7 +31,8 @@ SCALE_ADVICE = "Check the scan resolution, both DPI axes and the card size befor
 POSITION_ADVICE = ("These scans do not match the recovered position. Check both faces in Scan repair. "
                    "Automatic grading requires the original pair.")
 PRINT_CONFLICT = "centering_conflict"
-FRAME_ADVICE = "The printed header and measured borders disagree. Check the orientation before grading."
+FRAME_ADVICE = ("The measured borders may include a printed header or scanner backing. "
+                "Check the paper edges and orientation before grading.")
 REVIEW_SIGNALS = {
     PRINT_CONFLICT: FRAME_ADVICE,
     "edge_review": "Check the flagged edges before grading.",
@@ -66,6 +67,8 @@ def review_advice(row: dict) -> str:
     """Keep physical observations visible while a disputed result has no numeric projection."""
     if row.get(RETURN_REVIEW):
         return RETURN_ADVICE
+    if row.get(RECHECK) in FRAME_RECHECKS:
+        return FRAME_ADVICE + " Measure again to review any change."
     if row.get(RECHECK):
         return RECHECK_ADVICE
     if row.get(UNCLEAR_MARGIN):
