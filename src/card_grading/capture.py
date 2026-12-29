@@ -1336,13 +1336,20 @@ def backs_first(margins: list[float | None]) -> list[bool]:
     return [margin is not None and (margin > 0 if abs(margin) >= SIDE_CLEAR_MARGIN else most) for margin in margins]
 
 
-def rotate_saved(path: Path, clockwise: int) -> Image.Image:
-    """Rotate an existing card JPEG after the caller has kept the original."""
-    with Image.open(path) as image:
+def render_turn(source: Path | io.BytesIO, destination: Path | io.BytesIO, clockwise: int) -> Image.Image:
+    """Render a quarter turn of a saved JPEG, retaining the feed marker and density."""
+    with Image.open(source) as image:
         dpi = image.info.get("dpi")
         turned = scans.rotated_card(image, clockwise)
-    turned.save(path, quality=95, comment=turned.info.get("comment", b""), **({"dpi": dpi} if dpi else {}))
+    image_format = "JPEG" if isinstance(destination, io.BytesIO) else None
+    turned.save(destination, format=image_format, quality=95, comment=turned.info.get("comment", b""),
+                **({"dpi": dpi} if dpi else {}))
     return turned
+
+
+def rotate_saved(path: Path, clockwise: int) -> Image.Image:
+    """Rotate an existing card JPEG after the caller has kept the original."""
+    return render_turn(path, path, clockwise)
 
 
 def _turn_upside_down(library: Path, file: str) -> None:

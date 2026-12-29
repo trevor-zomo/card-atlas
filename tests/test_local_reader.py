@@ -11,12 +11,16 @@ import pytest
 from PIL import Image
 
 from card_grading import (
+    activity,
     app,
+    app_card_ops,
+    capture,
     dashboard,
     identity_drafts,
     local_reader,
     match_evidence,
     prices,
+    reader_images,
     reader_pipe,
     sets,
 )
@@ -24,6 +28,7 @@ from test_device_review import READING, ROSE, request, rows, snapshot
 from test_device_review import api as fixture_api
 
 service = fixture_api
+KEEP_ORIGINAL = capture.keep_original
 ROUTE = "/api/identities/local/v1"
 READ = dict(ROSE, team="Reds", player_position="", read_by="Mac", identify_note="",
             evidence=dict(front="Pete Rose", back="", number="320", sure=True, twin=False, warning=""))
@@ -107,6 +112,7 @@ def test_one_process_one_pair_saved_once_and_priced(enabled):
     job = wait(api)
     assert job.state == "done" and not job.problem and job.total == job.done == 1, job.as_dict()
     assert "1 identified" in job.message and "1 with raw prices" in job.message
+    assert job.as_dict()["card_ids"] == ["A"]
     current = rows(api)
     assert current[0]["player"] == ROSE["player"] and current[0]["price_ungraded"] == "2.50"
     assert current[0]["read_by"] == "Mac" and current[0]["read_number"] == "320"
@@ -224,6 +230,8 @@ def test_same_side_validation_cannot_grant_an_identity(enabled, monkeypatch, mod
     assert job.state == "done" and not job.problem, job.as_dict()
     draft = identity_drafts.records(enabled.library)["A"]
     assert draft["reading"]["read_warning"] == match_evidence.REPEATED_FACE
+    assert draft["source"] == "Image check"
+    assert activity.recent(enabled.library)["items"][0]["title"] == "Check repeated image"
     assert not rows(enabled)[0].get("card_code") and not draft["suggestions"]
     item, = enabled.state()["identity_queue"]["items"]
     assert item["check_pair"] and item["can_read_local"] is False
@@ -297,6 +305,7 @@ def test_stop_interrupts_the_reader_process_and_does_not_reset_the_queue(enabled
     job = wait(enabled)
     assert job.state == "done" and job.cancelled and process.poll() is not None
     assert not job.done and snapshot(enabled) == original
+    assert "card_ids" not in job.as_dict()
 
 
 def test_partial_job_keeps_earlier_commits_and_later_rows_continue(enabled, monkeypatch):
@@ -324,6 +333,109 @@ def test_partial_job_keeps_earlier_commits_and_later_rows_continue(enabled, monk
     assert post(enabled)[0] == 200
     job = wait(enabled)
     assert job.done == job.total == 3 and job.problem and "1 skipped" in job.message
+    assert job.as_dict()["card_ids"] == ["A", "E"]
     assert rows(enabled)[0]["price_ungraded"] == "2.50" and not rows(enabled)[3].get("card_code")
     assert set(identity_drafts.records(enabled.library)) == {"E"}
     assert [i["card_id"] for i in plan(enabled)["targets"]] == ["D"]
+
+
+@pytest.mark.parametrize("decision", ["identify", "review", "dispute", "repeat"])
+@pytest.mark.parametrize("when", ["store", "commit"])
+def test_replaced_legacy_input_cannot_receive_a_reading_price_or_draft(enabled, monkeypatch, decision, when):
+    """The file can also change after the slow call and the last selection/version check."""
+    before = snapshot(enabled)
+    point, method = (local_reader, "_store") if when == "store" else (activity, "_event")
+    saved = getattr(point, method)
+    back = enabled.library / "images/A-back.jpg"
+    changed = []
+
+    def replace(*args, **kwargs):
+        if when == "commit":
+            result = saved(*args, **kwargs)
+        replacement = back.with_suffix(".new.jpg")
+        Image.new("RGB", (180, 280), "silver").save(replacement)
+        replacement.replace(back)
+        changed.append(back.read_bytes())
+        return result if when == "commit" else saved(*args, **kwargs)
+
+    monkeypatch.setattr(point, method, replace)
+    if decision == "repeat":
+        monkeypatch.setattr(local_reader.reader_pair, "repeated_face", lambda *_: True)
+    payload = PAIR | {"reading": READING} if decision == "dispute" else PAIR
+    answer(monkeypatch, decision, payload)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and job.problem and "1 skipped" in job.message, job.as_dict()
+    assert "card_ids" not in job.as_dict()
+    assert changed == [back.read_bytes()] and changed[0] != before[3][back.name][0]
+    assert snapshot(enabled)[:3] == before[:3]
+    assert [i["card_id"] for i in plan(enabled)["targets"]] == ["A"]
+
+
+@pytest.mark.parametrize("case", ["ok", "preexisting", "price", "during-turn", "after-turn", "kept-original"])
+def test_reader_rotation_keeps_originals_and_rolls_back_replaced_images(enabled, monkeypatch, case):
+    monkeypatch.setattr(capture, "keep_original", KEEP_ORIGINAL)
+    monkeypatch.setattr(app_card_ops, "remeasure_groups", lambda *a, **kw: None)
+    original = snapshot(enabled)
+    root = enabled.library
+    front, back = root / "images/A-front.jpg", root / "images/A-back.jpg"
+    kept = root / "originals/A-front.jpg"
+    saved = reader_images.ReadPair.turn
+    if case == "preexisting":
+        kept.parent.mkdir(exist_ok=True)
+        Image.new("RGB", (280, 180), "orange").save(kept)
+    before = kept.read_bytes() if kept.exists() else front.read_bytes()
+    if case == "price":
+        def fail(*args, **kwargs):
+            assert kept.read_bytes() == before
+            assert front.read_bytes() != before
+            raise prices.PriceError("Read only")
+        monkeypatch.setattr(prices, "price_row", fail)
+
+    def turn(pair, name, degrees):
+        if name == "images/A-front.jpg" and case == "during-turn":
+            front.write_bytes(back.read_bytes())
+        saved(pair, name, degrees)
+        if name == "images/A-front.jpg" and case in ("after-turn", "kept-original"):
+            (front if case == "after-turn" else kept).write_bytes(back.read_bytes())
+
+    monkeypatch.setattr(reader_images.ReadPair, "turn", turn)
+    answer(monkeypatch, payload=PAIR | {"front_rotation": 90, "back_rotation": 270})
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done", job.as_dict()
+    if case in ("ok", "preexisting"):
+        assert job.as_dict()["card_ids"] == ["A"] and not job.problem, job.as_dict()
+        assert rows(enabled)[0]["price_ungraded"] == "2.50"
+        assert kept.read_bytes() == before
+        assert (root / "originals/A-back.jpg").read_bytes() == original[3][back.name][0]
+        for image in (front, back):
+            with Image.open(image) as result:
+                assert result.size == (280, 180) and result.format == "JPEG"
+        return
+    assert not kept.exists() and not (root / "originals/A-back.jpg").exists()
+    assert all(file.read_bytes() == original[3][file.name][0] for file in (front, back))
+    assert not rows(enabled)[0].get("card_code") and not rows(enabled)[0].get("price_ungraded")
+    if case == "price":
+        assert "pricing" in job.problem and job.as_dict()["card_ids"] == ["A"], job.as_dict()
+        draft = identity_drafts.records(root)["A"]
+        assert draft["front_rotation"] == 90 and draft["back_rotation"] == 270
+        assert identity_drafts.current(root, rows(enabled)[0], {"A": draft}) == draft
+    else:
+        assert job.problem and "card_ids" not in job.as_dict()
+        assert snapshot(enabled)[:3] == original[:3]
+
+
+def test_stop_before_guide_finishes_keeps_the_entire_selection_unread(enabled, monkeypatch):
+    body = plan(enabled)
+
+    def guide():
+        enabled.cancel("work")
+        raise app.ApiError("Guide was changing")
+
+    with monkeypatch.context() as active:
+        active.setattr(enabled, "guide", guide)
+        assert post(enabled, body=body)[0] == 200
+        job = wait(enabled)
+    assert job.cancelled and job.state == "done" and not job.done and "card_ids" not in job.as_dict()
+    assert plan(enabled) == body

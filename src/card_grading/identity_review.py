@@ -19,6 +19,7 @@ from card_grading import (
     match_evidence,
     pricedb,
     prices,
+    reader_images,
     rescan_center,
     scanner_evidence,
     sets,
@@ -407,7 +408,8 @@ def _retire_disputed_quote(row: dict, record: dict) -> bool:
     return True
 
 
-def stage_device_pair(app, card_id: str, options: dict, library_key: str | None) -> dict:
+def stage_device_pair(app, card_id: str, options: dict, library_key: str | None, *,
+                      observed: reader_images.ReadPair | None = None) -> dict:
     """Stage a disputed pair with one undoable receipt, never using the ordinary adoption path."""
     cid = _safe_card_id(card_id)
     reading = _device_pair(options)
@@ -456,11 +458,13 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None)
         elif _retire_disputed_quote(row, record):
             update = columns, rows
         change = activity.commit(app.library, "Check the scan pair", update, kind="identity", subjects=[cid],
-                                 focus=cid, review=lambda db: identity_drafts.store(db, cid, record))
+                                 focus=cid, review=lambda db: identity_drafts.store(db, cid, record),
+                                 after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "review_only": True, "check_pair": True, "confirmed": False, "activity_id": change}
 
 
-def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: str = "", *, snapshot) -> None:
+def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: str = "", *, snapshot,
+                     observed: reader_images.ReadPair | None = None) -> None:
     """Remember rejected evidence on an unassigned card without adopting fields or rotating images.
 
     Caller holds the writer lock and has already protected manual entries and active drafts.
@@ -476,7 +480,8 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
         title = "Check the scan pair" if pair else "Check the set"
         update = snapshot if _retire_disputed_quote(row, record) else None
         activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
-                        review=lambda db: identity_drafts.store(db, cid, record))
+                        review=lambda db: identity_drafts.store(db, cid, record),
+                        after_record=observed.committed_images if observed else None)
 
 
 def apply_identity(app, row, record, fields, *, checked_pair=False):
@@ -516,7 +521,7 @@ def refresh_links(library, rows):
         remeasure_groups(library, rows, detached)
 
 
-def decide(app, options: dict) -> dict:
+def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None, repeated=False) -> dict:
     action = options.get("action")
     cid = _safe_card_id(options.get("card_id"))
     with app.lock:
@@ -526,6 +531,8 @@ def decide(app, options: dict) -> dict:
         update = None
         if action == "stage":
             record = _stage(app, options, row, record)
+            if repeated:
+                record["source"] = "Image check"
             if _retire_disputed_quote(row, record):
                 update = columns, rows
         elif action in ("later", "resume"):
@@ -537,9 +544,10 @@ def decide(app, options: dict) -> dict:
         else:
             raise ApiError("Choose a suggestion, edit details or review later.")
         title = {"confirm": "Confirmed identity", "later": "Saved for later", "resume": "Resumed identification",
-                 "stage": "Read scans on device"}[action]
+                 "stage": "Check repeated image" if repeated else "Read scans on device"}[action]
         change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
-                                 review=lambda db: identity_drafts.store(db, cid, record))
+                                 review=lambda db: identity_drafts.store(db, cid, record),
+                                 after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "activity_id": change, "confirmed": action == "confirm",
                 "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}
 

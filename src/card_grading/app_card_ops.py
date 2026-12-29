@@ -39,6 +39,7 @@ from card_grading import (
     prices,
     print_frame,
     protection,
+    reader_images,
     rescan_center,
     scan_backing,
     scanner_bands,
@@ -650,7 +651,8 @@ class CardOpsMixin:
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version,
                           separate="duplicate" in cleaned)
 
-    def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None) -> dict:
+    def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None,
+                         observed: reader_images.ReadPair | None = None) -> dict:
         """Save an on-device (iPhone/Mac) fallback read for one card.
 
         Unlike ``update_card``, this marks ``read_by`` with the device name (never ``"hand"``),
@@ -658,7 +660,7 @@ class CardOpsMixin:
         already corrected by hand, and optionally turns scans upright in one atomic step.
         """
         if "review_only" in reading:
-            return identity_review.stage_device_pair(self, card_id, reading, library_key)
+            return identity_review.stage_device_pair(self, card_id, reading, library_key, observed=observed)
         allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by", "evidence",
                    "front_rotation", "back_rotation", "_version")
         unknown = set(reading) - set(allowed)
@@ -718,6 +720,8 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
+            if observed:
+                observed.check()
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
                 return self._card_result(row, rows)
             if capture.pair_flagged(row):
@@ -777,7 +781,8 @@ class CardOpsMixin:
                 if row.get("card_code"):
                     retire_unsupported_quote()
                 else:
-                    identity_review.hold_device_read(self, row, reading, rotations, conflict, snapshot=(columns, rows))
+                    identity_review.hold_device_read(self, row, reading, rotations, conflict,
+                                                     snapshot=(columns, rows), observed=observed)
                 raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
             if sets.weaker_printing(row, row | cleaned):
                 retire_unsupported_quote()
@@ -787,7 +792,8 @@ class CardOpsMixin:
                 if row.get("card_code"):
                     retire_unsupported_quote()
                 else:
-                    identity_review.hold_device_read(self, row, reading, rotations, snapshot=(columns, rows))
+                    identity_review.hold_device_read(self, row, reading, rotations,
+                                                     snapshot=(columns, rows), observed=observed)
                 raise ApiError(warning + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
 
             known = row.get("card_code") or ""
@@ -803,6 +809,8 @@ class CardOpsMixin:
 
             approvals = approved_turns(self.library, rows, {card_id} if rotations else set())
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
+                if observed:
+                    observed.will_turn(saved, rotations, row)
                 before = same_card(rows)
                 previous_quote = prices.quote_identity(row)
                 row.update(candidate)
@@ -816,7 +824,10 @@ class CardOpsMixin:
                     if not scanner_evidence.intact_crop(self.library, row, side):
                         raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
                     capture.keep_original(self.library, rel)
-                    capture.rotate_saved(path, deg)
+                    if observed:
+                        observed.turn(rel, deg)
+                    else:
+                        capture.rotate_saved(path, deg)
                     scanner_evidence.record_crop(self.library, row, side)
                     rotated = True
 
@@ -841,7 +852,8 @@ class CardOpsMixin:
                 if to_measure:
                     remeasure_groups(self.library, rows, to_measure, turned_groups=approvals)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
-                                subjects=[card_id], images=saved)
+                                subjects=[card_id], images=saved,
+                                after_record=observed.committed_images if observed else None)
             if rotated:
                 with self._thumbnails_lock:
                     self._thumbnails.clear()

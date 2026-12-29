@@ -21,6 +21,7 @@ from card_grading import (
     pricedb,
     prices,
     protection,
+    reader_images,
     reader_pair,
     reader_pipe,
     sets,
@@ -149,14 +150,16 @@ def _supported(reading: dict, checklist) -> bool:
                    for other in checklist.numbered.get(key[2], []))
 
 
-def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict) -> tuple[str, bool]:
+def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict,
+           images: tuple[bytes, bytes]) -> tuple[str, bool]:
     """Use the same locked activity and media transactions as a read from an Apple client."""
     stamp = activity.version(row)
+    observed = reader_images.ReadPair(app.library, row, images)
     if decision == "repeat":
-        reading = {"read_by": "Mac", "identify_note": match_evidence.REPEATED_FACE,
+        reading = {"read_by": "Image check", "identify_note": match_evidence.REPEATED_FACE,
                    "evidence": {"warning": match_evidence.REPEATED_FACE}}
         identity_review.decide(app, {"card_id": cid, "version": version, "action": "stage",
-                                     "reading": reading, "suggestions": []})
+                                     "reading": reading, "suggestions": []}, observed=observed, repeated=True)
         return "review", False
     if (payload.keys() != {"reading", "front_rotation", "back_rotation", "suggestions"}
             or any(payload.get(s + "_rotation") not in (0, 90, 180, 270) for s in ("front", "back"))):
@@ -167,21 +170,24 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
     payload = payload | {"reading": reading}
     if match_evidence.review_conflict(reading):
         app.device_read_card(cid, payload | {"review_only": True, "_version": stamp, "version": version},
-                             library_key=key)
+                             library_key=key, observed=observed)
         return "review", False
     if decision == "identify" and _supported(reading, sets.load_checklist(app.library)):
         try:
-            result = app.device_read_card(cid, reading | {"_version": stamp,
-                                          "front_rotation": payload["front_rotation"],
-                                          "back_rotation": payload["back_rotation"]}, library_key=key)
+            result = app.device_read_card(
+                cid, reading | {"_version": stamp, "front_rotation": payload["front_rotation"],
+                                "back_rotation": payload["back_rotation"]}, library_key=key, observed=observed)
         except (prices.PriceError, pricedb.PriceDbError):
-            # File changes roll back with the ordinary device operation. Keep the text for human review.
-            identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"})
+            # Recheck the pre-rotation inputs after the media journal rolls back. Keep the text for review.
+            observed = reader_images.ReadPair(app.library, row, images)
+            identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"},
+                                   observed=observed)
             return "pricing", False
         if result.get("card_code") and not result.get("identify_note"):
             return "identified", bool(result.get("price_ungraded") and not prices.unconfirmed_price(result))
         return "review", False
-    identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"})
+    identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"},
+                           observed=observed)
     return "review", False
 
 
@@ -194,10 +200,12 @@ def start(app, body: dict, key: str | None) -> dict:
 
     def work(job: Job) -> str:
         job.at(STEP_READ, 0, total)
-        job.card_ids = list(selected)
-        guide, revision = app.guide()
+        job.card_ids = []
         counts = dict(identified=0, review=0, pricing=0, skipped=0, priced=0)
         try:
+            if job.stop.is_set():
+                raise reader_pipe.Stopped
+            guide, revision = app.guide()
             with reader_pipe.session(executable, job, guide) as reader:
                 for index, (cid, version) in enumerate(selected.items(), 1):
                     if job.stop.is_set():
@@ -231,7 +239,8 @@ def start(app, body: dict, key: str | None) -> dict:
                                     raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
                                 if job.stop.is_set():
                                     break
-                                result, priced = _store(app, key, cid, version, current, decision, payload)
+                                result, priced = _store(app, key, cid, version, current, decision, payload, images)
+                                job.card_ids.append(cid)
                                 counts[result] += 1
                                 counts["priced"] += int(priced)
                             except (ApiError, OSError, sets.SetError, pricedb.PriceDbError, prices.PriceError) as error:
