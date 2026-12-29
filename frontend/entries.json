@@ -17,6 +17,7 @@
     "workbench.js",
     "calibration.js",
     "intake.js",
+    "copy-review.js",
     "rescans.js",
     "workspace.js",
     "identities.js",

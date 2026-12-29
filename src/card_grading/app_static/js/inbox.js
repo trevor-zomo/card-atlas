@@ -553,8 +553,19 @@ function fileComparison(card) {
 
 function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   if (!other) return body.append(centerText("The earlier copy is no longer available. Reload to check this card."));
+  if (positionConflict(card) || positionConflict(other)) {
+    const held = positionConflict(card) ? card : other;
+    body.append(centerText(held.rescan_blocked));
+    actions.append(centerButton("Check feeder positions",() => showPositions(held),"primary"));
+    return;
+  }
   const sideBySide = h("div", {className:"copy-pair"});
+  const placement = h("div",{hidden:true});
+  const serial = flow.serial, dialog = $(flow.name + "-dialog");
+  const visible = () => dialog.open && flow.serial === serial && sideBySide.isConnected !== false;
+  const review = reviewCopy(card,other,visible);
   const turns = {front:[0,0],back:[0,0]};
+  let rescan, confirm = false;
   function draw(side) {
     sideBySide.replaceChildren(...[other,card].map((c,n) => {
       const source = {...c,[side + "_rotation"]:turns[side][n]};
@@ -567,8 +578,19 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
         h("b", {}, c.card_id), centerText(cardLocation(c)),centerText(pairSummary(c,side,false)),
         c[side + "_file"] && turn);
     }));
+    if (!rescan) return;
+    confirm = false;
+    rescan.textContent = "Same card";
+    rescan.classList.remove("primary");
+    rescan.disabled = true;
+    review.observe(sideBySide,side,(ok,warning,data) => {
+      const turned = Object.values(turns).flat().some(Boolean);
+      showCopyPlacement(placement,turned ? null : data,card,other);
+      if (!flow.busy) rescan.disabled = !ok;
+      hint.textContent = warning || (confirm ? verifyCopy(card,other) :
+        "Check both faces for matching wear and print marks. Keep separate copies if unsure.");
+    });
   }
-  draw("front");
   const sides = h("div", {className:"change-tabs"});
   for (const side of ["front","back"]) {
     const button = centerButton(nice(side), () => {
@@ -582,28 +604,32 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   body.append(h("div", {className:"issue-heading"},h("div", {}, h("h3", {}, "Compare copies"),centerText(cardTitle(card))),sides));
   const files = fileComparison(card);
   if (files) body.append(files);
-  body.append(sideBySide,hint);
+  body.append(sideBySide,placement,hint);
   const selected = freezeCards([card.card_id]), comparison = freezeCards([other.card_id])._versions;
   const save = choice => saveFlow(flow,
-    () => confirmCards("/api/duplicates/confirm",selected,[card.card_id],{duplicate:choice,comparison}),
+    () => choice === "rescan" ? confirmReviewedCopy(card,other,review,() => confirm && rescan.isConnected !== false) :
+      confirmCards("/api/duplicates/confirm",selected,[card.card_id],{duplicate:choice,comparison}),
     result => result.to_confirm ? "Choose the matching original to finish." :
       choice === "copy" ? "Kept as a separate copy." : "Linked to " + other.card_id + ". Check measurement history for proposed changes.");
-  if (!other.card_code || other.card_code !== card.card_code) {
-    hint.textContent = "Check the earlier card’s identity before linking these scans. You can also keep a separate copy.";
-    actions.append(centerButton("Separate copy", () => save("copy")));
+  if (review.issue) {
+    draw("front");
+    hint.textContent = review.issue;
+    actions.append(copyButton("Separate copy", () => save("copy")));
     if (identityQueue().items.some(i => i.card_id === other.card_id)) {
       actions.append(centerButton("Verify earlier card", () => openIdentities("active",other.card_id),"primary"));
     }
     return;
   }
-  const rescan = centerButton("Same card", () => {
-    hint.textContent = "Only link " + card.card_id + " to " + other.card_id +
-      " if you verified both scans belong to the same physical card. Only the original will count toward value.";
+  rescan = copyButton("Same card", () => {
+    if (!review.ready() || flow.busy) return;
+    if (confirm) return save("rescan");
+    confirm = true;
+    hint.textContent = verifyCopy(card,other);
     rescan.textContent = "Confirm rescan";
-    rescan.onclick = () => save("rescan");
     rescan.classList.add("primary");
   });
-  actions.append(centerButton("Separate copy", () => save("copy")),rescan);
+  actions.append(copyButton("Separate copy", () => save("copy")),rescan);
+  draw("front");
 }
 
 $("tool-inbox").onclick = () => openInbox();

@@ -44,7 +44,19 @@ def _web(port: int, output: Path, *, temporary_demo: Path | None) -> None:
         # Only run interactions on the disposable sample. A --clone may contain real cards.
         if temporary_demo is not None and (desk or (name == "phone" and tab == "cards")):
             script = (ROOT / "tests" / ("browser_desk.js" if desk else "browser_changes.js")).read_text()
-            args.extend(["--js", f"({script})({json.dumps(str(temporary_demo.resolve()))})"])
+            library = json.dumps(str(temporary_demo.resolve()))
+            if not desk:
+                # Re-import the complete, original sample pair in a new batch.
+                # A working crop submitted as a scanner page must stay on hold.
+                with tempfile.TemporaryDirectory() as folder:
+                    originals = temporary_demo / "originals" / "demo"
+                    for page, suffix in ((1, ""), (2, "_b")):
+                        source = originals / f"demo-0001_source_{page}.jpg"
+                        (Path(folder) / f"repeat{suffix}.jpg").write_bytes(source.read_bytes())
+                    args.extend(["--js", f"({script})({library}, {json.dumps(folder)})"])
+                    subprocess.run(args, check=True, timeout=75)
+                return
+            args.extend(["--js", f"({script})({library})"])
         subprocess.run(args, check=True, timeout=75)
 
     sizes = (("phone", 390, 844), ("desktop", 1366, 900))

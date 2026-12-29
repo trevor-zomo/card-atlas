@@ -107,7 +107,8 @@ const page = {
   crypto:require("node:crypto").webcrypto,
   document: {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
-    createElement: tag => element("", { tagName: String(tag).toUpperCase() }),
+    createElement: tag => element("", { tagName: String(tag).toUpperCase(),
+      ...(tag === "img" ? {currentSrc:"",complete:false,naturalWidth:0,naturalHeight:0} : {}) }),
     createElementNS: (space, tag) => element("", { tagName: String(tag) }),
     querySelectorAll: selector => lists[selector] || [], querySelector: () => null,
     addEventListener(type, fn) { if (type === "keydown") keyHandlers.push(fn); },
@@ -139,6 +140,16 @@ process.on("unhandledRejection", error => errors.push("unhandled: " + (error && 
 
 const shown = () => views.filter(view => !view.hidden).map(view => view.id.replace("view-", ""));
 const words = node => typeof node === "object" ? node.children.map(words).join(" ") : String(node);
+// The VM has no decoder. Deliver the exact browser events, including missing
+// files, and exercise the same controls with real images in browser_changes.js.
+function finishComparison(host, failed = -1) {
+  const images = host.querySelectorAll("img");
+  for (const [i,img] of images.entries()) {
+    Object.assign(img,{complete:true, naturalWidth:i === failed ? 0 : 330, naturalHeight:i === failed ? 0 : 462});
+    if (i === failed) img.onerror(); else img.onload();
+  }
+  return images;
+}
 const settled = () => new Promise(resolve => setTimeout(resolve, 60));
 
 // Preserve the full wire requests for inspection. Existing tests compare the
@@ -3137,20 +3148,120 @@ function checkGuideTitles(run) {
     result.reset = sources(pair);
     await settled();
     result.afterTurn = reading();
-    await run('showPair({...state.cards[0], card_id:"conflict", same_as:state.cards[0].card_id, duplicate:""})');
+    const originalSnapshot = run("state");
+    const compareTarget = {...card,card_code:"verified",edit_version:"target",same_as:"",duplicate:"",second_look:"",
+      front_file:"shown.jpg",back_file:"shown-back.jpg",grade_review:{action:"rescan"},protection:"",rescan_blocked:""};
+    const companion = {...compareTarget,card_id:"another",edit_version:"another-v1"};
+    const checkPair = async (id,options={}) => {
+      const scan = {...compareTarget,card_id:id,edit_version:"scan",same_as:companion.card_id,
+        front_file:"new.jpg",back_file:"new-back.jpg",second_look:"review"};
+      page.shownPair = {...originalSnapshot,cards:[compareTarget,companion,scan],
+        rescan_center:[{kind:"match",card_id:id,target_id:cardID,candidates:[cardID],...options}]};
+      await run("state=shownPair;showPair(state.cards.at(-1))");
+    };
+    await checkPair("conflict");
     const pairButton = label => pair.children.find(n => n.className === "center-actions").children
       .find(n => n.tagName === "BUTTON" && content(n).trim() === label);
     assert.match(content(pair), /Printed details disagree on the back/);
     assert.match(content(pair), /Check both faces before grading the new card/);
     assert.equal(pairButton("Confirm same copy").disabled, true);
     assert.ok(!pairButton("Keep separate").disabled);
-    await run('showPair({...state.cards[0], card_id:"swapped", same_as:state.cards[0].card_id, duplicate:""})');
+    await checkPair("swapped");
     assert.match(content(pair), /artwork does not align on the front/);
     assert.equal(pairButton("Confirm same copy").disabled, true);
-    await run('showPair({...state.cards[0], card_id:"again", same_as:state.cards[0].card_id, duplicate:""})');
+    await checkPair("again");
     assert.doesNotMatch(content(pair), /Printed details disagree/);
     assert.doesNotMatch(content(pair), /artwork does not align/);
+    const pairHost = () => pair.children.find(n => n.className === "match-pair");
+    const control = () => pair.children.find(n => n.className === "pair-controls");
+    const changeFace = index => control().children.find(n=>n.className==="center-actions").children[index].onclick();
+    assert.ok(pairButton("Confirm same copy").disabled);
+    finishComparison(pairHost());
+    assert.ok(pairButton("Confirm same copy").disabled);
+    changeFace(1);
+    finishComparison(pairHost(),1);
+    assert.ok(pairButton("Confirm same copy").disabled);
+    changeFace(1);
+    finishComparison(pairHost());
     assert.ok(!pairButton("Confirm same copy").disabled);
+    pairButton("Confirm same copy").onclick();
+    assert.ok(pairButton("Confirm rescan"));
+    for (const [key,repeat,expected] of [["Enter",true,true],[" ",true,true],["Enter",false,false],["Tab",true,false]]) {
+      let stopped = false;
+      pairButton("Confirm rescan").onkeydown({key,repeat,preventDefault:() => { stopped = true; }});
+      assert.equal(stopped,expected);
+    }
+    changeFace(0);
+    finishComparison(pairHost());
+    assert.ok(!pairButton("Confirm rescan"));
+    // An invalidated target may neither enter the available options nor pick a replacement.
+    await checkPair("again",{target_id:companion.card_id});
+    const picker = () => control().children.find(n=>n.ariaLabel==="Original copy");
+    assert.equal(picker().value,"");
+    assert.ok(!picker().children.some(c=>c.value===companion.card_id));
+    assert.ok(pairButton("Confirm same copy").disabled);
+    await checkPair("again",{candidates:[companion.card_id,cardID]});
+    assert.equal(picker().value,"");
+    picker().value=companion.card_id;
+    await picker().onchange();
+    finishComparison(pairHost());
+    changeFace(1);
+    const retired = pairHost().querySelectorAll("img");
+    picker().value=cardID;
+    await picker().onchange();
+    retired.forEach(img => { img.complete=true; img.naturalWidth=230; img.naturalHeight=332; img.onload(); });
+    finishComparison(pairHost());
+    assert.ok(pairButton("Confirm same copy").disabled);
+    changeFace(0);
+    finishComparison(pairHost());
+    assert.ok(!pairButton("Confirm same copy").disabled);
+    const copyFetch = page.fetch;
+    let acknowledgments = 0;
+    page.fetch = async (u,o) => {
+      if (u === "/api/ping") {
+        acknowledgments++;
+        run("state.rescan_center[0].candidates=[state.cards[1].card_id]");
+        return {ok:true,json:async()=>({ok:true,version:1,app:"card-grading",rescan_positions_v1:true,
+          library_key:page.shownPair.home.source.key})};
+      }
+      throw new Error("Unexpected request after the match changed · " + u);
+    };
+    pairButton("Confirm same copy").onclick();
+    await pairButton("Confirm rescan").onclick();
+    assert.equal(acknowledgments,1);
+    assert.match(getElementById("center-message").textContent,/Reopen the comparison/);
+    const showHint = run("printPlacement");
+    const shift = {lateral_print:{front:{offset_mm:-.82,range_mm:[-.87,-.81]},back:{offset_mm:1.39,range_mm:[1.38,1.42]}},
+      half_turn:["front"],lateral_versions:{target:"target",scan:"scan"}};
+    const explain = (fields,turns=["front"])=>showHint({...shift,...fields},page.shownPair.cards[2],compareTarget,new Set(turns));
+    assert.match(words(explain({})),/≈ −0.8 mm left.*≈ \+1.4 mm right.*middle 80%.*cannot confirm/);
+    for (const invalid of [{lateral_versions:null},{lateral_versions:{target:"changed",scan:"scan"}},
+        {lateral_print:{front:shift.lateral_print.front}},{print_conflict:["back"]},{unaligned:["front"]},
+        {half_turn:["front","front"]},{lateral_print:{...shift.lateral_print,front:{offset_mm:1,range_mm:[0,.1]}}}])
+      assert.equal(explain(invalid),null);
+    assert.equal(explain({},[]),null);
+    page.fetch = copyFetch;
+    await checkPair("again");
+    finishComparison(pairHost());
+    changeFace(1);
+    finishComparison(pairHost());
+    pairButton("Confirm same copy").onclick();
+    const outdatedLink = pairButton("Confirm rescan");
+    run("renderCenterEntry()");
+    assert.equal(pairButton("Confirm rescan"),outdatedLink);
+    run("state.cards=[{...state.cards[0],edit_version:'moved'},...state.cards.slice(1)];renderCenterEntry()");
+    assert.match(getElementById("center-message").textContent,/Reopen the comparison/);
+    assert.match(content(pair),/Reopen matches/);
+    assert.doesNotMatch(content(pair),/Confirm rescan/);
+    await outdatedLink.onclick();
+    assert.equal(acknowledgments,1);
+    await checkPair("again");
+    run("libraryChanged=true");
+    await pairButton("Keep separate").onclick();
+    assert.match(getElementById("center-message").textContent,/Reopen the comparison/);
+    run("libraryChanged=false");
+    page.originalSnapshot = originalSnapshot;
+    run("state=originalSnapshot");
     run('openCenter()');
     await getElementById("remeasureall").onclick();
     run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
@@ -4180,7 +4291,9 @@ function checkGuideTitles(run) {
     // Matching both source files can point to a third record. Only the two
     // explicitly compared versions may enter a decision.
     const compare = run("renderDuplicateCompare"), dup = $("dup-compare");
-    const first = {...allowed,card_id:"design",edit_version:"v1",same_as:"",duplicate:""};
+    const previousConnection = run("({libraryChanged,refreshPending})");
+    run("libraryChanged=refreshPending=false");
+    const first = {...allowed,card_code:"1981-FLEER-72-TEST",card_id:"design",edit_version:"v1",same_as:"",duplicate:""};
     const earlier = {...first,card_id:"files",same_as:"design",edit_version:"v2"};
     const copy = {...first,card_id:"again",same_as:"design",same_files_as:"files",edit_version:"v3"};
     const setGroup = (a,b,c) => {
@@ -4197,16 +4310,80 @@ function checkGuideTitles(run) {
     for (const id of ["design","again"]) for (const face of ["Front","Back"]) {
       assert.equal(shownImages.filter(n => n.alt.includes(id) && n.alt.endsWith(face)).length,1);
     }
-    const confirmations = [];
+    const confirmations = [], checkedCopies = [];
+    let moved = "";
     page.fetch = async (url,opts) => {
-      if (url === "/api/duplicates/confirm") {
-        confirmations.push(JSON.parse(opts.body));
-        return response({changed:0,to_confirm:1});
+      if (url === "/api/rescans/alignment?card_id=again&target_id=design") {
+        assert.equal(opts.redirect,"error");
+        assert.equal(opts.cache,"no-store");
+        if (moved === "network") throw Error("No reply");
+        if (moved === "invalid") return response({half_turn:["left"]});
+        if (moved === "print" || moved === "shift") return response({half_turn:[],
+          [moved === "print" ? "print_conflict" : "unaligned"]:["back"]});
+        if (moved === "detached") dup.replaceChildren();
+        return response({half_turn:[], lateral_versions:{scan:"v3",target:"v1"},
+          lateral_print:{front:{offset_mm:0.3,range_mm:[0.2,0.4]},back:{offset_mm:-0.4,range_mm:[-0.5,-0.3]}}});
       }
-      if (url === "/api/state") return response(page.beforeGrade);
+      if (url === "/api/ping") {
+        assert.equal(opts.redirect,"error");
+        assert.equal(opts.headers["X-Card-Library"],"private-copy-review");
+        checkedCopies.push(moved);
+        if (moved === "file") run("state.cards=[group[0],group[1],{...group[2],image_revision:'turned'}]");
+        if (moved === "left") run("selected=null");
+        if (moved === "close") dup.replaceChildren();
+        if (moved === "lost") dup.querySelectorAll("img")[1].onerror();
+        if (moved === "switched") dup.querySelectorAll("img")[1].src = "other";
+        if (moved === "substituted") dup.querySelectorAll("img")[1].currentSrc = "other";
+        if (moved === "waiting") dup.querySelectorAll("img")[1].complete = false;
+        return response({ok:true,app:"card-grading",version:1,rescan_positions_v1:moved !== "old",
+          library_key:moved === "changed" ? "elsewhere" : "private-copy-review"});
+      }
+      if (url === "/api/duplicates/confirm") {
+        assert.equal(opts.redirect,"error");
+        confirmations.push(JSON.parse(opts.body));
+        return response({changed:0,to_confirm:1,activity_id:"confirmed"});
+      }
+      if (url === "/api/state") return response({...page.beforeGrade,home:{...page.beforeGrade.home,
+        source:{key:"private-copy-review"}},cards:page.group});
       return ordinary(url,opts);
     };
     assert.ok(!action("Confirm rescan"));
+    assert.ok(action("Same card").disabled);
+    run("libraryChanged=true");
+    await action("Separate copy").onclick();
+    assert.deepEqual(confirmations,[]);
+    run("libraryChanged=false");
+    action("Same card").onclick();
+    assert.ok(!action("Confirm rescan"));
+    for (let n = 0; n < 4; n++) {
+      setGroup(first,earlier,copy);
+      finishComparison(dup,n);
+      assert.ok(action("Same card").disabled);
+    }
+    for (moved of ["network","invalid","print","shift","detached"]) {
+      setGroup(first,earlier,copy);
+      finishComparison(dup);
+      await settled();
+      if (moved === "detached") assert.ok(!action("Same card"));
+      else {
+        assert.ok(action("Same card").disabled);
+        assert.ok(action("Separate copy"));
+        assert.doesNotMatch(words(dup),/Print position on the paper/);
+        assert.match(allHistory(dup).map(n=>n.textContent).join(" "),/Could not compare|Printed details disagree|does not align/);
+      }
+    }
+    moved = "";
+    for (const missing of [{card_code:""}, {card_code:"  "}, {back_file:"f.jpg"}, {front_file:" "},
+        {rescan_blocked:"Same load"}, {protection:"manual"}, {grade_review:{action:"verify"}}]) {
+      setGroup({...first,...missing},earlier,{...copy,...missing});
+      assert.ok(!action("Same card"));
+    }
+    setGroup(first,earlier,copy);
+    finishComparison(dup);
+    assert.ok(action("Same card").disabled);
+    await settled();
+    assert.match(words(dup),/Print position on the paper/);
+    assert.ok(!action("Same card").disabled);
     action("Same card").onclick();
     assert.ok(action("Confirm rescan"));
     assert.deepEqual(confirmations,[]);
@@ -4215,9 +4392,25 @@ function checkGuideTitles(run) {
     assert.deepEqual(confirmations,[]);
     setGroup(first,earlier,{...copy,back_file:""});
     assert.ok(!action("Same card"));
+    const outdated = ["old","changed","file","left","close","lost","switched","substituted","waiting"];
+    for (moved of outdated) {
+      run("libraryChanged=refreshPending=false");
+      setGroup(first,earlier,copy);
+      finishComparison(dup);
+      await settled();
+      action("Same card").onclick();
+      await action("Confirm rescan").onclick();
+      assert.deepEqual(confirmations,[]);
+    }
+    assert.deepEqual(checkedCopies,outdated);
+    moved = "";
+    run("libraryChanged=refreshPending=false");
     setGroup(first,earlier,copy);
+    finishComparison(dup);
+    await settled();
     action("Same card").onclick();
-    await action("Confirm rescan").onclick();
+    const confirmTwice = action("Confirm rescan");
+    await Promise.all([confirmTwice.onclick(),confirmTwice.onclick()]);
     assert.deepEqual(confirmations,[{library_key:"private-copy-review",card_ids:["again"],
       _versions:{again:"v3"},duplicate:"rescan",comparison:{design:"v1"}}]);
     run("state=beforeGrade;selected=null");
@@ -4227,7 +4420,6 @@ function checkGuideTitles(run) {
     // A previous link can contain two distinct positions from one feed and
     // another pass that belongs to neither position with any certainty.
     const center = $("scan-center"), content = $("center-content");
-    const previousConnection = run("({libraryChanged,refreshPending})");
     run("libraryChanged=refreshPending=false");
     const centerAction = title => allHistory(content).find(n => n.tagName === "BUTTON" && words(n) === title);
     const plan = {members:["again","design","files"],counted:["design","files"],unassigned:["again"]};

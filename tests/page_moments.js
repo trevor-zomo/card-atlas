@@ -815,8 +815,14 @@ module.exports = {
       check(notice() === "", "the notice stayed: " + notice());
       check(list.value === "600", "the resolution that was chosen meanwhile was set back to " + list.value);
       check($("folder").value === "/scans/box03" && $("backupto").value === "/scans/box03", "a folder that was typed meanwhile was set back");
+      const unconfirmed = await run('uploadPhotos("box02")').then(() => "", error => error.message);
+      check(!sent.length && unconfirmed === run("paperChoice") && !$("loose-input").checked,
+        "opening a library silently treated the pending photo as loose paper");
+      $("loose-input").checked = true;
+      $("loose-input").onchange();
       const refused = await run('uploadPhotos("box02")').then(() => "", error => error.message);
-      check(sent.length === 1 && sent[0].library_key === state.home.source.key, "the photos were not added: " + refused);
+      check(sent.length === 1 && sent[0].library_key === state.home.source.key && sent[0].batch === "box02" &&
+        !sent[0].protected, "the photos were not added: " + refused);
       return wrong;
     };
   },
