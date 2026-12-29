@@ -340,7 +340,12 @@ public final class AppStore: ObservableObject {
     private var didBootstrap: Bool = false
     private var bootTask: Task<Void, Never>?
     private var lastRefreshAt: Date = .distantPast
-    private var refreshGeneration = 0
+    private var refreshGeneration = 0 {
+        didSet { finishStateRequest() }
+    }
+    private(set) var snapshotGeneration = 0
+    private var fetchingState = false
+    private var waitingEdits = [CheckedContinuation<Void, Never>]()
     /// How long until the next look whether the server can take the waiting captures (seconds).
     var uploadRetryDelay: Double = AppStore.firstUploadRetry
     static let firstUploadRetry: Double = 20
@@ -605,6 +610,7 @@ public final class AppStore: ObservableObject {
         }
         guard generation == refreshGeneration, lastSyncedAt == nil, let cached,
               isCurrentServer(cached.serverURL) else { return }
+        snapshotGeneration += 1
         state = cached.state
         lastSyncedAt = cached.savedAt
         if scanBatch.isEmpty { scanBatch = batches.last ?? "box01" }
@@ -643,11 +649,40 @@ public final class AppStore: ObservableObject {
         return try await APIClient(baseURL: url, token: token).ping()
     }
 
+    // The user can restore a card to the exact version seen before an edit, and
+    // missing originals can pause a card without changing its edit version.
+    struct PendingEdit {
+        let card: Card
+        fileprivate let snapshot: Int
+        fileprivate let request: Int
+    }
+
+    func beginEdit(_ id: String) -> PendingEdit? {
+        card(withId: id).map { PendingEdit(card: $0, snapshot: snapshotGeneration, request: refreshGeneration) }
+    }
+
+    private func finishStateRequest() {
+        fetchingState = false
+        for waiter in waitingEdits { waiter.resume() }
+        waitingEdits.removeAll()
+    }
+
+    func canPublish(_ edit: PendingEdit, from client: APIClient) async -> Bool {
+        // Give a newer request the chance to publish before a receipt can cancel
+        // it. An unsuccessful refresh alone does not invalidate an accepted edit.
+        while isCurrent(client), fetchingState, refreshGeneration > edit.request {
+            await withCheckedContinuation { waitingEdits.append($0) }
+        }
+        return isCurrent(client) && snapshotGeneration == edit.snapshot && card(withId: edit.card.id) == edit.card
+    }
+
     public func refresh() async {
         // A manual refresh, an edit and the job watcher can overlap. Only the latest request
         // may update the displayed library, its cached copy or the connection banner.
         refreshGeneration += 1
         let generation = refreshGeneration
+        fetchingState = true
+        defer { if generation == refreshGeneration { finishStateRequest() } }
         if legacyImageOwner == nil {
             await restoreSnapshot()
             guard generation == refreshGeneration else { return }
@@ -662,6 +697,7 @@ public final class AppStore: ObservableObject {
             guard generation == refreshGeneration else { return }
             await visionEngine.selectSource(scanSource(for: fetched))
             guard generation == refreshGeneration else { return }
+            snapshotGeneration += 1
             state = fetched
             noteLibraryVisit()
             connectionStatus = .online
@@ -718,13 +754,13 @@ public final class AppStore: ObservableObject {
         state = updated
     }
 
-    /// A disconnected reopen must not resurrect the former grade's payout.
-    func refreshChangedTotals(from client: APIClient) async {
+    /// An unqueued card can also lose a quote without changing the collection value.
+    func saveEditedSnapshot(from client: APIClient, refresh: Bool) async {
         let generation = refreshGeneration
         await cache.saveSnapshot(state, serverURL: CaptureDestination.endpoint(serverURLString) ?? "",
                                  legacyImageOwner: legacyImageOwner ?? "")
-        guard generation == refreshGeneration, isCurrent(client) else { return }
-        await refresh()
+        guard refresh, generation == refreshGeneration, isCurrent(client) else { return }
+        await self.refresh()
     }
 
     /// Publish the row and invalidate affected server sums together, even if the next refresh fails.

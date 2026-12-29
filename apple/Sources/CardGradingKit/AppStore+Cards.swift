@@ -231,20 +231,47 @@ extension AppStore {
         "triage",
     ]
 
+    /// A POST returns one row, which cannot supersede a full library received while saving.
+    private func finishEdit(_ updated: Card, for edit: PendingEdit, from client: APIClient,
+                            message: String, refresh: Bool = false, rotatedSide: String? = nil) async -> Bool {
+        guard isCurrent(client) else { return false }
+        guard updated.id == edit.card.id else {
+            showToast("The server returned a different card. Refresh and check this edit.")
+            return false
+        }
+        var current = await canPublish(edit, from: client)
+        if current, let side = rotatedSide {
+            // Cache keys come from the current scan. Never evict its replacement.
+            guard await invalidateScanImages(updated, sides: [side], client: client) else { return false }
+            current = await canPublish(edit, from: client)
+        }
+        guard current else {
+            // The refresh may have reached the server before the save. A matching
+            // catalogue version can confirm the edit, never its prices or media.
+            guard isCurrent(client) else { return false }
+            let previous = snapshotGeneration
+            await self.refresh()
+            guard isCurrent(client) else { return false }
+            if snapshotGeneration != previous, connectionStatus.isOnline,
+               let version = updated.editVersion, !version.isEmpty,
+               card(withId: updated.id)?.editVersion == version { return true }
+            showToast("Couldn’t confirm this save. Review the latest card details.")
+            return false
+        }
+        let totalsChanged = replaceCard(updated)
+        if let id = updated.activityID { showToast(message, undo: id) }
+        await saveEditedSnapshot(from: client, refresh: totalsChanged || updated.activityID != nil || refresh)
+        return isCurrent(client)
+    }
+
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to edit"); return false }
+        guard let edit = beginEdit(cardId) else { return false }
         do {
             let updated = try await client.updateCard(cardId, changes: changes,
-                                                      version: version ?? card(withId: cardId)?.editVersion)
-            guard isCurrent(client) else { return false }
-            let totalsChanged = replaceCard(updated)
-            if let id = updated.activityID { showToast("Card saved", undo: id) }
-            if totalsChanged {
-                await refreshChangedTotals(from: client)
-            } else if updated.activityID != nil || changes.keys.contains(where: Self.refreshFields.contains) {
-                await refresh()
-            }
-            return isCurrent(client)
+                                                      version: version ?? edit.card.editVersion)
+            return await finishEdit(updated, for: edit, from: client, message: "Card saved",
+                                    refresh: changes.keys.contains(where: Self.refreshFields.contains))
         } catch {
             guard isCurrent(client) else { return false }
             if case let APIError.httpError(status, _) = error, status == 409 || status == 422 {
@@ -258,13 +285,12 @@ extension AppStore {
 
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
+        guard let edit = beginEdit(cardId) else { return }
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
-                                                      version: card(withId: cardId)?.editVersion)
-            guard await invalidateScanImages(updated, sides: [side], client: client) else { return }
-            let totalsChanged = replaceCard(updated)
-            if let id = updated.activityID { showToast("Rotated \(side)", undo: id) }
-            if totalsChanged { await refreshChangedTotals(from: client) } else { await refresh() }
+                                                      version: edit.card.editVersion)
+            _ = await finishEdit(updated, for: edit, from: client, message: "Rotated \(side)",
+                                 refresh: true, rotatedSide: side)
         } catch {
             showError(error, from: client)
         }
@@ -294,7 +320,8 @@ extension AppStore {
             let updated = try await client.aiGradeCard(cardId)
             guard isCurrent(client), updated.cardId == cardId, canDispatchReaderWork(cardID: cardId),
                   self.card(withId: cardId) == card else { return false }
-            if replaceCard(updated) { await refreshChangedTotals(from: client) }
+            let totalsChanged = replaceCard(updated)
+            await saveEditedSnapshot(from: client, refresh: totalsChanged)
             return isCurrent(client) && updated.hasAIGrade
         } catch APIError.httpError(404, _) {
             guard isCurrent(client) else { return false }
@@ -341,16 +368,10 @@ extension AppStore {
         guard let client, !cards.isEmpty else { return }
         do {
             if cards.count == 1 {
+                guard let edit = beginEdit(cards[0].id) else { return }
                 let updated = try await client.updateCard(cards[0].cardId, changes: ["kept_apart": value],
                                                           version: cards[0].editVersion)
-                guard isCurrent(client) else { return }
-                let totalsChanged = replaceCard(updated)
-                if let id = updated.activityID { showToast("Set-aside list updated", undo: id) }
-                if totalsChanged {
-                    await refreshChangedTotals(from: client)
-                } else if updated.activityID != nil {
-                    await refresh()
-                }
+                _ = await finishEdit(updated, for: edit, from: client, message: "Set-aside list updated")
             } else {
                 _ = try await client.setKeptApart(cardIds: cards.map(\.cardId), keptApart: value)
                 guard isCurrent(client) else { return }

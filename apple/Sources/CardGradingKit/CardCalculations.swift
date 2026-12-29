@@ -617,7 +617,8 @@ public extension Card {
         // Search past that complete title, never inside it or the optional source credit.
         let search = product.hasPrefix(player + " #") ? product.dropFirst(player.count) : product
         guard let split = search.range(of: " #") else { return true }
-        let number = product[split.upperBound...].components(separatedBy: " (")[0]
+        let numberAndCredit = product[split.upperBound...]
+        let number = numberAndCredit.components(separatedBy: " (")[0]
         guard GuideSet.numberKey(number) == GuideSet.numberKey(cardNumber) else { return true }
         let title = String(product[..<split.lowerBound])
         if title == player { return false }
@@ -631,7 +632,17 @@ public extension Card {
         // A server-confirmed listing can append a subset, photo credit or rookie label.
         // Never drop a qualification from the card or silently select the cheapest printing.
         guard priceUnconfirmed == false, let label = title.firstIndex(where: { "([".contains($0) }) else { return true }
-        let suffix = key(String(title[label...]))
+        // The local guide can describe a single numbered card with an extra caption.
+        // Require the server's bound quote and the literal, complete checklist name and number.
+        let caption = String(title[label...])
+        if caption == "(ROOKIE CARD)" || caption == "(IN ACTION)" {
+            guard !binding.isEmpty, priceProduct.hasPrefix(prefix), priceNote.isEmpty, priceDearest.isEmpty,
+                  title[..<label] == player + " ", number == cardNumber else { return true }
+            // Allow one source credit (including a grade note) and no second title or number after it.
+            let credit = numberAndCredit.dropFirst(number.count)
+            return !credit.isEmpty && credit.range(of: #"\A \((?:[^()]|\([^()]*\))+\)\z"#, options: .regularExpression) == nil
+        }
+        let suffix = key(caption)
         return key(String(title[..<label])) != name || !["base", "rc", "rookie", "allstar", "photocredit"].contains(suffix)
     }
 

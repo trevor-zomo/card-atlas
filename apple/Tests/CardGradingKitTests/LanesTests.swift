@@ -2994,6 +2994,216 @@ struct LanesTests {
         }
     }
 
+    // A saved owner comparison with one exact quote and a $25 fee.
+    private func priced(_ id: String = "A", sale: Int = 150, held: Bool = false, queued: Bool = true,
+                        receipt: Bool = false) -> String {
+        """
+        {"card_id":"\(id)","edit_version":"v\(sale)","front_file":"f.jpg","back_file":"b.jpg","scan_grade":"9",
+         "triage":"\(queued ? "submit" : "")","price_product":"entered by hand","price_unconfirmed":false,
+         "price_ungraded":"10","price_psa8":"\(sale)","own_grade":"8","submission_eligible":\(!held),
+         "judged_grade":"\(held ? "" : "8")","judged_price":"\(held ? "" : String(sale))",
+         "grading_gain":"\(held ? "" : String(sale - 35))","worth_grading":\(!held && sale >= 85)
+         \(held ? #","grade_review":{"action":"verify","ai_paused":true}"# : "")
+         \(receipt ? #","activity_id":"edit""# : "")}
+        """
+    }
+
+    private func editState(_ row: String, graded: Int = 11, library: String = "cards") -> String {
+        """
+        {"library":"\(library)","cards":[\(row)],"submission":{"cards":1,"fees":"25","raw_value":"10",
+         "graded_value":"\(graded)","net":"\(graded - 35)"}}
+        """
+    }
+
+    @MainActor
+    private func delayedPriceEdit(_ store: AppStore) async throws -> (Task<Bool, Never>, LaneServer.Reply) {
+        var edits = LaneServer.delayNext("/api/card/A").makeAsyncIterator()
+        let save = Task { await store.updateCard("A", changes: ["price_psa8": "150"]) }
+        return (save, try #require(await edits.next()))
+    }
+
+    @MainActor @Test("A late edit cannot replace a saved price reversal or an evidence hold with the same version")
+    func lateEditAfterRefresh() async throws {
+        for held in [false, true] {
+            try await withStore { store in
+                let initial = editState(priced(sale: 11))
+                LaneServer.handler = { _, _, _ in (200, initial) }
+                await store.refresh()
+                #expect(store.submissionNet == -24)
+                let (save, reply) = try await delayedPriceEdit(store)
+                // Resetting the quote reproduces the entire initial row. Losing an original
+                // instead keeps the accepted edit version but pauses grading.
+                let later = held ? editState(priced(held: true), graded: 10) : initial
+                LaneServer.handler = { _, _, _ in (200, later) }
+                await store.refresh()
+                let expected = store.state
+                #expect(await store.cache.loadSnapshot()?.state == expected)
+                LaneServer.handler = { _, _, _ in (503, "{}") }
+                reply(200, priced(receipt: true))
+                #expect(await save.value == false)
+                #expect(store.state == expected && store.toastUndoID == nil)
+                #expect(store.worthGradingCount == 0 && store.submissionNet == (held ? -25 : -24))
+                #expect(store.card(withId: "A")?.aiGradingPaused == held)
+                let reopened = AppStore(defaultServerURL: store.serverURLString, cache: store.cache,
+                                        guideStore: store.guideStore, uploadQueue: store.uploadQueue,
+                                        userDefaults: store.defaults, session: LaneServer.session())
+                defer { reopened.pollTask?.cancel() }
+                await reopened.refresh()
+                #expect(reopened.state == expected && reopened.worthGradingCount == 0)
+                #expect(reopened.card(withId: "A")?.submissionGainAmount == (held ? nil : -24))
+            }
+        }
+    }
+
+    @MainActor @Test("An ordered quote revocation survives offline even outside the queue")
+    func unqueuedEditSnapshot() async throws {
+        try await withStore { store in
+            let before = #"{"library":"cards","cards":[\#(priced(queued: false))]}"#
+            LaneServer.handler = { _, _, _ in (200, before) }
+            await store.refresh()
+            #expect(store.card(withId: "A")?.submissionGainAmount == 115 && store.worthGradingCount == 1)
+            let changed = priced(sale: 11, queued: false, receipt: true)
+            LaneServer.handler = { _, path, _ in path == "/api/card/A" ? (200, changed) : (503, "{}") }
+            #expect(await store.updateCard("A", changes: ["price_psa8": "11"]))
+            #expect(store.card(withId: "A")?.submissionGainAmount == -24 && store.toastUndoID == "edit")
+            let saved = try #require(await store.cache.loadSnapshot())
+            #expect(saved.state.cards.first?.submissionGainAmount == -24 && saved.state == store.state)
+        }
+    }
+
+    @MainActor @Test("A newer pending refresh wins even if the edit arrives first, including a revoked raw quote")
+    func pendingEditRefresh() async throws {
+        try await withStore { store in
+            let initial = editState(priced(sale: 11))
+            LaneServer.handler = { _, _, _ in (200, initial) }
+            await store.refresh()
+            let (save, reply) = try await delayedPriceEdit(store)
+            var loads = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let load = Task { await store.refresh() }
+            let publish = try #require(await loads.next())
+            let revoked = priced().replacingOccurrences(of: #""price_unconfirmed":false"#, with: #""price_unconfirmed":true"#)
+            let later = #"{"library":"cards","cards":[\#(revoked)]}"#
+            LaneServer.handler = { _, _, _ in (503, "{}") }
+            reply(200, priced(receipt: true))
+            publish(200, later)
+            await load.value
+            #expect(await save.value == false)
+            let row = try #require(store.card(withId: "A"))
+            #expect(row.hasUnconfirmedPrice && row.rawQuoteAmount == nil && row.submissionGainAmount == nil)
+            #expect(store.submissionValuesHeld && store.worthGradingCount == 0)
+            #expect(await store.cache.loadSnapshot()?.state == store.state)
+        }
+    }
+
+    @MainActor @Test("An earlier delayed refresh cannot undo an accepted edit on a failed recheck")
+    func editBeforeOldRefresh() async throws {
+        try await withStore { store in
+            let initial = editState(priced(sale: 11))
+            LaneServer.handler = { _, _, _ in (200, initial) }
+            await store.refresh()
+            var loads = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let old = Task { await store.refresh() }
+            let reply = try #require(await loads.next())
+            let accepted = priced(receipt: true)
+            LaneServer.handler = { _, path, _ in path == "/api/card/A" ? (200, accepted) : (503, "{}") }
+            #expect(await store.updateCard("A", changes: ["price_psa8": "150"]))
+            reply(200, initial)
+            await old.value
+            #expect(store.card(withId: "A")?.submissionGainAmount == 115 && store.worthGradingCount == 1)
+            #expect(store.submissionValuesHeld && store.toastUndoID == "edit")
+            #expect(await store.cache.loadSnapshot()?.state == store.state)
+        }
+    }
+
+    @MainActor @Test("A failed unrelated refresh and another card’s accepted edit do not drop a valid save")
+    func independentCardEdits() async throws {
+        try await withStore { store in
+            let initial = editState(priced(sale: 11) + "," + priced("B", queued: false))
+            LaneServer.handler = { _, _, _ in (200, initial) }
+            await store.refresh()
+            let (save, reply) = try await delayedPriceEdit(store)
+            let other = priced("B", sale: 11, queued: false, receipt: true)
+            LaneServer.handler = { _, path, _ in path == "/api/card/B" ? (200, other) : (503, "{}") }
+            #expect(await store.updateCard("B", changes: ["price_psa8": "11"]))
+            reply(200, priced(receipt: true))
+            #expect(await save.value)
+            #expect(store.card(withId: "A")?.submissionGainAmount == 115)
+            #expect(store.card(withId: "B")?.submissionGainAmount == -24)
+            #expect(store.worthGradingCount == 1 && store.submissionValuesHeld)
+            #expect(await store.cache.loadSnapshot()?.state == store.state)
+        }
+    }
+
+    @MainActor @Test("A fresh version can acknowledge an edit without overriding a same-version grading hold")
+    func confirmedEditRecheck() async throws {
+        for held in [false, true] {
+            try await withStore { store in
+                let initial = editState(priced(sale: 11))
+                LaneServer.handler = { _, _, _ in (200, initial) }
+                await store.refresh()
+                let (save, reply) = try await delayedPriceEdit(store)
+                await store.refresh()
+                let latest = editState(priced(held: held), graded: held ? 10 : 150)
+                LaneServer.handler = { _, _, _ in (200, latest) }
+                reply(200, priced(receipt: true))
+                #expect(await save.value)
+                #expect(store.submissionNet == (held ? -25 : 115) && store.worthGradingCount == (held ? 0 : 1))
+                #expect(store.card(withId: "A")?.aiGradingPaused == held && store.toastUndoID == nil)
+                #expect(await store.cache.loadSnapshot()?.state == store.state)
+            }
+        }
+    }
+
+    @MainActor @Test("A different card, missing version or changed library cannot acknowledge a late save")
+    func unconfirmedEditRecheck() async throws {
+        for wrong in ["card", "version", "library"] {
+            try await withStore { store in
+                let initial = editState(priced(sale: 11))
+                LaneServer.handler = { _, _, _ in (200, initial) }
+                await store.refresh()
+                let (save, reply) = try await delayedPriceEdit(store)
+                await store.refresh()
+                let row = wrong == "version" ? priced().replacingOccurrences(of: "v150", with: "") : priced()
+                let latest = editState(row, graded: 150, library: wrong == "library" ? "other" : "cards")
+                LaneServer.handler = { _, _, _ in (200, latest) }
+                reply(200, wrong == "card" ? priced("B", receipt: true) : row)
+                #expect(await save.value == false)
+                #expect(store.toastUndoID == nil)
+                #expect(await store.cache.loadSnapshot()?.state == store.state)
+            }
+        }
+    }
+
+    @MainActor @Test("A late rotation or set-aside cannot replace a newer scan or evict its cached image")
+    func lateScanEdits() async throws {
+        for turn in [false, true] {
+            try await withStore { store in
+                let initial = editState(priced(), graded: 150)
+                LaneServer.handler = { _, _, _ in (200, initial) }
+                await store.refresh()
+                let card = try #require(store.card(withId: "A"))
+                var edits = LaneServer.delayNext(turn ? "/api/card/A/rotate" : "/api/card/A").makeAsyncIterator()
+                let save = Task {
+                    if turn { await store.rotateCard("A", side: "front", degrees: 90) }
+                    else { await store.setKeptApart(cards: [card], value: "yes") }
+                }
+                let reply = try #require(await edits.next())
+                let later = editState(priced(held: true), graded: 10)
+                    .replacingOccurrences(of: #""front_file":"#, with: #""image_revision":"replacement","front_file":"#)
+                LaneServer.handler = { _, _, _ in (200, later) }
+                await store.refresh()
+                let key = store.imageCacheKey("f.jpg")
+                await store.cache.saveImage(Data([4, 2]), etag: nil, relativePath: key, width: 360)
+                LaneServer.handler = { _, _, _ in (503, "{}") }
+                reply(200, priced(receipt: true))
+                await save.value
+                #expect(store.card(withId: "A")?.imageRevision == "replacement" && store.worthGradingCount == 0)
+                #expect(store.toastUndoID == nil && store.submissionNet == -25)
+                #expect(await store.cache.cachedImage(relativePath: key, width: 360)?.data == Data([4, 2]))
+            }
+        }
+    }
+
     @Test("A delayed library response cannot undo a newer refresh or overwrite its offline copy")
     @MainActor func overlappingRefreshes() async throws {
         try await withStore { store in

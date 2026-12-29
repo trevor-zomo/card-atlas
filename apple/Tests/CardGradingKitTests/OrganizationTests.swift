@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import PDFKit
 import Testing
@@ -670,6 +671,63 @@ struct VerifiedPricingTests {
             for card in [original, cached] {
                 #expect(card.hasUnconfirmedPrice != valid)
                 #expect((card.rawQuoteAmount == 10) == valid)
+            }
+        }
+    }
+
+    @Test("A local guide caption requires a bound listing for the complete, unqualified checklist title")
+    func boundGuideCaptions() throws {
+        // Generate independently bound ASCII fixtures so an altered title cannot fail just on a stale digest.
+        func listing(_ product: String, player: String = "CASEY SKATER", note: String = "", dearest: String = "") throws -> [String: Any] {
+            let code = "1972-TEST-38-SKATER"
+            let prices = ["10.00", "", "", "", "", "", "", "", "150.00", "", ""]
+            let fields = ["1972", "TEST", "38", player, code, product, note, dearest] + prices
+            let bytes = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            return ["year": "1972", "brand": "TEST", "card_number": "38", "player": player, "card_code": code,
+                    "price_product": product, "price_note": note, "price_dearest": dearest, "price_binding": digest]
+        }
+        for caption in ["(ROOKIE CARD)", "(IN ACTION)"] {
+            let title = "CASEY SKATER " + caption
+            let product = "price guide: " + title + " #38 (fixture (grade 8), 2026)"
+            let fields = try listing(product)
+            let current = try state(fields).cards[0]
+            let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(current))
+            for card in [current, cached] {
+                #expect(!card.hasUnconfirmedPrice && card.rawQuoteAmount == 10 && card.hasSubmissionQuote)
+                #expect(card.submissionGainAmount == 115 && card.ladder.count == 1 && card.meetsGradingTarget)
+            }
+            var legacy = current
+            legacy.priceUnconfirmed = nil
+            #expect(legacy.hasUnconfirmedPrice && legacy.rawQuoteAmount == nil)
+            for change: [String: Any] in [
+                ["price_binding": ""], ["price_unconfirmed": true], ["price_psa8": "151.00"],
+                ["price_ungraded": ""], ["price_psa8": ""], ["unread": true],
+                ["read_warning": "Check the sport and series before choosing the set."],
+            ] {
+                let held = try state(fields.merging(change) { _, new in new }).cards[0]
+                #expect(held.hasUnconfirmedPrice && held.rawQuoteAmount == nil && held.submissionGainAmount == nil)
+            }
+            for change: [String: Any] in [
+                ["submission_eligible": false], ["judged_grade": "9"], ["judged_price": "151"],
+                ["grading_gain": "116"], ["own_grade": "9"], ["ai_grade": ""], ["back_file": ""],
+            ] {
+                let held = try state(fields.merging(change) { _, new in new }).cards[0]
+                #expect(held.rawQuoteAmount == 10 && held.submissionGainAmount == nil && !held.meetsGradingTarget)
+            }
+            for conflict in try [
+                listing(product, player: "OTHER SKATER"), listing(product, player: "SKATER"),
+                listing(product, player: "CASEY SKATER (RED)"), listing(product, dearest: "35"),
+                listing(product, note: "2 variations of this card are listed. Prices are for the base card"),
+                listing("price guide: CASEY SKATER (RED) " + caption + " #38", player: "CASEY SKATER (RED)"),
+                listing("price guide: " + title + " #39"), listing("price guide: " + title + " ##38"),
+                listing("price guide: " + title + " (RED) #38"), listing("price guide: " + title + " #038"),
+                listing(product + " #39"), listing(product + " (RED)"), listing(String(product.dropLast())),
+                listing("price guide: CASEYSKATER " + caption + " #38"),
+                listing("price guide: CASEY SKATER " + caption.dropLast() + " #38"),
+            ] {
+                let held = try state(conflict).cards[0]
+                #expect(held.hasUnconfirmedPrice && held.ladder.isEmpty && held.submissionGainAmount == nil)
             }
         }
     }
