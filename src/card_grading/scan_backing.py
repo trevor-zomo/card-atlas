@@ -185,6 +185,40 @@ def flat_rim(image: Image.Image, *, stop: int | None = None, card_sized: bool = 
     return False
 
 
+def _copied_outer_pair(pixels: np.ndarray) -> bool:
+    """Look for the two outer pixels repeated around a neutral surround.
+
+    A JPEG block can obscure the seam on one edge. Keep every position
+    along a central strip, with opposite edges in the same coordinates.
+    """
+    h, w = pixels.shape[:2]
+    span = min(2048, round(.84 * min(h, w)))
+    x, y = (w - span) // 2, (h - span) // 2
+    across, down = pixels[y:y + span], pixels[:, x:x + span].swapaxes(0, 1)
+    light = np.array([strip.sum(axis=2).T for view in (across, down)
+                      for strip in (view[:, :4], view[:, -4:][:, ::-1])], dtype=float)
+    # Compare adjacent samples for a reflection. Across opposite sides
+    # compare changes over the full four-pixel seam to reduce JPEG noise.
+    for step, threshold in ((1, .75), (4, .50)):
+        changes = light[:, :, step:] - light[:, :, :-step]
+        outer, inner = changes[:, :2], changes[:, 2:][:, ::-1]
+        if step == 4:
+            inner = inner[[1, 0, 3, 2]]
+        a, b = outer.sum(axis=1), inner.sum(axis=1)
+        energy = np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
+        score = (a * b).sum(axis=1) / np.maximum(energy, 1)
+        direction = ((outer[:, 0] - outer[:, 1]) * (inner[:, 0] - inner[:, 1])).sum(axis=1)
+        # Compression may spoil the direction and pooled texture on different
+        # sides. Require each check on at least three. Smooth gradients reverse
+        # direction, and a wrap has to leave aligned texture on all four sides.
+        score.sort()
+        if np.count_nonzero(direction > 0) < 3 or score[1:].mean() <= threshold:
+            continue
+        if (step == 1 and score[1] > .50) or (step == 4 and score[0] > .25):
+            return True
+    return False
+
+
 def _copied_rim(pixels: np.ndarray, depth: int) -> bool:
     """Detect a common mirror or wrap seam on three sides after JPEG compression.
 
@@ -226,10 +260,10 @@ def _copied_rim(pixels: np.ndarray, depth: int) -> bool:
                 direction = (np.diff(first, axis=1) * np.diff(other, axis=1)).sum(axis=(1, 2))
                 if np.count_nonzero(follows & (direction > 0)) >= 3:
                     return True
-    return False
+    return depth >= 2 and _copied_outer_pair(pixels)
 
 
-def _thin_surround(image: Image.Image, dpi: float) -> bool:
+def _thin_surround(image: Image.Image, dpi: float, *, copies_only: bool = False) -> bool:
     """A conversion can discard the feed marker while retaining too little real backing.
 
     A neutral scanner surround on three sides is enough to check a possibly clipped
@@ -249,6 +283,8 @@ def _thin_surround(image: Image.Image, dpi: float) -> bool:
                & (bands.min(axis=1) >= capture.FEEDER_BACKING_MIN) & (bands.min(axis=1) <= 222))
     if np.count_nonzero(neutral & (abs(bands - colour).max(axis=1) < capture.BACKING_MIN_CONTRAST)) < 3:
         return False
+    if copies_only:
+        return _copied_outer_pair(pixels)
     gaps = calibration._margins(calibration._edges(pixels, colour, dpi), "tight_px")
     required = ceil(capture.EXTRACT_SURROUND_MM * dpi / 25.4)
     if any(px is None or px < required for px in gaps.values()) or _copied_rim(pixels, required):
@@ -268,12 +304,15 @@ def _thin_surround(image: Image.Image, dpi: float) -> bool:
     return False
 
 
-def export_hold(image: Image.Image, dpi: float | None) -> dict | None:
+def export_hold(image: Image.Image, dpi: float | None, *, copies_only: bool = False) -> dict | None:
     """A cropped, resized or reimported feeder page cannot gain backing from the edit."""
     from card_grading import capture
 
     if not dpi:
         return {"issue": "dpi"} if scans.feed_edge(image) else None
+    # Unmarked direct imports have no archive. Only veto an observed two-row copy here.
+    if copies_only and not scans.feed_edge(image):
+        return {"dpi": round(dpi)} if _thin_surround(image, dpi, copies_only=True) else None
     short, long = sorted(image.size)
     tolerance = capture.CARD_SIZE_TOLERANCE
     # Approximate dimensions can only withhold a reading. They cannot set DPI,

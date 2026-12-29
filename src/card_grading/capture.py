@@ -2090,8 +2090,8 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                     surround = {"issue": "orientation", "dpi": frame}
                 else:
                     surround = scan_backing.incoming(analysis, frame, stated, note == NOTE_CUT_OFF)
-            elif not photo and not protected and (archive or scans.feed_edge(image)):
-                surround = scan_backing.export_hold(image, dpi)
+            elif not photo and not protected:
+                surround = scan_backing.export_hold(image, dpi, copies_only=not archive)
             del analysis
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         frozen = kept.with_suffix(".unreadable" + source.suffix.lower())

@@ -438,3 +438,41 @@ def test_jpeg_preserves_evidence_of_two_copied_rows(tmp_path, mode, quality):
         image.save(path, quality=quality, dpi=(300, 300))
         with Image.open(path) as decoded:
             assert bool(scan_backing.export_hold(decoded, scans.stated_dpi(decoded))) == held_back
+
+
+@pytest.mark.parametrize("method,seed,quality", [("symmetric", 3018, 80), ("wrap", 3020, 75)])
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("copied", [False, True])
+def test_two_repeated_rows_cannot_complete_a_six_pixel_export(api, tmp_path, method, seed, quality, direct, copied):
+    from contextlib import closing
+
+    import numpy as np
+
+    folder = tmp_path / "source"
+    folder.mkdir()
+    front, back = folder / "card.jpg", folder / "card_b.jpg"
+    page(1, (778, 1078)).save(front, dpi=(300, 300), quality=100)
+    reverse = page(seed, (762, 1062))
+    if copied:
+        # Four pixels of real backing plus a repeated pair still look six pixels wide.
+        trimmed = np.asarray(reverse)[2:-2, 2:-2]
+        reverse = Image.fromarray(np.pad(trimmed, ((2, 2), (2, 2), (0, 0)), mode=method))
+    reverse.save(back, dpi=(300, 300), quality=quality)
+    if direct:
+        row, = capture.import_cards([capture.CardScan(front, back)], api.library, "Box")
+    else:
+        row, = capture.import_folder(folder, api.library, "Box")
+    view = api.measure_card(row["card_id"])
+    assert view["corners_seen"] == view["back_corners_seen"] == "4"
+    with closing(app.CardApp(api.library, "", "")) as reopened:
+        reopened.grader_state = api.grader_state
+        _, rows = app.read_catalogue(reopened.library)
+        card, = rows
+        assert app_cards.intact_sources(reopened.library, card)
+        saved = reopened._card_result(card, rows)
+        if copied:
+            assert card["backing_sites"] == "unverified" and not grader.batch_eligible(card)
+            held(reopened, saved)
+        else:
+            assert not card.get("backing_sites") and grader.batch_eligible(card)
+            assert saved["scan_grade"] and not saved["grade_review"]["ai_paused"]
