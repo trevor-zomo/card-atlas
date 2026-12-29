@@ -1849,6 +1849,110 @@ async function verifyScanPolling() {
   return result;
 }
 
+// Rebuild fixtures independently of the page, just as Python serializes a bound quote.
+function checkGuideTitles(run) {
+  const {quoteSHA256, priceUnconfirmed, rawQuote, priceAt, editValue, worth} =
+    run("({quoteSHA256,priceUnconfirmed,rawQuote,priceAt,editValue,worth})");
+  const sha = data => require("node:crypto").createHash("sha256").update(data).digest("hex");
+  assert.equal(quoteSHA256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  assert.equal(quoteSHA256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  for (const n of [55,56,63,64,65,119,120,128,1024]) assert.equal(quoteSHA256("x".repeat(n)), sha("x".repeat(n)));
+
+  const rungs = ["price_ungraded", ...Array.from({length:10}, (_, i) => "price_psa" + (i + 1))];
+  const keys = ["year","brand","card_number","player","card_code","price_product","price_note","price_dearest",...rungs];
+  const omission = "the guide's grade 9 price of $3,200.00 is left out, and its PSA 10 price of $4,000.00 with it: " +
+    "it is 320 times the ungraded price ($10.00), where a card of this set sells for 5 times in the middle";
+  const base = "2 variations of this card are listed. Prices are for the base card";
+  const dearest = base + "; the dearest is CASEY SKATER (RED), $20.00 ungraded";
+  const title = label => "price guide: CASEY SKATER " + label + " #38 (fixture (lot 8), 2026)";
+  function listing(role, label, overrides = {}) {
+    const card = {card_id:"owner",year:"1972",brand:"TEST",card_number:"38",player:"CASEY SKATER",
+      card_code:"1972-TEST-38-SKATER", unread:false,price_unconfirmed:false,price_product:title(label),
+      price_note:"",price_dearest:"",...Object.fromEntries(rungs.map(k => [k,""])),
+      price_ungraded:"10.00",price_psa8:"150.00",own_grade:"8",value:"30",worth:"30",...overrides};
+    const values = keys.map(k => card[k]);
+    card.price_binding = sha(JSON.stringify(values).replace(/[\u007f-\uffff]/g,
+      c => "\\u" + c.charCodeAt(0).toString(16).padStart(4,"0")));
+    if (role) card.price_authority = {role,fields:["caption-v1",role,card.card_id,card.price_binding,...values]};
+    return card;
+  }
+  function check(card, valid) {
+    const before = JSON.stringify(card);
+    for (const c of [card, JSON.parse(before)]) {
+      assert.equal(priceUnconfirmed(c),!valid);
+      assert.equal(rawQuote(c),valid ? 10 : null);
+      assert.equal(priceAt(c,8),valid ? 150 : null);
+      assert.equal(editValue(c,"price_psa8"),valid ? "150.00" : "");
+      assert.equal(editValue(c,"own_grade"),"8");
+      assert.equal(worth(c),30);
+      assert.equal(JSON.stringify(c),before);
+    }
+  }
+
+  const one = "single_caption", omit = "single_outlier_omitted", unique = "unique_base";
+  const starter = listing(one,"(BOYHOOD PHOTO)");
+  assert.equal(starter.price_binding,"95f3622c4d2cf979391ddef1b1a4e82af880dc09075c5d1720701ea43afacf01");
+  for (const c of [starter, listing(one,"(ALL STAR ROOKIE) (ROOKIE CARD)"),
+      listing(omit,"(IN ACTION)",{price_note:omission}), listing(unique,"(ROOKIE CARD)",{price_note:base}),
+      listing(unique,"(ROOKIE CARD)",{price_note:dearest,price_dearest:"20.00"})]) {
+    check(c,true);
+    for (const key of [...keys,"card_id","price_binding","price_authority","price_unconfirmed","unread"]) {
+      const missing = {...c};
+      delete missing[key];
+      check(missing,false);
+    }
+    for (const change of [{card_id:"copy"},{price_authority:null},{price_authority:{}},{price_binding:"review"},
+        {price_unconfirmed:true},{price_unconfirmed:0},{unread:true},{unread:"false"},{read_warning:0},
+        {read_warning:"Check pair"},{price_product:"entered by hand",price_binding:""},
+        {price_authority:{role:c.price_authority.role,fields:c.price_authority.fields.slice(1)}}])
+      check({...c,...change},false);
+    for (const key of rungs) {
+      // Changing both copies after a successful render must still fail the original digest.
+      const changed = JSON.parse(JSON.stringify(c));
+      assert.equal(rawQuote(changed),10);
+      changed[key] = changed.price_authority.fields[4 + keys.indexOf(key)] = "9.01";
+      check(changed,false);
+      check({...c,[key]:Number(c[key])},false);
+    }
+  }
+  const unicode = listing(one,"(HIGHLIGHT)",{player:"JOSÉ PÉREZ",card_code:"1972-TEST-38-PEREZ",
+    price_product:"price guide: JOSÉ PÉREZ (HIGHLIGHT) #38 (Liste · 8/9 🏀, 2026)"});
+  check(unicode,true);
+  for (const wrong of [
+      listing(one,"(MVP)"), listing(one,"(ALIAS)"), listing(one,"(PHOTO R. SMITH)"),
+      listing(one,"(BOYHOOD PHOTO)",{price_psa3:"1.0"}),listing(one,"(BOYHOOD PHOTO)",{price_psa3:"0.00"}),
+      listing(one,"(BOYHOOD PHOTO)",{price_product:title("(BOYHOOD PHOTO)") + " #575"}),
+      listing(one,"(BOYHOOD PHOTO)",{price_product:title("(BOYHOOD PHOTO)").replace("#38","#39")}),
+      listing(one,"(BOYHOOD PHOTO)",{price_product:title("(BOYHOOD PHOTO)").replace("2026","2026 #575")}),
+      listing(one,"(BOYHOOD PHOTO)",{card_code:"1972-TEST-38-OTHER"}),
+      listing(omit,"(ROOKIE CARD)",{price_note:omission,price_psa9:"3200.00"}),
+      listing(omit,"(ROOKIE CARD)",{price_note:omission,price_psa10:"4000.00"}),
+      listing(unique,"(ROOKIE CARD)",{price_note:dearest,price_dearest:"19.00"}),
+      listing(unique,"(ROOKIE CARD)",{price_note:base.replace("base card","cheapest")}),
+      listing(unique,"(ROOKIE CARD)",{price_note:dearest.replace("(RED)","(PHOTO)"),price_dearest:"20.00"})])
+    check(wrong,false);
+
+  for (const n of ["38","U-27","34-164-23"]) {
+    const fields = {card_number:n,card_code:"1972-TEST-" + n + "-SKATER",
+      price_product:title("(ROOKIE CARD)").replace("#38","#" + n)};
+    check(listing(null,"",fields),true);
+    check(listing(null,"",{...fields,price_product:"price guide: CASEY SKATER (IN ACTION) #" + n}),true);
+    check(listing(null,"",{...fields,price_product:"price guide: CASEY SKATER (IN ACTION) #" + n + " (Catalogue #7)"}),true);
+    check(listing(null,"",{...fields,price_note:base}),false);
+    if (n !== "38") check(listing(unique,"",{...fields,price_note:base}),false);
+  }
+  for (const [name,code,number] of [["RICKEY HENDERSON","HENDERSON","574"],["TEAM CARD #1","CARD","544"]]) {
+    const guide = {player:name, card_code:"1972-TEST-" + number + "-" + code, card_number:number};
+    for (const [suffix,valid] of [["",true],[" (Catalogue #7)",true],[" (fixture (grade 8), 2026)",true],
+        [" (credit) #575",false],[" (credit) #575 (source)",false],[" #575",false],[" (credit #575)",false],
+        ["/575",false],["A",false],[" (credit) (second)",false],[" (credit",false],[" ( )",false],[" ()",false],[" (credit)\n",false]]) {
+      const c = listing(null,"",{...guide,price_product:"price guide: " + name + " #" + number + suffix});
+      check(c,valid);
+      check({...c,price_binding:""},valid);
+    }
+  }
+}
+
 (async () => {
   if (sample) (await import("../frontend/build.mjs")).checkSources();
   const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
@@ -3227,6 +3331,7 @@ async function verifyScanPolling() {
   // --pricing-evidence checks the manual PSA queue against stale and current library responses.
   if (flags.includes("--pricing-evidence") && !errors.length) {
     const run = script => vm.runInContext(script, page), $ = getElementById;
+    checkGuideTitles(run);
     const previous = run("({cards:state.cards, submission:state.submission, settings:state.settings})");
     run("state.settings={...state.settings, fee:25, min_gain:50}");
     const filter = $("filter").value, selectedOptions = $("filter").selectedOptions;
@@ -3356,6 +3461,22 @@ async function verifyScanPolling() {
       ai_prob_map:probabilities({8:1}), ai_ev:{...ev,fully_quoted:true},
       review_summary:{...model.review_summary,source:"ai"}};
     const panel = c => { run("renderAiPanel")(c); return words($("ai-panel")); };
+    // The displayed +$115 assumes one grade. It cannot stand in for the weighted recommendation.
+    const mix = {...estimate, price_psa7:"0.10", ai_prob_map:probabilities({7:0.49,8:0.51}),
+      ai_ev:{...estimate.ai_ev,expected_value:76.55,expected_net:41.55}};
+    assert.equal(expectedNet(mix),41.55);
+    assert.ok(!worthGrading(mix) && !longShot({...mix,long_shot:true,price_psa9:"500",long_grade:"9",
+      long_price:"500",long_gain:"465"}));
+    assert.doesNotMatch(setAsideReason(mix), /worth grading/i);
+    assert.match(queue([mix]), /at selected grades.*\+\$115\.00/);
+    const personalMix = {...mix,price_psa7:"20",value:"12.50",
+      ai_ev:{...mix.ai_ev,expected_value:86.30,expected_net:48.80,raw_value:12.50}};
+    assert.equal(expectedNet(personalMix),51.30);
+    assert.ok(!worthGrading(personalMix));
+    assert.ok(worthGrading({...personalMix,own_grade:"8"}));
+    run("state.settings.min_gain=41.55");
+    assert.ok(worthGrading(mix));
+    run("state.settings.min_gain=50");
     for (const legacy of [estimate,{...estimate,ai_ev:ev},
         {...estimate,ai_ev:{...ev,p_covered:.9995},ai_prob_map:probabilities({8:.9995})}]) {
       assert.equal(gradeSummary(legacy).recommendation,"Consider grading");
@@ -3372,6 +3493,8 @@ async function verifyScanPolling() {
       for (const c of [gap, {...gap,ai_ev:{...ev,p_covered:1-tail}}, {...gap,ai_ev:{...ev,fully_quoted:false}}]) {
         assert.equal(gain(c),115);
         assert.match(queue([c]),/\+\$115.00/);
+        assert.match(queue([c]), /No supported gain estimate.*Hypothetical at grade 8 only/);
+        assert.match(queue([estimate,c]), /at selected grades after fees \+\$90\.00/);
         assert.equal(expectedNet(c),null);
         assert.ok(!worthGrading(c));
         assert.doesNotMatch(setAsideReason(c),/worth grading/i);

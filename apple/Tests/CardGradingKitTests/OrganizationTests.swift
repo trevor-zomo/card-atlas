@@ -6,6 +6,31 @@ import Testing
 
 @Suite("Shared review, import history and storage")
 struct OrganizationTests {
+    @Test("A disputed price cannot erase a verified pair or protected-card warning")
+    func disputedPairWarnings() throws {
+        let verify = "Compare both images with the physical card before relying on these measurements."
+        let protected = "Automatic grading is paused for protected cards."
+        func cached(_ note: String, protection: String = "", action: String = "verify", paused: Bool = true) throws -> Card {
+            let review: [String: Any] = ["ai_paused": paused, "action": action, "advice": verify]
+            let payload: [String: Any] = [
+                "card_id": "c", "grade_review": review, "protection": protection,
+                "price_unconfirmed": true, "price_ungraded": "10.00", "price_psa8": "150.00",
+                "worth_grading": true, "grading_gain": "115.00", "grading_note": note,
+            ]
+            let card = try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: payload))
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+            #expect(reopened.priceUngraded.isEmpty && reopened.pricePsa8.isEmpty && !reopened.worthGrading)
+            #expect(reopened.gradingGain.isEmpty && reopened.ladder.isEmpty)
+            return reopened
+        }
+        #expect(try cached(verify).gradingNote == verify)
+        #expect(try cached(protected, protection: "reused").gradingNote == protected)
+        #expect(try cached(verify + " Earn $115.").gradingNote.isEmpty)
+        #expect(try cached(verify, action: "inspect").gradingNote.isEmpty)
+        #expect(try cached(verify, paused: false).gradingNote.isEmpty)
+        #expect(try cached(protected).gradingNote.isEmpty)
+    }
+
     @Test("A paused scan can show a verified upper bound only in the evidence review")
     func partialScanEvidence() throws {
         func cached(_ fields: [String: Any] = [:]) throws -> Card {
@@ -673,6 +698,107 @@ struct VerifiedPricingTests {
                 #expect((card.rawQuoteAmount == 10) == valid)
             }
         }
+    }
+
+    @Test("A legacy guide credit cannot hide another card number, even if the quote was rebound")
+    func sourceCredit() throws {
+        let key = ["1981", "FLEER", "574", "RICKEY HENDERSON", "1981-FLEER-574-HENDERSON"]
+        for (suffix, valid) in [
+            ("", true), (" (Catalogue #7)", true), (" (fixture (PSA 8/9), 2026-12-18)", true),
+            (" (credit) #575", false), (" (credit) #575 (second)", false), (" #575", false),
+            (" (credit) (second)", false), (" (credit #575)", false), (" (#575)", false),
+            (" (credit", false), (" ()", false), (" ( )", false), (" (credit)\n", false), ("/575", false), ("A", false),
+        ] {
+            let title = "price guide: RICKEY HENDERSON #574" + suffix
+            let fields = key + [title, "", "", "10.00", "", "", "", "", "", "", "", "150.00", "", ""]
+            let bytes = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            for binding in ["", digest] {
+                let row: [String: Any] = ["year": key[0], "brand": key[1], "card_number": key[2], "player": key[3],
+                                          "card_code": key[4], "price_product": title, "price_binding": binding]
+                let first = try state(row).cards[0]
+                let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(first))
+                for card in [first, reopened] {
+                    #expect(card.hasUnconfirmedPrice != valid)
+                    #expect((card.rawQuoteAmount == 10) == valid)
+                    #expect((card.submissionGainAmount == 115) == valid)
+                }
+            }
+        }
+    }
+
+    private func captioned(_ role: String, _ label: String, note: String = "", dearest: String = "",
+                           changes: [String: String] = [:]) throws -> [String: Any] {
+        let keys = ["year", "brand", "card_number", "player", "card_code", "price_product", "price_note",
+                    "price_dearest", "price_ungraded"] + (1...10).map { "price_psa\($0)" }
+        let title = "price guide: CASEY SKATER \(label) #38 (fixture (lot 8), 2026)"
+        let original = ["1972", "TEST", "38", "CASEY SKATER", "1972-TEST-38-SKATER", title, note, dearest,
+                        "10.00", "", "", "", "", "", "", "", "150.00", "", ""]
+        let values = zip(keys, original).map { changes[$0] ?? $1 }
+        let bytes = try JSONSerialization.data(withJSONObject: values, options: .withoutEscapingSlashes)
+        let binding = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        let proof: [String: Any] = ["role": role, "fields": ["caption-v1", role, "owner", binding] + values]
+        var row: [String: Any] = ["card_id": "owner", "unread": false, "price_unconfirmed": false,
+                                  "price_binding": binding, "price_authority": proof]
+        for (key, value) in zip(keys, values) { row[key] = value }
+        return row
+    }
+
+    @Test("A current caption decision must bind the complete card and quote before and after caching")
+    func currentCaptionProof() throws {
+        let omission = "the guide's grade 9 price of $3,200.00 is left out, and its PSA 10 price of $4,000.00 with it" +
+            ": it is 320 times the ungraded price ($10.00), where a card of this set sells for 5 times in the middle"
+        let notice = "2 variations of this card are listed. Prices are for the base card"
+        let alternate = "; the dearest is CASEY SKATER (RED), $20.00 ungraded"
+        let one = "single_caption", outlier = "single_outlier_omitted", base = "unique_base", rookie = "(ROOKIE CARD)"
+        func check(_ row: [String: Any], accepted: Bool = false) throws {
+            let first = try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+            let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(first))
+            for card in [first, cached] {
+                #expect(card.hasUnconfirmedPrice != accepted)
+                #expect(card.priceUngraded == (accepted ? "10.00" : ""))
+                #expect(card.pricePsa8 == (accepted ? "150.00" : ""))
+                #expect(card.pricePsa9.isEmpty && card.pricePsa10.isEmpty)
+                #expect(card.submissionGainAmount == nil)
+            }
+        }
+        for row in try [
+            captioned(one, "(BOYHOOD PHOTO)"), captioned(one, "(ALL STAR ROOKIE) (ROOKIE CARD)"),
+            captioned(outlier, rookie, note: omission), captioned(outlier, "(IN ACTION)", note: omission),
+            captioned(base, rookie, note: notice), captioned(base, rookie, note: notice + alternate, dearest: "20.00"),
+        ] {
+            try check(row, accepted: true)
+            // Keep the independent grade and fee checks in the full snapshot.
+            let good = try state(row).cards[0]
+            #expect(good.rawQuoteAmount == 10 && good.submissionGainAmount == 115)
+            let paused = try state(row.merging(["submission_eligible": false]) { _, new in new }).cards[0]
+            #expect(paused.rawQuoteAmount == 10 && paused.submissionGainAmount == nil)
+            for key in row.keys {
+                var missing = row
+                missing[key] = nil
+                try check(missing)
+            }
+            for edit: [String: Any] in [
+                ["price_psa1": NSNull()], ["unread": 0], ["price_unconfirmed": true], ["price_psa8": 150],
+                ["price_ungraded": "150.00", "price_psa8": "10.00"], ["price_psa10": "4000.00"],
+                ["card_id": "copy"], ["price_authority": NSNull()], ["price_authority": ["role": one]],
+                ["read_warning": "Check this pair"], ["price_binding": ""], ["price_note": "modified"],
+            ] { try check(row.merging(edit) { _, new in new }) }
+        }
+        // Regenerate both the digest and the fields. An internally consistent but invalid label is still held.
+        for label in ["(RED)", "(MVP)", "(PHOTO OTHER PLAYER)", "(HIGHLIGHT) (RED)", "(HIGHLIGHT) #38"] {
+            try check(captioned(one, label))
+        }
+        for tail in ["#038 (guide)", "#38 (List #39)", "#38 (List (unclosed)", "#38 (guide) (RED)"] {
+            try check(captioned(one, "(HIGHLIGHT)", changes: [
+                "price_product": "price guide: CASEY SKATER (HIGHLIGHT) " + tail]))
+        }
+        try check(captioned(one, "(HIGHLIGHT)", changes: ["player": "OTHER SKATER"]))
+        try check(captioned(outlier, rookie, note: omission, changes: ["price_psa9": "3200.00"]))
+        try check(captioned(outlier, rookie, note: "the guide's grade 9 price of $4 is left out"))
+        try check(captioned(base, rookie, note: notice + alternate, dearest: "35.00"))
+        try check(captioned(base, "(IN ACTION)", note: notice))
+        try check(captioned("unknown", "(BOYHOOD PHOTO)"))
     }
 
     @Test("A local guide caption requires a bound listing for the complete, unqualified checklist title")

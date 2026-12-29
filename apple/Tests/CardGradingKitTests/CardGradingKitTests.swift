@@ -1656,6 +1656,127 @@ struct CardGradingKitTests {
         #expect(byValue.map(\.cardId) == ["c2", "c1", "c3", "c4"])
     }
 
+    private func modelQueue(tail: Double = 0, lower: Double = 0, fee: Int = 25,
+                            fields: [String: Any] = [:], model: [String: Any] = [:]) throws -> AppState {
+        var distribution = Dictionary(uniqueKeysWithValues: (1...10).map { (String($0), 0.0) })
+        distribution["7"] = lower
+        distribution["8"] = 1 - tail - lower
+        distribution["10"] = tail
+        let gain = 150 - 10 - fee
+        let estimate: [String: Any] = ["expected_value": 150, "expected_net": gain, "raw_value": 10,
+                                       "fee": fee, "p_covered": 1, "p_profitable": 1]
+        var comparison: [String: Any] = ["grade": 8, "raw": 1000, "price": 15000, "fee": fee * 100,
+                                          "net": (150 - fee) * 100, "gain": gain * 100,
+                                          "break_even": (10 + fee) * 100, "above_limit": false]
+        if fields["submission_eligible"] as? Bool == false {
+            comparison["net"] = NSNull()
+            comparison["gain"] = NSNull()
+        }
+        let review: [String: Any] = ["source": fields["own_grade"] == nil ? "ai" : "owner", "grade": 8,
+                                      "recommendation": "Consider grading", "reason": "Stored advice", "comparison": comparison]
+        let card: [String: Any] = [
+            "card_id": "saved", "triage": "submit", "front_file": "f.jpg", "back_file": "b.jpg",
+            "scan_grade": "10", "ai_grade": "8", "ai_prob_map": distribution,
+            "ai_ev": estimate.merging(model) { _, v in v }, "review_summary": review,
+            "price_product": "entered by hand", "price_ungraded": "10", "price_psa8": "150",
+            "price_unconfirmed": false, "submission_eligible": true, "worth_grading": true,
+            "judged_grade": "8", "judged_price": "150", "grading_gain": String(gain)
+        ]
+        let state: [String: Any] = [
+            "library": "cards", "cards": [card.merging(fields) { _, v in v }],
+            "settings": ["fee": fee, "min_gain": 50],
+            "submission": ["cards": 1, "fees": String(fee), "raw_value": "10",
+                           "graded_value": "150", "net": String(gain)]
+        ]
+        return try JSONDecoder().decode(AppState.self, from: JSONSerialization.data(withJSONObject: state))
+    }
+
+    @MainActor @Test("Cached model outcomes must support an AI payout before queue totals or CSV export")
+    func cachedModelQueue() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CardGradingKitTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer {
+            session.invalidateAndCancel()
+            MockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let seen = RequestLog()
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: Data())
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data("issued".utf8))
+        }
+        let store = AppStore(defaultServerURL: "http://library.test", cache: OfflineCache(directory: dir),
+                             guideStore: OfflineGuideStore(directory: dir), uploadQueue: UploadQueue(directory: dir),
+                             userDefaults: defaults, session: session)
+        func reopen(_ state: AppState) async throws {
+            await store.cache.saveSnapshot(state, serverURL: store.serverURLString)
+            let saved = try #require(await store.cache.loadSnapshot())
+            store.state = saved.state
+        }
+
+        let stale = try modelQueue(tail: 0.0005, fields: ["price_psa9": "5000"], model: ["fully_quoted": false])
+        let above = try modelQueue(tail: 0.0005, fields: ["price_psa10": "150", "scan_grade": "9"])
+        #expect(stale.cards.first?.submissionEstimateIssue == "Check prices")
+        #expect(above.cards.first?.submissionEstimateIssue == "Check the grade")
+        for example in try [
+            stale, above,
+            modelQueue(tail: 1e-19, model: ["fully_quoted": true]),
+            modelQueue(model: ["expected_net": 116]), modelQueue(model: ["fee": 35]),
+            modelQueue(fields: ["ai_ev": NSNull()]), modelQueue(fields: ["ai_prob_map": [:]]),
+            modelQueue(fields: ["ai_prob_map": [:], "ai_ev": NSNull(), "ai_model": "frozen"])
+        ] {
+            try await reopen(example)
+            let card = try #require(store.submissionQueueCards.first)
+            #expect(card.submissionGainAmount == 115 && card.supportedAIValue == nil)
+            #expect(card.submissionEstimateIssue != nil)
+            #expect(store.submissionValuesHeld && store.submissionNet == nil)
+            #expect(await store.exportSubmissionCSV(notify: false) == nil)
+        }
+        let owner = try modelQueue(tail: 0.0005, fields: ["card_id": "owner", "own_grade": "8"]).cards[0]
+        store.state = stale
+        store.state.cards.append(owner)
+        store.state.submission = SubmissionTotals(cards: 2, fees: "50", rawValue: "20", gradedValue: "300", net: "230")
+        #expect(owner.submissionEstimateIssue == nil && owner.submissionGainAmount == 115)
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        #expect(await store.exportSubmissionCSV(notify: false) == nil)
+        #expect(seen.last(path: "/api/submission.csv") == nil)
+
+        // A new server explicitly excludes the grade and counts the fee once.
+        store.state = try modelQueue(tail: 0.0005, fields: ["submission_eligible": false, "judged_grade": "",
+                                                          "judged_price": "", "grading_gain": "", "worth_grading": false])
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25", rawValue: "10", gradedValue: "10", net: "-25")
+        #expect(store.state.cards[0].submissionEstimateIssue == nil)
+        #expect(!store.submissionValuesHeld && store.submissionNet == -25)
+        #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+        store.state.cards.append(owner)
+        store.state.submission = SubmissionTotals(cards: 2, fees: "50", rawValue: "20", gradedValue: "160", net: "90")
+        #expect(!store.submissionValuesHeld && store.submissionNet == 90)
+        #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+
+        for example in try [modelQueue(fee: 35), modelQueue(tail: 0.0005, fee: 35, fields: ["own_grade": "8"])] {
+            store.state = example
+            #expect(!store.submissionValuesHeld && store.submissionNet == 105)
+            #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+        }
+
+        // The queue compares selected grades. The model's average misses the $50 target.
+        let mixed = try modelQueue(lower: 0.49, fields: ["price_psa7": "0.10"],
+                                   model: ["expected_value": 76.55, "expected_net": 41.55, "p_profitable": 0.51])
+        try await reopen(mixed)
+        let card = try #require(store.submissionQueueCards.first)
+        #expect(card.supportedAIValue?.expectedNet == 41.55 && card.review.recommendation == "Review your target")
+        #expect(!card.meetsGradingTarget && store.worthGradingCount == 0)
+        #expect(card.submissionEstimateIssue == nil && card.modelPriceBasis == "the raw quote")
+        #expect(card.submissionGainAmount == 115 && store.submissionNet == 115)
+        #expect(await store.exportSubmissionCSV(notify: false) == "issued")
+    }
+
     @Test("AppStore Discover tab, queues, the server's totals and submission sums, and corner cache")
     @MainActor
     func appStoreQueuesAndSummary() async {

@@ -93,7 +93,7 @@ struct SubmissionQueueView: View {
         return SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("What the submission comes to")
+                    Text("Totals at selected grades")
                         .font(.heading)
                     Text("At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card")
                         .font(.note)
@@ -127,7 +127,7 @@ struct SubmissionQueueView: View {
                     tint: .primary
                 )
                 summaryMetric(
-                    label: "Net gain",
+                    label: "Net vs. raw",
                     value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
                     // (green is money earned, red money lost; nothing either way is plain)
                     tint: net.map { $0 > 0.005 ? AppColors.good : ($0 < -0.005 ? AppColors.alert : AppColors.ink) } ?? AppColors.muted
@@ -136,12 +136,12 @@ struct SubmissionQueueView: View {
 
             if held {
                 NoticeBanner(
-                    text: "Refresh the queue to verify the latest grades and quotes. Totals and CSV export are paused.",
+                    text: "Refresh the queue and check the grades, prices and fee. Totals and CSV export are paused.",
                     tone: .warn
                 )
             } else if submissionCards.contains(where: { $0.submissionGainAmount == nil }) {
                 NoticeBanner(
-                    text: "Cards without an eligible grade and both exact quotes count only toward fees.",
+                    text: "Cards without a supported grade or the required prices count only toward fees.",
                     tone: .neutral
                 )
             }
@@ -220,6 +220,7 @@ struct SubmissionQueueView: View {
     @ViewBuilder
     private var submissionCardsList: some View {
         let ids = submissionCards.map(\.cardId)
+        let held = store.submissionValuesHeld
         if submissionCards.isEmpty {
             SectionCard {
                 ContentUnavailableView {
@@ -242,7 +243,7 @@ struct SubmissionQueueView: View {
                     if index > 0 {
                         Divider().padding(.vertical, 8)
                     }
-                    queueCardRow(card: card, allIds: ids)
+                    queueCardRow(card: card, allIds: ids, held: held)
                 }
             }
         }
@@ -250,8 +251,8 @@ struct SubmissionQueueView: View {
 
     // MARK: - Card Row
 
-    private func queueCardRow(card: Card, allIds: [String]) -> some View {
-        let netGain = card.submissionGainAmount
+    private func queueCardRow(card: Card, allIds: [String], held: Bool) -> some View {
+        let issue = card.submissionEstimateIssue
 
         return HStack(spacing: 12) {
             Button {
@@ -286,7 +287,7 @@ struct SubmissionQueueView: View {
                             if !card.ownGrade.isEmpty {
                                 PillBadge(text: "My grade \(card.ownGrade)", tone: .gold, compact: true)
                             } else if let grade = card.aiGradeNumber {
-                                PillBadge(text: "AI \(grade)", tone: card.gradeReview?.level == "low" ? .warn :
+                                PillBadge(text: "AI \(grade)", tone: issue != nil || card.gradeReview?.level == "low" ? .warn :
                                             (grade >= 9 ? .good : .accent), compact: true)
                             } else if let est = CardLogic.scanEstimateLabel(card) {
                                 PillBadge(text: est.capitalized, tone: .neutral, compact: true)
@@ -294,15 +295,25 @@ struct SubmissionQueueView: View {
 
                             if card.hasUnconfirmedPrice {
                                 PillBadge(text: "Check identity", tone: .warn, compact: true)
-                            } else if let g = netGain {
+                            } else if let issue {
+                                PillBadge(text: issue, tone: .warn, compact: true)
+                            } else if let g = card.submissionGainAmount {
                                 PillBadge(
-                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) vs. raw",
+                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) at PSA \(card.judgedGrade)",
                                     tone: g >= 0 ? .good : .alert,
                                     compact: true
                                 )
-                            } else if !store.submissionValuesHeld {
+                            } else if !held {
                                 PillBadge(text: "Fee only", tone: .neutral, compact: true)
                             }
+                        }
+                        if issue == nil, card.ownGrade.isEmpty, let gain = card.submissionGainAmount,
+                           let estimate = card.supportedAIValue, estimate.expectedNet != gain,
+                           let basis = card.modelPriceBasis {
+                            Text("Model average \(CollectorStyle.signedMoney(estimate.expectedNet)) after the fee vs. \(basis).")
+                                .font(.fine)
+                                .foregroundStyle(AppColors.muted)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
 

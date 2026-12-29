@@ -218,7 +218,7 @@ public extension Card {
                 }
                 if summary.recommendation == "Consider grading", let target = currentTarget {
                     let gain = owner == nil ? supportedAIValue?.expectedNet : submissionGainAmount
-                    if (CardLogic.cents(gain) ?? 0) < target {
+                    if (CardLogic.cents(gain) ?? 0) < max(1, target) {
                         return CardReviewSummary(comparison: summary.comparison, source: summary.source, grade: selected,
                                                  interval: summary.interval, recommendation: "Review your target",
                                                  reason: "Check the current fee and minimum gain before grading.")

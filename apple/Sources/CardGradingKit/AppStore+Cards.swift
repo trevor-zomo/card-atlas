@@ -1,5 +1,19 @@
 import Foundation
 
+extension Card {
+    /// A cached payout can match the exact grade even when the model no longer
+    /// supports it. Preserve owner and legacy grade-only comparisons.
+    public var submissionEstimateIssue: String? {
+        let hasModel = aiEV != nil || !aiProbMap.isEmpty || !aiExpected.isEmpty ||
+            !aiModel.isEmpty || reviewSummary?.interval != nil
+        guard hasModel, ownGrade.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              hasSubmissionQuote, rawQuoteAmount != nil, supportedAIValue == nil else { return nil }
+        if modelAboveLimit { return "Check the grade" }
+        if let coverage = exactModelCoverage, coverage < 1 { return "Check prices" }
+        return "Check estimate"
+    }
+}
+
 extension AppStore {
     // MARK: - Derived Views, Filtering & Sorting
 
@@ -121,7 +135,8 @@ extension AppStore {
     public var submissionValuesHeld: Bool {
         let queued = submissionQueueCards
         guard let total = state.submission else { return !queued.isEmpty }
-        guard total.cards == queued.count, !queued.contains(where: \.unreliableSubmission) else { return true }
+        guard total.cards == queued.count,
+              !queued.contains(where: { $0.unreliableSubmission || $0.submissionEstimateIssue != nil }) else { return true }
         func cents(_ text: String) -> Int? { CardLogic.cents(CardLogic.amount(text)) }
         guard let fee = CardLogic.cents(state.settings.fee), fee >= 0, let fees = cents(total.fees),
               Double(fees) == Double(fee) * Double(queued.count), let net = cents(total.net),
@@ -204,7 +219,7 @@ extension AppStore {
     /// There is no CSV made on the device to fall back on: a failed export is said.
     public func exportSubmissionCSV(notify: Bool = true) async -> String? {
         guard !submissionValuesHeld else {
-            if notify { showToast("Update the library server and refresh the queue before exporting.") }
+            if notify { showToast("Refresh the queue and verify the grades, prices and fee before exporting.") }
             return nil
         }
         let queued = submissionQueueCards

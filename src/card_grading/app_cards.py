@@ -354,10 +354,14 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # what grading earns in the grade that the card is judged by, and in the higher one that it may reach
     gain, long_gain = outlook.gain, outlook.long_gain
     view["grading_gain"], view["long_gain"] = money(gain), money(long_gain)
-    view["worth_grading"] = gain is not None and gain >= min_gain
-    view["long_shot"] = long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
+    supported = outlook.supports_advice(min_gain)
+    view["worth_grading"] = supported and gain is not None and gain >= min_gain
+    view["long_shot"] = (long_gain is not None and long_gain >= min_gain and not view["worth_grading"]
+                         and outlook.supports_advice(min_gain, higher=True))
     view["grading_note"] = (reason if reason and confidence.has_capture(valuation) else outlook.note())
     view["ladder"] = _ladder(outlook)
+    if view["price_unconfirmed"]:
+        view.update(ladder=[], grading_note="")
     view["set_aside"] = "; ".join(outlook.set_aside(min_gain, effective_settings["keep_value"]))
     # Keep the physical pull alert for a valuable copy already in the owner's queue.
     # A price at the owner's grade can justify separate handling without earning a gain.
@@ -382,7 +386,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view.setdefault("ai_probs", "")
     view.setdefault("ai_model", "")
     view["ai_prob_map"] = {str(grade): prob for grade, prob in sorted(ai_probs.items())} if ai_probs else {}
-    view["ai_ev"] = grader.expected_grading_ev(ai_probs, valuation, fee)
+    view["ai_ev"] = outlook.model_average if ai_probs else None
     view["grade_review"] = confidence.review(row, dpi, ai_probs, has_photo=has_photo)
     view.pop(grader.AI_MEDIA, None)
     view.pop(grader.AI_EVIDENCE, None)
@@ -390,6 +394,10 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # Suppressing stale model output must not erase the only trace of an earlier scan.
     view["review_summary"] = card_review.summary(valuation | view, effective_settings, ai_probs,
                                                  captured=confidence.has_capture(valuation))
+    # Never echo a stored proof. A successful check can have an empty warning map.
+    view.pop("price_authority", None)
+    if isinstance(price_issues, prices.PriceIssues) and (proof := price_issues.authority(view)):
+        view["price_authority"] = proof
     return view
 
 

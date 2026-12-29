@@ -543,12 +543,15 @@ public extension Card {
         }
     }
 
+    private var boundPriceFields: [String] {
+        [year, brand, cardNumber, player, cardCode, priceProduct, priceNote, priceDearest, priceUngraded] + gradeQuotes
+    }
+
     /// Match the server's compact ASCII JSON array, including untouched source labels.
     /// A digest detects a stale copy, but the printed code must also agree with the actual identity.
     private func matchesPriceBinding(_ binding: String) -> Bool {
         #if canImport(CryptoKit)
-        let fields = [year, brand, cardNumber, player, cardCode, priceProduct, priceNote,
-                      priceDearest, priceUngraded] + gradeQuotes
+        let fields = boundPriceFields
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         guard binding.utf8.count == 64, let json = try? encoder.encode(fields) else { return false }
@@ -584,17 +587,76 @@ public extension Card {
         }
     }
 
+    /// Only the server can verify a current checklist, competing printings and the set's price distribution.
+    /// Keep the whole decision attached to its original card, including rungs deliberately left blank.
+    private func matchesCaption(_ proof: PriceAuthority, binding: String) -> Bool {
+        let fields = ["caption-v1", proof.role, cardId, binding] + boundPriceFields
+        guard priceUnconfirmed == false, !unread, (readWarning ?? "").isEmpty,
+              !cardId.isEmpty, !binding.isEmpty, !player.isEmpty, !year.isEmpty, matchesPrintedCode,
+              cardCode == cardCode.uppercased(), !cardCode.contains("'"), !cardCode.contains("’"),
+              fields.count == proof.fields.count,
+              zip(fields, proof.fields).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }),
+              player.rangeOfCharacter(from: CharacterSet(charactersIn: "#|()[]\n\r")) == nil,
+              cardNumber.range(of: #"\A[0-9]+\z"#, options: .regularExpression) != nil,
+              !priceUngraded.isEmpty,
+              ([priceUngraded, priceDearest] + gradeQuotes).allSatisfy({ amount in
+                  if amount.isEmpty { return true }
+                  guard let value = Double(amount), value > 0, value < 1_000_000_000 else { return false }
+                  return amount.range(of: #"\A(?:0|[1-9][0-9]*)\.[0-9]{2}\z"#, options: .regularExpression) != nil
+              }) else { return false }
+
+        let prefix = "price guide: \(player) "
+        guard priceProduct.hasPrefix(prefix), let split = priceProduct.range(of: " #\(cardNumber) (") else { return false }
+        let caption = String(priceProduct[..<split.lowerBound].dropFirst(prefix.count))
+        let credit = String(priceProduct[split.upperBound...])
+        guard credit.range(of: #"\A[^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)\z"#,
+                           options: .regularExpression) != nil else { return false }
+        switch proof.role {
+        case "single_caption":
+            return priceNote.isEmpty && priceDearest.isEmpty && [
+                "(BOYHOOD PHOTO)", "(ALL TIME ALL STAR)", "(HIGHLIGHT)", "(TURN BACK THE CLOCK)",
+                "(ALL STAR ROOKIE)", "(ALL STAR ROOKIE) (ROOKIE CARD)",
+            ].contains(caption)
+        case "single_outlier_omitted":
+            let count = #"[0-9]{1,3}(?:,[0-9]{3})*"#
+            let amount = #"\$"# + count + #"\.[0-9]{2}"#
+            let notice = #"\Athe guide's grade 9 price of "# + amount + " is left out" +
+                "(?:, and its PSA 10 price of " + amount + " with it)?: it is " + count +
+                #" times the ungraded price \("# + amount + #"\), where a card of this set sells for "# +
+                count + #" times in the middle\z"#
+            return pricePsa9.isEmpty && pricePsa10.isEmpty && priceDearest.isEmpty &&
+                ["(ROOKIE CARD)", "(IN ACTION)", "(ALL TIME ALL STAR)"].contains(caption) &&
+                priceNote.range(of: notice, options: .regularExpression) != nil
+        case "unique_base":
+            let parts = priceNote.components(separatedBy: "; ")
+            guard caption == "(ROOKIE CARD)",
+                  parts[0].range(of: #"\A(?:[2-9]|[1-9][0-9]+) variations of this card are listed\. Prices are for the base card\z"#,
+                                 options: .regularExpression) != nil else { return false }
+            if priceDearest.isEmpty { return parts.count == 1 }
+            let alternate = "the dearest is \(player) "
+            let amount = ", $\(priceDearest) ungraded"
+            guard parts.count == 2, parts[1].hasPrefix(alternate), parts[1].hasSuffix(amount),
+                  (Double(priceDearest) ?? 0) > (Double(priceUngraded) ?? 0) else { return false }
+            let printing = String(parts[1].dropFirst(alternate.count).dropLast(amount.count))
+            guard !["(ROOKIE CARD)", "(RC)"].contains(printing), !printing.contains("PHOTO") else { return false }
+            return printing.range(of: #"\A\([A-Z]+(?: [A-Z]+)*\)(?: \(ROOKIE CARD\))?\z"#, options: .regularExpression) != nil
+        default:
+            return false
+        }
+    }
+
     /// A cached guide quote can predate server identity holds or survive a change of player.
     /// A card number or common surname cannot identify its printing.
     var hasUnconfirmedPrice: Bool {
         if priceUnconfirmed == true { return true }
         let binding = priceBinding ?? ""
-        if priceProduct == "entered by hand" { return !binding.isEmpty }
+        if priceProduct == "entered by hand" { return priceAuthority != nil || !binding.isEmpty }
         let priced = submissionEligible == true || ([priceUngraded] + gradeQuotes).contains { !$0.isEmpty }
         if (productConflict && (priced || !priceProduct.isEmpty)) || priceNote.localizedCaseInsensitiveContains("looked up by its card number alone") ||
             priceNote.localizedCaseInsensitiveContains("Comparison only. Confirm the complete title and printing") ||
             priceNote.localizedCaseInsensitiveContains("prices are for the cheapest") { return true }
         if !binding.isEmpty && !matchesPriceBinding(binding) { return true }
+        if let priceAuthority { return !matchesCaption(priceAuthority, binding: binding) }
         if priceProduct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if guideScenarioOnly && priceBinding == nil { return false }
             // Old compact comparisons omitted listing and identity columns together.
@@ -620,6 +682,15 @@ public extension Card {
         let numberAndCredit = product[split.upperBound...]
         let number = numberAndCredit.components(separatedBy: " (")[0]
         guard GuideSet.numberKey(number) == GuideSet.numberKey(cardNumber) else { return true }
+        if priceProduct.hasPrefix(prefix) {
+            // The number must end here, apart from one complete source credit.
+            // A reference like (Catalogue #7) is not a second set number.
+            let credit = numberAndCredit.dropFirst(number.count)
+            let source = #"\A \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|(?i:catalog(?:ue)?) #[0-9]+)\)\z"#
+            guard number.range(of: #"\A[^#()\s]+\z"#, options: .regularExpression) != nil,
+                  credit.isEmpty || (!credit.dropFirst(2).dropLast().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                    credit.range(of: source, options: .regularExpression) != nil) else { return true }
+        }
         let title = String(product[..<split.lowerBound])
         if title == player { return false }
         func key(_ name: String) -> String {
@@ -638,9 +709,7 @@ public extension Card {
         if caption == "(ROOKIE CARD)" || caption == "(IN ACTION)" {
             guard !binding.isEmpty, priceProduct.hasPrefix(prefix), priceNote.isEmpty, priceDearest.isEmpty,
                   title[..<label] == player + " ", number == cardNumber else { return true }
-            // Allow one source credit (including a grade note) and no second title or number after it.
-            let credit = numberAndCredit.dropFirst(number.count)
-            return !credit.isEmpty && credit.range(of: #"\A \((?:[^()]|\([^()]*\))+\)\z"#, options: .regularExpression) == nil
+            return false
         }
         let suffix = key(caption)
         return key(String(title[..<label])) != name || !["base", "rc", "rookie", "allstar", "photocredit"].contains(suffix)
@@ -837,19 +906,29 @@ public extension Card {
     var longGainAmount: Double? { supportedGain(higher: true) }
     var submissionGainAmount: Double? { guideScenarioOnly ? nil : gradingGainAmount }
     internal var supportedAdvice: Bool {
+        supportsAdvice(checkTarget: false)
+    }
+
+    private func supportsAdvice(checkTarget: Bool) -> Bool {
         guard !productConflict, (gradingStatus ?? "").isEmpty, !standaloneOwnerQuote else { return false }
         if !ownGrade.isEmpty || guideScenarioOnly { return true }
         if aiEV == nil && aiProbMap.isEmpty && priceProduct.isEmpty && priceBinding == nil { return true }
-        return supportedAIValue != nil
+        guard let estimate = supportedAIValue else { return false }
+        if !checkTarget { return true }
+        guard let cents = CardLogic.cents(estimate.expectedNet), cents > 0 else { return false }
+        return currentTarget.map { cents >= $0 } ?? true
     }
 
     var meetsGradingTarget: Bool {
-        guard worthGrading, supportedAdvice, let gain = CardLogic.cents(gradingGainAmount) else { return false }
+        guard worthGrading, supportsAdvice(checkTarget: true), let gain = CardLogic.cents(gradingGainAmount)
+        else { return false }
         return currentTarget.map { gain >= $0 } ?? true
     }
     var meetsHigherTarget: Bool {
         guard longShot, supportedAdvice, let gain = CardLogic.cents(longGainAmount),
               currentTarget.map({ gain >= $0 }) ?? true else { return false }
+        if ownGrade.isEmpty, let target = currentTarget, let selected = CardLogic.cents(gradingGainAmount),
+           selected >= target { return false }
         if let limit = priceCeiling { return Int(longGrade).map { $0 <= limit } == true }
         return true
     }

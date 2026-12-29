@@ -658,12 +658,18 @@ function renderGrid() {
     const queued = state.cards.filter(card => card.triage === "submit" && !isRescan(card) && card.grading_status !== "submitted");
     // Use the same cards for the displayed gain and the evidence count, including on older servers.
     let raw = 0, increase = 0, comparable = 0, manual = 0;
+    const unsupported = [];
     for (const card of queued) {
       const base = Math.round((rawQuote(card) || 0) * 100);
       raw += base;
-      if (gain(card) === null) {
+      const selected = gain(card);
+      if (selected === null) {
         if (!manualQueueComparison(card)) continue;
         manual++;
+      } else if (!card.own_grade && (card.ai_ev || Object.keys(card.ai_prob_map || {}).length ||
+                 card.ai_expected || card.ai_model || card.review_summary?.interval) && !modelQuote(card)?.current) {
+        unsupported.push({grade:card.judged_grade, amount:Math.round(selected * 100)});
+        continue;
       }
       comparable++;
       increase += Math.round(amount(card.judged_price) * 100) - base;
@@ -677,8 +683,11 @@ function renderGrid() {
       h("b", {}, `${sub.cards} ${sub.cards === 1 ? "card" : "cards"} in the PSA queue`),
       ` · Fees ${current ? money(sub.fees) : "—"} · Known raw prices ${sameQueue ? gradeCash(raw) : "—"} · `,
       h("b", {}, current && comparable
-        ? `Estimated change from raw after fees ${gradeGain(net)}`
+        ? `Change from raw at selected grades after fees ${gradeGain(net)}`
         : "No supported gain estimate"),
+      current && unsupported.length === 1
+        ? ` · Hypothetical at grade ${unsupported[0].grade} only ${gradeGain(unsupported[0].amount)}. Check the model and prices.`
+        : current && unsupported.length ? ` · Review ${unsupported.length} model estimates.` : "",
       current && manual > 0 ? ` · Includes ${manual} hypothetical owner comparison${manual === 1 ? "" : "s"}` : "",
       excluded > 0 ? ` · ${excluded} awaiting evidence or prices. Only fees count for these cards. ` : " ",
       h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));

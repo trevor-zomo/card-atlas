@@ -43,7 +43,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -371,6 +371,84 @@ def _binding(row: dict) -> str:
     return _price_digest(tuple(str(row.get(field) or "") for field in _BOUND_FIELDS))
 
 
+# These are literal checklist/guide differences. A plain rookie or IN ACTION label
+# already works on older clients. Only verify the additional cases on this path.
+_SINGLE_CAPTIONS = {"(ALL TIME ALL STAR)", "(BOYHOOD PHOTO)", "(HIGHLIGHT)", "(TURN BACK THE CLOCK)",
+                    "(ALL STAR ROOKIE)", "(ALL STAR ROOKIE) (ROOKIE CARD)"}
+_OUTLIER_CAPTIONS = {"(ROOKIE CARD)", "(IN ACTION)", "(ALL TIME ALL STAR)"}
+_AUTHORITY_FIELDS = ("card_id", "price_binding", *_BOUND_FIELDS)
+
+
+def _caption_candidate(row: dict) -> bool:
+    """Only inspect captions on the few saved quotes that require them."""
+    product = row.get("price_product")
+    if not isinstance(product, str) or not row.get("price_binding") or row["price_binding"] == "review":
+        return False
+    title = product.partition(" #")[0]
+    prefix = f"price guide: {row.get('player')} "
+    if not title.startswith(prefix):
+        return False
+    label = title[len(prefix):]
+    return label in _SINGLE_CAPTIONS or bool(row.get("price_note") and label in _OUTLIER_CAPTIONS)
+
+
+def _caption_role(row: dict, fresh: dict, guide: pricedb.SqliteGuide, checklist: pricedb.SqliteChecklist) -> str:
+    """Confirm the exact, current selection. Never infer the role from a saved warning or title."""
+    if (not all(isinstance(row.get(k), str) for k in _AUTHORITY_FIELDS) or row.get("read_warning")
+            or not row["price_ungraded"] or row.get("unread") or row.get("price_unconfirmed")
+            or row["card_code"] != identify.card_code(*(row[k] for k in identify.CODE_FIELDS))):
+        return ""
+    name, key = row["player"], _key(row)
+    check = checklist.cards.get(key)
+    if (not check or any(check[k] != row[k] for k in identify.CODE_FIELDS)
+            or re.search(r"[#|()\[\]\r\n]", name) or not re.fullmatch("[0-9]+", row["card_number"])):
+        return ""
+    lines = guide.cards.get(key, [])
+    if not lines or any(not line["player"].startswith(name + " (")
+                        or any(line[k] != row[k] for k in ("year", "brand", "card_number")) for line in lines):
+        return ""
+    # Compare the full current quote, including intentionally blank rungs and exact notices.
+    if any(fresh[k] != row[k] for k in PRICE_COLUMNS if k != "priced_at"):
+        return ""
+    entry, _, _, omitted = _quote(guide, key[:2], lines)
+    credit = ", ".join(part for part in (entry["source"], entry["as_of"]) if part)
+    if not entry["source"].strip() or not re.fullmatch(
+            r"[^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?", credit):
+        return ""
+    label = entry["player"][len(name) + 1:]
+    if len(lines) == 1:
+        if omitted and label in _OUTLIER_CAPTIONS and row["price_note"] == omitted:
+            return "single_outlier_omitted"
+        if not row["price_note"] and label in _SINGLE_CAPTIONS:
+            return "single_caption"
+    elif not omitted and label == "(ROOKIE CARD)" and sum(map(_base, lines)) == 1:
+        labels = (line["player"][len(name) + 1:] for line in lines)
+        if all("PHOTO" not in item and re.fullmatch(r"\([A-Z]+(?: [A-Z]+)*\)(?: \(ROOKIE CARD\))?", item)
+               for item in labels):
+            return "unique_base"
+    return ""
+
+
+class PriceIssues(dict[str, str]):
+    """Warnings only for mapping callers. Caption evidence belongs to this single projection.
+
+    Only a completed local recheck can populate the extra evidence. Copying this as a plain dictionary
+    drops it. Bind it to one card and exact quote, and return fresh lists so callers cannot change a later view.
+    """
+
+    def __init__(self, warnings: dict[str, str], captions: dict[str, tuple[str, ...]]):
+        super().__init__(warnings)
+        self._captions = captions
+
+    def authority(self, view: dict) -> dict | None:
+        cid = view.get("card_id")
+        fields = self._captions.get(cid)
+        if (not fields or cid in self or view.get("price_unconfirmed") is not False or view.get("unread") is not False
+                or view.get("read_warning") or fields[2:] != tuple(view.get(k) for k in _AUTHORITY_FIELDS)):
+            return None
+        return {"role": fields[1], "fields": list(fields)}
+
+
 def guide_prices(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide) -> dict:
     """The price columns of a card, from a price guide."""
     return guide_lookup(row, guide)[0]
@@ -462,6 +540,27 @@ def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = Tru
             price_row(row, library)
 
 
+def _source_credit(suffix: str) -> bool:
+    """Only one complete source follows the number. A catalogue reference belongs inside it."""
+    return not suffix or bool(suffix[2:-1].strip() and re.fullmatch(
+        r" \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|catalog(?:ue)? #[0-9]+)\)", suffix, re.I))
+
+
+def _guide_suffix(row: dict, product: str) -> bool:
+    # A digest can cover a malformed label. Parse past a literal numbered title
+    # such as TEAM CARD #1 before looking for the listing's own number.
+    label = product.casefold()
+    if not label.startswith("price guide:"):
+        return True
+    title = f"price guide: {row.get('player')} #".casefold()
+    tail = label[len(title):] if label.startswith(title) else label.partition(" #")[2]
+    number = tail.partition(" (")[0]
+    printed = row.get("card_number")
+    if isinstance(printed, str) and printed.isdecimal() and number != printed:
+        return False
+    return bool(re.fullmatch(r"[^#()\s]+", number)) and _source_credit(tail[len(number):])
+
+
 def _legacy_match(row: dict, product: str) -> bool:
     """A legacy guide label can corroborate an exact title and number, never infer a printing."""
     year, maker, number, player = (row.get(k) or "" for k in ("year", "brand", "card_number", "player"))
@@ -471,7 +570,7 @@ def _legacy_match(row: dict, product: str) -> bool:
         return False
     prefix = f"price guide: {player} #{number}".casefold()
     product = product.casefold()
-    return product == prefix or (product.startswith(prefix + " (") and product.endswith(")"))
+    return product.startswith(prefix) and _source_credit(product[len(prefix):])
 
 
 def unconfirmed_price(row: dict) -> bool:
@@ -492,7 +591,7 @@ def unconfirmed_price(row: dict) -> bool:
         if _identity_issue(row):
             return True
     if binding:
-        return binding == "review" or binding != _binding(row)
+        return binding == "review" or binding != _binding(row) or not _guide_suffix(row, product)
     return bool(row.get("card_id") and product and not _legacy_match(row, product))
 
 
@@ -767,6 +866,37 @@ class GradingOutlook:
         self.gain = _gain(self.judged, self.raw, fee) if self.raw else None
         self.long_gain = _gain(self.shot, self.raw, fee) if self.raw else None
 
+    @cached_property
+    def model_average(self) -> dict | None:
+        from card_grading import grader
+
+        if ai_grade(self.row) is None:
+            return None
+        return grader.expected_grading_ev(grader.parse_probs(self.row.get("ai_probs")), self.row, self.fee)
+
+    def supports_advice(self, min_gain: float, *, higher=False) -> bool:
+        """Keep a selected-grade comparison separate from recommending this physical copy."""
+        from card_grading import confidence
+
+        if not confidence.has_capture(self.row):
+            # The owner's standalone comparison can meet a price filter.
+            # An image-free submission remains a hypothetical comparison.
+            if not self.row.get("card_id"):
+                return True
+            return bool(self.row.get("triage") != "submit" and own_grade(self.row)
+                        and not submission_hold(self.row, self.judged))
+        if submission_hold(self.row, self.judged):
+            return False
+        if own_grade(self.row):
+            return True
+        average = self.model_average
+        if not average or not average["fully_quoted"] or average["above_limit"]:
+            return False
+        if higher:
+            # A long shot only describes a higher grade that would be needed to meet the target.
+            return self.gain is not None and self.gain < min_gain
+        return average["expected_net"] > 0 and average["expected_net"] >= min_gain
+
     def note(self) -> str:
         """Explain a missing estimate when a card has prices."""
         row = self.row
@@ -802,10 +932,7 @@ class GradingOutlook:
         if worth >= keep_value > 0:
             reasons.append(f"sells for about ${worth:,.0f} as it is")
         gain = self.gain
-        from card_grading import confidence
-
-        if (self.judged and gain is not None and gain >= min_gain
-                and (not (row.get("card_id") or confidence.has_capture(row)) or not submission_hold(row, self.judged))):
+        if self.judged and gain is not None and gain >= min_gain and self.supports_advice(min_gain):
             caveat = ""
             if primary_grade(row) is None:
                 caveat = ", but its scan says nothing of its condition"
@@ -989,7 +1116,7 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
         with pricedb.SqliteChecklist(library) as checklist, pricedb.SqliteGuide(library) as guide:
             checklist.require_guide()
             guide._cache_multiples.update(medians)
-            issues, current = {}, {}
+            issues, current, captions = {}, {}, {}
             for row in candidates:
                 cid = row["card_id"]
                 if issue := _listing_issue(row, checklist):
@@ -1000,11 +1127,13 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
                         issues[cid] = STALE_QUOTE
                         if replacements is not None and _can_restore_quote(row, fresh, guide):
                             current[cid] = fresh
+                    elif _caption_candidate(row) and (role := _caption_role(row, fresh, guide, checklist)):
+                        captions[cid] = ("caption-v1", role, *(row[k] for k in _AUTHORITY_FIELDS))
         if signature == offline.signature(library):
             medians.update(guide._cache_multiples)
             if replacements is not None:
                 replacements.update(current)
-            return withheld | issues
+            return PriceIssues(withheld | issues, captions)
     except (OSError, sqlite3.Error, pricedb.PriceDbError):
         pass
     return withheld | {r["card_id"]: CHECK_QUOTE for r in candidates}
@@ -1236,6 +1365,18 @@ def main(argv: list[str] | None = None) -> None:
             print(f"  {row['card_id']}  {row.get('card_code') or row.get('player') or ''}  "
                   f"ungraded ${row.get('price_ungraded') or '?'}, PSA {grade(row)[0]} ${grade(row)[1]:.0f}: "
                   f"+${earned:.0f}")
+            if ai_grade(row) and not own_grade(row):
+                outcome = GradingOutlook(row, args.fee)
+                average = outcome.model_average
+                if not average or not average["fully_quoted"] or average["above_limit"]:
+                    print("    Check the measured limit and all likely prices before using a model average.")
+                else:
+                    net = average["expected_net"]
+                    basis = "your value" if _price(row, "value") else "raw"
+                    status = ("meets the target" if outcome.supports_advice(args.min_gain) else
+                              "below the target" if net < args.min_gain else "no positive return")
+                    print(f"    Model average after the fee vs {basis} is {'−' if net < 0 else '+'}${abs(net):,.2f}, "
+                          f"{status}.")
 
     listed("At the selected grade, before shipping", lambda row: grading_gain(row, args.fee), judged_grade)
     listed("Hypothetical gain at a higher grade, before shipping",

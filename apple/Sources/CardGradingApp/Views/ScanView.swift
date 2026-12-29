@@ -1507,12 +1507,14 @@ struct ScanView: View {
         }
     }
 
-    /// The gain the list is ordered by: the grading gain, else the gain one grade higher.
+    /// Label a supported comparison with the specific grade it assumes.
     @ViewBuilder
     private func closerLookGain(_ card: Card) -> some View {
-        if let gain = card.submissionGainAmount {
+        if let issue = card.submissionEstimateIssue {
+            PillBadge(text: issue, tone: .warn, compact: true)
+        } else if let gain = card.submissionGainAmount {
             PillBadge(
-                text: "\(CollectorStyle.signedMoney(gain, compact: true)) vs. raw",
+                text: "\(CollectorStyle.signedMoney(gain, compact: true)) at PSA \(card.judgedGrade)",
                 tone: gain >= 0 ? .good : .alert,
                 compact: true
             )

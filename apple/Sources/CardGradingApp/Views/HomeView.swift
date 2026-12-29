@@ -233,7 +233,8 @@ struct HomeView: View {
                     value: "\(queuedCount)",
                     subtitle: queuedCount > 0
                         ? (store.submissionValuesHeld ? "Review the queue" :
-                            queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) est. net" } ?? "Ready to export")
+                            queuedNet.map { "\(CollectorStyle.signedMoney($0, compact: true)) at selected grades" }
+                                ?? "Ready to export")
                         : "Nothing queued yet",
                     systemImage: "checkmark.seal.fill",
                     tint: AppColors.accent

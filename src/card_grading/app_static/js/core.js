@@ -310,15 +310,159 @@ const undecided = card => !!card.same_as && !card.duplicate;
 // An amount comes as text, and as "" when there is none.
 const amount = text => text === "" || text == null ? null : Number(text);
 const numberOnlyPrice = card => /looked up by its card number alone/i.test(card.price_note);
+const PRICE_FIELDS = ["price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
+const QUOTE_FIELDS = ["year", "brand", "card_number", "player", "card_code", "price_product", "price_note",
+  "price_dearest", ...PRICE_FIELDS];
+
+// A synchronous display check, including in an offline tab. SHA-256 (FIPS 180-4)
+// over the server's compact ASCII JSON detects stale fields. It does not authenticate the sender.
+const QUOTE_ROUNDS = [
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+];
+function quoteSHA256(ascii) {
+  const hash = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bytes = new DataView(new ArrayBuffer(64 * Math.ceil((ascii.length + 9) / 64)));
+  for (let i = 0; i < ascii.length; i++) bytes.setUint8(i, ascii.charCodeAt(i));
+  bytes.setUint8(ascii.length, 0x80);
+  bytes.setUint32(bytes.byteLength - 8, Math.floor(ascii.length / 0x20000000));
+  bytes.setUint32(bytes.byteLength - 4, ascii.length * 8);
+  const rotate = (n, bits) => (n >>> bits) | (n << (32 - bits));
+  const w = new Uint32Array(64);
+  for (let start = 0; start < bytes.byteLength; start += 64) {
+    let [a,b,c,d,e,f,g,h] = hash;
+    for (let i = 0; i < 64; i++) {
+      if (i < 16) w[i] = bytes.getUint32(start + 4 * i);
+      else {
+        const x = w[i - 15], y = w[i - 2];
+        const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3);
+        const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+      }
+      const sum1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+      const sum0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+      const t1 = h + sum1 + ((e & f) ^ (~e & g)) + QUOTE_ROUNDS[i] + w[i];
+      const t2 = sum0 + ((a & b) ^ (a & c) ^ (b & c));
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    [a,b,c,d,e,f,g,h].forEach((word, i) => { hash[i] = (hash[i] + word) >>> 0; });
+  }
+  return hash.map(n => n.toString(16).padStart(8, "0")).join("");
+}
+
+const quoteDigests = new WeakMap();
+function matchesQuoteBinding(card, values) {
+  const json = JSON.stringify(values);
+  const saved = quoteDigests.get(card);
+  if (saved?.json === json) return saved.digest === card.price_binding;
+  const ascii = json.replace(/[^\x00-\x7e]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+  const digest = quoteSHA256(ascii);
+  quoteDigests.set(card, {json, digest});
+  return digest === card.price_binding;
+}
+
+function captionCode(card) {
+  const words = text => text.normalize("NFD").replace(/\p{M}/gu, "").toUpperCase()
+    .replaceAll(".", "").replaceAll("’", "'").split(/[^A-Z0-9']+/);
+  const maker = words(card.brand).join("");
+  const surname = words(card.player).reverse().find(w => /[A-Z]/.test(w) && !["JR","SR","II","III","IV"].includes(w));
+  return !!maker && !!surname &&
+    card.card_code === [card.year, maker, card.card_number, surname.replace(/[^A-Z]/g, "")].join("-");
+}
+
+const OMITTED_COUNT = "[0-9]{1,3}(?:,[0-9]{3})*";
+const OMITTED_PRICE = "\\$" + OMITTED_COUNT + "\\.[0-9]{2}";
+const OMITTED_NOTE = new RegExp("^the guide's grade 9 price of " + OMITTED_PRICE + " is left out" +
+  "(?:, and its PSA 10 price of " + OMITTED_PRICE + " with it)?: it is " + OMITTED_COUNT +
+  " times the ungraded price \\(" + OMITTED_PRICE + "\\), where a card of this set sells for " +
+  OMITTED_COUNT + " times in the middle$");
+
+function validGuideCredit(credit) {
+  return !credit || (!!credit.slice(2, -1).trim() &&
+    /^ \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|catalog(?:ue)? #[0-9]+)\)$/i.test(credit));
+}
+
+// Match the exact current checklist decision, never a substring of a name or a price ladder.
+// An omitted rung differs from the server deliberately returning an empty string.
+function confirmedCaption(card) {
+  const fields = QUOTE_FIELDS.map(k => card[k]);
+  // The two earlier bound captions also occur on cards numbered U-27 and 34-164-23.
+  // The newer roles are issued only for a decimal checklist number.
+  const attested = Object.hasOwn(card, "price_authority");
+  const printed = attested ? /^[0-9]+$/ : /^[A-Z0-9]+(?:-[A-Z0-9]+)*$/;
+  const {player, card_number:number, price_product:product, price_note:note, price_dearest:dearest} = card;
+  if (card.price_unconfirmed !== false || card.unread !== false || !card.card_id ||
+      (Object.hasOwn(card, "read_warning") && card.read_warning !== "") ||
+      typeof card.card_id !== "string" || typeof card.price_binding !== "string" ||
+      !/^[0-9a-f]{64}$/.test(card.price_binding) || !fields.every(v => typeof v === "string") ||
+      !player || !card.year || /[#|()[\]\r\n]/.test(player) || !printed.test(number) ||
+      /Check the sport and series before choosing the set/i.test(card.identify_note) ||
+      !captionCode(card) || !card.price_ungraded || fields.slice(7).some(text => text !== "" &&
+        (!/^(?:0|[1-9][0-9]*)\.[0-9]{2}$/.test(text) || !(Number(text) > 0 && Number(text) < 1e9))) ||
+      !matchesQuoteBinding(card, fields)) return false;
+  const prefix = "price guide: " + player + " ", separator = " #" + number;
+  const end = product.indexOf(separator);
+  if (!product.startsWith(prefix) || end < prefix.length) return false;
+  const label = product.slice(prefix.length, end), credit = product.slice(end + separator.length);
+  if (!attested)
+    return !note && !dearest && ["(ROOKIE CARD)", "(IN ACTION)"].includes(label) && validGuideCredit(credit);
+  if (/['’]/.test(card.card_code) ||
+      !/^ \([^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)$/.test(credit)) return false;
+
+  const proof = card.price_authority;
+  if (!proof || !Array.isArray(proof.fields)) return false;
+  const expected = ["caption-v1", proof.role, card.card_id, card.price_binding, ...fields];
+  if (expected.length !== proof.fields.length || !expected.every((v, i) => v === proof.fields[i])) return false;
+  switch (proof.role) {
+    case "single_caption":
+      return !note && !dearest && ["(BOYHOOD PHOTO)", "(ALL TIME ALL STAR)", "(HIGHLIGHT)",
+        "(TURN BACK THE CLOCK)", "(ALL STAR ROOKIE)", "(ALL STAR ROOKIE) (ROOKIE CARD)"].includes(label);
+    case "single_outlier_omitted":
+      return !dearest && !card.price_psa9 && !card.price_psa10 &&
+        ["(ROOKIE CARD)", "(IN ACTION)", "(ALL TIME ALL STAR)"].includes(label) && OMITTED_NOTE.test(note);
+    case "unique_base": {
+      const parts = note.split("; ");
+      if (label !== "(ROOKIE CARD)" ||
+          !/^(?:[2-9]|[1-9][0-9]+) variations of this card are listed\. Prices are for the base card$/.test(parts[0]))
+        return false;
+      if (!dearest) return parts.length === 1;
+      const start = "the dearest is " + player + " ", price = ", $" + dearest + " ungraded";
+      if (parts.length !== 2 || !parts[1].startsWith(start) || !parts[1].endsWith(price) ||
+          Number(dearest) <= Number(card.price_ungraded)) return false;
+      const printing = parts[1].slice(start.length, -price.length);
+      return !["(ROOKIE CARD)", "(RC)"].includes(printing) && !printing.includes("PHOTO") &&
+        /^\([A-Z]+(?: [A-Z]+)*\)(?: \(ROOKIE CARD\))?$/.test(printing);
+    }
+    default: return false;
+  }
+}
+
 // Old caches can join the right number to a different player or printing. Only
 // compare unambiguous numbers and names here. The guide owns set-specific notation.
 function conflictingGuide(card) {
   const identity = ["card_code","player","year","brand","card_number"];
   if (identity.some(key => (card.price_binding || Object.hasOwn(card, key)) && !String(card[key] ?? "").trim())) return true;
   if (/prices are for the cheapest/i.test(card.price_note)) return true;
-  const match = /^price guide:\s*([^#]+?)\s+#(\S+)/i.exec(card.price_product);
-  if (!match) return false;
-  const [, title, number] = match;
+  // Some printed titles have their own number. Only a single balanced source
+  // may follow the set number, even when the cached card has a digest.
+  const label = String(card.price_product).replace(/^price guide:\s*/i, "");
+  const exact = String(card.player || "");
+  const split = exact && label.startsWith(exact + " #") ? exact.length : label.indexOf(" #");
+  if (split < 0) return label.includes("#");
+  const title = label.slice(0, split), tail = label.slice(split + 2);
+  if (title !== exact && exact.includes("#")) return true;
+  const number = /^[^#()\s]+/.exec(tail)?.[0];
+  if (!number) return true;
+  const credit = tail.slice(number.length);
+  if (!validGuideCredit(credit)) return true;
+  if (title !== exact && / \((ROOKIE CARD|IN ACTION)\)$/.test(title)) return !confirmedCaption(card);
   const product = /^(\d{4})-([A-Z0-9]+)-/i.exec(card.card_code);
   if (product && card.year && card.brand) {
     const maker = String(card.brand).trim().toUpperCase();
@@ -327,8 +471,7 @@ function conflictingGuide(card) {
   }
   const code = /^\d{4}-[A-Z0-9]+-(\d+)-([A-Z]+)$/i.exec(card.card_code);
   const printed = String(card.card_number ?? "").trim().replace(/^#/, "");
-  if (/^\d+$/.test(number) && [printed, code?.[1]].some(n =>
-    /^\d+$/.test(n) && Number(n) !== Number(number))) return true;
+  if ([printed, code?.[1]].some(n => /^\d+$/.test(n) && n !== number)) return true;
   if (!card.card_code && !card.card_number) return false;
   const name = value => String(value || "").trim().toUpperCase().replace(/[.’']/g, "").replace(/\s+/g, " ");
   const listed = /^([A-Z]+) ([A-Z]+)$/.exec(name(title)), player = name(card.player);
@@ -338,9 +481,9 @@ function conflictingGuide(card) {
   return player.replace(" ", "") !== listed[1] + listed[2] || (!!code && code[2].toUpperCase() !== listed[2]);
 }
 const productConflict = card => /Check the sport and series before choosing the set\./i.test(card.identify_note);
-const PRICE_FIELDS = ["price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
 function priceUnconfirmed(card) {
   if (Object.hasOwn(card, "price_unconfirmed") && card.price_unconfirmed !== false) return true;
+  if (Object.hasOwn(card, "price_authority")) return productConflict(card) || !confirmedCaption(card);
   if (card.price_product === "entered by hand") return false;
   if (/Comparison only\. Confirm the complete title and printing/i.test(card.price_note)) return true;
   // A cached false flag cannot clear an explicit warning or a missing identity.
@@ -494,10 +637,15 @@ function supportedGain(card, higher) {
 }
 const gain = card => supportedGain(card, false);
 const meetsTarget = value => value !== null && value >= (state.settings?.min_gain ?? 0);
-const adviceSupported = card => !productConflict(card) && (!!card.own_grade || modelQuote(card)?.current === true);
+function adviceSupported(card, higher = false) {
+  if (productConflict(card)) return false;
+  if (card.own_grade) return true;
+  const model = modelQuote(card);
+  return model?.current === true && (higher ? !meetsTarget(gain(card)) : model.net > 0 && meetsTarget(model.net / 100));
+}
 const worthGrading = card => !card.grading_status && !!card.worth_grading && meetsTarget(gain(card)) && adviceSupported(card);
 const gain10 = card => supportedGain(card, true);
-const longShot = card => !!card.long_shot && meetsTarget(gain10(card)) && adviceSupported(card);
+const longShot = card => !!card.long_shot && meetsTarget(gain10(card)) && adviceSupported(card, true);
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
 const needsAttention = card => needsLook(card) || undecided(card);

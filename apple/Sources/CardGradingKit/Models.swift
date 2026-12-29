@@ -513,6 +513,12 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var priceProduct: String
     public var priceNote: String
     public var priceBinding: String?
+    // Extra evidence for a guide title that differs from the literal checklist title.
+    struct PriceAuthority: Codable, Sendable, Equatable {
+        let role: String
+        let fields: [String]
+    }
+    var priceAuthority: PriceAuthority?
     public var readWarning: String?
     // Supplied by the enclosing state. Never trust a cached card for the library's current fee.
     var currentFee: Int?
@@ -648,6 +654,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case priceProduct = "price_product"
         case priceNote = "price_note"
         case priceBinding = "price_binding", readWarning = "read_warning"
+        case priceAuthority = "price_authority"
         case priceUnconfirmed = "price_unconfirmed", submissionEligible = "submission_eligible"
         case pricedAt = "priced_at"
         case ownGrade = "own_grade"
@@ -913,7 +920,15 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         longPrice = ""
         longGain = ""
         longShot = false
-        gradingNote = ""
+        // A later pair check may replace the pricing text with a safety warning.
+        // Do not carry free-form comparisons from an older quote into this view.
+        let pairWarning = "Compare both images with the physical card before relying on these measurements."
+        let protectedWarning = "Automatic grading is paused for protected cards."
+        let verifying = gradeReview?.action == "verify" && gradeReview?.aiPaused == true
+        if !(verifying && gradingNote == pairWarning && gradeReview?.advice == pairWarning) &&
+            !(isProtected && gradingNote == protectedWarning) {
+            gradingNote = ""
+        }
         ladder = []
         aiEV = nil
         reviewSummary = nil
@@ -987,6 +1002,20 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         // A malformed signal cannot release a hold. Absence selects the legacy evidence checks.
         priceUnconfirmed = c.contains(.priceUnconfirmed) ? ((try? c.decode(Bool.self, forKey: .priceUnconfirmed)) ?? true) : nil
         submissionEligible = c.contains(.submissionEligible) ? ((try? c.decode(Bool.self, forKey: .submissionEligible)) ?? false) : nil
+        if c.contains(.priceAuthority) {
+            // A missing or non-string rung is not an intentional blank. Persist the hold on re-encode.
+            priceAuthority = try? c.decode(PriceAuthority.self, forKey: .priceAuthority)
+            let required: [CodingKeys] = [
+                .cardId, .priceBinding, .year, .brand, .cardNumber, .player, .cardCode, .priceProduct, .priceNote,
+                .priceDearest, .priceUngraded, .pricePsa1, .pricePsa2, .pricePsa3, .pricePsa4, .pricePsa5,
+                .pricePsa6, .pricePsa7, .pricePsa8, .pricePsa9, .pricePsa10,
+            ]
+            if priceAuthority == nil || priceUnconfirmed != false || (try? c.decode(Bool.self, forKey: .unread)) != false ||
+                (c.contains(.readWarning) && readWarning == nil) ||
+                !required.allSatisfy({ (try? c.decode(String.self, forKey: $0)) != nil }) {
+                priceUnconfirmed = true
+            }
+        }
         pricedAt = c.decodeFlexibleString(.pricedAt)
         ownGrade = c.decodeFlexibleString(.ownGrade)
         value = c.decodeFlexibleString(.value)
