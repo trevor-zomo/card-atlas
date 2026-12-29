@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
@@ -24,6 +25,7 @@ from pathlib import Path
 from PIL import Image
 
 from card_grading import card_driver, scanner_guard
+from card_grading.scan_arguments import ScanSetting
 
 ENPC_PORT = 3289
 ENPC_QUERY = b"EPSONQ\x03\x00\x00\x01\x00\x00\x00\x00"
@@ -413,6 +415,21 @@ def _cmd_inspect(device: str) -> int:
     return 0
 
 
+def _fresh_output(folder: Path, original: os.stat_result | None = None) -> os.stat_result:
+    """Only the calling worker can have prepared receipts in an otherwise unused output folder."""
+    inherited = scanner_guard.FD_ENV in os.environ  # validated by scanner_guard.session
+    prepared = {".scanning", ".spool.json", "acquisition.json", "request.json"} if inherited else set()
+    try:
+        current = folder.lstat()
+        if (stat.S_ISDIR(current.st_mode)
+                and (original is None or os.path.samestat(original, current))
+                and all(p.name in prepared and not p.is_symlink() and p.is_file() for p in folder.iterdir())):
+            return current
+    except OSError as error:
+        raise scanner_guard.CaptureError(f"Cannot check the scan output folder. {error}. No feed started.") from error
+    raise scanner_guard.CaptureError("Choose an empty output folder. Keep saved scans for review. No feed started.")
+
+
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
     if (not getattr(args, "confirm_loose", False) or not device.strip()
@@ -422,8 +439,14 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.one_card and (args.calibration or args.source != "ADF Duplex" or args.extra_option):
         print("A targeted rescan requires one duplex card.", file=sys.stderr)
         return 1
-    if getattr(args, "pilot_cards", 0):
-        if (not args.calibration or args.calibration_cards != 1 or args.card_driver != "overscan-end"
+    if args.calibration_cards is not None and (not args.calibration or args.pilot_cards):
+        print("Use --calibration-cards only with --calibration and without --pilot-cards. No feed started.",
+              file=sys.stderr)
+        return 1
+    if args.calibration_cards is None:
+        args.calibration_cards = 1
+    if args.pilot_cards:
+        if (not args.calibration or args.card_driver != "overscan-end"
                 or not args.card_detail or args.double_feed != "default" or args.card_speed != "default"
                 or args.resolution != 600 or args.pilot_cards not in card_driver.PILOT_COUNTS):
             print("The pilot requires the fixed duplex FF-680W 600 dpi profile", file=sys.stderr)
@@ -451,6 +474,14 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 or args.resolution not in (300, 600) or (args.width_mm, args.height_mm) != (110, 100)):
             print("The FF-680W card driver only supports the duplex card calibration presets", file=sys.stderr)
             return 1
+    output_dir = Path(args.output_dir)
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        print(f"Cannot prepare the scan output folder. {error}. No feed started.", file=sys.stderr)
+        return 1
+    original = _fresh_output(output_dir)
+    if args.card_driver:
         device = device.removeprefix("epsonds:")
         try:
             lib = _load_libsane(str(card_driver.PLUGIN))
@@ -507,8 +538,6 @@ def _cmd_scan(args: argparse.Namespace) -> int:
             if opt_name:
                 options = _set_option(lib, handle, options, opt_name, opt_val, required=False)
 
-        output_dir = Path(args.output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
         if args.calibration:
             for option in ("adf-crp", "adf-skew"):
                 options = _set_option(lib, handle, options, option, False, required=False)
@@ -528,6 +557,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                     card_driver.arm_pilot(lib, handle)
                     diagnostics["pilot_cards"] = args.pilot_cards
         _verify_profile(lib, handle, options, args.source, args.mode, args.resolution)
+        _fresh_output(output_dir, original)
         chunk_size = 65536
         read_buf = (ctypes.c_ubyte * chunk_size)()
         read_len = ctypes.c_int(0)
@@ -650,26 +680,29 @@ def main(argv: list[str] | None = None) -> int:
     inspect_p.add_argument("--device", required=True)
     scan_p = sub.add_parser("scan", allow_abbrev=False)
     scan_p.add_argument("--one-card", action="store_true", help="Stop after one duplex pair.")
-    scan_p.add_argument("--batch-count", type=int, help="Expected duplex page limit for a bounded pass.")
+    scan_p.add_argument("--batch-count", action=ScanSetting, type=int, help="Duplex page limit for a bounded pass.")
     scan_p.add_argument("--confirm-loose", action="store_true", required=True,
-                        help="Confirm this pass contains only eligible loose paper, never plastic or valuable cards.")
-    scan_p.add_argument("--device", required=True)
-    scan_p.add_argument("--output-dir", required=True)
-    scan_p.add_argument("--source", default="ADF Duplex")
-    scan_p.add_argument("--mode", default="Color")
-    scan_p.add_argument("--resolution", type=int, default=300)
-    scan_p.add_argument("--width-mm", type=float, default=None)
-    scan_p.add_argument("--height-mm", type=float, default=None)
+                        help="Confirm only inexpensive, flat, undamaged loose uncoated paper. "
+                             "Keep sleeves, top loaders, other covers, plastic and valuable cards out of the feeder.")
+    scan_p.add_argument("--device", action=ScanSetting, required=True)
+    scan_p.add_argument("--output-dir", action=ScanSetting, required=True, help="Fresh folder for this pass.")
+    scan_p.add_argument("--source", action=ScanSetting, default="ADF Duplex")
+    scan_p.add_argument("--mode", action=ScanSetting, default="Color")
+    scan_p.add_argument("--resolution", action=ScanSetting, type=int, default=300)
+    scan_p.add_argument("--width-mm", action=ScanSetting, type=float, default=None)
+    scan_p.add_argument("--height-mm", action=ScanSetting, type=float, default=None)
     scan_p.add_argument("--driver-crop", action="store_true")
     scan_p.add_argument("--calibration", action="store_true",
                         help="Read a bounded duplex test and record driver settings and host timings")
-    scan_p.add_argument("--pilot-cards", type=int, choices=card_driver.PILOT_COUNTS)
-    scan_p.add_argument("--calibration-cards", type=int, choices=card_driver.CALIBRATION_COUNTS, default=1)
-    scan_p.add_argument("--card-driver", choices=card_driver.MODES, help="Use the private FF-680W calibration backend")
-    scan_p.add_argument("--card-speed", choices=["default", *card_driver.SPEEDS], default="default")
+    scan_p.add_argument("--pilot-cards", action=ScanSetting, type=int, choices=card_driver.PILOT_COUNTS)
+    scan_p.add_argument("--calibration-cards", action=ScanSetting, type=int, choices=card_driver.CALIBRATION_COUNTS,
+                        help="Card limit for --calibration only (default 1).")
+    scan_p.add_argument("--card-driver", action=ScanSetting, choices=card_driver.MODES,
+                        help="Use the private FF-680W calibration backend")
+    scan_p.add_argument("--card-speed", action=ScanSetting, choices=["default", *card_driver.SPEEDS], default="default")
     scan_p.add_argument("--card-detail", action="store_true", help="Require confirmed JPEG quality 100")
-    scan_p.add_argument("--double-feed", choices=card_driver.DOUBLE_FEED, default="default")
-    scan_p.add_argument("--extra-option", action="append", default=[])
+    scan_p.add_argument("--double-feed", action=ScanSetting, choices=card_driver.DOUBLE_FEED, default="default")
+    scan_p.add_argument("--extra-option", action=ScanSetting, nargs=1, default=[])
     args = parser.parse_args(argv)
     if args.command == "list":
         return _cmd_list()

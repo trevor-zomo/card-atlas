@@ -2,6 +2,7 @@
 
 import contextlib
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +71,19 @@ def pair(folder):
             card.paste((220, 210, 105), (88, y, 657, y + 2))
         card.save(folder / f"page_{i:04d}.tif", dpi=(300, 300))
     return folder
+
+
+@pytest.mark.parametrize("device", ["", "epsonds:libusb:001:004"])
+def test_ordinary_scan_checks_output_before_confirmation_or_discovery(tmp_path, device, monkeypatch):
+    service = app.CardApp(tmp_path / "Box 100%", "", "")
+    try:
+        monkeypatch.setattr(service, "_reserve_feed", forbidden)
+        with pytest.raises(ApiError, match="scanimage uses %.*No feed started"):
+            service.scan(OPTIONS | {"device": device})
+        assert not (service.library / ".scan_requests").exists()
+        assert not (service.library / capture.FAILED_SCANS_DIR).exists()
+    finally:
+        service.close()
 
 
 def test_pilot_missing_strict_decoder_fails_before_discovery_or_confirmation(api, monkeypatch):
@@ -307,7 +321,8 @@ def test_helper_rejects_inconsistent_physical_counts(tmp_path, extra):
                              "--batch-count=4", *extra]) == 1
 
 
-def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch, sane_profile):
+@pytest.mark.parametrize("action", [["--one-card"], ["--calibration", "--calibration-cards=1"]])
+def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch, sane_profile, action):
     starts = []
 
     def start(handle):
@@ -331,7 +346,7 @@ def test_direct_sane_stops_without_requesting_a_third_page(tmp_path, monkeypatch
         sane_init=good, sane_open=good, sane_start=start, sane_get_parameters=parameters, sane_read=lines,
         sane_cancel=good, sane_close=good, sane_exit=good))
     assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT,
-                             "--output-dir", str(tmp_path), "--one-card"]) == 0
+                             "--output-dir", str(tmp_path), *action]) == 0
     assert len(starts) == 2 and scanner_evidence.page_count(tmp_path) == 2
 
 
@@ -464,3 +479,100 @@ def test_queued_scan_uses_the_confirmed_form_even_if_reused(api, monkeypatch):
         api.scan(options)
     assert calls == [("First", 600, ENDPOINT, OPTIONS["request_id"], False, False)]
     assert not scanner_evidence._request_path(api.library, "later-request").exists()
+
+
+@pytest.mark.parametrize("extra", [
+    ["--calibration-cards", "1"], ["--one-card", "--calibration-cards=1"],
+    ["--calibration", "--calibration-cards", "1", "--pilot-cards=3", "--resolution=600",
+     "--width-mm=110", "--height-mm=100", "--card-driver=overscan-end", "--card-detail"],
+])
+def test_explicit_calibration_count_can_never_be_ignored(tmp_path, extra):
+    assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT, "--output-dir", str(tmp_path),
+                             *extra]) == 1
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("extra", [
+    ["--device=second"], ["--output-dir", "other"], ["--resolution=300", "--resolution", "600"],
+    ["--calibration", "--calibration-cards=1", "--calibration-cards", "10"],
+    ["--calibration", "--batch-count=20", "--batch-count=2"],
+    ["--source", "ADF Front", "--source=ADF Duplex"],
+])
+def test_helper_rejects_conflicting_settings_before_opening_any_device(tmp_path, extra):
+    with pytest.raises(SystemExit) as error:
+        sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT, "--output-dir", str(tmp_path), *extra])
+    assert error.value.code == 2 and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("name", ["page_0001.tif", "page_0012.jpg", "page_0002.raw.part", "unassigned.part",
+                                  "sane.json", "request.json", "acquisition.json", "page_0001.part"])
+def test_helper_refuses_to_feed_into_saved_or_linked_output(tmp_path, name, capsys):
+    target = tmp_path / name
+    if name == "page_0001.part":
+        target.symlink_to(tmp_path / "missing")
+    else:
+        target.write_bytes(b"saved")
+    assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT, "--output-dir", str(tmp_path)]) == 1
+    assert "No feed started" in capsys.readouterr().err
+    if name == "page_0001.part":
+        assert target.is_symlink() and not (tmp_path / "missing").exists()
+    else:
+        assert target.read_bytes() == b"saved"
+
+
+@pytest.mark.parametrize("change", ["linked", "replaced", "page"])
+def test_helper_rechecks_output_after_setup_and_before_first_start(tmp_path, monkeypatch, sane_profile, change):
+    folder = tmp_path / "out"
+    if change == "linked":
+        (tmp_path / "other").mkdir()
+        folder.symlink_to(tmp_path / "other", target_is_directory=True)
+    else:
+        def prepare(*args):
+            if change == "page":
+                (folder / "page_0002.tif").write_bytes(b"saved")
+            else:
+                folder.rename(tmp_path / "original")
+                folder.mkdir()
+            return 0
+
+        monkeypatch.setattr(sane_client, "_load_libsane", lambda: SimpleNamespace(
+            sane_init=prepare, sane_open=lambda *a: 0, sane_exit=lambda: None, sane_start=forbidden))
+    assert sane_client.main(["scan", "--confirm-loose", "--device", ENDPOINT, "--output-dir", str(folder)]) == 1
+    if change == "page":
+        assert (folder / "page_0002.tif").read_bytes() == b"saved"
+
+
+@pytest.mark.parametrize("options", [
+    {"one_card": True}, {"calibration": True}, {"calibration": True, "calibration_cards": 10},
+    {"pilot_cards": 3, "resolution": 600},
+])
+def test_generated_worker_commands_accept_only_their_fresh_receipts(tmp_path, monkeypatch, options):
+    plugin = tmp_path / "stub"
+    plugin.touch()
+    monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+    folder = tmp_path / "out"
+    folder.mkdir()
+    prepared = ["request.json"] if options.get("calibration") else [".scanning", ".spool.json", "acquisition.json"]
+    if options.get("pilot_cards"):
+        prepared.append("request.json")
+    for name in prepared:
+        (folder / name).write_text("{}")
+
+    class Accepted(Exception):
+        pass
+
+    def accept(*args):
+        raise Accepted
+
+    def check(command, **kwargs):
+        guard = sane_client.scanner_guard
+        monkeypatch.setenv(guard.FD_ENV, kwargs["env"][guard.FD_ENV])
+        # Exercise the helper's own session in a fresh thread with the inherited file descriptor.
+        with ThreadPoolExecutor(max_workers=1) as executor, pytest.raises(Accepted):
+            executor.submit(sane_client.main, command[3:]).result()
+        raise Accepted
+
+    monkeypatch.setattr(sane_client, "_load_libsane", accept)
+    monkeypatch.setattr(capture.subprocess, "run", check)
+    with pytest.raises(Accepted):
+        STOCK(folder, device=ENDPOINT, operator_confirmed=True, **options)

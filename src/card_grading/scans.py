@@ -13,12 +13,19 @@ example) and leave a gap between the cards. Every card that is found is saved as
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
+import os
+import stat
 import struct
+import unicodedata
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import ExifTags, Image
+
+from card_grading.scan_arguments import ScanSetting
 
 SCAN_SUFFIXES = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp")
 
@@ -347,18 +354,46 @@ def split_scan_file(path: Path, output_dir: Path) -> tuple[int, int]:
     with Image.open(path) as image:
         dpi = stated_dpi(image)
         cards, skipped = split_scan(image)
+    if output_dir.is_symlink():
+        raise ValueError("Choose an output folder that is not a link.")
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Check every slot before saving the first crop. Repeating the same split
+    # may reuse identical files, but must never write through to an original.
+    pending = []
     for number, card in enumerate(cards, start=1):
-        card.save(output_dir / f"{path.stem}_{number:02d}.jpg", quality=95,
-                  **({"dpi": (dpi, dpi)} if dpi else {}))
+        target = output_dir / f"{path.stem}_{number:02d}.jpg"
+        encoded = io.BytesIO()
+        card.save(encoded, format="JPEG", quality=95, **({"dpi": (dpi, dpi)} if dpi else {}))
+        data = encoded.getvalue()
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            pending.append((target, data))
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != len(data)
+                or target.read_bytes() != data):
+            raise ValueError(f"Cannot replace {target.name}. Choose another output folder.")
+    for target, data in pending:
+        created = None
+        try:
+            with target.open("xb") as stream:
+                created = os.fstat(stream.fileno())
+                stream.write(data)
+        except OSError:
+            # A full disk must not strand a partial JPEG in the next retry.
+            with contextlib.suppress(OSError):
+                if created and os.path.samestat(created, target.lstat()):
+                    target.unlink()
+            raise
     return len(cards), skipped
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Cut scans of several cards into one image per card")
-    parser.add_argument("scans", type=Path, help="A scan, or a folder of scans")
-    parser.add_argument("-o", "--output_dir", type=Path, required=True, help="Folder the card images are saved to")
+    parser.add_argument("scans", action=ScanSetting, help="A scan, or a folder of scans")
+    parser.add_argument("-o", "--output_dir", action=ScanSetting, required=True, help="Folder for the card images")
     args = parser.parse_args(argv)
+    args.scans, args.output_dir = Path(args.scans), Path(args.output_dir)
 
     if not args.scans.exists():
         raise SystemExit(f"Not found: {args.scans}")
@@ -366,6 +401,16 @@ def main(argv: list[str] | None = None) -> None:
              else sorted(path for path in args.scans.iterdir() if path.suffix.lower() in SCAN_SUFFIXES))
     if not paths:
         raise SystemExit(f"No scans found in {args.scans}")
+    if args.scans.is_dir() and args.output_dir.is_dir() and args.scans.samefile(args.output_dir):
+        raise SystemExit("Keep numbered crops in a separate folder from the source scans.")
+    # A saved transfer can contain both the TIFF and its raw JPEG. Both
+    # would otherwise write to the same numbered output names.
+    sources = {}
+    for path in paths:
+        key = unicodedata.normalize("NFC", path.stem).casefold()
+        if key in sources:
+            raise SystemExit(f"{sources[key]} and {path.name} would save to the same names. Choose one file per scan.")
+        sources[key] = path.name
     total, unreadable = 0, []
     for path in paths:
         try:

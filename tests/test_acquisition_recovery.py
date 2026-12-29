@@ -957,3 +957,30 @@ def test_lost_marker_does_not_turn_a_saved_acquisition_into_another_load(tmp_pat
     row, = capture.import_folder(saved, lib, "Box")
     assert row["load_id"] == key and row["batch"] == "Box"
     assert not capture.import_folder(saved, lib, "Box")
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--library", "", "--batch", "Box"], ["-l", "lib", "-b", "Box", "--from_folder", " "],
+    ["-l", "lib", "--library=other", "-b", "Box"], ["-l", "lib", "-bBox", "--batch", "Wrong"],
+    ["-l", "lib", "-b", "Box", "--from_folder", "source", "--from_folder=other"],
+    ["-l", "lib", "-b", "Box", "--device", ""],
+    ["-l", "lib", "-b", "Box", "--device", "first", "--device=second"],
+    ["-l", "lib", "-b", "Box", "--resolution", "300", "--resolution=600"],
+    ["-l", "lib", "-b", "Box", "--scan_area", "110", "100", "--scan_area", "100", "90"],
+])
+def test_cli_rejects_ambiguous_load_before_scanning_or_importing(tmp_path, monkeypatch, arguments):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(capture, "scan_into_library", forbidden)
+    monkeypatch.setattr(capture, "import_folder", forbidden)
+    with pytest.raises(SystemExit) as error:
+        capture.main(["--confirm-loose", *arguments])
+    assert error.value.code == 2 and not list(tmp_path.iterdir())
+
+
+def test_cli_reports_original_batch_when_recovering_a_saved_load(tmp_path, monkeypatch, capsys):
+    library = tmp_path / "lib"
+    saved = interrupted(library, monkeypatch)
+    monkeypatch.setattr(capture, "scan_into_library", forbidden)
+    capture.main(["-l", str(library), "-b", "Other", "--from_folder", str(saved)])
+    row, = rows(library)
+    assert row["batch"] == "Box" and "added to batch Box:" in capsys.readouterr().out

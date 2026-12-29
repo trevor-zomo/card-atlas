@@ -860,6 +860,11 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                 strict_jpeg.verify(data, raw.size, required=pilot)
             if ImageChops.difference(raw.crop((0, 0, *saved.size)), saved).getbbox() is not None:
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
+            # A pilot never uses a start-position trial or a repaired TIFF. Check this
+            # even for a prefix, where no retained tail would trigger the pixel check.
+            if pilot and (info.get("card_crosses_paper_end", False) is not False
+                          or any(k in info for k in ("initial_lines", "initial_tiff_sha256", "backing_checked_from"))):
+                raise CaptureError(f"{page.name} has a trial receipt on an ordinary pilot. Keep both originals.")
             if (paper_end and paper_end < saved.height
                     and (not window or saved.size != tuple(window[2:]) or saved.size != raw.size
                          or not _checked_tail(raw, paper_end, info, trial=trial))):
@@ -890,8 +895,10 @@ def _private_readback(driver: dict, request: dict, report: dict, dpi: int, count
     if pilot:
         # Legacy receipts can omit CAPA fields. A recorded contradiction cannot certify JPEG 100 or OVSN.
         formats, limits = driver.get("formats"), driver.get("jpeg_range")
+        trial_flags = ("extended_window", "compact_window", "compact_batch")
         if (driver.get("overscan_advertised", True) is not True
-                or driver.get("extended_window", False) is not False
+                or any("trial_top_codes" in item or any(item.get(flag, False) is not False for flag in trial_flags)
+                       for item in (driver, request, report))
                 or "formats" in driver and (not isinstance(formats, list) or "JPEG" not in formats)
                 or "jpeg_range" in driver and not (
                     isinstance(limits, list) and len(limits) == 2 and all(type(n) is int for n in limits)

@@ -610,11 +610,12 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
                                "Check the saved data and both faces before pairing.")
         if rc not in (SANE_STATUS_GOOD, SANE_STATUS_EOF):
             raise RuntimeError(f"FF-680W image transfer failed. {_strstatus(lib, rc)}")
-        if now > deadline:
-            raise RuntimeError("Timed out waiting for both faces of the test card")
         if rc == SANE_STATUS_GOOD and block.size == 0 and block.dummy < 0:
             # An empty IMG reply has no pixels or row metadata. Its side flag may
             # still refer to the face that just finished while the other is pending.
+            if now > deadline:
+                raise RuntimeError(f"Timed out waiting for both faces of pair {offset // 2 + 1}. "
+                                   "Keep the stack in order and check the saved files.")
             continue
         side = block.back
         if side not in (0, 1) or pages[offset + side] is not None:
@@ -629,24 +630,35 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
         ordinal = offset + side + 1
         name = f"page_{ordinal:04d}"
         part = folder / f"{name}.part"
+        where = f"pair {offset // 2 + 1}, channel {side + 1}"
         if block.size:
             if len(data) + block.size > MAX_BYTES:
-                raise RuntimeError("Invalid FF-680W transfer size")
+                # Keep just the bounded overflow block outside both channels.
+                # Never allocate a larger page or allow this run to pair it.
+                _keep_unassigned(folder, block)
+                raise RuntimeError(f"Invalid FF-680W transfer size at {where}. Check the saved files.")
             if not data:
                 first[side] = now
             # Preserve accepted chunks even if the next read, JPEG decode, or TIFF write fails.
             chunk = _chunk_bytes(block)
             with part.open("ab" if data else "xb") as stream:
                 stream.write(chunk)
-                if rc == SANE_STATUS_EOF:
+                if rc == SANE_STATUS_EOF or now > deadline:
                     stream.flush()
                     os.fsync(stream.fileno())
             data.extend(chunk)
+        if now > deadline:
+            # A read can return real pixels after the deadline. Preserve them,
+            # but never decode a late result or request the next page.
+            raise RuntimeError(f"Timed out waiting for {where}. Keep the stack in order and check the saved files.")
         if rc != SANE_STATUS_EOF:
             continue
         measurements = {}
-        image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side] or 0,
-                        measurements=measurements, paper_window=paper_window, pilot=bool(report.get("pilot_cards")))
+        try:
+            image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side] or 0,
+                            measurements=measurements, paper_window=paper_window, pilot=bool(report.get("pilot_cards")))
+        except RuntimeError as error:
+            raise RuntimeError(f"{error} at {where}. Keep the stack in order and check the saved files.") from error
         if not data:
             raise RuntimeError("The FF-680W returned an empty page")
         original = folder / (name + (".jpg" if block.jpeg else ".raw"))

@@ -612,6 +612,11 @@ class PipelineMixin:
         if not 1 <= resolution <= capture.MAX_FEEDER_RESOLUTION:
             raise ApiError(f"resolution: from 1 to {capture.MAX_FEEDER_RESOLUTION} dpi")
         chosen_device = str(options.get("device") or "").strip() or None
+        if not (pilot or (rescan and rescan.get("rescan_target"))):
+            try:
+                capture.check_scanimage_output(self.library, chosen_device)
+            except capture.CaptureError as error:
+                raise ApiError(str(error)) from error
         scan_area = None if options.get("full_area") else capture.DEFAULT_SCAN_AREA_MM
         sides = 1 if options.get("single_sided") else 2
         reservation = self._reserve_feed(options, "ff680w" if pilot else "scan")

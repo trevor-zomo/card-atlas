@@ -43,6 +43,45 @@ def test_entropy_loss_keeps_every_supplied_byte_but_cannot_publish_a_pilot_face(
     assert report["pages"] == [None, None]
 
 
+@pytest.mark.parametrize("back", [0, 1])
+@pytest.mark.parametrize("failure", ["late", "malformed", "limit"])
+def test_stopped_second_channel_keeps_complete_first_and_exact_rejected_bytes(
+        tmp_path, monkeypatch, failure, back):
+    frame = _jpeg((128, 128))
+    stopped = frame[:-1] if failure == "malformed" else frame + b"\0"
+    blocks = iter([(1 - back, frame, True), (back, stopped[:500], False), (back, stopped[500:], True)])
+    buffers = []
+
+    def stub(handle, out):
+        side, data, finished = next(blocks)
+        block = out._obj
+        buffers.append(ctypes.create_string_buffer(data))
+        block.data, block.size, block.back = ctypes.addressof(buffers[-1]), len(data), side
+        block.width, block.height, block.jpeg = 128, 128, 1
+        return sane_client.SANE_STATUS_EOF if finished else sane_client.SANE_STATUS_GOOD
+
+    ticks = iter([0, 1, 2, 92 if failure == "late" else 3])
+    monkeypatch.setattr(card_driver, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    if failure == "limit":
+        monkeypatch.setattr(card_driver, "MAX_BYTES", len(frame))
+    source = SimpleNamespace(sane_epsonds_card_read_v2=Mock(side_effect=stub))
+    report = {"pages": [], "img_reader": "v2", "pilot_cards": 5}
+    with pytest.raises(RuntimeError) as problem:
+        card_driver.receive_pair(source, None, tmp_path, 600, report, 0, 0)
+    assert source.sane_epsonds_card_read_v2.call_count == 3
+    assert report["pages"][back] is None
+    assert (tmp_path / f"page_{2-back:04d}.jpg").read_bytes() == frame
+    assert (tmp_path / f"page_{2-back:04d}.tif").is_file()
+    assert not (tmp_path / f"page_{1+back:04d}.tif").exists()
+    part = (tmp_path / f"page_{1+back:04d}.part").read_bytes()
+    if failure == "limit":
+        assert part == stopped[:500]
+        part += (tmp_path / "unassigned.part").read_bytes()
+    assert part == stopped
+    assert f"pair 1, channel {back + 1}" in str(problem.value)
+    assert scanner_evidence.page_inventory(tmp_path) == (2, 1, int(failure == "limit"))
+
+
 def test_strict_check_keeps_progressive_images_and_allowed_padding():
     stream = io.BytesIO()
     Image.new("RGB", (32, 32)).save(stream, "JPEG", quality=100, progressive=True)

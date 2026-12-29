@@ -90,12 +90,19 @@ def photo(encoded, label: str, *, declared: bool = False) -> tuple[Image.Image, 
     return cropped_photo(raw, declared=declared)[:2]
 
 
-def cropped_photo(raw: bytes, *, declared: bool = False) -> tuple[Image.Image, str, bool]:
+def cropped_photo(raw: bytes, *, declared: bool = False,
+                  pair: list[capture.PrefixPage] | None = None) -> tuple[Image.Image, str, bool]:
     """Preview and repair the same pixels as an upload, with EXIF applied once."""
     with Image.open(io.BytesIO(raw)) as image:
+        probes = ()
+        if pair is not None and (scans.feed_edge(image) or not scans._from_camera(image)):
+            image.load()
+            probes = capture.prefix_probes(image)
         capture.turn_as_held(image)
         analysis = capture.PageAnalysis(image, declared=declared)
         card, note, _ = analysis.photo()
+        if pair is not None and probes and not analysis.protected:
+            pair.append(capture.PrefixPage(raw, probes))
         return card, note, analysis.protected
 
 
@@ -318,16 +325,18 @@ def check(app, options: dict) -> dict:
     known = index(app.library, rows)
     pairing = scan_pairing(options, cards) if "scan_pairing" in options else ""
     pairs = []
+    repeated = []
     scores = []
     results = []
     for number, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             raise ApiError("Choose a front image for each card.")
         images, notes, digests = {}, {}, {}
+        pair = [] if pairing and card.get("back") and not (declared or card.get("replacement")) else None
         for side in SIDES:
             if side == "front" or card.get(side):
                 raw = decode_image(card.get(side), f"card {number} {side}", source=True)
-                images[side], notes[side], _ = cropped_photo(raw, declared=declared)
+                images[side], notes[side], _ = cropped_photo(raw, declared=declared, pair=pair)
                 if pairing:
                     digests[side] = hashlib.sha256(raw).hexdigest()
         if pairing:
@@ -336,6 +345,8 @@ def check(app, options: dict) -> dict:
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
                              expected=options.get("rescan_target") or "", number=number)
+        if pair and len(pair) == 2 and not any(w["code"] == "pair" for w in flags) and capture.repeated_prefix(*pair):
+            repeated.append(number - 1)
         results.append({"index": number, "issues": flags})
     start = 0 if pairing == "split_odd" else None
     if scores:
@@ -349,6 +360,11 @@ def check(app, options: dict) -> dict:
         for result in results[start:]:
             if not any(w["code"] == "pair" for w in result["issues"]):
                 result["issues"].append(issue("pair", advice="A page may be missing. Check the scan order."))
+    # Keep specific advice for conflicts with other pairs and missing pages.
+    for i in repeated:
+        flags = results[i]["issues"]
+        if not any(w["code"] == "pair" for w in flags):
+            flags.append(issue("pair", advice=capture.REPEATED_PREFIX))
     return {"items": results}
 
 

@@ -8,11 +8,12 @@ and a catalogue with one row per card:
     <library>/images/<batch>/<batch>-0001_back.jpg
 
 USAGE:
-    # scan the cards in the feeder (Linux and macOS, needs SANE's scanimage; the Epson
-    # FastFoto FF-680W is supported over USB or Wi-Fi). Start with the short edge first.
+    # Linux and macOS with SANE. The Epson FastFoto FF-680W supports USB and Wi-Fi.
+    # Each confirmed pass feeds a fresh load of loose, inexpensive, flat, undamaged uncoated paper cards.
+    # Use photos or existing files for cards in sleeves, top loaders or other protective covers.
     card-grading-scan --library ./my_cards --batch box01 --confirm-loose
 
-    # or import what the scanner's own software saved to a folder
+    # Import saved images without feeding. Add --protected for images taken through plastic.
     card-grading-scan --library ./my_cards --batch box01 --from_folder ./fastfoto_output
 
 Running the command again with the same batch name adds to it, so a box can be scanned one
@@ -25,6 +26,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
+import hashlib
+import io
 import itertools
 import json
 import os
@@ -64,6 +67,7 @@ from card_grading import (
 from card_grading import catalogue as catalogue_store
 from card_grading.import_publication import ImportSession, check_upload, publishing, recover_import
 from card_grading.loads import load_key
+from card_grading.scan_arguments import ScanSetting
 from card_grading.scanner_evidence import CaptureError
 from card_grading.scanner_guard import session as scanner_session
 
@@ -915,6 +919,19 @@ def confirm_pass(operator_confirmed: bool | None) -> None:
         raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
 
 
+def _direct_wifi(device: str | None) -> bool:
+    return (bool(device and device.startswith("epsonds:net:"))
+            and subprocess.run is _REAL_SUBPROCESS_RUN
+            and subprocess.Popen is _REAL_SUBPROCESS_POPEN
+            and sane_client.find_libsane() is not None)
+
+
+def check_scanimage_output(folder: Path, device: str | None = None) -> None:
+    """scanimage interprets the entire --batch path as a printf format, including directories."""
+    if "%" in str(folder) and not _direct_wifi(device):
+        raise CaptureError("scanimage uses % for page numbers. Choose a folder without %. No feed started.")
+
+
 def check_recovery(library: Path) -> None:
     pending = library / "calibration" / "lead-trials" / "pending.json"
     if pending.exists() or pending.is_symlink():
@@ -976,20 +993,19 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
     confirm_pass(operator_confirmed)
-    if any(option != "--depth=8" for option in extra_options):
+    if len(extra_options) > 1 or any(option != "--depth=8" for option in extra_options):
         raise CaptureError("Only --depth=8 is supported as an extra scanner option. No feed started.")
-    device = device or find_scanner()
+    if device is None:
+        if not (calibration or one_card):
+            # Auto-selection could choose scanimage. Check before probing for scanners.
+            check_scanimage_output(folder)
+        device = find_scanner()
     if not device or not device.strip():
         raise CaptureError("The card scanner was not found. Select the intended device or use --from_folder.")
     check_stop()
     # A page count alone cannot cap how many physical cards leave the tray.
     # Bound both USB and Wi-Fi passes to the helper that verifies the source.
-    use_direct_libsane = calibration or one_card or (
-        bool(device and device.startswith("epsonds:net:"))
-        and subprocess.run is _REAL_SUBPROCESS_RUN
-        and subprocess.Popen is _REAL_SUBPROCESS_POPEN
-        and sane_client.find_libsane() is not None
-    )
+    use_direct_libsane = calibration or one_card or _direct_wifi(device)
     if card_mode or use_direct_libsane:
         command = [
             sys.executable, "-m", "card_grading.sane_client", "scan", "--confirm-loose",
@@ -1024,6 +1040,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         for opt in extra_options:
             command.append(f"--extra-option={opt}")
     else:
+        check_scanimage_output(folder)
         # uncompressed TIFF: compressing PNGs takes scanimage longer than the scanner needs for a card
         command = ["scanimage", "--source", "ADF Duplex" if duplex else "ADF Front", "--mode", "Color",
                    "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
@@ -1840,6 +1857,25 @@ def turn_as_held(image: Image.Image) -> None:
         ImageOps.exif_transpose(image, in_place=True)
 
 
+class _PageProbe(NamedTuple):
+    width: int
+    height: int
+    turns: int
+    row_digest: bytes
+
+
+class PrefixPage(NamedTuple):
+    """Use the staged path at import, or the current pair's immutable upload bytes during preflight."""
+
+    source: Path | bytes
+    probes: tuple[_PageProbe, ...]
+    input_sha256: str = ""
+
+    def verify(self) -> None:
+        if isinstance(self.source, Path) and not scanner_evidence.matches(self.source, self.input_sha256):
+            raise CaptureError("An original image changed. Check the pages before pairing.")
+
+
 class CroppedPage(NamedTuple):
     path: Path | None
     note: str
@@ -1857,6 +1893,7 @@ class CroppedPage(NamedTuple):
     surround: dict | None = None
     pairing: str = ""
     camera: bool = False
+    prefix_probes: tuple[_PageProbe, ...] = ()
 
 
 def known_pairs(rows: list[dict], *, include_disputed: bool = False) -> dict[str, set[str]]:
@@ -1895,6 +1932,64 @@ def folder_conflicts(loaded, rows, mispaired):
 
 
 REUSED_PAGE = "A scanner page has different partners. Check both faces against the physical cards."
+REPEATED_PREFIX = "The shorter scan repeats the same face. Check the duplex pair."
+
+
+def _page_rows(image: Image.Image, turns: int, start: int, stop: int) -> bytes:
+    """Read rows as if rotated by quarter turns, without rotating the full page."""
+    w, h = image.size
+    box = ((0, start, w, stop), (w - stop, 0, w - start, h),
+           (0, h - stop, w, h - start), (start, 0, stop, h))[turns]
+    strip = image.crop(box)
+    if turns:
+        strip = strip.rotate(turns * 90, expand=True)
+    return (strip if strip.mode == "RGB" else strip.convert("RGB")).tobytes()
+
+
+def prefix_probes(image: Image.Image, thumb: Image.Image | None = None) -> tuple[_PageProbe, ...]:
+    """An interior scanline shared by possible shorter exports. A match alone proves nothing."""
+    if min(image.size) < boundary.MIN_SIDE or max(image.size) > card_driver.MAX_EDGE:
+        return ()
+    # Blank backing or a common header cannot establish a repeated face.
+    if thumb is None:
+        thumb = image.resize((48, 48), Image.Resampling.BOX).convert("RGB")
+    if max(hi - lo for lo, hi in thumb.crop((12, 12, 36, 36)).getextrema()) < BACKING_MIN_CONTRAST:
+        return ()
+    probes = []
+    for turns in range(4):
+        width, height = image.size[::-1] if turns % 2 else image.size
+        # Ignore narrow fragments that could contain only a scanner header.
+        if height >= width // 2:
+            row = width // 4  # Independent of the number of trailing rows retained.
+            sample = _page_rows(image, turns, row, row + 1)
+            probes.append(_PageProbe(width, height, turns, hashlib.sha256(sample).digest()))
+    return tuple(probes)
+
+
+def _prefix_digest(page: PrefixPage, turns: int, height: int) -> bytes:
+    """Only re-open strong candidates. Decode one original at a time, in its original axes."""
+    page.verify()
+    digest = hashlib.sha256()
+    try:
+        with Image.open(io.BytesIO(page.source) if isinstance(page.source, bytes) else page.source) as image:
+            image.load()
+            for start in range(0, height, 128):
+                digest.update(_page_rows(image, turns, start, min(start + 128, height)))
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        raise CaptureError("Could not recheck the original images before pairing.") from error
+    page.verify()
+    return digest.digest()
+
+
+def repeated_prefix(a: PrefixPage, b: PrefixPage) -> bool:
+    """A stopped TIFF may contain exactly the first rows of the decoded scanner JPEG."""
+    for first, second in itertools.product(a.probes, b.probes):
+        if first.width != second.width or first.height == second.height or first.row_digest != second.row_digest:
+            continue
+        height = min(first.height, second.height)
+        if _prefix_digest(a, first.turns, height) == _prefix_digest(b, second.turns, height):
+            return True
+    return False
 
 
 def pair_warning(pages: list[CroppedPage | None], known: dict[str, set[str]]) -> str:
@@ -1909,6 +2004,9 @@ def pair_warning(pages: list[CroppedPage | None], known: dict[str, set[str]]) ->
     x, y = (np.frombuffer(p.thumbnail, np.uint8).reshape(48, 48, 3) for p in pages)
     if a == b or any(cv2.norm(x, np.rot90(y, k), cv2.NORM_L1) / x.size < 1.5 for k in range(4)):
         return "Both images look like the same face. Check the duplex pair."
+    if front.source and back.source and repeated_prefix(PrefixPage(front.source, front.prefix_probes, a),
+                                                        PrefixPage(back.source, back.prefix_probes, b)):
+        return REPEATED_PREFIX
     return ""
 
 
@@ -1969,6 +2067,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             # Match rotations on incoming pixels, before independent edge fitting
             # and JPEG encoding can make identical sides appear different.
             thumb = image.resize((48, 48), Image.Resampling.BOX).convert("RGB")
+            probes = () if photo or protected else prefix_probes(image, thumb)
             turn_as_held(image)
             if not dpi and fallback_dpi:
                 dpi = fallback_dpi
@@ -2014,7 +2113,8 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
     return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card),
                        "" if protected else miscut.edge_band(card, dpi), source, protected, stamp,
-                       original_digest, thumb.tobytes(), tuple(warnings), surround, camera=camera)
+                       original_digest, thumb.tobytes(), tuple(warnings), surround, camera=camera,
+                       prefix_probes=() if protected else probes)
 
 
 SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "WEBP": "webp"}
@@ -2598,6 +2698,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     targeted = bool(rescan and rescan.get("rescan_target"))
     if targeted and (single_sided or pilot_cards not in (0, 1)):
         raise CaptureError("Scan exactly one loose card in duplex for a targeted second look.")
+    if not (targeted or pilot_cards):
+        check_scanimage_output(library, device)
     if request_id or reservation is not None:
         scanner_evidence.claim_feed(library, request_id, batch, device, reservation, pilot=bool(pilot_cards))
     scanner_evidence.storage_ready(library, batch, pilot_cards)
@@ -2689,25 +2791,26 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Scan cards, or import scans, into a card library", allow_abbrev=False)
-    parser.add_argument("-l", "--library", type=Path, required=True, help="Folder of the card library")
-    parser.add_argument("-b", "--batch", required=True,
-                        help="Name for this group of cards, e.g. the box they are in; an existing batch is added to")
-    parser.add_argument("--from_folder", type=Path, default=None,
+    parser.add_argument("-l", "--library", action=ScanSetting, required=True, help="Folder of the card library")
+    parser.add_argument("-b", "--batch", action=ScanSetting, required=True,
+                        help="Name of the batch to add to. A confirmed saved scan keeps its original batch.")
+    parser.add_argument("--from_folder", action=ScanSetting, default=None,
                         help="Import the scans in this folder instead of driving the scanner")
     parser.add_argument("--protected", action="store_true",
                         help="Keep originals and pause grading for all images in --from_folder taken through plastic")
     parser.add_argument("--single_sided", action="store_true", help="The scans show fronts only")
-    parser.add_argument("--resolution", type=int, default=DEFAULT_RESOLUTION,
+    parser.add_argument("--resolution", action=ScanSetting, type=int, default=DEFAULT_RESOLUTION,
                         help=f"Scan resolution in dpi when driving the scanner (default: {DEFAULT_RESOLUTION}, the "
                              "highest at which the FF-680W feeds at its fast speed)")
-    parser.add_argument("--device", default=None,
+    parser.add_argument("--device", action=ScanSetting, default=None,
                         help="SANE device name for this load. Automatic selection needs exactly one Epson.")
-    parser.add_argument("--scan_area", type=float, nargs=2, metavar=("WIDTH", "HEIGHT"),
-                        default=DEFAULT_SCAN_AREA_MM,
-                        help="Width and height in mm of the area that is scanned, centred on the feeder "
-                             "(default: %(default)s, a card fed sideways)")
-    parser.add_argument("--full_area", action="store_true",
-                        help="Scan the scanner's whole area instead of --scan_area (much slower)")
+    area = parser.add_mutually_exclusive_group()
+    area.add_argument("--scan_area", action=ScanSetting, type=float, nargs=2, metavar=("WIDTH", "HEIGHT"),
+                      default=DEFAULT_SCAN_AREA_MM,
+                      help="Width and height in mm of the area that is scanned, centred on the feeder "
+                           "(default: %(default)s, a card fed sideways)")
+    area.add_argument("--full_area", action="store_true",
+                      help="Scan the scanner's whole area instead of --scan_area (much slower)")
     parser.add_argument("--flip", action="store_true",
                         help="The cards were loaded the other way round: use this when the fronts come out "
                              "upside down")
@@ -2715,10 +2818,14 @@ def main(argv: list[str] | None = None) -> None:
                         help="Ask the scanner driver to straighten and crop the cards")
     parser.add_argument("--confirm-loose", action="store_true",
                         help="Confirm this pass contains only inexpensive, flat, undamaged, loose uncoated paper. "
-                             "Never feed sleeves, holders, plastic or valuable cards.")
-    parser.add_argument("--scanimage_option", action="append", default=[],
+                             "Never feed sleeves, top loaders, other covers, plastic or valuable cards.")
+    parser.add_argument("--scanimage_option", action=ScanSetting, nargs=1, default=[],
                         help="Optional color depth setting. Only --scanimage_option=--depth=8 is accepted.")
     args = parser.parse_args(argv)
+    # Path("") means the current directory. Validate the original argument first.
+    args.library = Path(args.library)
+    if args.from_folder is not None:
+        args.from_folder = Path(args.from_folder)
     if args.protected and args.from_folder is None:
         parser.error("--protected requires --from_folder with saved images")
     if args.from_folder is None and not args.confirm_loose:
@@ -2739,7 +2846,7 @@ def main(argv: list[str] | None = None) -> None:
     if not rows:
         raise SystemExit(ALREADY_ADDED if args.from_folder is not None else "No cards were scanned")
     to_review = [row for row in rows if row["status"] == STATUS_REVIEW]
-    print(f"{len(rows)} card(s) added to batch {args.batch}: {rows[0]['card_id']} to {rows[-1]['card_id']}")
+    print(f"{len(rows)} card(s) added to batch {rows[0]['batch']}: {rows[0]['card_id']} to {rows[-1]['card_id']}")
     if count := sum(map(protection.held, rows)):
         print(f"{count} protected. Original pages saved. {protection.PAUSED}")
     if to_review:
