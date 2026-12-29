@@ -380,6 +380,91 @@ struct OnDeviceCardReaderTests {
         #expect(read("QUARTERBACK", matcher: GuideMatcher(guide: Self.makeGuide())).isIdentifiable)
     }
 
+    @Test("Local number proof requires two complete literal readings without a conflict")
+    func literalNumberProof() {
+        func verify(_ label: [String], _ corner: [String], number: String = "320", native: [[String]] = []) -> String? {
+            var seen: [CGRect] = []
+            return OnDeviceCardReader.corroboratedNumber(number, label: label, corner: corner, right: false) { box in
+                #expect(!seen.contains(box))
+                seen.append(box)
+                guard seen.count <= native.count else {
+                    Issue.record("A contradictory or complete reading should not trigger more reads")
+                    return []
+                }
+                return native[seen.count - 1]
+            }
+        }
+        var regions: [CGRect] = []
+        let verified = OnDeviceCardReader.corroboratedNumber("320", label: [], corner: [], right: true) {
+            regions.append($0)
+            return ["320"]
+        }
+        #expect(verified == "320")
+        #expect(regions == [CGRect(x: 0, y: 0, width: 1, height: 0.25),
+                            CGRect(x: 0.75, y: 0, width: 0.25, height: 0.5)])
+        #expect(verify(["003"], ["003"], number: "003") == "003")
+        #expect(verify(["3"], ["003"], number: "003") == nil)
+        #expect(verify(["320"], ["320"]) == "320")
+        #expect(verify(["320"], ["320."], native: [["320"], ["320"]]) == "320")
+        #expect(verify([], [], native: [["320"], ["320"]]) == "320")
+        #expect(verify(["320"], [], native: [["320"], ["319"]]) == nil)
+        #expect(verify([], [], native: [["321"]]) == nil)
+        #expect(verify(["#320"], ["320"], native: [["#320"]]) == nil)
+        #expect(verify(["320"], ["320"], number: "0320") == nil)
+        #expect(verify(["320"], ["320"], number: "٣٢٠") == nil)
+        #expect(verify(["320"], ["320"], number: "") == nil)
+        for contrary in [["321"], ["320", "320"], ["320", "3"], ["#321"], ["No. 321"], ["3200"], ["٣٢٠"]] {
+            #expect(verify(contrary, ["320"]) == nil)
+            #expect(verify(["320"], contrary) == nil)
+        }
+    }
+
+    @Test("Number corroboration stays outside app evidence and only covers same-product cross-year rivals")
+    func localCrossYearProof() throws {
+        let sets = [
+            GuideSet(year: "1975", brand: "Topps Football", cards: [
+                GuideCard(number: "003", player: "JOHN SMITH"), GuideCard(number: "004", player: "JOHN SMITH")]),
+            GuideSet(year: "1976", brand: "TOPPS-FOOTBALL", cards: [
+                GuideCard(number: "013", player: "JOE COLE | JOHN SMITH"),
+                GuideCard(number: "033", player: "TOM SMITH"),
+                GuideCard(number: "053", player: "JOHN SMITH JR."),
+                GuideCard(number: "8", player: "JOHN SMITH")]),
+            GuideSet(year: "1977", brand: "TOPPS", cards: [GuideCard(number: "006", player: "JOHN SMITH")]),
+            GuideSet(year: "1978", brand: "TOPPS CHROME FOOTBALL", cards: [
+                GuideCard(number: "007", player: "JOHN SMITH")])
+        ]
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "number", sets: sets))
+        #expect(matcher.rivalNumbers(player: "John Smith", brand: "TOPPS FOOTBALL", number: "003",
+                                     excludingYear: 1975) == ["013"])
+        #expect(matcher.rivalNumbers(player: "Smith", brand: "TOPPS FOOTBALL", number: "003",
+                                     excludingYear: 1975).isEmpty)
+        let back = SideOCRResult(lines: [ReadLine("003", x: 0.06, y: 0.04, width: 0.08, height: 0.04)])
+        var card = DeviceCardReading(confidence: .sure, year: "1975", brand: "TOPPS FOOTBALL", cardNumber: "003",
+                                     player: "JOHN SMITH", readBy: "Mac")
+        card.evidence = FaceEvidence(front: "JOHN SMITH", back: "JOHN SMITH", number: "003", sure: true)
+        func check(_ input: DeviceCardReading, guide: GuideMatcher) -> String? {
+            var confirmation: String?
+            let result = OnDeviceCardReader.checkRivalNumber(input, back: back, matcher: guide, confirm: {
+                confirmation = $0
+            }, native: { _ in [] }) { _ in ["003"] }
+            #expect(result == input)
+            return confirmation
+        }
+        #expect(check(card, guide: matcher) == "003")
+        let oneYear = GuideMatcher(guide: OfflineGuide(version: "one", sets: [sets[0]]))
+        #expect(check(card, guide: oneYear) == nil)
+        #if os(macOS)
+        let payload = try #require(APIClient.localPairReading(card, identicalFaces: false).payload)
+        #expect(Set(payload.keys) == ["reading", "front_rotation", "back_rotation", "suggestions"])
+        #expect(!(try String(decoding: JSONSerialization.data(withJSONObject: payload), as: UTF8.self))
+            .contains("verified_number"))
+        #endif
+        card.evidence?.back = ""
+        #expect(check(card, guide: matcher) == nil)
+        card.evidence?.back = "ANOTHER PLAYER"
+        #expect(check(card, guide: matcher) == nil)
+    }
+
     @Test("An exact name and number on the back cannot overrule the other player on the front")
     func disagreeingNamesRequireReview() {
         let matcher = GuideMatcher(guide: Self.makeGuide())

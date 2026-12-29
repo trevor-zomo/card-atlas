@@ -300,6 +300,27 @@ public enum OnDeviceCardReader {
         ownedSets: Set<String>,
         deviceName: String
     ) async -> DeviceCardReading {
+        await read(frontData: frontData, backData: backData, matcher: matcher, visionEngine: visionEngine,
+                   cards: cards, ownedSets: ownedSets, deviceName: deviceName, confirm: nil)
+    }
+
+    #if os(macOS)
+    /// Extra corroboration belongs to the local pipe only. Keep the app's
+    /// reader signature, device evidence and HTTP representation unchanged.
+    @VisionActor
+    public static func readLocalPair(frontData: Data, backData: Data, matcher: GuideMatcher) async
+        -> (reading: DeviceCardReading, verifiedNumber: String?) {
+        var number: String?
+        let reading = await read(frontData: frontData, backData: backData, matcher: matcher, visionEngine: nil,
+                                 cards: [], ownedSets: [], deviceName: "Mac", confirm: { number = $0 })
+        return (reading, number)
+    }
+    #endif
+
+    @VisionActor
+    private static func read(frontData: Data?, backData: Data?, matcher: GuideMatcher?,
+                             visionEngine: OnDeviceVisionEngine?, cards: [Card], ownedSets: Set<String>,
+                             deviceName: String, confirm: ((String) -> Void)?) async -> DeviceCardReading {
         let frontOut: (result: SideOCRResult, uprightImage: CGImage?) = frontData.map {
             detectUprightAndReadText(from: $0)
         } ?? (SideOCRResult(), nil)
@@ -315,7 +336,9 @@ public enum OnDeviceCardReader {
 
         func verified(_ result: DeviceCardReading, back: SideOCRResult) -> DeviceCardReading {
             guard let matcher, let image = backOut.uprightImage else { return result }
-            return checkRivalNumber(result, back: back, matcher: matcher) {
+            return checkRivalNumber(result, back: back, matcher: matcher, confirm: confirm, native: {
+                readDetail(image, region: $0, scale: 1, gray: false)
+            }) {
                 readDetail(image, region: $0, scale: 2, gray: true)
             }
         }
@@ -372,19 +395,29 @@ public enum OnDeviceCardReader {
     /// would still match this player and product. Never replace it with a
     /// guess. Only two distinct crops agreeing on a rival veto the result.
     static func checkRivalNumber(_ reading: DeviceCardReading, back: SideOCRResult, matcher: GuideMatcher,
+                                 confirm: ((String) -> Void)? = nil, native: ((CGRect) -> [String])? = nil,
                                  read: (CGRect) -> [String]) -> DeviceCardReading {
         guard reading.confidence == .sure, reading.isIdentifiable, !reading.disputesPair,
               let proof = reading.evidence, proof.sure, !proof.twin, proof.warning.isEmpty,
               proof.number == reading.cardNumber, !proof.front.isEmpty else { return reading }
         let rivals = matcher.rivalNumbers(player: reading.player, brand: reading.brand, number: proof.number)
         guard !rivals.isEmpty, let row = backHeader(back.lines).first(where: {
-            GuideMatcher.loneNumber($0.text) == proof.number
+            GuideMatcher.loneNumber($0.text) == proof.number || $0.text == proof.number
         }) else { return reading }
         let box = CGRect(x: row.x, y: row.y, width: row.width, height: row.height)
         let corner = CGRect(x: box.midX < 0.5 ? 0 : 0.78, y: 0, width: 0.22, height: 0.24)
         let label = box.insetBy(dx: -0.06, dy: -0.05)
         guard !box.isEmpty, corner.contains(box), label != corner else { return reading }
-        let first = read(label).compactMap(GuideMatcher.loneNumber)
+        let labelLines = read(label)
+        let first = labelLines.compactMap(GuideMatcher.loneNumber)
+        if let confirm, let native, let year = Int(reading.year), !proof.back.isEmpty,
+           !matcher.rivalNumbers(player: reading.player, brand: reading.brand, number: proof.number,
+                                 excludingYear: year).isEmpty,
+           !first.contains(where: rivals.contains),
+           let number = corroboratedNumber(proof.number, label: labelLines, corner: read(corner),
+                                           right: corner.minX > 0, native: native) {
+            confirm(number)
+        }
         guard first.count == 1, let number = first.first, rivals.contains(number),
               read(corner).compactMap(GuideMatcher.loneNumber) == first else { return reading }
         var review = reading
@@ -396,6 +429,30 @@ public enum OnDeviceCardReader {
         review.evidence?.sure = false
         review.evidence?.warning = review.identifyNote
         return review
+    }
+
+    /// Require a single literal number in each crop. A punctuation-only
+    /// difference or a silent crop may trigger one independent native-scale
+    /// pair. Never resolve competing digits by taking a majority vote.
+    static func corroboratedNumber(_ expected: String, label: [String], corner: [String], right: Bool,
+                                   native: (CGRect) -> [String]) -> String? {
+        guard (1...3).contains(expected.count), expected.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        func number(_ lines: [String]) -> String? {
+            let candidates = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
+                GuideMatcher.loneNumber($0) != nil || (!$0.isEmpty && $0.allSatisfy(\.isNumber))
+            }
+            guard !candidates.isEmpty else { return "" }
+            guard candidates.count == 1, let value = candidates.first else { return nil }
+            if value == expected { return value }
+            return value.trimmingCharacters(in: .punctuationCharacters) == expected ? "" : nil
+        }
+        guard let first = number(label), let second = number(corner) else { return nil }
+        if !first.isEmpty && first == second { return first }
+        let header = CGRect(x: 0, y: 0, width: 1, height: 0.25)
+        // Stay above the career table. Its year column can sit directly below the card number.
+        let edge = CGRect(x: right ? 0.75 : 0, y: 0, width: 0.25, height: 0.5)
+        guard let top = number(native(header)), !top.isEmpty, number(native(edge)) == top else { return nil }
+        return top
     }
 
     /// Re-read a small label from the original upright scan. The temporary

@@ -1036,12 +1036,13 @@ public struct GuideMatcher: Sendable {
 
     /// A one-digit difference can pick a real card of the same player
     /// from a different year. Use such rivals to request a second look only.
-    func rivalNumbers(player: String, brand: String, number: String) -> Set<String> {
+    func rivalNumbers(player: String, brand: String, number: String, excludingYear: Int? = nil) -> Set<String> {
         let name = Self.words(player), product = GuideSet.makerKey(brand)
         guard !product.isEmpty, Self.isPersonName(name), (1...3).contains(number.count),
               number.allSatisfy({ $0.isASCII && $0.isNumber }) else { return [] }
         return Set((byName[name.joined()] ?? []).compactMap { hit in
             let entry = entries[hit], rival = entry.numberKey
+            if let excludingYear, entry.year == nil || entry.year == excludingYear { return nil }
             guard entry.isPerson, rival.count == number.count, rival.allSatisfy({ $0.isASCII && $0.isNumber }),
                   zip(number, rival).filter({ $0 != $1 }).count == 1 else { return nil }
             let set = guide.sets[entry.set]

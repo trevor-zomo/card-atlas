@@ -123,9 +123,17 @@ class Reader:
         decision = reply.get("decision")
         if decision in ("unreadable", "error") and reply.keys() == {"id", "decision"}:
             return decision, None
+        checked = "verified_number" in reply
+        number = reply.pop("verified_number", None)
         if (decision not in ("review", "identify", "dispute") or reply.keys() != {"id", "decision", "payload"}
-                or not isinstance(reply["payload"], dict)):
+                or not isinstance(reply["payload"], dict) or "verified_number" in reply["payload"]):
             raise ApiError(BAD_REPLY)
+        if checked:
+            if (decision != "identify" or not isinstance(number, str) or not number.isascii()
+                    or not number.isdigit() or len(number) > 3):
+                raise ApiError(BAD_REPLY)
+            # This evidence belongs to the local process only. It never comes from a device payload.
+            return decision, reply["payload"] | {"verified_number": number}
         return decision, reply["payload"]
 
 

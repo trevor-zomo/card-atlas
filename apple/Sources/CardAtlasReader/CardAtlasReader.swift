@@ -107,11 +107,11 @@ private struct Pair {
     func response(using matcher: GuideMatcher) async throws -> Data {
         var output: [String: Any] = ["id": id, "decision": "error"]
         if let front, let back {
-            let reading = await OnDeviceCardReader.readCard(
-                frontData: front, backData: back, matcher: matcher, visionEngine: nil,
-                cards: [], ownedSets: [], deviceName: "Mac"
-            )
-            let result = try APIClient.localPairReading(reading, identicalFaces: front == back)
+            let pair = await OnDeviceCardReader.readLocalPair(frontData: front, backData: back, matcher: matcher)
+            let result = try APIClient.localPairReading(pair.reading, identicalFaces: front == back)
+            if result.decision == "identify", let number = pair.verifiedNumber {
+                output["verified_number"] = number
+            }
             output["decision"] = result.decision
             output["payload"] = result.payload
         }

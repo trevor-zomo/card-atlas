@@ -11,6 +11,7 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    checklist_search,
     dashboard,
     duplicates,
     evidence_checks,
@@ -169,8 +170,20 @@ def _supported(reading: dict, checklist) -> bool:
     return True
 
 
+def _other_year(reading: dict, guide: checklist_search.Index) -> bool:
+    """A one-digit mistake may still match the exact name and product in a different year."""
+    year, maker, number, name = checklist_search.checklist_key(reading)
+    if not (number.isascii() and number.isdigit() and len(number) <= 3):
+        return False
+    for other, product, rival, _ in guide.by_name.get(name, ()):
+        if (maker == product and year != other and rival.isascii() and rival.isdigit()
+                and len(rival) == len(number) and sum(a != b for a, b in zip(number, rival, strict=True)) == 1):
+            return True
+    return False
+
+
 def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict,
-           images: tuple[bytes, bytes], revision: str) -> tuple[str, bool]:
+           images: tuple[bytes, bytes], revision: str, guide: checklist_search.Index) -> tuple[str, bool]:
     """Use the same locked activity and media transactions as a read from an Apple client."""
     stamp = activity.version(row)
 
@@ -184,6 +197,8 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         identity_review.decide(app, {"card_id": cid, "version": version, "action": "stage",
                                      "reading": reading, "suggestions": []}, observed=observed, repeated=True)
         return "review", False
+    verified = payload.get("verified_number")
+    payload = {k: v for k, v in payload.items() if k != "verified_number"}
     if (payload.keys() != {"reading", "front_rotation", "back_rotation", "suggestions"}
             or any(payload.get(s + "_rotation") not in (0, 90, 180, 270) for s in ("front", "back"))):
         raise ApiError(reader_pipe.BAD_REPLY)
@@ -197,6 +212,12 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
             warning = match_evidence.PAIR_DISPUTED
         elif decision == "identify" and _wrong_sport(reading):
             warning = match_evidence.SPORT_CONFLICT
+        elif decision == "identify" and verified is not None and verified != reading["evidence"]["number"]:
+            warning = match_evidence.WRONG_NUMBER
+        elif (decision == "identify" and not verified and reading["evidence"]["sure"]
+              and not reading["evidence"]["warning"] and _other_year(reading, guide)):
+            warning = (prices.NOTE_PRODUCT + " Another year lists this player one digit away. "
+                       "Check the printed number and year.")
     if warning:
         reading = reading | {"evidence": reading["evidence"] | {"warning": warning, "sure": False}}
     payload = payload | {"reading": reading}
@@ -243,8 +264,11 @@ def start(app, body: dict, key: str | None) -> dict:
             if job.stop.is_set():
                 raise reader_pipe.Stopped
             guide, revision = app.guide()
+            if job.stop.is_set():
+                raise reader_pipe.Stopped
+            index = checklist_search.index(guide)
             with reader_pipe.session(executable, job, guide) as reader:
-                for index, (cid, version) in enumerate(selected.items(), 1):
+                for position, (cid, version) in enumerate(selected.items(), 1):
                     if job.stop.is_set():
                         break
                     item = {cid: version}
@@ -257,7 +281,7 @@ def start(app, body: dict, key: str | None) -> dict:
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
                         counts["skipped"] += 1
                         job.say(f"{cid} · Check both saved images and refresh the selection.")
-                        job.at(STEP_READ, index, total)
+                        job.at(STEP_READ, position, total)
                         continue
                     # The library lock is free throughout recognition. Never submit the same pair again on error.
                     decision, payload = ("repeat", {}) if repeat else reader.read(*images)
@@ -277,14 +301,14 @@ def start(app, body: dict, key: str | None) -> dict:
                                 if job.stop.is_set():
                                     break
                                 result, priced = _store(app, key, cid, version, current, decision, payload,
-                                                        images, revision)
+                                                        images, revision, index)
                                 job.card_ids.append(cid)
                                 counts[result] += 1
                                 counts["priced"] += int(priced)
                             except (ApiError, OSError, sets.SetError, pricedb.PriceDbError, prices.PriceError) as error:
                                 counts["skipped"] += 1
                                 job.say(f"{cid} · Check this card in Identification. {error}")
-                    job.at(STEP_READ, index, total)
+                    job.at(STEP_READ, position, total)
         except (ApiError, reader_pipe.Stopped):
             if not job.stop.is_set():
                 raise

@@ -536,3 +536,55 @@ def test_dispute_hides_an_unknown_source_without_deleting_the_saved_amount(enabl
     current = next(r for r in enabled.state()["cards"] if r["card_id"] == "A")
     assert current["price_unconfirmed"] and not current["price_ungraded"] and not current["price_psa9"]
     assert not current["submission_eligible"]
+
+
+@pytest.mark.parametrize("competitor", ["year", "publisher", "title", "alias", "price-only", "two-digits",
+                                         "shorter", "same-number", "number", "wrong", "confirmed", "review"])
+def test_number_with_a_nearby_year_needs_the_independent_read(enabled, competitor):
+    other = {"two-digits": "331", "shorter": "32", "same-number": "320"}.get(competitor, "321")
+    maker = "Topps Football" if competitor == "publisher" else "Topps"
+    name = "Pete Smith" if competitor == "title" else "Pete Rose"
+    lines = [f"{name} #{other}|7.50"]
+    if competitor == "alias":
+        lines.insert(0, f"Peter Rose #{other}|3.99")
+    if competitor == "price-only":
+        with (enabled.library / prices.GUIDE_FILE).open("a", newline="") as out:
+            csv.DictWriter(out, fieldnames=prices.GUIDE_COLUMNS).writerow(
+                dict(year="1974", brand="Topps", player=name, card_number=other, price_ungraded="7.50"))
+    else:
+        sets.add_set(enabled.library, "1974", maker, lines, "fixture")
+    reply = dict(decision="review" if competitor == "review" else "identify", payload=PAIR)
+    if competitor in ("confirmed", "same-number"):
+        reply["verified_number"] = "320"
+    if competitor in ("wrong", "number"):
+        reply["verified_number"] = "321" if competitor == "wrong" else "32"
+    helper(enabled, HEADER + f"print(json.dumps(dict({reply!r}, id=item['id'])),flush=True)\n")
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and not job.problem, job.as_dict()
+    card = rows(enabled)[0]
+    if competitor in ("confirmed", "publisher", "two-digits", "shorter", "title"):
+        assert card["card_code"] and card["price_ungraded"] == "2.50"
+        return
+    assert not card.get("card_code") and not card.get("price_ungraded")
+    detail = identity_review.detail(enabled, "A")
+    if competitor != "review":
+        assert detail["status"] == "review" and detail["warning"] and not detail["quick"], detail
+    if competitor in ("wrong", "number"):
+        assert detail["check_pair"] and detail["warning"] == match_evidence.WRONG_NUMBER
+
+
+@pytest.mark.parametrize("mode", ["review", "dispute", "embedded", "empty", "numeric", "non-ascii", "oversize",
+                                  "blank", "null", "boolean"])
+def test_extra_number_is_strictly_a_local_decimal_confirmation(enabled, mode):
+    reply = dict(decision=mode if mode in ("review", "dispute") else "identify", payload=PAIR)
+    if mode == "embedded":
+        reply["payload"] = PAIR | {"verified_number": "320"}
+    else:
+        reply["verified_number"] = {"empty": "", "blank": " 3", "non-ascii": "３２０", "oversize": "0320",
+                                    "numeric": 320, "null": None, "boolean": True}.get(mode, "320")
+    helper(enabled, HEADER + f"print(json.dumps(dict({reply!r}, id=item['id'])),flush=True)\n")
+    before = snapshot(enabled)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "failed" and job.done == 0 and snapshot(enabled) == before
