@@ -167,3 +167,42 @@ def test_adapter_outlier_keeps_only_the_verified_lower_prices(tmp_path):
     copy = row | {"price_psa10": "900.00"}
     copy["price_binding"] = prices._binding(copy)
     assert prices.price_issues(tmp_path, [copy]) == {"test": prices.STALE_QUOTE}
+
+
+@pytest.mark.parametrize("credit", [True, False])
+def test_legacy_raw_quote_never_inherits_the_rest_of_the_ladder(tmp_path, credit):
+    with ready(tmp_path) as api:
+        columns, rows = app.read_catalogue(tmp_path)
+        row, = rows
+        product = "price guide: ALEX SMITH #250"
+        assert row["price_product"].startswith(product + " (base, ")
+        row.update(price_product=row["price_product"] if credit else product, price_psa8="", price_binding="")
+        app.write_catalogue(tmp_path, columns, rows)
+        assert not prices.price_issues(tmp_path, rows)
+        view, = api.state()["cards"]
+        assert view["price_ungraded"] == "10.00" and not view["price_psa8"]
+        assert not view["grading_gain"] and not view["worth_grading"]
+        assert catalogue(tmp_path) == rows
+        for change in ({"price_ungraded": "9.99"}, {"price_product": product + " (other)"},
+                       {"price_note": "different"}, {"price_dearest": "10.00"},
+                       {"price_psa9": "50"}, {"price_psa9": "bad"}, {"price_binding": "review"}):
+            other = row | change
+            issues = prices.price_issues(tmp_path, [other])
+            assert prices.unconfirmed_price(prices.checked_quote(other, issues))
+        edit_guide(tmp_path, price_ungraded="9.99")
+        assert prices.price_issues(tmp_path, rows) == {"test": prices.STALE_QUOTE}
+        edit_guide(tmp_path, withdraw=True)
+        assert prices.price_issues(tmp_path, rows) == {"test": prices.STALE_QUOTE}
+
+
+def test_a_second_printing_requires_a_new_price_even_when_raw_matches(tmp_path):
+    with ready(tmp_path):
+        row, = catalogue(tmp_path)
+        row.update(price_product="price guide: ALEX SMITH #250", price_psa8="", price_binding="")
+        guide = tmp_path / pricedb.GUIDE_FILE
+        with guide.open() as stream:
+            entry, = csv.DictReader(stream)
+        with guide.open("a", newline="") as stream:
+            csv.DictWriter(stream, pricedb.GUIDE_COLUMNS).writerow(
+                entry | {"player": "ALEX SMITH (RED)", "price_ungraded": "22"})
+        assert prices.price_issues(tmp_path, [row])

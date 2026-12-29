@@ -916,22 +916,36 @@ def _same_quote(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
                 return False
     elif row.get("price_binding"):
         return fresh["price_binding"] == row["price_binding"]
+    elif (fresh["price_ungraded"] and _amount(row.get("price_ungraded") or "") == fresh["price_ungraded"]
+          and not (note or row.get("price_note") or row.get("price_dearest") or fresh["price_dearest"])
+          and not any(row.get(k) for k in GRADED_FIELDS.values())):
+        # Early readers saved only the raw price, sometimes without the source.
+        # Confirm it in isolation. Never supply a missing graded price or accept
+        # a different credited source, variation or missing outlier notice.
+        return (_exact_printing(row, fresh, guide)
+                and row["price_product"] in (fresh["price_product"],
+                                             f"price guide: {row['player']} #{row['card_number']}"))
     elif row["price_product"] != fresh["price_product"]:
         return False
     return ((row.get("price_note") or "") == note
             and all(_amount(row.get(k) or "") == fresh[k] for k in (*PRICE_FIELDS, "price_dearest")))
 
 
-def _can_restore_quote(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
-    """Only Undo may replace a bound quote, and only for the sole exact printed title and number."""
+def _exact_printing(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
+    """The current listing must be the sole exact printed title and number."""
     lines = guide.cards.get(_key(row), [])
-    if (not row.get("price_binding") or fresh["price_binding"] in ("", "review") or len(lines) != 1
+    if (fresh["price_binding"] in ("", "review") or len(lines) != 1
             or any(lines[0][k] != row[k] for k in identify.CODE_FIELDS)):
         return False
     title = f"price guide: {row['player']} #{row['card_number']}"
     return all(product == title or (product.startswith(title) and re.fullmatch(
         r" \([^()#\r\n]+(?:\([^()#\r\n]+\)[^()#\r\n]*)?\)", product[len(title):]))
         for product in (row["price_product"], fresh["price_product"]))
+
+
+def _can_restore_quote(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
+    """Only Undo may replace a bound quote."""
+    return bool(row.get("price_binding")) and _exact_printing(row, fresh, guide)
 
 
 @lru_cache(maxsize=4)
