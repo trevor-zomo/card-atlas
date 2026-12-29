@@ -19,12 +19,18 @@ def quote(card, field):
     return cents(amount) if amount > 0 else None
 
 
+def _incomplete(review):
+    return review["front_corners"] != 4 or review["back_corners"] != 4 or review["dpi"] is None
+
+
 def _outlook(card, fee, raw):
-    if raw is None or protection.held(card):
+    review = card["grade_review"]
+    if raw is None or protection.held(card) or review["action"] == "verify":
         return None
     if own := prices.own_grade(card):
         price = quote(card, prices.GRADED_FIELDS[own]) if own in prices.GRADED_FIELDS else None
-    elif card["ai_ev"] and card["ai_ev"]["p_covered"] >= 0.9995 and card["grade_review"]["prediction"]:
+    elif (not _incomplete(review) and review["level"] in ("high", "moderate") and review["prediction"]
+          and card["ai_ev"] and card["ai_ev"]["p_covered"] >= 0.9995):
         price = cents(card["ai_ev"]["expected_value"])
     else:
         return None
@@ -39,6 +45,8 @@ def _group(card, issue, check, gain, target, copies):
         return "recorded", "Already at PSA." if status == "submitted" else "PSA grade recorded. See returns."
     if protection.held(card):
         return "hold", protection.PAUSED
+    if review["action"] == "verify":
+        return "hold", review["advice"]
     if issue and issue["kind"] in ("rescan", "missing", "quality"):
         return "rescan", issue["reason"]
     if issue or not card.get("card_code") or not all(card.get(k) for k in ("year", "brand", "card_number", "player")):
@@ -47,9 +55,9 @@ def _group(card, issue, check, gain, target, copies):
         return "raw", "You marked this copy to keep raw."
     if review["action"] == "rescan" or not card.get("back_file"):
         return "rescan", review["advice"]
-    if review["action"] == "measure":
+    if review["action"] == "measure" or _incomplete(review):
         return "inspect", review["advice"]
-    if card["needs_look"] or review["conflict"] or review["ceiling"] is None:
+    if card["needs_look"] or review["conflict"] or review["ceiling"] is None or review["level"] == "low":
         return "inspect", review["warnings"][0] if review["warnings"] else review["limiter"]
     if (own := prices.own_grade(card)) and own > review["ceiling"]:
         return "inspect", f"Your grade of {own} is above the measured limit of {review['ceiling']}."

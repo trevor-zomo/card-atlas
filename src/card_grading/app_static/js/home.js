@@ -14,7 +14,9 @@ function renderHome(kept = state.cards?.filter(card => !isRescan(card))) {
       homeLink("folder", "Import a folder", "Use scans saved on the library computer.", () => startIntake("folder")),
       homeLink("search", "Checklists & prices", "Browse the local guide by sport, year or player.", openGuide));
     if (state.home?.cleanup?.active) actions.append(homeLink("check", "Finish cleanup", "", openCleanup));
-    if (state.home?.loads?.length) actions.append(homeLink("history", "Import history", "", () => openInbox("history")));
+    if (state.home?.inbox && (state.home.loads?.length || state.failed_scans?.length || interruptedImport()))
+      actions.append(homeLink("history", "Import history", state.failed_scans?.length ? "Open saved scans" : "",
+        () => openInbox("history")));
     if (state.activity?.cursor) actions.append(homeLink("undo", "Recover deleted cards", "", () => openActivity("", "", true)));
     host.replaceChildren(...(state.home ? [homeSource()] : []), firstBox(), actions);
     return;

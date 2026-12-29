@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--cleanup] [--desk] [--review] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -539,6 +539,61 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
     await click("Revisit skipped");
     result.revisited = run("state.home.cleanup.current.card_id");
     page.fetch = ordinary;
+  }
+  if (flags.includes("--loads") && !errors.length) {
+    const run = script => vm.runInContext(script, page);
+    const result = report.loads = {};
+    const dialog = getElementById("inbox-dialog"), body = getElementById("inbox-body");
+    dialog.showModal = () => { dialog.open = true; };
+    dialog.close = () => { dialog.open = false; };
+    const all = node => typeof node === "object" ? [node,...node.children.flatMap(all)] : [];
+    const click = id => all(body).find(b => b.id === id || b.dataset.metric === id).onclick();
+    const cardIds = () => all(body).filter(b => b.className === "load-card-title").map(b => b.id.slice(10));
+    const counts = () => Object.fromEntries(all(body).filter(b => b.dataset.metric)
+      .map(b => [b.dataset.metric,words(b.children[0])]));
+    const summary = () => run('openInbox("receipt","twenty")');
+    run(`openDetail = (card, ids, face) => { window.opened = [card, ids, face]; };
+      selectReviewPanel = () => {};
+      inspectArea = mode => window.opened.push(mode);
+      openRepairs = id => { window.repaired = id; };`);
+    summary();
+    result.counts = counts();
+    click("back-missing");
+    result.back = cardIds();
+    result.coverage = words(body);
+    click("load-back-card-2");
+    result.inspection = page.opened;
+    run("resumeCenter()");
+    await settled();
+    result.returnTo = run("[reviewFlow.page,reviewFlow.scope,reviewFlow.filter]");
+    summary();
+    click("back-unknown");
+    click("load-back-card-3");
+    result.repair = page.repaired;
+    summary();
+    click("artifacts");
+    result.artifacts = cardIds();
+    click("load-flag-front-card-1");
+    result.finding = page.opened;
+    summary();
+    click("protected");
+    result.protected = words(body);
+    click("load-front-card-4");
+    result.protectedPhoto = page.opened;
+    run('state.home.loads.find(l => l.id === "twenty").artifact_reviews = {}');
+    summary();
+    result.unknown = counts().artifacts;
+    run('state.home.loads.find(l => l.id === "twenty").artifact_reviews = {"card-1":{front:false}}');
+    summary();
+    result.clear = counts().artifacts;
+    run('openInbox("history")');
+    result.history = words(body);
+    all(body).find(b => b.children[0] === "Open saved scans").onclick();
+    result.recovery = shown();
+    run('state.failed_scans = []; state.jobs.scan = {kind:"scan",state:"done",step:"stopped",message:"Review stopped"}; openInbox("history")');
+    result.stopped = words(body);
+    run('state.jobs.scan = {kind:"calibration",state:"failed",message:"Calibration failed"}; openInbox("history")');
+    result.calibration = words(body);
   }
   if (flags.includes("--collection") && !errors.length) {
     const run = script => vm.runInContext(script, page);

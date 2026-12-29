@@ -403,6 +403,25 @@ def ruled_out_above(row: dict) -> int:
     return min([grade for grade in (centring_grade(row), condition_grade(row)) if grade is not None], default=10)
 
 
+def _grading_hold(row: dict) -> str:
+    """Preserve raw and individual quotes while pausing automatic gains from unreliable images."""
+    from card_grading import confidence
+
+    if miscut.held(row):
+        return miscut.PRICE_NOTE
+    if protection.held(row):
+        return protection.PAUSED
+    if issue := confidence.capture_issue(row):
+        return issue.advice
+    # Guide-only rows acquire blank measurement columns on export. A scan record
+    # has image fields (even when a file went missing) or actual saved evidence.
+    if not own_grade(row) and ai_grade(row) and (
+            "front_file" in row or "back_file" in row or row.get("ai_probs")
+            or any(row.get(k) not in (None, "") for k in ("corners_seen", "back_corners_seen"))):
+        return confidence.projection_issue(row)
+    return ""
+
+
 def judged_grade(row: dict) -> tuple[int, float] | None:
     """The grade that grading a card is judged by, and the card's price in that grade.
 
@@ -410,7 +429,7 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     set yet, falls back to the scan ceiling (PSA 9 at most, or 8 before 1980, capped by what was
     measured on its scans). Returns ``None`` when the guide has no price at or below that grade.
     """
-    if miscut.held(row) or protection.held(row):
+    if _grading_hold(row):
         return None
     explicit = own_grade(row) or ai_grade(row)
     reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
@@ -427,7 +446,7 @@ def long_shot(row: dict) -> tuple[int, float] | None:
     when priced. Without one, it is the lowest priced grade above ``max_judged_grade`` that the
     scan ceiling still allows. ``None`` when there is none.
     """
-    if miscut.held(row) or protection.held(row):
+    if _grading_hold(row):
         return None
     explicit = own_grade(row) or ai_grade(row)
     if explicit is not None:
@@ -467,10 +486,8 @@ class GradingOutlook:
     def note(self) -> str:
         """Explain a missing estimate when a card has prices."""
         row = self.row
-        if miscut.held(row):
-            return miscut.PRICE_NOTE
-        if protection.held(row):
-            return protection.PAUSED
+        if hold := _grading_hold(row):
+            return hold
         if self.judged is not None or not any(_price(row, column) > 0 for column in PRICE_FIELDS):
             return ""
         if best_grade(row) is None:
@@ -498,10 +515,14 @@ class GradingOutlook:
             reasons.append(f"sells for about ${worth:,.0f} as it is")
         gain = self.gain
         if self.judged and gain is not None and gain >= min_gain:
-            graded = primary_grade(row) is not None
-            reasons.append(("could be " if not graded else "")
+            caveat = ""
+            if primary_grade(row) is None:
+                caveat = ", but its scan says nothing of its condition"
+            elif row.get("front_file") and not (own_grade(row) or ai_grade(row)):
+                caveat = ". The scan sets only a ceiling. Check the card in hand first."
+            reasons.append(("could be " if caveat else "")
                            + f"worth grading: about ${gain:,.0f} after the fee as a PSA {self.judged[0]}"
-                           + (", but its scan says nothing of its condition" if not graded else ""))
+                           + caveat)
         dearest = _price(row, "price_dearest")
         if dearest >= keep_value > 0 and dearest > worth:
             reasons.append(f"a variation of this card sells for ${dearest:,.0f}: see which one it is")

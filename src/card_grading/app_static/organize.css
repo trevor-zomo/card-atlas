@@ -14,7 +14,7 @@
 .optional-note, .home-processing .center-note {
   color:var(--muted); font-size:15px; line-height:1.45; margin:5px 0 14px;
 }
-.last-import .recent-photos, #inbox-dialog .recent-photos { margin:2px 0 12px; }
+.last-import .recent-photos { margin:2px 0 12px; }
 .last-import .recent-photos { gap:clamp(6px, 1vw, 14px); max-width:none; }
 .last-import .recent-photos button { box-shadow:0 2px 7px rgba(0,0,0,.15); }
 .last-import .recent-photos button:hover { box-shadow:0 0 0 3px var(--accent-ring); }
@@ -25,7 +25,7 @@
 }
 .organize-link > span { flex:1; display:grid; gap:3px; min-width:0; overflow-wrap:anywhere; }
 .organize-link strong { font-weight:620; }
-.organize-link small, .flow-bar span, .receipt-facts small {
+.organize-link small, .flow-bar span {
   color:var(--muted); font-size:14px; line-height:1.32; font-weight:450;
 }
 .organize-link > svg:last-child { color:var(--muted); width:16px; }
@@ -42,14 +42,34 @@
 .copy-pair b { font-size:15px; line-height:1.3; }
 .copy-pair > div { min-width:0; }
 .copy-pair .repair-face, .find-pair .repair-face { height:clamp(175px,32dvh,380px); }
-.receipt-facts { display:grid; gap:8px; grid-template-columns:repeat(4,minmax(0,1fr)); }
-.receipt-facts div { padding:14px; display:grid; gap:4px; border-radius:12px; background:var(--panel-2); }
-.receipt-facts strong { font-size:21px; letter-spacing:-.02em; }
-.receipt-progress, .location-form, .location-form label { display:grid; gap:10px; }
-.receipt-progress { padding:16px 0 5px; border-top:1px solid var(--line); }
-.stage-count { display:grid; align-items:center; grid-template-columns:6em minmax(0,1fr) auto; gap:12px; font-size:14px; }
-.stage-count span, .walk-progress strong { font-variant-numeric:tabular-nums; }
-.stage-count progress, .walk-progress progress { width:100%; height:8px; accent-color:var(--accent); }
+.load-recovery { padding:14px; background:var(--panel-2); border-radius:12px; }
+.load-recovery .center-note { margin:6px 0; }
+.load-metrics { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+.load-metrics button, .load-corners button {
+  min-height:44px; padding:8px 10px; background:var(--panel-2); font-variant-numeric:tabular-nums;
+}
+.load-metrics button { flex-direction:column; align-items:start; gap:4px; text-align:left; font-weight:500; }
+.load-metrics strong { font-size:21px; line-height:1.2; white-space:nowrap; flex:none; }
+.load-metrics button:disabled, .load-corners button:disabled { opacity:1; color:var(--muted); background:transparent; }
+.load-metrics button:enabled strong, .load-corners button:enabled { color:var(--accent); }
+.load-corners { width:100%; table-layout:fixed; border-spacing:5px; font-size:14px; }
+.load-corners th { font-weight:550; text-align:center; padding:0 0 3px; }
+.load-corners th:first-child { text-align:left; }
+.load-corners td { padding:0; }
+.load-corners button { width:100%; font-size:17px; }
+.load-card { display:flex; gap:8px 12px; padding:10px 0; align-items:center; }
+.load-card + .load-card { border-top:1px solid var(--line); }
+.load-card-title { flex:1; min-width:0; background:transparent; text-align:left; gap:10px; padding:4px; }
+.load-card-title > span:first-child { color:var(--muted); min-width:2ch; font-variant-numeric:tabular-nums; }
+.load-card-title img { width:36px; height:50px; object-fit:contain; border-radius:3px; }
+.load-card-title strong { font-size:16px; }
+.load-card-title small { font-size:14px; color:var(--muted); font-weight:450; }
+.load-faces { display:flex; flex-wrap:wrap; gap:6px; flex-basis:49%; }
+.load-faces button { flex:1 1 45%; }
+#inbox-dialog .load-faces button { min-height:44px; padding-inline:7px; }
+.location-form, .location-form label { display:grid; gap:10px; }
+.walk-progress strong { font-variant-numeric:tabular-nums; }
+.walk-progress progress { width:100%; height:8px; accent-color:var(--accent); }
 .walk-progress { display:grid; grid-template-columns:auto 1fr; }
 /* Physical storage */
 .storage-container { background:var(--panel-2); padding:6px 14px 14px; border-radius:14px; }
@@ -81,9 +101,12 @@
 @media (max-width:560px) {
   .guide-home h2 { font-size:25px; }
   .last-import .recent-photos { grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
-  .receipt-facts { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .receipt-facts div { padding:10px 12px; }
-  .receipt-facts strong { font-size:19px; }
+  .load-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; }
+  .load-metrics button { flex-direction:row; gap:8px; align-items:center; justify-content:start; }
+  .load-metrics strong { font-size:18px; }
+  .load-corners { border-spacing:3px; }
+  .load-card { display:block; }
+  .load-card-title { width:100%; margin-bottom:6px; }
   .storage-fields { grid-template-columns:minmax(0,1fr); }
   .pull-filters { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .pull-filters > :first-child { grid-column:1 / -1; }
