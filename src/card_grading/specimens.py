@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 from http import HTTPStatus
 from pathlib import Path
+from typing import NamedTuple
 
 from card_grading import (
     activity,
@@ -18,13 +19,18 @@ from card_grading import (
     evidence_checks,
     grading_plan,
     miscut,
+    pricedb,
     prices,
     protection,
+    scanner_evidence,
 )
 from card_grading.app_settings import DEFAULT_SETTINGS, ApiError, _safe_card_id, read_catalogue
 
 STALE = "This grading record changed. Reopen Card history before saving."
 AT_PSA = "This copy is already at PSA."
+RETURN_CONFLICT = ("The current scans or identification do not confirm this PSA return. "
+                   "Check the physical copy against the original submission in Card history.")
+LINK_CONFLICT = "Linked scans have separate PSA returns. Check the copy links and each card’s history."
 SOURCES = ("PSA holder", "PSA grade report")
 IDENTITY = ("year", "brand", "card_number", "player")
 SNAPSHOT = (*IDENTITY, "card_code", "dpi", "card_id", "scanned_at", "ai_grade", "ai_expected", "ai_probs",
@@ -84,38 +90,25 @@ def original_cards(rows):
     return result
 
 
-def submitted_ids(library):
+def submitted_ids(library, *, pending=False):
     return {sid for sid, in catalogue.review_data(
-        library, "SELECT DISTINCT specimen_id FROM grading_submissions WHERE voided_at IS NULL")}
+        library, "SELECT DISTINCT specimen_id FROM grading_submissions WHERE voided_at IS NULL"
+                 + (" AND result IS NULL" if pending else ""))}
 
 
-def _sent(library, links):
-    """The copies that were sent to PSA: the day of the last time, and the grade that one came back with, if any.
-
-    A scan that was sent in before it was linked to an earlier one shows the same piece of cardboard.
-    """
-    copy = {link["own_specimen_id"]: link["specimen_id"] for link in links.values()}
-    return {copy.get(sid, sid): (day, json.loads(result) if result else None) for sid, day, result in
-            catalogue.review_data(library, "SELECT specimen_id,submitted,result FROM grading_submissions "
-                                           "WHERE voided_at IS NULL ORDER BY result IS NULL, rowid")}
-
-
-def sent_in(library, rows):
-    """The scans of every copy that was sent to PSA, whether it is back or not."""
-    if not submitted_ids(library):
+def sent_in(library, rows, *, pending=False):
+    """Physical handling restrictions survive a dispute about which scans support the result."""
+    owners = submitted_ids(library, pending=pending)
+    if not owners:
         return set()
     links = registry(library, rows)
-    sent = _sent(library, links)
+    sent = {v["specimen_id"] for v in links.values() if v["own_specimen_id"] in owners}
     return {cid for cid, link in links.items() if link["specimen_id"] in sent}
 
 
 def at_psa(library, rows):
     """The scans of every copy that was sent to PSA and is not back: nobody can pull it or send it in again."""
-    if not submitted_ids(library):
-        return set()
-    links = registry(library, rows)
-    away = {sid for sid, (_, graded) in _sent(library, links).items() if not graded}
-    return {cid for cid, link in links.items() if link["specimen_id"] in away}
+    return sent_in(library, rows, pending=True)
 
 
 def inspections(library):
@@ -193,33 +186,199 @@ def handling_holds(library, rows, links=None, *, settings=None, selected=None, r
     return {cid: reasons[root] for cid, root in owners.items() if root in reasons}
 
 
+class _Projection(NamedTuple):
+    day: str = ""
+    graded: dict | None = None
+    conflict: str = ""
+
+    @property
+    def status(self):
+        if self.conflict:
+            return "conflict"
+        return "returned" if self.graded else "submitted" if self.day else ""
+
+
+def _turned(library, row, side, before, after):
+    """Follow only exact same-face turns in the media journal, including successive turns and Undo.
+
+    Rotating a JPEG changes its bytes. Neither a retained original nor a refreshed crop receipt
+    proves what the working image became. A replacement, reversal or exchange is never a turn.
+    """
+    path = row[side + "_file"]
+    ends = {before, after}
+    for raw, in catalogue.review_data(
+            library, "SELECT payload FROM activity WHERE card_id=? AND kind='edit' "
+                     "AND title IN (?, 'Read card on device') ORDER BY seq DESC",
+            (row["card_id"], f"Rotated {side}")):
+        try:
+            event = json.loads(raw)
+            new = event["images"].get(path)
+            old = event["originals"].get(path)
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            return False
+        if isinstance(old, str) and old and isinstance(new, str) and new in ends:
+            ends.remove(new)
+            ends.add(old)
+            if len(ends) == 1:
+                return True
+    return False
+
+
+def _identity(row):
+    # The card code alone drops given names and printing qualifications.
+    return pricedb.card_key(row), pricedb.printing_label(row.get("player") or "")
+
+
+def _sources_match(library, row, saved, sources, graded=None):
+    """A different original can yield the same crop. Older snapshots locked only the working hashes.
+
+    For each source field use its value immediately before the first change after submission.
+    Undo is a change at its own sequence number. Never infer ownership from another row's images.
+    """
+    if sources is None:
+        return False
+    if "sources" in saved:
+        return sources == saved["sources"]
+    cid = row["card_id"]
+    changes, submitted = {}, None
+    certificate = graded["certificate"] if graded else ""
+    fields = {side + suffix for side in ("front", "back") for suffix in ("_original", "_input_sha256")}
+    query = """SELECT a.seq,u.seq,a.kind,a.payload FROM activity_cards c JOIN activity a ON a.seq=c.seq
+               LEFT JOIN activity u ON u.id=a.undone_by
+               WHERE c.card_id=? AND (a.kind='grading' OR (a.kind IN ('edit','repair') AND
+               (instr(a.payload,'_original"') OR instr(a.payload,'_input_sha256"')))) ORDER BY a.seq DESC"""
+    for seq, undo, kind, raw in catalogue.review_data(library, query, (cid,)):
+        try:
+            values = json.loads(raw)["cards"][cid]["values"]
+            if kind == "grading":
+                # A later resubmission might have been voided. Find this return's own submission.
+                if certificate:
+                    if values.get("certificate", ["", ""])[1] == certificate:
+                        certificate = ""
+                elif submitted is None and "reference" in values:
+                    submitted = seq
+            elif keys := fields & values.keys():
+                changes[seq] = {k: values[k][0] for k in keys}
+                if undo:
+                    changes[undo] = {k: values[k][1] for k in keys}
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError):
+            return False
+    if not changes:
+        return True
+    if submitted is None:
+        return False
+    previous = {}
+    for seq in sorted(changes, reverse=True):
+        if seq > submitted:
+            previous.update(changes[seq])
+    return all((row.get(k) or "") == value for k, value in previous.items())
+
+
+def _supports_return(library, row, saved, graded):
+    from card_grading.app_cards import intact_sources
+
+    if (_key(row) != _key(saved) or not all(row.get(k) for k in IDENTITY) or _identity(row) != _identity(saved)
+            or not intact_sources(library, row)):
+        return False
+    if not _sources_match(library, row, saved, _sources(library, row), graded):
+        return False
+    hashes = face_hashes(library, row)
+    expected = saved.get("hashes") or {}
+    return len(hashes) == 2 and all(expected.get(side) and (
+        expected[side] == digest or _turned(library, row, side, expected[side], digest))
+        for side, digest in hashes.items())
+
+
+def projections(library, rows, *, links=None, selected=None):
+    """Project the last active submission, checking the capture that actually went to PSA.
+
+    A confirmed rescan can share a view, never ownership of a record. An open submission takes
+    precedence. Do not fall back to an older matching result or choose between different owners.
+    """
+    if not rows or selected is not None and not selected:
+        return {}
+    entries = catalogue.review_data(library, "SELECT specimen_id,capture_id,submitted,snapshot,result "
+                                             "FROM grading_submissions WHERE voided_at IS NULL "
+                                             "ORDER BY result IS NULL, rowid")
+    if not entries:
+        return {}
+    if links is None:
+        links = registry(library, rows)
+    owners = {link["own_specimen_id"]: cid for cid, link in links.items()}
+    wanted = {link["specimen_id"] for cid, link in links.items() if selected is None or cid in selected}
+    latest, ambiguous = {}, set()
+    for owner, cap, day, saved, result in entries:
+        cid = owners.get(owner)
+        if not cid or (sid := links[cid]["specimen_id"]) not in wanted:
+            continue
+        if sid in latest and latest[sid][0] != cid:
+            ambiguous.add(sid)
+        latest[sid] = cid, cap, day, saved, result
+    returned = {cid for cid, _, _, _, result in latest.values() if result}
+    holds = evidence_checks.holds(library, rows, returned) if returned else {}
+    cards = {row["card_id"]: row for row in rows}
+    current = {}
+    for sid, (cid, cap, day, saved, result) in latest.items():
+        if result is None:
+            current[sid] = _Projection(day)
+        elif sid in ambiguous:
+            current[sid] = _Projection(day, conflict=LINK_CONFLICT)
+        else:
+            graded = json.loads(result)
+            if (cap != links[cid]["capture_id"] or holds.get(cid) in ("pair", "missing")
+                    or not _supports_return(library, cards[cid], json.loads(saved), graded)):
+                current[sid] = _Projection(day, conflict=RETURN_CONFLICT)
+            else:
+                current[sid] = _Projection(day, graded)
+    views = {}
+    for cid, link in links.items():
+        sid = link["specimen_id"]
+        if sid not in current or selected is not None and cid not in selected:
+            continue
+        entry = current[sid]
+        owner = latest[sid][0]
+        if entry.graded and cid != owner and _identity(cards[cid]) != _identity(cards[owner]):
+            entry = _Projection(entry.day, conflict=RETURN_CONFLICT)
+        views[cid] = entry
+    return views
+
+
 def enrich(library, rows, views, settings, *, price_issues=None):
     """Tell the views of cards which copy they show, and where it is with PSA."""
     links = registry(library, rows)
-    latest = _sent(library, links) if links else {}
     selected = {v["card_id"] for v in views}
+    latest = projections(library, rows, links=links, selected=selected) if links else {}
     holds = (handling_holds(library, rows, links, settings=settings, selected=selected, price_issues=price_issues)
              if links else {})
     for view in views:
         link = links[view["card_id"]]
-        day, graded = latest.get(link["specimen_id"], ("", None))
+        entry = latest.get(view["card_id"], _Projection())
         view.update(capture_id=link["capture_id"], specimen_id=link["specimen_id"],
-                    grading_status="returned" if graded else "submitted" if day else "")
+                    grading_status=entry.status, grading_conflict=entry.conflict)
         if reason := holds.get(view["card_id"]):
             view["feeder_hold"] = reason
-        if day:
-            _not_raw(view, day, graded)
+        if entry.day:
+            _not_raw(view, *entry)
 
 
-def _not_raw(view, day, graded):
+def _not_raw(view, day, graded, conflict):
     """Take back what a view says of a raw card in its box: this copy is at PSA, or came back with a grade."""
-    place = "PSA " + graded["grade"] if graded else "At PSA"
-    reason = (f"Certificate {graded['certificate']}, checked on {graded['verified_date']}." if graded
-              else f"Sent on {day}. Record the returned grade in Card history.")
+    if conflict:
+        place, reason = "Check PSA history", conflict
+        view.update(submission_eligible=False, grading_note=reason, judged_grade="", judged_price="", ai_ev=None,
+                    grading_gain="", long_grade="", long_price="", long_gain="")
+        for rung in view.get("ladder", ()):
+            rung["mark"] = rung["net"] = ""
+        view["review_summary"].update(source="none", grade=None, interval=None, comparison=None)
+    elif graded:
+        place = "PSA " + graded["grade"]
+        reason = f"Certificate {graded['certificate']}, checked on {graded['verified_date']}."
+    else:
+        place, reason = "At PSA", f"Sent on {day}. Record the returned grade in Card history."
     view.update(worth_grading=False, long_shot=False, closer_look="",
                 location=view["location"] | {"title": f"{place} · {view['location']['title']}"},
                 review_summary=view["review_summary"] | {"recommendation": place, "reason": reason})
-    if graded:
+    if graded or conflict:
         view["set_aside"] = "; ".join(why for why in view["set_aside"].split("; ")
                                       if not why.removeprefix("could be ").startswith(
                                           ("worth grading: about ", "Check the physical card. The quote of ")))
@@ -227,16 +386,37 @@ def _not_raw(view, day, graded):
         view.update(set_aside="", triage="" if view["triage"] == "submit" else view["triage"])
 
 
+def _digest(library, name, folder):
+    root = library.resolve()
+    try:
+        rel = Path(name or "")
+        path = root / rel
+        if not rel.is_relative_to(folder) or ".." in rel.parts or path.resolve() != path:
+            return ""
+        stamp = scanner_evidence.file_stamp(path)
+        digest = scanner_evidence._digest_at(path, stamp) if stamp else ""
+        return digest if stamp == scanner_evidence.file_stamp(path) else ""
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return ""
+
+
 def face_hashes(library: Path, row: dict) -> dict[str, str]:
     """Read only the two faces referenced by the current library row."""
+    return {side: digest for side in ("front", "back")
+            if (digest := _digest(library, row.get(side + "_file"), "images"))}
+
+
+def _sources(library, row):
+    """Bind declared input receipts and any archived originals independently of the working crops."""
     result = {}
-    root = library.resolve()
     for side in ("front", "back"):
-        rel = Path(row.get(side + "_file") or "")
-        p = root / rel
-        if not rel.parts or rel.parts[0] != "images" or p.resolve() != p or not p.is_file():
-            continue
-        result[side] = hashlib.sha256(p.read_bytes()).hexdigest()
+        name = row.get(side + "_original") or ""
+        raw = row.get(side + "_input_sha256") or ""
+        digest = _digest(library, name, capture.ORIGINALS_DIR) if name else ""
+        if name and (not digest or raw and raw != digest):
+            return None
+        if name or raw:
+            result[side] = [name, raw, digest]
     return result
 
 
@@ -267,11 +447,13 @@ def _context(library, rows, cid):
     sid = link["own_specimen_id"] if conflict else link["specimen_id"]
     entries = _history(library, sid)
     hashes = face_hashes(library, row)
+    sources = _sources(library, row)
     block = ""
     others = {v["own_specimen_id"] for v in links.values() if v["specimen_id"] == sid} - {sid}
+    linked_records = others and others & submitted_ids(library)
     if conflict:
         block = "This scan has a separate grading history. Review the rescan link first."
-    elif others & submitted_ids(library):
+    elif linked_records:
         block = "A linked scan of this card has its own PSA record. Review the rescan link first."
     elif not duplicates.original(row) or (row.get("same_as") and not row.get("duplicate")):
         block = "Use the original card or resolve the copy decision first."
@@ -279,32 +461,37 @@ def _context(library, rows, cid):
         block = "Confirm the year, maker, number and player before recording a submission."
     elif len(hashes) != 2:
         block = "Both scans are needed to identify this copy."
-    elif evidence_checks.problem(library, rows, cid):
+    elif sources is None or evidence_checks.problem(library, rows, cid):
         block = "Check the scan pair and original files before recording a submission."
     else:
         for cap, snapshot in catalogue.review_data(
                 library, "SELECT capture_id,snapshot FROM grading_submissions "
                          "WHERE specimen_id=? AND result IS NULL AND voided_at IS NULL", (sid,)):
             saved = json.loads(snapshot)
-            if (link["capture_id"] != cap or hashes != saved["hashes"]
+            if (link["capture_id"] != cap or hashes != saved.get("hashes")
+                    or not _sources_match(library, row, saved, sources)
                     or any(saved[k] != (row.get(k) or "") for k in (*IDENTITY, "dpi"))):
                 block = "The scans or identification changed. Check the original submission before recording a grade."
+    if linked_records or any(entry["status"] == "returned" for entry in entries):
+        current = projections(library, rows, links=links, selected={cid}).get(cid)
+        if current and current.conflict:
+            block = current.conflict
     captures = [dict(card_id=i, capture_id=v["capture_id"]) for i, v in links.items() if v["specimen_id"] == sid]
     hold = evidence_checks.problem(library, rows, cid, grading=True)
-    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link, block, hold],
+    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sources, sid, entries, link, block, hold],
                                       sort_keys=True).encode()).hexdigest()
     from card_grading.app_cards import for_review, photo_groups
 
     projection = for_review(row | {"capture_source": "photo"} if cid in photo_groups(rows) else row, hold)
-    return row, hashes, dict(specimen_id=sid, capture_id=link["capture_id"], original_card_id=link["original_card_id"],
-                             card_id=cid, version=token, records=entries, captures=captures, blocked=block,
-                             today=dt.date.today().isoformat(), ai_grade="" if block else str(
-                                 prices.ai_grade(projection) or ""))
+    info = dict(specimen_id=sid, capture_id=link["capture_id"], original_card_id=link["original_card_id"],
+                card_id=cid, version=token, records=entries, captures=captures, blocked=block,
+                today=dt.date.today().isoformat(), ai_grade="" if block else str(prices.ai_grade(projection) or ""))
+    return row, hashes, sources, info
 
 
 def detail(app, card_id):
     with app.lock:
-        return _context(app.library, read_catalogue(app.library)[1], _safe_card_id(card_id))[2]
+        return _context(app.library, read_catalogue(app.library)[1], _safe_card_id(card_id))[-1]
 
 
 def _date(value):
@@ -342,7 +529,7 @@ def record(app, body):
     with app.lock:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
-        row, hashes, info = _context(app.library, rows, cid)
+        row, hashes, sources, info = _context(app.library, rows, cid)
         if info["version"] != body.get("version"):
             raise ApiError(STALE, HTTPStatus.CONFLICT)
         entries = info["records"]
@@ -368,7 +555,7 @@ def record(app, body):
             snap = {k: row.get(k) or "" for k in SNAPSHOT}
             if not info["ai_grade"]:
                 snap.update(ai_grade="", ai_expected="", ai_probs="", ai_model="")
-            snap.update(reference=ref.strip(), hashes=hashes, recorded_at=now,
+            snap.update(reference=ref.strip(), hashes=hashes, sources=sources, recorded_at=now,
                         condition_grade=str(prices.condition_grade(projection) or ""),
                         scan_grade=str(prices.scan_grade(projection) or ""))
             if row.get("triage") == "submit":
@@ -405,9 +592,15 @@ def record(app, body):
                     activity.grading_event(db, row, "Voided PSA submission", {"submitted": active["submitted"]})
         else:
             raise ApiError("Choose submit, return or void.")
+
+        def recheck():
+            # The catalogue lock cannot stop a file being replaced outside CardAtlas.
+            if face_hashes(app.library, row) != hashes or _sources(app.library, row) != sources:
+                raise ApiError(STALE, HTTPStatus.CONFLICT)
+
         try:
-            catalogue.commit_review(app.library, save, update)
+            catalogue.commit_review(app.library, save, update, before_commit=None if action == "void" else recheck)
         except sqlite3.IntegrityError as error:
             raise ApiError("This PSA certificate or open submission is already recorded.",
                            HTTPStatus.CONFLICT) from error
-        return _context(app.library, rows, cid)[2]
+        return _context(app.library, rows, cid)[-1]

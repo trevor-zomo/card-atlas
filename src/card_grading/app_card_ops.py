@@ -462,7 +462,8 @@ class CardOpsMixin:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
         _, rows = read_catalogue(self.library)
         holds = evidence_checks.holds(self.library, rows, grading=True)
-        away = specimens.at_psa(self.library, rows)
+        queued = {r["card_id"] for r in rows if r.get(TRIAGE_COLUMN) == "submit"}
+        records = specimens.projections(self.library, rows, selected=queued)
         price_issues = prices.price_issues(self.library, rows, holds=holds)
         photos = photo_groups(rows)
         fee = self.settings()["fee"]
@@ -472,7 +473,8 @@ class CardOpsMixin:
         for row in rows:
             if not duplicates.original(row):
                 continue
-            if (row.get(TRIAGE_COLUMN) or "") != "submit" or row["card_id"] in away:
+            record = records.get(row["card_id"])
+            if row["card_id"] not in queued or (record and record.status == "submitted"):
                 continue
             row = for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
             if row["card_id"] in photos:
@@ -487,6 +489,8 @@ class CardOpsMixin:
                       or "front" in scan_backing.FRAME_RECHECKS.get(row.get(scan_backing.RECHECK), ()))
             judged = prices.judged_grade(row)
             reason = prices.submission_hold(row, judged)
+            if record and record.conflict:
+                scanned, limit, reason = None, "", record.conflict
             if reason:
                 judged = None
             elif not prices._price(row, "price_ungraded"):

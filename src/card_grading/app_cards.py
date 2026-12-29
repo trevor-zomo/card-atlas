@@ -402,7 +402,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
 
 
 def submission(rows: list[dict], fee: float, holds: dict[str, str] | None = None, *,
-               photos: set[str] | None = None) -> dict:
+               photos: set[str] | None = None, conflicts: set[str] | None = None) -> dict:
     """What the cards that are marked to be sent in for grading come to (``triage`` says "submit").
 
     Count an increase over raw only when both prices are available. Otherwise the
@@ -417,7 +417,8 @@ def submission(rows: list[dict], fee: float, holds: dict[str, str] | None = None
     for row in cards:
         ungraded = prices._price(row, "price_ungraded")
         raw += ungraded
-        judged = prices.submission_quote(row) if ungraded else None
+        disputed = conflicts and row.get("card_id") in conflicts
+        judged = prices.submission_quote(row) if ungraded and not disputed else None
         graded += judged[1] if judged else ungraded
     return {"cards": len(cards), "fees": money(len(cards) * fee), "raw_value": money(raw),
             "graded_value": money(graded), "net": money(graded - raw - len(cards) * fee)}

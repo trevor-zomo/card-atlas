@@ -468,7 +468,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "totals": {"cards": len(kept), "value": money(sum(worth(r) for r in inventory if duplicates.original(r)))},
             "submission": submission([prices.checked_quote(row, price_issues) for row in kept
                                       if row["card_id"] not in away], settings["fee"], holds,
-                                     photos=photo_groups(rows)),
+                                     photos=photo_groups(rows),
+                                     conflicts={v["card_id"] for v in cards if v.get("grading_conflict")}),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),
             "stale_by_batch": dict(stale),

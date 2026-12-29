@@ -352,11 +352,16 @@ def problem(library: Path, rows: list[dict], cid: str, *, grading: bool = False)
 def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     """Only rebuild the list on a catalogue change. Polling never hashes entire scans."""
     names, archives = set(), set()
+    # A photo with no model reading can still be the evidence for a professional return.
+    submitted = set(catalogue.review_data(
+        library, "SELECT c.card_id,c.scanned_at FROM capture_identities c JOIN grading_submissions s "
+                 "ON c.capture_id=s.capture_id WHERE s.voided_at IS NULL"))
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
         row = json.loads(data)
+        recorded = (row["card_id"], row.get("scanned_at") or "") in submitted
         if (not row.get("source_digest") and not row.get("read_media_sha256") and not capture.keeps_uploads(row)
-                and row.get("capture_source") == "photo"):
+                and row.get("capture_source") == "photo" and not recorded):
             continue
         # The published position still depends on the archive after two retakes.
         if row.get("recovery_position") and re.fullmatch("[0-9a-f]{32}", row.get("load_id") or ""):
@@ -373,7 +378,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
             elif scanner_evidence.archived_page(page, row.get("load_id") or ""):
                 archives.add(library / page.parent / "manifest.json")
                 names.add(library / page)
-            elif ((capture.keeps_uploads(row) or row.get("recovery_position"))
+            elif ((recorded or capture.keeps_uploads(row) or row.get("recovery_position"))
                   and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts):
                 names.add(library / page)
     return tuple(sorted(names)), tuple(sorted(archives))

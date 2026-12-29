@@ -70,6 +70,8 @@ def _group(card, issue, check, gain, target, copies):
     review = card["grade_review"]
     advice = card["review_summary"]
     recommendation, reason = advice["recommendation"], advice["reason"]
+    if conflict := card.get("grading_conflict"):
+        return "hold", conflict
     if status := card.get("grading_status"):
         return "recorded", "Already at PSA." if status == "submitted" else "PSA grade recorded. See returns."
     if protection.held(card):
