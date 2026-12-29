@@ -229,7 +229,8 @@ def _position(row, order, ids, manifest, digest):
     return Position(ids, ordinal)
 
 
-def _claimed(row):
+def claims_position(row):
+    """A feeder claim still needs protection when the underlying files cannot be read."""
     return (row.get("source_digest") or row.get("manifest_sha256") or row.get("recovery_position")
             or any(re.match(r"originals/(loads|recoveries)/[^/]+/", row.get(side + "_original") or "")
                    or scan_backing.read(row, side).get("paired") for side in ("front", "back")))
@@ -258,7 +259,7 @@ def resolve(library: Path, rows: Iterable[dict]) -> dict[str, Position]:
             _require(order is not None and (not order or order[0] == key))
             if isinstance(key, str) and _KEY.fullmatch(key):
                 groups[key].append((row, identity, order))
-            elif not _claimed(row):
+            elif not claims_position(row):
                 result[cid] = Position()
         except _INVALID:
             continue
@@ -289,7 +290,7 @@ def resolve(library: Path, rows: Iterable[dict]) -> dict[str, Position]:
                 for path in (evidence.intent_path(library, key), library / recovery_archive.RECOVERIES / key):
                     _require(not path.exists() and not path.is_symlink())
                 for row, _, _ in members:
-                    if not _claimed(row):
+                    if not claims_position(row):
                         result[row["card_id"]] = Position()
         except _INVALID:
             continue

@@ -184,9 +184,9 @@ class Inventory:
         if cid in self.blocked:
             view["rescan_blocked"] = self.blocked[cid]
             view["feeder_hold"] = self.blocked[cid]
-        if cid in self.plans:
             view["edit_version"] = activity.version(saved)
             view["position_conflict"] = True
+        if cid in self.plans:
             if cid in self.invalid:
                 view["rescan_blocked"] += " " + OWNER_REVIEW
             else:
@@ -195,8 +195,48 @@ class Inventory:
 
 def check_change(library, rows, ids):
     """An ordinary edit must never assign projected owner data or silently remove evidence."""
-    if ids and Inventory(library, rows, ids).plans:
-        raise ApiError(REVIEW, HTTPStatus.CONFLICT)
+    if ids:
+        inventory = Inventory(library, rows, ids)
+        if inventory.blocked:
+            raise ApiError(REVIEW if inventory.plans else UNKNOWN, HTTPStatus.CONFLICT)
+
+
+def check_spreadsheet(library, old, new, changes):
+    """A spreadsheet can edit ordinary fields, but it cannot confirm a rescan or erase a feed.
+
+    Use the saved rows from the same SQLite transaction. A projected recipient may hold another
+    card's storage details. Looking only at the incoming sheet loses the very link we need to check.
+    """
+    from card_grading.catalogue import CatalogueChanged
+
+    def preserve(cid, problem):
+        raise CatalogueChanged(f"Check {cid} in cards.csv. {problem} Keep a copy of the spreadsheet, "
+                               "restore the saved rows and review the card in CardAtlas. No edits were imported.")
+
+    sources = {"load_id", "scanned_at", "source_digest", "manifest_sha256", "recovery_position", "capture_source",
+               "folder_originals", "prior_pages", "image_revision", "dpi", "sides", "capture_checks", "scan_pairing"}
+    sources.update(f"{side}_{field}" for side in ("front", "back")
+                   for field in ("original", "file", "input_sha256", "crop_sha256", "backing", "backing_sha256"))
+    for cid, delta in changes.items():
+        before, after = old.get(cid, {}), new.get(cid, {})
+        rescan = duplicates.RESCAN in (before.get("duplicate"), after.get("duplicate"))
+        link_changed = rescan and (not before or not after or {"same_as", "duplicate"} & delta.keys())
+        pending = duplicates.pending(before) or duplicates.pending(after)
+        match_changed = pending and {"second_look", "rescan_target", "rescan_suggestion", "rescan_stamp",
+                                     "rescan_code", "same_as", "duplicate"} & delta.keys()
+        if link_changed or match_changed or duplicates.MOVED_COLUMN in delta:
+            preserve(cid, "Review copy links and transferred details in the app.")
+        if before.get("protection") and {"protection", "protected_input_sha256"} & delta.keys():
+            preserve(cid, "Check the protected image before changing its handling.")
+        if before and acquisition_positions.claims_position(before) and (not after or sources & delta.keys()):
+            preserve(cid, "A saved feeder record is missing or its source changed.")
+    if changes:
+        # The structure is unchanged. An original may still have several unshown partners.
+        for snapshot in (old, new):
+            inventory = Inventory(library, list(snapshot.values()), set(changes))
+            if inventory.blocked:
+                cid = min(changes.keys() & inventory.blocked.keys())
+                preserve(cid, inventory.blocked[cid])
 
 
 def dispute(library: Path, members: list[dict]) -> str:

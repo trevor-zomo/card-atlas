@@ -346,12 +346,20 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         ids = set(subjects)
         deltas = {}
         if update is not None:
+            if store is not None and (len(new) != len(rows) or any(not cid or not cid.strip() for cid in new)):
+                raise catalogue.CatalogueChanged("Check cards.csv for missing or repeated card IDs. "
+                                                 "The saved catalogue is unchanged.")
             for cid in old.keys() | new.keys():
                 a, b = _sparse(old.get(cid, {})), _sparse(new.get(cid, {}))
                 if a != b:
                     deltas[cid] = {k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys())
                                    if a.get(k) != b.get(k)}
                     ids.add(cid)
+            if store is not None:
+                # An external cards.csv save reaches this point before replacing the old catalogue.
+                from card_grading import copy_positions
+
+                copy_positions.check_spreadsheet(library, old, new, deltas)
         before = _metadata(db, ids)
         if review:
             review(db)

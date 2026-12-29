@@ -1,5 +1,6 @@
 """One specimen cannot occupy different card positions of one feeder pass."""
 
+import csv
 import json
 from contextlib import closing
 from itertools import permutations
@@ -10,6 +11,7 @@ from card_grading import (
     acquisition_positions,
     activity,
     app,
+    catalogue,
     copy_positions,
     dashboard,
     duplicates,
@@ -160,6 +162,123 @@ def selection(service, *ids):
     return dict(card_ids=list(ids), position_review=cards[ids[0]]["position_review"],
                 library_key=dashboard.source(service.library)["key"],
                 _versions={cid: cards[cid]["edit_version"] for cid in ids})
+
+
+def test_position_hold_survives_missing_receipt_between_display_and_save(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    first, donor = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", storage_box="West")
+    rescan_center._link(donor, first)
+    before = _save(tmp_path, [first, donor])
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        shown = selection(service, "A", "B")
+        stamps = {p.name: p.read_bytes() for p in (tmp_path / "images").iterdir()}
+        csv_data = (tmp_path / "cards.csv").read_bytes()
+        positions(monkeypatch, A=acquisition_positions.Position(uncertain=True), B=position(2, "one"))
+        for op in (lambda: service.delete_card("B", shown["_versions"]["B"]),
+                   lambda: service.update_card("A", {"value": "11"}),
+                   lambda: service.decide_duplicates({"card_ids": ["B"], "duplicate": "copy"}),
+                   lambda: service.set_triage({"card_ids": ["B"], "triage": "pass"}),
+                   lambda: rescan_center.reopen(service, shown)):
+            with pytest.raises(ApiError) as failure:
+                op()
+            assert failure.value.status == 409
+            assert app.read_catalogue(tmp_path)[1] == before
+            assert csv_data == (tmp_path / "cards.csv").read_bytes()
+        assert stamps == {p.name: p.read_bytes() for p in (tmp_path / "images").iterdir()}
+        for row in service.state()["cards"]:
+            assert row["position_conflict"] is True and "position_review" not in row
+            assert row["rescan_blocked"] == copy_positions.UNKNOWN
+        positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+        assert selection(service, "A", "B") == shown
+        rescan_center.reopen(service, shown)
+        assert [r["storage_box"] for r in app.read_catalogue(tmp_path)[1]] == ["", "West"]
+
+
+def save_sheet(path, rows):
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0])
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+@pytest.mark.parametrize("edit", ["drop", "unlink", "owner", "transfer", "new_link", "new_target", "remove_source",
+                                  "hidden", "old_load", "dupe", "omit_loose"])
+def test_external_sheet_cannot_lose_feeder_cards_or_change_the_review_group(tmp_path, monkeypatch, edit):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    a, b = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", storage_box="West")
+    rescan_center._link(b, a)
+    c = _card(tmp_path, "C", load_id="b" * 32, source_digest="a" * 64, manifest_sha256="c" * 64)
+    before = _save(tmp_path, [a, b, c])
+    path = tmp_path / "cards.csv"
+    original = path.read_bytes()
+    changed = [dict(row) for row in before]
+    if edit == "drop":
+        changed.pop(1)
+    elif edit == "unlink":
+        changed[1].update(duplicate="", same_as="")
+    elif edit == "owner":
+        changed[0]["value"] = "9"
+    elif edit == "transfer":
+        changed[1][duplicates.MOVED_COLUMN] = ""
+    elif edit == "new_link":
+        changed[2].update(duplicate="rescan", same_as="A")
+    elif edit == "new_target":
+        changed[1]["same_as"] = "C"
+    elif edit == "remove_source":
+        changed[2]["source_digest"] = changed[2]["manifest_sha256"] = ""
+    elif edit == "hidden":
+        changed[2]["second_look"] = "review"
+    elif edit == "old_load":
+        changed[2]["load_id"] = "d" * 32
+    elif edit == "dupe":
+        changed.append(dict(changed[2], value="5"))
+    else:
+        changed.pop()
+    save_sheet(path, changed)
+    incoming = path.read_bytes()
+    for _ in range(2):
+        with pytest.raises(catalogue.CatalogueChanged, match="cards.csv"):
+            app.read_catalogue(tmp_path)
+        assert path.read_bytes() == incoming
+    path.write_bytes(original)
+    assert app.read_catalogue(tmp_path)[1] == before
+    assert not activity.history(tmp_path)["items"]
+
+
+def test_an_unrelated_spreadsheet_edit_is_imported_during_a_position_review(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
+    a, b = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", storage_box="West")
+    rescan_center._link(b, a)
+    before = _save(tmp_path, [a, b, _card(tmp_path, "C")])
+    save_sheet(tmp_path / "cards.csv", [dict(before[2], value="2.75"), before[1], before[0]])
+    after = app.read_catalogue(tmp_path)[1]
+    assert after[:2] == before[:2] and after[2]["value"] == "2.75"
+    with closing(app.CardApp(tmp_path, "", "")) as service:
+        activity.undo(service, {"id": activity.history(tmp_path)["items"][0]["id"]})
+    assert app.read_catalogue(tmp_path)[1] == before
+
+
+@pytest.mark.parametrize("field", ["protection", "protected_input_sha256", "back_crop_sha256",
+                                   "front_backing_sha256", "dpi", "capture_checks", "rescan_target"])
+def test_external_sheet_cannot_strip_protection_or_replace_a_scan_receipt(tmp_path, field):
+    before = _save(tmp_path, [_card(tmp_path, "A"), _card(
+        tmp_path, "B", second_look="review", rescan_target="A", protection="manual",
+        protected_input_sha256="a" * 64, load_id="b" * 32, source_digest="c" * 64,
+        back_crop_sha256="d" * 64, front_backing_sha256="e" * 64, capture_checks="[]")])
+    path = tmp_path / "cards.csv"
+    original = path.read_bytes()
+    save_sheet(path, [before[0], dict(before[1], **{field: ""})])
+    with pytest.raises(catalogue.CatalogueChanged, match="cards.csv"):
+        app.read_catalogue(tmp_path)
+    path.write_bytes(original)
+    assert app.read_catalogue(tmp_path)[1] == before
+
+
+def test_external_sheet_can_correct_owner_value_on_a_verified_pair(tmp_path, monkeypatch):
+    positions(monkeypatch, A=position(1, "one"), B=position(1, "two"))
+    a, b = pair(tmp_path, duplicate="rescan")
+    save_sheet(tmp_path / "cards.csv", [dict(a, value="3.75"), b])
+    assert app.read_catalogue(tmp_path)[1] == [dict(a, value="3.75"), b]
 
 
 def test_historical_group_restores_owners_and_withholds_measurements_before_one_explicit_repair(tmp_path, monkeypatch):
