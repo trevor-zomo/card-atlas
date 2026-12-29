@@ -680,7 +680,7 @@ function boundarySummary(data) {
   if (data.cut_edge) {
     const edge = data.cut_edge;
     notes.push(feedEdgeWarning(data) ||
-      `${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Rescan with the opposite edge first.`);
+      `${edge[0].toUpperCase() + edge.slice(1)} edge may be clipped. Check the edge against a photo or original file.`);
   }
   if (data.tilt_deg != null) {
     const correction = Math.round(-data.tilt_deg * 100) / 100;
@@ -924,8 +924,8 @@ function renderGradeReview(card) {
     card.condition_note && (!why || r.dpi) ? h("p", {}, card.condition_note) : null);
   const next = h("div", { className: "review-next" },
     h("div", {}, h("b", {}, why ? "Would another scan help?" : action),
-      h("div", {}, why?.outlook || r.advice),
-      why && (r.action === "rescan" || r.action === "optional") && h("p", {className: "grade-tip"}, r.advice)));
+      h("div", {}, captureAdvice(why?.outlook || r.advice)),
+      why && (r.action === "rescan" || r.action === "optional") && h("p", {className: "grade-tip"}, captureAdvice(r.advice))));
   const button = gradeActionButton(card, true);
   if (button) next.append(button);
   else if (card.front_file) next.append(reviewButton("See findings", () => inspectArea("findings")));
@@ -1170,7 +1170,7 @@ function fillDetail(fields) {
     !card.review_summary && longShot(card) ? h("div", { className: "notice" }, `Pays only as PSA ${card.long_grade}: about +${money(gain10(card))} after fee`
       + (gain(card) !== null ? ` (vs ${money(gain(card))} as PSA ${card.judged_grade}).` : ".")) : "",
     !card.review_summary && card.grading_note ? h("div", { className: "notice" }, "Grading: nothing is said of what it earns, as " + card.grading_note + ".") : "",
-    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Scan it once more at 600 dpi as a second look, the opposite edge first"
+    closerLook(card) && !card.grade_review ? h("div", { className: "notice warn" }, h("b", {}, "Closer look: "), card.closer_look + ". Use photos or existing files to check both sides"
       + (place(card) ? ` (${card.batch}, ${place(card)}).` : ".")) : "",
     card.price_note ? h("div", { className: "notice" }, "Prices: " + card.price_note) : "",
     card.same_as && !hasVisualDup ? sameNotice(card) : "");

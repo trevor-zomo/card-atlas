@@ -758,7 +758,7 @@ def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, mon
     pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card())]
     del pages[3]                                                                # the back of the second card
     feeder(monkeypatch, pages)
-    rows = capture.scan_into_library(tmp_path, "gap01")
+    rows = capture.scan_into_library(tmp_path, "gap01", operator_confirmed=True)
     assert [row["status"] for row in rows] == ["ok", "needs_review", "needs_review", "needs_review"]
     for row in rows[1:]:
         assert '"pair"' in row["capture_checks"] and "same card" in row["identify_note"]
@@ -767,7 +767,7 @@ def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, mon
 def test_the_pages_before_a_jam_are_kept_and_can_be_imported(tmp_path, monkeypatch):
     feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2)], error="Paper jam")
     with pytest.raises(capture.CaptureError, match=r"Paper jam.*3 page\(s\) scanned so far were kept"):
-        capture.scan_into_library(tmp_path, "jam01")
+        capture.scan_into_library(tmp_path, "jam01", operator_confirmed=True)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     assert len(capture.import_folder(kept, tmp_path, "jam01")) == 2
 
@@ -778,7 +778,7 @@ def test_the_pages_before_a_jam_are_kept_and_can_be_imported(tmp_path, monkeypat
 def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path, monkeypatch, options):
     feeder(monkeypatch, [page.resize((1500, 2100)) for page in (photo_card(1), print_card())])
     done, failed = tmp_path / "done", tmp_path / "failed"
-    straight = capture.scan_into_library(done, "box02", resolution=600, **options)
+    straight = capture.scan_into_library(done, "box02", operator_confirmed=True, resolution=600, **options)
 
     def full_disk(*args, **kwargs):
         raise OSError(28, "No space left on device")
@@ -786,7 +786,7 @@ def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path,
     with monkeypatch.context() as patch:
         patch.setattr(capture, "write_catalogue", full_disk)
         with pytest.raises(capture.CaptureError, match="kept in"):
-            capture.scan_into_library(failed, "box02", resolution=600, **options)
+            capture.scan_into_library(failed, "box02", operator_confirmed=True, resolution=600, **options)
     (kept,) = (failed / capture.FAILED_SCANS_DIR).iterdir()
     for path in (failed / "images").rglob("*.jpg"):
         path.unlink()
@@ -800,7 +800,8 @@ def test_a_retried_load_gives_the_cards_that_the_scan_would_have_given(tmp_path,
 
 def test_two_cards_for_one_rescan_are_held(tmp_path, monkeypatch):
     feeder(monkeypatch, [photo_card(1), print_card(), photo_card(2), print_card()])
-    rows = capture.scan_into_library(tmp_path, "box02", rescan={"second_look": "yes", "rescan_target": "box01-0001"})
+    rows = capture.scan_into_library(tmp_path, "box02", operator_confirmed=True,
+                                     rescan={"second_look": "yes", "rescan_target": "box01-0001"})
     assert [row["second_look"] for row in rows] == ["review", "review"]
     assert "Several scans" in rows[0]["rescan_reason"]
 

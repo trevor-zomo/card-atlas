@@ -3,7 +3,7 @@ function captureIssues(issues) {
   return h("ul", {className:"capture-issues"}, issues.map(issue =>
     h("li", {}, collectionIcon("warning"), h("div", {},
       h("strong", {}, [nice(issue.side), issue.title].filter(Boolean).join(" · ")),
-      h("p", {}, issue.advice)))));
+      h("p", {}, captureAdvice(issue.advice))))));
 }
 
 function chooseRepairPhoto(onFile, camera = false) {

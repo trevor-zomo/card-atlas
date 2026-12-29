@@ -1,4 +1,10 @@
 const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
+// Some library versions append a suggestion to feed again to the job error.
+// Keep the failure, but point the operator to the saved pages instead.
+const jobMessage = (job, text = job.message) => ["scan","calibration"].includes(job.kind) ?
+  (text || "").replace(/,? and press scan feeder again\.?/i, ". Check jobs and saved pages first.")
+    .replace(/(^|[.!?]\s+)(?:please )?(?:try (?:scanning )?again|scan (?:feeder )?again|retry the scan)\.?/i,
+      "$1Check jobs and saved pages first.") : text;
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
 const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
   "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];
@@ -48,7 +54,7 @@ function laneRow(lane) {
   if (show) {
     const lost = pollErrors >= 3 ? "Lost the connection to the server — trying again …" : "";
     const text = running ? lost || (lane === "scan" ? `${job.name}: ${stepLine(job)}` : stepLine(job))
-      : failed ? "Failed: " + job.message : (job.message || job.name).replaceAll("; ", " · ");
+      : failed ? "Failed: " + jobMessage(job) : (jobMessage(job) || job.name).replaceAll("; ", " · ");
     const line = h("div", { className: "lane-text" }, text);
     if (job.quality_review)
       line.append(centerButton("Review scans", () => showLoadCheck(job.quality_review), "primary"));
@@ -66,7 +72,7 @@ function laneRow(lane) {
         h("span", { className: "pchip" + (index < at ? " done" : index === at ? " now" : "") },
           index < at ? "✓ " : "", label))));
     }
-    if (warned) body.append(h("div", { className: "lane-sub problem" }, job.problem));
+    if (warned) body.append(h("div", { className: "lane-sub problem" }, jobMessage(job, job.problem)));
     // while the cards are worked through: what a server that does not answer keeps from being done
     if (running && pipeline && queue?.blocked?.length) {
       const held = blockedSteps(queue);
@@ -86,7 +92,7 @@ function laneRow(lane) {
     if (failed || warned) {
       if (failed && openedFailed[lane] !== job.number) { openedFailed[lane] = job.number; openLogs[lane] = true; }
       const details = h("details", { className: "more", open: openLogs[lane] },
-        h("summary", {}, "What it did"), h("pre", {}, job.log.slice(-40).join("\n")));
+        h("summary", {}, "What it did"), h("pre", {}, job.log.slice(-40).map(line => jobMessage(job, line)).join("\n")));
       details.addEventListener("toggle", () => { openLogs[lane] = details.open; });
       body.append(details);
     }
@@ -139,6 +145,10 @@ function adopt(jobs) {
     lanes.work && [lanes.work.number, lanes.work.state], queue && queue.waiting]);
   const before = mark();
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
+  // Never cover Stop with a stale approval if another client started a pass.
+  if (feedReview && (JSON.stringify(scanStamp(lanes.scan)) !== JSON.stringify(feedReview.pass.last) ||
+      (feedReview.pass.revision && jobs.revision && jobs.revision !== feedReview.pass.revision)))
+    cancelFeedReview(changedPass);
   queue = jobs.queue || queue;
   finishPhotos(lanes.scan);
   finishPreparedScan(lanes.scan);
@@ -313,19 +323,11 @@ function renderPipeline() {
 }
 
 // ---- event wiring ----
-// The cards of the closer-look list, through the feeder once more: at 600 dpi and as a second look, whatever
-// the options above say. The resolution that is remembered for scanning stacks is not touched
+// Closer look uses both sides at 600 dpi and leaves the usual settings alone.
 $("closerscan").onclick = () => {
-  if (preparedRescan) return;
+  if (preparedRescan || !closerAllowed()) return;
   if (!validateBox()) { $("batch").focus(); return; }
-  return run("/api/scan", {
-    batch: $("batch").value.trim(),
-    check_before_add:state.scan_repairs ? true : undefined,
-    resolution: 600,
-    device: $("device").value || undefined,
-    full_area: $("fullarea").checked,
-    second_look: true
-  });
+  return reviewFeed(() => scannerPass("closer", null));
 };
 $("refreshscanners").onclick = () => loadScanners(true);
 for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"])

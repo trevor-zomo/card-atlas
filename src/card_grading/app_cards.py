@@ -359,8 +359,8 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
                    *, sources: list[dict] | None = None) -> dict:
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
     support = scan_backing.support(sources, images)
-    assessed = condition.assess_scans([(front, back, cut, None, resolution)
-                                       for front, back, cut, resolution in images], dpi, support=support)
+    scans = [(front, back, cut, None, resolution) for front, back, cut, resolution in images]
+    assessed = (condition.assess_scans(scans, dpi, support=support) if support else condition.assess_scans(scans, dpi))
     card_scans, centrings, edges = [], [], []
     for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):
         front, back, cut_off, resolution = pair

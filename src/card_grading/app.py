@@ -536,6 +536,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "app": "card-grading",
             "version": 1,
             "protected_cards": True,
+            "feeder_confirmation": True,
             "ff680w_pilot": card_driver.PLUGIN.is_file(),
             "targeted_rescans": True,
             "guided_rescans": True,

@@ -516,7 +516,8 @@ def test_stopping_physical_load_keeps_mocked_scans_for_retry(library, monkeypatc
         return pages
 
     monkeypatch.setattr(capture, "scan_pages", feed)
-    api.scan({"device": "stub", "batch": "mock", "resolution": 300, "check_before_add": True})
+    api.scan({"device": "stub", "batch": "mock", "resolution": 300, "check_before_add": True,
+              "request_id": "stub-approval-1", "loose_confirmed": True})
     job = api.jobs["scan"]
     try:
         wait_until(lambda: job.quality_review is not None or job.state != "running")

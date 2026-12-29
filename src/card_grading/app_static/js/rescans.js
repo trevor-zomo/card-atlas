@@ -190,7 +190,7 @@ function drawPullList() {
     content.push(h("article", {className:"pull-row"}, centerPhoto(card),
       h("div", {className:"pull-copy"},
         h("button", {type:"button", className:"center-name", onclick:() => centerDetail(card)}, cardTitle(card)),
-        h("small", {}, locateCard(card)), h("p", {}, item.reason),
+        h("small", {}, locateCard(card)), h("p", {}, captureAdvice(item.reason)),
         item.locations.length > 0 && h("div", {className:"center-sites"}, locationText(item.locations))),
       h("div", {className:"center-actions"}, pull, centerButton("Prepare rescan", () => showRescanSetup(card), "primary"))));
   }

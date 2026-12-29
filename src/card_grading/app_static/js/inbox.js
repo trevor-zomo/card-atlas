@@ -213,7 +213,7 @@ function savedLoads(body) {
   if (!saved.length && !stopped) return;
   const block = h("section", {className:"load-recovery"}, h("h3", {}, "Failed or interrupted imports"));
   if (stopped) block.append(centerText((stopped.step === "stopped" ? "Stopped" : "Failed") + " · " +
-    (stopped.message || stopped.name)));
+    (jobMessage(stopped) || stopped.name)));
   if (saved.length) {
     const pages = saved.reduce((sum,item) => sum + item.pages,0);
     block.append(centerText(saved.length + (saved.length === 1 ? " saved load" : " saved loads") + " · " +
@@ -347,7 +347,7 @@ function drawLoadCards(body,actions,load,items,filter) {
       side ? "boundary" : filter === "artifacts" ? "findings" : filter === "priced" ? "prices" : "");
     const label = cardTitle(card);
     const reason = card.duplicate === "rescan" ? "Linked to " + card.same_as : awaitingMatch(card) ? "Awaiting match" :
-      filter === "rescan" ? review.advice : filter === "priced" ? money(card.worth) :
+      filter === "rescan" ? captureAdvice(review.advice) : filter === "priced" ? money(card.worth) :
       check ? reviewName(check.kind) : card.protection ? "Protected" : card.miscut ? "Check the cut" :
       review?.conflict ? "Conflicting estimates" : card.needs_look ? "Check the scan" : card.card_code;
     const row = h("div", {className:"load-card"},

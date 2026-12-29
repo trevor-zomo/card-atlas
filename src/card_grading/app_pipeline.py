@@ -446,16 +446,22 @@ class PipelineMixin:
             self.grader_state(refresh=True)   # so that the page says how the grader stands now
         return [f"{graded} AI graded"] if graded else []
 
+    @staticmethod
+    def _confirmed_request(options: dict) -> str:
+        key = options.get("request_id")
+        if (options.get("loose_confirmed") is not True or options.get("protected")
+                or not isinstance(key, str) or not key):
+            raise ApiError("Confirm a fresh load of suitable loose paper cards in the updated app. No feed started.")
+        return key
+
     def _reserve_feed(self, options: dict, kind: str) -> bool:
         """Reserve before discovery. Once the result is uncertain only saved files can be retried."""
-        key = options.get("request_id") or options.get("upload_id")
-        if key:
-            receipt = {k: options[k] for k in ("batch", "device", "resolution", "pilot_cards", "card_count",
-                                               "profile", "edge", "rescan_target", "rescan_step", "single_sided",
-                                               "full_area", "flip", "loose_confirmed") if k in options}
-            scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
-        # Older clients can still import and inspect. The hardware boundary rejects an unconfirmed scan.
-        return bool(key) and options.get("loose_confirmed") is True
+        key = self._confirmed_request(options)
+        receipt = {k: options[k] for k in ("batch", "device", "resolution", "pilot_cards", "card_count",
+                                           "profile", "edge", "rescan_target", "rescan_step", "single_sided",
+                                           "full_area", "flip", "flipped", "feed", "loose_confirmed") if k in options}
+        scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
+        return True
 
     def scan(self, options: dict, *, pilot: bool = False) -> dict:
         if options.get("protected"):
@@ -484,6 +490,7 @@ class PipelineMixin:
         chosen_device = str(options.get("device") or "").strip() or None
         scan_area = None if options.get("full_area") else capture.DEFAULT_SCAN_AREA_MM
         sides = 1 if options.get("single_sided") else 2
+        self._confirmed_request(options)
 
         def work(job: Job) -> str:
             job.stoppable = True
@@ -572,6 +579,7 @@ class PipelineMixin:
             raise ApiError("Choose the FF-680W card driver to test capture options")
         if session != "new" and not calibration.ID.fullmatch(session):
             raise ApiError("Invalid calibration session")
+        self._confirmed_request(options)
 
         def work(job: Job) -> str:
             job.stoppable = True

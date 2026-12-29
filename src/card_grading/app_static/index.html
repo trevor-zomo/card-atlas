@@ -52,6 +52,20 @@
     <button type="button" id="later">Cancel</button>
   </form>
 </dialog>
+<dialog id="feed-dialog" class="review-dialog" aria-labelledby="feed-title" aria-describedby="feed-settings feed-safety feed-stop">
+  <div class="review-dialog-head">
+    <h2 id="feed-title">Check this pass</h2>
+    <button type="button" id="feed-cancel" autofocus>Cancel</button>
+  </div>
+  <div id="feed-settings"></div>
+  <p id="feed-safety">Keep plastic, sleeves, top loaders, magnetic holders, slabs and all other protection out of the feeder. Use Photos or Folder for protected, valuable, graded, thick, coated, damaged or otherwise unsuitable cards.</p>
+  <p id="feed-stop"><strong>Stop immediately</strong> if a card bends, meets resistance, misfeeds or shows damage, or if the count is unexpected. Never feed a thick stack.</p>
+  <label class="check">
+    <input type="checkbox" id="feed-check" autocomplete="off">
+    <span><strong id="feed-load"></strong> Every card is inexpensive, flat, undamaged, loose and made of plain, uncoated paper.</span>
+  </label>
+  <button type="button" class="primary big wide" id="feed-start" disabled>Confirm and scan</button>
+</dialog>
 <header id="top">
   <div class="brand">
     <div class="brand-mark" aria-hidden="true">
@@ -77,6 +91,10 @@
     <span id="connection-status" role="status"></span>
     <button id="open-new-library" type="button" class="small" hidden>Open new library in another tab</button>
     <button id="reconnect" type="button" class="small">Retry</button>
+  </div>
+  <div id="feed-recovery" hidden>
+    <span id="feed-result" role="alert"></span>
+    <button id="feed-inspect" class="small" type="button">Check jobs and saved pages</button>
   </div>
   <section id="activity" aria-live="polite"></section>
 
@@ -128,6 +146,7 @@
             <small>Keep the full images for reference. Identify cards and check prices with automatic grading paused.</small>
           </span>
         </label>
+        <p id="protection-conflict" role="alert" hidden>Protected images can’t be used for a second look. Cancel the rescan or turn off Second look to import these images separately.</p>
         <div id="from-photos">
           <div id="photo-rescan" hidden>
             <label class="check"><input type="checkbox" id="photo-second">
@@ -183,8 +202,30 @@
               <path d="M24 74h96m-96 9h7m5 0h3"/>
             </svg>
             <div><h3>Short edge first</h3>
-              <p>Use loose paper cards. Let the guides just touch the stack. For cards in sleeves or holders, use Photos or Folder.</p>
+              <p>Use only inexpensive, flat, undamaged loose cards of plain, uncoated paper. For valuable or protected cards, use Photos or Folder.</p>
             </div>
+          </div>
+          <div class="seg" id="feed-modes" role="group" aria-label="Feeder mode" hidden>
+            <button type="button" id="feed-standard" aria-pressed="true">Standard</button>
+            <button type="button" id="feed-pilot" aria-pressed="false">FF-680W pilot</button>
+          </div>
+          <div id="pilot-options" hidden>
+            <div>
+              <label for="pilot-device">Epson FF-680W</label>
+              <select id="pilot-device" autocomplete="off"><option value="">Choose a scanner</option></select>
+            </div>
+            <div>
+              <label for="pilot-cards">Cards loaded</label>
+              <select id="pilot-cards" autocomplete="off">
+                <option value="1">1 card</option>
+                <option value="3">3 cards</option>
+                <option value="4">4 cards</option>
+                <option value="5">5 cards</option>
+                <option value="10">10 cards</option>
+              </select>
+              <span id="pilot-single" hidden>1 card</span>
+            </div>
+            <p id="pilot-hint">Load exactly the selected count. A second look takes one card.</p>
           </div>
           <div class="scanner-status">
             <div id="scanmode" class="modebar"></div>
@@ -198,20 +239,22 @@
             <label for="resolution">Resolution</label>
             <select id="resolution"><option value="300">300 dpi (faster, less corner detail)</option><option value="600">600 dpi (finer detail, slower)</option></select>
             <label class="check"><input type="checkbox" id="fullarea"> Full scan area for tall cards</label>
-            <label class="check"><input type="checkbox" id="flip"> Flip upside-down fronts before identification</label>
           </details>
+          <label class="check"><input type="checkbox" id="flip"> Flip upside-down fronts before identification</label>
         </div>
 
         <div id="from-folder" hidden>
           <label for="folder">Folder path on the computer running CardAtlas</label>
           <input type="text" id="folder" placeholder="~/Pictures/FastFoto" aria-describedby="folder-help" autocomplete="off" spellcheck="false">
+          <button type="button" id="clear-folder" class="small" hidden>Clear folder selection</button>
           <p id="folder-help">Use Photos for files on this device. For a folder, pair scans as card.jpg and card_b.jpg or alternate fronts and backs in filename order.</p>
         </div>
         <div id="scan-flags" hidden>
-          <label class="check"><input type="checkbox" id="single"> Fronts only</label>
-          <label class="check"><input type="checkbox" id="second"> <span>Second look for cards already in the library<small>Rotate the stack 180° on the table and keep the same face up.</small></span></label>
+          <label class="check" id="single-choice"><input type="checkbox" id="single"> Fronts only</label>
+          <label class="check"><input type="checkbox" id="second"> <span>Second look for cards already in the library<small id="second-hint">Include both sides and keep all four edges in view.</small></span></label>
         </div>
-        <button type="button" class="primary big wide" id="scan" hidden>Scan feeder</button>
+        <p id="feed-blocked" role="status" hidden></p>
+        <button type="button" class="primary big wide" id="scan" hidden>Review feeder pass</button>
         <button type="button" class="primary big wide" id="import" hidden>Import folder</button>
         <div id="add-error" class="field-error" role="alert" hidden></div>
         <p id="scanhint" role="status" hidden></p>
@@ -229,7 +272,7 @@
 
       <details class="panel" id="calibration">
         <summary><strong>Scanner calibration</strong><span>1 or 10 cards · Duplex</span></summary>
-        <p class="cal-intro">Compare feed directions and check the room around each card. Test scans stay outside the catalogue.</p>
+        <p class="cal-intro">Use only inexpensive, flat, undamaged loose cards of plain, uncoated paper. Keep all plastic, protected cards and valuables out of the feeder. Test scans stay outside the catalogue.</p>
         <div class="cal-setup">
           <div>
             <label for="cal-device">Scanner</label>
@@ -306,9 +349,10 @@
               <text id="cal-last" x="47" y="62">B</text>
             </svg>
             <div><strong id="cal-choice"></strong><div id="cal-guide"></div></div>
-            <button type="button" class="primary" disabled id="cal-start">Scan one test card</button>
+            <button type="button" class="primary" disabled id="cal-start">Review one-card pass</button>
           </div>
           <p class="hint" id="cal-hint">Run each pass when ready. Full area tests are optional and use more disk space.</p>
+          <a href="/#scan" id="cal-review-draft" hidden>Review your selection in Add cards</a>
           <div id="cal-verdict" role="status"></div>
           <div id="cal-report"></div>
         </div>
@@ -336,8 +380,8 @@
 
       <details class="panel scan-list" id="closer" hidden>
         <summary>Closer look <span id="closercount"></span></summary>
-        <p>Rotate each card 180° on the table, keeping the same face up. After a vertical pass, the other short edge goes in first. After a sideways pass, the other long edge goes in first. Your usual settings stay in place for the next stack.</p>
-        <button id="closerscan" class="primary" type="button">Rescan at 600 dpi</button>
+        <p id="closer-guide">Capture both sides with all four edges visible. Use Photos or Folder for protected or valuable cards.</p>
+        <button id="closerscan" class="primary" type="button">Review 600 dpi rescan</button>
         <div id="closerlist"></div>
       </details>
 
@@ -911,13 +955,14 @@
     <button type="button" class="small" id="rescan-close">Cancel</button>
   </div>
   <p id="rescan-copy"></p>
-  <p>Capture just this card, front and back. Leave a little background around every edge. With a scanner, use 600 dpi and feed the opposite edge first. Check the match after identification.</p>
+  <p id="rescan-guide">Capture just this card, front and back. Leave a little background around every edge. Check the match after identification.</p>
   <div class="review-actions">
     <button type="button" id="rescan-photos" class="primary">Choose photos</button>
     <button type="button" id="rescan-feeder">Set up scanner</button>
     <button type="button" id="rescan-folder">Import folder</button>
   </div>
   <p class="review-note" id="rescan-draft" hidden>Finish or clear the current upload in Add cards first. Your selection is still there.</p>
+  <p class="review-note" id="rescan-blocked" role="status" hidden></p>
 </dialog>
 
 <dialog id="guide" aria-labelledby="guide-title">

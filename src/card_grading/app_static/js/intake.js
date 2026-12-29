@@ -5,12 +5,22 @@ let photos = [], backTarget = null, uploadKey = null, photoLibrary;
 let previewUrls = [];
 let preparedRescan = null;
 let photoApproval = null, checkingPhotos = false;
+let feedReview = null, feedPosting = false, feedRecovery = null;
 
-const protectedImport = () => addSource !== "feeder" && !preparedRescan && $("protected-input").checked;
+// The checkbox displays the current draft. It must never relabel a different
+// selection when the collector changes tabs or a previous upload finishes.
+const protection = {photos:false, folder:remember("folderProtected", "") === "1"};
+const protectedImport = (source = addSource) => (source === "photos" || source === "folder") &&
+  (source === addSource ? $("protected-input").checked : protection[source]);
+const protectedDraft = () => protectedImport("photos") ? "photos" : protectedImport("folder") ? "folder" : "";
+const incompatibleImport = () => protectedImport() &&
+  (!!preparedRescan || $(addSource === "photos" ? "photo-second" : "second").checked);
 $("protected-input").addEventListener("change", () => {
-  if (protectedImport()) $("photo-second").checked = $("second").checked = false;
-  clearPhotoCheck();
+  if (addSource === "feeder") return;
+  protection[addSource] = protectedImport();
+  if (addSource === "photos") clearPhotoCheck();
   gateIntake();
+  gateCalibration();
   renderProcessing();
 });
 
@@ -24,6 +34,7 @@ function clearPhotoCheck() {
 // Returning to a regular stack must also restore its usual scan settings.
 function clearPreparedRescan() {
   if (!preparedRescan) return;
+  cancelFeedReview();
   const {source, single, resolution} = preparedRescan;
   preparedRescan = null;
   $("prepared-card").hidden = true;
@@ -41,8 +52,13 @@ function clearPreparedRescan() {
 }
 
 function chooseSource(source) {
+  if (!sources.includes(source) || submitting || feedPosting || preparedRescan?.job) return;
   if (preparedRescan && source !== preparedRescan.source) clearPreparedRescan();
-  if (addSource !== source) $("protected-input").checked = false;
+  if (addSource !== source) {
+    cancelFeedReview();
+    if (addSource && addSource !== "feeder") protection[addSource] = protectedImport();
+    $("protected-input").checked = !!protection[source];
+  }
   addSource = source;
   for (const name of sources) {
     $("source-" + name).setAttribute("aria-pressed", String(source === name));
@@ -53,7 +69,8 @@ function chooseSource(source) {
   $("import").hidden = source !== "folder";
   $("calibration").hidden = source !== "feeder" && location.search !== "?calibration=1";
   addError("");
-  gateIntake();
+  updateScanMode();
+  gateCalibration();
   renderProcessing();
 }
 
@@ -96,26 +113,44 @@ function renderProcessing() {
 }
 
 function gateIntake() {
-  const busyNow = submitting || busy("scan") || disconnected();
-  const ready = state.scanner && ($("device").value || detectedScanners.some(item => item.preferred));
-  $("scan").disabled = busyNow || !ready;
-  $("closerscan").disabled = busyNow || !ready || !!preparedRescan;
-  $("import").disabled = busyNow;
-  $("upload").disabled = busyNow || !photos.length;
+  const busyNow = submitting || feedPosting || busy("scan") || disconnected();
+  const blocked = protectedDraft(), conflict = incompatibleImport();
+  const reason = blocked ? protectedDraftNote(blocked) : preparedRescan && targetProblem(preparedRescan);
+  const scanBlocked = busyNow || !!reason || !!feedReview || !!feedRecovery || !scannerReady() || !state.home?.source?.key;
+  $("scan").disabled = scanBlocked || (pilotMode && !$("second").checked && !pilotCounts.includes(Number($("pilot-cards").value)));
+  $("scan").textContent = pilotMode ? "Review FF-680W pilot" : "Review feeder pass";
+  $("closerscan").disabled = scanBlocked || !!preparedRescan || !$("closer").open || !closerAllowed();
+  $("closerscan").textContent = pilotMode ? "Review pilot · 1 card" : "Review 600 dpi rescan";
+  $("feed-blocked").hidden = addSource !== "feeder" || !reason;
+  if (!$("feed-blocked").hidden) $("feed-blocked").replaceChildren(reason,
+    blocked ? h("button", {type:"button", className:"small", onclick:() => chooseSource(blocked)},
+      blocked === "photos" ? "Review photos" : "Review folder") : "");
+  $("protection-conflict").hidden = !conflict;
+  $("import").disabled = busyNow || conflict;
+  $("upload").disabled = busyNow || conflict || !photos.length;
   $("upload").textContent = checkingPhotos ? "Checking photos…" : submitting && addSource === "photos" ?
     "Uploading…" : photoApproval ? "Add anyway" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
-  const locked = submitting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
+  const locked = submitting || feedPosting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
   $("batch").disabled = $("prepared-cancel").disabled = !!locked;
-  $("protected-choice").hidden = addSource === "feeder" || !!preparedRescan;
-  $("protected-input").disabled = !!locked;
+  $("protected-choice").hidden = addSource === "feeder";
+  $("clear-folder").hidden = !protectedImport("folder");
+  $("protected-input").disabled = $("folder").disabled = $("clear-folder").disabled = !!locked;
   for (const source of sources) $("source-" + source).disabled = !!locked;
-  $("second").disabled = $("photo-second").disabled = !!locked || protectedImport();
-  $("single").disabled = submitting || !!preparedRescan;
-  $("resolution").disabled = submitting || preparedRescan?.source === "feeder";
+  for (const id of ["second", "photo-second"]) $(id).disabled = !!locked || (protectedImport() && !$(id).checked);
+  $("second-hint").textContent = addSource !== "feeder" ? "Use loose-card images with all four edges visible." :
+    !$("second").checked ? "Select this only for a known copy that needs another pass." :
+    pilotMode ? "One eligible card only. Keep the same face up and rotate the card 180°." :
+    "For eligible cards, keep the same face up and rotate each card 180°. If a long edge led, the other long edge goes in first.";
+  $("single-choice").hidden = pilotMode && addSource === "feeder";
+  $("single").disabled = !!locked || !!preparedRescan || (pilotMode && addSource === "feeder");
+  $("resolution").disabled = !!locked || preparedRescan?.source === "feeder";
+  for (const id of ["device", "pilot-device", "feed-standard", "flip", "fullarea"]) $(id).disabled = !!locked;
+  $("feed-pilot").disabled = !!locked || !pilotAvailable;
+  $("pilot-cards").disabled = !!locked || $("second").checked;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
   const hint = checkingPhotos ? "Checking focus, edges and possible duplicates…"
-    : submitting ? "Sending to your library…"
+    : submitting || feedPosting ? "Sending to your library…"
     : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
     : busy("scan") ? "You can add more cards when the current job finishes."
     : busy("work") && lanes.work.kind === "pipeline" ? "You can add more cards while the last ones are being graded." : "";
@@ -158,6 +193,274 @@ function validateBox() {
   return ok;
 }
 
+// Match the collector's set-aside threshold. A missing price still requires
+// the operator to confirm that the physical copy is inexpensive.
+function requiresNonFeeder(card) {
+  const keep = Number(state.settings?.keep_value);
+  return !!(card.protection || card.grading_status || card.miscut || card.set_aside ||
+    card.worth_grading || card.triage === "submit" || card.grade_review?.action === "verify" ||
+    [card.value, card.worth, card.price_ungraded, card.price_dearest].some(v => amount(v) >= (keep > 0 ? keep : 5)));
+}
+const fileAdvice = "Keep this card out of the feeder. Use Photos or Folder for existing images.";
+const captureAdvice = text => /opposite (?:long |short )?edge(?: first)?|feed this card flat/i.test(text) ?
+  "Capture both sides with all four edges visible. Use photos or files for protected or valuable cards." : text;
+const protectedDraftNote = source => "Your " + (source === "photos" ? "photos are" : "folder is") +
+  " marked as protected. Finish or clear that selection before using the feeder.";
+const closerCards = () => state.cards.filter(card => !isRescan(card) && closerLook(card));
+function closerAllowed() {
+  const cards = closerCards();
+  return !!cards.length && !cards.some(requiresNonFeeder);
+}
+function rescanTarget(card, step) {
+  return {id:card.card_id, stamp:card.scanned_at, code:card.card_code, batch:card.batch,
+    library:state.home?.source?.key, image:card.image_revision, version:card.edit_version, step};
+}
+function targetProblem(target) {
+  const card = centerCards().get(target.id), session = state.rescan_session;
+  if (!card || isRescan(card) || !target.library || target.library !== state.home?.source?.key ||
+      target.stamp !== card.scanned_at || target.code !== card.card_code || target.batch !== card.batch ||
+      target.image !== card.image_revision || target.version !== card.edit_version ||
+      (target.step && (session?.step !== target.step || session.current?.card_id !== target.id ||
+        session.current.phase !== "ready"))) return "The original or session changed. Check the card in the library.";
+  if (card.protection || card.grading_status)
+    return "Protected, submitted and graded cards can’t have a grading rescan. Use Photos or Folder for a separate import.";
+  if (card.grade_review?.action === "verify") return "Check the scan pair before preparing a second look.";
+  if (target.source === "feeder" && requiresNonFeeder(card)) return fileAdvice;
+  return "";
+}
+
+// A legacy server might ignore protection or attach a scan to the wrong copy.
+// Only rely on capabilities advertised by this library.
+async function captureCapabilities() {
+  const key = state.home?.source?.key;
+  const info = await requestJSON("/api/ping", {cache:"no-store", redirect:"error"});
+  if (!key || info?.library_key !== key || (info.library && info.library !== state.library))
+    throw new Error("Couldn’t verify the original library. Check the connection and server version.");
+  return info;
+}
+async function checkCaptureSupport(body, feeder = false) {
+  if (!feeder && !body.pilot_cards && !body.protected && !body.rescan_target) return;
+  const info = await captureCapabilities();
+  if (feeder && info.feeder_confirmation !== true)
+    throw new Error("Update this library server before using the feeder. No pass was sent.");
+  if (body.pilot_cards && info.ff680w_pilot !== true) {
+    pilotAvailable = false;
+    updateScanMode();
+    throw new Error("The FF-680W pilot is unavailable. No pass was sent.");
+  }
+  if (body.protected && info.protected_cards !== true)
+    throw new Error("Update the library server to import protected cards. Your selection is still here.");
+  if ((body.rescan_target && info.targeted_rescans !== true) || (body.rescan_step && info.guided_rescans !== true))
+    throw new Error("Update the library server to use a prepared rescan.");
+}
+
+// Guided sessions can open directly from Home, before scanner setup has
+// ever been visited. Only standard mode can use automatic selection.
+function guidedScannerReady() {
+  return scannerReady() || (!pilotMode && !scannersLoaded && !$("device").value && !$("refreshscanners").disabled);
+}
+// Keep a description of the exact pass being reviewed. Rebuild it from live
+// controls and library data again after any asynchronous preflight work.
+function scannerPass(purpose, target) {
+  const guided = purpose === "guided", closer = purpose === "closer";
+  if (guided) {
+    if (!target?.step || !centerDialog.open || centerState.page !== "session" || centerState.busy || preparedRescan) return;
+  } else if ($("view-scan").hidden || preparedRescan !== target || (!closer && addSource !== "feeder")) return;
+  if (closer && (target || !$("closer").open || !closerAllowed())) return;
+  if (target && (target.source !== "feeder" || targetProblem(target) || target.job || (!guided && !$("second").checked))) return;
+  if (!(guided ? guidedScannerReady() : scannerReady())) return;
+  const batch = guided ? target.batch : $("batch").value.trim();
+  if (boxError(batch) || (target && target.batch !== batch)) return;
+  const directed = !!target || closer, second = directed || $("second").checked;
+  const count = pilotMode ? (second ? 1 : Number($("pilot-cards").value)) : target ? 1 : null;
+  if (pilotMode && !pilotCounts.includes(count)) return;
+  const scanSettings = directed ? {resolution: 600, single_sided: false, second_look: true} : {
+    resolution: pilotMode ? 600 : Number($("resolution").value),
+    single_sided: !pilotMode && $("single").checked, second_look: second
+  };
+  const body = {
+    batch, ...scanSettings,
+    device: $(pilotMode ? "pilot-device" : "device").value || undefined,
+    full_area: !pilotMode && $("fullarea").checked, flip: $("flip").checked,
+    check_before_add: state.scan_repairs ? true : undefined,
+    ...(pilotMode && {pilot_cards:count}), ...rescanFields(second, target)
+  };
+  if (![300, 600].includes(body.resolution)) return;
+  return {purpose, body, count, path:pilotMode ? "/api/scan/ff680w" : "/api/scan",
+    title:pilotMode ? "FF-680W pilot" : directed ? "Standard rescan" : "Standard feeder pass",
+    detail:[body.resolution + " dpi", body.single_sided ? "Fronts only" : "Duplex",
+      pilotMode ? "JPEG 100 · Overscan + paper end" : body.full_area ? "Full area" : "Standard area",
+      body.flip && "Flip fronts", second && "Second look"].filter(Boolean).join(" · "),
+    target:target ? centerCardLabel(centerCards().get(target.id)) : closer && "Closer look",
+    session:target?.step && state.rescan_session.version,
+    list:closer && closerCards().map(c => rescanTarget(c)), revision:directed && state.jobs?.revision};
+}
+const scanStamp = job => job ? [job.number, job.started_at, job.kind, job.state] : null;
+function currentPass(build) {
+  const library = state.home?.source?.key;
+  if (!library || !state.scanner || disconnected() || signingIn || document.hidden || submitting || calSubmitting ||
+      busy("scan") || feedRecovery || protectedDraft() || $("refreshscanners").disabled) return;
+  const pass = build();
+  return pass && {...pass, library, root:state.library, source:addSource, discovery:scannerDiscovery,
+    last:scanStamp(lanes.scan), saved:state.failed_scans?.map(s => [s.name,s.pages])};
+}
+
+function requestUUID() {
+  if (window.crypto?.randomUUID) return crypto.randomUUID();
+  // Web Crypto exposes getRandomValues even over a local HTTP connection.
+  if (!window.crypto?.getRandomValues) throw new Error("Secure request IDs are unavailable. No pass was sent.");
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  return Array.from(bytes, (n,i) => ([4,6,8,10].includes(i) ? "-" : "") + n.toString(16).padStart(2, "0")).join("");
+}
+
+const feedDialog = $("feed-dialog");
+const changedPass = "The library, scanner or load changed. No pass was sent. Check the current selection.";
+function cancelFeedReview(message) {
+  if (!feedReview) return;
+  clearTimeout(feedReview.timer);
+  feedReview = null;
+  $("feed-check").checked = false;
+  $("feed-start").disabled = true;
+  if (feedDialog.open) feedDialog.close();
+  gateIntake();
+  gateCalibration();
+  if (message) {
+    if (centerDialog.open) centerMessage(message);
+    else toast(message);
+  }
+}
+function reviewFeed(build) {
+  if (secondClick || feedReview || feedPosting || feedRecovery) return;
+  const pass = currentPass(build);
+  if (!pass) return centerDialog.open ? centerMessage(changedPass) : toast(changedPass);
+  const review = feedReview = {pass, build, expires:Date.now() + 120000};
+  const {body, count, title, detail, target} = pass;
+  $("feed-title").textContent = title;
+  $("feed-settings").replaceChildren(
+    h("strong", {}, [state.home.source.name || state.library, body.batch && "Box " + body.batch, target].filter(Boolean).join(" · ")),
+    h("span", {}, detail), h("small", {}, body.device || "Automatic Epson selection"),
+    body.second_look ? h("small", {}, "Keep the same face up. Rotate the same copy 180° so the opposite edge goes first.") : "");
+  $("feed-load").textContent = count ? "I’ve loaded exactly " + cardsOf(count) + " for this pass." :
+    "I’ve loaded only the cards for this pass.";
+  const check = $("feed-check"), start = $("feed-start");
+  check.checked = check.disabled = false;
+  start.disabled = true;
+  start.textContent = "Confirm and scan" + (count ? " " + cardsOf(count) : "");
+  check.onchange = () => { start.disabled = !check.checked || review.used; };
+  start.onclick = () => submitFeed(review);
+  feedDialog.showModal();
+  feedDialog.scrollTop = 0;
+  review.timer = setTimeout(() => {
+    if (feedReview === review) cancelFeedReview("The pass expired. Check the load before confirming.");
+  }, 120000);
+}
+feedDialog.oncancel = $("feed-cancel").onclick = () => cancelFeedReview();
+feedDialog.onclose = () => { if (!feedDialog.open) cancelFeedReview(); };
+window.addEventListener("pagehide", () => cancelFeedReview());
+document.addEventListener("visibilitychange", () => { if (document.hidden) cancelFeedReview(); });
+
+async function submitFeed(review) {
+  if (secondClick || review !== feedReview || review.used || !feedDialog.open ||
+      !$("feed-check").checked || $("feed-start").disabled) return;
+  review.used = true;
+  $("feed-check").disabled = $("feed-start").disabled = true;
+  $("feed-start").textContent = "Checking pass…";
+  const {pass, build} = review, {body, path, purpose} = pass;
+  const current = () => feedReview === review && feedDialog.open && Date.now() < review.expires &&
+    JSON.stringify(currentPass(build)) === JSON.stringify(pass);
+  let posted = false;
+  try {
+    if (!current()) return cancelFeedReview(changedPass);
+    await checkCaptureSupport(body, true);
+    const jobs = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
+    if (feedReview !== review) return;
+    if (!current() || !jobs || !("scan" in jobs) || JSON.stringify(scanStamp(jobs.scan)) !== JSON.stringify(pass.last) ||
+        (pass.revision && pass.revision !== jobs.revision)) {
+      refreshPending = true;
+      return cancelFeedReview(changedPass);
+    }
+    const payload = {...body, request_id:requestUUID(), loose_confirmed:true};
+    feedPosting = true;
+    cancelFeedReview();
+    posted = true;
+    workspaceProgress();
+    const job = await requestJSON(path, {method:"POST", redirect:"error", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(payload)});
+    if (job?.lane !== "scan" || !Number.isSafeInteger(job.number) || job.number < 1 ||
+        !["running","done","failed"].includes(job.state) || !Array.isArray(job.log) ||
+        job.kind !== (purpose === "calibration" ? "calibration" : "scan"))
+      throw new Error("Missing scan receipt.");
+    if (purpose === "stack") {
+      if (!preparedRescan && !body.pilot_cards) store("resolution", String(body.resolution));
+      if (!body.pilot_cards) store("device", body.device || "");
+      store("batch", body.batch);
+      store("source", "feeder");
+      finishSecondLook(job, body);
+    }
+    trackJob(job);
+    if (body.rescan_step && state.rescan_session?.step === body.rescan_step) {
+      if (!centerDialog.open) openCenter("session");
+      followGuidedJob(job);
+    } else $("activity").scrollIntoView({block:"nearest"});
+  } catch (error) {
+    if (posted) {
+      feedRecovery = pass;
+      if (centerDialog.open) centerDialog.close();
+      $("feed-result").textContent = "The pass may have started. Don’t feed these cards again. Check jobs and saved pages first.";
+      $("feed-recovery").hidden = false;
+      $("feed-recovery").scrollIntoView({block:"center"});
+      refreshPending = true;
+      tick(true); // Reads only. Never re-issue the POST, even after sign-in.
+    } else if (feedReview === review) {
+      cancelFeedReview(error.status || error instanceof TypeError ?
+        "Couldn’t verify the library and current job. No pass was sent." : error.message);
+      if (error.status === 401) tick(true);
+    }
+  } finally {
+    if (posted) {
+      feedPosting = false;
+      gate();
+      workspaceProgress();
+    }
+  }
+}
+
+$("feed-inspect").onclick = async () => {
+  if (!feedRecovery || $("feed-inspect").disabled) return;
+  $("feed-inspect").disabled = true;
+  try {
+    const jobs = await api("/api/jobs");
+    if (!jobs || !("scan" in jobs) || state.home?.source?.key !== feedRecovery.library) throw new Error();
+    await refresh();
+    if (disconnected() || state.home?.source?.key !== feedRecovery.library || state.library !== feedRecovery.root)
+      throw new Error();
+    const calibration = feedRecovery.purpose === "calibration";
+    if (calibration) {
+      await loadCalibration();
+      if (!$("cal-error").hidden) throw new Error();
+    }
+    const sameJob = JSON.stringify(scanStamp(lanes.scan)) === JSON.stringify(feedRecovery.last);
+    feedRecovery = null;
+    $("feed-recovery").hidden = true;
+    dismissedJobs.scan = 0;
+    renderActivity(true);
+    gate();
+    const saved = !!state.failed_scans?.length;
+    if (!calibration && !busy("scan") && state.home?.inbox && (sameJob || (saved && $("view-scan").hidden))) {
+      openInbox("history");
+    } else {
+      const section = calibration ? $("calibration") : saved && !busy("scan") ? $("failedscans") : $("activity");
+      section.scrollIntoView({block:"start"});
+    }
+    toast((sameJob ? "No new job is visible. Check saved pages." : "Check the job and saved pages.") +
+      " Don’t feed this load again.");
+  } catch {
+    $("feed-result").textContent = "Couldn’t verify the pass. Reconnect to the same library and check saved pages. Don’t feed this load again.";
+  } finally { $("feed-inspect").disabled = false; }
+};
+
 // A front always starts a card. Never infer that the second file is the back of the first.
 function setPhotos(next) {
   const files = next.flatMap(item => item.back ? [item.front, item.back] : [item.front]);
@@ -176,7 +479,12 @@ function setPhotos(next) {
   for (const url of previewUrls) URL.revokeObjectURL(url);
   previewUrls = [];
   const count = photos.length;
-  if (!count && preparedRescan?.source === "photos") clearPreparedRescan();
+  if (!count) {
+    protection.photos = false;
+    if (addSource === "photos") $("protected-input").checked = false;
+    if (preparedRescan?.source === "photos") clearPreparedRescan();
+    renderProcessing();
+  }
   $("photo-drop").hidden = count > 0;
   $("photo-review").hidden = !count;
   $("photo-count").textContent = cardsOf(count);
@@ -227,10 +535,31 @@ $("photo-second").addEventListener("change", () => { clearPhotoCheck(); gateInta
 for (const toggle of ["photo-second", "second"]) $(toggle).addEventListener("change", () => {
   if (preparedRescan && !$(toggle).checked) clearPreparedRescan();
 });
-function rescanFields(second) {
-  if (!second || !preparedRescan) return {};
-  const {id, stamp, code, step} = preparedRescan;
+function rescanFields(second, target = preparedRescan) {
+  if (!second || !target) return {};
+  const {id, stamp, code, step} = target;
   return {rescan_target: id, rescan_stamp: stamp, rescan_code: code, ...(step && {rescan_step:step})};
+}
+
+// A photo upload may already have a box before the library fills in the
+// controls. Keep that destination and reject changes while files are read.
+function guardImport(source, batch, second, protectedImages) {
+  const displayedBox = $("batch").value.trim(), target = preparedRescan, library = state.home?.source?.key;
+  function check() {
+    if (source !== addSource || protectedImages !== protectedImport(source) || displayedBox !== $("batch").value.trim() ||
+        target !== preparedRescan || library !== state.home?.source?.key ||
+        second !== $(source === "photos" ? "photo-second" : "second").checked)
+      throw new Error("The selection changed. Check the images and protection setting.");
+    if (incompatibleImport()) throw new Error($("protection-conflict").textContent);
+    if (target) {
+      if (source !== target.source || batch !== target.batch || !second)
+        throw new Error("Keep Second look on and use the original box and source.");
+      const reason = targetProblem(target);
+      if (reason) throw new Error(reason);
+    }
+  }
+  check();
+  return check;
 }
 
 async function uploadPhotos(batch) {
@@ -241,7 +570,8 @@ async function uploadPhotos(batch) {
   // Retrying the same selection after a lost response must not create another copy.
   const second = $("photo-second").checked;
   const target = rescanFields(second);
-  const throughPlastic = protectedImport();
+  const throughPlastic = protectedImport("photos");
+  const check = guardImport("photos", batch, second, throughPlastic);
   if (target.rescan_target && photos.length !== 1)
     throw new Error("Rescan one card at a time. Pair the front and back or remove extra cards.");
   if (target.rescan_step && !photos[0]?.back) throw new Error("Include both sides of the card for this session.");
@@ -255,6 +585,8 @@ async function uploadPhotos(batch) {
   })));
   const body = {batch, cards, upload_id: uploadKey.id, library_key: photoLibrary, preserve_sides: true, second_look: second, ...target};
   if (throughPlastic) body.protected = true;
+  await checkCaptureSupport(body);
+  check();
   if (state.scan_repairs) {
     body.check_before_add = true;
     if (photoApproval !== uploadKey.id) {
@@ -280,15 +612,13 @@ async function uploadPhotos(batch) {
     }
   }
   if (body.upload_id !== uploadKey?.id) return null;
+  check();
   return api("/api/upload", body);
 }
 
 function finishPhotos(job) {
-  if (uploadKey && job?.upload_id === uploadKey.id && (job.already_added || job.state === "done")) {
-    $("protected-input").checked = false;
-    setPhotos([]);
-    renderProcessing();
-  }
+  if (uploadKey && job?.upload_id === uploadKey.id &&
+      (job.already_added || (job.state === "done" && job.step !== "stopped"))) setPhotos([]);
 }
 
 // An accepted request can still fail before the feeder picks up the first page.
@@ -304,13 +634,26 @@ function finishPreparedScan(job) {
     clearPreparedRescan();
   } else {
     delete preparedRescan.job;
-    $("prepared-label").textContent = "Ready to retry " + preparedRescan.id + ". Use the same card or cancel this rescan.";
+    $("prepared-label").textContent = "Check the job and saved pages for " + preparedRescan.id + " before continuing.";
   }
 }
 
+function finishSecondLook(job, options) {
+  if (!options.second_look) return;
+  if (preparedRescan && !job.already_added && job.number) {
+    preparedRescan.job = job.number;
+    finishPreparedScan(job);
+  } else if (preparedRescan) clearPreparedRescan();
+  else { $("second").checked = false; updateScanMode(); }
+}
+
 async function addCards(source) {
-  if (disconnected() || busy("scan") || submitting || (source === "photos" && !photos.length)) return;
+  if (source !== addSource || disconnected() || busy("scan") || submitting || feedPosting || feedReview ||
+      preparedRescan?.job || (source === "photos" && !photos.length)) return;
+  const target = preparedRescan;
   if (!validateBox()) { $("batch").focus(); return; }
+  if (target !== preparedRescan) return addError(changedPass);
+  if (source === "feeder") return reviewFeed(() => scannerPass("stack", target));
   const batch = $("batch").value.trim(), folder = $("folder").value.trim();
   if (source === "folder" && !folder) {
     addError("Enter a folder path or choose Photos to pick files on this device.");
@@ -323,35 +666,28 @@ async function addCards(source) {
   gateIntake();
   try {
     const guidedStep = preparedRescan?.step;
-    const options = {batch, single_sided: $("single").checked, second_look: $("second").checked,
-      check_before_add:state.scan_repairs ? true : undefined,
-      ...rescanFields($("second").checked)};
     let job;
     if (source === "photos") {
       job = await uploadPhotos(batch);
       if (!job) return;
       finishPhotos(job);
     } else if (source === "folder") {
-      if (protectedImport()) options.protected = true;
-      job = await api("/api/import", {...options, folder});
-      $("protected-input").checked = false;
-      renderProcessing();
+      const second = $("second").checked, throughPlastic = protectedImport("folder");
+      const check = guardImport("folder", batch, second, throughPlastic);
+      const options = {batch, folder, single_sided: $("single").checked, second_look:second,
+        check_before_add:state.scan_repairs ? true : undefined, ...(throughPlastic && {protected:true}), ...rescanFields(second)};
+      await checkCaptureSupport(options);
+      check();
+      if (folder !== $("folder").value.trim()) throw new Error("Check the selected folder before importing.");
+      job = await api("/api/import", options);
+      // A job receipt is not an import success. The folder remains selected
+      // on failure, on a stopped quality check, and when importing it again.
       store("folder", folder);
-    } else {
-      job = await api("/api/scan", {...options, resolution: Number($("resolution").value),
-        device: $("device").value || undefined, full_area: $("fullarea").checked, flip: $("flip").checked});
-      if (!preparedRescan) store("resolution", $("resolution").value);
-      store("device", $("device").value);
+      store("folderProtected", throughPlastic ? "1" : "0");
+      finishSecondLook(job, options);
     }
     store("batch", batch);
     store("source", source);
-    if (source !== "photos" && options.second_look) {
-      if (preparedRescan && !job.already_added && job.number) {
-        preparedRescan.job = job.number;
-        finishPreparedScan(job);
-      } else if (preparedRescan) clearPreparedRescan();
-      else { $("second").checked = false; updateScanMode(); }
-    }
     if (job.already_added) {
       toast("These photos are already in your library.");
       if (!guidedStep && job.card_ids?.length) await openAdded(job.card_ids);
@@ -380,8 +716,31 @@ async function addCards(source) {
 }
 
 for (const source of sources) $("source-" + source).onclick = () => chooseSource(source);
+$("feed-standard").onclick = () => {
+  if (feedPosting || feedReview) return;
+  pilotMode = false;
+  store("feedMode", "standard");
+  updateScanMode();
+};
+$("feed-pilot").onclick = () => {
+  if (!pilotAvailable || feedPosting || feedReview) return;
+  pilotMode = true;
+  store("feedMode", "pilot");
+  updateScanMode();
+  if (!$("pilot-device").value) $("pilot-device").focus();
+};
+$("pilot-cards").onchange = $("pilot-device").onchange = updateScanMode;
 $("batch").addEventListener("input", validateBox);
 $("folder").addEventListener("input", () => addError(""));
+$("clear-folder").onclick = () => {
+  if (addSource !== "folder" || $("clear-folder").disabled) return;
+  $("folder").value = "";
+  protection.folder = $("protected-input").checked = false;
+  store("folder", "");
+  store("folderProtected", "0");
+  chooseSource("folder");
+  $("folder").focus();
+};
 $("choose-photos").onclick = $("more-photos").onclick = () => $("front-files").click();
 $("front-files").onchange = event => { addFronts(event.target.files); event.target.value = ""; };
 $("back-file").onchange = event => {

@@ -832,6 +832,11 @@ def _is_normal_feeder_end(returncode: int, stderr: str) -> bool:
                                                      "failed", "no space", "write error", "disconnected")))
 
 
+def confirm_pass(operator_confirmed: bool | None) -> None:
+    if operator_confirmed is not True:
+        raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
+
+
 def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
                duplex: bool = True, driver_crop: bool = False, extra_options: tuple[str, ...] = (),
                scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM,
@@ -873,8 +878,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             raise CaptureError("The private FF-680W card driver has not been built on this computer")
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
-    if operator_confirmed is not True:
-        raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
+    confirm_pass(operator_confirmed)
     device = device or find_scanner()
     use_direct_libsane = (
         bool(device and device.startswith("epsonds:" if calibration else "epsonds:net:"))
@@ -2035,6 +2039,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     middle of it: the cards have been through the scanner and need not be fed again.
     """
     check_batch_name(batch)   # before the scan, so that a typo does not cost a feeder load
+    confirm_pass(operator_confirmed)
     scanner_evidence.storage_ready(library, batch, pilot_cards)
     turned_sides = ("back",) if flip else ("front",)
     folder = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"

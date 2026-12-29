@@ -154,7 +154,7 @@ def test_disk_failure_rolls_back_only_new_media_and_reuses_archive(tmp_path, mon
             raise OSError("simulated disk full")
         patch.setattr(capture, "write_catalogue", full)
         with pytest.raises(capture.CaptureError, match="disk full"):
-            capture.scan_into_library(tmp_path, "Stack", device=DEVICE)
+            capture.scan_into_library(tmp_path, "Stack", operator_confirmed=True, device=DEVICE)
     assert list(unrelated.parent.iterdir()) == [unrelated]
     saved, = app.list_failed_scans(tmp_path)
     assert saved["pages"] == 2
@@ -176,7 +176,7 @@ def test_reported_failure_after_publication_never_removes_committed_files(tmp_pa
     monkeypatch.setattr(capture, "scan_pages", pages)
     monkeypatch.setattr(capture, "write_catalogue", interrupted)
     with pytest.raises(capture.CaptureError, match="late failure"):
-        capture.scan_into_library(tmp_path, "Stack", device=DEVICE)
+        capture.scan_into_library(tmp_path, "Stack", operator_confirmed=True, device=DEVICE)
     folder, = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     assert capture.import_folder(folder, tmp_path, "Stack") == []
     row, = app.read_catalogue(tmp_path)[1]
@@ -203,7 +203,7 @@ def test_incomplete_transfer_remains_visible_and_cannot_be_paired(tmp_path, monk
 
     monkeypatch.setattr(capture, "scan_pages", interrupted)
     with pytest.raises(capture.CaptureError, match="communication lost.*kept"):
-        capture.scan_into_library(tmp_path, "Box", device=DEVICE)
+        capture.scan_into_library(tmp_path, "Box", operator_confirmed=True, device=DEVICE)
     saved, = app.list_failed_scans(tmp_path)
     assert saved["pages"] == 1
     folder = tmp_path / capture.FAILED_SCANS_DIR / saved["name"]
@@ -373,7 +373,7 @@ def test_files_changed_while_review_was_open_are_not_published_or_discarded(tmp_
 
     monkeypatch.setattr(capture, "scan_pages", feeder)
     with pytest.raises(capture.CaptureError):
-        capture.scan_into_library(tmp_path, "Stack", device=DEVICE, on_check=changed)
+        capture.scan_into_library(tmp_path, "Stack", operator_confirmed=True, device=DEVICE, on_check=changed)
     assert not app.read_catalogue(tmp_path)[1] and incoming[0].is_dir()
     assert (incoming[0] / "page_0001.tif").is_file() and (incoming[0] / "page_0002.tif").is_file()
 
@@ -385,7 +385,7 @@ def test_no_feed_if_the_library_output_was_redirected(tmp_path, folder):
     library.mkdir()
     (library / folder).symlink_to(outside, target_is_directory=True)
     with pytest.raises(capture.CaptureError, match="outside"):
-        capture.scan_into_library(library, "Stack", device=DEVICE)
+        capture.scan_into_library(library, "Stack", operator_confirmed=True, device=DEVICE)
     assert not list(outside.iterdir())
 
 
@@ -419,7 +419,7 @@ def interrupted(*a, **kw):
     os._exit(83)
 capture.scan_pages = stub
 capture.write_catalogue = interrupted
-capture.scan_into_library(Path(sys.argv[2]), "Stack", device="offline-stub")
+capture.scan_into_library(Path(sys.argv[2]), "Stack", device="offline-stub", operator_confirmed=True)
 """
     done = subprocess.run([sys.executable, "-B", "-c", script, str(source), str(library)], timeout=25)
     assert done.returncode == 83
@@ -461,7 +461,7 @@ def test_both_sides_are_identical_is_a_persistent_repair_hold(tmp_path, monkeypa
         shutil.copyfile(first, second)
         return [first, second]
     monkeypatch.setattr(capture, "scan_pages", same)
-    capture.scan_into_library(tmp_path, "Stack", device=DEVICE)
+    capture.scan_into_library(tmp_path, "Stack", operator_confirmed=True, device=DEVICE)
     row, = app.read_catalogue(tmp_path)[1]
     assert capture.pair_flagged(row) and app_cards.needs_look(row)
     assert not identify.needs_read(row) and not app_cards.measured_row(tmp_path, row)
@@ -647,4 +647,59 @@ def test_retry_after_publication_never_discards_a_load_with_damaged_crops(tmp_pa
         api.retry_failed_scan({"name": folder["name"]})
     assert app.list_failed_scans(tmp_path) and len(app.read_catalogue(tmp_path)[1]) == 1
     assert capture.archived_source(tmp_path, row, "front") is not None
+    api.close()
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"loose_confirmed": True}, {"request_id": "stub-fresh-key"},
+    {"request_id": "stub-fresh-key", "loose_confirmed": 1},
+    {"request_id": "stub-fresh-key", "loose_confirmed": "yes"},
+    {"upload_id": "camera-image-id", "loose_confirmed": True},
+    {"request_id": "stub-fresh-key", "loose_confirmed": True, "protected": True},
+])
+def test_no_unconfirmed_scan_or_calibration_reaches_discovery_or_a_spool(tmp_path, options):
+    api = sync_api(tmp_path)
+    try:
+        assert api.ping()["feeder_confirmation"] is True
+        with pytest.raises(ApiError):
+            api.scan({"batch": "Stack"} | options)
+        with pytest.raises(ApiError):
+            api.calibrate({"profile": "300-card", "edge": "A"} | options)
+        assert not (tmp_path / ".scan_requests").exists()
+        assert not (tmp_path / capture.FAILED_SCANS_DIR).exists()
+    finally:
+        api.close()
+
+
+@pytest.mark.parametrize("confirmation", [None, False, 1, "true"])
+def test_lower_level_consent_is_never_implied(tmp_path, confirmation):
+    from card_grading import calibration
+
+    kw = {} if confirmation is None else {"operator_confirmed": confirmation}
+    with pytest.raises(capture.CaptureError, match="Confirm a fresh load"):
+        capture.scan_into_library(tmp_path, "Stack", device=DEVICE, **kw)
+    with pytest.raises(capture.CaptureError, match="Confirm a fresh load"):
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, **kw)
+    assert not list(tmp_path.iterdir())
+
+
+def test_lost_response_consumes_consent_even_before_discovery_finishes(tmp_path, monkeypatch):
+    attempts = []
+
+    def unplugged(*_):
+        attempts.append(True)
+        raise capture.CaptureError("connection lost")
+
+    monkeypatch.setattr(capture, "find_scanner", unplugged)
+    api = sync_api(tmp_path)
+    options = {"request_id": "single-confirmation", "loose_confirmed": True}
+    with pytest.raises(capture.CaptureError, match="connection lost"):
+        api.scan(options | {"batch": "Stack"})
+    api.close()
+    api = sync_api(tmp_path)
+    with pytest.raises(capture.CaptureError, match="already requested"):
+        api.scan(options | {"batch": "Other"})
+    with pytest.raises(capture.CaptureError, match="already requested"):
+        api.calibrate(options | {"profile": "300-card", "edge": "A"})
+    assert len(attempts) == 1
     api.close()

@@ -669,8 +669,9 @@ def valid_setup(card_count, feed, flipped) -> bool:
 def scan_pass(library: Path, session: str, profile: str, edge: str, device: str, *,
               card_count: int = 1, feed: str = "long", flipped: bool = False,
               card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS,
-              on_process=None, stop_event=None, on_progress=None, operator_confirmed=True) -> dict:
+              on_process=None, stop_event=None, on_progress=None, operator_confirmed: bool | None = None) -> dict:
     """Record one physical feed. A partial capture stays on disk but cannot enter a comparison."""
+    capture.confirm_pass(operator_confirmed)
     if not available(profile):
         raise ValueError("This calibration setting is unavailable on this computer")
     if not valid_setup(card_count, feed, flipped):
