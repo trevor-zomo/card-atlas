@@ -60,6 +60,15 @@ if TYPE_CHECKING:
     from card_grading.app import CardApp
 
 
+# The original server would start transport on the old paths, ignoring a new
+# confirmation or receipt. A client that checked an updated server must still
+# fail closed if the address changes between its last check and the actual POST.
+# Normalize only known device actions, before the existing revision and library checks.
+_FEEDER_POSTS = {path + "/v1": path for path in (
+    "/api/scan", "/api/scan/ff680w", "/api/calibration", "/api/calibration/inspect",
+)}
+
+
 def _accepts_gzip(header: str) -> bool:
     """Use gzip only when the client explicitly accepts it with a positive weight."""
     for item in header.split(","):
@@ -338,7 +347,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     asked = urllib.parse.parse_qs(url.query).get("refresh", [""])[0].lower() not in (
                         "", "0", "false", "no")
                     self._json(app.asked_again(app.grader_state(refresh=True)) if asked else app.grader_state())
-                elif url.path == "/api/scanners":
+                elif url.path in ("/api/scanners", "/api/scanners/v1"):
                     self._json(app.list_scanners())
                 elif url.path == "/api/calibration":
                     session = urllib.parse.parse_qs(url.query).get("session", [""])[0]
@@ -393,6 +402,7 @@ def make_handler(app: CardApp, check_host: bool = True,
         def do_POST(self) -> None:   # noqa: N802
             def respond() -> None:
                 path = urllib.parse.urlsplit(self.path).path
+                path = _FEEDER_POSTS.get(path, path)
                 stopping = app.running("scan") if path == "/api/cancel" else None
                 images = ("/api/upload", "/api/upload/scans", "/api/capture/check",
                           "/api/repairs/preview", "/api/repairs/apply")

@@ -320,7 +320,9 @@ def post(api, path, options, during_read=lambda: None):
 
 
 @pytest.mark.parametrize("path,settings", [("/api/scan", SCAN), ("/api/calibration", CALIBRATE)])
-def test_http_confirmation_cannot_span_another_pass_or_lack_revision(api, path, settings):
+@pytest.mark.parametrize("suffix", ["", "/v1"])
+def test_http_confirmation_cannot_span_another_pass_or_lack_revision(api, path, settings, suffix):
+    path += suffix
     before = api.jobs_view()["feeder_revision"]
     assert post(api, path, settings)[0] == 409
 
@@ -331,6 +333,52 @@ def test_http_confirmation_cannot_span_another_pass_or_lack_revision(api, path, 
 
     assert post(api, path, settings | dict(request_id="other-pass", feeder_revision=before), new_pass)[0] == 409
     assert api.jobs["scan"] is None
+
+
+@pytest.mark.parametrize("path,settings", [
+    ("/api/scan", SCAN),
+    ("/api/scan/ff680w", SCAN | dict(resolution=600, full_area=False, single_sided=False, pilot_cards=1)),
+    ("/api/calibration", CALIBRATE),
+])
+def test_versioned_pass_uses_same_guards_and_cannot_replay_on_old_path(api, path, settings, monkeypatch):
+    from card_grading import card_driver, strict_jpeg
+
+    monkeypatch.setattr(card_driver, "pilot_available", lambda: True)
+    monkeypatch.setattr(strict_jpeg, "decoder", lambda: forbidden)
+    monkeypatch.setattr(capture, "scanner_installed", lambda: True)
+    assert api.ping()["feeder_routes_v1"] is True
+    submitted = []
+
+    def take_receipt(name, work, **options):
+        submitted.append(options["request_id"])
+        return {"request_id": options["request_id"]}
+
+    api.start = take_receipt  # Accept the job but never run discovery or transport.
+    body = settings | {"feeder_revision": api.jobs_view()["feeder_revision"]}
+    assert post(api, path + "/v2", body)[0] == 404
+    assert post(api, path + "/v1", body | dict(library_key="changed"))[0] == 409
+    assert post(api, path + "/v1", body | dict(loose_confirmed=False))[0] == 400
+    assert post(api, path + "/v1", body) == (200, {"request_id": settings["request_id"]})
+    # Treat the first reply as lost. Both paths must share the spent receipt.
+    for attempt in (path + "/v1", path):
+        status, result = post(api, attempt, body)
+        assert status == 409 and "already requested" in result["error"]
+    assert submitted == [settings["request_id"]]
+
+
+def test_versioned_inspection_and_discovery_only_dispatch_the_reviewed_action(api, monkeypatch):
+    recorded = []
+    monkeypatch.setattr(api, "list_scanners", lambda: recorded.append("discover") or {"installed": True})
+    monkeypatch.setattr(api, "inspect_scanner", lambda body: recorded.append(body) or {"kind": "inspection"})
+    handler = object.__new__(app.make_handler(api))
+    handler.headers = {"Host": "localhost", "X-Card-Library": dashboard.source(api.library)["key"]}
+    answers = []
+    handler._json = lambda obj, status=200: answers.append((int(status), obj))
+    handler.path = "/api/scanners/v1"
+    handler.do_GET()
+    assert answers == [(200, {"installed": True})]
+    assert post(api, "/api/calibration/inspect/v1", {"device": SCAN["device"]}) == (200, {"kind": "inspection"})
+    assert recorded == ["discover", {"device": SCAN["device"]}]
 
 
 @pytest.mark.parametrize("identified", [False, True])

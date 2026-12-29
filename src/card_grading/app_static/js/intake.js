@@ -267,6 +267,8 @@ async function checkCaptureSupport(body, feeder = false, privateDriver = false) 
     throw new Error("The server can’t use a scanner. Check the scanner software or use Photos or Folder.");
   if (feeder && info.feeder_confirmation !== true)
     throw new Error("Update CardAtlas on the library computer to confirm feeder passes. You can still use Photos or Folder.");
+  if (feeder && info.feeder_routes_v1 !== true)
+    throw new Error("Update CardAtlas on the library computer before using the scanner. Photos and Folder are still available.");
   if (feeder && info.feeder_receipts !== true)
     throw new Error("Update CardAtlas on the library computer to track individual feeder passes. You can still use Photos or Folder.");
   if (feeder && body.second_look && info.reviewed_rescans !== true)
@@ -316,7 +318,7 @@ function scannerPass(purpose, target) {
     ...(pilotMode && {pilot_cards:count}), ...rescanFields(second, target)
   };
   if (![300, 600].includes(body.resolution)) return;
-  return {purpose, body, count, path:pilotMode ? "/api/scan/ff680w" : "/api/scan",
+  return {purpose, body, count, path:pilotMode ? "/api/scan/ff680w/v1" : "/api/scan/v1",
     title:pilotMode ? "FF-680W pilot" : directed ? "Standard rescan" : "Standard feeder pass",
     detail:[body.resolution + " dpi", body.single_sided ? "Fronts only" : "Duplex",
       pilotMode ? "JPEG 100 · Overscan + paper end" : body.full_area ? "Full area" : "Standard area",

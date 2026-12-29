@@ -582,6 +582,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "version": 1,
             "protected_cards": True,
             "protected_retries": True,
+            "feeder_routes_v1": True,
             "feeder_confirmation": True,
             "feeder_receipts": True,
             "reviewed_rescans": True,

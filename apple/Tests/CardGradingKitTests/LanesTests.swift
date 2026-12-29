@@ -95,7 +95,7 @@ private final class LaneServer: URLProtocol, @unchecked Sendable {
 }
 
 private let guardedPing = """
-{"ok":true,"app":"card-grading","scanner":true,"feeder_confirmation":true,"ff680w_pilot":true,
+{"ok":true,"app":"card-grading","scanner":true,"feeder_routes_v1":true,"feeder_confirmation":true,"ff680w_pilot":true,
  "guided_rescans":true,"targeted_rescans":true,"reviewed_rescans":true,"protected_cards":true,"library":"/data/my_cards"}
 """
 private let scannerList = """
@@ -490,8 +490,8 @@ struct LanesTests {
         try await settle(resumed)
         #expect(LaneServer.requests(to: "/api/upload").count == 2)
         #expect(await resumed.uploadQueue.captures().count == 1)
-        #expect(LaneServer.requests(to: "/api/scanners").isEmpty)
-        #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+        #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty)
+        #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
         resumed.stopUploads()
     }
 
@@ -590,11 +590,11 @@ struct LanesTests {
         let jobs = Counter()
         LaneServer.handler = { method, path, _ in
             switch (method, path) {
-            case ("GET", "/api/scanners"): return (200, scannerList)
+            case ("GET", "/api/scanners/v1"): return (200, scannerList)
             case ("GET", "/api/ping"): return (200, guardedPing)
             case ("GET", "/api/jobs"): return (200, reviewed)
             case ("GET", "/api/failed_scans"): return (200, "[]")
-            case ("POST", "/api/scan"), ("POST", "/api/scan/ff680w"), ("POST", "/api/import"),
+            case ("POST", "/api/scan/v1"), ("POST", "/api/scan/ff680w/v1"), ("POST", "/api/import"),
                  ("POST", "/api/failed_scans/retry"), ("POST", "/api/upload"):
                 jobs.add()
                 return (200, job(41 + jobs.value, "Test", lane: "scan", kind: "scan", state: "done"))
@@ -805,7 +805,7 @@ struct LanesTests {
                 case "/api/state": return (200, state(jobs: empty, queue: queue("queued", read: 1, cards: 1)))
                 case "/api/jobs": return (200, #"{"scan":null,"work":null,"revision":"other-device"}"#)
                 case "/api/ping": return (200, guardedPing)
-                case "/api/scanners": return (200, scannerList)
+                case "/api/scanners/v1": return (200, scannerList)
                 default: return (404, "{}")
                 }
             }
@@ -818,7 +818,7 @@ struct LanesTests {
             #expect(LaneServer.requests(to: "/api/state").count == refreshes + 1)
             #expect(store.canFindScanners && !store.canScan && !store.scannersLoaded && store.canImportFolder)
             #expect(store.reviewFeeder() == nil && LaneServer.requests(to: "/api/ping").isEmpty)
-            #expect(LaneServer.requests(to: "/api/scanners").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty)
 
             store.scanBatch = "box03"
             store.selectedDevice = "other:flatbed"
@@ -827,12 +827,12 @@ struct LanesTests {
             #expect(pass.message.contains("other:flatbed") && pass.message.contains("second.test"))
             await store.refreshJobs()
             #expect(store.selectedDevice == "other:flatbed" && store.canScan)
-            #expect(LaneServer.requests(to: "/api/scanners").count == 1)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").count == 1)
             #expect(LaneServer.requests(to: "/api/ping").count == 1)
             // Another explicit search invalidates the open dialog even if it finds the same device.
             await store.loadScanners(notify: true)
             await store.startScan(confirmed: pass)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
             let original = try #require(store.state.cards.first)
             store.prepareRescan(for: original)
             store.selectedDevice = "no-longer-attached"
@@ -854,18 +854,19 @@ struct LanesTests {
             store.state = try JSONDecoder().decode(AppState.self, from: Data(state(jobs: nil, queue: nil).utf8))
             store.connectionStatus = .online
             store.scanBatch = "box03"
-            for ping in [#"{"library":"/data/my_cards","ff680w_pilot":true}"#,
+            for ping in [guardedPing.replacingOccurrences(of: #""feeder_routes_v1":true,"#, with: ""),
+                         #"{"library":"/data/my_cards","ff680w_pilot":true}"#,
                          #"{"library":"/data/my_cards","feeder_confirmation":"true"}"#,
-                         #"{"library":"/data/my_cards","feeder_confirmation":true,"ok":false}"#,
-                         #"{"library":"/data/my_cards","feeder_confirmation":true,"app":"another"}"#,
-                         #"{"library":"/data/my_cards","feeder_confirmation":true,"scanner":false}"#,
-                         #"{"library":"/other","feeder_confirmation":true}"#, "not JSON"] {
+                         #"{"library":"/data/my_cards","feeder_routes_v1":true,"feeder_confirmation":true,"ok":false}"#,
+                         #"{"library":"/data/my_cards","feeder_routes_v1":true,"feeder_confirmation":true,"app":"another"}"#,
+                         #"{"library":"/data/my_cards","feeder_routes_v1":true,"feeder_confirmation":true,"scanner":false}"#,
+                         #"{"library":"/other","feeder_routes_v1":true,"feeder_confirmation":true}"#, "not JSON"] {
                 LaneServer.handler = { _, path, _ in path == "/api/ping" ? (200, ping) : (200, scannerList) }
                 await store.loadScanners(notify: true)
                 #expect(!store.canScan && store.scanners.isEmpty && !store.scannerNotice.isEmpty)
                 #expect(store.canImportFolder && !store.needsFeederCheck)
             }
-            #expect(LaneServer.requests(to: "/api/scanners").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty)
             var pending = LaneServer.delayNext("/api/ping").makeAsyncIterator()
             let search = Task { await store.loadScanners(notify: true) }
             let answer = try #require(await pending.next())
@@ -876,7 +877,7 @@ struct LanesTests {
             answer(200, guardedPing)
             await search.value
             #expect(!store.scannersLoaded && store.scanners.isEmpty && !store.isLoadingScanners)
-            #expect(LaneServer.requests(to: "/api/scanners").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty)
             store.jobs.scan = JobStatus(number: 1, name: "Scan", state: "running", message: "", log: [], cancellable: false)
             let count = LaneServer.requests(to: "/api/ping").count
             await store.loadScanners(notify: true)
@@ -919,7 +920,7 @@ struct LanesTests {
         LaneServer.handler = { method, path, body in
             switch path {
             case "/api/ping": return (200, server)
-            case "/api/scan": return (200, scanResult(legacy ? nil : body["request_id"] as? String, state: "running"))
+            case "/api/scan/v1": return (200, scanResult(legacy ? nil : body["request_id"] as? String, state: "running"))
             case "/api/state": return (200, state(jobs: #"{"scan":null,"work":null,"revision":"review-v1"}"#, queue: nil))
             default: return handler(method, path, body)
             }
@@ -930,8 +931,8 @@ struct LanesTests {
         await store.startScan(confirmed: pass)
         store.pollTask?.cancel()
         #expect(store.isScanLaneBusy && !store.needsFeederCheck && store.preparedTarget != nil)
-        #expect(LaneServer.requests(to: "/api/scan").first?["feeder_revision"] as? String == "guard-A")
-        return try #require(LaneServer.requests(to: "/api/scan").first?["request_id"] as? String)
+        #expect(LaneServer.requests(to: "/api/scan/v1").first?["feeder_revision"] as? String == "guard-A")
+        return try #require(LaneServer.requests(to: "/api/scan/v1").first?["request_id"] as? String)
     }
 
     @Test("An accepted running pass remains unresolved after relaunch or switching servers")
@@ -957,7 +958,7 @@ struct LanesTests {
                 #expect(returned.feederCheckComplete && returned.needsFeederCheck)
                 returned.acknowledgeFeederCheck()
                 #expect(returned.canFindScanners && !returned.needsFeederCheck)
-                #expect(LaneServer.requests(to: "/api/scan").count == 1)
+                #expect(LaneServer.requests(to: "/api/scan/v1").count == 1)
             }
         }
     }
@@ -1002,7 +1003,7 @@ struct LanesTests {
                 }
                 store.feederProfile = .ff680w
                 store.pilotDevice = "epsonds:net:pretend"
-                let route = "/api/scan/ff680w"
+                let route = "/api/scan/ff680w/v1"
                 let pass = try #require(store.reviewFeeder())
                 var post = LaneServer.delayNext(route).makeAsyncIterator()
                 let task = Task { await store.startScan(confirmed: pass) }
@@ -1024,7 +1025,7 @@ struct LanesTests {
                 #expect(store.needsFeederCheck == (reply != "match"))
                 #expect(store.canScan == (reply == "match"))
                 #expect(store.jobs.scan?.isRunning != true)
-                #expect(LaneServer.requests(to: route).count == 1 && LaneServer.requests(to: "/api/scan").isEmpty)
+                #expect(LaneServer.requests(to: route).count == 1 && LaneServer.requests(to: "/api/scan/v1").isEmpty)
                 #expect(LaneServer.destinations(for: "/api/jobs") == ["key-A"])
             }
         }
@@ -1058,7 +1059,7 @@ struct LanesTests {
                 store.scanSecondLook = second
                 let review = try #require(store.reviewFeeder())
                 await store.startScan(confirmed: review)
-                #expect(!store.needsFeederCheck && LaneServer.requests(to: "/api/scan").isEmpty)
+                #expect(!store.needsFeederCheck && LaneServer.requests(to: "/api/scan/v1").isEmpty)
             }
             #expect(LaneServer.requests(to: "/api/jobs").count == 5)
         }
@@ -1090,7 +1091,7 @@ struct LanesTests {
             try await prepareFeeder(store)
             @MainActor func respondAfterPoll(_ number: Int, observed: Int) async throws {
                 let pass = try #require(store.reviewFeeder())
-                var posted = LaneServer.delayNext("/api/scan").makeAsyncIterator()
+                var posted = LaneServer.delayNext("/api/scan/v1").makeAsyncIterator()
                 let sending = Task { await store.startScan(confirmed: pass) }
                 let finish = try #require(await posted.next())
                 let done = job(observed, "Scan into box03", lane: "scan", kind: "scan", state: "done")
@@ -1104,7 +1105,7 @@ struct LanesTests {
             #expect(store.canScan && !store.needsFeederCheck)
             try await respondAfterPoll(12, observed: 13)
             #expect(store.needsFeederCheck && !store.canScan)
-            #expect(LaneServer.requests(to: "/api/scan").count == 2)
+            #expect(LaneServer.requests(to: "/api/scan/v1").count == 2)
         }
     }
 
@@ -1122,13 +1123,13 @@ struct LanesTests {
             }
             await store.refresh()
             #expect(store.canFindScanners && !store.canScan)
-            #expect(LaneServer.requests(to: "/api/scanners").count == 1)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").count == 1)
             await store.loadScanners(notify: false)
             await store.startScan(confirmed: review)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
             let current = try #require(store.reviewFeeder())
             await store.startScan(confirmed: current)
-            #expect(LaneServer.requests(to: "/api/scan").count == 1)
+            #expect(LaneServer.requests(to: "/api/scan/v1").count == 1)
         }
     }
 
@@ -1137,7 +1138,8 @@ struct LanesTests {
         try await withStore { store in
             try await prepareFeeder(store)
             let legacy = guardedPing.replacingOccurrences(of: #""feeder_confirmation":true,"#, with: "")
-            for ping in [legacy, "not JSON", #"{"feeder_confirmation":true}"#,
+            let oldRoutes = guardedPing.replacingOccurrences(of: #""feeder_routes_v1":true,"#, with: "")
+            for ping in [legacy, oldRoutes, "not JSON", #"{"feeder_routes_v1":true,"feeder_confirmation":true}"#,
                          guardedPing.replacingOccurrences(of: "/data/my_cards", with: "/different")] +
                 ["false", "1", #""true""#, "null"].map({ flag in
                     guardedPing.replacingOccurrences(of: #""feeder_confirmation":true"#, with: #""feeder_confirmation":\#(flag)"#)
@@ -1154,9 +1156,9 @@ struct LanesTests {
                     #expect(store.canImportFolder && !store.needsFeederCheck)
                 }
             }
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
-            #expect(LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
-            #expect(LaneServer.requests(to: "/api/scanners").count == 1)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").count == 1)
             // The ordinary pass used to skip this suspension entirely.
             store.feederProfile = .standard
             let pass = try #require(store.reviewFeeder())
@@ -1167,7 +1169,7 @@ struct LanesTests {
             answer(200, guardedPing)
             await scan.value
             #expect(!store.isSubmittingFeeder && !store.needsFeederCheck && store.canScan)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
         }
     }
 
@@ -1182,15 +1184,15 @@ struct LanesTests {
                 LaneServer.handler = { _, path, _ in
                     switch path {
                     case "/api/ping": return (200, ping)
-                    case "/api/scanners": return (200, scannerList)
-                    case "/api/scan", "/api/scan/ff680w": return (200, job(41, "Scan", lane: "scan", kind: "scan"))
+                    case "/api/scanners/v1": return (200, scannerList)
+                    case "/api/scan/v1", "/api/scan/ff680w/v1": return (200, job(41, "Scan", lane: "scan", kind: "scan"))
                     default: return (404, "{}")
                     }
                 }
             }
             serve("A")
             await store.loadScanners(notify: false)
-            #expect(LaneServer.destinations(for: "/api/scanners") == [nil, "A"])
+            #expect(LaneServer.destinations(for: "/api/scanners/v1") == [nil, "A"])
             for key in ["B", nil] {
                 serve(key)
                 for profile in [FeederProfile.standard, .ff680w] {
@@ -1201,11 +1203,11 @@ struct LanesTests {
                     #expect(store.toastMessage?.contains("library changed") == true)
                 }
             }
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             serve("A")
             let pass = try #require(store.reviewFeeder())
             await store.startScan(confirmed: pass)
-            #expect(LaneServer.destinations(for: "/api/scan/ff680w") == ["A"])
+            #expect(LaneServer.destinations(for: "/api/scan/ff680w/v1") == ["A"])
             #expect(store.isScanLaneBusy && !store.needsFeederCheck)
         }
     }
@@ -1227,11 +1229,11 @@ struct LanesTests {
             await store.startScan(confirmed: abandoned)
             let wrongAction = try #require(store.reviewFeeder())
             await store.startCloserLookScan(confirmed: wrongAction)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
 
             let handler = try #require(LaneServer.handler)
             LaneServer.handler = { method, path, body in
-                if path == "/api/scan" { return (503, #"{"error":"Press Scan feeder again."}"#) }
+                if path == "/api/scan/v1" { return (503, #"{"error":"Press Scan feeder again."}"#) }
                 return handler(method, path, body)
             }
             let pass = try #require(store.reviewFeeder())
@@ -1240,7 +1242,7 @@ struct LanesTests {
             #expect(store.toastMessage?.contains("Check jobs and Saved scans") == true)
             #expect(store.toastMessage?.contains("Press Scan feeder again") == false)
             await store.startScan(confirmed: pass)
-            #expect(LaneServer.requests(to: "/api/scan").count == 1)
+            #expect(LaneServer.requests(to: "/api/scan/v1").count == 1)
             store.acknowledgeFeederCheck()
             #expect(!store.canScan && store.reviewFeeder(.closerLook) == nil)
             await store.checkFeederStatus()
@@ -1248,8 +1250,8 @@ struct LanesTests {
             LaneServer.handler = handler
             let closer = try #require(store.reviewFeeder(.closerLook))
             await store.startCloserLookScan(confirmed: closer)
-            let posts = LaneServer.requests(to: "/api/scan")
-            #expect(posts.count == 2 && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            let posts = LaneServer.requests(to: "/api/scan/v1")
+            #expect(posts.count == 2 && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             let ids = posts.compactMap { ($0["request_id"] as? String).flatMap(UUID.init(uuidString:)) }
             #expect(Set(ids).count == 2)
             for post in posts {
@@ -1288,7 +1290,7 @@ struct LanesTests {
                 LaneServer.handler = { _, path, _ in
                     switch path {
                     case "/api/ping": return (200, guardedPing)
-                    case "/api/scan", "/api/scan/ff680w": return reply
+                    case "/api/scan/v1", "/api/scan/ff680w/v1": return reply
                     case "/api/jobs": return (200, #"{"scan":null,"work":null,"revision":"review-v1","feeder_revision":"guard-A"}"#)
                     case "/api/failed_scans": return (200, "[]")
                     default: return (404, "{}")
@@ -1311,11 +1313,11 @@ struct LanesTests {
                 store.acknowledgeFeederCheck()
                 #expect(store.canScan)
                 await store.startScan(confirmed: otherWindow)
-                let sent = LaneServer.requests(to: "/api/scan") + LaneServer.requests(to: "/api/scan/ff680w")
+                let sent = LaneServer.requests(to: "/api/scan/v1") + LaneServer.requests(to: "/api/scan/ff680w/v1")
                 #expect(sent.count == index + 1)
                 #expect(Set(sent.compactMap { $0["request_id"] as? String }).count == sent.count)
             }
-            #expect(LaneServer.requests(to: "/api/scanners").count == 1)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").count == 1)
             #expect(LaneServer.requests(to: "/api/ping").count == replies.count + 1)
         }
     }
@@ -1335,11 +1337,11 @@ struct LanesTests {
                 LaneServer.handler = { _, path, _ in
                     switch path {
                     case "/api/ping": return (200, guardedPing)
-                    case "/api/scan": return (URLError.networkConnectionLost.rawValue, "")
+                    case "/api/scan/v1": return (URLError.networkConnectionLost.rawValue, "")
                     case "/api/state": return (200, state(jobs: empty, queue: nil))
                     case "/api/jobs": return (200, jobs)
                     case "/api/failed_scans": return (200, pages)
-                    case "/api/scanners": return (200, scannerList)
+                    case "/api/scanners/v1": return (200, scannerList)
                     default: return (404, "{}")
                     }
                 }
@@ -1383,7 +1385,7 @@ struct LanesTests {
             await reopened.checkFeederStatus()
             reopened.acknowledgeFeederCheck()
             #expect(!reopened.needsFeederCheck && !reopened.canScan && reopened.canFindScanners)
-            #expect(LaneServer.requests(to: "/api/scanners").count == 1 && LaneServer.requests(to: "/api/scan").count == 1)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").count == 1 && LaneServer.requests(to: "/api/scan/v1").count == 1)
         }
     }
 
@@ -1460,8 +1462,8 @@ struct LanesTests {
             #expect(LaneServer.requests(to: "/api/ping").isEmpty)
             #expect(LaneServer.requests(to: "/api/failed_scans/delete").isEmpty)
             #expect(LaneServer.requests(to: "/api/failed_scans/retry").isEmpty)
-            #expect(LaneServer.requests(to: "/api/scanners").isEmpty && LaneServer.requests(to: "/api/scan").isEmpty)
-            #expect(LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty && LaneServer.requests(to: "/api/scan/v1").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             store.state.failedScans[3].missing = 2
             store.acknowledgeFeederCheck()
             #expect(!store.feederCheckComplete && store.needsFeederCheck)
@@ -1517,7 +1519,7 @@ struct LanesTests {
             #expect(LaneServer.requests(to: "/api/failed_scans/delete").isEmpty)
             store.state.failedScans = [complete]
             await store.startScan(confirmed: review)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             await store.retryFailedScan(complete)
             let requests = LaneServer.requests(to: "/api/failed_scans/retry")
             let request = try #require(requests.first)
@@ -2135,7 +2137,7 @@ struct LanesTests {
             LaneServer.handler = { _, path, _ in
                 switch path {
                 case "/api/ping": return (200, guardedPing)
-                case "/api/scan": return (200, active)
+                case "/api/scan/v1": return (200, active)
                 default: return (URLError.notConnectedToInternet.rawValue, "")
                 }
             }
@@ -2156,7 +2158,7 @@ struct LanesTests {
             await store.checkFeederStatus()
             #expect(!store.pollDisconnected && store.feederCheckComplete && !store.canScan)
             store.acknowledgeFeederCheck()
-            #expect(store.canScan && LaneServer.requests(to: "/api/scan").count == 1)
+            #expect(store.canScan && LaneServer.requests(to: "/api/scan/v1").count == 1)
         }
     }
 
@@ -2187,7 +2189,7 @@ struct LanesTests {
                 await store.startScan(confirmed: pass)
                 await store.startScan(confirmed: pass)
             }
-            let posts = LaneServer.requests(to: "/api/scan/ff680w")
+            let posts = LaneServer.requests(to: "/api/scan/ff680w/v1")
             #expect(posts.compactMap { $0["pilot_cards"] as? Int } == counts)
             #expect(Set(posts.compactMap { ($0["request_id"] as? String).flatMap(UUID.init(uuidString:)) }).count == counts.count)
             for post in posts {
@@ -2196,7 +2198,7 @@ struct LanesTests {
                 #expect(post["full_area"] as? Bool == false && post["single_sided"] as? Bool == false)
                 #expect(post["loose_confirmed"] as? Bool == true && post["check_before_add"] as? Bool == true)
             }
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
             #expect(store.scanSingleSided && store.scanFullArea && store.scanResolution == 300)
         }
     }
@@ -2222,7 +2224,7 @@ struct LanesTests {
                     requestID: UUID(), pilotCards: 3, rescanRevision: "review-v1")
                 Issue.record("A multi-card Second look reached the pilot endpoint")
             } catch APIError.httpError(412, _) {}
-            let posts = LaneServer.requests(to: "/api/scan/ff680w")
+            let posts = LaneServer.requests(to: "/api/scan/ff680w/v1")
             #expect(posts.count == 2)
             #expect(posts.allSatisfy { $0["pilot_cards"] as? Int == 1 && $0["second_look"] as? Bool == true })
             #expect(posts.allSatisfy { $0["rescan_revision"] as? String == "review-v1" })
@@ -2270,9 +2272,9 @@ struct LanesTests {
                 try await send(.ff680w, valid, 20)
                 Issue.record("A 20-card pass was submitted")
             } catch APIError.httpError(412, _) {}
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             try await send(.ff680w, valid, 3)
-            let body = try #require(LaneServer.requests(to: "/api/scan/ff680w").first)
+            let body = try #require(LaneServer.requests(to: "/api/scan/ff680w/v1").first)
             #expect(body["resolution"] as? Int == 600 && body["pilot_cards"] as? Int == 3)
             #expect(body["single_sided"] as? Bool == false && body["full_area"] as? Bool == false)
         }
@@ -2315,13 +2317,13 @@ struct LanesTests {
             store.feederProfile = .standard
             reply(200, guardedPing)
             await sending.value
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             #expect(store.preparedTarget == target && !store.needsFeederCheck)
             let confirmed = try #require(store.reviewFeeder())
             await store.startScan(confirmed: confirmed)
-            let requests = LaneServer.requests(to: "/api/scan")
+            let requests = LaneServer.requests(to: "/api/scan/v1")
             let body = try #require(requests.first)
-            #expect(requests.count == 1 && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(requests.count == 1 && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             #expect(body["single_sided"] as? Bool == false && body["second_look"] as? Bool == true)
             #expect(body["rescan_target"] as? String == target.cardID && body["rescan_stamp"] as? String == target.stamp)
             #expect(body["rescan_code"] as? String == target.code && body["device"] as? String == store.pilotDevice)
@@ -2359,7 +2361,7 @@ struct LanesTests {
             } catch APIError.httpError(412, _) {}
             #expect(!store.isPreparingFolder && store.preparedTarget == draft.target)
             #expect(LaneServer.requests(to: "/api/import").isEmpty && LaneServer.requests(to: "/api/upload").isEmpty)
-            #expect(LaneServer.requests(to: "/api/scanners").isEmpty && LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scanners/v1").isEmpty && LaneServer.requests(to: "/api/scan/v1").isEmpty)
         }
     }
 
@@ -2431,7 +2433,7 @@ struct LanesTests {
                 let review = try #require(store.reviewFeeder())
                 await store.startScan(confirmed: review)
             }
-            #expect(LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
             LaneServer.handler = { _, path, _ in
                 switch path {
                 case "/api/ping": return (200, guardedPing)
@@ -2443,13 +2445,13 @@ struct LanesTests {
             let failed = try #require(store.reviewFeeder())
             await store.startScan(confirmed: failed)
             await store.startScan(confirmed: failed)
-            #expect(LaneServer.requests(to: "/api/scan/ff680w").count == 1)
+            #expect(LaneServer.requests(to: "/api/scan/ff680w/v1").count == 1)
             #expect(store.needsFeederCheck)
             await store.checkFeederStatus()
             store.acknowledgeFeederCheck()
             await store.loadScanners(notify: false)
             #expect(store.feederProfile == .ff680w && !store.canScan && store.pilotDevice.isEmpty)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
         }
     }
 
@@ -2488,8 +2490,8 @@ struct LanesTests {
                 try await store.scanSessionCard(card, step: "once", confirmed: stale)
                 Issue.record("An expired guided pass was submitted")
             } catch APIError.httpError(409, _) {}
-            let posts = LaneServer.requests(to: "/api/scan/ff680w")
-            #expect(posts.count == 2 && LaneServer.requests(to: "/api/scan").isEmpty)
+            let posts = LaneServer.requests(to: "/api/scan/ff680w/v1")
+            #expect(posts.count == 2 && LaneServer.requests(to: "/api/scan/v1").isEmpty)
             #expect(posts.first?["rescan_step"] == nil && posts.last?["rescan_step"] as? String == "once")
             for post in posts {
                 #expect(post["rescan_revision"] as? String == "review-v1" && post["closer_ids"] == nil)
@@ -2522,7 +2524,7 @@ struct LanesTests {
             }
             for i in store.state.cards.indices { store.state.cards[i].closerLook = "" }
             #expect(store.reviewFeeder(.closerLook) == nil)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
         }
     }
 
@@ -2558,7 +2560,7 @@ struct LanesTests {
             #expect(store.requiresNonFeederCapture(original))
             #expect(!store.canReviewFeeder(.guided(target)) && !store.canReviewFeeder(.closerLook))
             #expect(store.captureConflict(store.captureDraft(sessionTarget: target)) == nil)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
         }
     }
 
@@ -2585,7 +2587,7 @@ struct LanesTests {
             store.state.cards[0].closerLook = "Corner"
             store.state.cards[0].setAside = "Worth grading"
             #expect(!store.canReviewFeeder(.closerLook))
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty)
         }
     }
 
@@ -2629,7 +2631,7 @@ struct LanesTests {
             #expect(request["revision"] as? String == saved.revision)
             #expect(LaneServer.destinations(for: path) == ["A"] && request["check_before_add"] as? Bool == true)
             #expect(request["loose_confirmed"] == nil && request["request_id"] == nil)
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
         }
     }
 
@@ -2674,7 +2676,7 @@ struct LanesTests {
                 let request = try #require(LaneServer.requests(to: path).last)
                 #expect(request["loose_confirmed"] == nil && request["request_id"] == nil && request["pilot_cards"] == nil)
             }
-            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
         }
     }
 
@@ -3021,9 +3023,9 @@ struct LanesTests {
                 LaneServer.handler = { _, path, _ in
                     switch path {
                     case "/api/state": return (200, snapshot)
-                    case "/api/scanners": return (200, scannerList)
+                    case "/api/scanners/v1": return (200, scannerList)
                     case "/api/ping":
-                        return (200, #"{"feeder_confirmation":true,"library":"/data/my_cards","library_key":"\#(key)"}"#)
+                        return (200, #"{"feeder_routes_v1":true,"feeder_confirmation":true,"library":"/data/my_cards","library_key":"\#(key)"}"#)
                     default: return (404, "{}")
                     }
                 }
@@ -3039,12 +3041,12 @@ struct LanesTests {
             let triage = Task { await store.setTriage(cards: [card], status: .submit) }
             let finishTriage = try #require(await triaged.next())
             store.scanBatch = "box03"
-            var scanned = LaneServer.delayNext("/api/scan").makeAsyncIterator()
+            var scanned = LaneServer.delayNext("/api/scan/v1").makeAsyncIterator()
             let review = try #require(store.reviewFeeder())
             let scan = Task { await store.startScan(confirmed: review) }
             let finishScan = try #require(await scanned.next())
-            #expect(LaneServer.destinations(for: "/api/scanners") == ["A"])
-            #expect(LaneServer.destinations(for: "/api/scan") == ["A"])
+            #expect(LaneServer.destinations(for: "/api/scanners/v1") == ["A"])
+            #expect(LaneServer.destinations(for: "/api/scan/v1") == ["A"])
 
             // The URL, library path and card IDs all match. Only the verified key changes.
             serve("B")
@@ -3751,8 +3753,8 @@ struct LanesTests {
             case ("GET", "/api/jobs"):
                 return (200, "{\"scan\": null, \"work\": \(labelling), \"queue\": \(reading)}")
             case ("GET", "/api/ping"): return (200, guardedPing)
-            case ("GET", "/api/scanners"): return (200, scannerList)
-            case ("POST", "/api/scan"):
+            case ("GET", "/api/scanners/v1"): return (200, scannerList)
+            case ("POST", "/api/scan/v1"):
                 return (200, job(21, "Scan into box03", lane: "scan", kind: "scan"))
             case ("POST", "/api/cancel"):
                 return (200, labelling)
@@ -3763,7 +3765,7 @@ struct LanesTests {
         await store.refresh()
         #expect(store.connectionStatus.isOnline && store.hasLanes)
         #expect(!store.isScanLaneBusy && store.isWorkLaneBusy)
-        #expect(!store.canScan && store.canFindScanners && LaneServer.requests(to: "/api/scanners").isEmpty)
+        #expect(!store.canScan && store.canFindScanners && LaneServer.requests(to: "/api/scanners/v1").isEmpty)
         await store.loadScanners(notify: false)
         #expect(store.canScan && store.canTakeCardsIn && !store.canRunTools)
         #expect(store.scannerRow == nil)
@@ -3780,7 +3782,7 @@ struct LanesTests {
         await store.startScan(confirmed: review)
         #expect(store.isScanLaneBusy && store.isWorkLaneBusy && !store.canScan)
         #expect(store.scannerRow?.title == "Scanning into box03")
-        #expect(LaneServer.requests(to: "/api/scan").last?["batch"] as? String == "box03")
+        #expect(LaneServer.requests(to: "/api/scan/v1").last?["batch"] as? String == "box03")
         // stopping says which lane
         await store.cancelJob(in: .work)
         #expect(LaneServer.requests(to: "/api/cancel").last?["lane"] as? String == "work")

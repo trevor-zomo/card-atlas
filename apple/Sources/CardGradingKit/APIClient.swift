@@ -193,7 +193,7 @@ public struct APIClient: Sendable {
         let url = try makeURL(path: path, query: query)
         var req = URLRequest(url: url)
         req.httpMethod = method
-        if path == "/api/ping" || path == "/api/scanners" {
+        if path == "/api/ping" || path == "/api/scanners/v1" {
             req.cachePolicy = .reloadIgnoringLocalCacheData
             req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         }
@@ -358,6 +358,9 @@ public struct APIClient: Sendable {
         guard info.feederConfirmation else {
             throw APIError.httpError(412, "Update the library server to require a fresh confirmation for each feeder pass. No scanner request was sent.")
         }
+        guard info.feederRoutesV1 else {
+            throw APIError.httpError(412, "Update CardAtlas on the library computer before using the scanner. No scanner request was sent.")
+        }
         guard !pilot || info.ff680wPilot else {
             throw APIError.httpError(412, "This server does not support the FF-680W pilot. No scanner request was sent.")
         }
@@ -373,7 +376,7 @@ public struct APIClient: Sendable {
     func discoverScanners(pilot: Bool, validate: (@MainActor @Sendable () throws -> Void)? = nil)
     async throws -> (devices: ScannersResponse, server: PingInfo) {
         let info = try await checkFeeder(pilot: pilot)
-        var request = try makeRequest(path: "/api/scanners", timeout: 20)
+        var request = try makeRequest(path: "/api/scanners/v1", timeout: 20)
         request.setValue(info.libraryKey, forHTTPHeaderField: "X-Card-Library")
         try await validate?()
         try Task.checkCancellation()
@@ -1114,7 +1117,9 @@ public struct APIClient: Sendable {
         payload["rescan_stamp"] = target?.stamp
         payload["rescan_code"] = target?.code
         payload["rescan_step"] = target?.step
-        var request = try makeRequest(path: pilot ? "/api/scan/ff680w" : "/api/scan", method: "POST",
+        // A server rollback after the last GET must leave this route unhandled.
+        // Never fall back to an unversioned device endpoint on a failed POST.
+        var request = try makeRequest(path: pilot ? "/api/scan/ff680w/v1" : "/api/scan/v1", method: "POST",
                                       body: JSONSerialization.data(withJSONObject: payload))
         request.setValue(info.libraryKey, forHTTPHeaderField: "X-Card-Library")
         try Task.checkCancellation()

@@ -694,8 +694,13 @@ $("cal-inspect").onclick = async () => {
   calSubmitting = "inspection";
   gateCalibration();
   try {
-    trackJob(await requestJSON("/api/calibration/inspect", {method:"POST", redirect:"error",
-      headers:{"Content-Type":"application/json"}, body:JSON.stringify({device:$("cal-device").value})}));
+    const device = $("cal-device").value, discovery = scannerDiscovery;
+    await checkCaptureSupport({}, true, true);
+    if (discovery !== scannerDiscovery || device !== $("cal-device").value || !listedScanner(device) ||
+        document.hidden || disconnected() || busy("scan") || feedReview || feedPosting || feedRecovery)
+      throw new Error("Scanner setup changed. No hardware check was sent.");
+    trackJob(await requestJSON("/api/calibration/inspect/v1", {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify({device})}));
   } catch (error) {
     toast(error.message);
   } finally {
@@ -712,7 +717,7 @@ function calibrationPass() {
   const body = {session:calibrationData.session, profile, edge, device:$("cal-device").value,
     card_count:calCount(), feed:calFeed(), flipped:calFlipped(),
     ...(options.detail || options.double_feed !== "default" ? {capture_options:options} : {})};
-  return {purpose:"calibration", path:"/api/calibration", body, count:body.card_count, title:"Calibration pass",
+  return {purpose:"calibration", path:"/api/calibration/v1", body, count:body.card_count, title:"Calibration pass",
     selection:$("cal-session").value, request:calRequest, privateDriver:calCardDriver(),
     detail:calName(profile) + calExtra(options) + " · Duplex · " + nice(body.feed) + " edge " + edge +
       " first · " + (body.flipped ? "Flipped" : "Original face up")};

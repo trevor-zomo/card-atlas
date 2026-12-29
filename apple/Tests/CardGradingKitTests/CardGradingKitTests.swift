@@ -45,12 +45,12 @@ struct CardGradingKitTests {
         config.protocolClasses = [MockURLProtocol.self]
         let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
         defer { MockURLProtocol.handler = nil }
-        for route in ["/api/ping", "/api/scanners", "/api/scan"] {
+        for route in ["/api/ping", "/api/scanners/v1", "/api/scan/v1"] {
             let seen = RequestLog()
             MockURLProtocol.handler = { request in
                 let url = request.url!
                 seen.record(path: url.path, query: "", body: Data())
-                if url.path == "/api/ping" || url.path == "/api/scanners" {
+                if url.path == "/api/ping" || url.path == "/api/scanners/v1" {
                     #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
                     #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
                 }
@@ -59,35 +59,35 @@ struct CardGradingKitTests {
                                             headerFields: ["Location": "http://library.test/replacement"])!, Data())
                 }
                 return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
-                        Data(#"{"feeder_confirmation":true}"#.utf8))
+                        Data(#"{"feeder_routes_v1":true,"feeder_confirmation":true}"#.utf8))
             }
             do {
-                if route == "/api/scanners" { _ = try await api.fetchScanners() }
+                if route == "/api/scanners/v1" { _ = try await api.fetchScanners() }
                 else {
                     _ = try await api.startScan(profile: .standard, batch: "box03", resolution: 300, device: "test", fullArea: false,
                                                 flip: false, singleSided: false, secondLook: false, requestID: UUID())
                 }
                 Issue.record("Accepted a redirect at \(route)")
             } catch APIError.networkError(_) where route == "/api/ping" {
-            } catch APIError.httpError(307, _) where route == "/api/scanners" {
-            } catch APIError.feederStatusUnknown(307) where route == "/api/scan" {}
+            } catch APIError.httpError(307, _) where route == "/api/scanners/v1" {
+            } catch APIError.feederStatusUnknown(307) where route == "/api/scan/v1" {}
             #expect(seen.last(path: route) != nil && seen.last(path: "/replacement") == nil)
-            if route != "/api/scan" { #expect(seen.last(path: "/api/scan") == nil) }
+            if route != "/api/scan/v1" { #expect(seen.last(path: "/api/scan/v1") == nil) }
         }
     }
 
-    @Test("Only JSON booleans advertise the two independent feeder safeguards")
+    @Test("Only JSON booleans advertise independent feeder safeguards")
     func feederCapabilities() throws {
         func ping(_ json: String) throws -> PingInfo {
             try JSONDecoder().decode(PingInfo.self, from: Data(json.utf8))
         }
-        let ordinary = try ping(#"{"feeder_confirmation":true}"#)
-        #expect(ordinary.feederConfirmation && !ordinary.ff680wPilot)
+        let ordinary = try ping(#"{"feeder_routes_v1":true,"feeder_confirmation":true}"#)
+        #expect(ordinary.feederConfirmation && ordinary.feederRoutesV1 && !ordinary.ff680wPilot)
         let legacy = try ping(#"{"ff680w_pilot":true}"#)
-        #expect(!legacy.feederConfirmation && legacy.ff680wPilot)
+        #expect(!legacy.feederConfirmation && !legacy.feederRoutesV1 && legacy.ff680wPilot)
         for value in ["false", "1", "null", #""true""#, "[]", "{}"] {
-            let info = try ping(#"{"feeder_confirmation":\#(value),"ff680w_pilot":\#(value),"protected_cards":true}"#)
-            #expect(!info.feederConfirmation && !info.ff680wPilot && info.protectedCards)
+            let info = try ping(#"{"feeder_routes_v1":\#(value),"feeder_confirmation":\#(value),"ff680w_pilot":\#(value),"protected_cards":true}"#)
+            #expect(!info.feederConfirmation && !info.feederRoutesV1 && !info.ff680wPilot && info.protectedCards)
             let malformed = try ping(#"""
             {"targeted_rescans":\#(value),"guided_rescans":\#(value),"protected_cards":\#(value),"protected_retries":\#(value)}
             """#)
@@ -106,11 +106,11 @@ struct CardGradingKitTests {
         MockURLProtocol.handler = { request in
             let url = request.url!
             seen.record(path: url.path, query: "", body: Data())
-            if url.path == "/api/scan/ff680w" {
+            if url.path == "/api/scan/ff680w/v1" {
                 return (HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil,
                                         headerFields: ["Location": "http://library.test/api/scan"])!, Data())
             }
-            let body = url.path == "/api/ping" ? #"{"feeder_confirmation":true,"ff680w_pilot":true}"# : #"{"number":42,"state":"running"}"#
+            let body = url.path == "/api/ping" ? #"{"feeder_routes_v1":true,"feeder_confirmation":true,"ff680w_pilot":true}"# : #"{"number":42,"state":"running"}"#
             return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
         }
         defer { MockURLProtocol.handler = nil }
@@ -119,7 +119,8 @@ struct CardGradingKitTests {
                 fullArea: false, flip: false, singleSided: false, secondLook: false, requestID: UUID(), pilotCards: 1)
             Issue.record("The confirmed pilot followed a redirect")
         } catch APIError.feederStatusUnknown(307) {}
-        #expect(seen.last(path: "/api/scan/ff680w") != nil && seen.last(path: "/api/scan") == nil)
+        #expect(seen.last(path: "/api/scan/ff680w/v1") != nil && seen.last(path: "/api/scan/v1") == nil)
+        #expect(seen.last(path: "/api/scan") == nil && seen.last(path: "/api/scan/ff680w") == nil)
     }
 
     @Test("Protected cards retain prices and an owner grade without offering automatic estimates")
@@ -459,8 +460,8 @@ struct CardGradingKitTests {
             switch url.path {
             case "/api/capture/check": body = #"{"items":\#(items)}"#
             case "/api/capture/decision": body = #"{"accepted":true}"#
-            case "/api/ping": body = #"{"feeder_confirmation":true}"#
-            case "/api/scan": body = #"{"number":1,"lane":"scan","kind":"scan","state":"running"}"#
+            case "/api/ping": body = #"{"feeder_routes_v1":true,"feeder_confirmation":true}"#
+            case "/api/scan/v1": body = #"{"number":1,"lane":"scan","kind":"scan","state":"running"}"#
             default:
                 body = #"{"number":1,"name":"Import","state":"running","step":"review","quality_review":{"token":"current","total":1,"items":\#(items)}}"#
             }
@@ -477,7 +478,7 @@ struct CardGradingKitTests {
                                     flip: false, singleSided: false, secondLook: false, requestID: UUID())
         _ = try await api.retryFailedScan(name: "test", batch: "b")
         let job = try await api.startImportFolder(batch: "b", folder: "/mock", singleSided: false, secondLook: false)
-        for path in ["/api/scan", "/api/failed_scans/retry", "/api/import"] {
+        for path in ["/api/scan/v1", "/api/failed_scans/retry", "/api/import"] {
             #expect(seen.last(path: path)?.json["check_before_add"] as? Bool == true)
         }
         let review = try #require(job.qualityReview)
@@ -669,21 +670,21 @@ struct CardGradingKitTests {
                                            requestID: UUID(), rescanRevision: "current")
             Issue.record("Prepared scans still need the feeder safeguard")
         } catch APIError.httpError(412, _) {}
-        #expect(seen.last(path: "/api/scan") == nil)
-        ping = #"{"feeder_confirmation":true,"targeted_rescans":true,"library":"/cards"}"#
+        #expect(seen.last(path: "/api/scan/v1") == nil)
+        ping = #"{"feeder_routes_v1":true,"feeder_confirmation":true,"targeted_rescans":true,"library":"/cards"}"#
         do {
             _ = try await client.startScan(profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false,
                                            flip: false, singleSided: false, secondLook: true, target: target,
                                            requestID: UUID(), rescanRevision: "current")
             Issue.record("An earlier server cannot recheck a review revision")
         } catch APIError.httpError(412, _) {}
-        #expect(seen.last(path: "/api/scan") == nil)
-        ping = #"{"feeder_confirmation":true,"targeted_rescans":true,"reviewed_rescans":true,"library":"/cards"}"#
+        #expect(seen.last(path: "/api/scan/v1") == nil)
+        ping = #"{"feeder_routes_v1":true,"feeder_confirmation":true,"targeted_rescans":true,"reviewed_rescans":true,"library":"/cards"}"#
         _ = try await client.startScan(profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false,
                                        flip: false, singleSided: false, secondLook: true, target: target,
                                        requestID: UUID(), rescanRevision: "current")
-        #expect(seen.last(path: "/api/scan")?.json["rescan_revision"] as? String == "current")
-        for path in ["/api/import", "/api/upload", "/api/scan"] {
+        #expect(seen.last(path: "/api/scan/v1")?.json["rescan_revision"] as? String == "current")
+        for path in ["/api/import", "/api/upload", "/api/scan/v1"] {
             let body = try #require(seen.last(path: path)?.json)
             #expect(body["rescan_target"] as? String == original.cardId)
             #expect(body["rescan_stamp"] as? String == original.scannedAt)
@@ -722,8 +723,8 @@ struct CardGradingKitTests {
             let body: String
             switch url.path {
             case "/api/ping":
-                body = #"{"feeder_confirmation":true,"targeted_rescans":true,"reviewed_rescans":true,"guided_rescans":\#(supportsSteps),"library":"/cards"}"#
-            case "/api/scan": body = #"{"number":3,"state":"running","lane":"scan","kind":"scan"}"#
+                body = #"{"feeder_routes_v1":true,"feeder_confirmation":true,"targeted_rescans":true,"reviewed_rescans":true,"guided_rescans":\#(supportsSteps),"library":"/cards"}"#
+            case "/api/scan/v1": body = #"{"number":3,"state":"running","lane":"scan","kind":"scan"}"#
             case "/api/jobs": body = #"{"scan":null,"work":null}"#
             case "/api/upload": body = #"{"error":"This session moved on."}"#
             default: body = #"{"number":3,"state":"running"}"#
@@ -744,7 +745,7 @@ struct CardGradingKitTests {
                                             secondLook: true, target: target)
         let outcome = await UploadQueueRunner.run(queue: reopened, transport: api, retryFailed: false, destination: destination)
         #expect(outcome == .finished)
-        for path in ["/api/scan", "/api/upload", "/api/import"] {
+        for path in ["/api/scan/v1", "/api/upload", "/api/import"] {
             #expect(seen.last(path: path)?.json["rescan_step"] as? String == "once")
         }
         let retained = try #require(await reopened.captures().first)
@@ -1904,8 +1905,8 @@ struct CardGradingKitTests {
             let ok = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             switch (request.httpMethod, url.path) {
             case ("GET", "/api/ping"):
-                return (ok, Data(#"{"feeder_confirmation":true,"reviewed_rescans":true}"#.utf8))
-            case ("POST", "/api/scan"):
+                return (ok, Data(#"{"feeder_routes_v1":true,"feeder_confirmation":true,"reviewed_rescans":true}"#.utf8))
+            case ("POST", "/api/scan/v1"):
                 return (ok, Data(#"{"number":3,"state":"running","lane":"scan","kind":"scan"}"#.utf8))
             case ("GET", "/api/reader"):
                 let body = "{\"url\":\"http://spark1:8001\",\"model\":\"card-reader\",\"reachable\":true,\"detail\":\"\",\"checked_at\":\"2026-11-20T21:04:33+00:00\"}"
@@ -1944,8 +1945,8 @@ struct CardGradingKitTests {
             profile: .standard, batch: "box01", resolution: 600, device: "mock", fullArea: false, flip: false, singleSided: false,
             secondLook: true, requestID: UUID(), rescanRevision: "current"
         )
-        #expect(seen.last(path: "/api/scan")?.json["resolution"] as? Int == 600)
-        #expect(seen.last(path: "/api/scan")?.json["second_look"] as? Bool == true)
+        #expect(seen.last(path: "/api/scan/v1")?.json["resolution"] as? Int == 600)
+        #expect(seen.last(path: "/api/scan/v1")?.json["second_look"] as? Bool == true)
         _ = try await client.startImportFolder(batch: "box01", folder: "/tmp/scans", singleSided: false, secondLook: false)
         _ = try await client.uploadCards(
             batch: "box01", cards: [CardUploadItem(frontJPEG: Data([0xFF, 0xD8]))], uploadId: "capture-1"
@@ -1953,7 +1954,7 @@ struct CardGradingKitTests {
         _ = try await client.startProcess(redo: false, batch: "box01")
         _ = try await client.startIdentify(redo: true, batch: "")
         _ = try await client.retryFailedScan(name: "box02-20261119-100000", batch: "box02")
-        for path in ["/api/scan", "/api/import", "/api/upload", "/api/process", "/api/identify", "/api/failed_scans/retry"] {
+        for path in ["/api/scan/v1", "/api/import", "/api/upload", "/api/process", "/api/identify", "/api/failed_scans/retry"] {
             let body = try #require(seen.last(path: path)?.json, "no request seen for \(path)")
             #expect(body["url"] == nil, "\(path) still sends a reader address")
             #expect(body["model"] == nil, "\(path) still sends a model name")

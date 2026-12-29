@@ -90,7 +90,7 @@ let requests = 0;
 const answers = pathname => pathname === "/api/state" ? state
   : pathname === "/api/ping" ? {ok:true, app:"card-grading", scanner:state.scanner, library_key:state.home?.source?.key,
     library:state.library, protected_cards:true, protected_retries:true, ff680w_pilot:true,
-    targeted_rescans:true, guided_rescans:true, feeder_confirmation:true, feeder_receipts:true, reviewed_rescans:true}
+    targeted_rescans:true, guided_rescans:true, feeder_confirmation:true, feeder_routes_v1:true, feeder_receipts:true, reviewed_rescans:true}
   : pathname === "/api/capture/check" ? {items:[]}
   : pathname === "/api/jobs" ? { ...state.jobs, queue: state.queue }
   : pathname === "/api/reader" ? state.reader || {}
@@ -140,6 +140,8 @@ const settled = () => new Promise(resolve => setTimeout(resolve, 60));
 const feedRequests = [];
 function feedSettings(url, options) {
   const body = JSON.parse(options.body);
+  assert.ok(["/api/scan/v1", "/api/scan/ff680w/v1", "/api/calibration/v1"].includes(url),
+    "A replaced server must never receive an unversioned feeder action");
   assert.equal(options.method, "POST");
   assert.equal(options.redirect, "error");
   assert.equal(options.headers["X-Card-Library"], state.home.source.key);
@@ -156,7 +158,7 @@ function feedSettings(url, options) {
   assert.ok(!feedRequests.some(r => r.body.request_id === body.request_id), "Each pass needs a new UUID");
   const marker = JSON.parse(kept["cards.pendingFeeder"]);
   assert.deepEqual(marker, {library:state.home.source.key, root:state.library, request_id:body.request_id,
-    kind:url === "/api/calibration" ? "calibration" : "scan"}, "Persist only a reminder before sending a physical request");
+    kind:url === "/api/calibration/v1" ? "calibration" : "scan"}, "Persist only a reminder before sending a physical request");
   feedRequests.push({url, body});
   const {loose_confirmed, request_id, feeder_revision, ...settings} = body;
   return settings;
@@ -217,7 +219,7 @@ async function discoverFixture(scanners) {
   state.scanner = true;
   vm.runInContext("state.scanner = true", page);
   page.fetch = async (url, opts) => {
-    if (url === "/api/scanners") return {ok:true, json:async () => ({installed:true, scanners})};
+    if (url === "/api/scanners/v1") return {ok:true, json:async () => ({installed:true, scanners})};
     if (url === "/api/ping") return {ok:true, json:async () => answers(url)};
     return previous(url, opts);
   };
@@ -264,7 +266,7 @@ async function verifyFeeder(html) {
     assert.equal(attempts.length, before, "Unexpected physical request");
     assert.ok(!dialog.open, "Blocked action left a review open");
   };
-  const send = async (action = open, path = "/api/scan") => {
+  const send = async (action = open, path = "/api/scan/v1") => {
     const before = attempts.length;
     const receipts = feedRequests.length;
     await action();
@@ -274,7 +276,7 @@ async function verifyFeeder(html) {
     assert.equal(feedRequests.length, receipts + 1, "The POST was missing a valid one-use receipt");
     assert.equal(attempts.at(-1), path);
     assert.ok(!dialog.open);
-    if (path !== "/api/calibration") assert.equal(pass().check_before_add, true);
+    if (path !== "/api/calibration/v1") assert.equal(pass().check_before_add, true);
   };
   page.document.querySelector = selector => selector === "main" ? $("main") : null;
   for (const id of ["scan-center","rescan-dialog","sign-in","inbox-dialog"]) {
@@ -288,7 +290,7 @@ async function verifyFeeder(html) {
   page.fetch = async (url, options = {}) => {
     if (!options.method) {
       reads.push(url);
-      if (url === "/api/scanners") {
+      if (url === "/api/scanners/v1") {
         discoveryReads++;
         assert.equal(discoveryReads, refreshes, "Discovery outside an explicit refresh");
         assert.equal(options.redirect, "error");
@@ -354,7 +356,7 @@ async function verifyFeeder(html) {
     if (failure === "wrong-id") return reply({...lane(74), request_id:"different", state:"done"});
     if (typeof failure === "object") return reply({...lane(75), state:"done", request_id:pass().request_id, ...failure});
     if (failure) return reply({error:"Please scan again."}, failure);
-    return reply(state.jobs.scan = {...lane(attempts.length, url === "/api/calibration" ? "calibration" : "scan"),
+    return reply(state.jobs.scan = {...lane(attempts.length, url === "/api/calibration/v1" ? "calibration" : "scan"),
       request_id:pass().request_id});
   };
   const notice = html.match(/<dialog id="feed-dialog"[\s\S]*?<\/dialog>/)[0];
@@ -372,7 +374,7 @@ async function verifyFeeder(html) {
   await run('$("calibration").open = true; loadCalibration("new")');
   assert.ok($("cal-start").disabled && $("cal-inspect").disabled);
   $("calibration").open = false;
-  assert.ok(!reads.includes("/api/scanners"), "Restoring a tab or opening calibration must not contact devices");
+  assert.ok(!reads.includes("/api/scanners/v1"), "Restoring a tab or opening calibration must not contact devices");
   assert.doesNotMatch(html, /first Epson|automatic Epson selection/i);
   ping = {feeder_confirmation:false};
   await $("refreshscanners").onclick();
@@ -478,9 +480,11 @@ async function verifyFeeder(html) {
     dialog.oncancel();
   });
   await expectNoPass(async () => { await open(); run("feedReview.expires = Date.now() - 1"); await confirmFeed(); });
-  await assert.rejects(run('api("/api/scan", {})'), /Review the cards/);
-  await assert.rejects(run('api("/api/calibration", {})'), /Review the cards/);
-  await assert.rejects(run('requestJSON("/api/scan/ff680w", {method:"POST",redirect:"error"})'), /Review the cards/);
+  for (const path of ["/api/scan", "/api/scan/ff680w", "/api/calibration"])
+    await assert.rejects(run('api("' + path + '", {})'), /Review the cards/);
+  await assert.rejects(run('api("/api/scan/v1", {})'), /Review the cards/);
+  await assert.rejects(run('api("/api/calibration/v1", {})'), /Review the cards/);
+  await assert.rejects(run('requestJSON("/api/scan/ff680w/v1", {method:"POST",redirect:"error"})'), /Review the cards/);
   await expectNoPass(async () => { await open(); change("flip", true); await confirmFeed(); });
   await expectNoPass(async () => { await open(); $("batch").value = "box04"; await confirmFeed(); });
   await expectNoPass(async () => { await open(); run('state.home.source.key = "changed"'); await confirmFeed(); });
@@ -513,6 +517,7 @@ async function verifyFeeder(html) {
   for (const bad of [{ok:false}, {ok:1}, {ok:undefined}, {app:"other"}, {app:undefined},
     {library_key:"other"}, {library:"/changed"}, {library:undefined}, {scanner:false}, {scanner:"true"},
     {scanner:undefined}, {feeder_receipts:false}, {feeder_receipts:1}, {feeder_receipts:undefined},
+    {feeder_routes_v1:false}, {feeder_routes_v1:"true"}, {feeder_routes_v1:1}, {feeder_routes_v1:undefined},
     {feeder_confirmation:false}, {feeder_confirmation:1}, {feeder_confirmation:undefined}]) {
     const before = discoveryReads;
     await expectNoPass(async () => { await open(); ping = bad; await confirmFeed(); });
@@ -544,7 +549,7 @@ async function verifyFeeder(html) {
     $("pilot-cards").value = count;
     await expectNoPass(open);
   }
-  const pilotPath = "/api/scan/ff680w";
+  const pilotPath = "/api/scan/ff680w/v1";
   $("fullarea").checked = $("single").checked = true;
   for (const count of [1,3,4,5,10,10]) {
     $("pilot-cards").value = String(count);
@@ -746,7 +751,7 @@ async function verifyFeeder(html) {
   state.jobs.revision = originalRevision;
   whilePosting = async () => {
     await reloadWithFeedReminder();
-    await assert.rejects(run('requestJSON("/api/scan/ff680w", {method:"POST",redirect:"error"})'), /Review the cards/);
+    await assert.rejects(run('requestJSON("/api/scan/ff680w/v1", {method:"POST",redirect:"error"})'), /Review the cards/);
   };
   await send(open, pilotPath);
   whilePosting = null;
@@ -884,19 +889,19 @@ async function verifyFeeder(html) {
   $("cal-device").value = net;
   $("cal-device").onchange();
   await expectNoPass(async () => { $("cal-start").onclick(); $("cal-face").value = "flipped"; await confirmFeed(); });
-  await send($("cal-start").onclick, "/api/calibration");
+  await send($("cal-start").onclick, "/api/calibration/v1");
   assert.equal(pass().card_count, 10);
   assert.ok(pass().flipped && !("pilot_cards" in pass()));
   finish();
   await settled();
   await run('loadCalibration("new")');
-  await send($("cal-start").onclick, "/api/calibration");
+  await send($("cal-start").onclick, "/api/calibration/v1");
   assert.equal(pass().card_count, 1);
   finish();
   await settled();
   failure = 401;
   authReads = 1;
-  await send($("cal-start").onclick, "/api/calibration");
+  await send($("cal-start").onclick, "/api/calibration/v1");
   await settled();
   assert.ok($("cal-start").disabled && !$("feed-recovery").hidden);
   await $("feed-inspect").onclick();
@@ -1174,7 +1179,7 @@ async function verifyFeeder(html) {
   assert.equal(discoveryReads, refreshes);
   page.fetch = fixtureFetch;
   return {confirmed:attempts.length, pilot:attempts.filter(path => path === pilotPath).length,
-    calibration:attempts.filter(path => path === "/api/calibration").length, protected:protectedCount};
+    calibration:attempts.filter(path => path === "/api/calibration/v1").length, protected:protectedCount};
 }
 
 // Use actual buttons and checkboxes for every position. The fake browser
@@ -2566,7 +2571,7 @@ async function verifyPaperGuides() {
         result.folder = JSON.parse(options.body);
         return {ok:true, json:async () => ({already_added:true})};
       }
-      if (url !== "/api/scan") return ordinaryFetch(url, options);
+      if (url !== "/api/scan/v1") return ordinaryFetch(url, options);
       if (!result.firstAttempt) result.firstAttempt = feedSettings(url, options);
       else result.request = feedSettings(url, options);
       const number = result.request ? 8 : 7;
@@ -2751,7 +2756,7 @@ async function verifyPaperGuides() {
         state.identity_queue = {items:[], confirmed:1};
         return reply({confirmed:true, price:"2.61"});
       }
-      if (url === "/api/scan") {
+      if (url === "/api/scan/v1") {
         result.scan = feedSettings(url, options);
         return reply({lane:"scan", kind:"scan", number:1, request_id:feedRequests.at(-1).body.request_id,
           state:"done", log:[], message:"Saved"});
@@ -2883,7 +2888,9 @@ async function verifyPaperGuides() {
   if (flags.includes("--inspection") && !errors.length) {
     const data = JSON.parse(fs.readFileSync(flags[flags.indexOf("--inspection") + 1], "utf8"));
     const posts = [];
+    let inspectionPing = {};
     page.fetch = async (url, options) => {
+      if (url === "/api/ping") return {ok:true, json:async () => ({...answers(url), ...inspectionPing})};
       if (options.method === "POST") {
         posts.push([url, JSON.parse(options.body)]);
         return { ok: true, json: async () => ({ kind: "inspection", number: 1, lane: "scan", state: "running",
@@ -2898,6 +2905,10 @@ async function verifyPaperGuides() {
     await discoverFixture([{device:Object.keys(data.inspections)[0], preferred:true, label:"Test scanner"}]);
     const speed = getElementById("cal-speed");
     const choices = speed.children.map(item => item.value);
+    inspectionPing = {feeder_routes_v1:false};
+    await button.onclick();
+    assert.equal(posts.length, 0, "An older server cannot receive a live inspection request");
+    inspectionPing = {};
     await button.onclick();
     await button.onclick();
     report.inspection = { offline, choices, posts, blocked: getElementById("cal-start").disabled,

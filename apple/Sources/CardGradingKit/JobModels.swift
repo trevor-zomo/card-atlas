@@ -112,6 +112,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var targetedRescans = false
     public var reviewedRescans = false
     public var guidedRescans = false
+    public var feederRoutesV1 = false
     public var feederConfirmation = false
     public var feederReceipts = false
     public var ff680wPilot = false
@@ -127,6 +128,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case targetedRescans = "targeted_rescans"
         case reviewedRescans = "reviewed_rescans"
         case guidedRescans = "guided_rescans"
+        case feederRoutesV1 = "feeder_routes_v1"
         case feederConfirmation = "feeder_confirmation"
         case feederReceipts = "feeder_receipts"
         case ff680wPilot = "ff680w_pilot"
@@ -168,6 +170,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         reviewedRescans = (try? c.decode(Bool.self, forKey: .reviewedRescans)) ?? false
         guidedRescans = (try? c.decode(Bool.self, forKey: .guidedRescans)) ?? false
         // A string or number is never an affirmative hardware capability.
+        feederRoutesV1 = (try? c.decode(Bool.self, forKey: .feederRoutesV1)) ?? false
         feederConfirmation = (try? c.decode(Bool.self, forKey: .feederConfirmation)) ?? false
         // A malformed answer must never downgrade a server that binds each job to a request.
         if c.contains(.feederReceipts) { feederReceipts = try c.decode(Bool.self, forKey: .feederReceipts) }

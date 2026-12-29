@@ -180,7 +180,8 @@ async function requestJSON(path, opts, cache = null) {
   // Feeder passes use a one-shot request. Only the confirmation handler may
   // submit one. Never follow a redirect or replay a pass after signing in.
   const once = opts.redirect === "error";
-  const physical = opts.method === "POST" && ["/api/scan", "/api/scan/ff680w", "/api/calibration"].includes(path);
+  const physical = opts.method === "POST" && ["/api/scan", "/api/scan/ff680w", "/api/calibration"]
+    .some(route => path === route || path === route + "/v1");
   if (physical) {
     if (!once || !feedPosting || feedPermit?.path !== path || feedPermit.body !== opts.body)
       throw new Error("Review the cards loaded for this pass first.");
@@ -602,7 +603,7 @@ async function loadScanners(notifyUser) {
     if (stale()) return;
     if (document.hidden || feedRecovery || disconnected() || busy("scan") || state.scanner !== true)
       throw new Error("Scanner setup changed. Refresh the scanner list when ready.");
-    const info = await requestJSON("/api/scanners", {cache:"no-store", redirect:"error"});
+    const info = await requestJSON("/api/scanners/v1", {cache:"no-store", redirect:"error"});
     if (stale()) return;
     if (info?.installed !== true || !Array.isArray(info.scanners))
       throw new Error("The server couldn’t list scanners. Check the scanner software or use Photos or Folder.");

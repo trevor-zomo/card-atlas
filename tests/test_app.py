@@ -1959,7 +1959,7 @@ def test_check_button_only_posts_inspection_and_blocks_feeding(js_runtime, serve
     assert not report["errors"]
     inspection = report["inspection"]
     assert inspection["offline"] and inspection["blocked"]
-    assert inspection["posts"] == [["/api/calibration/inspect", {"device": device}]]
+    assert inspection["posts"] == [["/api/calibration/inspect/v1", {"device": device}]]
     assert inspection["choices"] == ["default", "fast"]
     assert "Fast" in inspection["choice"] and "Edge B" in inspection["choice"]
     assert inspection["progress"] == "One pass at a time"
@@ -2002,7 +2002,7 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
     assert result["sensitivity"] == ["default", "low", "very-low"] and result["qualityBlocked"]
     assert result["reset"] and "JPEG 100" in result["optionsLabel"] and "Low sensitivity" in result["optionsLabel"]
     request = setup | {"capture_options": {"detail": True, "double_feed": "low"}}
-    assert result["posts"] == [["/api/calibration", request]]
+    assert result["posts"] == [["/api/calibration/v1", request]]
 
 
 @pytest.mark.parametrize("library", ["legacy"], indirect=True)
@@ -3779,7 +3779,7 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     history.write_text(json.dumps(data))
     ui = _load_page(js_runtime, server, tmp_path, "--stack", str(history))
     assert not ui["errors"]
-    assert ui["stack"]["posts"] == [["/api/calibration", options]]
+    assert ui["stack"]["posts"] == [["/api/calibration/v1", options]]
     assert ui["stack"]["feed"] == "short" and ui["stack"]["blocked"]
     assert call(url, confirmed_load(server, options))[0] == 200
     assert wait_for_job(server, "scan")["state"] == "done"
