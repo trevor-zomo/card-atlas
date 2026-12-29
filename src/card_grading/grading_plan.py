@@ -92,10 +92,10 @@ def _group(card, issue, check, gain, target, copies):
         return "inspect", review["warnings"][0] if review["warnings"] else review["limiter"]
     if (own := prices.own_grade(card)) and own > review["ceiling"]:
         return "inspect", f"Your grade of {own} is above the measured limit of {review['ceiling']}."
+    if prices.unconfirmed_price(card):
+        return "price", prices.CHECK_QUOTE
     if not quote(card, "price_ungraded") or "price" in recommendation.lower():
         return "price", reason
-    if prices.unconfirmed_price(card):
-        return "price", "The guide matched only the number. Check the printing and price."
     if recommendation in ("Keep raw", "Below your target"):
         return "raw", reason
     if recommendation != "Consider grading" or gain is None:

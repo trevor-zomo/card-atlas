@@ -66,7 +66,7 @@ def _recommendation(card: dict, settings: dict, own: int | None, comparison: dic
     if not card.get("card_code"):
         return "Check identity", "Confirm the player, year, set and number before comparing prices."
     if prices.unconfirmed_price(card):
-        return "Check identity", "The guide matched only the card number. Confirm the player and printing."
+        return "Check identity", prices.CHECK_QUOTE
     if protection.held(card):
         return "Protected card", protection.ADVICE
     if own is not None and comparison and comparison["above_limit"]:

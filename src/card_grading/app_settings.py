@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from decimal import ROUND_HALF_UP, Decimal
 from http import HTTPStatus
 from pathlib import Path
 
@@ -121,6 +122,11 @@ def _endpoint_setting(name: str, value: object) -> str:
     return ",".join(servers)
 
 
+def _currency_setting(value: int | float) -> float:
+    """Use one cent amount in the planner, client settings and each submission row."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
 def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL,
                   grader_url: str = grader.DEFAULT_GRADER_URL) -> dict:
     """The settings of a library: what its ``settings.json`` says, and the defaults for the rest.
@@ -135,7 +141,8 @@ def load_settings(library: Path, reader_url: str = identify.DEFAULT_URL,
             if isinstance(value, bool):
                 loaded[name] = value
         elif not isinstance(value, bool) and isinstance(value, (int, float)) and 0 <= value < 1e9:
-            loaded[name] = float(value)
+            if (amount := _currency_setting(value)) < 1e9:
+                loaded[name] = amount
     for name, default in ((READER_URL, reader_url), (READER_MODEL, identify.DEFAULT_MODEL), (GRADER_URL, grader_url)):
         loaded[name] = default
         if isinstance(stored.get(name), str):
@@ -167,9 +174,10 @@ def save_settings(library: Path, changes: dict, reader_url: str = identify.DEFAU
         if isinstance(default, bool):
             if not isinstance(value, bool):
                 raise ApiError(f"{name}: true or false")
-        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e9:
+        elif (isinstance(value, bool) or not isinstance(value, (int, float))
+              or not 0 <= value < 1e9 or _currency_setting(value) >= 1e9):
             raise ApiError(f"{name}: an amount such as 25")
-        settings[name] = type(default)(value)
+        settings[name] = value if isinstance(default, bool) else _currency_setting(value)
     kept = {name: settings[name] for name in DEFAULT_SETTINGS}
     kept |= {name: value for name, value in endpoints.items() if value}
     temporary = library / (SETTINGS_FILE + ".tmp")

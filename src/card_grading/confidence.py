@@ -240,8 +240,13 @@ def fine_scale(row: dict) -> bool:
 
 def has_capture(row: dict) -> bool:
     """Empty image columns also occur on manual price comparisons without any scans."""
-    return any(row.get(key) for key in ("front_file", "back_file", "capture_source", "source_digest",
-                                        "folder_originals", "front_backing", "back_backing", "measured_sites"))
+    if any(row.get(key) for key in ("front_file", "back_file", "capture_source", "source_digest",
+                                    "folder_originals", "front_backing", "back_backing", "measured_sites")):
+        return True
+    # Omitting the images of a measured copy cannot turn it into an unbounded manual comparison.
+    return bool(row.get("card_id") and any(row.get(k) not in (None, "") for k in (
+        "corners_seen", "back_corners_seen", "scan_grade", "condition_grade", "centering_worst", "scan_limit",
+        EDGE_COLUMN, scan_backing.COLUMN, scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)))
 
 
 def owner_issue(row: dict) -> str:

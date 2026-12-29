@@ -502,7 +502,8 @@ class CardOpsMixin:
                 "judged_basis": basis,
                 "centering_left_right": "" if paused else row.get("centering_left_right", ""),
                 "centering_top_bottom": "" if paused else row.get("centering_top_bottom", ""),
-                "price_ungraded": row.get("price_ungraded", "") if prices._price(row, "price_ungraded") else "",
+                "price_ungraded": (prices.display_amount(row["price_ungraded"])
+                                   if prices._price(row, "price_ungraded") else ""),
                 "submission_note": reason,
                 "judged_grade": str(judged[0]) if judged else "",
                 "judged_price": f"{judged[1]:.2f}" if judged else "",
@@ -627,7 +628,7 @@ class CardOpsMixin:
             row.update(cleaned)
             if editing_prices:
                 entered = any(row.get(field) for field in prices.PRICE_FIELDS)
-                row.update(price_product=prices.BY_HAND if entered else "", price_note="",
+                row.update(price_product=prices.BY_HAND if entered else "", price_note="", price_binding="",
                            priced_at=datetime.date.today().isoformat() if entered else "")
             if any(field in cleaned for field in CODE_FIELDS):
                 # it is another card now: the prices that were looked up were of the card it was taken for

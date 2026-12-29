@@ -41,7 +41,7 @@ from pathlib import Path
 
 from card_grading import miscut
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, read_catalogue
-from card_grading.identify import _nearly_equal, _surname, _words
+from card_grading.identify import _words
 
 DB_FILE = "prices.db"
 DB_TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal")
@@ -51,7 +51,7 @@ CHECKLIST_FILE = "checklist.csv"
 GRADED_FIELDS = {n: f"price_psa{n}" for n in range(10, 0, -1)}
 PRICE_FIELDS = ("price_ungraded", *reversed(GRADED_FIELDS.values()))
 PRICE_LABELS = {"price_ungraded": "ungraded", **{col: f"PSA {n}" for n, col in GRADED_FIELDS.items()}}
-PRICE_COLUMNS = [*PRICE_FIELDS, "price_dearest", "price_product", "price_note", "priced_at"]
+PRICE_COLUMNS = [*PRICE_FIELDS, "price_dearest", "price_product", "price_note", "priced_at", "price_binding"]
 GUIDE_KEY_COLUMNS = ["year", "brand", "card_number"]
 # Keep all legacy CSV fields in place. Older exports simply omit the final five columns.
 GUIDE_COLUMNS = [*GUIDE_KEY_COLUMNS, "player", "price_ungraded",
@@ -1354,17 +1354,13 @@ def is_api_match(row: dict, product: dict) -> bool:
     if wants_mini != ("mini" in set_words):
         return False
     _, maker, number = card_key(row)
-    if number:
-        parsed = parse_product_name(name)
-        if not parsed or number != set_number(year, maker, parsed["card_number"], parsed["variation"]).lower():
-            return False
-    player = (row.get("player") or "").strip()
-    if player:
-        surname = _surname(player)
-        target_words = [re.sub(r"[^A-Z]", "", w) for w in _words(name + " " + set_name)]
-        if surname and not any(_nearly_equal(surname, word) for word in target_words):
-            return False
-    return True
+    parsed = parse_product_name(name)
+    if not number or not parsed or number != set_number(
+            year, maker, parsed["card_number"], parsed["variation"]).lower():
+        return False
+    # A common surname, photo credit or alternate printing at that number is insufficient.
+    return bool(row.get("player") and _same_printing(
+        row, {"player": name, "card_number": parsed["card_number"]}, alone=False))
 
 
 def fetch_product(query: str, token: str) -> dict | None:
@@ -1417,24 +1413,21 @@ def _upsert_api_entry(library: Path, row: dict, product: dict, amounts: dict[str
     with catalogue_lock(library):
         with contextlib.closing(_connect(library)) as conn:
             with _price_transaction(conn):
-                conn.execute(
-                    "DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ? AND origin = 'api'",
-                    (year, brand_key, num_key),
-                )
-                # Also update existing rows for this exact card key with any newly filled mid-grade / PSA 8 prices
-                existing = _newest_lines([dict(line) for line in conn.execute(
+                records = [dict(line) for line in conn.execute(
                     "SELECT * FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
-                    (year, brand_key, num_key))])
-                if len(existing) == 1:
-                    updates = ", ".join(f"{col} = ?" for col in PRICE_FIELDS)
-                    conn.execute(
-                        f"UPDATE guide SET {updates}, source = ?, as_of = ?, origin = 'api' WHERE id = ?",
-                        (*(amounts[col] or existing[0][col] for col in PRICE_FIELDS), source, as_of, existing[0]["id"]),
-                    )
-                elif not existing:
-                    conn.execute(_INSERT_GUIDE, dict(amounts, year=year, brand=brand, brand_key=brand_key,
-                                                     number_key=num_key, card_number=card_number, player=player,
-                                                     source=source, as_of=as_of, origin="api"))
+                    (year, brand_key, num_key))]
+                # Preserve imported guide rows, including other players and printings at the same number.
+                same = [line for line in records if _same_printing(line, row, alone=False)]
+                prior = _newest_lines([line for line in same if line["origin"] != "api"])
+                old = [line for line in same if line["origin"] == "api"]
+                conn.executemany("DELETE FROM guide WHERE id = ?", [(line["id"],) for line in old])
+                entry = dict(amounts, year=year, brand=brand, brand_key=brand_key, number_key=num_key,
+                             card_number=card_number, player=player, source=source, as_of=as_of, origin="api")
+                if len(prior) == 1:
+                    entry["player"] = prior[0]["player"]
+                if len(old) == 1:
+                    keep_lower_prices(entry, old[0])
+                conn.execute(_INSERT_GUIDE, entry)
 
 
 def _leave_out_freak_sale(library: Path, set_key: tuple[str, str], amounts: dict[str, str]) -> str:
@@ -1514,6 +1507,8 @@ def sync_from_api(
         nonlocal saved
         if not updates:
             return
+        from card_grading import activity, prices
+
         with catalogue_lock(library):
             columns, current = read_catalogue(catalogue_path)
             changed = False
@@ -1522,11 +1517,13 @@ def sync_from_api(
                     continue
                 product, patch = updates.get(card_key(row), ({}, {}))
                 # a misread number puts another player's card under the same key
-                if patch and is_api_match(row, product):
+                if patch and row.get("card_code") and is_api_match(row, product):
+                    prices.forget_prices(row)
                     row.update(patch)
+                    row["price_dearest"] = ""
+                    row["price_binding"] = prices._binding(row)
                     changed = True
             if changed:
-                from card_grading import activity
                 saved = activity.commit(library, "Updated prices", (columns + PRICE_COLUMNS, current), kind="prices",
                                         after_record=activity.continues(saved)) or saved
         updates.clear()
@@ -1551,7 +1548,8 @@ def sync_from_api(
                     found += 1
                     _upsert_api_entry(library, match, product, amounts, as_of)
                     label = f"PriceCharting API: {product.get('console-name', '')} — {product.get('product-name', '')}"
-                    patch = {col: amounts[col] or ("" if redo else match.get(col, "")) for col in PRICE_FIELDS}
+                    # Do not import the first matching copy's saved prices into the rest of the group.
+                    patch = amounts.copy()
                     updates[key] = product, patch | {
                         "price_note": _leave_out_freak_sale(library, key[:2], patch),
                         "price_product": label.strip(" —"),

@@ -39,7 +39,10 @@ from __future__ import annotations
 import argparse
 import csv
 import datetime
+import hashlib
+import json
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
 
@@ -77,6 +80,8 @@ NOTE_NO_PRICES = "the card is listed, but without prices"
 NOTE_NOT_LISTED = "not among the cards of its set that the price guide lists"
 NOTE_NO_GUIDE = "the price guide does not cover this set yet"
 NOTE_BY_NUMBER = "looked up by its card number alone: the card's name was not read with certainty"
+NOTE_COMPARISON = "Comparison only. Confirm the complete title and printing before using this price."
+CHECK_QUOTE = "Confirm the player and printing, then refresh the local price or enter your own."
 
 
 class PriceError(Exception):
@@ -157,6 +162,13 @@ class PriceGuide:
 def _amount(text: str) -> str:
     """An amount of the guide or the catalogue as the catalogue writes it, or nothing when it is none."""
     return pricedb.parse_amount(text)
+
+
+def display_amount(text: str) -> str:
+    """Emit legacy dollars and decimal commas as numeric text without changing the stored entry."""
+    if not text or re.fullmatch(r"[0-9]+(?:\.[0-9]{1,2})?", text):
+        return text
+    return _amount(text)
 
 
 def _same_player(card: str, listed: str) -> bool:
@@ -306,6 +318,36 @@ def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], li
     return GuideQuote(entry, amounts, dearest, omitted)
 
 
+def _resolved_printing(row: dict, chosen: dict, matches: list[dict], listed: list[dict]) -> bool:
+    """A plausible search result is insufficient to fund a submission."""
+    player = row.get("player") or ""
+    name, label = printing_label(player)
+    if not name or not (row.get("card_code") or "").strip() or not all(_key(row)):
+        return False
+    if _needs_printing(player, matches, listed, compare=False):
+        return False
+    title, printing = pricedb.guide_label(chosen)
+    if label:
+        return len(matches) == 1 and (name, label) == (title, printing)
+    # e.g. "De Cinces" and "Decinces" can describe the same printed title.
+    if name != title and not (title and name[0] == title[0] and "".join(name) == "".join(title)):
+        return False
+    return len(matches) == 1 or sum(_base(entry) for entry in matches) == 1 and _base(chosen)
+
+
+_BOUND_FIELDS = (*identify.CODE_FIELDS, "card_code", "price_product", "price_note", "price_dearest", *PRICE_FIELDS)
+
+
+@lru_cache(maxsize=8192)
+def _price_digest(fields: tuple[str, ...]) -> str:
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
+def _binding(row: dict) -> str:
+    """Detect edits and stale automatic listings without parsing a human-readable source label."""
+    return _price_digest(tuple(str(row.get(field) or "") for field in _BOUND_FIELDS))
+
+
 def guide_prices(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide) -> dict:
     """The price columns of a card, from a price guide."""
     return guide_lookup(row, guide)[0]
@@ -335,6 +377,7 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
     if not listed:
         return result | {"price_note": NOTE_NOT_LISTED if key[:2] in guide.sets else NOTE_NO_GUIDE}, None
 
+    candidates = listed
     listed, identity_note = _match_printing(row, listed)
     if not listed:
         return result | {"price_note": identity_note}, None
@@ -359,7 +402,11 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
         notes.append(identity_note)
     if omitted:
         notes.append(omitted)
+    resolved = _resolved_printing(row, entry, listed, candidates)
+    if not resolved and not identity_note and row.get("card_code"):
+        notes.append(NOTE_COMPARISON)
     result["price_note"] = "; ".join(notes)
+    result["price_binding"] = _binding(row | result) if resolved else "review"
     return result, dearest
 
 
@@ -392,10 +439,30 @@ def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = Tru
             price_row(row, library)
 
 
+def _legacy_match(row: dict, product: str) -> bool:
+    """A legacy guide label can corroborate an exact title and number, never infer a printing."""
+    year, maker, number, player = (row.get(k) or "" for k in ("year", "brand", "card_number", "player"))
+    if not all(isinstance(value, str) and value.strip() for value in (year, maker, number, player, product)):
+        return False
+    if identify.card_code(year, maker, number, player) != row.get("card_code"):
+        return False
+    prefix = f"price guide: {player} #{number}".casefold()
+    product = product.casefold()
+    return product == prefix or (product.startswith(prefix + " (") and product.endswith(")"))
+
+
 def unconfirmed_price(row: dict) -> bool:
-    """A number-only listing can remain a search lead without pricing the displayed player."""
-    return row.get("price_product") != BY_HAND and (
-        row.get("price_unconfirmed") is True or NOTE_BY_NUMBER in (row.get("price_note") or ""))
+    """Never treat a stored comparison or a quote for a previous identity as a current price."""
+    product = row.get("price_product") or ""
+    binding = row.get("price_binding") or ""
+    if product == BY_HAND:
+        return bool(binding)
+    note = row.get("price_note") or ""
+    if row.get("price_unconfirmed") is True or NOTE_BY_NUMBER in note or NOTE_COMPARISON in note:
+        return True
+    if binding:
+        return binding == "review" or binding != _binding(row)
+    return bool(row.get("card_id") and product and not _legacy_match(row, product))
 
 
 def _price(row: dict, column: str) -> float:
@@ -544,7 +611,7 @@ def _grading_hold(row: dict) -> str:
     if protection.held(row):
         return protection.PAUSED
     if unconfirmed_price(row):
-        return "Check the player and printing. The guide matched only the card number."
+        return CHECK_QUOTE
     if issue := confidence.capture_issue(row):
         return issue.advice
     if confidence.scan_record(row):
@@ -697,6 +764,9 @@ class GradingOutlook:
                            + f"worth grading: about ${gain:,.0f} after the fee as a PSA {self.judged[0]}"
                            + caveat)
         dearest = _price(row, "price_dearest")
+        if row.get("price_binding") == "review" and NOTE_COMPARISON in (row.get("price_note") or ""):
+            # A valuable possible variation is still a reason to keep this copy out of the feeder.
+            dearest = float(_amount(row.get("price_dearest") or "") or 0)
         if dearest >= keep_value > 0 and dearest > worth:
             reasons.append(f"a variation of this card sells for ${dearest:,.0f}: see which one it is")
         alerts = [part for part in (row.get("alert") or "").split("; ") if part]

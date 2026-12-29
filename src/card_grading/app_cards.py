@@ -187,9 +187,12 @@ def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: fl
         return ""
     if not any(earned is not None and earned >= min_gain for earned in (outlook.gain, outlook.long_gain)):
         # An incomplete inspection can justify another look without valuing the copy at a forecast grade.
-        cap = prices.scan_grade(row)
-        if (not outlook.raw or not cap or row.get("ai_grade") or prices.own_grade(row) or confidence.capture_issue(row)
-                or not any(grade <= cap and prices._price(row, column) >= outlook.raw + outlook.fee + min_gain
+        # An owner's grade can justify inspecting missing evidence, never credit a payout for it.
+        own = prices.own_grade(row)
+        cap = prices.scan_grade(row) or own
+        if (not outlook.raw or not cap or row.get("ai_grade") or confidence.capture_issue(row)
+                or not any(grade <= min(cap, prices.ruled_out_above(row)) and (not own or grade == own)
+                           and prices._price(row, column) >= outlook.raw + outlook.fee + min_gain
                            for grade, column in prices.GRADED_FIELDS.items())):
             return ""
     seen = (row.get("corners_seen") or "").strip()
@@ -268,6 +271,14 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     if view["price_unconfirmed"]:
         # Retain the listing's name and explanation. It belongs to an unconfirmed identity.
         view.update(dict.fromkeys((*prices.PRICE_FIELDS, "price_dearest"), ""))
+        if not view.get("price_note"):
+            view["price_note"] = prices.CHECK_QUOTE
+    else:
+        for column in (*prices.PRICE_FIELDS, "price_dearest"):
+            if view.get(column):
+                view[column] = prices.display_amount(view[column])
+    if own := prices.own_grade(valuation):
+        view["own_grade"] = str(own)
     if not prices.ai_grade(valuation):
         view.update(dict.fromkeys(grader.AI_GRADE_COLUMNS, ""))
     if not prices.condition_grade(valuation):

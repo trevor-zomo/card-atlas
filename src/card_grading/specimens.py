@@ -140,7 +140,7 @@ def _handling_reason(row, settings):
     if row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row):
         return "This copy was flagged for separate handling."
     if prices.unconfirmed_price(row):
-        return "Confirm the player, printing and value first. The guide matched only the card number."
+        return prices.CHECK_QUOTE
     threshold = settings.get("keep_value") or DEFAULT_SETTINGS["keep_value"]
     fee, minimum = settings["fee"], settings["min_gain"]
     raw = prices._price(row, "price_ungraded")
