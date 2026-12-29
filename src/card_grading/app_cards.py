@@ -265,7 +265,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
     version = activity.version(row)
-    if price_issues:
+    if price_issues is not None:
         row = prices.checked_quote(row, price_issues)
     # Only an explicit, current all-clear can supersede the former shared-DPI
     # check. Keep the saved result untouched and withhold its measurements.

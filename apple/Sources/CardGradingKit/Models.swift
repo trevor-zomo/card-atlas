@@ -518,7 +518,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var priceProduct: String
     public var priceNote: String
     public var priceBinding: String?
-    // Extra evidence for a guide title that differs from the literal checklist title.
+    // Extra evidence for a guide caption or a numbered publication credit.
     struct PriceAuthority: Codable, Sendable, Equatable {
         let role: String
         let fields: [String]
@@ -1045,6 +1045,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
                 .pricePsa6, .pricePsa7, .pricePsa8, .pricePsa9, .pricePsa10,
             ]
             if priceAuthority == nil || priceUnconfirmed != false || (try? c.decode(Bool.self, forKey: .unread)) != false ||
+                (priceAuthority?.role == "exact_raw" &&
+                    ((try? c.decode(Bool.self, forKey: .submissionEligible)) != false ||
+                     (c.contains(.miscut) && (try? c.decode(String.self, forKey: .miscut)) != ""))) ||
                 (c.contains(.readWarning) && readWarning == nil) ||
                 !required.allSatisfy({ (try? c.decode(String.self, forKey: $0)) != nil }) {
                 priceUnconfirmed = true

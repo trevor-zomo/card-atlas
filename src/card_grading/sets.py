@@ -209,12 +209,12 @@ def _set_rows(year: str, brand: str, lines: list[str], source: str, as_of: str) 
     checklist = [{"year": year, "brand": brand, "card_number": number, "player": NAMES_SEPARATOR.join(known),
                   "source": source, "as_of": as_of}
                  for number, known in sorted(names.items(), key=lambda item: _number_order(item[0]))]
-    priced = [{"year": year, "brand": brand, "card_number": card["card_number"],
+    listed = [{"year": year, "brand": brand, "card_number": card["card_number"],
                "player": card["name"] + (f" ({card['variation']})" if card["variation"] else "")
                + (" (ROOKIE CARD)" if card["rookie"] else ""),
                **{key: card[key] for key in prices.PRICE_FIELDS}, "source": card["source"] or source, "as_of": as_of}
-              for card in cards if any(card[key] for key in prices.PRICE_FIELDS)]
-    return checklist, priced
+              for card in cards]
+    return checklist, pricedb.guide_printings(listed)
 
 
 def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
@@ -229,7 +229,7 @@ def add_sets(library: Path, listings: Iterable[tuple[str, str, list[str], str]],
             raise SetError(f"More than one list for {year} {brand}. Combine its lines in one file.")
         replacing.add(key)
         cards, entries = _set_rows(year, brand, lines, source, as_of)
-        counts.append((len(cards), len(entries)))
+        counts.append((len(cards), sum(map(pricedb.has_price, entries))))
         checklist.extend(cards)
         priced.extend(entries)
     if not counts:
@@ -281,6 +281,7 @@ def fill_prices(library: Path, listings: Iterable[tuple[str, str, list[str], str
     additions = {}
     for year, brand, lines, source in listings:
         _, entries = _set_rows(year, brand, lines, source, today)
+        entries = [entry for entry in entries if pricedb.has_price(entry)]
         if not entries or any(line.strip() for line in left_out(lines)):
             raise SetError(f"Check the card numbers and prices in the partial list for {year} {brand}.")
         for entry in entries:

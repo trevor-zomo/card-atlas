@@ -429,23 +429,61 @@ def _caption_role(row: dict, fresh: dict, guide: pricedb.SqliteGuide, checklist:
     return ""
 
 
+def _raw_hold(row: dict) -> bool:
+    """A partial product warning or malformed review signal must not release a raw receipt."""
+    return (any(row.get(k, "") != "" for k in ("price_note", "price_dearest", "read_warning", "miscut"))
+            or any(row.get(k, False) is not False for k in ("unread", "price_unconfirmed", "submission_eligible"))
+            or NOTE_PRODUCT.rstrip(".").casefold() in (row.get("identify_note") or "").casefold())
+
+
+class _RawCredit(NamedTuple):
+    """In-memory decision for one raw projection. A decoded receipt has no local authority."""
+
+    fields: tuple[str, ...]
+    source: str
+    date: str
+
+    def matches(self, row: dict) -> bool:
+        return not _raw_hold(row) and self.fields == tuple(row.get(k) for k in _AUTHORITY_FIELDS)
+
+
 class PriceIssues(dict[str, str]):
-    """Warnings only for mapping callers. Caption evidence belongs to this single projection.
+    """Warnings only for mapping callers. Guide evidence belongs to this single projection.
 
     Only a completed local recheck can populate the extra evidence. Copying this as a plain dictionary
     drops it. Bind it to one card and exact quote, and return fresh lists so callers cannot change a later view.
     """
 
-    def __init__(self, warnings: dict[str, str], captions: dict[str, tuple[str, ...]]):
+    def __init__(self, warnings: dict[str, str], captions: dict[str, tuple[str, ...]],
+                 raw: dict[str, tuple[dict, _RawCredit]] | None = None):
         super().__init__(warnings)
         self._captions = captions
+        self._raw = raw or {}
+
+    def project(self, row: dict) -> dict:
+        entry = self._raw.get(row.get("card_id"))
+        if not entry:
+            return row
+        original, receipt = entry
+        if original != row:
+            return row | {"price_binding": "review", "price_note": CHECK_QUOTE}
+        fields = dict(zip(_AUTHORITY_FIELDS, receipt.fields, strict=True))
+        return row | fields | {"price_authority": receipt}
 
     def authority(self, view: dict) -> dict | None:
         cid = view.get("card_id")
-        fields = self._captions.get(cid)
-        if (not fields or cid in self or view.get("price_unconfirmed") is not False or view.get("unread") is not False
-                or view.get("read_warning") or fields[2:] != tuple(view.get(k) for k in _AUTHORITY_FIELDS)):
+        if (cid in self or view.get("price_unconfirmed") is not False or view.get("unread") is not False
+                or view.get("read_warning")):
             return None
+        if entry := self._raw.get(cid):
+            receipt = entry[1]
+            if not receipt.matches(view) or view.get("submission_eligible") is not False:
+                return None
+            fields = ("caption-v1", "exact_raw", *receipt.fields, receipt.source, receipt.date)
+        else:
+            fields = self._captions.get(cid)
+            if not fields or fields[2:] != tuple(view.get(k) for k in _AUTHORITY_FIELDS):
+                return None
         return {"role": fields[1], "fields": list(fields)}
 
 
@@ -590,6 +628,8 @@ def unconfirmed_price(row: dict) -> bool:
             return bool(binding or any(row.get(k) for k in (*PRICE_FIELDS, "price_dearest")))
         if _identity_issue(row):
             return True
+    if isinstance(credit := row.get("price_authority"), _RawCredit):
+        return not credit.matches(row)
     if binding:
         return binding == "review" or binding != _binding(row) or not _guide_suffix(row, product)
     return bool(row.get("card_id") and product and not _legacy_match(row, product))
@@ -1023,6 +1063,89 @@ def _from_guide(row: dict) -> bool:
     return isinstance(product, str) and product.startswith(("price guide: ", "PriceCharting API: "))
 
 
+_ISSUE_SOURCE = re.compile(r"((?:[A-Z]+ )?(?:price guide|issue)) #([1-9][0-9]{0,5})(?: revised)?", re.I | re.ASCII)
+_REGIONAL_SOURCE = re.compile(r"Regional sales \((?:North|East|South|West|Midwest)\) "
+                              r"\((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\)(?: revised)?", re.I | re.ASCII)
+
+
+def _publication(row: dict, source: str, guide: pricedb.SqliteGuide, checklist: pricedb.SqliteChecklist) -> bool:
+    """A publication label cannot contradict the set or name another listed card."""
+    if not (issue := _ISSUE_SOURCE.fullmatch(source)):
+        return bool(_REGIONAL_SOURCE.fullmatch(source))
+    title, number = issue.groups()
+    sport = title.split()[0].lower()
+    if sport in pricedb.SPORTS:
+        # The set importer stores baseball sets under the bare maker.
+        stated = {word.lower() for word in row["brand"].split()} & set(pricedb.SPORTS)
+        if (stated or {"baseball"}) != {sport}:
+            return False
+    key = _key(row | {"card_number": number})
+    entries = [checklist.cards.get(key, {}), *guide.cards.get(key, [])]
+    return not any(name.partition(" (")[0].casefold() == title.casefold() for entry in entries
+                   for name in entry.get("player", "").split(pricedb.NAMES_SEPARATOR))
+
+
+def _printed_maker(row: dict) -> bool:
+    """Match the maker punctuation the two clients can verify on a numbered receipt."""
+    maker = re.sub("[‘’ʼ]", "'", row["brand"])
+    if "'" not in maker:
+        return True
+    left, _, right = maker.partition("'")
+    if not left or not right or not left[-1].isalpha() or not right[0].isalpha():
+        return False
+    if not all(c.isalpha() or c in "0123456789 .&-" for c in left + right):
+        return False
+    return bool(re.fullmatch(r"[0-9]{4}(?:-[0-9]{2})?-[A-Z0-9]*[A-Z]'[A-Z][A-Z0-9]*-[0-9]+-[A-Z]+",
+                             row["card_code"]))
+
+
+def _raw_credit(row: dict, fresh: dict, guide: pricedb.SqliteGuide,
+                checklist: pricedb.SqliteChecklist) -> _RawCredit | None:
+    """Verify the credit from structured fields, never by stripping a second number off a title.
+
+    Early raw receipts could omit the whole source. A bound quote must match every current
+    field before we can show even the raw amount. Neither path can release a graded price.
+    """
+    if (not fresh["price_ungraded"] or fresh["price_binding"] in ("", "review")
+            or fresh["price_note"] or fresh["price_dearest"] or "price_authority" in row or _raw_hold(row)
+            or not isinstance(row["card_id"], str) or not row["card_id"].strip() or _identity_issue(row)
+            or row["card_code"] != identify.card_code(*(row[k] for k in identify.CODE_FIELDS))
+            or not re.fullmatch(r"[0-9]+", row["card_number"])
+            or not re.fullmatch(r"[A-Z][A-Z.'-]*(?: [A-Z][A-Z.'-]*)*", row["player"])
+            or re.search(r"[^A-Z]'|'(?![A-Z])", row["player"]) or not _printed_maker(row)):
+        return None
+    key = _key(row)
+    lines, check = guide.cards.get(key, []), checklist.cards.get(key)
+    if (len(lines) != 1 or not check
+            or any(check[k] != row[k] or lines[0][k] != row[k] for k in identify.CODE_FIELDS)):
+        return None
+    source, date = lines[0]["source"], lines[0]["as_of"]
+    if not _publication(row, source, guide, checklist):
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}", date):
+        return None
+    try:
+        if datetime.date.fromisoformat(date) > datetime.datetime.now(datetime.timezone.utc).date():
+            return None
+    except ValueError:
+        return None
+    title = f"price guide: {row['player']} #{row['card_number']}"
+    for amount in (row.get("price_ungraded"), lines[0]["price_ungraded"]):
+        if (not isinstance(amount, str) or not re.fullmatch(r"\$?[0-9]+(?:[.,][0-9]{1,2})?", amount)
+                or _amount(amount) != fresh["price_ungraded"]):
+            return None
+    if row.get("price_binding", "") != "":
+        if any(row.get(k) != fresh[k] for k in PRICE_COLUMNS if k != "priced_at"):
+            return None
+    elif (row["price_product"] not in (title, fresh["price_product"])
+          or any(row.get(k, "") != "" for k in GRADED_FIELDS.values())):
+        return None
+    projected = row | dict.fromkeys((*GRADED_FIELDS.values(), "price_note", "price_dearest"), "")
+    projected["price_ungraded"] = fresh["price_ungraded"]
+    projected["price_binding"] = _binding(projected)
+    return _RawCredit(tuple(projected[k] for k in _AUTHORITY_FIELDS), source, date)
+
+
 def _same_quote(row: dict, fresh: dict, guide: pricedb.SqliteGuide) -> bool:
     """An old binding detects edits to a row. Only a current lookup detects a changed or withdrawn listing."""
     if fresh["price_binding"] in ("", "review"):
@@ -1116,24 +1239,33 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
         with pricedb.SqliteChecklist(library) as checklist, pricedb.SqliteGuide(library) as guide:
             checklist.require_guide()
             guide._cache_multiples.update(medians)
-            issues, current, captions = {}, {}, {}
+            issues, current, captions, raw = {}, {}, {}, {}
             for row in candidates:
                 cid = row["card_id"]
                 if issue := _listing_issue(row, checklist):
                     issues[cid] = issue
-                elif _from_guide(row) and not unconfirmed_price(row):
+                elif _from_guide(row):
+                    confirmed = not unconfirmed_price(row)
+                    product = row["price_product"]
+                    if not confirmed and not (product.startswith("price guide: ") and product.count("#") == 2):
+                        continue
                     fresh = guide_prices(row, guide)
-                    if not _same_quote(row, fresh, guide):
+                    if confirmed and _same_quote(row, fresh, guide):
+                        if _caption_candidate(row) and (role := _caption_role(row, fresh, guide, checklist)):
+                            captions[cid] = ("caption-v1", role, *(row[k] for k in _AUTHORITY_FIELDS))
+                    elif product.startswith("price guide: ") and (credit := _raw_credit(row, fresh, guide, checklist)):
+                        # Plain titles and regional credits already have an unambiguous display grammar.
+                        if not confirmed:
+                            raw[cid] = (row.copy(), credit)
+                    elif confirmed:
                         issues[cid] = STALE_QUOTE
                         if replacements is not None and _can_restore_quote(row, fresh, guide):
                             current[cid] = fresh
-                    elif _caption_candidate(row) and (role := _caption_role(row, fresh, guide, checklist)):
-                        captions[cid] = ("caption-v1", role, *(row[k] for k in _AUTHORITY_FIELDS))
         if signature == offline.signature(library):
             medians.update(guide._cache_multiples)
             if replacements is not None:
                 replacements.update(current)
-            return PriceIssues(withheld | issues, captions)
+            return PriceIssues(withheld | issues, captions, raw)
     except (OSError, sqlite3.Error, pricedb.PriceDbError):
         pass
     return withheld | {r["card_id"]: CHECK_QUOTE for r in candidates}
@@ -1141,9 +1273,12 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
 
 def checked_quote(row: dict, issues: dict[str, str]) -> dict:
     """Only for this view. Preserve the recorded quote and its evidence in the catalogue."""
+    if isinstance(row.get("price_authority"), _RawCredit):
+        row = row.copy()
+        del row["price_authority"]
     if warning := issues.get(row.get("card_id")):
         return row | {"price_binding": "review", "price_note": warning}
-    return row
+    return issues.project(row) if isinstance(issues, PriceIssues) else row
 
 
 def disputed_reading(record: dict) -> bool:

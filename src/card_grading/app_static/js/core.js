@@ -371,7 +371,7 @@ function matchesQuoteBinding(card, values) {
 function captionCode(card) {
   const words = text => text.normalize("NFD").replace(/\p{M}/gu, "").toUpperCase()
     .replaceAll(".", "").replaceAll("’", "'").split(/[^A-Z0-9']+/);
-  const maker = words(card.brand).join("");
+  const maker = words(card.price_authority?.role === "exact_raw" ? card.brand.replace(/[‘ʼ]/g, "'") : card.brand).join("");
   const surname = words(card.player).reverse().find(w => /[A-Z]/.test(w) && !["JR","SR","II","III","IV"].includes(w));
   return !!maker && !!surname &&
     card.card_code === [card.year, maker, card.card_number, surname.replace(/[^A-Z]/g, "")].join("-");
@@ -387,6 +387,24 @@ const OMITTED_NOTE = new RegExp("^the guide's grade 9 price of " + OMITTED_PRICE
 function validGuideCredit(credit) {
   return !credit || (!!credit.slice(2, -1).trim() &&
     /^ \((?:(?:[^()#\r\n]|\([^()#\r\n]+\))+|catalog(?:ue)? #[0-9]+)\)$/i.test(credit));
+}
+
+// A publication number belongs to the credited source. Only the raw-only receipt carries it.
+function confirmedRawCredit(card, source, date) {
+  if (typeof source !== "string" || typeof date !== "string" || card.submission_eligible !== false ||
+      (Object.hasOwn(card, "miscut") && card.miscut !== "") || !card.card_id.trim() || card.price_note || card.price_dearest ||
+      PRICE_FIELDS.slice(1).some(k => card[k] !== "") ||
+      !/^[A-Z][A-Z.'-]*(?: [A-Z][A-Z.'-]*)*$/.test(card.player) || /[^A-Z]'|'(?![A-Z])/.test(card.player) ||
+      !/^(?:[A-Z]+ )?(?:price guide|issue) #[1-9][0-9]{0,5}(?: revised)?$/i.test(source) ||
+      !/^[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}$/.test(date)) return false;
+  const sports = ["BASEBALL","FOOTBALL","BASKETBALL","HOCKEY"];
+  const label = source.split(" ")[0].toUpperCase();
+  const printed = card.brand.toUpperCase().split(/\s+/).filter(word => sports.includes(word));
+  if (sports.includes(label) && (printed.length ? printed.some(word => word !== label) : label !== "BASEBALL"))
+    return false;
+  const day = Date.parse(date + "T00:00:00Z");
+  return Number.isFinite(day) && day <= Date.now() && new Date(day).toISOString().slice(0, 10) === date &&
+    card.price_product === "price guide: " + card.player + " #" + card.card_number + " (" + source + ", " + date + ")";
 }
 
 // Match the exact current checklist decision, never a substring of a name or a price ladder.
@@ -407,19 +425,26 @@ function confirmedCaption(card) {
       !captionCode(card) || !card.price_ungraded || fields.slice(7).some(text => text !== "" &&
         (!/^(?:0|[1-9][0-9]*)\.[0-9]{2}$/.test(text) || !(Number(text) > 0 && Number(text) < 1e9))) ||
       !matchesQuoteBinding(card, fields)) return false;
+  const proof = card.price_authority;
+  if (attested) {
+    if (!proof || !Array.isArray(proof.fields)) return false;
+    // The canonical code keeps maker apostrophes and drops them from the surname.
+    if (/['’]/.test(card.card_code) && (proof.role !== "exact_raw" ||
+        !/^[\p{L}0-9 .&-]*\p{L}['‘’ʼ]\p{L}[\p{L}0-9 .&-]*$/u.test(card.brand) ||
+        !/^[0-9]{4}(?:-[0-9]{2})?-[A-Z0-9]*[A-Z]'[A-Z][A-Z0-9]*-[0-9]+-[A-Z]+$/.test(card.card_code))) return false;
+    const expected = ["caption-v1", proof.role, card.card_id, card.price_binding, ...fields];
+    if (!expected.every((v, i) => v === proof.fields[i])) return false;
+    if (proof.role === "exact_raw")
+      return proof.fields.length === expected.length + 2 && confirmedRawCredit(card, ...proof.fields.slice(-2));
+    if (proof.fields.length !== expected.length) return false;
+  }
   const prefix = "price guide: " + player + " ", separator = " #" + number;
   const end = product.indexOf(separator);
   if (!product.startsWith(prefix) || end < prefix.length) return false;
   const label = product.slice(prefix.length, end), credit = product.slice(end + separator.length);
   if (!attested)
     return !note && !dearest && ["(ROOKIE CARD)", "(IN ACTION)"].includes(label) && validGuideCredit(credit);
-  if (/['’]/.test(card.card_code) ||
-      !/^ \([^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)$/.test(credit)) return false;
-
-  const proof = card.price_authority;
-  if (!proof || !Array.isArray(proof.fields)) return false;
-  const expected = ["caption-v1", proof.role, card.card_id, card.price_binding, ...fields];
-  if (expected.length !== proof.fields.length || !expected.every((v, i) => v === proof.fields[i])) return false;
+  if (!/^ \([^()#\[\]\r\n]+(?:\([^()#\[\]\r\n]+\)[^()#\[\]\r\n]*)?\)$/.test(credit)) return false;
   switch (proof.role) {
     case "single_caption":
       return !note && !dearest && ["(BOYHOOD PHOTO)", "(ALL TIME ALL STAR)", "(HIGHLIGHT)",

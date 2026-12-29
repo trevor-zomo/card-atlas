@@ -1110,8 +1110,39 @@ def _open_csv_source(source: str | Path) -> tuple[io.TextIOBase, str]:
         raise PriceDbError(f"Could not open {path}: {error}") from error
 
 
+def has_price(entry: dict) -> bool:
+    return any(entry.get(key) for key in PRICE_FIELDS)
+
+
+def guide_printings(entries: list[dict]) -> list[dict]:
+    """Keep unpriced alternatives to a priced title without introducing other players as evidence."""
+    priced = [entry for entry in entries if has_price(entry)]
+    if not priced or len(priced) == len(entries):
+        return priced
+
+    def printing(entry):
+        name, label = _printing(entry)
+        return (entry["card_number"], tuple(name)), label
+
+    labels: dict[tuple[str, tuple[str, ...]], set[str]] = {}
+    for entry in priced:
+        title, label = printing(entry)
+        labels.setdefault(title, set()).add(label)
+    for entry in entries:
+        if has_price(entry):
+            continue
+        title, label = printing(entry)
+        # A repeated line or rookie flag does not establish a new printing.
+        if title in labels and label not in labels[title]:
+            labels[title].add(label)
+            priced.append(entry)
+    return priced
+
+
 def keep_lower_prices(entry: dict, previous: dict) -> None:
     """Fill gaps in grades 1–8 for the same printing, keeping the previous attribution."""
+    if not has_price(entry):
+        return  # A known but unpriced printing must not revive a withdrawn quote.
     kept = []
     for grade in range(8, 0, -1):
         key = GRADED_FIELDS[grade]
@@ -1261,21 +1292,20 @@ def import_pricecharting_csv(
                 if name not in known:
                     known.append(name)
 
-                if any(amounts.values()):
-                    display_player = (
-                        name
-                        + (f" ({parsed_card['variation']})" if parsed_card["variation"] else "")
-                        + (" (ROOKIE CARD)" if parsed_card["rookie"] else "")
-                    )
-                    sets_guide.setdefault(set_key, []).append({
-                        "year": row_year,
-                        "brand": row_brand,
-                        "card_number": parsed_card["card_number"],
-                        "player": display_player,
-                        **amounts,
-                        "source": label,
-                        "as_of": as_of,
-                    })
+                display_player = (
+                    name
+                    + (f" ({parsed_card['variation']})" if parsed_card["variation"] else "")
+                    + (" (ROOKIE CARD)" if parsed_card["rookie"] else "")
+                )
+                sets_guide.setdefault(set_key, []).append({
+                    "year": row_year,
+                    "brand": row_brand,
+                    "card_number": parsed_card["card_number"],
+                    "player": display_player,
+                    **amounts,
+                    "source": label,
+                    "as_of": as_of,
+                })
     except UnicodeDecodeError as error:
         raise PriceDbError(f"CSV could not be decoded as UTF-8 ({error})") from error
 
@@ -1330,7 +1360,7 @@ def import_pricecharting_csv(
 
                     guide_batch = []
                     entries = [(entry["card_number"].strip().lstrip("#").lower(), entry)
-                               for entry in sets_guide.get(set_key, [])]
+                               for entry in guide_printings(sets_guide.get(set_key, []))]
                     incoming: dict[str, list[dict]] = {}
                     for num_key, entry in entries:
                         incoming.setdefault(num_key, []).append(entry)
@@ -1345,7 +1375,8 @@ def import_pricecharting_csv(
                             continue
                         options = incoming.get(number, [])
                         alone = len(prior[number]) == len(options) == 1
-                        if old["origin"] != "csv" or any(_same_printing(old, new, alone=alone) for new in options):
+                        if old["origin"] != "csv" or any(
+                                has_price(new) and _same_printing(old, new, alone=alone) for new in options):
                             remove.append((old["id"],))
                     conn.executemany("DELETE FROM guide WHERE id = ?", remove)
                     for num_key, entry in entries:
@@ -1359,7 +1390,7 @@ def import_pricecharting_csv(
                         guide_batch.append(dict(entry, brand_key=brand_key, number_key=num_key,
                                                 origin="sportscardspro"))
                     conn.executemany(_INSERT_GUIDE, guide_batch)
-                    guide_inserted += len(guide_batch)
+                    guide_inserted += sum(map(has_price, guide_batch))
 
                 _set_meta(conn, "last_import", f"{label} ({as_of})")
         _check_imported_products(library, affected)

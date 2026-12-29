@@ -772,6 +772,74 @@ struct VerifiedPricingTests {
         return row
     }
 
+    @Test("Numbered publication evidence is valid only for the original, ungraded quote")
+    func numberedGuideCredit() throws {
+        func receipt(_ source: String = "Football price guide #47", date: String = "2024-02-29",
+                     changes: [String: String] = [:]) throws -> [String: Any] {
+            let title = "price guide: CASEY SKATER #38 (\(source), \(date))"
+            let terms = ["price_product": title, "price_psa8": "", "brand": "TEST FOOTBALL",
+                         "card_code": "1972-TESTFOOTBALL-38-SKATER"].merging(changes) { _, new in new }
+            var row = try captioned("exact_raw", "", changes: terms)
+            let proof = try #require(row["price_authority"] as? [String: Any])
+            let fields = try #require(proof["fields"] as? [String])
+            row["price_authority"] = ["role": "exact_raw", "fields": fields + [source, date]] as [String: Any]
+            row["submission_eligible"] = false
+            return row
+        }
+        func check(_ row: [String: Any], accepted: Bool = false) throws {
+            let card = try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+            let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+            for copy in [card, cached] {
+                #expect(copy.hasUnconfirmedPrice != accepted)
+                #expect(copy.rawQuoteAmount == (accepted ? 10 : nil))
+                #expect(copy.submissionGainAmount == nil && copy.gradeQuotes.allSatisfy(\.isEmpty))
+            }
+        }
+        let row = try receipt()
+        try check(row, accepted: true)
+        try check(receipt("Different issue #48 revised"), accepted: true)
+        let maker = ["brand": "BOWMAN'S BEST FOOTBALL", "card_code": "1972-BOWMAN'SBESTFOOTBALL-38-SKATER"]
+        let quoted = try receipt(changes: maker)
+        try check(quoted, accepted: true)
+        try check(quoted.merging(["brand": "BOWMANS BEST FOOTBALL"]) { _, new in new })
+        for (name, valid) in [("O'NEIL JR.", true), ("O''NEIL JR.", false)] {
+            let terms = ["player": "CASEY " + name, "card_code": "1972-BOWMAN'SBESTFOOTBALL-38-ONEIL",
+                         "price_product": "price guide: CASEY \(name) #38 (Football price guide #47, 2024-02-29)"]
+            try check(receipt(changes: maker.merging(terms) { _, new in new }), accepted: valid)
+        }
+        for invalid in ["'BOWMANS", "BOWMANS'", "BOWMAN''S", "BOWMAN'1", "BOW'MAN'S"] {
+            try check(receipt(changes: ["brand": invalid, "card_code": "1972-\(invalid)-38-SKATER"]))
+        }
+        for edit in [["brand": "BOWMANS BEST FOOTBALL"], ["card_code": "1972-BOWMAN'SBESTFOOTBALL-38-SKA'TER"],
+                     ["brand": "BOWMAN' S BEST FOOTBALL"],
+                     ["card_code": "1972-BOWMAN'SBESTFOOTBALL-39-SKATER"], ["price_psa8": "80.00"],
+                     ["price_product": "price guide: CASEY SKATER (RED) #38 (Football price guide #47, 2024-02-29)"]] {
+            try check(receipt(changes: maker.merging(edit) { _, new in new }))
+        }
+        try check(captioned("single_caption", "(HIGHLIGHT)", changes: maker))
+        for key in row.keys {
+            var missing = row
+            missing[key] = nil
+            try check(missing)
+        }
+        for value: Any in [true, 0, "false", NSNull()] as [Any] {
+            try check(row.merging(["submission_eligible": value]) { _, new in new })
+        }
+        try check(row.merging(["miscut": false]) { _, new in new })
+        try check(row.merging(["identify_note": "Check the sport and series before choosing the set"]) { _, new in new })
+        for grade in 1...10 { try check(receipt(changes: ["price_psa\(grade)": "80.00"])) }
+        try check(receipt("OTHER PLAYER #575"))
+        try check(receipt("Football price guide #47 #575"))
+        try check(receipt("Baseball price guide #47"))
+        try check(receipt("Hockey issue #8"))
+        try check(receipt(date: "9999-01-01"))
+        let baseball = ["brand": "TEST", "card_code": "1972-TEST-38-SKATER"]
+        try check(receipt(changes: baseball))
+        try check(receipt("Baseball price guide #47", changes: baseball), accepted: true)
+        try check(receipt(date: "2026-02-29"))
+        try check(receipt(changes: ["price_product": "price guide: CASEY SKATER #38 (Different issue #48, 2024-02-29)"]))
+    }
+
     @Test("A current caption decision must bind the complete card and quote before and after caching")
     func currentCaptionProof() throws {
         let omission = "the guide's grade 9 price of $3,200.00 is left out, and its PSA 10 price of $4,000.00 with it" +

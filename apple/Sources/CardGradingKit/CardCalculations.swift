@@ -572,7 +572,9 @@ public extension Card {
                 .replacingOccurrences(of: "’", with: "'")
                 .split { !$0.isASCII || !($0.isLetter || $0.isNumber || $0 == "'") }.map(String.init)
         }
-        let maker = words(brand).joined()
+        let printedMaker = priceAuthority?.role == "exact_raw"
+            ? brand.replacingOccurrences(of: "[‘ʼ]", with: "'", options: .regularExpression) : brand
+        let maker = words(printedMaker).joined()
         let code = cardCode.uppercased()
         let prefix = "\(year)-\(maker)-\(cardNumber.uppercased())-"
         guard code.hasPrefix(prefix), !maker.isEmpty else { return false }
@@ -586,14 +588,42 @@ public extension Card {
         }
     }
 
+    /// The last two fields must reproduce the complete publication credit, including a real calendar date.
+    private func matchesRawCredit(source: String, date: String) -> Bool {
+        let issue = #"\A(?:[A-Z]+ )?(?:price guide|issue) #[1-9][0-9]{0,5}(?: revised)?\z"#
+        guard submissionEligible == false, miscut.isEmpty, !cardId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              priceNote.isEmpty, priceDearest.isEmpty, gradeQuotes.allSatisfy(\.isEmpty),
+              player.range(of: #"\A[A-Z][A-Z.'-]*(?: [A-Z][A-Z.'-]*)*\z"#, options: .regularExpression) != nil,
+              player.range(of: #"[^A-Z]'|'(?![A-Z])"#, options: .regularExpression) == nil,
+              source.utf8.allSatisfy({ $0 < 128 }),
+              source.range(of: issue, options: [.caseInsensitive, .regularExpression]) != nil,
+              date.range(of: #"\A[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}\z"#, options: .regularExpression) != nil else { return false }
+        let sports: Set<String> = ["BASEBALL", "FOOTBALL", "BASKETBALL", "HOCKEY"]
+        if let label = source.uppercased().split(separator: " ").first.map(String.init), sports.contains(label) {
+            let printed = sports.intersection(brand.uppercased().split(whereSeparator: \.isWhitespace).map(String.init))
+            guard (printed.isEmpty ? ["BASEBALL"] : printed) == [label] else { return false }
+        }
+        let format = Date.ISO8601FormatStyle().year().month().day()
+        guard let day = try? format.parse(date), day <= Date(), format.format(day) == date else { return false }
+        let product = "price guide: \(player) #\(cardNumber) (\(source), \(date))"
+        return product.utf8.elementsEqual(priceProduct.utf8)
+    }
+
     /// Only the server can verify a current checklist, competing printings and the set's price distribution.
     /// Keep the whole decision attached to its original card, including rungs deliberately left blank.
     private func matchesCaption(_ proof: PriceAuthority, binding: String) -> Bool {
+        // The canonical code keeps maker apostrophes and drops them from the surname.
+        if cardCode.contains("'") || cardCode.contains("’") {
+            let maker = #"\A[\p{L}0-9 .&-]*\p{L}['‘’ʼ]\p{L}[\p{L}0-9 .&-]*\z"#
+            let code = #"\A[0-9]{4}(?:-[0-9]{2})?-[A-Z0-9]*[A-Z]'[A-Z][A-Z0-9]*-[0-9]+-[A-Z]+\z"#
+            guard proof.role == "exact_raw", brand.range(of: maker, options: .regularExpression) != nil,
+                  cardCode.range(of: code, options: .regularExpression) != nil else { return false }
+        }
         let fields = ["caption-v1", proof.role, cardId, binding] + boundPriceFields
         guard priceUnconfirmed == false, !unread, (readWarning ?? "").isEmpty,
               !cardId.isEmpty, !binding.isEmpty, !player.isEmpty, !year.isEmpty, matchesPrintedCode,
-              cardCode == cardCode.uppercased(), !cardCode.contains("'"), !cardCode.contains("’"),
-              fields.count == proof.fields.count,
+              cardCode == cardCode.uppercased(),
+              fields.count + (proof.role == "exact_raw" ? 2 : 0) == proof.fields.count,
               zip(fields, proof.fields).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }),
               player.rangeOfCharacter(from: CharacterSet(charactersIn: "#|()[]\n\r")) == nil,
               cardNumber.range(of: #"\A[0-9]+\z"#, options: .regularExpression) != nil,
@@ -604,6 +634,9 @@ public extension Card {
                   return amount.range(of: #"\A(?:0|[1-9][0-9]*)\.[0-9]{2}\z"#, options: .regularExpression) != nil
               }) else { return false }
 
+        if proof.role == "exact_raw" {
+            return matchesRawCredit(source: proof.fields[fields.count], date: proof.fields[fields.count + 1])
+        }
         let prefix = "price guide: \(player) "
         guard priceProduct.hasPrefix(prefix), let split = priceProduct.range(of: " #\(cardNumber) (") else { return false }
         let caption = String(priceProduct[..<split.lowerBound].dropFirst(prefix.count))
