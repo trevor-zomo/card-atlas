@@ -473,6 +473,17 @@ def test_comparison_requires_both_directions_and_does_not_break_ties():
     assert not calibration._comparison(runs)["leaders"]
 
 
+def jpeg_page(path, quality=100):
+    """Encode the scanner original and retain exactly its decoded pixels in the TIFF."""
+    jpeg = path.with_suffix(".jpg")
+    with Image.open(path) as image:
+        image.crop((0, 0, 1296, 1181)).save(jpeg, quality=quality)
+    with Image.open(jpeg) as raw:
+        raw.save(path, dpi=(300, 300))
+    return {"expected_lines": 1181, "received_lines": 1181, "width": 1296, "jpeg_lines": 1181,
+            "transfer": "JPEG", "bytes": jpeg.stat().st_size, "jpeg_table_match": quality}
+
+
 def test_detail_and_feed_options_need_their_own_matching_passes_and_quality_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(card_driver, "PLUGIN", tmp_path / "driver.so")
     card_driver.PLUGIN.touch()
@@ -483,13 +494,13 @@ def test_detail_and_feed_options_need_their_own_matching_passes_and_quality_evid
     def scanner(folder, **params):
         selected = params["card_options"]
         seen.append(selected)
+        paths = [page(folder / f"page_{n:04d}.tif", turn=len(seen) > 1, seed=n) for n in (1, 2)]
         receipt = {"backend": "epsonds-card-v1", "mode": "native", "overscan_requested": False,
                    "verified_window_px": [625, 0, 1296, 1181], "verified_dpi": 300, "verified_color_bits": 24,
                    "advertised_modes": ["native"], **selected.fields(),
-                   "pages": [{"expected_lines": 1181, "received_lines": 1181, "transfer": "JPEG",
-                              "jpeg_table_match": measured if selected.detail else 90}] * 2}
+                   "pages": [jpeg_page(path, measured if selected.detail else 90) for path in paths]}
         (folder / "sane.json").write_text(json.dumps(receipt))
-        return [page(folder / f"page_{n:04d}.tif", turn=len(seen) > 1, seed=n) for n in (1, 2)]
+        return paths
 
     monkeypatch.setattr(capture, "scan_pages", scanner)
     with pytest.raises(ValueError, match="card driver"):

@@ -856,8 +856,8 @@ def _unfinished(library: Path, completed: set[tuple[str, str]]) -> list[dict]:
     return sorted(saved, key=lambda r: (r["captured"], r["id"]), reverse=True)
 
 
-def _historical_inputs(folder: Path, pages: list[dict], receipts: list[dict], dpi: int) -> bool:
-    """Old reports have no file manifest. Compare every available original measurement."""
+def _source_inputs(folder: Path, pages: list[dict], receipts: list[dict], dpi: int) -> bool:
+    """Check every retained TIFF against the face measurements, driver receipt and calibration DPI."""
     if not any("pixels" in face for face in pages):
         return True  # Early summaries without measured faces cannot win a comparison.
     for face, receipt in zip(pages, receipts, strict=True):
@@ -889,14 +889,17 @@ def _bands_valid(bands: dict) -> bool:
 def _recorded_pass(folder: Path, report: dict, *, include_references: bool = False) -> bool:
     """One incomplete or corrupt pass must not erase every other session."""
     receipts = _receipts(report, folder.parent.name, folder.name)
+    coverage_issues = []
     target = report.get("crop_margin_mm", capture.EXTRACT_SURROUND_MM)
     if (receipts is None or "trial_top_codes" in report or "restored_top_codes" in report
             or not isinstance(report.get("profile"), str) or report["profile"] not in PROFILES
             or PROFILES[report["profile"]][0] != report["dpi"] or report.get("edge") not in EDGES
+            or not isinstance(report.get("issues", []), list)
+            or (report.get("usable") and (report.get("issues") or any(p.get("pair_issue") for p in report["pages"])))
             or type(report.get("usable")) is not bool or type(target) not in (float, int) or target <= 0
             or not valid_setup(report.get("card_count", 1), report.get("feed", "long"), report.get("flipped", False))
             or not all(isinstance(report.get(k), str) and report[k] for k in ("captured", "device"))
-            or not calibration_files.intact(folder, report)):
+            or not calibration_files.intact(folder, report, coverage_issues=coverage_issues)):
         return False
     card_driver.Options.from_request(report)
     pages = report["pages"]
@@ -919,14 +922,16 @@ def _recorded_pass(folder: Path, report: dict, *, include_references: bool = Fal
                  and not any(folder.glob("page_*")) and all(p.get("fingerprint") for p in pages))
     if not reference and "summary" not in report:
         return False
-    if (calibration_files.VERSION not in report and not reference
-            and not _historical_inputs(folder, pages, receipts, report["dpi"])):
-        return False
     summary = _summary(pages)
     if "summary" in report and (not isinstance(report["summary"], dict)
             or not {"sides", "corners", "clear"} <= report["summary"].keys() or any(
             report["summary"][key] != summary[key] for key in report["summary"].keys() & summary.keys())):
         return False
+    # Keep the recorded measurements available for inspection. A historical JPEG can
+    # reproduce its TIFF exactly without proving that every row is safe to score.
+    if coverage_issues:
+        report["usable"] = False
+        report["issues"] = list(dict.fromkeys([*report.get("issues", []), *coverage_issues]))
     report["channels"] = feeder_diagnostics.channels(pages, target)
     return True
 
@@ -1115,7 +1120,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
                                    "Stop and check the saved pages and the physical load before another pass.")
     before = calibration_files.before_measurement(folder, report)
     if (folder / "sane.json").is_file():
-        report["driver"] = json.loads((folder / "sane.json").read_text())
+        report["driver"] = scanner_evidence.read_object(folder / "sane.json")
     if mode and not card_driver.confirmed(report.get("driver", {}), mode, speed, dpi, count,
                                           require_readback=report.get("readback_required", False), options=options):
         raise capture.CaptureError("The private driver did not confirm all pages and the requested setting")
@@ -1171,5 +1176,7 @@ def analyse_run(folder: Path, report: dict, pages: list[Path], previous: list[di
     if scanner_evidence.page_inventory(folder) != (len(expected), 0, 0):
         raise capture.CaptureError("The saved calibration pages changed. Check the originals before another pass.")
     calibration_files.record(folder, report, before, rendered)
+    if stop_event and stop_event.is_set():
+        raise capture.CaptureError("Calibration stopped")
     scanner_evidence.atomic_json(folder / "report.json", report)
     return report

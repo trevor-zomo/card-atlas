@@ -2,12 +2,13 @@
 
 import json
 import shutil
+import threading
 
 import pytest
 from PIL import Image
 
 from card_grading import calibration, calibration_files, capture, scanner_evidence
-from test_calibration import DEVICE, _ten_pages, page
+from test_calibration import DEVICE, _ten_pages, jpeg_page, page
 
 
 @pytest.fixture
@@ -473,3 +474,183 @@ def test_failed_legacy_decode_keeps_all_other_history_available(earlier, tmp_pat
     assert state["unfinished"][0]["id"] == earlier.name
     assert calibration.review_edges(tmp_path, earlier.parent.name, earlier.name) is None
     assert calibration.source_view(tmp_path, earlier.parent.name, earlier.name, 1) is None
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "short", "other", "bytes", "height", "width", "jpeg_lines", "dpi", "hash", "jpeg_hash",
+    "order", "side", "unclaimed", "trial", "duplicate", "interrupted",
+])
+def test_calibration_checks_source_inside_even_a_matching_manifest(tmp_path, monkeypatch, damage):
+    def offline(folder, **_):
+        paths = [page(folder / f"page_{n:04d}.tif", seed=50 + n) for n in (1, 2)]
+        (folder / "sane.json").write_text(json.dumps({"pages": [jpeg_page(p) for p in paths]}))
+        return paths
+
+    monkeypatch.setattr(capture, "scan_pages", offline)
+    report = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True)
+    args = tmp_path, report["session"], report["id"]
+    folder = tmp_path / "calibration" / report["session"] / report["id"]
+    assert report["usable"] and calibration_files.intact(folder, report) and calibration.review_edges(*args)
+    first = folder / "page_0001.tif"
+    jpeg = first.with_suffix(".jpg")
+    info = report["driver"]["pages"][0]
+    if damage == "missing":
+        jpeg.unlink()
+    elif damage in ("short", "other"):
+        jpeg.write_bytes(jpeg.read_bytes()[:128] if damage == "short" else (folder / "page_0002.jpg").read_bytes())
+        # Even consistent byte counts and hashes cannot prove that these are the TIFF's pixels.
+        info.update(bytes=jpeg.stat().st_size, sha256=scanner_evidence.digest(jpeg))
+    elif damage == "dpi":
+        with Image.open(jpeg) as image:
+            image.save(first, dpi=(600, 600))
+        info["tiff_sha256"] = scanner_evidence.digest(first)
+    elif damage == "interrupted":
+        (folder / ".receipt-interrupted").write_bytes(b'{"usable":')
+    elif damage == "unclaimed":
+        del info["transfer"]
+    elif damage == "trial":
+        info.update(initial_lines=1150, card_crosses_paper_end=True, backing_checked_from=1180)
+    elif damage != "duplicate":
+        info.update({"bytes": {"bytes": info["bytes"] + 10}, "height": {"received_lines": 1182},
+                     "width": {"width": 1297}, "jpeg_lines": {"jpeg_lines": 1180}, "hash": {"tiff_sha256": "f" * 64},
+                     "jpeg_hash": {"jpeg_sha256": "f" * 64}, "order": {"page": 2}, "side": {"side": "back"}}[damage])
+    driver = json.dumps(report["driver"])
+    (folder / "sane.json").write_text('{"pages": [], ' + driver[1:] if damage == "duplicate" else driver)
+
+    # Older writers signed whatever was present when analysis started, including bad input.
+    files = {p.name: scanner_evidence.digest(p) for p in folder.iterdir() if p.name != "report.json"}
+    report["evidence"] = {"sha256": calibration_files._checksum(report, files), "files": files}
+    (folder / "report.json").write_text(json.dumps(report))
+    state = calibration.history(tmp_path)
+    assert not state["runs"] and state["comparison"]["paused"] and state["unfinished"][0]["id"] == folder.name
+    assert not calibration.review_edges(*args) and not any(calibration.source_view(*args, n) for n in (1, 2))
+
+    # The same inputs must stop a new pass before publication and remain on disk.
+    for path in folder.iterdir():
+        if path.name.startswith(("raw_", "saved_", "crop_", "report.")):
+            path.unlink()
+    originals = {p: scanner_evidence.digest(p) for p in folder.iterdir()}
+    with pytest.raises(capture.CaptureError):
+        calibration.analyse_run(folder, json.loads((folder / "request.json").read_text()),
+                                sorted(folder.glob("page_*.tif")), [])
+    assert not (folder / "report.json").exists()
+    assert all(scanner_evidence.digest(p) == value for p, value in originals.items())
+
+
+def test_stop_after_last_measurement_keeps_an_unpublished_capture(tmp_path, monkeypatch):
+    stop = threading.Event()
+
+    def last(stage, position, count):
+        if stage == "measure" and position == count:
+            stop.set()
+
+    def offline(folder, **_):
+        return [page(folder / f"page_{n:04d}.tif", seed=n) for n in (1, 2)]
+
+    monkeypatch.setattr(capture, "scan_pages", offline)
+    with pytest.raises(capture.CaptureError, match="stopped"):
+        calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True,
+                              stop_event=stop, on_progress=last)
+    state = calibration.history(tmp_path)
+    assert not state["runs"] and state["unfinished"][0]["pages"] == 2
+    assert not list(tmp_path.rglob("report.json"))
+
+
+@pytest.mark.parametrize("conflict", ["receipt", "pair", "issues"])
+def test_legacy_warnings_and_interrupted_receipts_prevent_ranking(earlier, tmp_path, conflict):
+    report = historical(earlier)
+    if conflict == "receipt":
+        (earlier / ".receipt-incomplete").write_text('{"usable":')
+    elif conflict == "pair":
+        report["pages"][1]["pair_issue"] = "Different cards"
+    else:
+        report["issues"] = ["Different cards"]
+    (earlier / "report.json").write_text(json.dumps(report))
+    state = calibration.history(tmp_path)
+    assert not state["runs"] and state["comparison"]["paused"]
+
+
+@pytest.mark.parametrize("width,hits,allowed", [(0, 0, True), (0, 1, False), (2, 5, False)])
+def test_no_legacy_band_and_no_detection_agree_without_clearing_warnings(earlier, monkeypatch, width, hits, allowed):
+    report = historical(earlier)
+    report.update(usable=False, issues=["Earlier orientation warning"])
+    for face in report["pages"]:
+        face["bands"] = {}
+    original = calibration.analyse_pair
+
+    def replay(*args, **kwargs):
+        pair = original(*args, **kwargs)
+        for face in pair:
+            face["bands"] = {"left": {"width": width, "hits": hits, "mm": width * 25.4 / 300}}
+        return pair
+
+    monkeypatch.setattr(calibration, "analyse_pair", replay)
+    assert calibration_files.intact(earlier, report) is allowed
+    assert not report["usable"] and report["issues"] == ["Earlier orientation warning"]
+
+
+@pytest.mark.parametrize("warning", ["decoder", "unavailable", "backing"])
+def test_coverage_warning_keeps_a_faithful_preview_out_of_recommendations(tmp_path, monkeypatch, warning):
+    def offline(folder, **_):
+        paths = [page(folder / f"page_{n:04d}.tif", seed=210 + n) for n in (1, 2)]
+        receipt = {"pages": [jpeg_page(p) for p in paths], "verified_window_px": [625, 0, 1296, 1181]}
+        if warning == "backing":
+            receipt["pages"][0]["expected_lines"] = 1130
+        (folder / "sane.json").write_text(json.dumps(receipt))
+        return paths
+
+    def verify(data, size, *, required):
+        assert required
+        if warning == "decoder":
+            raise RuntimeError("Premature end of data segment")
+        if warning == "unavailable":
+            raise calibration_files.strict_jpeg.Unavailable("Strict decoder unavailable")
+
+    monkeypatch.setattr(capture, "scan_pages", offline)
+    monkeypatch.setattr(calibration_files.strict_jpeg, "verify", verify)
+    monkeypatch.setattr(scanner_evidence, "_checked_tail", lambda *a, **k: False)
+    report = calibration.scan_pass(tmp_path, "new", "300-card", "A", DEVICE, operator_confirmed=True)
+    assert not report["usable"] and "inspection only" in report["issues"][0]
+    folder = tmp_path / "calibration" / report["session"] / report["id"]
+    # Reopening a previously eligible report must apply the same hold without editing the archive.
+    previous = historical(folder)
+    previous.update(usable=True, issues=[])
+    path = folder / "report.json"
+    path.write_text(json.dumps(previous))
+    before = scanner_evidence.digest(path)
+    run, = calibration.history(tmp_path)["runs"]
+    assert not run["usable"] and run["issues"] == report["issues"]
+    args = tmp_path, report["session"], report["id"]
+    assert calibration.review_edges(*args) and all(calibration.source_view(*args, n) for n in (1, 2))
+    assert scanner_evidence.digest(path) == before
+
+
+def test_early_full_width_trial_replays_the_crossing_without_assuming_compact_repairs(tmp_path, monkeypatch):
+    from card_grading import epson_trial
+
+    driver = {"verified_window_px": epson_trial.WINDOW, "pages": []}
+    for i in (1, 2):
+        jpeg = tmp_path / f"page_{i:04d}.jpg"
+        Image.new("RGB", (2592, 2362), (i, 20, 30)).save(jpeg, quality=100)
+        with Image.open(jpeg) as image:
+            image.save(jpeg.with_suffix(".tif"), dpi=(600, 600))
+        driver["pages"].append({"transfer": "JPEG", "bytes": jpeg.stat().st_size, "width": 2592,
+                                "jpeg_table_match": 100, "expected_lines": 2362, "received_lines": 2362})
+    first = driver["pages"][0]
+    first.update(expected_lines=2146, initial_lines=2146, card_crosses_paper_end=True, backing_checked_from=2176)
+    request = {"id": "a" * 32, "device": DEVICE, "reference": "b" * 32, "trial_top_codes": [-50, -50]}
+    report = dict(request, pages=[{"number": i, "pixels": [2592, 2362]} for i in (1, 2)],
+                  summary={}, driver=driver, dpi=600, restored_top_codes=[0, 0])
+    restored = dict(request, trial=request["trial_top_codes"], original=[0, 0])
+    for key, data in (("request", request), ("restored", restored), ("sane", driver)):
+        (tmp_path / f"{key}.json").write_text(json.dumps(data))
+    assert not calibration_files.intact(tmp_path, report)  # A blank frame cannot prove a crossing.
+    monkeypatch.setattr(epson_trial, "crosses_paper_end", lambda image, end: end == 2146)
+    assert calibration_files.intact(tmp_path, report)
+    first["backing_checked_from"] -= 1
+    (tmp_path / "sane.json").write_text(json.dumps(driver))
+    assert not calibration_files.intact(tmp_path, report)
+    first["backing_checked_from"] += 1
+    del first["initial_lines"]
+    (tmp_path / "sane.json").write_text(json.dumps(driver))
+    assert not calibration_files.intact(tmp_path, report)
