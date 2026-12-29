@@ -160,6 +160,7 @@ CREATE TABLE IF NOT EXISTS checklist (
 );
 CREATE INDEX IF NOT EXISTS idx_checklist_set ON checklist (year, brand_key);
 CREATE INDEX IF NOT EXISTS idx_checklist_number ON checklist (number_key);
+CREATE INDEX IF NOT EXISTS idx_checklist_year_number ON checklist (year, number_key);
 
 CREATE TABLE IF NOT EXISTS guide (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -187,6 +188,7 @@ CREATE TABLE IF NOT EXISTS guide (
 CREATE INDEX IF NOT EXISTS idx_guide_card ON guide (year, brand_key, number_key);
 CREATE INDEX IF NOT EXISTS idx_guide_set ON guide (year, brand_key);
 CREATE INDEX IF NOT EXISTS idx_guide_number ON guide (number_key);
+CREATE INDEX IF NOT EXISTS idx_guide_year_number ON guide (year, number_key);
 """
 
 
@@ -839,6 +841,13 @@ class SqliteChecklist(_SqliteView):
                 self._guide_ready = False
         return self._guide_ready
 
+    def require_guide(self, *, allow_new_library: bool = False) -> None:
+        """An unavailable price list may conceal another series with the same title and number."""
+        if allow_new_library and not self._has_db and not (self.library / GUIDE_FILE).is_file():
+            return
+        if not self._guide_available():
+            raise PriceDbError("Check the local price guide before using automatic prices.")
+
     def other_number(self, key: tuple[str, str, str], title: list[str], *, listed: bool) -> bool:
         """Another numbered entry can disprove uniqueness, never supply a missing printed number."""
         if not self._guide_available():
@@ -875,11 +884,14 @@ class SqliteChecklist(_SqliteView):
         key = year, number
         with self._lock:
             if key not in self._price_products:
+                # Use the year and number index for known seasons. Keep the
+                # all-years search for readings with uncertain dates.
+                predicate = "g.number_key=?" if year is None else "g.year=? AND g.number_key=?"
                 rows = self._query(
-                    """SELECT g.year, g.brand, g.card_number, g.player FROM guide AS g
-                       WHERE g.number_key=? AND (? IS NULL OR g.year=?) AND NOT EXISTS (
+                    f"""SELECT g.year, g.brand, g.card_number, g.player FROM guide AS g
+                       WHERE {predicate} AND NOT EXISTS (
                            SELECT 1 FROM checklist AS c WHERE c.year=g.year AND c.brand_key=g.brand_key
-                           AND c.number_key=g.number_key)""", (number, year, year))
+                           AND c.number_key=g.number_key)""", (number,) if year is None else key)
                 self._price_products[key] = [entry | {"player": " ".join(guide_label(entry | {"player": alias})[0])}
                                              for entry in rows for alias in entry["player"].split(NAMES_SEPARATOR)]
             return self._price_products[key]
@@ -1135,6 +1147,7 @@ def _check_imported_products(library: Path, affected: set[tuple[str, str]]) -> N
     columns, rows = read_catalogue(library / CATALOGUE_FILE)
     changed = False
     with SqliteChecklist(library) as checklist:
+        checklist.require_guide()
         for row in rows:
             if not row.get("card_code") or not row.get("price_product") or row["price_product"] == BY_HAND:
                 continue
@@ -1550,6 +1563,7 @@ def sync_from_api(
     by_key: dict[tuple[str, str, str], list[dict]] = {}
     disputed: set[tuple[str, str, str]] = set()
     with SqliteChecklist(library) as checklist:
+        checklist.require_guide(allow_new_library=True)
         for row in rows:
             if batch and row.get("batch") != batch:
                 continue
@@ -1585,6 +1599,7 @@ def sync_from_api(
     def cache_match(key: tuple[str, str, str], row: dict, product: dict, amounts: dict) -> bool:
         # The guide can change while waiting for the adapter. Never hold a catalogue lock during a request.
         with catalogue_lock(library), SqliteChecklist(library) as checklist:
+            checklist.require_guide(allow_new_library=True)
             if sets.product_warning(row, checklist):
                 disputed.add(key)
                 return False
@@ -1598,6 +1613,7 @@ def sync_from_api(
         from card_grading import activity, prices
 
         with catalogue_lock(library), SqliteChecklist(library) as checklist:
+            checklist.require_guide(allow_new_library=True)
             columns, current = read_catalogue(catalogue_path)
             # A newly cached explicit series can also disqualify a bare maker at the same number.
             affected = {(year, number) for year, _, number in updates}

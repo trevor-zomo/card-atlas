@@ -76,6 +76,43 @@ def test_explicit_set_remains_eligible_after_a_second_series_arrives(tmp_path):
         assert exported(api)[0]["est_net_gain"] == "115.00"
 
 
+@pytest.mark.parametrize("fault", ["replacement", "intermittent", "bad_revision"])
+def test_unavailable_guide_cannot_hide_a_competing_product(tmp_path, monkeypatch, fault):
+    with ready(tmp_path) as api:
+        guide = tmp_path / pricedb.GUIDE_FILE
+        guide.write_text("year,brand,card_number,player,price_ungraded,source,as_of\n"
+                         "1996,Topps,250,ALEX SMITH,10,base,2026-10-01\n"
+                         "1996,Topps Chrome,250,ALEX SMITH,150,chrome,2026-10-01\n")
+        assert pricedb.ensure_synced(tmp_path)
+        rows = catalogue(tmp_path)
+        assert "Chrome" in prices.price_issues(tmp_path, rows)["test"]
+        data = guide.read_bytes()
+        sync = pricedb.ensure_synced
+        changes = []
+
+        def interrupted(*args, **kwargs):
+            if fault == "intermittent" and kwargs.get("sync_checklist") is False:
+                raise pricedb.PriceDbError("temporary read error")
+            success = sync(*args, **kwargs)
+            if fault == "replacement" and not changes and not kwargs:
+                guide.write_text("unfinished CSV\nmissing headers\n")
+                changes.append(True)
+            return success
+
+        with monkeypatch.context() as patch:
+            patch.setattr(pricedb, "ensure_synced", interrupted)
+            if fault == "bad_revision":
+                patch.setattr(pricedb, "revision", lambda _: ())
+            assert prices.price_issues(tmp_path, rows) == {"test": prices.CHECK_QUOTE}
+            no_credit(api)
+            assert not api._card_result(rows[0], rows)["grading_gain"]
+        if fault == "replacement":
+            assert changes
+            guide.write_bytes(data)
+        assert "Chrome" in prices.price_issues(tmp_path, rows)["test"]
+        assert catalogue(tmp_path) == rows
+
+
 def test_old_inexpensive_quote_cannot_clear_a_disputed_copy_for_the_feeder(tmp_path):
     options = {"batch": "Box", "second_look": True, "rescan_target": "test"}
     with ready(tmp_path, triage="") as api:
@@ -87,6 +124,23 @@ def test_old_inexpensive_quote_cannot_clear_a_disputed_copy_for_the_feeder(tmp_p
         with pytest.raises(app.ApiError, match="out of the feeder"):
             rescan_center.check_closer(tmp_path, {"closer_ids": ["test"], "second_look": True}, settings)
         assert rescan_center.prepare(tmp_path, options)["second_look"]  # unused images can still be imported
+
+
+def test_price_refresh_cannot_consult_an_adapter_if_local_comparisons_fail(tmp_path, monkeypatch):
+    with ready(tmp_path):
+        saved_rows = catalogue(tmp_path)
+        sync = pricedb.ensure_synced
+
+        def intermittent(*args, **kwargs):
+            if kwargs.get("sync_checklist") is False:
+                raise pricedb.PriceDbError("intermittent guide failure")
+            return sync(*args, **kwargs)
+
+        monkeypatch.setattr(pricedb, "ensure_synced", intermittent)
+        with pytest.raises(pricedb.PriceDbError, match="Check the local price guide"):
+            pricedb.sync_from_api(tmp_path, token="fixture", only_missing=False,
+                                  fetch=lambda *_: pytest.fail("no adapter call"))
+        assert catalogue(tmp_path) == saved_rows
 
 
 @pytest.mark.parametrize("when", ["before", "during"])

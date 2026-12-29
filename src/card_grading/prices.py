@@ -871,6 +871,7 @@ def _listing_issue(row: dict, checklist: pricedb.SqliteChecklist) -> str:
 
 def _local_prices(row: dict, guide: pricedb.SqliteGuide, checklist: pricedb.SqliteChecklist) -> dict:
     """A price refresh must never select a different printing implicitly."""
+    checklist.require_guide()
     warning = _listing_issue(row, checklist)
     if warning.startswith(NOTE_PRODUCT):
         row = row | {"card_code": "", "identify_note": warning}
@@ -892,10 +893,14 @@ def price_issues(library: Path, rows: list[dict]) -> dict[str, str]:
     if not candidates:
         return {}
     try:
+        lists_before = offline.signature(library)[:2]
         if not pricedb.ensure_synced(library):
             return {}
         signature = offline.signature(library)
+        if signature[:2] != lists_before or not signature[2]:
+            raise pricedb.PriceDbError("The local lists changed while checking prices.")
         with pricedb.SqliteChecklist(library) as checklist:
+            checklist.require_guide()
             issues = {r["card_id"]: issue for r in candidates if (issue := _listing_issue(r, checklist))}
         if signature == offline.signature(library):
             return issues

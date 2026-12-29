@@ -863,6 +863,35 @@ def test_csv_copy_keeps_database_revision_but_real_edit_with_same_size_and_date_
         assert (pricedb.revision(tmp_path) != revision) is changed
 
 
+def test_number_lookup_indexes_upgrade_in_place_and_keep_unknown_seasons(tmp_path):
+    sets.add_set(tmp_path, "1996", "Topps", ["Alex Smith #250|10|||150"], "base")
+    (tmp_path / pricedb.GUIDE_FILE).write_text(
+        "year,brand,card_number,player,price_ungraded,source,as_of\n"
+        "1996,Topps,250,ALEX SMITH,10,base,2026-10-01\n"
+        "1996,Topps Chrome,250,ALEX SMITH,150,chrome,2026-10-01\n"
+        "1997,Topps,250,SAM COOK,2,base,2026-10-01\n"
+        "1997,Topps,251,ANOTHER NAME,3,base,2026-10-01\n")
+    lines = pricedb.all_lines(tmp_path)
+    version = pricedb.revision(tmp_path)
+    path = tmp_path / pricedb.DB_FILE
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        # Reopen a populated database from before the year-specific indexes.
+        conn.execute("DROP INDEX idx_checklist_year_number")
+        conn.execute("DROP INDEX idx_guide_year_number")
+    for _ in range(2):
+        with pricedb.SqliteChecklist(tmp_path) as checklist:
+            assert [e["player"] for e in checklist.numbered_in_year("1996", "250")] == ["ALEX SMITH"]
+            assert not checklist.numbered_in_year("1997", "250")
+            assert [e["brand"].upper() for e in checklist.price_only_products("1996", "250")] == ["TOPPS CHROME"]
+            assert not checklist.price_only_products("1995", "250")
+            assert {e["year"] for e in checklist.price_only_products(None, "250")} == {"1996", "1997"}
+            assert [e["player"] for e in checklist.price_only_products("1997", "250")] == ["SAM COOK"]
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            for name in ("idx_guide_year_number", "idx_checklist_year_number"):
+                assert [item[2] for item in conn.execute(f"PRAGMA index_info({name})")] == ["year", "number_key"]
+        assert pricedb.revision(tmp_path) == version and pricedb.all_lines(tmp_path) == lines
+
+
 def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatch):
     sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
     original = pricedb.all_lines(tmp_path)
