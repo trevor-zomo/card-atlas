@@ -3571,6 +3571,52 @@ struct LanesTests {
         }
     }
 
+    @MainActor @Test("A single-card regrade invalidates both directions until the queue and offline snapshot agree")
+    func regradeSubmission() async throws {
+        func submitted(_ grade: String) throws -> Card {
+            let eligible = grade == "8"
+            let row: [String: Any] = [
+                "card_id": "graded", "batch": "box", "front_file": "f.jpg", "back_file": "b.jpg",
+                "price_product": "entered by hand", "price_ungraded": "10", "price_psa8": "150",
+                "price_unconfirmed": false, "submission_eligible": eligible, "triage": "submit",
+                "scan_grade": "9", "ai_grade": grade, "judged_grade": eligible ? "8" : "",
+                "judged_price": eligible ? "150" : "", "grading_gain": eligible ? "115" : ""
+            ]
+            return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+        }
+        func totals(_ grade: String) -> SubmissionTotals {
+            SubmissionTotals(cards: 1, fees: "25", rawValue: "10", gradedValue: grade == "8" ? "150" : "10",
+                             net: grade == "8" ? "115" : "-25")
+        }
+        for (before, after) in [("8", "7"), ("7", "8")] {
+            try await withStore { store in
+                let replacement = try submitted(after)
+                let update = String(decoding: try JSONEncoder().encode(replacement), as: UTF8.self)
+                store.state.cards = [try submitted(before)]
+                store.state.submission = totals(before)
+                #expect(store.submissionNet == (before == "8" ? 115 : -25))
+                LaneServer.handler = { method, path, _ in
+                    (method == "POST" && path == "/api/card/graded/ai_grade") ? (200, update) : (503, "{}")
+                }
+                #expect(await store.aiGradeCard("graded"))
+                #expect(store.submissionCount == 1 && store.submissionValuesHeld && store.submissionNet == nil)
+                #expect(store.state.cards.first?.aiGrade == after && store.state.submission == nil)
+                #expect(await store.exportSubmissionCSV(notify: false) == nil)
+                #expect(LaneServer.requests(to: "/api/card/graded/ai_grade").count == 1)
+                let cache = try #require(await store.cache.loadSnapshot())
+                #expect(cache.state.submission == nil && cache.state.cards.first?.aiGrade == after)
+                var fresh = cache.state
+                fresh.submission = totals(after)
+                let snapshot = String(decoding: try JSONEncoder().encode(fresh), as: UTF8.self)
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, snapshot) : (503, "{}") }
+                await store.refresh()
+                #expect(!store.submissionValuesHeld && store.submissionNet == (after == "8" ? 115 : -25))
+                let saved = try #require(await store.cache.loadSnapshot())
+                #expect(saved.state.submission == fresh.submission && saved.state.cards.first?.aiGrade == after)
+            }
+        }
+    }
+
     @Test("Cards are filtered and sorted by their AI grade")
     func aiGradeFiltersAndSort() {
         let cards = [

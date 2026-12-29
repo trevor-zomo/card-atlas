@@ -718,10 +718,32 @@ public final class AppStore: ObservableObject {
         state = updated
     }
 
-    func replaceCard(_ updated: Card) {
-        if let idx = state.cards.firstIndex(where: { $0.cardId == updated.cardId }) {
-            refreshGeneration += 1
-            state.cards[idx] = updated
+    /// A disconnected reopen must not resurrect the former grade's payout.
+    func refreshChangedTotals(from client: APIClient) async {
+        let generation = refreshGeneration
+        await cache.saveSnapshot(state, serverURL: CaptureDestination.endpoint(serverURLString) ?? "",
+                                 legacyImageOwner: legacyImageOwner ?? "")
+        guard generation == refreshGeneration, isCurrent(client) else { return }
+        await refresh()
+    }
+
+    /// Publish the row and invalidate affected server sums together, even if the next refresh fails.
+    @discardableResult
+    func replaceCard(_ updated: Card) -> Bool {
+        guard let idx = state.cards.firstIndex(where: { $0.cardId == updated.cardId }) else { return false }
+        let previous = state.cards[idx]
+        refreshGeneration += 1
+        let queued = previous != updated && [previous, updated].contains {
+            !CardLogic.isRescan($0) && CardLogic.triageStatus(of: $0) == .submit
         }
+        let revalued = previous.worthAmount != updated.worthAmount ||
+            previous.hasUnconfirmedPrice != updated.hasUnconfirmedPrice ||
+            CardLogic.isRescan(previous) != CardLogic.isRescan(updated)
+        var next = state
+        next.cards[idx] = updated
+        if queued { next.submission = nil }
+        if revalued { next.totals = nil }
+        state = next
+        return queued || revalued
     }
 }

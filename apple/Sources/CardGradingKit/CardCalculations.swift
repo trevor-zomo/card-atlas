@@ -520,10 +520,36 @@ public extension Card {
     /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
     var worthAmount: Double { CardLogic.amount(hasUnconfirmedPrice ? value : worth) ?? 0 }
 
-    /// A number can match a different player's card. Older notes sometimes combine several warnings.
+    /// A cached guide quote can predate server identity holds or survive a change of player.
+    /// A card number or common surname cannot identify its printing.
     var hasUnconfirmedPrice: Bool {
-        priceUnconfirmed == true || (priceProduct != "entered by hand" &&
-            priceNote.localizedCaseInsensitiveContains("looked up by its card number alone"))
+        if priceUnconfirmed == true { return true }
+        if priceProduct == "entered by hand" { return false }
+        if priceNote.localizedCaseInsensitiveContains("looked up by its card number alone") { return true }
+        let prefix = "price guide: "
+        guard priceProduct.hasPrefix(prefix) else { return false }
+        guard [cardCode, player, year, brand, cardNumber].allSatisfy({
+            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }), !unread, !priceNote.localizedCaseInsensitiveContains("Prices are for the cheapest") else { return true }
+
+        // Compare the displayed guide title and number, excluding the optional source credit.
+        let product = priceProduct.dropFirst(prefix.count)
+        guard let split = product.range(of: " #") else { return true }
+        let number = product[split.upperBound...].components(separatedBy: " (")[0]
+        guard GuideSet.numberKey(number) == GuideSet.numberKey(cardNumber) else { return true }
+        let title = String(product[..<split.lowerBound])
+        if title == player { return false }
+        func key(_ name: String) -> String {
+            name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+                .filter { $0.isLetter || $0.isNumber }
+        }
+        let name = key(player)
+        guard !name.isEmpty else { return true }
+        if key(title) == name { return false }
+        // A server-confirmed listing can append a subset, photo credit or rookie label.
+        // Never drop a qualification from the card or silently select the cheapest printing.
+        guard priceUnconfirmed == false, let label = title.firstIndex(where: { "([".contains($0) }) else { return true }
+        return key(String(title[..<label])) != name
     }
 
     internal var gradeQuotes: [String] {
@@ -558,17 +584,45 @@ public extension Card {
     }
 
     internal var priceCeiling: Int? {
-        [Int(scanGrade), gradeReview?.ceiling].compactMap { $0 }.min()
+        [Int(scanGrade), gradeReview?.ceiling, Int(conditionGrade), Int(centringGrade)].compactMap { $0 }.min()
+    }
+
+    /// Missing image columns do not make a measured card a manual comparison.
+    internal var incompleteScanPair: Bool {
+        let front = frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let back = backFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !front.isEmpty && !back.isEmpty { return front == back }
+        return !front.isEmpty || !back.isEmpty || !frontOriginal.isEmpty || !backOriginal.isEmpty ||
+            !scanGrade.isEmpty || !cornersSeen.isEmpty || !backCornersSeen.isEmpty || !conditionGrade.isEmpty ||
+            !centeringWorst.isEmpty || gradeReview?.ceiling != nil || gradeReview?.frontCorners != nil ||
+            gradeReview?.backCorners != nil || backingSites?.isEmpty == false
+    }
+
+    /// The server may approve a personal quote for a card with no scans. AI remains paused.
+    var standaloneOwnerQuote: Bool {
+        guard priceProduct == "entered by hand", submissionEligible == true, priceUnconfirmed == false,
+              let grade = Int(ownGrade), (1...10).contains(grade), exactQuote(at: grade, higher: false),
+              !automaticGradingPaused, !CardLogic.isRescan(self), !backingHeld,
+              gradeReview?.action != "verify", gradeReview?.conflict != true, gradeReview?.prediction == nil,
+              gradeReview?.dpi == nil, !incompleteScanPair else { return false }
+        return [frontFile, backFile, dpi, aiGrade, edgeReview, cornerTipReview, conditionNote, cornerWear,
+                borderMarks, centeringLeftRight, centeringTopBottom, centringGrade].allSatisfy { $0.isEmpty }
     }
 
     internal var pendingPriceEvidence: Bool {
-        if aiGradingPaused || CardLogic.isRescan(self) { return true }
+        if standaloneOwnerQuote { return false }
+        if aiGradingPaused || CardLogic.isRescan(self) || incompleteScanPair { return true }
+        for count in [cornersSeen, backCornersSeen] where !count.isEmpty && Int(count) != 4 { return true }
         if let review = gradeReview {
             if !["clear", "stable"].contains(review.edgeStatus) { return true }
             if let front = review.frontCorners, front != 4 { return true }
             if let back = review.backCorners, back != 4 { return true }
         }
-        if backingSites != nil && measuredBackingCount != 8 { return true }
+        if let backingSites, measuredBackingCount != 8 {
+            // A compact legacy row may carry an empty column instead of any named backing sites.
+            guard backingSites.isEmpty, submissionEligible == true, frontOriginal.isEmpty, backOriginal.isEmpty,
+                  gradeReview?.frontCorners == 4, gradeReview?.backCorners == 4 else { return true }
+        }
         // Only a new server can validate an omitted list of named sites on a measured scan.
         if submissionEligible == nil && (!frontFile.isEmpty || !backFile.isEmpty) &&
             (gradeReview != nil || !scanGrade.isEmpty || !cornersSeen.isEmpty || backingSites != nil) {
@@ -592,11 +646,16 @@ public extension Card {
     }
 
     private func supportedGain(higher: Bool) -> Double? {
-        guard !hasUnconfirmedPrice, !aiGradingPaused,
+        guard !hasUnconfirmedPrice, !aiGradingPaused || standaloneOwnerQuote,
               let amount = CardLogic.amount(higher ? longGain : gradingGain), amount.isFinite else { return nil }
         if guideScenarioOnly { return amount }
         guard hasSubmissionQuote, rawQuoteAmount != nil, comparisonAgrees, let selected = selectedPriceGrade else { return nil }
         if higher && !exactQuote(at: selected + 1, higher: true) { return nil }
+        if let fee = reviewSummary?.comparison?.fee, let raw = rawQuoteAmount,
+           let price = CardLogic.amount(higher ? longPrice : judgedPrice) {
+            guard fee >= 0, (amount * 100).rounded() == (price * 100).rounded() - (raw * 100).rounded() - Double(fee)
+            else { return nil }
+        }
         return amount
     }
 
@@ -612,6 +671,7 @@ public extension Card {
 
     /// An older aggregate can include a ceiling price, another player's estimate or a paused scan.
     internal var unreliableSubmission: Bool {
+        if hasUnconfirmedPrice && priceUnconfirmed != true { return true }
         if submissionEligible != nil && priceUnconfirmed != nil {
             return (submissionEligible == true && !hasSubmissionQuote) ||
                 (!gradingGain.isEmpty && submissionGainAmount == nil)

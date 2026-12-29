@@ -76,6 +76,7 @@ struct CardReviewOverview: View {
     private var explanation: String {
         if card.isProtected { return card.ownGrade.isEmpty ? "Sleeve or holder" : "Your own grade" }
         if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
+        if card.standaloneOwnerQuote { return "Your grade and prices. AI grading is paused." }
         if card.aiGradingPaused { return "Review both images before relying on a grade." }
         return switch card.review.source {
         case .owner: comparison == nil ? "Your recorded grade." : "Used for the price comparison."
@@ -87,7 +88,7 @@ struct CardReviewOverview: View {
 
     private var comparison: CardReviewSummary.Comparison? {
         if let scenario = card.personalGradeScenario { return scenario }
-        guard !card.aiGradingPaused, !card.hasUnconfirmedPrice else { return nil }
+        guard !card.hasUnconfirmedPrice, !card.aiGradingPaused || card.standaloneOwnerQuote else { return nil }
         return card.review.comparison
     }
 

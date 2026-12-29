@@ -264,7 +264,8 @@ struct SubmissionEligibilityTests {
         ["top-left", "top-right", "bottom-left", "bottom-right"].map { side + " " + $0 }
     }.joined(separator: "|")
 
-    private func card(_ extra: [String: Any] = [:], edge: String = "clear", legacy: Bool = false) throws -> Card {
+    private func card(_ extra: [String: Any] = [:], edge: String = "clear",
+                      legacy: Bool = false, withReview: Bool = true) throws -> Card {
         let comparison: [String: Any] = ["grade": 8, "raw": 1000, "price": 15000, "fee": 2500, "net": 12500,
                                            "gain": 11500, "break_even": 3500, "above_limit": false]
         let summary: [String: Any] = ["source": "owner", "grade": 8, "recommendation": "Consider grading",
@@ -284,6 +285,7 @@ struct SubmissionEligibilityTests {
             row["submission_eligible"] = true
             row["price_unconfirmed"] = false
         }
+        if !withReview { row.removeValue(forKey: "grade_review") }
         row.merge(extra) { _, new in new }
         return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
     }
@@ -405,6 +407,142 @@ struct SubmissionEligibilityTests {
         }
         let stale = try card(["long_price": "500"])
         #expect(stale.longGainAmount == nil && filtered(stale).isEmpty)
+    }
+
+    @Test("Automatic quotes must match the saved title, printing and number, including cached receipts")
+    func guideIdentity() throws {
+        let title = "REGGIE JACKSON"
+        let base: [String: Any] = ["player": title, "card_code": "1981-FLEER-79-JACKSON", "year": "1981",
+                                  "brand": "FLEER", "card_number": "79", "price_product": "price guide: REGGIE JACKSON #79 (fixture)"]
+        let other = "price guide: REGGIE JACKSON (PORTRAIT) #79 (fixture)"
+        for change: [String: Any] in [
+            ["card_code": ""], ["player": ""], ["card_number": "79A"], ["player": "JACKSON"],
+            ["player": "OTHER PLAYER"], ["price_product": "price guide: OTHER PLAYER #79"],
+            ["price_product": other, "price_note": "2 variations of this card are listed. Prices are for the cheapest"],
+            ["price_product": other, "player": "REGGIE JACKSON (BATTING)"], ["unread": true],
+            ["price_note": Self.numberNote, "price_unconfirmed": false]
+        ] {
+            let stale = try card(base.merging(change) { _, new in new })
+            let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(stale))
+            for candidate in [stale, cached] {
+                #expect(candidate.hasUnconfirmedPrice && candidate.rawQuoteAmount == nil && candidate.worthAmount == 0)
+                #expect(candidate.submissionGainAmount == nil && !candidate.meetsHigherTarget)
+                #expect(candidate.review.recommendation == "Check identity" && candidate.unreliableSubmission)
+                #expect(CardEditDraft(candidate).values.pricePsa8.isEmpty && candidate.ladder.isEmpty)
+            }
+        }
+        for change: [String: Any] in [
+            [:], ["price_note": "2 variations of this card are listed. Prices are for the base card"],
+            ["price_product": other, "player": "REGGIE JACKSON (PORTRAIT)"],
+            ["price_product": "price guide: REGGIE JACKSON (ALL STAR) #79 (Guide)"],
+            ["price_product": "price guide: REGGIE JACKSON (PHOTO CREDIT) #79"],
+            ["price_product": "entered by hand", "player": "", "card_code": "", "price_note": Self.numberNote]
+        ] {
+            let match = try card(base.merging(change) { _, new in new })
+            #expect(!match.hasUnconfirmedPrice && match.rawQuoteAmount == 10 && match.submissionGainAmount == 115)
+        }
+    }
+
+    @Test("Legacy scan remnants, duplicate images and conflicting grades cannot fund a submission")
+    func incompleteEvidence() throws {
+        for legacy in [true, false] {
+            for change: [String: Any] in [
+                ["front_file": "", "back_file": "", "condition_grade": "6", "corners_seen": "2"],
+                ["back_file": " "], ["front_file": "back.jpg"], ["front_file": ""],
+                ["back_corners_seen": "3"], ["corners_seen": "2"], ["condition_grade": "6"], ["centring_grade": "7"]
+            ] {
+                let row = try card(change.merging(["backing_sites": Self.sites]) { saved, _ in saved }, legacy: legacy)
+                let cached = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(row))
+                #expect(cached.submissionGainAmount == nil && !cached.hasSubmissionQuote && !cached.meetsGradingTarget)
+                #expect(cached.personalGradeScenario == nil && cached.review.comparison == nil)
+                #expect(!cached.meetsHigherTarget && cached.unreliableSubmission)
+            }
+        }
+        for name in ["condition_grade", "scan_grade", "centering_worst", "back_corners_seen", "corners_seen"] {
+            let row = try card(["front_file": "", "back_file": "", "scan_grade": "", "price_product": "entered by hand"]
+                .merging([name: "4"]) { _, n in n }, withReview: false)
+            #expect(row.submissionGainAmount == nil && row.review.comparison == nil)
+        }
+        let explicit = try card(["front_file": "", "back_file": "", "scan_grade": "",
+                                 "price_product": "entered by hand", "long_gain": "999"], withReview: false)
+        let malformed = try card(["grade_review": NSNull()])
+        #expect(malformed.submissionGainAmount == nil)
+        #expect(explicit.submissionGainAmount == 115 && explicit.longGainAmount == nil)
+        let counted = try card(["backing_sites": "", "corners_seen": "4", "back_corners_seen": "4"])
+        #expect(counted.submissionGainAmount == 115)
+        let missing = try card(["backing_sites": "", "front_original": "original.tif"])
+        #expect(missing.submissionGainAmount == nil)
+    }
+
+    @MainActor @Test("Current totals must agree with the eligible rows and fee-only rows")
+    func inconsistentSums() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temp) }
+        let name = "CardGradingKitTests." + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = AppStore(defaultServerURL: "", cache: OfflineCache(directory: temp),
+                             guideStore: OfflineGuideStore(directory: temp), uploadQueue: UploadQueue(directory: temp),
+                             userDefaults: defaults)
+        let held = try card(["submission_eligible": false, "judged_price": "", "grading_gain": ""])
+        store.state.cards = [held]
+        let paid = SubmissionTotals(cards: 1, fees: "25", rawValue: "10", gradedValue: "150", net: "115")
+        store.state.submission = paid
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25", rawValue: "10", gradedValue: "10", net: "-25")
+        #expect(!store.submissionValuesHeld && store.submissionNet == -25)
+        store.state.cards = [try card()]
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        store.state.submission = paid
+        #expect(store.submissionNet == 115)
+        store.state.submission?.net = "116"
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        let rejected = try card(["price_product": "price guide: UNKNOWN #55"])
+        store.state.cards = [rejected]
+        store.state.totals = LibraryTotals(cards: 1, value: "10")
+        #expect(store.submissionValuesHeld && store.libraryValue == nil)
+        let resolved = try card(["price_unconfirmed": true, "submission_eligible": false, "price_ungraded": "",
+                                 "grading_gain": "", "price_psa8": "", "judged_price": "", "value": "30"])
+        store.state.cards = [resolved]
+        store.state.totals = LibraryTotals(cards: 1, value: "30")
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25", rawValue: "0", gradedValue: "0", net: "-25")
+        #expect(store.submissionNet == -25 && store.libraryValue == 30 && resolved.worthAmount == 30)
+    }
+
+    @Test("Approved hand quotes can fund an owner comparison with no scan and no AI grade")
+    func manualOwnerComparison() throws {
+        let review: [String: Any] = ["action": "rescan", "ai_paused": true, "edge_status": "pending"]
+        let fields: [String: Any] = ["grade_review": review, "front_file": "", "back_file": "", "scan_grade": "",
+                                     "price_product": "entered by hand"]
+        let approved = try card(fields)
+        #expect(approved.standaloneOwnerQuote && approved.aiGradingPaused && !approved.canRequestAIGrade)
+        #expect(approved.review.source == .owner && approved.review.comparison?.gain == 11500)
+        #expect(approved.submissionGainAmount == 115 && !approved.unreliableSubmission)
+        let noRaw = try card(fields.merging(["price_ungraded": "", "grading_gain": ""]) { _, new in new })
+        #expect(noRaw.hasSubmissionQuote && noRaw.submissionGainAmount == nil && !noRaw.unreliableSubmission)
+        #expect(noRaw.review.recommendation == "Raw quote needed" && noRaw.review.comparison == nil)
+        for cause: [String: Any] in [
+            ["submission_eligible": false], ["price_unconfirmed": true], ["price_product": ""],
+            ["protection": "manual"], ["miscut": "review"], ["measurement_hold": "pending"],
+            ["back_corners_seen": "4"], ["condition_grade": "6"], ["scan_grade": "6"], ["centering_worst": "61"],
+            ["back_file": "b.jpg"], ["front_original": "f.tif"], ["dpi": "600"], ["ai_grade": "8"],
+            ["grade_review": ["action": "verify", "ai_paused": true]]
+        ] {
+            let held = try card(fields.merging(cause) { _, new in new })
+            #expect(!held.standaloneOwnerQuote && held.submissionGainAmount == nil)
+        }
+    }
+
+    @Test("Legacy local guide dollar and decimal comma fields respect exact quotes and bad separators")
+    func formattedAmounts() throws {
+        for (raw, grade) in [("$10.00", "$150.00"), ("10,00", "150,00"), ("$ 10,0", "150.00")] {
+            let saved = try card(["price_ungraded": raw, "price_psa8": grade])
+            #expect(saved.rawQuoteAmount == 10 && saved.submissionGainAmount == 115 && saved.meetsGradingTarget)
+        }
+        for malformed in ["1,0,0", "$-10", "ten", "1.0,0", "$ten", "$1000000000"] {
+            let held = try card(["price_ungraded": malformed])
+            #expect(held.rawQuoteAmount == nil && held.submissionGainAmount == nil)
+        }
     }
 
     @MainActor @Test("Mixed queues trust an eligible receipt, never an older paid-out hold")

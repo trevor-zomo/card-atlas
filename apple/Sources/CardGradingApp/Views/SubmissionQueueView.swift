@@ -62,7 +62,7 @@ struct SubmissionQueueView: View {
                         .keyboardShortcut(.escape, modifiers: [])
                 }
             }
-            .task(id: submissionCards) {
+            .task(id: store.submissionValuesHeld ? [] : submissionCards) {
                 cachedCSV = ""
                 exportFailed = false
                 #if os(iOS)
@@ -136,7 +136,7 @@ struct SubmissionQueueView: View {
 
             if held {
                 NoticeBanner(
-                    text: "Update the library server and refresh the queue. Some estimates cannot be verified, so payouts and CSV export are unavailable.",
+                    text: "Refresh the queue to verify the latest grades and quotes. Totals and CSV export are paused.",
                     tone: .warn
                 )
             } else if submissionCards.contains(where: { $0.submissionGainAmount == nil }) {

@@ -155,7 +155,16 @@ public extension Card {
             let grade = owner ?? aiGradeNumber
             return CardReviewSummary(source: owner != nil ? .owner : grade != nil ? .ai : .none, grade: grade,
                                      interval: nil, recommendation: "Check identity",
-                                     reason: "The guide matched only the card number. Confirm the player and printing before using prices.")
+                                     reason: "Confirm the player, card number and printing before using this guide quote.")
+        }
+        if standaloneOwnerQuote {
+            let summary = reviewSummary
+            let matched = summary?.source == .owner && summary?.grade == owner && summary?.comparison?.grade == owner
+            let comparison = matched && submissionGainAmount != nil ? summary?.comparison : nil
+            return CardReviewSummary(comparison: comparison, source: .owner, grade: owner, interval: nil,
+                                     recommendation: rawQuoteAmount == nil ? "Raw quote needed" : "Owner comparison",
+                                     reason: rawQuoteAmount == nil ? "Only the fee counts until you add a raw price." :
+                                        "Uses your grade and your hand-entered prices. No scans were assessed.")
         }
         if aiGradingPaused {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
@@ -163,7 +172,9 @@ public extension Card {
         }
         // A cached AI comparison must not stand in for a newly saved personal grade.
         let model = Int(aiGrade), limit = Int(scanGrade)
-        if submissionEligible != nil || !frontFile.isEmpty || !backFile.isEmpty || gradeReview != nil {
+        if submissionEligible != nil || !frontFile.isEmpty || !backFile.isEmpty || gradeReview != nil ||
+            (incompleteScanPair && !guideScenarioOnly &&
+             (reviewSummary?.comparison != nil || !gradingGain.isEmpty || !judgedPrice.isEmpty)) {
             let source: CardReviewSummary.Source = owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none
             if pendingPriceEvidence {
                 return CardReviewSummary(source: source, grade: owner ?? model ?? limit, interval: nil,
@@ -221,10 +232,13 @@ public extension Card {
     var personalGradeScenario: CardReviewSummary.Comparison? {
         guard !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
               !CardLogic.isRescan(self), gradeReview?.action != "verify", !frontFile.isEmpty,
-              !backFile.isEmpty, frontFile != backFile,
+              !backFile.isEmpty, !incompleteScanPair,
               let owner = Int(ownGrade), (1...10).contains(owner), owner <= (priceCeiling ?? 10),
               let summary = reviewSummary, summary.source == .owner, summary.grade == owner,
               let quote = summary.comparison, matchesQuote(quote, at: owner) else { return nil }
+        for (count, reviewed) in [(cornersSeen, gradeReview?.frontCorners), (backCornersSeen, gradeReview?.backCorners)] {
+            if let reviewed, !count.isEmpty, Int(count) != reviewed { return nil }
+        }
         if quote.gain != nil { return quote }
         // A paused card may retain only a hypothetical gain on the exact ladder rung.
         // Require an independently matching amount and never infer missing proceeds.

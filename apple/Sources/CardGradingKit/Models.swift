@@ -553,6 +553,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var longShot: Bool
     public var gradingNote: String
     public var cornersSeen: String
+    public var backCornersSeen = ""
     public var backingSites: String?
     public var backingReview: String?
     public var backingConflicts: String?
@@ -647,7 +648,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case longGain = "long_gain"
         case longShot = "long_shot"
         case gradingNote = "grading_note"
-        case cornersSeen = "corners_seen"
+        case cornersSeen = "corners_seen", backCornersSeen = "back_corners_seen"
         case backingSites = "backing_sites"
         case backingReview = "backing_review"
         case backingConflicts = "backing_conflicts"
@@ -910,18 +911,34 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         edgeReview = c.decodeFlexibleString(.edgeReview)
         cornerTipReview = c.decodeFlexibleString(.cornerTipReview)
         scanGrade = c.decodeFlexibleString(.scanGrade)
-        priceUngraded = c.decodeFlexibleString(.priceUngraded)
-        pricePsa1 = c.decodeFlexibleString(.pricePsa1)
-        pricePsa2 = c.decodeFlexibleString(.pricePsa2)
-        pricePsa3 = c.decodeFlexibleString(.pricePsa3)
-        pricePsa4 = c.decodeFlexibleString(.pricePsa4)
-        pricePsa5 = c.decodeFlexibleString(.pricePsa5)
-        pricePsa6 = c.decodeFlexibleString(.pricePsa6)
-        pricePsa7 = c.decodeFlexibleString(.pricePsa7)
-        pricePsa8 = c.decodeFlexibleString(.pricePsa8)
-        pricePsa9 = c.decodeFlexibleString(.pricePsa9)
-        pricePsa10 = c.decodeFlexibleString(.pricePsa10)
-        priceDearest = c.decodeFlexibleString(.priceDearest)
+        // Earlier server snapshots can contain dollar signs or decimal commas from a local guide.
+        // Only normalize unambiguous price strings. Other numeric fields keep their own parsing.
+        func quote(_ key: CodingKeys) -> String {
+            let original = c.decodeFlexibleString(key)
+            guard original.contains("$") || original.contains(",") else { return original }
+            var amount = original.trimmingCharacters(in: .whitespacesAndNewlines)
+            if amount.hasPrefix("$") { amount.removeFirst() }
+            amount = amount.trimmingCharacters(in: .whitespaces)
+            if amount.range(of: #"^([0-9]+|[0-9]{1,3}(\.[0-9]{3})+),[0-9]{1,2}$"#, options: .regularExpression) != nil {
+                amount = amount.replacingOccurrences(of: ".", with: "").replacingOccurrences(of: ",", with: ".")
+            } else if amount.range(of: #"^([0-9]+|[0-9]{1,3}(,[0-9]{3})+)(\.[0-9]{1,2})?$"#, options: .regularExpression) != nil {
+                amount = amount.replacingOccurrences(of: ",", with: "")
+            } else { return original }
+            guard let price = Double(amount), price < 1_000_000_000 else { return original }
+            return amount
+        }
+        priceUngraded = quote(.priceUngraded)
+        pricePsa1 = quote(.pricePsa1)
+        pricePsa2 = quote(.pricePsa2)
+        pricePsa3 = quote(.pricePsa3)
+        pricePsa4 = quote(.pricePsa4)
+        pricePsa5 = quote(.pricePsa5)
+        pricePsa6 = quote(.pricePsa6)
+        pricePsa7 = quote(.pricePsa7)
+        pricePsa8 = quote(.pricePsa8)
+        pricePsa9 = quote(.pricePsa9)
+        pricePsa10 = quote(.pricePsa10)
+        priceDearest = quote(.priceDearest)
         priceProduct = c.decodeFlexibleString(.priceProduct)
         priceNote = c.decodeFlexibleString(.priceNote)
         // A malformed signal cannot release a hold. Absence selects the legacy evidence checks.
@@ -959,6 +976,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         longShot = c.decodeFlexibleBool(.longShot, default: false)
         gradingNote = c.decodeFlexibleString(.gradingNote)
         cornersSeen = c.decodeFlexibleString(.cornersSeen)
+        backCornersSeen = c.decodeFlexibleString(.backCornersSeen)
         backingSites = try? c.decode(String.self, forKey: .backingSites)
         backingReview = try? c.decode(String.self, forKey: .backingReview)
         backingConflicts = try? c.decode(String.self, forKey: .backingConflicts)

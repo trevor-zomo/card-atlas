@@ -37,6 +37,7 @@ struct CardTileView: View {
         if CardLogic.isToSetAside(card) {
             return ("Set aside", .alert)
         }
+        if card.standaloneOwnerQuote { return ("Owner quote", .neutral) }
         if card.aiGradingPaused && !card.isProtected { return ("Check scans", .warn) }
         if card.meetsGradingTarget {
             return card.guideScenarioOnly ? ("Guide scenario", .neutral) : ("Grade ROI", .good)

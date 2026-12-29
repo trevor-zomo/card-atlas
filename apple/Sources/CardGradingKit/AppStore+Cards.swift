@@ -92,7 +92,7 @@ extension AppStore {
 
     /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        guard !keptCards.contains(where: { $0.priceUnconfirmed == nil && $0.hasUnconfirmedPrice }),
+        guard !keptCards.contains(where: { $0.priceUnconfirmed != true && $0.hasUnconfirmedPrice }),
               let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
         return value == 0 && valuedCardCount == 0 ? nil : value
     }
@@ -117,11 +117,34 @@ extension AppStore {
         state.submission?.cards ?? submissionQueueCards.count
     }
 
-    /// An old aggregate may include ineligible payouts. Preserve its count and fees, never reconstruct a net.
+    /// Verify a current aggregate against its own rows. Never substitute a locally calculated net.
     public var submissionValuesHeld: Bool {
         let queued = submissionQueueCards
-        if let count = state.submission?.cards, count != queued.count { return true }
-        return queued.contains(where: \.unreliableSubmission)
+        guard let total = state.submission else { return !queued.isEmpty }
+        guard total.cards == queued.count, !queued.contains(where: \.unreliableSubmission) else { return true }
+        // Older summaries did not include every grade or the eligibility decision.
+        guard !queued.isEmpty, queued.allSatisfy({ $0.submissionEligible != nil && $0.priceUnconfirmed != nil })
+        else { return false }
+        func cents(_ text: String) -> Double? {
+            guard let value = CardLogic.amount(text), (value * 100).isFinite else { return nil }
+            return (value * 100).rounded()
+        }
+        guard let fees = cents(total.fees), fees >= 0, let net = cents(total.net),
+              let raw = cents(total.rawValue), let graded = cents(total.gradedValue),
+              net == graded - raw - fees else { return true }
+        var expectedRaw = 0.0, expectedGraded = 0.0
+        for card in queued {
+            // A held row contributes the same raw value to each side. Its fee still counts.
+            let base = ((card.rawQuoteAmount ?? 0) * 100).rounded()
+            expectedRaw += base
+            if base > 0, card.hasSubmissionQuote {
+                guard let sale = cents(card.judgedPrice) else { return true }
+                expectedGraded += sale
+            } else {
+                expectedGraded += base
+            }
+        }
+        return raw != expectedRaw || graded != expectedGraded
     }
 
     /// What the queued submission nets after fees, by the server's sums; `nil` when the server does not say.
@@ -216,9 +239,11 @@ extension AppStore {
             let updated = try await client.updateCard(cardId, changes: changes,
                                                       version: version ?? card(withId: cardId)?.editVersion)
             guard isCurrent(client) else { return false }
-            replaceCard(updated)
+            let totalsChanged = replaceCard(updated)
             if let id = updated.activityID { showToast("Card saved", undo: id) }
-            if updated.activityID != nil || changes.keys.contains(where: Self.refreshFields.contains) {
+            if totalsChanged {
+                await refreshChangedTotals(from: client)
+            } else if updated.activityID != nil || changes.keys.contains(where: Self.refreshFields.contains) {
                 await refresh()
             }
             return isCurrent(client)
@@ -239,9 +264,9 @@ extension AppStore {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
                                                       version: card(withId: cardId)?.editVersion)
             guard await invalidateScanImages(updated, sides: [side], client: client) else { return }
-            replaceCard(updated)
+            let totalsChanged = replaceCard(updated)
             if let id = updated.activityID { showToast("Rotated \(side)", undo: id) }
-            await refresh()
+            if totalsChanged { await refreshChangedTotals(from: client) } else { await refresh() }
         } catch {
             showError(error, from: client)
         }
@@ -270,9 +295,9 @@ extension AppStore {
         do {
             let updated = try await client.aiGradeCard(cardId)
             guard isCurrent(client), updated.cardId == cardId, canDispatchReaderWork(cardID: cardId),
-                  self.card(withId: cardId)?.canRequestAIGrade == true else { return false }
-            replaceCard(updated)
-            return updated.hasAIGrade
+                  self.card(withId: cardId) == card else { return false }
+            if replaceCard(updated) { await refreshChangedTotals(from: client) }
+            return isCurrent(client) && updated.hasAIGrade
         } catch APIError.httpError(404, _) {
             guard isCurrent(client) else { return false }
             showToast("This server has no AI grader yet. It comes with its next update.")
@@ -321,9 +346,11 @@ extension AppStore {
                 let updated = try await client.updateCard(cards[0].cardId, changes: ["kept_apart": value],
                                                           version: cards[0].editVersion)
                 guard isCurrent(client) else { return }
-                replaceCard(updated)
-                if let id = updated.activityID {
-                    showToast("Set-aside list updated", undo: id)
+                let totalsChanged = replaceCard(updated)
+                if let id = updated.activityID { showToast("Set-aside list updated", undo: id) }
+                if totalsChanged {
+                    await refreshChangedTotals(from: client)
+                } else if updated.activityID != nil {
                     await refresh()
                 }
             } else {
