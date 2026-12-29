@@ -4,7 +4,12 @@ type ScanFace = "front" | "back";
 type ScanCorner = "tl" | "tr" | "bl" | "br";
 type ConditionArea = "centering" | "corners" | "edges" | "surface" | "findings";
 
-interface InspectionCard {
+interface RimChecks {
+  edge_review?: string;
+  corner_tip_review?: string;
+}
+
+interface InspectionCard extends RimChecks {
   front_file: string;
   back_file: string;
   dpi?: string | number;
@@ -98,10 +103,37 @@ function backingCoverage(card: InspectionCard) {
   return {front, back, supported, unsupported, review, conflicts, inconsistent, held};
 }
 
+function hasRimChecks(row?: RimChecks): boolean {
+  return !!(row?.edge_review || row?.corner_tip_review);
+}
+
+// Saved labels use the first scan's axes. Keep newly observed locations on
+// this scan separate, even when the report also carries the saved labels.
+function rimLocations(card: RimChecks, report?: RimChecks) {
+  const seen = new Set<string>();
+  const locations = (row?: RimChecks) => {
+    const result: string[] = [];
+    for (const raw of [row?.edge_review, row?.corner_tip_review]) {
+      if (typeof raw !== "string") continue;
+      for (const value of raw.split("|")) {
+        const site = value.trim();
+        if (!site || seen.has(site)) continue;
+        seen.add(site);
+        result.push(site);
+      }
+    }
+    return result;
+  };
+  const saved = locations(card), current = locations(report);
+  const sides = (["front", "back"] as const).filter(side =>
+    [...seen].some(site => site.startsWith(side + " ")));
+  return {saved, current, sides};
+}
+
 // Only an explicit boolean false releases a supplied hold. Keep legacy backing and pair checks.
 function aiGradingPaused(card: InspectionCard): boolean {
   const review = card.grade_review;
-  return !!(card.protection || card.miscut || review?.action === "verify" ||
+  return !!(card.protection || card.miscut || review?.action === "verify" || hasRimChecks(card) ||
     (review !== undefined && (!review || typeof review !== "object" || Array.isArray(review) ||
       Object.hasOwn(review, "ai_paused") && review.ai_paused !== false)) ||
     backingCoverage(card)?.held);
@@ -178,7 +210,12 @@ function scanTarget(card: InspectionCard, area: ConditionArea, preferred: ScanFa
 function inspectionTarget(card: InspectionCard, area: ConditionArea, active: ScanFace) {
   const factor = aiGradingPaused(card) ? null :
     card.grade_review?.explanation?.factors?.find?.(item => item.binding && item.area === area);
+  // A near-corner edge check still belongs to Edges. Never open a back-only
+  // check on the front, or assume coordinates on a rotated repeat.
+  const checks = area === "edges" ? {edge_review: card.edge_review} :
+    area === "corners" ? {corner_tip_review: card.corner_tip_review} : {};
+  const sides = hasRimChecks(checks) ? rimLocations(checks).sides : [];
   // An unattributed limit can be explored from either face.
-  const target = scanTarget(card, area, factor?.side || active);
+  const target = scanTarget(card, area, (sides.length === 1 && sides[0]) || factor?.side || active);
   return {...target, limit: factor?.limit ?? null, limitSide: factor?.side || ""};
 }

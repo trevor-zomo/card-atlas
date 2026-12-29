@@ -1,5 +1,6 @@
 """AI inputs and projected values follow the same raw evidence as the physical card."""
 
+import base64
 import csv
 import io
 import json
@@ -203,6 +204,23 @@ def test_independent_measurements_do_not_authorize_a_grade_on_a_new_link(api, de
     verify_api_hold(api)
     row, peer = app.read_catalogue(library)[1]
     assert peer["same_as"] == row["card_id"] and row["ai_grade"] == "10"
+    # Edits that force new measurements still require approval of a combined ceiling.
+    field, value = ("protection", "manual") if decision == "dismiss" else ("note", capture.NOTE_CUT_OFF)
+    api.update_card(peer["card_id"], {field: value})
+    api.update_card(peer["card_id"], {field: ""})
+    verify_api_hold(api)
+    api.rotate_card(peer["card_id"], "front", 180)
+    verify_api_hold(api)
+    assert app.read_catalogue(library)[1][0]["scan_grade"] == "10"
+    # A fresh measurement can still be approved and maintained as a group.
+    fresh = api.measure_card(row["card_id"])["measurement_run"]
+    assert fresh["pending"] == 1
+    measurement_review.decide(api, change | dict(action="apply", run_id=fresh["id"]))
+    api.rotate_card(peer["card_id"], "front", 180)
+    rows = app.read_catalogue(library)[1]
+    assert not evidence_checks.holds(library, rows, grading=True)
+    assert 0 < int(rows[0]["scan_grade"]) < 10
+    assert not api._card_result(rows[0], rows)["ai_grade"]
 
 
 @pytest.mark.parametrize("fault", ["missing", "duplicate", "linked_photo", "cut", "quality"])
@@ -614,3 +632,154 @@ def test_cli_does_not_resubmit_an_in_transit_copy(api, monkeypatch, capsys):
     capsys.readouterr()
     prices.main(["--library", str(api.library)])
     assert CID not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", [
+    *[dict(capture_checks=json.dumps([dict(code=issue, side="back")]))
+      for issue in ("glare", "blur", "corner", "edge", "missing")],
+    dict(status=capture.STATUS_REVIEW), dict(miscut="marked"),
+])
+def test_a_warning_on_a_linked_pass_cannot_certify_a_saved_estimate(api, change):
+    columns, (first,) = app.read_catalogue(api.library)
+    peer = first | dict(card_id="A-0002", duplicate="rescan", same_as=CID, triage="")
+    keys = sorted(grader.measurement_key(api.library, row) for row in (first, peer))
+    first[scan_backing.MEASURE_MEDIA] = peer[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+    grader.apply_grade_to_row(first, answer(), media=grader.pair_digest(api.library, first))
+    app.write_catalogue(api.library, columns, [first, peer | change])
+    verify_api_hold(api)
+    assert not evidence_checks.problem(api.library, [first, peer | change], CID)
+    assert app.read_catalogue(api.library)[1][0]["ai_grade"] == "10"
+    peer["capture_checks"] = '[{"code":"duplicate","side":""}]'
+    app.write_catalogue(api.library, columns, [first, peer])
+    assert api.state()["submission"]["net"] == "171.00"
+
+
+def _upload_face(side, repeat):
+    face = Image.new("RGB", (778, 1078), (198, 207, 215))
+    face.paste((245, 245, 238), (14, 14, 764, 1064))
+    front = side == "front"
+    face.paste("crimson" if front else "navy", (54, 54, 724, 1024))
+    if front:
+        for y in range(90, 760, 26):
+            face.paste("gold", (489, y, 631, y + 7))
+    else:
+        for y in range(72, 868, 22):
+            face.paste("gold", (104, y, 458, y + 5))
+        face.paste("white" if repeat else (230, 230, 230), (513, 499, 654, 630))
+    face.paste("lime" if front else "darkred", (195, 292, 452, 660))
+    face.paste("black" if front else "orange", (272, 400, 390, 600))
+    if repeat:
+        face.putpixel((340, 849), (125, 21, 42))  # Distinct source bytes on both passes.
+    data = io.BytesIO()
+    face.save(data, format="PNG", dpi=(300, 300))
+    return base64.b64encode(data.getvalue()).decode()
+
+
+def test_folder_glare_survives_link_and_edit_until_the_copy_is_separated(api):
+    app.write_catalogue(api.library, [], [])
+    api.start = lambda name, work, **kw: work(app.Job(name, False, kind=kw.get("kind", "tool")))
+    for repeat in (False, True):
+        card = {side: _upload_face(side, repeat) for side in ("front", "back")}
+        api.upload_cards(dict(batch="A", cards=[card], scan_pairing="named", second_look=repeat,
+                              check_before_add=True), scan_folder=True)
+        row = app.read_catalogue(api.library)[1][-1]
+        cid = row["card_id"]
+        api.update_card(cid, dict(year="1991", brand="TOPPS", card_number="1", player="TEST PLAYER",
+                                  price_ungraded="4", price_psa9="100", triage="" if repeat else "submit"))
+        if not repeat:
+            assert not row.get("capture_checks") and api.measure_card(cid)["grading_gain"] == "71.00"
+    first, peer = app.read_catalogue(api.library)[1]
+    assert json.loads(peer["capture_checks"]) == [{"code": "glare", "side": "back"}]
+    result = rescan_center.resolve(api, dict(decision="link", card_id=cid, target_id=first["card_id"],
+                                             stamp=peer["scanned_at"], target_stamp=first["scanned_at"],
+                                             code=peer["card_code"]))
+    change, = measurement_review.history(api.library, result["run_id"])["changes"]
+    assert change["level"] == "low" and "glare" in change["reason"]
+    verify_api_hold(api)
+    api.update_card(first["card_id"], {"note": "owner review"})
+    again = app.CardApp(api.library)
+    again.start, again.grader_state, again.reader_state = api.start, api.grader_state, api.reader_state
+    try:
+        verify_api_hold(again)
+        again.update_card(cid, {"duplicate": "copy"})
+        assert again.state()["submission"]["net"] == "71.00"
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize("decision", ["apply", "dismiss", "undo", "original_cut"])
+def test_editing_a_linked_feed_note_cannot_hide_corner_wear(api, decision, capsys):
+    from card_grading import confidence, scans
+
+    library = api.library
+    _, (first,) = app.read_catalogue(library)
+    first.update(price_product=prices.BY_HAND)
+    other = first | dict(card_id="A-0002", position="2", second_look="review", triage="")
+    for row in (first, other):
+        for side, color in (("front", "crimson"), ("back", "navy")):
+            face = Image.new("RGB", (1556, 2156), (198, 207, 215))
+            face.paste((245, 245, 238), (28, 28, 1528, 2128))
+            face.paste(color, (108, 108, 1448, 2048))
+            face.paste("lime", (390, 583, 904, 1320))
+            face.paste("black", (544, 800, 779, 1200))
+            if decision == "original_cut":
+                row["note"] = capture.NOTE_CUT_OFF
+                if row is other:
+                    face = face.rotate(180)
+                face = face.crop((0, 28, *face.size))
+            elif row is other and side == "front":
+                for x, step in ((28, 28), (1527, -28)):
+                    ImageDraw.Draw(face).polygon([(x, 28), (x + step, 28), (x, 56)], (198, 207, 215))
+            scans.mark_edge(face, "top")
+            path = f"images/{row['card_id']}-{side}.jpg"
+            face.save(library / path, quality=98, dpi=(600, 600), comment=face.info["comment"])
+            row[side + "_file"] = path
+        app_cards.measure_centering(library, [row])
+    app.write_catalogue(library, list(first), [first, other])
+    link = rescan_center.resolve(api, dict(card_id=other["card_id"], target_id=first["card_id"],
+                                           decision="link", stamp=other["scanned_at"],
+                                           target_stamp=first["scanned_at"], code=other["card_code"]))
+    change = dict(run_id=link["run_id"], card_ids=[first["card_id"]])
+    run = measurement_review.history(library, link["run_id"])
+    if decision == "original_cut":
+        assert first["corners_seen"] == other["corners_seen"] == "2"
+        assert run["changes"][0]["front"] == run["changes"][0]["back"] == "4"
+        assert not confidence.linked_capture_issue(other)
+        return
+    assert run["pending"] == 1 and run["changes"][0]["new"] < 9
+    if decision != "dismiss":
+        measurement_review.decide(api, change | dict(action="apply"))
+    if decision != "apply":
+        measurement_review.decide(api, change | dict(action=decision))
+    api.update_card(other["card_id"], {"note": capture.NOTE_CUT_OFF})
+    verify_api_hold(api)
+    run = api.measure_card(first["card_id"])["measurement_run"]
+    assert not run["saved"]
+    verify_api_hold(api)
+    assert "corner worn back" in app.read_catalogue(library)[1][1]["condition_note"]
+    prices.main(["--library", str(library)])
+    assert first["card_id"] not in capsys.readouterr().out
+    api.update_card(other["card_id"], {"note": "checked"})
+    rows = app.read_catalogue(library)[1]
+    assert not confidence.linked_capture_issue(rows[1])
+    assert bool(evidence_checks.holds(library, rows, grading=True)) == (decision != "apply")
+
+
+def test_a_removed_intake_warning_cannot_supply_the_lost_tips(api):
+    library = api.library
+    columns, (card,) = app.read_catalogue(library)
+    card["note"] = capture.NOTE_CUT_OFF
+    app_cards.measure_centering(library, [card])
+    assert card["corners_seen"] == card["back_corners_seen"] == "2"
+    app.write_catalogue(library, columns, [card])
+    for note in ("", "check original"):
+        api.update_card(card["card_id"], {"note": note})
+        _, (current,) = app.read_catalogue(library)
+        assert capture.is_cut_off(current) and current["feed_cut_before_edit"] == "cut"
+        assert not grader.batch_eligible(current)
+        assert app_cards.measured_row(library, current)["corners_seen"] == "2"
+        assert current["corners_seen"] == current["back_corners_seen"] == "2"
+    api.update_card(card["card_id"], {"note": capture.NOTE_CUT_OFF})
+    _, (restored,) = app.read_catalogue(library)
+    assert not restored["feed_cut_before_edit"] and capture.is_cut_off(restored)
+    assert restored["corners_seen"] == restored["back_corners_seen"] == "2"

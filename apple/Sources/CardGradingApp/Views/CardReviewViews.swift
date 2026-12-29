@@ -6,6 +6,66 @@ private func quote(_ value: String) -> String {
     return CardLogic.formatMoney(amount)
 }
 
+struct RimReviewNotice: View {
+    @EnvironmentObject private var store: AppStore
+    let card: Card
+    var report: ScanEvidence?
+    @State private var original: Original?
+
+    private struct Original: Identifiable {
+        let scanID, side: String
+        var id: String { "original/\(scanID)/\(side)" }
+    }
+
+    var body: some View {
+        let review = RimReview(card: card, report: report)
+        if !review.isEmpty && !card.isProtected && card.gradeReview?.action != "verify" {
+            VStack(alignment: .leading, spacing: 7) {
+                Label("Check in hand before grading", systemImage: "exclamationmark.triangle")
+                    .font(.item.weight(.semibold)).foregroundStyle(AppColors.warn)
+                locations(review.saved, orientation: "First scan orientation · \(card.firstScanID)")
+                locations(review.current, orientation: "Current scan orientation · \(card.cardId)")
+                Text("Match each original to the card by its artwork. Positions are approximate. Print or shadows can look like damage.")
+                    .foregroundStyle(AppColors.muted)
+                FlowLayout(spacing: 8) {
+                    ForEach(review.sides, id: \.self) { side in
+                        let scans = card.originals(for: side, in: store.state.cards)
+                        if scans.count > 1 {
+                            Menu("Original \(side)") {
+                                ForEach(scans) { scan in
+                                    Button(scan.cardId) { original = Original(scanID: scan.cardId, side: side) }
+                                }
+                            }
+                        } else if let scan = scans.first {
+                            Button("Original \(side) · \(scan.cardId)") {
+                                original = Original(scanID: scan.cardId, side: side)
+                            }
+                            .buttonStyle(.tonal)
+                        } else {
+                            Text("Original \(side) unavailable").foregroundStyle(AppColors.muted)
+                        }
+                    }
+                }
+                .controlSize(.small)
+            }
+            .font(.note).fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12).background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
+            .sheet(item: $original) { page in
+                ZoomableImageSheet(relativePath: page.id, title: "Original \(page.side) · \(page.scanID)",
+                                   version: store.imageVersions[page.scanID] ?? 0, geometry: nil, initialShowOverlay: false)
+            }
+        }
+    }
+
+    @ViewBuilder private func locations(_ sites: [String], orientation: String) -> some View {
+        if !sites.isEmpty {
+            Text(orientation).fontWeight(.semibold)
+            ForEach(sites, id: \.self) { site in Text("• \(site)") }
+        }
+    }
+}
+
 struct CardReviewOverview: View {
     let card: Card
     let explain: () -> Void
@@ -112,6 +172,7 @@ struct CardReviewOverview: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(12)
             .background(AppColors.raisedBackground, in: RoundedRectangle(cornerRadius: 12))
+            RimReviewNotice(card: card)
             let values = [card.priceUngraded, card.pricePsa8, card.pricePsa9, card.pricePsa10].map(quote)
             let labels = ["Raw", "PSA 8", "PSA 9", "PSA 10"]
             let columns = values.contains(where: { $0.count > 7 }) ? 2 : 4
@@ -186,8 +247,8 @@ struct ConditionOverview: View {
             VStack(spacing: 0) {
                 area("Centering", card.hasCutFlag ? "Paused" : ratios, action: centering)
                     .disabled(card.frontFile.isEmpty || card.hasCutFlag)
-                area("Corners", tips) { inspect(.corners) }
-                area("Edges", card.borderShare.map { "\($0) max border marks" } ?? "Check edges") { inspect(.edges) }
+                rimArea("Corners", tips, .corners)
+                rimArea("Edges", card.borderShare.map { "\($0) max border marks" } ?? "Check edges", .edges)
                 area("Surface", "Check under light") { inspect(.surface) }
             }
             HStack(spacing: 8) {
@@ -221,6 +282,12 @@ struct ConditionOverview: View {
             Button(action: ownGrade) { Text("Set my grade").frame(maxWidth: .infinity) }
                 .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
         }
+    }
+
+    private func rimArea(_ name: String, _ detail: String, _ category: FindingCategory) -> some View {
+        let side = card.rimSide(for: category) ?? ""
+        let missing = !side.isEmpty && !card.hasImage(on: side)
+        return area(name, missing ? "No \(side) scan" : detail) { inspect(category) }.disabled(missing)
     }
 
     private func area(_ name: String, _ detail: String, action: @escaping () -> Void) -> some View {

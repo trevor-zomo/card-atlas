@@ -204,6 +204,13 @@
 .paper-counts { font-size: 16px; font-variant-numeric: tabular-nums; }
 .paper-counts strong { font-weight: 620; }
 .paper-summary .muted { font-size: 13px; }
+.rim-review {
+  display: grid; gap: 7px; padding: 12px; border-radius: 12px; background: var(--warn-soft);
+  font-size: 14px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.rim-review > strong { font-size: 16px; color: var(--warn); }
+.rim-review ul { margin: 3px 0 0; padding-inline-start: 1.25em; }
+.review-advice .rim-review { margin-top: 10px; }
 .paper-advice b { font-weight: 600; }
 .original-actions { margin-top: 5px; align-items: stretch; }
 .original-actions button.small {

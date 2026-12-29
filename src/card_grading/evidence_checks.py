@@ -63,12 +63,13 @@ def inconsistent_scale(library: Path, row: dict) -> bool:
     return False
 
 
-def _joint_measurement(members: list[dict]) -> bool:
+def joint_measurement(library: Path, members: list[dict]) -> bool:
     """Linking two single-pass results does not approve a combined measurement."""
+    from card_grading import grader
+
     first = members[0]
-    # The checks in holds verify the individual keys against the source files.
-    # Here every member must also agree on exactly the same complete group
-    # and readings, including while a proposal is pending or after undo.
+    # An edit can call this before the current-evidence checks. Equal numbers of
+    # participants do not establish that the approved group is still present.
     covered = False
     for field in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA):
         keys = first.get(field) or ""
@@ -77,6 +78,11 @@ def _joint_measurement(members: list[dict]) -> bool:
         if keys:
             parts = keys.split("|")
             if len(parts) != len(members) or parts != sorted(set(parts)):
+                return False
+            current = (sorted(scan_backing.assessment_key(row, row) for row in members)
+                       if field == scan_backing.ASSESSMENT else
+                       sorted(grader.measurement_key(library, row) for row in members))
+            if not current[0] or parts != current:
                 return False
             covered = True
     return covered and len({scan_backing.assessment_key(first, row) for row in members}) == 1
@@ -147,7 +153,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             root = groups[cid]
             linked.setdefault(root, []).append(row)
             if (measurement_review.grading_hold(row, records.get(cid, {}))
-                    or (cid != root and (scan_backing.review_advice(row) or row.get(scan_backing.CONFLICT)))):
+                    or (cid != root and (confidence.linked_capture_issue(row) or scan_backing.review_advice(row)
+                                         or row.get(scan_backing.CONFLICT)))):
                 blocked.setdefault(root, scan_backing.RECHECK)
             if seal := row.get(scan_backing.MEASURE_MEDIA):
                 measured.setdefault(root, set()).update(seal.split("|"))
@@ -163,7 +170,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             if len(members) > 1 and root not in blocked:
                 if issue := rescan_center.group_disagreement(library, members):
                     blocked[root] = issue
-                elif not _joint_measurement(members):
+                elif not joint_measurement(library, members):
                     blocked[root] = scan_backing.RECHECK
     return {cid: blocked[root] for cid, root in groups.items() if root in blocked}
 

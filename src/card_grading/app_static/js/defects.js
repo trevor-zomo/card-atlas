@@ -1,6 +1,6 @@
 // The image, reference labels and boundary paths use source pixels. The coloured
 // runs are samples from the level image, so apply the inverse deskew exactly once.
-function defectInspector(data, refresh, photos = {}) {
+function defectInspector(data, refresh, photos = {}, card = {}) {
   const report = data.defects, [a, b, x, c, d, y] = report.matrix;
   const toSource = new DOMMatrix([a, c, b, d, x, y]);
   const map = (px, py) => {
@@ -15,8 +15,9 @@ function defectInspector(data, refresh, photos = {}) {
   const evidence = key => report.corners[key] || report.edges[key];
   const support = key => data.corner_support_pct[key] ?? data.edge_support_pct[key];
   const marks = key => data.corner_marks_pct[key] ?? data.edge_marks_pct[key];
-  const front = data.side === "front", baseline = report.ceiling;
-  const analyses = report.corner_analysis || {}, limits = report.limiters || [];
+  const rim = rimNotice(card, report);
+  const front = data.side === "front", baseline = rim ? null : report.ceiling;
+  const analyses = report.corner_analysis || {}, limits = rim ? [] : report.limiters || [];
   const limiting = key => limits.filter(limit => {
     const where = limit.location;
     const region = where.includes("-") ? where.split("-").map(s => s[0]).join("") : where;
@@ -67,6 +68,7 @@ function defectInspector(data, refresh, photos = {}) {
   const showTrial = totalShadow && baseline != null;
   const warning = feedEdgeWarning(data);
   $("wb-impact").replaceChildren(
+    ...(rim ? [rim] : []),
     heading("Scan ceiling", scope[report.scope]),
     h("div", { className: "wb-scores" }, score("Measured", baseline),
       showTrial ? score("Without possible shadows", report.without_shadows) : null),

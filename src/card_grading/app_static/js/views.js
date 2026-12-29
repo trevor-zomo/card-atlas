@@ -735,7 +735,7 @@ function tile(card, listIds, selectable = true, face = "front") {
     floatGrade.title += " · " + nice(review.level) + " confidence. " + captureAdvice(review.advice);
   }
   let floatLeft = null;
-  if (card.triage === "submit") floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
+  if (card.triage === "submit" && !hasRimChecks(card)) floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
   else if (card.protection) floatLeft = h("span", {className: "float-tag", title: "Automatic grading paused"}, "Protected");
   else if (paused) floatLeft = h("span", {className: "float-tag amber", title: "AI grading paused"}, "Review scans");
   else if (review?.edge_status === "sensitive" || review?.conflict)

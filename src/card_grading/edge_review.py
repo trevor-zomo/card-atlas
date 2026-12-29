@@ -1,0 +1,238 @@
+"""Review interrupted edges and obscured tips on aligned scanner RGB. Never establish a grade or clearance."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+import numpy as np
+from PIL import Image
+
+from card_grading import boundary, rgb, scans
+
+EDGES = ("top", "right", "bottom", "left")
+
+
+def _runs(mask: np.ndarray):
+    changes = np.diff(np.r_[False, mask, False].astype(np.int8))
+    return zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1), strict=True)
+
+
+def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: float) -> dict:
+    # The independently fitted strips run outside to inside on all four edges.
+    px = dpi / 25.4
+    guard = min(round(.17 * px), int(min(edge.start, edge.end)))
+    if guard < 2:
+        return {"unseen": "narrow_backing"}
+    mat = np.median(strip[:, :guard], axis=(0, 1))
+    if mat.min() < 65 or mat.max() > 230 or np.ptp(mat) > 28 or mat[0] - mat[2] > 8:
+        return {"unseen": "unknown_backing"}
+
+    n = len(strip)
+    along = np.linspace(.08, .92, n, endpoint=False)
+    spacing = .84 * length / n / px
+    fitted = edge.at(along)
+    columns = np.arange(strip.shape[1])
+    # The edge detector can land one or two samples before the boundary.
+    # Correct only inward, never count the exterior shadow as lost paper.
+    delta = strip - mat
+    distance = rgb.maximum(np.abs(delta))
+    close = (distance <= 17) & (np.ptp(delta, axis=-1) <= 12)
+    out = close[:, :guard].all(axis=1)
+    if out.mean() < .80:
+        return {"unseen": "irregular_backing"}
+    end = np.logical_and.accumulate(close, axis=1).sum(axis=1)
+    fitted += np.clip(np.median(end - fitted), 0, .12 * px)
+    inside = columns - fitted[:, None]
+    stock = (inside >= .15 * px) & (inside <= .75 * px) & (distance >= 30)
+    shoulder = out & (stock.sum(axis=1) >= .25 * px)
+    if shoulder.mean() < .60:
+        return {"unseen": "weak_stock"}
+
+    # Require a continuous run from the exterior with both a broad base and
+    # a deeper core, flanked by intact transitions. Permit a tapered silhouette.
+    brightness = rgb.maximum(strip)
+    masked = np.logical_and.accumulate(brightness < 45, axis=1).sum(axis=1)
+    # A dark exterior trough can interrupt the path from backing into a gap.
+    # Allow it only outside the fitted line. Require backing to resume inside.
+    shadow = (inside < -.5) & (brightness < mat.min() - 50) & (np.ptp(strip, axis=-1) <= 28)
+    hidden = np.logical_and.accumulate(close | shadow, axis=1).sum(axis=1)
+    hidden = np.where(hidden > end, hidden, 0)
+    findings = []
+    for extent, kind, check_colour in ((end, "backing_intrusion", True),
+                                       (hidden, "obscured", True), (masked, "obscured", False)):
+        depth = (extent - fitted) / px
+        for a, b in _runs(depth >= .35):
+            core = depth[a:b] >= .75
+            if (b - a - 1) * spacing < 1.5:
+                continue
+            if not any((stop - start) * spacing >= .8 for start, stop in _runs(core)):
+                continue
+            near = round(3 / spacing)
+            if min(shoulder[max(0, a - near):a].sum(), shoulder[b:b + near].sum()) * spacing < 1:
+                continue
+            if check_colour:
+                # Neutral shadows on cream stock can resemble a grey platen.
+                # Check the interior of the gap against the exterior hue.
+                band = (inside[a:b] >= .18 * px) & (inside[a:b] <= .56 * px)
+                colour = np.median(delta[a:b][band & core[:, None]], axis=0)
+                if np.ptp(colour) > 4.5 or np.abs(colour).max() > 11:
+                    continue
+            findings.append({"kind": kind, "at_pct": round(50 * float(along[a] + along[b - 1])),
+                             "span_mm": round(float((b - a - 1) * spacing), 2)})
+    return {"samples": n, "shoulders": int(shoulder.sum()), "findings": findings}
+
+
+def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...]) -> tuple[dict, str]:
+    """Locate independent backed edges in the existing aligned grid. Never refit a measured corner."""
+    if (dpi not in (300, 600) or pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.dtype != np.uint8
+            or scans.card_size(*sorted(pixels.shape[:2]), dpi, tolerance=.08) != scans.STANDARD):
+        return {}, "scale_or_format"
+    fits = {k: v for k, v in boundary._backed_edges(pixels, extra=round(1.1 * dpi / 25.4)).items()
+            if k not in excluded}
+    if len(fits) < 3:
+        return {}, "no_fit"
+    # A padded miniature can pass a bounding-box check. An absent edge adds
+    # no estimate of its missing clearance.
+    h, w = pixels.shape[:2]
+    for name, (line, _) in fits.items():
+        if name in ("left", "right"):
+            w -= line.at(.5)
+        else:
+            h -= line.at(.5)
+    if scans.card_size(*sorted((h, w)), dpi, tolerance=.045) != scans.STANDARD:
+        return {}, "stock_size"
+    return fits, ""
+
+
+def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=()):
+    """Share one independent fit across all supported sites on this face."""
+    from card_grading import condition, corner_review
+
+    fits, reason = _grid(pixels, dpi, excluded)
+    edges, tips, flanks = {}, {}, {}
+    for name in EDGES:
+        if name in excluded:
+            edges[name] = {"unseen": "excluded"}
+        elif name not in sites:
+            edges[name] = {"unseen": "unsupported"}
+        elif name not in fits:
+            edges[name] = {"unseen": reason or "no_fit"}
+        else:
+            length = pixels.shape[0 if name in ("left", "right") else 1]
+            edges[name] = _inspect_side(*fits[name], length, dpi)
+
+    if not reason:
+        if outline is None:
+            reason = "no_outline"
+        elif any(len(edge[k]) != pixels.shape[0 if side in ("left", "right") else 1]
+                 for side, edge in outline.edges.items() for k in ("position", "visible")):
+            reason = "wrong_grid"
+    for name, sides in condition.CORNERS.items():
+        if set(sides).intersection(excluded):
+            why = "excluded"
+        elif name not in sites:
+            why = "unsupported"
+        elif reason:
+            why = reason
+        elif name not in outline.wear or outline.points[name] is None:
+            why = "no_tip"
+        elif not all(s in fits for s in sides):
+            why = "no_fit"
+        elif name in obscured:
+            why = "obscured"
+        elif issue := corner_review.review_tip(pixels, outline, name, dpi):
+            tips[name] = issue
+            why = "obscured"
+        else:
+            why = ""
+        flanks[name] = {
+            s: {"unseen": why} if why else corner_review.flank(pixels, outline, name, s, fits[s][0], dpi / 25.4)
+            for s in sides
+        }
+    return edges, tips, flanks
+
+
+def inspect(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...] = ()) -> dict:
+    """Raw strip diagnostic. Only Review may promote a finding to a catalogue warning."""
+    return _readings(pixels, dpi, excluded, EDGES)[0]
+
+
+def near_corners(pixels: np.ndarray, dpi: float, outline, excluded=(), obscured=()) -> dict:
+    """Raw diagnostic for recesses near existing, visible tips. Never infer a missing corner."""
+    from card_grading import condition
+
+    return _readings(pixels, dpi, excluded, condition.CORNERS, outline=outline, obscured=obscured)[2]
+
+
+def _sites(row: dict, image: Image.Image, dpi: float, side: str) -> set[str]:
+    """The caller verifies original and crop bytes. Require a matching receipt and local clearance here."""
+    from card_grading import capture, protection, scan_backing
+
+    if (row.get("capture_source") != "scanner" or row.get("card_size") != scans.STANDARD
+            or not row.get("source_digest") or row.get("folder_originals")
+            or capture.pair_flagged(row) or protection.held(row)
+            or row.get(scan_backing.COLUMN) in (*scan_backing.HOLDS, "unverified")
+            or not row.get(side + "_input_sha256") or not row.get(side + "_crop_sha256")
+            or not row.get(side + "_backing_sha256") or scan_backing.issue(row)
+            or image.mode != "RGB" or dpi not in (300, 600) or dpi != scans.valid_dpi(row.get("dpi"))
+            or scans.scale_conflict(row, image) or scans._from_camera(image)):
+        return set()
+    pair = (image, None) if side == "front" else (None, image)
+    support = scan_backing.support([row], [pair])
+    return support[0][side] if support else set()
+
+
+@dataclass
+class Review:
+    """Only locations survive the scan, including when an independent mid-edge check has no Look."""
+
+    source: dict
+    supported: set[str] | None = None
+    edges: set[str] = field(default_factory=set)
+    tips: set[str] = field(default_factory=set)
+
+    def observe(self, image: Image.Image, side: str, dpi: float, face, excluded: tuple[str, ...]) -> None:
+        sites = _sites(self.source, image, dpi, side)
+        if self.supported is not None:
+            sites &= self.supported
+        # A measured tilt without an applicable transform is preview-only.
+        if not sites or (face.tilt and not (face.plan and face.plan.angle)):
+            return
+        # The ordinary grade excludes the feed edge on both faces when *either*
+        # page was clipped. A note can trigger the same legacy rule. Preserve
+        # those raw readings, but check a clear, individually supported page
+        # for warnings even when its partner supplied the clipping flag.
+        if len(excluded) == 1 and excluded[0] == scans.feed_edge(image):
+            from card_grading import capture, condition, scan_backing
+
+            if capture.is_cut_off(self.source) and scan_backing.read(self.source, side).get("cut") is False:
+                face = condition._measure_face(image, dpi, side, None, "")
+                if face.tilt and not (face.plan and face.plan.angle):
+                    return
+                excluded = ()
+        middle, tips, near = _readings(face.pixels, dpi, excluded, sites, outline=face.outline)
+        for edge, strip in middle.items():
+            origin = "top" if edge in ("left", "right") else "left"
+            for finding in strip.get("findings", ()):
+                self.edges.add(f"{side} {edge} edge at {finding['at_pct']}% from {origin}")
+        self.tips.update(f"{side} {name} corner" for name in tips)
+        for name, flanks in near.items():
+            for edge, flank in flanks.items():
+                if flank.get("findings"):
+                    self.edges.add(f"{side} {edge} edge near {name} corner")
+
+
+def columns(reviews: list[Review], *saved: dict | None) -> dict[str, str]:
+    """Union actual aligned passes. A site repeated in the same place carries no extra weight."""
+    locations = {"edge_review": set(), "corner_tip_review": set()}
+    for review in reviews:
+        locations["edge_review"].update(review.edges)
+        locations["corner_tip_review"].update(review.tips)
+    result = {key: "|".join(sorted(sites)) for key, sites in locations.items() if sites}
+    # A linked assessment names sites in the original card's axes. A turned
+    # repeat can show the same warning in another place on screen. Keep the
+    # saved group label instead of counting the turned view as a new site.
+    for reading in saved:
+        if reading:
+            result.update({k: reading[k] for k in locations if reading.get(k)})
+    return result

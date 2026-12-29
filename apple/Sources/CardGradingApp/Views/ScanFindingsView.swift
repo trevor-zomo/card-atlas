@@ -184,6 +184,7 @@ struct ScanFindingsView: View {
             }
             .pickerStyle(.segmented).labelsHidden()
         }
+        RimReviewNotice(card: card, report: report)
         FindingMap(image: face.image, report: report, items: items, select: { select($0) })
         SectionCard(padding: 14, spacing: 10) {
             HStack {
@@ -220,6 +221,9 @@ struct ScanFindingsView: View {
     }
 
     private func emptyMessage(_ report: ScanEvidence) -> String {
+        if !RimReview(card: card, report: report).isEmpty {
+            return "No numbered findings in this view. Check the listed locations separately."
+        }
         if category == .surface {
             return report.side == "back" ? "Surface cues are checked on the front. Inspect the back in hand." :
                 "No surface cue to magnify. Gloss and fine scratches need angled light."

@@ -171,6 +171,33 @@ function originalButtons(card, evidence = null) {
 // Only confirmed rescans share axes. A possible duplicate can also have a
 // same_as value and must keep its own measurements and original pages.
 const primaryScanId = card => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id;
+function rimNotice(card, report, backingShown = false) {
+  if (card.protection || card.grade_review?.action === "verify" || !hasRimChecks(card) && !hasRimChecks(report)) return null;
+  const primary = primaryScanId(card), {saved, current, sides} = rimLocations(card, report);
+  const locations = (sites, title) => sites.length > 0 && h("div", {}, h("b", {}, title),
+    h("ul", {}, sites.map(site => h("li", {}, site))));
+  // The first scan sets the orientation. It need not be the scan that
+  // supplied the warning. The original viewer can switch between passes.
+  const scans = state.cards.filter(scan => primaryScanId(scan) === primary && !scan.protection &&
+    scan.grade_review?.action !== "verify");
+  const originals = sides.flatMap(side => {
+    const available = scan => scan[side + "_original"];
+    const reference = saved.some(site => site.startsWith(side + " ")) ? primary : card.card_id;
+    const scan = scans.find(s => s.card_id === reference && available(s)) || scans.find(available);
+    // The adjacent backing panel already opens this pass's originals.
+    if (backingShown && scan?.card_id === card.card_id) return [];
+    return scan ? reviewButton("Original " + side + " · " + scan.card_id,
+      () => openOriginal(scan, side, incomingPage(scan, side))) :
+      h("span", {className:"muted"}, "Original " + side + " unavailable");
+  });
+  return h("div", {className:"rim-review", role:"note"},
+    h("strong", {}, "Check in hand before grading"),
+    locations(saved, "First scan orientation · " + primary),
+    locations(current, "Current scan orientation · " + card.card_id),
+    h("span", {}, "Match each original to the card by its artwork. Positions are approximate. Print or shadows can look like damage."),
+    originals.length > 0 && h("div", {className:"original-actions"}, originals));
+}
+
 function siteNames(sites) {
   return ["front", "back"].map(side => {
     const names = sites.filter(site => site.startsWith(side + " ")).map(site => site.slice(side.length + 1));
@@ -290,7 +317,8 @@ function renderCardReview(card) {
     tip && reason ? h("button", {type:"button", className:"limiting-link", onclick:() => openSavedTip(tip),
       title:"Enlarge the " + tip.side + " corner"}, h("span", {}, reason), collectionIcon("search")) :
       reason && h("p", {}, reason),
-    card.protection && !needsPair && !card.miscut && h("p", {className:"review-note"}, captureAdvice(r.advice)), immediate));
+    card.protection && !needsPair && !card.miscut && h("p", {className:"review-note"}, captureAdvice(r.advice)),
+    rimNotice(card, null, !!paper), immediate));
   renderReviewPrices(card, summary, needsPair);
   const area = (key, label, value) => {
     const {side, available, limit, limitSide} = inspectionTarget(card, key, loupeSide);
@@ -311,6 +339,7 @@ function renderCardReview(card) {
   $("condition-overview").replaceChildren(
     h("div", {className: "icard-head"}, h("h3", {}, "Condition"), reviewButton(confidence + " ›", () => revealReview("grade-details"), "small ghost confidence-note")),
     h("p", {className: "review-limit"}, reason || "Check the corners, edges and centering."),
+    ...[rimNotice(card, null, !!paper)].filter(Boolean),
     !paused && r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
       area("centering", "Centering", card.miscut ? "Paused" : ratios || "Check borders"),
@@ -534,7 +563,7 @@ function findingComparison(card, report) {
   if (Number.isInteger(savedCorners) && Number.isInteger(report.corners_seen) && savedCorners !== report.corners_seen)
     notes.push("This scan shows " + report.corners_seen + " of 4 " + report.side +
       " corners. The saved result used " + savedCorners + " of 4.");
-  if (!aiGradingPaused(card) && report.ceiling !== savedLimit)
+  if (!aiGradingPaused(card) && !hasRimChecks(report) && report.ceiling !== savedLimit)
     notes.push((report.ceiling == null ? "This capture alone gives no limit." : "This capture supports up to " + report.ceiling + ".") +
       (savedLimit ? " The saved limit is " + savedLimit + "." : " There is no saved limit."));
   if (!notes.length) return "";
@@ -609,12 +638,14 @@ function drawFindings(session) {
     session.layer.append(marker);
     return marker;
   });
-  const empty = category === "surface" ? side === "back" ? "Surface cues are checked on the front. Inspect the back in hand."
+  const rim = rimNotice(card, report);
+  const empty = rim ? "No numbered findings in this view. Check the listed locations separately." :
+    category === "surface" ? side === "back" ? "Surface cues are checked on the front. Inspect the back in hand."
     : "No surface cue to magnify. Gloss and fine scratches need angled light." :
     category === "edges" && !report.edges_seen ? "No edge color measurements on this side. Check the cut edges in hand." :
     category === "corners" && !report.corners_seen ? "No corner tips could be measured. Try a scan with more background." :
     "No marked areas here. A scan can miss subtle damage.";
-  panel.replaceChildren(header, chooser, h("p", {className: "review-note", role: "status"},
+  panel.replaceChildren(header, ...(rim ? [rim] : []), chooser, h("p", {className: "review-note", role: "status"},
     [note, list.length ? (note ? "" : "Select a number to magnify the original pixels.") : empty].filter(Boolean).join(" ")),
     ...(list.length ? [menu] : []), ...[opposite, centering].filter(Boolean));
   positionMarkers(session);

@@ -403,8 +403,9 @@ def test_what_is_scanned_and_changed_meanwhile_is_kept(tmp_path, monkeypatch):
     assert rows[0]["note"] == "mine" and rows[0]["card_code"] and not rows[1]["card_code"]
 
 
-def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_scans(tmp_path, monkeypatch):
-    from card_grading import app
+@pytest.mark.parametrize("approved", ["remaining", "all", "other", "unreviewed"])
+def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_scans(tmp_path, monkeypatch, approved):
+    from card_grading import app, grader, scan_backing
 
     library, _ = make_library(tmp_path, cards=3)
     fake_model(monkeypatch, upright_rotation=0)
@@ -415,6 +416,13 @@ def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_sca
                    read_by=identify.BY_HAND if i != 1 else "model")
         if i:
             row.update(duplicate="rescan", same_as=rows[0]["card_id"])
+    # A prior approval for the two remaining scans can survive a disputed
+    # third link. A different or pending group has to go back through Review.
+    indices = {"remaining": (0, 2), "all": (0, 1, 2), "other": (0, 1), "unreviewed": ()}[approved]
+    keys = sorted(grader.measurement_key(library, rows[i]) for i in indices)
+    assert all(keys)
+    for row in rows:
+        row[scan_backing.MEASURE_MEDIA] = "|".join(keys)
     capture.write_catalogue(path, columns, rows)
 
     def measure(library, row, others=()):
@@ -427,7 +435,10 @@ def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_sca
     assert held["second_look"] == "review" and held["rescan_target"] == original["card_id"]
     assert not held["same_as"] and held["corners_seen"] == "1"
     assert linked["same_as"] == original["card_id"] and linked["duplicate"] == "rescan"
-    assert original["corners_seen"] == linked["corners_seen"] == "2"
+    if approved == "remaining":
+        assert original["corners_seen"] == linked["corners_seen"] == "2"
+    else:
+        assert original["corners_seen"] == linked["corners_seen"] == "1"
     assert original["own_grade"] == linked["own_grade"] == held["own_grade"] == "7"
 
 

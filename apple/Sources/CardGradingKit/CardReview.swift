@@ -69,7 +69,54 @@ public enum GradeAction: Sendable {
     case verify, measure, rescan, inspect
 }
 
+/// Saved locations use the first scan's axes. A new observation in the inspector
+/// uses the open scan's axes. Neither supplies a point on an uncropped original.
+public struct RimReview: Sendable, Equatable {
+    public let saved: [String]
+    public let current: [String]
+
+    public var isEmpty: Bool { saved.isEmpty && current.isEmpty }
+    public var sides: [String] {
+        ["front", "back"].filter { side in (saved + current).contains { $0.hasPrefix(side + " ") } }
+    }
+
+    public init(card: Card, report: ScanEvidence? = nil) {
+        var seen = Set<String>()
+        func locations(_ fields: String?...) -> [String] {
+            fields.compactMap { $0 }.flatMap { $0.split(separator: "|") }
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+        }
+        saved = locations(card.edgeReview, card.cornerTipReview)
+        current = locations(report?.edgeReview, report?.cornerTipReview)
+    }
+}
+
 public extension Card {
+    /// A possible duplicate can have a sameAs value but still be a different physical card.
+    var firstScanID: String { duplicate == "rescan" && !sameAs.isEmpty ? sameAs : cardId }
+
+    /// A near-corner edge warning belongs to Edges, even though the text also names a corner.
+    func rimSide(for category: FindingCategory) -> String? {
+        let field = category == .edges ? edgeReview : category == .corners ? cornerTipReview : ""
+        let sites = field.split(separator: "|")
+        let sides = ["front", "back"].filter { side in sites.contains { $0.hasPrefix(side + " ") } }
+        return sides.count == 1 ? sides[0] : nil
+    }
+
+    func hasImage(on side: String) -> Bool {
+        if side == "front" { return !frontFile.isEmpty }
+        if side == "back" { return !backFile.isEmpty }
+        return !frontFile.isEmpty || !backFile.isEmpty
+    }
+
+    func originals(for side: String, in cards: [Card]) -> [Card] {
+        cards.filter { scan in
+            scan.firstScanID == firstScanID && !scan.isProtected && scan.gradeReview?.action != "verify" &&
+                (side == "front" && !scan.frontOriginal.isEmpty || side == "back" && !scan.backOriginal.isEmpty)
+        }
+    }
+
     /// The overview and expanded explanation should always agree on the next useful step.
     func gradeAction(expanded: Bool) -> GradeAction? {
         let action = gradeReview?.action
@@ -226,6 +273,8 @@ public struct ScanEvidence: Decodable, Sendable, Equatable {
     public let edgesSeen: Int
     public let otherLimited: Bool
     public let centeringLimited: Bool
+    public let edgeReview: String?
+    public let cornerTipReview: String?
     public let findings: [ScanFinding]
     public private(set) var revision: String
     public private(set) var decisions: [String: FindingDecision]
@@ -237,6 +286,8 @@ public struct ScanEvidence: Decodable, Sendable, Equatable {
         case edgesSeen = "edges_seen"
         case otherLimited = "other_limited"
         case centeringLimited = "centering_limited"
+        case edgeReview = "edge_review"
+        case cornerTipReview = "corner_tip_review"
     }
 
     public var size: CGSize { CGSize(width: width, height: height) }
@@ -257,7 +308,7 @@ public struct ScanEvidence: Decodable, Sendable, Equatable {
         if let savedCorners, cornersSeen != savedCorners {
             notes.append("This scan shows \(cornersSeen) of 4 \(side) corners. The saved result used \(savedCorners) of 4.")
         }
-        if !gradingPaused && ceiling != savedLimit {
+        if !gradingPaused && (edgeReview ?? "").isEmpty && (cornerTipReview ?? "").isEmpty && ceiling != savedLimit {
             notes.append(ceiling.map { "This capture supports up to \($0)." } ?? "This capture alone gives no limit.")
             notes.append(savedLimit.map { "The saved limit is \($0)." } ?? "There is no saved limit.")
         }

@@ -486,6 +486,11 @@ def _visible_part(scan: np.ndarray, mask: np.ndarray, dpi: float | None = None,
 
 def is_cut_off(row: dict) -> bool:
     """Whether the scans of a card may not show the edge that went into the scanner first (see ``NOTE_CUT_OFF``)."""
+    return row.get("feed_cut_before_edit") == "cut" or reported_cut(row)
+
+
+def reported_cut(row: dict) -> bool:
+    """Current note and receipts, without discarding an earlier cut when the note is edited."""
     return NOTE_CUT_OFF in (row.get("note") or "") or any(
         scan_backing.read(row, side).get("cut") for side in ("front", "back"))
 

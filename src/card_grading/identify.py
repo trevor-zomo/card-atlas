@@ -873,6 +873,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                turns: dict[str, dict[str, int]], last: bool) -> list[dict]:
         """What ``save`` does under the library's lock, with ``turns``: how far to turn which images of which cards."""
         before = [dict(row) for row in current]
+        approvals = app_cards.approved_turns(library, current, set(turns))
         held_now = identity_drafts.held_ids(library, current)
         of_loads = sets.load_sets(current, checklist)
         to_measure = set()
@@ -910,7 +911,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 row[ALERT_COLUMN] = alert(row)
         to_measure.update(duplicates.mark_same_codes(current))
         if to_measure:
-            app_cards.remeasure_groups(library, current, to_measure)
+            app_cards.remeasure_groups(library, current, to_measure, turned_groups=approvals)
 
         def filled(row: dict) -> dict:
             return {column: value for column, value in row.items() if value}

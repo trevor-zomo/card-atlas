@@ -148,6 +148,7 @@ struct GradingDecisionView: View {
             if !card.scanLimitReason.isEmpty {
                 Text(card.scanLimitReason).font(.reading).foregroundStyle(AppColors.muted)
             }
+            RimReviewNotice(card: card)
             actions
         }
         if let copies = item.copies { comparison(copies) }

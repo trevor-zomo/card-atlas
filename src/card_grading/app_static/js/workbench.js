@@ -78,7 +78,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
     if (focus) zoom = true;
     original = false;
     update();
-  }, photos);
+  }, photos, card);
   function mode(showDefects) {
     inspector?.closeComparison();
     inspecting = showDefects && !!inspector;

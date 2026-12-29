@@ -9,8 +9,8 @@ What a scan from a sheet-fed scanner shows of a card's condition, besides its ce
   (toning, dirt, a stain, a crease), as the share of the border there that is not of its colour.
 - The centring of the back, which may be further off than the front's.
 
-Dents in the edges are not looked at: on the scans of a sheet-fed scanner the streaks at the
-edge where the scan begins, and print close to the edge of a back, measure as dents.
+On supported scanner captures a separate review can flag interrupted edges and obscured
+corner tips. Print, shadows and real damage can look alike. These warnings never measure a dent.
 
 Each of these allows a grade at most, and the estimate is the lowest of them. The limits are
 this module's own reading of PSA's grading standards, which are in words, not in millimetres;
@@ -37,13 +37,12 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import boundary, rgb, scans
+from card_grading import boundary, edge_review, rgb, scans
 from card_grading.centering import (
     COLOR_TOLERANCE,
     BorderAnalysis,
     Centering,
     combined,
-    scan_start,
     scan_start_candidates,
 )
 
@@ -141,6 +140,8 @@ class Condition:
     # that a particular wear reading came from the face with adequate clearance.
     pass_corners: tuple[frozenset[str], ...] = field(default=(), compare=False, repr=False)
     conflicts: tuple[str, ...] = field(default=(), compare=False, repr=False)
+    # Warnings are not measurements. The catalogue adds these after all sensitivity trials.
+    reviews: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
@@ -641,6 +642,7 @@ class _Outline:
     material: np.ndarray  # same paper/ink field as the tip measurement, including printed backs
     recovered: set[str]
     border_kind: str
+    border: np.ndarray  # Original sample for checking a dark interruption at an apparently pale tip.
 
 
 def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | None, start: str) -> _Outline | None:
@@ -704,7 +706,7 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
             for name in recovered:
                 points[name], wear[name] = extra[name], values[name]
                 del reasons[name]
-    return _Outline(centring, edges, points, reasons, wear, marked, stock, material, recovered, border_kind)
+    return _Outline(centring, edges, points, reasons, wear, marked, stock, material, recovered, border_kind, border)
 
 
 @dataclass
@@ -729,13 +731,18 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
 
 
 def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
-          *, start: str | None = None) -> tuple[Centering | None, Look | None]:
+          *, start: str | None = None, review: edge_review.Review | None = None
+          ) -> tuple[Centering | None, Look | None]:
     """Assess one side, excluding the edge that entered the scanner first if capture flagged it."""
+    candidates = ()
     if start is None:
         # A front can have measurable print below the minimum size for corner wear.
         minimum = 50 if side == "front" else 100
-        start = scan_start(image) if cut_off and min(image.size) >= minimum else ""
+        candidates = scan_start_candidates(image) if cut_off and min(image.size) >= minimum else ()
+        start = candidates[0] if candidates else ""
     face = _measure_face(image, dpi, side, centring, start)
+    if review is not None:
+        review.observe(image, side, dpi, face, candidates)
     outline = face.outline
     if not outline or not outline.wear:
         return face.centring, None
@@ -812,12 +819,14 @@ def inspect_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool = 
 
 
 def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
-                     samples: MarkSamples | None = None
+                     samples: MarkSamples | None = None, *, review: edge_review.Review | None = None
                      ) -> tuple[dict, _Outline | None, boundary.Alignment | None, Look | None]:
     """Return the view and its underlying measurements together so diagnostic overlays never refit the edges."""
     candidates = scan_start_candidates(image) if cut_off and min(image.size) >= 100 else ()
     start = candidates[0] if candidates else ""
     face = _measure_face(image, dpi, side, None, start)
+    if review is not None:
+        review.observe(image, side, dpi, face, candidates)
     outline, plan, tilt = face.outline, face.plan, face.tilt
     size = plan.size if plan else image.size
     edges = {edge: _edge_paths(outline, edge, size, dpi) if outline and edge != start else []
@@ -955,18 +964,21 @@ def assess(front: Image.Image, back: Image.Image | None = None, dpi: float = 300
     return assess_scans([(front, back, cut_off, centring)], dpi)
 
 
-def _look_pair(scan: tuple, resolution: float, edges: tuple[str, str] | None):
+def _look_pair(scan: tuple, resolution: float, edges: tuple[str, str] | None,
+               reviews: dict[str, edge_review.Review] | None = None):
     def measure(side: str, image: Image.Image):
         front = side == "front"
         edge = edges[0 if front else 1] if edges is not None else None
-        return _look(image, resolution, side, scan[3] if front else None, scan[2], start=edge)
+        return _look(image, resolution, side, scan[3] if front else None, scan[2], start=edge,
+                     review=reviews[side] if reviews else None)
 
     return rgb.process_sides(scan[0], scan[1], measure)
 
 
 def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                  feed_edges: list[tuple[str, str]] | None = None,
-                 support: list[dict[str, set[str]]] | None = None) -> Condition:
+                 support: list[dict[str, set[str]]] | None = None,
+                 review_sources: list[dict] | None = None) -> Condition:
     """What several scans of one card say of its condition together (see ``assess``, which is this for one scan).
 
     Each scan is its front, its back if it has one, whether it may not show the edge that went
@@ -987,9 +999,15 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     looks: dict[str, list[Look]] = {"front": [], "back": []}
     supported: dict[str, list[set[str]]] = {"front": [], "back": []}
     bases: dict[str, float] = {}
-    pass_corners = []
+    pass_corners, reviews = [], []
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
-        pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None)
+        # Use a separate result per face. A hypothetical feed edge is never another observation.
+        checks = None
+        if review_sources and feed_edges is None:
+            checks = {side: edge_review.Review(review_sources[i], support[i][side] if support else None)
+                      for side in looks}
+            reviews.extend(checks.values())
+        pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None, checks)
         pass_corners.append(frozenset(f"{side} {corner}" for side, (_, look) in pair.items()
                                       if look is not None for corner in look.wear))
         fronts.append(pair["front"][0] if "front" in pair else None)
@@ -1017,7 +1035,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                 if limit < caps.get(key, 10):
                     conflicts.append(f"{side} {key[1] or 'centering'}")
     return replace(result, front_centrings=tuple(fronts), pass_corners=tuple(pass_corners),
-                   conflicts=tuple(dict.fromkeys(conflicts)))
+                   conflicts=tuple(dict.fromkeys(conflicts)), reviews=edge_review.columns(reviews))
 
 
 def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_off: bool) -> Condition:

@@ -57,6 +57,7 @@ from card_grading.app_cards import (
     MEASURE_COLUMNS,
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
+    approved_turns,
     card_dpi,
     card_view,
     clean_field,
@@ -65,8 +66,8 @@ from card_grading.app_cards import (
     intact_originals,
     intact_sources,
     load_places,
-    measure_centering,
     photo_groups,
+    remeasure_groups,
     same_card,
     sides_changed,
 )
@@ -344,7 +345,7 @@ class CardOpsMixin:
                                              missing_pair=paired and other is None, suspect_pair=suspect,
                                              rescans=rescans, profile=profile, copies=copies,
                                              with_severity=checked, with_recovery=checked, limits_of=at_front,
-                                             projection_held=bool(held))
+                                             projection_held=bool(held), review_source=row)
                     if not known and result["defects"]["ceiling"] == 10:
                         # The saved limit is a 9 as well: see ``app_cards.measured_row``.
                         result["defects"].update(ceiling=9, limiters=[
@@ -553,7 +554,7 @@ class CardOpsMixin:
                               or [scan["card_id"] for scan in before.get(other["card_id"], [])]
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if changed_groups:
-                measure_centering(self.library, changed_groups, rows)
+                remeasure_groups(self.library, rows, {r["card_id"] for r in changed_groups})
             change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
                                         review=storage.queued_again({card_id}) if queued else None)
             return self._card_result(row, rows) | {"activity_id": change_id}
@@ -585,6 +586,13 @@ class CardOpsMixin:
                                HTTPStatus.UNPROCESSABLE_ENTITY)
             if "note" in cleaned:
                 capture_quality.retain_pair_warning(row)
+                # A later note is not an observation from the scanner. Remember the
+                # original feed condition until the collector restores it.
+                initial = row.get("feed_cut_before_edit") or ("cut" if capture.is_cut_off(row) else "clear")
+                if (initial == "cut") != capture.reported_cut(row | cleaned):
+                    row["feed_cut_before_edit"] = initial
+                elif row.get("feed_cut_before_edit"):
+                    row["feed_cut_before_edit"] = ""
             editing_prices = any(field in cleaned for field in prices.PRICE_FIELDS)
             if "miscut" in cleaned:
                 # Clearing a flag and entering a price in one edit must not
@@ -702,6 +710,7 @@ class CardOpsMixin:
                     raise ApiError("The card number could not be read on the back, so this card was not changed. "
                                    "Correct it by hand, or add a clearer picture of the back.", HTTPStatus.CONFLICT)
 
+            approvals = approved_turns(self.library, rows, {card_id} if rotations else set())
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
                 for side, deg in rotations.items():
                     rel = row.get(f"{side}_file") or ""
@@ -747,7 +756,7 @@ class CardOpsMixin:
                     grader.clear_grade_from_row(row)
                     to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
                 if to_measure:
-                    measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+                    remeasure_groups(self.library, rows, to_measure, turned_groups=approvals)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
                                 subjects=[card_id], images=saved)
             if rotated:
@@ -777,6 +786,7 @@ class CardOpsMixin:
                 raise ApiError(f"The card has no {side} image")
             if not intact_sources(self.library, row):
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
+            approvals = approved_turns(self.library, rows, {card_id})
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
@@ -785,7 +795,7 @@ class CardOpsMixin:
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
-                measure_centering(self.library, same_card(rows).get(card_id, [row]), rows)
+                remeasure_groups(self.library, rows, {card_id}, turned_groups=approvals)
                 receipt = activity.commit(self.library, f"Rotated {side}", (columns, rows), focus=card_id,
                                           subjects=[card_id], images=saved)
             return self._card_result(row, rows) | {"activity_id": receipt}
@@ -816,7 +826,7 @@ class CardOpsMixin:
                 to_measure = {row["card_id"]}
                 for group in (before.get(card_id, []), after.get(card_id, [])):
                     to_measure.update(scan["card_id"] for scan in group)
-                measure_centering(self.library, [other for other in rows if other["card_id"] in to_measure], rows)
+                remeasure_groups(self.library, rows, to_measure)
                 receipt = activity.commit(self.library, "Swapped front and back", (columns, rows), focus=card_id,
                                           subjects=[card_id], images=saved)
             return self._card_result(row, rows) | {"activity_id": receipt}
@@ -941,7 +951,7 @@ class CardOpsMixin:
                         if [scan["card_id"] for scan in before.get(other["card_id"], [])]
                         != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if affected:
-                measure_centering(self.library, affected, remaining)
+                remeasure_groups(self.library, remaining, {r["card_id"] for r in affected})
             # Shared legacy paths must stay available to the surviving copy.
             shared = {r.get(key) for r in remaining for key in ("front_file", "back_file")}
             shared_sources = {r.get(key) for r in remaining for key in ("front_original", "back_original")}
@@ -1020,7 +1030,7 @@ class CardOpsMixin:
                 again = [row for row in rows
                          if [other["card_id"] for other in before.get(row["card_id"], [])]
                          != [other["card_id"] for other in after.get(row["card_id"], [])]]
-                measure_centering(self.library, again, rows)
+                remeasure_groups(self.library, rows, {r["card_id"] for r in again})
                 receipt = activity.commit(self.library, "Changed copy decision", (columns, rows))
         reply = {"changed": len(changed) - waiting}
         if waiting:

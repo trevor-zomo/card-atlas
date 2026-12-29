@@ -143,6 +143,7 @@ def project(data: dict) -> dict:
     findings.sort(key=lambda f: (not f["limited"], f["confidence"] is None))
     other = "back" if side == "front" else "front"
     return {"side": side, "width": width, "height": height, "image_sha256": data["image_sha256"],
+            **{key: report[key] for key in ("edge_review", "corner_tip_review") if report.get(key)},
             "ceiling": report["ceiling"], "corners_seen": data["corners_seen"],
             "edges_seen": len(data["edge_marks_pct"]), "findings": findings,
             "other_limited": any(v["side"] == other for v in limits),

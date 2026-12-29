@@ -96,6 +96,16 @@ def limits(row, front, back, ceiling, dpi):
          "area": "centering", "side": "front"},
         {"name": "Condition", "limit": shape, "detail": detail, "area": area, "side": side},
     ]
+    sites = [location for key in ("edge_review", "corner_tip_review")
+             for location in str(row.get(key) or "").split("|") if location]
+    if sites:
+        linked = any("|" in str(row.get(key) or "") for key in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
+        orientation = ("Locations follow the first scan. Compare the linked images with the card in hand."
+                       if linked else "Locations follow this scan. Compare the image with the card in hand.")
+        observation = "Check the " + ", ".join(dict.fromkeys(sites)) + ". " + orientation
+        factors[1]["detail"] = (detail + " " if shape and shape < 10 else "") + observation
+        if not shape or shape == 10:
+            factors[1].update(limit=None, area="edges" if row.get("edge_review") else "corners", side="")
     # Only link a specific tip named by the saved assessment. A merged
     # result and the open scan can have different worst or missing corners.
     if area == "corners" and side:

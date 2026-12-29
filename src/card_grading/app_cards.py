@@ -405,7 +405,8 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
     support = scan_backing.support(sources, images)
     scans = [(front, back, cut, None, resolution) for front, back, cut, resolution in images]
-    assessed = (condition.assess_scans(scans, dpi, support=support) if support else condition.assess_scans(scans, dpi))
+    assessed = (condition.assess_scans(scans, dpi, support=support, review_sources=sources)
+                if support else condition.assess_scans(scans, dpi))
     card_scans, centrings, edges, starts = [], [], [], []
     print_conflict = False
     for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):
@@ -452,6 +453,8 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
         card_scans, dpi, prices.scan_grade(columns), support=support)
     if fine_faces is not None:
         _without_coarse_ten(columns, assessed.pass_corners, fine_faces, support)
+    # Keep raw ceilings and sensitivity results intact, then hold the numeric projection.
+    columns.update(assessed.reviews)
     return columns
 
 
@@ -618,6 +621,10 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             if scan_backing.issue(scan) or not intact_sources(library, scan):
                 return {scan_backing.COLUMN: "missing"}
             cut_off = capture.is_cut_off(scan)
+            # Keep a linked finding measured at intake. An edited note pauses the
+            # projection, but cannot hide wear by excluding a newly declared edge.
+            if scan.get("feed_cut_before_edit") == "clear" and (rescans or scan.get("duplicate") == duplicates.RESCAN):
+                cut_off = capture.is_cut_off(scan | {"note": ""})
             if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
                 if scan is row:
                     return {}
@@ -708,7 +715,11 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
                 scan_ids = tuple(sorted(scan["card_id"] for scan in (row, *others)))
                 if scan_ids not in together:   # (as the card lies in its first scan, whichever was asked for)
                     group = sorted((row, *others), key=lambda scan: not duplicates.original(scan))
-                    together[scan_ids] = fn(library, group[0], tuple(group[1:]))
+                    # A saved assessment describes the previous group and crop versions. Like
+                    # the requested row, recheck peers from their original receipts and files.
+                    # Do not mutate peers during a preview or before binding legacy estimates.
+                    inputs = [scan | dict.fromkeys(MEASURE_COLUMNS, "") for scan in group]
+                    together[scan_ids] = fn(library, inputs[0], tuple(inputs[1:]))
                 row.update(together[scan_ids])
             else:
                 row.update(fn(library, row))
@@ -719,11 +730,40 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
     return measured
 
 
-def remeasure_groups(library: Path, rows: list[dict], changed: set[str]) -> None:
+def approved_turns(library: Path, rows: list[dict], turning: set[str]) -> frozenset[frozenset[str]]:
+    """Verify approvals before a turn alters the working bytes and their measurement keys."""
+    from card_grading import evidence_checks
+
+    if not turning:
+        return frozenset()
+    groups = measurement_groups(rows)
+    return frozenset(frozenset(scan["card_id"] for scan in group)
+                     for cid, group in groups.items() if cid == group[0]["card_id"]
+                     and any(scan["card_id"] in turning for scan in group)
+                     and evidence_checks.joint_measurement(library, group))
+
+
+def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
+                     turned_groups: frozenset[frozenset[str]] = frozenset()) -> None:
     """Replace findings for changed scans and every scan still confirmed as the same physical card."""
+    from card_grading import evidence_checks
+
     groups = same_card(rows)
     affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
-    measure_centering(library, [r for r in rows if r["card_id"] in affected], rows)
+    selected = [r for r in rows if r["card_id"] in affected]
+    # An edit may refresh an approved assessment. For a pending, dismissed or
+    # undone proposal, measure each scan separately until the collector accepts
+    # the combined result in Measurement history.
+    together = measurement_groups(selected)
+    approved = []
+    for row in selected:
+        group = together.get(row["card_id"])
+        if not group or row is not group[0]:
+            continue
+        if (frozenset(member["card_id"] for member in group) in turned_groups
+                or evidence_checks.joint_measurement(library, group)):
+            approved.extend(group)
+    measure_centering(library, selected, approved)
 
 
 def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:

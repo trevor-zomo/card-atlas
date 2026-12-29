@@ -1196,6 +1196,50 @@ async function verifyPaperGuides() {
   assert.equal(paperGuides({...back, paper_end:null}, 2362).end, null);
   assert.equal(paperGuides({paired:true, paper_end:2151, extra:0}, 2362).end, 2151);
   assert.equal(paperGuides(front, 2362).extra, 0);
+  // Even a fully supported scan can need a visual check. Saved locations
+  // stay in the first scan's axes on a rotated repeat. Fresh ones do not.
+  const edge = "front left edge at 36% from top", flank = "front left edge near top-left corner";
+  const tip = "back top-left corner";
+  const flagged = {...all, edge_review:[edge, flank, edge].join("|"), grade_review:{...all.grade_review, ai_paused:false},
+    ai_grade:"10", scan_grade:"10", triage:"submit", worth_grading:true, grading_gain:"990"};
+  const {aiGradingPaused, tile, rimNotice, findingComparison, inspectionTarget} =
+    run("({aiGradingPaused, tile, rimNotice, findingComparison, inspectionTarget})");
+  assert.ok(aiGradingPaused(flagged) && aiGradingPaused({...all, corner_tip_review:tip}));
+  assert.ok(!aiGradingPaused({...all, edge_review:"", corner_tip_review:""}));
+  assert.equal(rimNotice(all), null);
+  assert.equal(rimNotice({...flagged,grade_review:{action:"verify"}}), null);
+  assert.equal(rimNotice({...flagged,protection:"manual"}), null);
+  assert.match(words(tile(flagged)), /Review scans/);
+  assert.doesNotMatch(words(tile(flagged)), /AI 10|PSA|990/);
+  renderCardReview(flagged);
+  const summaryNode = $("review-summary");
+  assert.match(words(summaryNode), /AI grading paused.*First scan orientation · copy-A.*36% from top.*near top-left corner/);
+  assert.doesNotMatch(words(summaryNode), /AI 10|Scan limit 10|Get AI grade|\||Original back/);
+  assert.deepEqual(find(summaryNode, "LI").map(words), [edge,flank]);
+  assert.match(words(summaryNode), /Original front · copy-A/);
+  assert.doesNotMatch(words(rimNotice({...flagged,card_id:"copy-A",duplicate:""},null,true)), /Original front/);
+  assert.deepEqual(find($("condition-overview"), "LI").map(words), [edge,flank]);
+  const both = {...flagged, corner_tip_review:tip};
+  assert.equal(inspectionTarget(both,"edges","back").side, "front");
+  assert.equal(inspectionTarget(both,"corners","front").side, "back");
+  assert.ok(!inspectionTarget({...both,back_file:""},"corners","front").available);
+  assert.equal(image.src, "", "No original decoded until a collector requests one");
+  const report = {side:"front", corners_seen:4, ceiling:null, findings:[], decisions:{},
+    edge_review:flagged.edge_review, corner_tip_review:tip};
+  assert.equal(findingComparison({...all,scan_grade:"10"},report), "");
+  page.rimSession = {card:flagged, report, side:"front", figure:element("rim-figure"), category:"all"};
+  run("activeEvidence = rimSession; drawFindings(activeEvidence)");
+  const findings = $("findings-panel");
+  assert.deepEqual(find(findings, "LI").map(words), [edge,flank,tip]);
+  assert.match(words(findings), /First scan orientation · copy-A.*Current scan orientation · pass 2.*back top-left corner/);
+  assert.match(words(findings), /Match each original to the card.*No numbered findings/);
+  assert.doesNotMatch(words(findings), /No marked areas|supports up to|saved limit is|No damage/);
+  await find(findings, "BUTTON").find(b => words(b).includes("Original back")).onclick();
+  assert.equal(image.src, "/image/original/pass%202/back");
+  assert.equal(find(panel,"OPTION").length, 4);
+  run("resetEvidence()");
+  renderCardReview(all);
+  assert.doesNotMatch(words(summaryNode), /First scan orientation|Current scan orientation/);
   const original = find($("scan-backing"), "BUTTON").find(b => words(b).includes("Original back"));
   await original.onclick();
   assert.equal(image.src, "/image/original/pass%202/back");

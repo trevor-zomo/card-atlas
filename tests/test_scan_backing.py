@@ -86,6 +86,9 @@ def test_complementary_passes_require_the_sighting_and_both_edges_from_one_face(
     opposite = scan_backing.coverage([row, row], [a, b], (bottom, top))
     assert set(opposite["backing_sites"].split("|")) == sites
     assert "linked scans" in scan_backing.advice(row | opposite)[1]
+    edge_check = {"capture_checks": '[{"code":"edge","side":"back"}]'}
+    assert not confidence.linked_capture_issue(row | opposite | edge_check)
+    assert confidence.linked_capture_issue(record(measured()) | opposite | edge_check)
     assert not grader.batch_eligible(row | opposite | {"front_file": "a.jpg", "back_file": "b.jpg"})
     assert scan_backing.advice(record(measured()) | opposite) is None
     assert scan_backing.coverage([{}], [a], (sites,)) == {}

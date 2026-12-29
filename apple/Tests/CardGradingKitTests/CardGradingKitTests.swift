@@ -899,6 +899,59 @@ struct CardGradingKitTests {
         #expect(match["card_id"] as? String == "b" && match["decision"] as? String == "link")
     }
 
+    @Test("Saved rim checks retain first-scan orientation and hold stale estimates after caching")
+    func rimReview() throws {
+        let edge = "front left edge at 36% from top"
+        let flank = "front left edge near top-left corner"
+        let tip = "back top-left corner"
+        let json = """
+        {"card_id":"repeat","same_as":"first","duplicate":"rescan","front_file":"f.jpg","back_file":"b.jpg",
+         "front_original":"f.tif","back_original":"b.tif","scan_grade":"10","ai_grade":"10",
+         "grade_review":{"ai_paused":false,"action":"inspect","level":"high","ceiling":10},
+         "edge_review":"\(edge)|\(flank)|\(edge)"}
+        """
+        let decoded = try JSONDecoder().decode(Card.self, from: Data(json.utf8))
+        var card = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(decoded))
+        #expect(card.aiGradingPaused && !card.canRequestAIGrade && !card.hasAIGrade)
+        #expect(card.review.grade == nil && card.firstScanID == "first")
+        let combined = """
+        {"side":"front","width":400,"height":600,"image_sha256":"abc","corners_seen":4,"edges_seen":2,
+         "other_limited":false,"centering_limited":false,"revision":"first","decisions":{},"findings":[],
+         "edge_review":"\(edge)|\(flank)","corner_tip_review":"\(tip)"}
+        """
+        let report = try JSONDecoder().decode(ScanEvidence.self, from: Data(combined.utf8))
+        let review = RimReview(card: card, report: report)
+        #expect(review.saved == [edge, flank])
+        #expect(review.current == [tip] && review.sides == ["front", "back"])
+        #expect(report.comparisonNote(savedLimit: 10, needsMeasurement: false) == nil)
+        card.cornerTipReview = tip
+        #expect(RimReview(card: card, report: report).current.isEmpty)
+        #expect(card.rimSide(for: .edges) == "front" && card.rimSide(for: .corners) == "back")
+        #expect(card.rimSide(for: .surface) == nil)
+        card.edgeReview += "|back bottom edge at 61% from left"
+        #expect(card.rimSide(for: .edges) == nil)
+        card.backFile = ""
+        #expect(!card.hasImage(on: "back") && card.hasImage(on: "front"))
+        card.edgeReview = ""
+        #expect(card.aiGradingPaused && RimReview(card: card).sides == ["back"])
+        card.ownGrade = "6"
+        #expect(card.review.source == .owner && card.review.grade == 6)
+        card.cornerTipReview = ""
+        #expect(!card.aiGradingPaused && RimReview(card: card).isEmpty)
+        #expect(RimReview(card: card, report: report).current == [edge, flank, tip])
+
+        var first = Card(cardId: "first", frontOriginal: "first.tif")
+        var possible = card
+        possible.cardId = "other"
+        possible.duplicate = "maybe"
+        #expect(possible.firstScanID == "other")
+        let scans = [first, card, possible]
+        #expect(card.originals(for: "front", in: scans).map(\.cardId) == ["first", "repeat"])
+        #expect(card.originals(for: "back", in: scans).map(\.cardId) == ["repeat"])
+        first.protection = "manual"
+        #expect(card.originals(for: "front", in: [first, possible]).isEmpty)
+    }
+
     @Test("Finding markers, the original pixels and decisions all belong to one face")
     func scanEvidence() async throws {
         let config = URLSessionConfiguration.ephemeral

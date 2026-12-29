@@ -58,6 +58,8 @@ def _signature(library: Path, scans: list[dict]) -> str:
                                                     "front_backing", "back_backing", "manifest_sha256",
                                                     "front_crop_sha256", "back_crop_sha256"))
             info.append(intact_sources(library, row))
+        if row.get("feed_cut_before_edit"):
+            info.extend(("feed_cut_before_edit", row["feed_cut_before_edit"]))
         digest.update(json.dumps([*info, capture.is_cut_off(row)]).encode())
         for key in ("front_file", "back_file"):
             try:
@@ -161,7 +163,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     # A personal grade or model estimate does not strengthen or weaken physical evidence.
     has_photo = any(scan.get("capture_source") == "photo" for scan in scans)
     previous = confidence.review(row | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
-    review = confidence.review(new | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
+    linked_issue = next((issue for peer in scans[1:] if (issue := confidence.linked_capture_issue(peer))), None)
+    review = confidence.review(new | {"ai_grade": ""}, dpi, {}, has_photo=has_photo, linked_issue=linked_issue)
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
     if guided:
@@ -179,7 +182,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         elif not _limit(new):
             blocked = blocked or "There is still too little evidence for a scan limit."
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
-            "old": _limit(row), "new": _limit(new), "reason": blocked or review["limiter"],
+            "old": _limit(row), "new": _limit(new),
+            "reason": blocked or (linked_issue.advice if linked_issue else review["limiter"]),
             "previous_reason": previous["limiter"], "previous_level": previous["level"],
             "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
             "front": new.get("corners_seen") or "", "back": new.get("back_corners_seen") or "",

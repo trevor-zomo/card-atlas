@@ -62,7 +62,7 @@ struct CardGradeReviewSection: View {
     }
 
     private func factorRow(_ factor: GradeExplanation.Factor) -> some View {
-        let hasImage = !card.frontFile.isEmpty || (factor.area != "centering" && !card.backFile.isEmpty)
+        let hasImage = card.hasImage(on: factor.area == "centering" ? "front" : factor.side)
         let available = !card.hasCutFlag && hasImage && store.connectionStatus.isOnline
         return Button {
             inspect(factor)

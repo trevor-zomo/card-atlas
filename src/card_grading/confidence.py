@@ -91,6 +91,32 @@ def _suspect_scale(row: dict) -> bool:
     return row.get("capture_source") != "photo" and row.get("dpi") not in (None, "") and not _dpi(row["dpi"])
 
 
+def _visual_issue(row: dict) -> CaptureIssue | None:
+    """A known feed contact is checked per corner on the aligned scans."""
+    if row.get("feed_cut_before_edit"):
+        return CaptureIssue("inspect", "The feed-edge note changed. Check the original scan before grading.")
+    if row.get("capture_checks"):
+        from card_grading import capture_quality
+
+        for check in capture_quality.recorded(row):
+            if check["code"] == "edge" and scan_backing.read(row, check["side"]).get("cut"):
+                continue
+            if check["code"] in ("blur", "glare", "corner", "edge", "missing"):
+                side = check["side"] if check["side"] in ("front", "back") else "card"
+                advice = f"{check['title']}. Check the {side} in Scan repair before relying on the grade."
+                return CaptureIssue("inspect", advice)
+    return None
+
+
+def linked_capture_issue(row: dict) -> CaptureIssue | None:
+    """A rescan contributes to the measurement even if only the original goes to the model."""
+    if issue := _visual_issue(row):
+        return issue
+    if row.get("status") == capture.STATUS_REVIEW or miscut.held(row):
+        return CaptureIssue("inspect", "Check the linked scan marked for review before relying on this grade.")
+    return None
+
+
 def capture_issue(row: dict) -> CaptureIssue | None:
     """Check intake evidence without opening files or confusing an ordinary feed edge with damage."""
     # Intake and identity modules also load app_settings, which registers our catalogue columns.
@@ -100,21 +126,15 @@ def capture_issue(row: dict) -> CaptureIssue | None:
 
         if identity_review._pair_problem(row):
             return PAIR_ISSUE
-    if row.get("capture_checks") or row.get("note") or capture.unreadable_side(row):
+    if row.get("capture_checks") or row.get("note") or row.get("feed_cut_before_edit") or capture.unreadable_side(row):
         from card_grading import capture_quality
 
         if capture_quality.pair_flagged(row):
             return PAIR_ISSUE
         if scan_backing.unverified(row) and (hold := scan_backing.advice(row)):
             return CaptureIssue(*hold)
-        for check in capture_quality.recorded(row):
-            if check["code"] == "edge" and scan_backing.read(row, check["side"]).get("cut"):
-                # This specific feed contact is assessed in the aligned per-site check below.
-                continue
-            if check["code"] in ("blur", "glare", "corner", "edge", "missing"):
-                side = check["side"] if check["side"] in ("front", "back") else "card"
-                advice = f"{check['title']}. Check the {side} in Scan repair before relying on the grade."
-                return CaptureIssue("inspect", advice)
+        if issue := _visual_issue(row):
+            return issue
     if hold := scan_backing.advice(row):
         return CaptureIssue(*hold)
     if advice := scan_backing.review_advice(row):
@@ -251,7 +271,8 @@ def _edge_results(raw: str | None, ceiling: int | None) -> tuple[str, list]:
     return ("sensitive" if len(set(options)) > 1 else "stable"), options
 
 
-def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo: bool = False) -> dict:
+def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo: bool = False,
+           linked_issue: CaptureIssue | None = None) -> dict:
     """Qualitative evidence strength, not an empirical chance of receiving a particular grade.
 
     Only the AI supplies a prediction. Missing measurements, an unstable ceiling or a prediction
@@ -264,7 +285,7 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     dpi = 0 if photo or invalid_scale else _dpi(dpi)
     if has_photo:
         row = row | {"capture_source": "photo"}
-    paused = ai_issue(row)
+    paused = ai_issue(row) or linked_issue
     predicted = None if paused else prices.ai_grade(row)
     ceiling = prices.scan_grade(row)
     front, back = _count(row.get("corners_seen")), _count(row.get("back_corners_seen"))
@@ -284,7 +305,7 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
                 "front_corners": front, "back_corners": back, "dpi": dpi or None,
                 "explanation": {"basis": basis, "support": "Cut review", "factors": factors,
                                 "outlook": "A scan alone cannot establish whether a cut is original."}}
-    issue = capture_issue(row) or (SCALE_ISSUE if invalid_scale else _measurement_issue(row))
+    issue = capture_issue(row) or linked_issue or (SCALE_ISSUE if invalid_scale else _measurement_issue(row))
     edge, options = _edge_results(row.get(EDGE_COLUMN), ceiling)
     within = None
     if predicted is not None and probabilities:

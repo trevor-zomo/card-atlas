@@ -468,6 +468,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var conditionNote: String
     public var cornerWear: String
     public var borderMarks: String
+    public var edgeReview = ""
+    public var cornerTipReview = ""
     public var scanGrade: String
 
     // Pricing
@@ -500,7 +502,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var automaticGradingPaused: Bool { isProtected || hasCutFlag }
     /// A review can pause predictions without changing the rules for handling the physical card.
     public var aiGradingPaused: Bool {
-        automaticGradingPaused || gradeReview?.action == "verify" || gradeReview?.aiPaused == true
+        automaticGradingPaused || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
+            !edgeReview.isEmpty || !cornerTipReview.isEmpty
     }
     public var canRequestAIGrade: Bool { !aiGradingPaused && !frontFile.isEmpty }
     public var canBatchAIGrade: Bool { canRequestAIGrade && !CardLogic.isRescan(self) }
@@ -587,6 +590,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case conditionNote = "condition_note"
         case cornerWear = "corner_wear"
         case borderMarks = "border_marks"
+        case edgeReview = "edge_review"
+        case cornerTipReview = "corner_tip_review"
         case scanGrade = "scan_grade"
         case priceUngraded = "price_ungraded"
         case pricePsa1 = "price_psa1"
@@ -829,6 +834,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         conditionNote = c.decodeFlexibleString(.conditionNote)
         cornerWear = c.decodeFlexibleString(.cornerWear)
         borderMarks = c.decodeFlexibleString(.borderMarks)
+        edgeReview = c.decodeFlexibleString(.edgeReview)
+        cornerTipReview = c.decodeFlexibleString(.cornerTipReview)
         scanGrade = c.decodeFlexibleString(.scanGrade)
         priceUngraded = c.decodeFlexibleString(.priceUngraded)
         pricePsa1 = c.decodeFlexibleString(.pricePsa1)

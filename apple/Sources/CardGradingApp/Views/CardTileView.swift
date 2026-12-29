@@ -26,6 +26,7 @@ struct CardTileView: View {
     }
 
     private var statusIndicator: (text: String, tone: BadgeTone)? {
+        if !card.edgeReview.isEmpty || !card.cornerTipReview.isEmpty { return ("Check scans", .warn) }
         let triage = CardLogic.triageStatus(of: card)
         if triage != .none {
             return (triage.shortLabel, CollectorStyle.triageTone(triage))

@@ -352,7 +352,7 @@ function originalPicker(card, side) {
   const pages = [];
   const primary = primaryScanId(card);
   for (const scan of state.cards) {
-    if (primaryScanId(scan) !== primary || scan.protection) continue;
+    if (primaryScanId(scan) !== primary || scan.protection || scan.grade_review?.action === "verify") continue;
     for (const face of ["front", "back"]) {
       const record = incomingPage(scan, face);
       if (record && scan[face + "_original"]) pages.push({scan, face, record});

@@ -234,7 +234,7 @@ function gradeCard(id) {
     centerText(cardLocation(card)),h("div",{className:"grade-advice"},item.reason),
     gradeFacts([["Your grade",card.own_grade || "—"],["AI estimate",aiGradingPaused(card) ? "Paused" : review.prediction ?? "—"],
       ["Scan limit",aiGradingPaused(card) ? "—" : review.ceiling ?? "—"],["Raw price",gradeCash(item.raw)]]),
-    centerText(scanLimitReason(card)),tools);
+    centerText(scanLimitReason(card)), ...[rimNotice(card)].filter(Boolean), tools);
   if (item.copies) {
     const group = {...item.copies, leaders:comparableLeaders(item.copies)};
     const title = group.leaders.length > 1 ? "Tied at " + group.limit :

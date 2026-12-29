@@ -367,7 +367,8 @@ struct CardDetailView: View {
     }
 
     private func inspect(_ category: FindingCategory) {
-        inspect(category, preferred: category == .all ? activeStageSide : "front")
+        let side = card?.rimSide(for: category) ?? (category == .all ? activeStageSide : "front")
+        inspect(category, preferred: side)
     }
 
     private func inspect(_ category: FindingCategory, preferred: String) {
