@@ -28,7 +28,7 @@ class Stopped(Exception):
 def installed() -> Path:
     helper = Path(__file__).resolve().parents[2] / "apple" / ".build" / "release" / "CardAtlasReader"
     if sys.platform != "darwin" or not helper.is_file() or not os.access(helper, os.X_OK):
-        raise ApiError("Build the CardAtlasReader release product on this Mac before using --mac-reader.")
+        raise ApiError("Build the CardAtlasReader release product on this Mac before enabling the Mac reader.")
     return helper
 
 

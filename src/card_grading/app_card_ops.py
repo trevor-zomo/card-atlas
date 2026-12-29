@@ -1011,6 +1011,8 @@ class CardOpsMixin:
 
     def ai_grade_card(self, card_id: str) -> dict:
         """Bind one AI estimate to a checked duplex pair through dispatch and publication."""
+        self.require_external_services()
+
         def checked(previous=None):
             self._require_idle_writer()
             columns, rows = read_catalogue(self.library)

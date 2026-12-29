@@ -186,6 +186,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         catalogue.recover_backup(library)
         self.library = library
         self.mac_reader: Path | None = None
+        self.mac_reader_only = False
         self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.grader_url = grader_url
         # the job of each lane: the one that is running there, or the last that did (see ``SCAN_LANE``)
@@ -236,7 +237,17 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
-        return load_settings(self.library, self.url, self.grader_url)
+        settings = load_settings(self.library, self.url, self.grader_url)
+        if self.mac_reader_only:
+            # Saved URLs override command-line defaults. Mask them on every read,
+            # even when the library was edited after this process started.
+            settings.update({READER_URL: "", READER_MODEL: "", GRADER_URL: "", "auto": False})
+        return settings
+
+    def require_external_services(self) -> None:
+        if self.mac_reader_only:
+            raise ApiError("Mac reader only is on. Use Identify cards to read saved pairs and Prices for the "
+                           "local guide. External services are off for this session.", HTTPStatus.CONFLICT)
 
     @property
     def job(self) -> Job | None:
@@ -261,6 +272,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def reader_state(self, refresh: bool = False) -> dict:
         """What is known of the card reader: its address and model, and whether it answers."""
+        if self.mac_reader_only:
+            return {"reachable": False, "url": "", "model": "", "checked_at": "",
+                    "detail": "Use Identify cards to read saved pairs on this Mac."}
         settings = self.settings()
         url, model = settings[READER_URL], settings[READER_MODEL]
 
@@ -280,6 +294,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def grader_state(self, refresh: bool = False) -> dict:
         """What is known of the ConvNeXt-V2 AI grader: its address, model metadata, and health."""
+        if self.mac_reader_only:
+            return {"reachable": False, "url": "", "model": "", "checked_at": "", "temperature": None,
+                    "epoch": None, "best_val_mae": None, "detail": "The AI grader is off for this Mac session."}
         url = self.settings()[GRADER_URL]
 
         def probe() -> dict:
@@ -449,6 +466,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 view["same_files_as"] = other
         if self.mac_reader is not None:
             local_reader.annotate(self, identities, rows, settings)
+            identities["mac_reader_only"] = self.mac_reader_only
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
@@ -465,6 +483,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
+            "mac_reader_only": self.mac_reader_only,
             "home": home,
             "cards": cards,
             "rescan_center": rescans,
@@ -569,9 +588,9 @@ class CardApp(CardOpsMixin, PipelineMixin):
         if counts.get(STEP_PRICE):
             blocked.append({"step": STEP_PRICE, "reason": "the local price guide needs another lookup"})
         # Polling /api/jobs only needs the services with work waiting for them.
-        if counts[STEP_READ] and self.reader_state()["reachable"] is False:
+        if not self.mac_reader_only and counts[STEP_READ] and self.reader_state()["reachable"] is False:
             blocked.append({"step": STEP_READ, "reason": "the card reader does not answer"})
-        if counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
+        if not self.mac_reader_only and counts[STEP_GRADE] and self.grader_state()["reachable"] is False:
             blocked.append({"step": STEP_GRADE, "reason": "the AI grader does not answer"})
         job = self.running(WORK_LANE)
         at_work = job is not None and job.kind == "pipeline"
@@ -605,6 +624,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "ok": True,
             "app": "card-grading",
             "version": 1,
+            "mac_reader_only": self.mac_reader_only,
             "protected_cards": True,
             "protected_retries": True,
             "protected_routes_v1": True,
@@ -819,6 +839,17 @@ class CardApp(CardOpsMixin, PipelineMixin):
     def change_settings(self, options: dict) -> dict:
         with self.lock:
             before = self.settings()
+            if self.mac_reader_only:
+                # A form may include the displayed blank endpoints or disabled switch.
+                # Never save those session overrides into the collector's usual settings.
+                fixed = {READER_URL, READER_MODEL, GRADER_URL, "auto"}
+                for key in fixed.intersection(options):
+                    if options[key] != before[key] or type(options[key]) is not type(before[key]):
+                        self.require_external_services()
+                options = {k: v for k, v in options.items() if k not in fixed}
+                if options:
+                    save_settings(self.library, options, self.url, self.grader_url)
+                return self.settings()
             settings = save_settings(self.library, options, self.url, self.grader_url)
         # set to go on by itself, or given another model server: the cards that wait are tried now
         if settings["auto"] and any(settings[name] != before[name] for name in ("auto", READER_URL, READER_MODEL,

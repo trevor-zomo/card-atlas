@@ -512,12 +512,18 @@ def make_handler(app: CardApp, check_host: bool = True,
 
 def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
                 url: str = identify.DEFAULT_URL, token: str | None = None,
-                grader_url: str = grader.DEFAULT_GRADER_URL, *, mac_reader: bool = False) -> ThreadingHTTPServer:
-    helper = reader_pipe.installed() if mac_reader else None
+                grader_url: str = grader.DEFAULT_GRADER_URL, *, mac_reader: bool = False,
+                mac_reader_only: bool = False) -> ThreadingHTTPServer:
+    if mac_reader_only:
+        if host not in ("localhost", "127.0.0.1"):
+            raise ApiError("Mac reader only requires this Mac. Use --host 127.0.0.1 without --lan.")
+        host, url, grader_url = "127.0.0.1", "", ""
+    helper = reader_pipe.installed() if mac_reader or mac_reader_only else None
     library.mkdir(parents=True, exist_ok=True)
     from card_grading.app import CardApp
     card_app = CardApp(library, url, grader_url=grader_url)
     card_app.mac_reader = helper
+    card_app.mac_reader_only = mac_reader_only
 
     class Server(ThreadingHTTPServer):
         # A library view can request many thumbnails and API responses at once.
@@ -554,13 +560,19 @@ def main(argv: list[str] | None = None) -> None:
                         help="Address of the ConvNeXt-V2 PSA grader server (Tools sets it; default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
     parser.add_argument("--open-calibration", action="store_true", help="Open the scanner calibration panel")
-    parser.add_argument("--mac-reader", action="store_true",
-                        help="Enable explicit, offline reading of saved pairs with the local CardAtlasReader build")
+    readers = parser.add_mutually_exclusive_group()
+    readers.add_argument("--mac-reader", action="store_true",
+                         help="Offer the local Mac reader alongside the configured model servers")
+    readers.add_argument("--mac-reader-only", action="store_true",
+                         help="Use only the local Mac reader and price guide on this Mac. "
+                              "Disable model servers, online pricing and automatic model jobs for this session.")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host
 
     try:
         extra = {"mac_reader": True} if args.mac_reader else {}
+        if args.mac_reader_only:
+            extra["mac_reader_only"] = True
         server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url,
                              **extra)
     except (catalogue.CatalogueError, ApiError) as error:

@@ -581,6 +581,7 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
 
 def read_missing(app, options: dict) -> dict:
     """Generate drafts only. Recheck each identity, both scans and the collector's latest decision at commit."""
+    app.require_external_services()
     batch = str(options.get("batch") or "").strip()
     cid = _safe_card_id(options["card_id"]) if options.get("card_id") else ""
 

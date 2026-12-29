@@ -7,6 +7,7 @@ import hashlib
 import threading
 import time
 import traceback
+import urllib.parse
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
@@ -1107,6 +1108,7 @@ class PipelineMixin:
         This is the go that a scan starts by itself (see ``_go``), started by hand: also when the
         library is set not to go on by itself, and for cards that a step gave up on.
         """
+        self.require_external_services()
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
 
@@ -1125,6 +1127,7 @@ class PipelineMixin:
 
 
     def identify(self, options: dict) -> dict:
+        self.require_external_services()
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
 
@@ -1227,6 +1230,7 @@ class PipelineMixin:
 
     def ai_grade_batch(self, options: dict) -> dict:
         """Have the AI grader grade the cards of one box, specific ``card_ids``, or all."""
+        self.require_external_services()
         batch = str(options.get("batch") or "").strip() or None
         redo = bool(options.get("redo"))
         raw_ids = options.get("card_ids")
@@ -1322,6 +1326,13 @@ class PipelineMixin:
 
     def import_prices_csv(self, options: dict) -> dict:
         source = str(options.get("source") or "").strip()
+        if self.mac_reader_only:
+            try:
+                parsed = urllib.parse.urlsplit(source)
+            except ValueError as error:
+                raise ApiError("Choose a local CSV file on this Mac.") from error
+            if not source or parsed.scheme or parsed.netloc:
+                raise ApiError("Mac reader only is on. Choose a local CSV file on this Mac.", HTTPStatus.CONFLICT)
         if not source:
             raise ApiError("Give a SportsCardsPro / PriceCharting CSV file path or download URL")
         year = str(options.get("year") or "").strip() or None
@@ -1340,6 +1351,7 @@ class PipelineMixin:
         return self.start("Import price CSV", work)
 
     def fetch_prices_api(self, options: dict) -> dict:
+        self.require_external_services()
         token = str(options.get("token") or "").strip() or None
         batch = str(options.get("batch") or "").strip() or None
         only_missing = bool(options.get("only_missing", True))
