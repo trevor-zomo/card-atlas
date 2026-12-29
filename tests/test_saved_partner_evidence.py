@@ -113,12 +113,32 @@ def test_unsealed_substitution_is_still_visible_after_an_unrelated_repair(local,
     assert not page_identity.disputed(local.library, rows)
 
 
-def test_photo_without_a_public_original_keeps_the_identity_of_the_retake(local):
+def test_photo_without_a_public_original_keeps_the_identity_of_the_retake(local, tmp_path):
+    a, b, c, d = [photo(i, "JPEG") for i in range(1, 5)]
+    # The low-level internal import retains the older unarchived photo contract.
+    # New app uploads have their own original and must satisfy the same pair check below.
+    front, back = tmp_path / "front.jpg", tmp_path / "back.jpg"
+    front.write_bytes(a)
+    back.write_bytes(b)
+    capture.import_cards([capture.CardScan(front, back)], local.library, "Box", preserve_sides=True, photo=True)
+    donor, = app.read_catalogue(local.library)[1]
+    assert not donor.get("front_original") and not donor.get("back_original")
+    retake(local, donor["card_id"], "back", d)
+    again = add(local, (c, alternative(d, True)))
+    assert capture.pair_flagged(again)
+    row = app.read_catalogue(local.library)[1][0]
+    assert not row.get("back_original")
+    assert row["back_page_pixels"].startswith(row["back_input_sha256"] + ":")
+
+
+def test_photo_upload_keeps_the_archived_retake_and_original_while_checking_the_same_pair(local):
     a, b, c, d = [photo(i, "JPEG") for i in range(1, 5)]
     donor = add(local, (a, b), kind="photo")
     retake(local, donor["card_id"], "back", d)
     again = add(local, (c, alternative(d, True)))
     assert capture.pair_flagged(again)
     row = app.read_catalogue(local.library)[1][0]
-    assert not row.get("back_original")
+    assert (local.library / donor["back_original"]).read_bytes() == b
+    assert (local.library / row["front_original"]).read_bytes() == a
+    assert (local.library / row["back_original"]).read_bytes() == d
     assert row["back_page_pixels"].startswith(row["back_input_sha256"] + ":")

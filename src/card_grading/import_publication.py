@@ -40,6 +40,26 @@ def _bindings(rows: list[dict]) -> str:
     return _digest([[str(row.get(field, "") or "") for field in _FIELDS] for row in rows])
 
 
+def _card_bindings(rows: list[dict]) -> dict[str, str]:
+    return {row["card_id"]: _bindings([row]) for row in rows}
+
+
+def finalize_bindings(record: dict, rows: list[dict]) -> None:
+    """Bind this load's receipt to protection discovered only after its files became visible."""
+    from card_grading import protection
+
+    added = [row for row in rows if row.get("load_id") == record["load_id"]]
+    final = _bindings(added)
+    if final == record["bindings"]:
+        return
+    # mark_repeats may have placed a hold on a previously unmarked card.
+    # No other capture change can replace the evidence reserved before publication.
+    staged = [row | {"protection": ""} if row.get("protection") == protection.REUSED else row for row in added]
+    if _bindings(staged) != record["bindings"] or _card_bindings(staged) != record["cards"]:
+        raise CaptureError(_CONFLICT)
+    record.update(bindings=final, cards=_card_bindings(added))
+
+
 def check_upload(library: Path, upload: dict, rows: list[dict]) -> None:
     """A receipt survives an intentional deletion. Never confirm a missing image on a live card."""
     proof = catalogue.review_data(library, "SELECT load_id, files FROM upload_media WHERE upload_id=?",
@@ -208,11 +228,13 @@ def _finish(library: Path, record: dict, committed: bool) -> None:
     def clear(db):
         slot = "committed" if committed else "pending"
         saved = db.execute("SELECT record FROM import_publications WHERE slot=?", (slot,)).fetchone()
-        if not saved or json.loads(saved[0]).get("key") != record["key"]:
+        current = json.loads(saved[0]) if saved else {}
+        if current.get("key") != record["key"]:
             raise CaptureError(_CONFLICT)
         db.execute("DELETE FROM import_publications WHERE slot=?", (slot,))
         if committed and record.get("scope"):
-            replay = {name: record[name] for name in ("load_id", "choice", "bindings", "files")}
+            replay = {name: record[name] for name in ("load_id", "choice", "files")}
+            replay["bindings"] = current["bindings"]  # Finalized inside the catalogue transaction.
             if record.get("folder_inputs"):
                 replay["folder_inputs"] = record["folder_inputs"]
             db.execute("INSERT INTO import_publications VALUES (?, ?)", (record["scope"], json.dumps(replay)))
@@ -368,7 +390,7 @@ def publishing(library: Path, transfer: scanner_evidence.Load | None, session: I
                       activity=session.activity, folder_inputs=session.folder_inputs,
                       source_digest=transfer.record["source_digest"] if transfer else "", bindings=_bindings(rows),
                       stamps={rel: _identity(src) for rel, src in moves.items()},
-                      cards={row["card_id"]: _bindings([row]) for row in rows},
+                      cards=_card_bindings(rows),
                       added=[{k: row[k] for k in ("card_id", "batch", "scanned_at", "load_id")} for row in rows])
         if session.channel == "recovery":
             record["recovery"] = rows[0]["manifest_sha256"]

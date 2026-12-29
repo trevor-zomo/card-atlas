@@ -1211,7 +1211,7 @@ def write_catalogue(path: Path, columns: list[str], rows: list[dict], publishing
     """
     if publishing:
         # A folder import must never publish rows via a CSV rename before the DB commit.
-        catalogue_store.commit_review(path.parent, lambda db: catalogue_store.mark_import(db, path),
+        catalogue_store.commit_review(path.parent, lambda db: catalogue_store.mark_import(db, path, rows=rows),
                                       (columns, rows), publishing=True)
     else:
         catalogue_store.write_catalogue(path, columns, rows, lock_fn=catalogue_lock)
@@ -2335,7 +2335,13 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     # A loose upload is independent of scanner receipts and folder replay. Freeze the
     # whole submission before review when either input belongs to an external caller.
     direct, direct_pairs = set(), set()
-    if receipt.channel == "pages" and not (archived or transfer or folder_upload or photo or protected):
+    # The app owns these temporary inputs only until the upload returns. Keep
+    # both submitted files even when protection is discovered or declared later.
+    # This is a photo archive, never evidence of a physical scanner transfer.
+    photo_upload = photo and receipt.channel == "photo-upload"
+    if photo_upload:
+        direct.update(range(len(loaded)))
+    elif receipt.channel == "pages" and not (archived or transfer or folder_upload or photo or protected):
         root = library.resolve()
         for i, scan in enumerate(card_scans):
             sides = loaded[i]
@@ -2494,9 +2500,10 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
-                # A camera side or an internal page may lack an independent archive.
-                # Retain its full input identity before the upload staging area is removed.
-                if (not archived and not row.get(f"{side}_original") and (key := page_identity.pixels(scanned.source))):
+                # Keep the decoded identity of app photos and unarchived pages.
+                # A crop alone cannot identify a rewrapped original after a correction.
+                if (not archived and (photo_upload or not row.get(f"{side}_original"))
+                        and (key := page_identity.pixels(scanned.source))):
                     row[f"{side}_page_pixels"] = scanned.input_sha256 + ":" + key
                 if transfer or recovery or folder_upload or index in direct:
                     row[f"{side}_crop_sha256"] = checksum

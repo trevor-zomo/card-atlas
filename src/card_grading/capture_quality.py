@@ -81,7 +81,10 @@ def decode_image(encoded: object, label: str, *, source: bool = False) -> bytes:
 
 def jpeg(image: Image.Image, *, dpi=None) -> bytes:
     out = io.BytesIO()
-    image.save(out, "JPEG", quality=95, **({"dpi": dpi} if dpi else {}))
+    # Pillow otherwise copies an input JPEG comment to the preview or
+    # replacement crop. Only the four exact CardAtlas edge markers belong here.
+    comment = image.info["comment"] if scans.feed_edge(image) else b""
+    image.save(out, "JPEG", quality=95, comment=comment, **({"dpi": dpi} if dpi else {}))
     return out.getvalue()
 
 

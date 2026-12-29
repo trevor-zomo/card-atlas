@@ -734,9 +734,9 @@ def staged_import(library: Path, stamps: dict, sizes: dict) -> None:
     commit_review(library, save)
 
 
-def mark_import(db: sqlite3.Connection, path: Path, upload_id: str = "") -> None:
+def mark_import(db: sqlite3.Connection, path: Path, upload_id: str = "", *, rows: list[dict] | None = None) -> None:
     """The load, Activity, images and optional upload receipt become visible together."""
-    from card_grading import activity
+    from card_grading import activity, import_publication
 
     pending = db.execute("SELECT record FROM import_publications WHERE slot='pending'").fetchone()
     if not pending:
@@ -744,6 +744,8 @@ def mark_import(db: sqlite3.Connection, path: Path, upload_id: str = "") -> None
     record = json.loads(pending[0])
     if _mirror_hash(path) != record["previous"]:
         raise CatalogueChanged("cards.csv changed during import. Check the spreadsheet and try again.")
+    if upload_id or record.get("scope"):
+        import_publication.finalize_bindings(record, rows or [])
     if record.get("activity"):
         activity.record_added(db, record["added"])
     if upload_id:
@@ -752,7 +754,8 @@ def mark_import(db: sqlite3.Connection, path: Path, upload_id: str = "") -> None
     unexported = json.loads(_get_meta(db).get("unexported_loads", "[]"))
     db.execute("INSERT OR REPLACE INTO meta VALUES ('unexported_loads', ?)",
                (json.dumps([*unexported, record["load_id"]]),))
-    db.execute("UPDATE import_publications SET slot='committed' WHERE slot='pending'")
+    db.execute("UPDATE import_publications SET slot='committed', record=? WHERE slot='pending'",
+               (json.dumps(record),))
 
 
 def recover_mirror(library: Path, record: dict) -> None:
@@ -794,7 +797,7 @@ def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: s
         _require_seen(conn, path)
         previous = _seen_sha256(_get_meta(conn)) if publishing else None
         _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt,
-                             review=(lambda db: mark_import(db, path, upload_id)) if publishing else None)
+                             review=(lambda db: mark_import(db, path, upload_id, rows=added)) if publishing else None)
     if _csv_sync_enabled(None):
         export_csv(path.parent, previous)
 
