@@ -1153,7 +1153,7 @@ function renderGradeReview(card) {
 }
 
 function renderAiPanel(card) {
-  $("ai-panel").hidden = aiGradingPaused(card);
+  $("ai-panel").hidden = aiGradingPaused(card) || !!(state.mac_reader_only && !card.ai_grade);
   if ($("ai-panel").hidden) {
     $("ai-panel").replaceChildren();
     return;
@@ -1164,7 +1164,7 @@ function renderAiPanel(card) {
     h("div", {},
       h("span", { className: "icard-title" }, "AI estimate"),
       card.ai_model ? h("span", { className: "muted", style: "font-size:11.5px;margin-left:8px" }, card.ai_model) : null),
-    h("button", {
+    !state.mac_reader_only && h("button", {
       id: "aigrade-card",
       className: hasAi ? "small" : "small primary",
       type: "button",
@@ -1777,7 +1777,7 @@ async function remeasureCard() {
 }
 async function aiGradeCurrentCard() {
   const cardId = selected, target = current();
-  if (!target?.front_file || aiGradingCard || aiGradingPaused(target)) return;
+  if (state.mac_reader_only || !target?.front_file || aiGradingCard || aiGradingPaused(target)) return;
   // A grade reply is a whole card. An edit, library read or new set of
   // prices during grading takes precedence, even while a button is held.
   const request = stateRequest, snapshot = state;

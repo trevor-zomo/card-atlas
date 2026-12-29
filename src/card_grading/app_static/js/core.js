@@ -870,7 +870,7 @@ async function refresh() {
   if (state.grader && state.grader.reachable === null) checkGrader(false);
 }
 async function checkGrader(notifyUser) {
-  if (graderAsking) return;
+  if (graderAsking || state.mac_reader_only) return;
   graderAsking = true;
   renderGrader();
   try {
@@ -907,7 +907,7 @@ function renderGrader() {
 }
 // Ask the card reader whether it is there (the server asks; it takes a moment when the reader is gone)
 async function checkReader(notifyUser) {
-  if (readerAsking) return;
+  if (readerAsking || state.mac_reader_only) return;
   readerAsking = true;
   renderReader();
   try {

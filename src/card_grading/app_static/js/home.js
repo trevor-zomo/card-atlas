@@ -266,11 +266,13 @@ function collectionOverview(host, kept, priced, totals) {
     (info?.reachable == null ? "checking" : info.reachable ? "online" : "offline"), () => openModelSettings(field));
   children.push(h("section", {className:"panel home-processing"},
     h("div", {className:"home-section-head"}, h("h2", {}, "Processing"), centerButton("Tools", () => showTab("tools"))),
-    centerText([state.queue?.state === "paused" ? "Automatic processing paused" :
+    centerText(state.mac_reader_only ? "Mac reader only · Choose saved pairs in Identify cards. AI grading is off." :
+      [state.queue?.state === "paused" ? "Automatic processing paused" :
       state.queue?.cards ? cardsOf(state.queue.cards) + " waiting" : "Up to date",
       completed.toLocaleString() + " of " + count.toLocaleString() + " AI graded"].join(" · ")),
-    h("div", {className:"continue-links"}, button("Reader",state.reader,"readerurl"),
-      button("AI grader",state.grader,"graderurl"), centerButton("Identify cards", () => openIdentities()),
+    h("div", {className:"continue-links"},
+      !state.mac_reader_only && [button("Reader",state.reader,"readerurl"), button("AI grader",state.grader,"graderurl")],
+      centerButton("Identify cards", () => openIdentities()),
       centerButton("Scan repair", () => openRepairs()), centerButton("Rescan Center", () => openCenter()),
       state.home.cleanup && centerButton(state.home.cleanup.active ? "Resume cleanup" : "Guided cleanup", openCleanup))));
   host.replaceChildren(...children);

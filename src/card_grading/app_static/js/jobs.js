@@ -323,16 +323,26 @@ function confirmed(button, action) {
 // ---- Tools: the steps that every card goes through, and how each stands ----
 function renderPipeline() {
   const scope = $("tbatch").value;
+  const local = state.mac_reader_only === true;
+  for (const id of ["process", "auto-option-tools", "identify", "identifyall", "pstep-grade", "servers", "online-prices"])
+    $(id).hidden = local;
+  $("price-source").textContent = local ? "CSV file path on this Mac" : "CSV file path on the server, or download URL";
+  $("review-on-mac").hidden = !local;
+  $("review-on-mac").disabled = disconnected() || state.identity_queue?.local_reader !== true;
   const empty = !state.cards?.length;
   $("pipeline-actions").hidden = $("pipeline-steps").hidden = empty;
   $("tool-add").hidden = !empty;
   if (empty) {
     $("stalenote").hidden = true;
-    $("pipeline-status").textContent = "Add a photo or scan to measure corners and centering. Then come back here to identify, price and grade cards.";
+    $("pipeline-status").textContent = local
+      ? "Mac reader only. Add cards, then use Identify cards to read eligible pairs and look up local prices."
+      : "Add a photo or scan to measure corners and centering. Then come back here to identify, price and grade cards.";
     return;
   }
   const paused = !scope && queue?.state === "paused" && waitingNote();
-  $("pipeline-status").textContent = paused ? paused.text : "Run pending steps in the background or choose one below.";
+  $("pipeline-status").textContent = local
+    ? "Mac reader only. Review the selected box in Identify cards before starting a read. External models and price downloads are off."
+    : paused ? paused.text : "Run pending steps in the background or choose one below.";
   const stale = scope ? state.stale_by_batch?.[scope] : state.stale_measurements;
   $("stalenote").hidden = !stale;
   $("staletext").textContent = stale ? cardsOf(stale) + (stale === 1 ? " has" : " have") + " older measurements." : "";
@@ -359,7 +369,7 @@ function renderPipeline() {
   };
   const reader = state.reader || {}, graderNow = state.grader || {};
   const servers = {
-    read: reader.reachable == null ? null : reader.reachable ? ["emerald", "card reader ready"] : ["crimson", "card reader offline"],
+    read: local || reader.reachable == null ? null : reader.reachable ? ["emerald", "card reader ready"] : ["crimson", "card reader offline"],
     grade: graderNow.reachable == null ? null : graderNow.reachable ? ["emerald", "AI grader ready"] : ["crimson", "AI grader offline"]
   };
   const job = busy("work") ? lanes.work : null;
@@ -394,6 +404,10 @@ for (const id of ["device", "resolution", "fullarea", "flip", "second", "single"
   $(id).addEventListener("change", updateScanMode);
 $("tool-add").onclick = () => showTab("scan");
 $("process").onclick = () => run("/api/process", { batch: $("tbatch").value });
+$("review-on-mac").onclick = () => {
+  if (state.mac_reader_only === true && state.identity_queue?.local_reader === true && !disconnected())
+    return openIdentities("active", "", $("tbatch").value);
+};
 $("identify").onclick = () => run("/api/identify", { batch: $("tbatch").value });
 confirmed($("identifyall"), batch => run("/api/identify", { redo: true, batch }));
 $("tbatch").addEventListener("change", renderPipeline);

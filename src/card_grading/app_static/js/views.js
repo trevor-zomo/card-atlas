@@ -552,7 +552,7 @@ function renderSelectBar() {
       h("button", { type: "button", className: "small gold", onclick: () => bulkTriage(ids, "evaluate") }, "Evaluate"),
       h("button", { type: "button", className: "small", onclick: () => bulkTriage(ids, "pass") }, "Pass"),
       h("button", { type: "button", className: "small ghost", onclick: () => bulkTriage(ids, "") }, "Clear triage"),
-      h("button", { type: "button", className: "small", disabled: !eligible, onclick: () => bulkAiGrade(ids) },
+      !state.mac_reader_only && h("button", { type: "button", className: "small", disabled: !eligible, onclick: () => bulkAiGrade(ids) },
         eligible === count ? "AI Grade" : eligible ? "AI Grade (" + eligible + " of " + count + ")" : "AI grading paused"),
       ...(state.home?.storage ? [centerButton("Move cards", () => openStorage("move",{ids}))] : []),
       delBtn,
@@ -573,6 +573,7 @@ async function bulkTriage(ids, value) {
 }
 
 async function bulkAiGrade(ids) {
+  if (state.mac_reader_only) return;
   const eligible = ids.filter(id => canBatchAIGrade(centerCards().get(id)));
   if (!eligible.length) return;
   const started = await run("/api/ai_grade", { card_ids: eligible });

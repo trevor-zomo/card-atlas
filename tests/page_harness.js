@@ -4973,6 +4973,34 @@ function checkGuideTitles(run) {
     await settled();
     assert.equal(progress.textContent, "1 left · 1 protected");
     assert.ok(!button() && !button(body) && !button(filters,"batch") && !button(body,"single"));
+    modal.close();
+    // A strict Mac process must not offer automatic model work or broaden
+    // the selected box. Opening the review never starts the reader.
+    const sent = posts.length;
+    live.mac_reader_only = queue.mac_reader_only = true;
+    queue.external_reader = false;
+    queue.items = [item(1),item(2)];
+    live.cards = live.cards.slice(0,2).map((c,idx) => ({...c, batch:idx ? "B" : "A", card_code:""}));
+    await run("refresh()");
+    $("tbatch").value = "B";
+    run("renderProcessing(); renderPipeline()");
+    const external = ["auto-option","auto-option-tools","servers","online-prices","pstep-grade","identify","identifyall","process"];
+    for (const id of external) assert.equal($(id).hidden, true, id);
+    assert.match($("manual-reader").textContent,/Mac reader only/);
+    assert.match($("price-source").textContent,/on this Mac/);
+    assert.ok(!$("review-on-mac").hidden && !$("review-on-mac").disabled);
+    await $("review-on-mac").onclick();
+    assert.equal(run("idReview.box"), "B");
+    assert.match(words(button()), /1 unread/);
+    assert.equal(run("JSON.stringify(localReadPlan().body)"), JSON.stringify({batch:"B",targets:[target(2)]}));
+    assert.ok(!button(filters,"batch") && !button(body,"single"));
+    assert.equal(posts.length, sent);
+    modal.close();
+    live.mac_reader_only = queue.mac_reader_only = false;
+    queue.external_reader = true;
+    await run("refresh()");
+    for (const id of external) assert.equal($(id).hidden, false, id);
+    assert.ok($("review-on-mac").hidden && $("manual-reader").hidden);
     for (const {url, options} of posts) {
       assert.equal(url, "/api/identities/local/v1");
       assert.equal(options.method, "POST");

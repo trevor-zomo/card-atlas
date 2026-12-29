@@ -103,10 +103,12 @@ From the project root with an editable install, build the on-device reader. Star
 
 ```bash
 swift build --package-path apple -c release --product CardAtlasReader
-card-grading-app --library ./pilot_library --host 127.0.0.1 --port 8770 --url '' --grader-url '' --mac-reader
+card-grading-app --library ./pilot_library --host 127.0.0.1 --port 8770 --no_browser --mac-reader-only
 ```
 
-Check the active library and model settings before importing. Use a fresh library with the matching local sports checklist and free guide. In **Tools → Identify cards**, choose **Read & price … unread on Mac** or **Read & price this card on Mac** for eligible saved pairs. The bulk button takes up to 500 eligible unread cards at a time. The control needs the opt-in server and a current view of the saved cards. Opening a library alone does not run this reader.
+Open [the local pilot](http://127.0.0.1:8770) and verify **Mac reader only** and the active library before importing. This choice binds to this Mac and disables external reader and grader requests, background model work, price downloads and online price lookups for this session. It leaves saved server addresses and the usual auto setting alone. Local CSV files and manual review remain available. Scanner discovery and any confirmed feed are separate operations. The older `--mac-reader` switch offers the reader alongside configured services and can still run background model jobs.
+
+In **Tools**, pick a box or all cards. Use a fresh library with the matching local sports checklist and free guide. In **Tools → Identify cards**, choose **Read & price … unread on Mac** or **Read & price this card on Mac** for eligible saved pairs. The bulk button takes up to 500 eligible unread cards at a time. The control needs the opt-in server and a current view of the saved cards. Opening a library alone does not run this reader.
 
 Compare the printed number, player or team, year, manufacturer and exact set on the two faces. Resolve conflicts and variants individually. Preserve separate copies even when the printing matches. A held or unread card can be reviewed from the files without another physical scan. This reader and local guide lookups do not require the optional model servers below.
 

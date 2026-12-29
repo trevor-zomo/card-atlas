@@ -114,6 +114,7 @@ function renderIntake() {
 }
 
 function openModelSettings(field) {
+  if (state.mac_reader_only) return;
   showTab("tools");
   $("servers").scrollIntoView({block: "start"});
   $(field).focus({preventScroll: true});
@@ -122,6 +123,16 @@ function openModelSettings(field) {
 function renderProcessing() {
   const auto = $("auto").checked;
   const throughPlastic = protectedImport();
+  const local = state.mac_reader_only === true;
+  $("auto-option").hidden = local;
+  $("manual-reader").hidden = !local;
+  if (local) {
+    $("readerline").hidden = true;
+    $("manual-reader").textContent = throughPlastic
+      ? "Mac reader only. Check protected images by hand in Identify cards. Automatic grading stays off."
+      : "Mac reader only. New cards are measured after import. Use Tools → Identify cards to read saved pairs and check local prices.";
+    return;
+  }
   const offline = [];
   if (state.reader?.reachable === false) offline.push("Card reader");
   if (!throughPlastic && state.grader?.reachable === false) offline.push("AI grader");

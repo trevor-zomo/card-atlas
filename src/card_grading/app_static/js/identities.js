@@ -269,7 +269,7 @@ function refreshIdentities() {
   else identityFilters();
 }
 
-function openIdentities(filter = "", preferred = "") {
+function openIdentities(filter = "", preferred = "", scope = "") {
   const inHand = storageDialog.open && storageFlow.page === "hand";
   idReview.only = cleanupDialog.open || inboxDialog.open || inHand ? preferred : "";
   for (const id of ["identity-filters","identity-progress","identity-nav"]) $(id).hidden = !!idReview.only;
@@ -277,7 +277,7 @@ function openIdentities(filter = "", preferred = "") {
   if (idReview.library !== identityKey())
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity(),
       readJob:null, localJob:null, stopping:null, readAfter:-1});
-  if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
+  if (filter) Object.assign(idReview, {box:scope, filter, card:preferred});
   if (!identityItems().length && identityQueue().items.length && !(identityQueue().local_reader === true && idReview.box)) {
     idReview.box = "";
     idReview.filter = identityQueue().items.every(i => i.status === "later") ? "later" : "active";

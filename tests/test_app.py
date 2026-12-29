@@ -1563,6 +1563,16 @@ def _run_page(js_runtime, tmp_path, state, *flags):
     return json.loads(done.stdout)
 
 
+def test_local_reader_selects_cards_before_reading_and_keeps_the_box(js_runtime, server, tmp_path):
+    report = _load_page(js_runtime, server, tmp_path, "--local-reader")
+    assert report["errors"] == []
+    assert report["localReader"] == {
+        "box": {"batch": "A", "targets": [{"card_id": "local-1", "version": "v1"},
+                                         {"card_id": "local-3", "version": "v3"}]},
+        "stop": {"lane": "work", "number": 31}, "localOnly": True, "failedReceipts": 6, "limit": 500,
+    }
+
+
 def test_the_page_loads_and_shows_the_cards(js_runtime, server, tmp_path):
     report = _load_page(js_runtime, server, tmp_path)
     assert report["errors"] == [], "\n".join(report["errors"])

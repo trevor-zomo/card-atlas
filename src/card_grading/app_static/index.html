@@ -267,7 +267,8 @@
         <div id="add-error" class="field-error" role="alert" hidden></div>
         <p id="scanhint" role="status" hidden></p>
         <div class="after-add">
-          <label class="check"><input type="checkbox" id="auto"> <span><span id="auto-label">Automatically identify and grade cards</span><small id="auto-help"></small></span></label>
+          <label class="check" id="auto-option"><input type="checkbox" id="auto"> <span><span id="auto-label">Automatically identify and grade cards</span><small id="auto-help"></small></span></label>
+          <p id="manual-reader" hidden></p>
           <div class="readerline" id="readerline" hidden>
             <span class="dot" id="readerdot"></span>
             <span class="text" id="readertext"></span>
@@ -549,7 +550,7 @@
           </div>
           <button class="primary" id="process">Run all steps</button>
         </div>
-        <label class="check"><input type="checkbox" id="auto2"> Automatically identify and grade new cards in all boxes</label>
+        <label class="check" id="auto-option-tools"><input type="checkbox" id="auto2"> Automatically identify and grade new cards in all boxes</label>
         <div class="older-scans" id="stalenote" hidden>
           <span id="staletext"></span>
           <button id="remeasureall" type="button">Preview changes</button>
@@ -575,6 +576,7 @@
               <div class="pstat" id="pstat-read"></div>
             </div>
             <div class="pact">
+              <button id="review-on-mac" type="button" hidden>Identify cards</button>
               <button id="identify" type="button">Read waiting cards</button>
               <button class="small ghost" id="identifyall" type="button">Read all again</button>
             </div>
@@ -656,7 +658,7 @@
           <details class="more">
             <summary>Import a SportsCardsPro / PriceCharting CSV</summary>
             <p id="pricedbinfo"></p>
-            <label for="pricecsv">CSV file path on the server, or download URL</label>
+            <label id="price-source" for="pricecsv">CSV file path on the server, or download URL</label>
             <input type="text" id="pricecsv" placeholder="~/Downloads/price-guide.csv">
             <div class="two-col">
               <div><label for="priceyear">Year (optional)</label><input type="text" id="priceyear" placeholder="1975"></div>
@@ -672,7 +674,7 @@
             </select>
             <button class="wide" id="importcsv">Import the CSV</button>
           </details>
-          <details class="more">
+          <details class="more" id="online-prices">
             <summary>Fetch from the PriceCharting API</summary>
             <label for="pctoken">API token</label>
             <input type="password" id="pctoken" autocomplete="off" placeholder="Uses PRICECHARTING_TOKEN if blank">
