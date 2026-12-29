@@ -7,6 +7,7 @@ import numpy as np
 from PIL import Image
 
 _MIN_POINTS = 24
+_REFINE = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 20, 1e-5)
 
 
 def _grey(image: Image.Image) -> np.ndarray:
@@ -21,11 +22,50 @@ def _features(grey: np.ndarray) -> tuple | None:
     return grey, np.float32([p.pt for p in points]), descriptors
 
 
-def _interior(grey: np.ndarray) -> np.ndarray:
-    y, x = (side // 10 for side in grey.shape)
+def _interior(grey: np.ndarray, margin: float = .1) -> np.ndarray:
+    y, x = (int(side * margin) for side in grey.shape)
     mask = np.zeros_like(grey)
     mask[y:-y, x:-x] = 1
     return mask
+
+
+def _affine_match(a: np.ndarray, b: np.ndarray, warp: np.ndarray) -> bool:
+    # A one-pixel offset can misalign every digit on a small numbered back.
+    try:
+        _, warp = cv2.findTransformECC(a, b, warp.astype(np.float32), cv2.MOTION_AFFINE, _REFINE)
+    except cv2.error:
+        return False
+    # Compare the print, excluding common borders. At least half of each interior must overlap.
+    left, right = _interior(a), _interior(b)
+    size = b.shape[::-1]
+    mask = cv2.warpAffine(left, warp, size) & right
+    area = cv2.countNonZero(left) * abs(np.linalg.det(warp[:, :2]))
+    if 2 * cv2.countNonZero(mask) < max(cv2.countNonZero(right), area):
+        return False
+    return cv2.computeECC(b, cv2.warpAffine(a, warp, size), mask) >= .95
+
+
+def _print_match(a: np.ndarray, b: np.ndarray, warp: np.ndarray) -> bool:
+    """Realign dense print without a scanner edge or uneven backing pulling the fit."""
+    initial = np.float32([*warp, [0, 0, 1]])
+    try:
+        _, transform = cv2.findTransformECC(a, b, initial, cv2.MOTION_HOMOGRAPHY, _REFINE, _interior(b))
+    except cv2.error:
+        return False
+    # Warping softens small type. Compensate on the stationary image only.
+    aligned = cv2.warpPerspective(a, transform, b.shape[::-1])
+    target = cv2.GaussianBlur(b, (3, 3), .5)
+    # Check the central print separately so a shared heading cannot outweigh different stats.
+    # Perspective can change area across the page. Check overlap in both directions.
+    for margin in (.1, .25):
+        left, right = _interior(a, margin), _interior(b, margin)
+        mask = cv2.warpPerspective(left, transform, b.shape[::-1], flags=cv2.INTER_NEAREST) & right
+        other = cv2.warpPerspective(right, transform, a.shape[::-1], flags=cv2.WARP_INVERSE_MAP) & left
+        if (2 * cv2.countNonZero(mask) < cv2.countNonZero(right)
+                or 2 * cv2.countNonZero(other) < cv2.countNonZero(left)
+                or not cv2.computeECC(target, aligned, mask) >= .95):
+            return False
+    return True
 
 
 def _matches(first: tuple, second: tuple) -> bool:
@@ -40,20 +80,11 @@ def _matches(first: tuple, second: tuple) -> bool:
     warp, valid = cv2.estimateAffinePartial2D(points[i], other[j], ransacReprojThreshold=2.)
     if warp is None or cv2.countNonZero(valid) < _MIN_POINTS:
         return False
-    # A one-pixel offset can misalign every digit on a small numbered back.
-    try:
-        _, warp = cv2.findTransformECC(a, b, warp.astype(np.float32), cv2.MOTION_AFFINE,
-                                       (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 20, 1e-5))
-    except cv2.error:
-        return False
-    # Compare the print, excluding common borders. At least half of each interior must overlap.
-    left, right = _interior(a), _interior(b)
-    size = b.shape[::-1]
-    mask = cv2.warpAffine(left, warp, size) & right
-    area = cv2.countNonZero(left) * abs(np.linalg.det(warp[:, :2]))
-    if 2 * cv2.countNonZero(mask) < max(cv2.countNonZero(right), area):
-        return False
-    return cv2.computeECC(b, cv2.warpAffine(a, warp, size), mask) >= .95
+    if _affine_match(a, b, warp):
+        return True
+    # Only try the more flexible fit on dense matches. Count each target descriptor once.
+    matched = j[valid.ravel() != 0]
+    return len(np.unique(matched)) >= 2 * _MIN_POINTS and _print_match(a, b, warp)
 
 
 def repeated_face(front: Image.Image, back: Image.Image) -> bool:
