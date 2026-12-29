@@ -630,6 +630,18 @@ def intact_originals(library: Path, row: dict) -> bool:
             return False
     if capture.keeps_uploads(row) and row.get("source_digest"):
         return False
+
+    def intact_retake(side):
+        # A newly archived retake proves the bytes of that face only. It
+        # cannot create or restore scanner evidence for a paper import.
+        source = capture.photo_source(library, row, side)
+        return bool(source and len(source.stem.rpartition("_source_")[2]) == 32
+                    and row.get("capture_source") == "photo" and row.get("sides") == capture.SIDES_BY_HAND
+                    and not row.get("dpi") and not row.get("card_size")
+                    and not row.get(side + "_backing") and not row.get(side + "_backing_sha256")
+                    and row.get(side + "_crop_sha256")
+                    and scanner_evidence.matches(source, row.get(side + "_input_sha256")))
+
     if not row.get("source_digest"):
         if row.get("folder_originals") == "yes" or direct:
             # These are the bytes the client supplied. They do not establish a private Epson transfer.
@@ -658,10 +670,17 @@ def intact_originals(library: Path, row: dict) -> bool:
                             source, scanner_evidence.file_stamp(source), copies_only=direct)):
                     return False
             return True
-        return not (row.get("manifest_sha256") or any(
-            scan_backing.read(row, side).get("paired") or row.get(side + "_crop_sha256")
-            or scanner_evidence.archived_page(Path(row.get(side + "_original") or ""), row.get("load_id") or "")
-            for side in ("front", "back")))
+        if row.get("manifest_sha256"):
+            return False
+        for side in ("front", "back"):
+            relative = Path(row.get(side + "_original") or "")
+            if (scan_backing.read(row, side).get("paired")
+                    or scanner_evidence.archived_page(relative, row.get("load_id") or "")):
+                return False
+            if row.get(side + "_crop_sha256") or re.search(r"_source_[0-9a-f]{32}$", relative.stem):
+                if not intact_retake(side):
+                    return False
+        return True
     key = row.get("load_id") or ""
     names = set()
     for side in ("front", "back"):
@@ -671,7 +690,7 @@ def intact_originals(library: Path, row: dict) -> bool:
                 return False
             continue
         if not scanner_evidence.archived_page(Path(rel), key):
-            if row.get("capture_source") == "photo":
+            if intact_retake(side):
                 continue
             return False
         if Path(rel).name in names:

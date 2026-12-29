@@ -2063,7 +2063,8 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                                    "per side in page order before pairing. Nothing was added.")
             # A camera can output 1296 x 972 or 2592 x 1944. Its exposure
             # metadata distinguishes a photo from a sideways scanner page.
-            camera = not fallback_dpi and not scans.feed_edge(image) and scans._from_camera(image)
+            # A fallback scale or a crop's feed marker cannot override evidence of exposure.
+            camera = scans._from_camera(image)
             photo = photo or camera
             dpi = stated = scans.stated_dpi(image)
             # Save a contradiction before fallback or JPEG export can erase the original axes.
@@ -2083,7 +2084,7 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             thumb = image.resize((48, 48), Image.Resampling.BOX).convert("RGB")
             probes = () if photo or protected else prefix_probes(image, thumb)
             turn_as_held(image)
-            if not dpi and fallback_dpi:
+            if not dpi and fallback_dpi and not camera:
                 dpi = fallback_dpi
                 image.info["dpi"] = (dpi, dpi)
             analysis = PageAnalysis(image, declared=protected)
@@ -2486,7 +2487,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
-                if index in direct_pairs and index not in direct and (key := page_identity.pixels(scanned.source)):
+                # A camera side or an internal page may lack an independent archive.
+                # Retain its full input identity before the upload staging area is removed.
+                if (not archived and not row.get(f"{side}_original") and (key := page_identity.pixels(scanned.source))):
                     row[f"{side}_page_pixels"] = scanned.input_sha256 + ":" + key
                 if transfer or recovery or folder_upload or index in direct:
                     row[f"{side}_crop_sha256"] = checksum

@@ -96,18 +96,16 @@ def cropped_photo(raw: bytes, *, declared: bool = False,
     """Preview and repair the same pixels as an upload, with EXIF applied once."""
     with Image.open(io.BytesIO(raw)) as image:
         probes = ()
-        key = ""
+        key = page_identity.raster(image) if rasters is not None else ""
         if pair is not None and (scans.feed_edge(image) or not scans._from_camera(image)):
             image.load()
             probes = capture.prefix_probes(image)
-            if rasters is not None:
-                key = page_identity.raster(image)
         capture.turn_as_held(image)
         analysis = capture.PageAnalysis(image, declared=declared)
         card, note, _ = analysis.photo()
         if pair is not None and probes and not analysis.protected:
             pair.append(capture.PrefixPage(raw, probes))
-        if rasters is not None and key and not analysis.protected:
+        if rasters is not None and key:
             rasters.append(key)
         return card, note, analysis.protected
 
@@ -345,15 +343,16 @@ def check(app, options: dict) -> dict:
         for side in SIDES:
             if side == "front" or card.get(side):
                 raw = decode_image(card.get(side), f"card {number} {side}", source=True)
-                images[side], notes[side], _ = cropped_photo(raw, declared=declared, pair=pair, rasters=rasters)
+                images[side], notes[side], _ = cropped_photo(
+                    raw, declared=declared, pair=pair, rasters=rasters if pairing else None)
                 if pairing:
                     digests[side] = hashlib.sha256(raw).hexdigest()
-                    if older and pair is not None and (old := page_identity.before_metadata(raw)):
+                    if older and (old := page_identity.before_metadata(raw)):
                         legacy[old] = digests[side]
         if pairing:
             pairs.append((digests["front"], digests.get("back", "")))
-            if len(rasters) == 2:
-                decoded.update(zip(pairs[-1], rasters, strict=True))
+            if len(rasters) == len(digests):
+                decoded.update(zip(digests.values(), rasters, strict=True))
                 decoded.update({old: decoded[key] for old, key in legacy.items()})
         if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))

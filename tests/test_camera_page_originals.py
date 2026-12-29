@@ -18,6 +18,30 @@ def exposure(path):
         image.convert("RGB").save(path, quality=95, exif=tags, dpi=(300, 300))
 
 
+@pytest.mark.parametrize("fallback", [300, 600])
+@pytest.mark.parametrize("marker", [False, True])
+@pytest.mark.parametrize("inside", [True, False])
+def test_missing_resolution_fallback_cannot_relabel_a_camera_as_scanner(tmp_path, scans, fallback, marker, inside):
+    library = tmp_path / "library"
+    paths = scans[:2]
+    exposure(paths[1])
+    if marker:
+        raw = paths[1].read_bytes()
+        data = b"CardAtlas feed edge: top"
+        paths[1].write_bytes(raw[:2] + b"\xff\xfe" + (len(data) + 2).to_bytes(2, "big") + data + raw[2:])
+    if inside:
+        drop = library / "drop"
+        drop.mkdir(parents=True)
+        paths = [p.rename(drop / p.name) for p in paths]
+    inputs = [p.read_bytes() for p in paths]
+    row, = capture.import_cards([capture.CardScan(*paths)], library, "Box", dpi=fallback, preserve_sides=True)
+    assert row["capture_source"] == "photo"
+    assert not row["dpi"] and not row.get("back_backing")
+    assert not grader.batch_eligible(row)
+    assert [p.read_bytes() for p in paths] == inputs
+    assert app_cards.intact_sources(library, row)
+
+
 @pytest.mark.parametrize("local", [None, "front", "back"])
 @pytest.mark.parametrize("tagged", ["front", "back"])
 def test_camera_inference_keeps_both_pages_but_grants_no_scanner_evidence(tmp_path, scans, local, tagged):

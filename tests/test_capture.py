@@ -1121,7 +1121,8 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
         assert abs(seen.width - 675) <= 12 and 938 - 20 - 12 <= end <= 938
 
 
-def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reuse_back", [False, True])
+def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch, reuse_back):
     # a whole load of them: they are cropped to what there is, their sides are told apart, and they are no
     # cards to look at (they are read and priced like any other)
     # Distinct passes of similarly printed backs must not reuse an exact scanner page.
@@ -1139,12 +1140,23 @@ def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(
 
     # among whole cards such a card is added like them, with its note
     folder = tmp_path / "pages"
-    pages = [fed_short_edge_first(photo_card(3)), fed_short_edge_first(print_card()),
+    # Retain the original TIFF-to-PNG repeat as an adverse control. A separate
+    # orientation models a new transport of a similarly printed back.
+    pages = [fed_short_edge_first(photo_card(3)), fed_short_edge_first(print_card(), angle=1.5 if reuse_back else 1.3),
              as_fed(photo_card(5)), as_fed(print_card(5)), as_fed(photo_card(6)), as_fed(print_card(6))]
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
     rows = capture.import_folder(folder, library, "box01")
-    assert [row["status"] for row in rows] == ["ok", "ok", "ok"]
+    if reuse_back:
+        from card_grading import app, evidence_checks
+        assert [row["status"] for row in rows] == ["needs_review", "ok", "ok"]
+        assert capture.REUSED_PAGE in rows[0]["note"]
+        stored = app.read_catalogue(library)[1]
+        assert [capture.pair_flagged(row) for row in stored] == [False, False, True, False, False]
+        assert evidence_checks.problem(library, stored, rows[0]["card_id"], grading=True) == "pair"
+        assert evidence_checks.problem(library, stored, stored[0]["card_id"], grading=True) != "pair"
+    else:
+        assert [row["status"] for row in rows] == ["ok", "ok", "ok"]
     assert [capture.is_cut_off(row) for row in rows] == [True, False, False]
 
 

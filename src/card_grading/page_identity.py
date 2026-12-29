@@ -132,50 +132,89 @@ def _prior(path: Path, stamp: tuple) -> str:
     return key if scanner_evidence.file_stamp(path) == stamp else ""
 
 
-def _uploads(library: Path, rows: list[dict]):
-    from card_grading import capture, protection
+def _source(library: Path, row: dict, side: str) -> Path | None:
+    """Only the verified, current source can describe this face. The opposite face may be a retake."""
+    if not row.get(side + "_original"):
+        return None
+    try:
+        from card_grading import capture
 
-    for row in rows:
-        if (row.get("capture_source") == "photo" or row.get("source_digest")
-                or capture.unreadable_side(row) or capture.pair_flagged(row) or protection.held(row)
-                or not all(row.get(s + "_file") and row.get(s + "_input_sha256") for s in SIDES)):
-            continue
-        if not row.get("scan_pairing"):
-            # A library-owned direct input has no second archive. Never apply a
-            # previous raster key after the corresponding face has changed.
-            pair = tuple(_recorded(row, side) for side in SIDES)
-            if all(pair):
-                yield row, pair
-            continue
-        if row["scan_pairing"] not in ("direct", "named", "alternating"):
-            continue
-        try:
-            paths = [capture.photo_source(library, row, side) for side in SIDES]
-        except (OSError, RuntimeError, ValueError):
-            continue
-        if all(p and scanner_evidence.matches(p, row[side + "_input_sha256"])
-               for side, p in zip(SIDES, paths, strict=True)):
-            yield row, tuple(pixels(p) for p in paths)
+        path = capture.archived_source(library, row, side)
+        if path and scanner_evidence.matches(path, row.get(side + "_input_sha256")):
+            return path
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _crop(root: Path, row: dict, side: str) -> str:
+    try:
+        path = root / (row.get(side + "_file") or "")
+        if (path.is_relative_to(root / "images") and path.resolve() == path
+                and (not (receipt := row.get(side + "_crop_sha256")) or scanner_evidence.matches(path, receipt))):
+            return pixels(path)
+    except (OSError, RuntimeError, ValueError, TypeError):
+        pass
+    return ""
+
+
+class _Index:
+    """A source may have several wrappers. A working copy is a derivative, never an alternate original.
+
+    In particular, two originals which produce identical crops need not be the same scan.
+    Compare full samples with full samples, and detect submitting a working file as a new source.
+    """
+
+    def __init__(self, library: Path, rows: list[dict], decoded: dict[str, str] | None = None):
+        root = library.resolve()
+        aliases = (decoded or {}).copy()
+        self.crops = {}
+        self.verified = set()
+        older = unarchived(rows)
+        for row in rows:
+            cid = row["card_id"]
+            for side in SIDES:
+                digest = row.get(side + "_input_sha256")
+                if not digest or not row.get(side + "_file"):
+                    continue
+                path = _source(library, row, side)
+                key = pixels(path) if path else _recorded(row, side)
+                if key:
+                    self.verified.add(cid)
+                    aliases.setdefault(digest, key)
+                    if older and path and (old := _prior(path, scanner_evidence.file_stamp(path))):
+                        aliases.setdefault(old, key)
+            if cid in self.verified:
+                self.crops[cid] = tuple(_crop(root, row, side) for side in SIDES)
+        self.aliases = aliases
+        self.sources = {r["card_id"]: self.resolve(tuple(r.get(s + "_input_sha256") or "" for s in SIDES))
+                        for r in rows}
+        for row in older:
+            if any(row[s + "_input_sha256"] in aliases for s in SIDES):
+                cid = row["card_id"]
+                self.verified.add(cid)
+                self.crops[cid] = tuple(_crop(root, row, s) for s in SIDES)
+
+    def resolve(self, pair):
+        return tuple(self.aliases.get(key) or key for key in pair)
+
+    def derivatives(self, owners) -> set[str]:
+        """Never assign a rendered image the evidentiary role of another scan."""
+        return {crop for cid in owners if cid in self.crops
+                for key, crop in zip(self.sources[cid], self.crops[cid], strict=True)
+                if crop and key and crop != key}
 
 
 def conflicts(library: Path, pairs: list[tuple[str, str]], rows: list[dict], decoded: dict[str, str]) -> set[int]:
     """Compare partners in one identity space. A new wrapper cannot add or remove a partner."""
     if not pairs:
         return set()
-    aliases = decoded.copy()
-    if aliases:
-        for row, keys in _uploads(library, rows):
-            for side, key in zip(SIDES, keys, strict=True):
-                if key:
-                    aliases.setdefault(row[side + "_input_sha256"], key)
-
-    def normalized(a, b):
-        return aliases.get(a) or a, aliases.get(b) or b
-
-    # Keep the raw digest fallback for disputed, unavailable or unrelated sources.
-    known = {row["card_id"]: normalized(*(row.get(s + "_input_sha256") for s in SIDES)) for row in rows}
-    known.update({i: normalized(*pair) for i, pair in enumerate(pairs)})
-    return set(range(len(pairs))).intersection(_ambiguous(known))
+    index = _Index(library, rows, decoded)
+    proposed = {i: index.resolve(pair) for i, pair in enumerate(pairs)}
+    copied = index.derivatives(index.sources)
+    return (proposed.keys() & _ambiguous(index.sources | proposed)) | {
+        i for i, pair in proposed.items() if any(key in copied for key in pair)
+    }
 
 
 def incoming(library: Path, loaded: list, rows: list[dict]) -> set[int]:
@@ -184,70 +223,82 @@ def incoming(library: Path, loaded: list, rows: list[dict]) -> set[int]:
     older = unarchived(rows)
     for sides in loaded:
         pairs.append(tuple(p.input_sha256 if p else "" for p in sides))
-        if all(p and p.path and p.source and not p.protected and not p.camera for p in sides):
-            for p in sides:
-                key = pixels(p.source)
-                if not scanner_evidence.matches(p.source, p.input_sha256):
-                    raise CaptureError("The staged original changed. Keep all source files and try again.")
-                if key:
-                    decoded[p.input_sha256] = key
-                    if older and (old := _prior(p.source, scanner_evidence.file_stamp(p.source))):
-                        decoded[old] = key
+        for p in sides:
+            if not p or not p.path or not p.source:
+                continue
+            key = pixels(p.source)
+            if not scanner_evidence.matches(p.source, p.input_sha256):
+                raise CaptureError("The staged original changed. Keep all source files and try again.")
+            if key:
+                decoded[p.input_sha256] = key
+                if older and (old := _prior(p.source, scanner_evidence.file_stamp(p.source))):
+                    decoded[old] = key
     return conflicts(library, pairs, rows, decoded)
 
 
-def _crops(root: Path, row: dict) -> tuple[str, str]:
-    try:
-        paths = [root / row[side + "_file"] for side in SIDES]
-        if all(p.is_relative_to(root / "images") and p.resolve() == p
-               and (not (receipt := row.get(side + "_crop_sha256")) or scanner_evidence.matches(p, receipt))
-               for side, p in zip(SIDES, paths, strict=True)):
-            return pixels(paths[0]), pixels(paths[1])
-    except (OSError, RuntimeError, ValueError):
-        pass
-    return "", ""
+def conflicting_repair(library: Path, rows: list[dict], selected: list[dict], sources: dict,
+                       side: str, replacement: bytes) -> bool:
+    """Check the complete proposed exchange, retaining the original identity of every unmoved face."""
+    decoded = {}
+    key = ""
+    if replacement:
+        with Image.open(io.BytesIO(replacement)) as image:
+            key = raster(image)
+        decoded[hashlib.sha256(replacement).hexdigest()] = key
+        if old := before_metadata(replacement):
+            decoded[old] = key
+    index = _Index(library, rows, decoded)
+    moved = SIDES.index(side)
+    proposed = index.sources.copy()
+    for row in selected:
+        cid = row["card_id"]
+        donor = sources[cid]
+        pair = list(index.sources[cid])
+        pair[moved] = index.sources[donor["card_id"]][moved] if donor else key
+        proposed[cid] = tuple(pair)
+    if _ambiguous(proposed).intersection(sources):
+        return True
+    # Swapping two genuine sides is valid. Replacing either one with a working copy is not.
+    copies = index.derivatives(index.sources)
+    return any(page in copies for cid in sources for page in proposed[cid])
 
 
 def disputed(library: Path, rows: list[dict]) -> set[str]:
     """Recheck accepted pairs without discrediting a previous intact acquisition on a rejected import."""
-    uploads = {row["card_id"]: (row, pair) for row, pair in _uploads(library, rows)}
-    sources = {cid: pair for cid, (_, pair) in uploads.items()}
-    if older := unarchived(rows):
-        # A previous internal source can only be linked by its recorded whole
-        # file digest. The other face may still lack an archived equivalent.
-        aliases = {}
-        for row, pair in uploads.values():
-            for side, key in zip(SIDES, pair, strict=True):
-                if key:
-                    aliases[row[side + "_input_sha256"]] = key
-                    if row.get("scan_pairing") and (name := row.get(side + "_original")):
-                        path = library.resolve() / name
-                        if old := _prior(path, scanner_evidence.file_stamp(path)):
-                            aliases[old] = key
-        for row in older:
-            hashes = [row[side + "_input_sha256"] for side in SIDES]
-            if any(h in aliases for h in hashes):
-                sources[row["card_id"]] = tuple(aliases.get(h, h) for h in hashes)
+    from card_grading import capture
+
+    accepted = {r["card_id"]: r for r in rows if not capture.pair_flagged(r)}
+    if not accepted:
+        return set()
+    index = _Index(library, rows)
+    sources = {cid: index.sources[cid] for cid in index.verified & accepted.keys() if all(index.sources[cid])}
     held = _ambiguous(sources)
-    editable = {cid for cid, (row, _) in uploads.items()
-                if row.get("scan_pairing") == "direct" and not all(row.get(s + "_crop_sha256") for s in SIDES)}
+    editable = {cid for cid in sources if not all(accepted[cid].get(s + "_crop_sha256") for s in SIDES)}
+    # A changed unsealed face must not discredit its intact donor.
+    copies = index.derivatives((index.verified & accepted.keys()) - editable)
+    held.update(cid for cid, pair in sources.items() if any(key in copies for key in pair))
     if not editable:
         return held
 
     # An old working face has no independent crop receipt. Compare it to
-    # *both* representations of other pages, but hold only unsealed owners.
-    root = library.resolve()
+    # both representations of other pages, but hold only unsealed owners.
     partners = defaultdict(list)
     legacy = []
-    for cid, (row, source) in uploads.items():
-        crop = _crops(root, row)
+    # A rejected pair cannot supply a competing partner. Its retained files
+    # can still reveal a later substitution on a face with no crop receipt.
+    rejected = {row["card_id"] for row in rows if capture.reused_source(row)
+                or capture.REUSED_PAGE in (row.get("note") or "")}
+    for cid in index.verified - rejected:
+        source = index.sources[cid]
+        crop = index.crops[cid]
         faces = [frozenset((source[i], crop[i])) - {""} for i in (0, 1)]
         for i in (0, 1):
             for key in faces[i]:
-                partners[key].append((cid, faces[1 - i]))
-            if cid in editable and crop[i]:
-                legacy.append((cid, crop[i], faces[1 - i]))
-    for cid, key, opposite in legacy:
-        if key in opposite or any(other != cid and opposite.isdisjoint(peer) for other, peer in partners[key]):
+                partners[key].append((cid, source[i], faces[1 - i]))
+            if cid in editable and crop[i] and not accepted[cid].get(SIDES[i] + "_crop_sha256"):
+                legacy.append((cid, source[i], crop[i], faces[1 - i]))
+    for cid, original, key, opposite in legacy:
+        if key in opposite or any(other != cid and other_page != original and opposite.isdisjoint(peer)
+                                  for other, other_page, peer in partners[key]):
             held.add(cid)
     return held

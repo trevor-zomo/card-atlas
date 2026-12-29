@@ -26,6 +26,7 @@ from card_grading import (
     identity_drafts,
     identity_review,
     match_evidence,
+    page_identity,
     pairing,
     prices,
     protection,
@@ -318,7 +319,8 @@ def _check_partners(library, rows, selected, sources, side, replacement):
         retained = row.get(("back" if side == "front" else "front") + "_input_sha256") or ""
         proposed.append((retained, incoming))
     others = [r for r in rows if r["card_id"] not in moved]
-    if any(a and a == b for a, b in proposed) or capture.conflicting_hashes(proposed, others):
+    if (any(a and a == b for a, b in proposed) or capture.conflicting_hashes(proposed, others)
+            or page_identity.conflicting_repair(library, rows, selected, sources, side, replacement)):
         raise ApiError("This repair reuses a page on different sides or cards. Compare the physical cards and "
                        "choose an independent image of the correct side.", HTTPStatus.CONFLICT)
 
@@ -502,26 +504,36 @@ def _repair_sources(library, selected, proposal):
             if row.get(backing) or (donor and donor.get(backing)):
                 row[backing] = donor.get(backing, "") if donor else ""
         digest = proposal.side + "_input_sha256"
-        if row.get(digest) or capture.keeps_uploads(row) or (donor and donor.get(digest)):
-            row[digest] = donor.get(digest, "") if donor else hashlib.sha256(proposal.replacement).hexdigest()
         if donor:
+            if row.get(digest) or capture.keeps_uploads(row) or donor.get(digest):
+                row[digest] = donor.get(digest, "")
             if row.get(key) or donor.get(key):
                 row[key] = donor.get(key) or ""
             if protection.held(donor) and not protection.held(row):
                 row["protection"] = donor["protection"]
-        elif proposal.protected or protection.held(row) or capture.keeps_uploads(row):
+        else:
+            # A retake belongs to this library even if the original load did
+            # not archive its pages. Keep the exact upload apart from the crop.
+            row[digest] = hashlib.sha256(proposal.replacement).hexdigest()
             if proposal.protected or protection.held(row):
                 row["protection"] = row.get("protection") or protection.DETECTED
             with Image.open(io.BytesIO(proposal.replacement)) as image:
                 suffix = capture.SOURCE_EXTENSIONS[image.format]
+                row[proposal.side + "_page_pixels"] = row[digest] + ":" + page_identity.raster(image)
             name = f"{row['card_id']}_source_{uuid.uuid4().hex}.{suffix}"
             rel = f"{capture.ORIGINALS_DIR}/{row['batch']}/{name}"
             if activity._path(library, rel).exists():
                 raise ApiError("An original already exists for this replacement.")
             writes[rel] = proposal.replacement
-            row[key] = rel
-        elif row.get(key):
-            row[key] = ""
+            # A loose photo or recovery retake has no public source page. Its
+            # raw upload still travels with the repair's media and undo history.
+            photo_only = (row.get("capture_source") == "photo" and not row.get("source_digest")
+                          and not any(row.get(s + "_original") for s in SIDES))
+            if (protection.held(row) or capture.keeps_uploads(row)
+                    or not (photo_only or row.get("recovery_position"))):
+                row[key] = rel
+            elif row.get(key):
+                row[key] = ""
     return writes
 
 
@@ -599,6 +611,11 @@ def _quotes(app, rows, selected, drafts):
     return quotes
 
 
+def _verify_file(library, rel, digest):
+    if not scanner_evidence.matches(activity._path(library, rel), digest):
+        raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+
+
 def apply(app, options) -> dict:
     if options.get("verified") is not True:
         raise ApiError("Compare both faces with the physical card before saving.")
@@ -621,24 +638,41 @@ def apply(app, options) -> dict:
         drafts, retained = {}, []
         ids = list(destinations)
         sources = _repair_sources(app.library, selected, proposal)
-        additions = {}
+        # The other face was part of the preview too. Never publish a new
+        # pairing if that image changed while installing the replacement.
+        other = "front" if side == "back" else "back"
+        expected = {r[other + "_file"]: hashlib.sha256(data).hexdigest() for r in selected
+                    if (data := proposal.pictures[r["card_id"]][other])}
+
+        def install(rel, data):
+            # Check against the reviewed bytes, never just a hash of whatever
+            # reached disk. Verify once before use and again before publication.
+            expected[rel] = hashlib.sha256(data).hexdigest()
+            activity.write_image(activity._path(app.library, rel), data)
+            _verify_file(app.library, rel, expected[rel])
+
         with activity.media(app.library, activity.image_paths(selected, [side]) | sources.keys()) as saved:
             for rel, data in sources.items():
-                activity.write_image(activity._path(app.library, rel), data)
+                install(rel, data)
             for row, checked in zip(selected, proposal.checks, strict=True):
                 cid = row["card_id"]
                 rel = destinations[cid]
                 if saved[rel]:
                     capture.keep_original(app.library, rel)
-                reviewed = proposal.pictures[cid][side]
-                activity.write_image(activity._path(app.library, rel), reviewed)
-                if not saved[rel] and row.get("scan_pairing") == "direct" and proposal.sources[cid] is None:
-                    # A missing face had no crop receipt to update. Bind only the newly reviewed photo.
-                    row[side + "_crop_sha256"] = hashlib.sha256(reviewed).hexdigest()
-                    additions[rel] = row[side + "_crop_sha256"]
-                    additions[row[side + "_original"]] = row[side + "_input_sha256"]
-                else:
+                    kept = str(Path(capture.ORIGINALS_DIR) / Path(rel).relative_to("images"))
+                    expected[kept] = saved[kept] or saved[rel]
+                install(rel, proposal.pictures[cid][side])
+                # The receipt follows the face. A local paper card may
+                # exchange a verified retake for an older, unsealed scan.
+                token = Path(row.get(side + "_original") or "").stem.rpartition("_source_")[2]
+                if row.get("source_digest") or row.get("folder_originals"):
                     scanner_evidence.record_crop(app.library, row, side)
+                    if row.get(side + "_crop_sha256") != expected[rel]:
+                        raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+                elif row.get("scan_pairing") == "direct" or len(token) == 32:
+                    row[side + "_crop_sha256"] = expected[rel]
+                elif row.get(side + "_crop_sha256"):
+                    row[side + "_crop_sha256"] = ""
                 _refresh(app.library, row, proposal, checked["issues"])
                 if row.get("read_by") == identify.BY_HAND:
                     retained.append(cid)
@@ -670,16 +704,15 @@ def apply(app, options) -> dict:
 
             def verify_repair():
                 _check_direct_exchange(app.library, selected, proposal.sources, side, previewed=proposal.pictures)
-                for path, expected in additions.items():
-                    if not scanner_evidence.matches(activity._path(app.library, path), expected):
-                        raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+                for rel, digest in expected.items():
+                    _verify_file(app.library, rel, digest)
 
             title = f"Exchanged {side} scans" if len(ids) > 1 else f"Replaced {side} scan"
             if proposal.suggestions:
                 title = f"Repaired {len(ids)} scan pairs"
             event = activity.commit(app.library, title, (columns, rows), review=save, kind="repair", subjects=ids,
                                     focus=ids[0], images=saved,
-                                    before_commit=verify_repair if len(ids) > 1 or additions else None)
+                                    before_commit=verify_repair)
         with app._thumbnails_lock:
             app._thumbnails.clear()
         return {"activity_id": event, "card_ids": ids, "manual": retained, "quotes": quotes,
