@@ -14,6 +14,7 @@ import shutil
 import stat
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -43,6 +44,14 @@ def digest(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             value.update(chunk)
         return value.hexdigest()
+
+
+def _map_files(operation, items):
+    """Run independent I/O in bounded batches. Keep input order and close workers before cleanup."""
+    if len(items) < 8:
+        return list(map(operation, items))
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as workers:
+        return list(workers.map(operation, items))
 
 
 def file_stamp(path: Path) -> tuple:
@@ -259,8 +268,9 @@ def start_acquisition(library: Path, folder: Path, meta: dict) -> dict:
 def record_transfer(library: Path, folder: Path, meta: dict, pages: list[Path] | None) -> None:
     """Keep the actual page count and bytes even when a jam or a failed archive interrupts a pass."""
     intent = intent_path(library, meta["load_id"])
-    files = {p.name: digest(p) for p in folder.iterdir() if (PAGE.fullmatch(p.name) or p.name in RECEIPTS)
-             and not p.is_symlink() and p.is_file()}
+    sources = [p for p in folder.iterdir() if (PAGE.fullmatch(p.name) or p.name in RECEIPTS)
+               and not p.is_symlink() and p.is_file()]
+    files = dict(zip((p.name for p in sources), _map_files(digest, sources), strict=True))
     count, incomplete, unassigned = page_inventory(folder)
     observed = {"files": files, "page_count": count,
                 "pages": [p.name for p in pages] if pages is not None else None}
@@ -467,6 +477,7 @@ def _verify_files(folder: Path, archive: Path, record: dict, *, strict: bool) ->
     if (not isinstance(files, dict) or not files or folder.is_symlink() or archive.is_symlink()
             or any(Path(name).name != name or name in (".", "..") for name in files)):
         raise CaptureError("Invalid transfer manifest. Keep the original pages for review.")
+    manifest_stamps = [file_stamp(root / "manifest.json") for root in (folder, archive)]
     if strict:
         allowed = set(files) | {".scanning"}
         copied = folder / "manifest.json"
@@ -478,11 +489,26 @@ def _verify_files(folder: Path, archive: Path, record: dict, *, strict: bool) ->
     # Discarding a saved folder requires an independent intact archive.
     if _pages(folder)[0] != record["pages"]:
         raise CaptureError("The page sequence changed during review. Keep all originals.")
-    for name, checksum in files.items():
-        for root in (folder, archive):
-            path = root / name
-            if not path.is_file() or path.is_symlink() or digest(path) != checksum:
-                raise CaptureError(f"{name} changed during review. Keep both copies and reconcile the load.")
+
+    def verify(path):
+        stamp = file_stamp(path)
+        if not stamp or digest(path) != files[path.name]:
+            raise CaptureError(f"{path.name} changed during review. Keep both copies and reconcile the load.")
+        return stamp
+
+    paths = [root / name for name in files for root in (folder, archive)]
+    for path, stamp in zip(paths, _map_files(verify, paths), strict=True):
+        if stamp != file_stamp(path):
+            raise CaptureError(f"{path.name} changed during review. Keep both copies and reconcile the load.")
+    # A later block or receipt can arrive while earlier pages are being checked. Never delete
+    # the spool on the strength of a once-valid inventory.
+    if (manifest_stamps != [file_stamp(root / "manifest.json") for root in (folder, archive)]
+            or not same_settings(read_object(archive / "manifest.json"), record)
+            or {p.name for p in archive.iterdir()} != set(files) | {"manifest.json"}
+            or _pages(folder)[0] != record["pages"]):
+        raise CaptureError("The page sequence or manifest changed during review. Keep both copies.")
+    if strict:
+        _check_contents(folder, allowed)
 
 
 def _check_contents(folder: Path, allowed: set[str]) -> None:
@@ -843,16 +869,19 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".transfer-", dir=base) as staging:
         temp = Path(staging)
-        hashes = {}
-        for name in names:
+
+        def copy_checked(name):
             origin, saved = folder / name, temp / name
-            before = origin.stat()
-            shutil.copyfile(origin, saved)
-            hashes[name] = digest(saved)
-            after = origin.stat()
-            if ((before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_ino, after.st_size, after.st_mtime_ns)
-                    or digest(origin) != hashes[name]):
+            before = file_stamp(origin)
+            if not before:
                 raise CaptureError(f"{name} changed during transfer. Check the original pages.")
+            shutil.copyfile(origin, saved)
+            checksum = digest(saved)
+            if digest(origin) != checksum or file_stamp(origin) != before:
+                raise CaptureError(f"{name} changed during transfer. Check the original pages.")
+            return checksum
+
+        hashes = dict(zip(names, _map_files(copy_checked, names), strict=True))
         try:
             dpi, private, verified = _validate(temp, tifs, jpgs, hashes, meta)
         except (TypeError, ValueError, KeyError, OverflowError) as error:
