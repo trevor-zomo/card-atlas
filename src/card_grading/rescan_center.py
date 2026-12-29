@@ -16,6 +16,7 @@ from card_grading import (
     activity,
     capture,
     capture_quality,
+    copy_positions,
     defect_evidence,
     duplicates,
     evidence_checks,
@@ -190,6 +191,28 @@ def _candidates(row: dict, originals: dict[str, list[dict]]) -> list[str]:
     return result
 
 
+def _positions(library, rows, scope, originals):
+    """Compare only the displayed or pending scans and their complete candidate groups."""
+    ids = set()
+    for row in scope:
+        if duplicates.pending(row):
+            options = _candidates(row, originals)
+            if options:
+                ids.add(row["card_id"])
+                ids.update(options)
+        elif row.get("same_as") and row.get("duplicate") != duplicates.COPY:
+            ids.update((row["card_id"], row["same_as"]))
+    return copy_positions.Positions(library, rows, ids)
+
+
+def _possible(row, candidates, positions):
+    """A rejected selection never transfers to a different copy on the user's behalf."""
+    target = row.get("rescan_target") or row.get("rescan_suggestion")
+    reasons = {cid: positions.pairing(row["card_id"], cid) for cid in candidates}
+    possible = [cid for cid, reason in reasons.items() if not reason]
+    return possible, reasons.get(target) or (next(iter(reasons.values()), "") if not possible else "")
+
+
 def _link(row: dict, first: dict) -> None:
     """The two scans show one piece of cardboard: what was decided on the later one goes on with the card.
 
@@ -217,6 +240,7 @@ def commit_links(app, columns: list[str], rows: list[dict], ids: set[str]) -> di
     # a linked physical copy can inherit that evidence, never a matching code.
     from card_grading import identity_drafts, identity_review
 
+    copy_positions.require(app.library, rows, ids)
     groups = same_card(rows)
     records = identity_drafts.records(app.library, ids=[r["card_id"] for cid in ids for r in groups.get(cid, ())])
     compared = set()
@@ -263,6 +287,11 @@ def request_links(library: Path, rows: list[dict], selected: list[dict]) -> set[
     by_id = {r["card_id"]: r for r in rows}
     originals = _originals(rows)
     selected_ids = {r["card_id"] for r in selected}
+    # Becoming pending also removes a row from the inventory. Check every selected
+    # position together before either linking or moving a copy into review.
+    proposed = [(row["card_id"], row["same_as"]) for row in selected
+                if row.get("same_as") and row.get("duplicate") != duplicates.RESCAN]
+    copy_positions.require(library, rows, selected_ids, proposed=proposed)
     confirmed = {r.get("same_as") for r in rows if r.get("duplicate") == duplicates.RESCAN}
     suggested = Counter(r.get("same_as") for r in rows if duplicates.original(r))
     joined = set()
@@ -374,6 +403,7 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
         job.say(f"Checking {cards_of(len(waiting))} against their original scans ...")
         originals = _originals(rows)
         counts = Counter(r.get("card_code") for r in rows if duplicates.pending(r))
+        positions = _positions(app.library, rows, waiting, originals)
         # A prepared scan can only belong to the selected copy. Loading and comparing images
         # of every other copy would delay confirmation and cannot change that selection.
         unassigned = [r for r in waiting if not r.get("rescan_target") and not protection.held(r)]
@@ -384,7 +414,10 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
             cid = row["card_id"]
             candidates = _candidates(row, originals)
             code = row["card_code"]
-            if not candidates:
+            candidates, rejected = _possible(row, candidates, positions)
+            if rejected:
+                reason = rejected
+            elif not candidates:
                 reason = TARGET_MISMATCH if row.get("rescan_target") else NO_ORIGINAL
             elif protection.held(row) or any(protection.held(scan) for scan in originals[code]):
                 reason = protection.PAIR_REVIEW
@@ -409,7 +442,9 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
                 _link(row, originals[code][0])
                 joined.add(cid)
                 continue
-            if cid in guesses:
+            if rejected or row.get("rescan_suggestion") not in candidates:
+                row["rescan_suggestion"] = ""
+            if not rejected and cid in guesses and guesses[cid][0] in candidates:
                 row["rescan_suggestion"] = guesses[cid][0]
             duplicates.hold(row, reason)
         if joined:
@@ -500,6 +535,7 @@ def resolve(app, options: dict) -> dict:
         earlier = next(r for r in rows if r["card_id"] == target)
         if options.get("target_stamp") != earlier.get("scanned_at", ""):
             raise ApiError("The original changed. Compare the scans again.", HTTPStatus.CONFLICT)
+        copy_positions.require(app.library, rows, {cid}, proposed=[(cid, target)])
         row["second_look"] = ""
         duplicates.take_back(rows)   # what moved with a link that came into question goes along with this one
         _link(row, earlier)
@@ -536,6 +572,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
            library: Path | None = None) -> list[dict]:
     all_rows = catalogue_rows if catalogue_rows is not None else rows
     originals = _originals(all_rows)
+    positions = _positions(library, all_rows, rows, originals) if library is not None else None
     waiting = capture.saved_targets(library, all_rows) if library is not None else duplicates.waiting_targets(all_rows)
     by_id = {r["card_id"]: r for group in originals.values() for r in group}
     copies = {r["card_id"]: (i, len(group)) for group in originals.values() for i, r in enumerate(group, 1)}
@@ -544,6 +581,12 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
     items = []
     for row, view in zip(rows, views, strict=True):
         cid = row["card_id"]
+        view.pop("rescan_blocked", None)
+        if positions and cid in positions.blocked:
+            view["rescan_blocked"] = positions.blocked[cid]
+        elif positions and row.get("same_as") and not row.get("duplicate") and not duplicates.pending(row):
+            if problem := positions.pairing(cid, row["same_as"]):
+                view["rescan_blocked"] = problem
         if cid in copies:
             view["copy_number"], view["copy_count"] = copies[cid]
         if row.get("duplicate") == duplicates.RESCAN:
@@ -573,6 +616,14 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
                     reason = "No matching original. Check the set and number, or keep this scan separately."
             elif reason in (TARGET_MISMATCH, NO_ORIGINAL):
                 reason = "The set and number now match. Compare both sides before confirming the copy."
+            if positions and candidates:
+                candidates, rejected = _possible(row, candidates, positions)
+                if target and target not in candidates:
+                    target = ""
+                if rejected:
+                    reason = rejected
+                    if not candidates:
+                        view["rescan_blocked"] = rejected
             items.append(item | {"kind": "match", "priority": -1, "target_id": target,
                                  "reason": reason, "candidates": candidates, "facts": match_evidence.facts(row)})
             continue

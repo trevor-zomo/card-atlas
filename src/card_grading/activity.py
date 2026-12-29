@@ -605,6 +605,12 @@ def undo(app, options: dict) -> dict:
 
         with media(library, saved["images"]):
             _restore(library, saved["originals"])
+            # Undo can restore a previous link, or bring back a removed member.
+            # Its earlier decision is no substitute for the original feeder record.
+            from card_grading import copy_positions
+            restored_links = {cid for cid, change in cards.items()
+                              if "index" in change or change["values"].keys() & {"same_as", "duplicate"}}
+            copy_positions.require(library, rows, restored_links)
             # An undo restores catalogue values, but leaves later imports in the guide.
             # Recheck after restoring the actual pictures for decisions that depend on size.
             terms = {*identify.CODE_FIELDS, "read_by", *prices.PRICE_COLUMNS}
