@@ -52,6 +52,7 @@ import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
 from card_grading import (
+    backup_publication,
     boundary,
     card_driver,
     duplicates,
@@ -1168,6 +1169,8 @@ def catalogue_lock(library: Path):
         if held.get(key) or fcntl is None:
             held[key] = held.get(key, 0) + 1
             try:
+                if held[key] == 1:
+                    backup_publication.recover(Path(key))
                 yield
             finally:
                 held[key] -= 1
@@ -1177,6 +1180,7 @@ def catalogue_lock(library: Path):
             fcntl.flock(lock, fcntl.LOCK_EX)
             held[key] = 1
             try:
+                backup_publication.recover(Path(key))
                 yield
             finally:
                 held[key] = 0

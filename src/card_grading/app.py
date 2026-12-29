@@ -180,6 +180,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def __init__(self, library: Path, url: str = identify.DEFAULT_URL,
                  grader_url: str = grader.DEFAULT_GRADER_URL):
+        catalogue.recover_backup(library)
         self.library = library
         self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.grader_url = grader_url

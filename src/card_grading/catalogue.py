@@ -50,6 +50,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from card_grading import backup_publication
+
 log = logging.getLogger(__name__)
 
 CATALOGUE_FILE = "cards.csv"
@@ -202,8 +204,18 @@ class CatalogueChanged(CatalogueError):
 _own_csv: dict[str, tuple[int, int]] = {}
 
 
+def recover_backup(library: Path) -> None:
+    """A staged CSV must never be imported as an external edit before the DB rename."""
+    if backup_publication.pending(library):
+        from card_grading.capture import catalogue_lock
+
+        with catalogue_lock(library):
+            pass  # only the outer lock holder may settle an interrupted backup
+
+
 def catalogue_exists(library: Path) -> bool:
     """Whether a library has a catalogue: ``cards.csv``, or ``cards.db`` alone (see the module's notes)."""
+    recover_backup(Path(library))
     return (Path(library) / CATALOGUE_FILE).is_file() or (Path(library) / CATALOGUE_DB_FILE).is_file()
 
 
@@ -230,6 +242,7 @@ def _csv_signature(csv_path: Path) -> tuple[int, int] | None:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
+    recover_backup(db_path.parent)
     conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -597,6 +610,7 @@ def _ensure_db_synced(
     def up_to_date() -> bool:
         return meta is not None and _db_matches_csv(meta, sig) and (sig is None or bool(_seen_sha256(meta)))
 
+    recover_backup(csv_path.parent)
     db = db_path_for(csv_path)
     sig = _csv_signature(csv_path)
     meta = _checked_meta(db)
@@ -752,6 +766,7 @@ def recover_mirror(library: Path, record: dict) -> None:
 
 def refresh_mirror(library: Path) -> None:
     """Detect an external edit even when the editor restored both length and mtime."""
+    recover_backup(library)
     path = library / CATALOGUE_FILE
     sig = _csv_signature(path)
     if sig is None:
@@ -808,6 +823,7 @@ def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
 
 def review_data(library: Path, query: str, args: tuple = ()) -> list[tuple]:
     """Read a snapshot of the review tables, including libraries created before review history."""
+    recover_backup(library)
     db = library / CATALOGUE_DB_FILE
     if not db.is_file():
         return []
@@ -839,6 +855,7 @@ def write_catalogue(
 ) -> None:
     """Atomically write the catalogue to SQLite ``cards.db`` and (by default) mirror ``cards.csv``."""
     path = Path(csv_path)
+    recover_backup(path.parent)
     merged_columns = list(dict.fromkeys([*columns, *(column for row in rows for column in row if column)]))
     do_csv = _csv_sync_enabled(sync_csv)
     db_path = db_path_for(path)

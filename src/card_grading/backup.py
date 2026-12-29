@@ -27,8 +27,8 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from card_grading import backup_publication, pricedb, prices, recovery_archive, recovery_reservations, scanner_evidence
 from card_grading import catalogue as catalogue_store
-from card_grading import pricedb, prices, recovery_archive, recovery_reservations, scanner_evidence
 from card_grading.capture import (
     CATALOGUE_FILE,
     FAILED_META_FILE,
@@ -117,8 +117,7 @@ def _copy_receipt(source: Path, dest: Path) -> None:
         raise BackupError(f"Could not verify the copy of {source.name}")
 
 
-@contextlib.contextmanager
-def _recovery_snapshot(library: Path, target: Path, stage: Path, history: Path):
+def _recovery_snapshot(library: Path, target: Path, stage: Path, history: Path, install) -> tuple[int, int]:
     """Stage complete changed loads. Keep the previous queue if catalogue publication fails."""
     current = _saved_loads(library)
     previous = _saved_loads(target, destination=True)
@@ -155,32 +154,24 @@ def _recovery_snapshot(library: Path, target: Path, stage: Path, history: Path):
     retired = changed & previous.keys()
     # Save the original settings before the first rename, even when only the pages changed.
     for name in RECOVERY_FILES:
-        if (target / name).is_file() and ((stage / name).exists() or (name == FAILED_META_FILE and retired)):
-            history.mkdir(parents=True, exist_ok=True)
-            _copy_receipt(target / name, history / name)
+        keep_settings = name == FAILED_META_FILE and retired and name in sources
+        if (target / name).is_file() and ((stage / name).exists() or keep_settings):
+            saved = stage / f"previous-{name}"
+            _copy_receipt(target / name, saved)
+            install(saved, history / name)
 
-    with contextlib.ExitStack() as undo:
-        def move(source: Path, dest: Path) -> None:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(source, dest)
-            undo.callback(os.replace, dest, source)
-
-        # Old pages leave first. Install the matching settings before exposing any new pages.
-        for load in retired:
-            move(target / load, history / load)
-        for name in RECOVERY_FILES:
-            old, new = target / name, stage / name
-            if old.is_file() and name not in sources:
-                move(old, history / name)
-            elif old.is_file() and new.exists():
-                os.replace(new, old)
-                undo.callback(os.replace, history / name, old)
-            elif new.exists():
-                move(new, old)
-        for load in staged:
-            move(stage / load, target / load)
-        yield copied, total
-        undo.pop_all()
+    # Old pages leave first. Install the matching settings before exposing any new pages.
+    for load in retired:
+        install(target / load, history / load)
+    for name in RECOVERY_FILES:
+        old, new = target / name, stage / name
+        if old.is_file() and name not in sources:
+            install(old, history / name)
+        elif new.exists():
+            install(new, old)
+    for load in staged:
+        install(stage / load, target / load)
+    return copied, total
 
 
 def _package_path(relative: Path) -> bool:
@@ -473,7 +464,16 @@ def _require_same_library(library: Path, target: Path, rows: list[dict]) -> None
             if listed == here:
                 return
             last = listed if last is None else last
-    if last is not None:
+    if last is None:
+        # A raw clone may share every acquisition ID and still hold a different edit or undo.
+        known = _scans(_told(rows))
+        history = catalogue_store.review_data(target, "SELECT 1 FROM activity WHERE kind != 'prices' LIMIT 1")
+        if (any(known.get(key) != row for key, row in _scans(here).items())
+                or history and not _goes_on_from(library, target)):
+            raise BackupError(f"{target} has no dated backup confirming these changes. Keep both copies "
+                              "and choose another folder.")
+        _verify_media(target, cards, _originals(target))
+    else:
         before, known = _scans(last), _scans(_told(rows))
         lost = {scan for scan, row in _scans(here).items() if before.pop(scan, None) != row and known.get(scan) != row}
         if _goes_on_from(library, target):   # all that the library may still lack are new scans: Activity has none
@@ -516,8 +516,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
 
     target.mkdir(parents=True, exist_ok=True)
     copied = total = 0
-    with catalogue_lock(library), catalogue_lock(target), tempfile.TemporaryDirectory(dir=target) as temp:
-        stage = Path(temp)
+    with catalogue_lock(library), catalogue_lock(target), backup_publication.staging(target) as stage:
         csv = library / CATALOGUE_FILE
         try:
             recover_import(library)
@@ -542,6 +541,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         packages = _backup_packages(library, target)
         copied += packages.copied
         total += sum(len(stamp[-1]) for stamp in packages.source.values())
+        changes = []
         sources = sorted(library.rglob("*"))
         for source in sources:
             relative = source.relative_to(library)
@@ -564,9 +564,10 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             try:
                 changed = not _same(source, copy)
                 if changed:
-                    copy.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, stage / "copy")
-                    if not _same(source, stage / "copy"):
+                    staged = stage / "copies" / relative
+                    staged.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, staged)
+                    if not _same(source, staged):
                         raise BackupError(f"Could not verify the backup of {relative}. Keep the original files.")
             except FileNotFoundError:
                 if source.exists():
@@ -574,7 +575,7 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
                 continue   # removed just now: the pages of a scan that is in the library since
             total += 1
             if changed:
-                os.replace(stage / "copy", copy)
+                changes.append((staged, copy))
                 copied += 1
 
         # The CSV is generated from the frozen database, even when a stale mirror exists.
@@ -603,8 +604,26 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
             raise BackupError("Cannot save backup history through a link")
         archive.mkdir(exist_ok=True)
         stamp = f"{datetime.datetime.now():%Y%m%d-%H%M%S-%f}-{uuid.uuid4().hex[:8]}"
-        _copy_receipt(snapshot, archive / f"cards-{stamp}.csv")
-        with _recovery_snapshot(library, target, stage, archive / f"recovery-{stamp}") as (added, count):
+        dated = stage / f"cards-{stamp}.csv"
+        _copy_receipt(snapshot, dated)
+        early, late = [], []
+
+        def schedule(source, dest):
+            early.append((source, dest))
+
+        added, count = _recovery_snapshot(library, target, stage, archive / f"recovery-{stamp}", schedule)
+        early.extend(changes)
+        copied += added
+        total += count
+        for item in (price, snapshot):
+            if item.exists():
+                total += 1
+                changed = not _same(item, target / item.name)
+                copied += int(changed)
+                if changed or item == snapshot:
+                    late.append((item, target / item.name))
+        late.append((dated, archive / dated.name))
+        with backup_publication.publish(target, db, early, late):
             # The destination still has its previous catalogue. Bind its new
             # immutable files to the source snapshot before installing the DB.
             _verify_media(target, expected[1], originals, pins=packages.current)
@@ -614,15 +633,6 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
                     recovery_reservations.check_outcomes(folder, packages.current)
             except scanner_evidence.CaptureError as error:
                 raise BackupError(str(error)) from error
-            copied += added
-            total += count
-            for item in (price, snapshot):
-                if item.exists():
-                    total += 1
-                    copied += int(not _same(item, target / item.name))
-                    os.replace(item, target / item.name)
-            # The catalogue counts as one logical file including its CSV mirror.
-            os.replace(db, target / db.name)
     return copied, total
 
 
