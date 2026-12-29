@@ -46,9 +46,12 @@ def test_feed_review_preserves_art_and_does_not_block_identification(tmp_path, m
     # A missing first row is common to both pairs. Only one has adjacent ink on both sides.
     monkeypatch.setattr(capture, "CROP_WORKERS", 1)
     monkeypatch.setattr(capture.PageAnalysis, "isolate", lambda *args, **kwargs: (next(faces), capture.NOTE_CUT_OFF))
-    page = tmp_path / "page.tif"
-    Image.new("RGB", (8, 8)).save(page)
-    rows = capture.import_cards(capture.pair_scans([page] * 4), tmp_path, "box", dpi=300)
+    pages = [tmp_path / f"page_{n}.tif" for n in range(1, 5)]
+    for n, page in enumerate(pages):
+        image = Image.new("RGB", (8, 8), "white")
+        image.paste((40 * n, 40, 75), (1, 1, 7, 7))
+        image.save(page)
+    rows = capture.import_cards(capture.pair_scans(pages), tmp_path, "box", dpi=300)
     assert [r.get("miscut") for r in rows] == ["review", None]
     assert all(capture.is_cut_off(r) and r["status"] == "ok" for r in rows)
     with Image.open(tmp_path / rows[0]["front_file"]) as image:
