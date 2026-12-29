@@ -374,7 +374,8 @@ struct CompareCardsSheet: View {
                         }
                         SectionCard(padding: 14, spacing: 9) {
                             comparison("Card", card.cardId, other.cardId)
-                            comparison("Your grade", card.ownGrade, other.ownGrade)
+                            comparison("Your grade", card.hasGradingConflict ? "Check history" : card.ownGrade,
+                                       other.hasGradingConflict ? "Check history" : other.ownGrade)
                             comparison("AI estimate", card.aiGradingPaused ? "Paused" : card.aiGrade,
                                        other.aiGradingPaused ? "Paused" : other.aiGrade)
                             comparison("Scan limit", card.aiGradingPaused ? "" : card.scanGrade,

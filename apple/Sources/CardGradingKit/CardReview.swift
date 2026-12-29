@@ -119,6 +119,7 @@ public extension Card {
 
     /// The overview and expanded explanation should always agree on the next useful step.
     func gradeAction(expanded: Bool) -> GradeAction? {
+        if hasGradingConflict { return nil }
         let action = gradeReview?.action
         if action == "verify" { return .verify }
         if isProtected { return nil }
@@ -134,6 +135,10 @@ public extension Card {
 
     /// Older snapshots can still show the original source. Never infer a probability or a price.
     var review: CardReviewSummary {
+        if let gradingIssue {
+            return CardReviewSummary(source: .none, grade: nil, interval: nil,
+                                     recommendation: "Check PSA history", reason: gradingIssue)
+        }
         if isProtected {
             let owner = Int(ownGrade)
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
@@ -255,7 +260,7 @@ public extension Card {
 
     /// Keep an explicitly chosen personal scenario separate from a submitted grade and its totals.
     var personalGradeScenario: CardReviewSummary.Comparison? {
-        guard !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
+        guard !hasGradingConflict, !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
               !CardLogic.isRescan(self), gradeReview?.action != "verify", !frontFile.isEmpty,
               !backFile.isEmpty, !incompleteScanPair,
               let owner = Int(ownGrade), (1...10).contains(owner), owner <= (priceCeiling ?? 10),
@@ -307,7 +312,7 @@ public extension Card {
 
     /// Only the expanded evidence review may use this value. Keep all predictions and gains paused.
     var visibleEvidenceLimit: Int? {
-        guard let review = gradeReview, review.aiPaused == true, review.prediction == nil,
+        guard !hasGradingConflict, let review = gradeReview, review.aiPaused == true, review.prediction == nil,
               let bound = review.evidenceLimit, bound == Int(scanGrade),
               !automaticGradingPaused, edgeReview.isEmpty, cornerTipReview.isEmpty,
               !disputedEvidence,
@@ -333,6 +338,7 @@ public extension Card {
     }
 
     var gradeReviewAdvice: String {
+        if let gradingIssue { return gradingIssue }
         if let advice = gradeReview?.advice, !advice.isEmpty { return currentEvidenceNote(advice) }
         return "Review both images and check the saved measurements."
     }

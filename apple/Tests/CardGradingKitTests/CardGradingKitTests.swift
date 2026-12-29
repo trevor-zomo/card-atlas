@@ -2560,3 +2560,208 @@ extension CardGradingKitTests {
         #expect(seen.last(path: "/api/grading")?.json["action"] as? String == "void")
     }
 }
+
+extension CardGradingKitTests {
+    private func returnCard(_ changes: [String: Any] = [:], omit: [String] = []) throws -> Card {
+        var row: [String: Any] = [
+            "card_id": "A", "specimen_id": "copy", "capture_id": "cap", "image_revision": "3",
+            "front_file": "f.jpg", "back_file": "b.jpg", "player": "Pat Hayes", "card_number": "12",
+            "year": "1977", "brand": "Test", "grading_status": "conflict", "grading_conflict": "Check this copy.",
+            "ai_grade": "10", "scan_grade": "10", "ai_expected": "9.9", "ai_prob_map": ["10": 1],
+            "price_ungraded": "5", "price_psa10": "100", "price_product": "entered by hand",
+            "judged_grade": "10", "judged_price": "100", "grading_gain": "75", "long_gain": "95",
+            "worth_grading": true, "long_shot": true, "value": "11", "own_grade": "10", "triage": "submit",
+            "price_unconfirmed": false, "submission_eligible": true,
+            "set_aside": "possible miscut, check both faces; worth grading: about $75 after the fee as a PSA 10",
+            "location": ["box": "Blue", "row": "2", "divider": "", "binder": "", "page": "", "slot": "",
+                         "title": "PSA 7 · Blue · 2", "container": "Blue", "custom": true] as [String: Any],
+            "ladder": [["grade": "10", "price": "100", "net": "80", "mark": "judged"]],
+            "grade_review": ["front_corners": 4, "back_corners": 4, "edge_status": "clear"] as [String: Any],
+            "review_summary": ["recommendation": "PSA 7", "reason": "Certificate 0000047.", "source": "owner",
+                               "grade": 10, "comparison": ["grade": 10, "fee": 2000, "price": 10000, "raw": 500,
+                                                            "gain": 7500, "above_limit": false] as [String: Any]] as [String: Any],
+        ]
+        row.merge(changes) { _, value in value }
+        for key in omit { row[key] = nil }
+        return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    private func returnedHistory(_ changes: [String: Any] = [:], record: [String: String]? = nil) throws -> GradingHistory {
+        let original = ["id": "order", "status": "returned", "card_id": "A", "ai_grade": "9", "ai_model": "old",
+                        "submitted": "2026-12-11", "player": "JAY FIELDS", "year": "1975", "brand": "Test",
+                        "card_number": "007", "grade": "7", "certificate": "0000047", "reference": "order 1"]
+        var body: [String: Any] = [
+            "card_id": "A", "capture_id": "cap", "specimen_id": "copy", "original_card_id": "A",
+            "today": "2026-12-29", "version": "v2", "blocked": "Check the originals.", "records": [record ?? original],
+            "captures": [["card_id": "A", "capture_id": "cap"]],
+        ]
+        body.merge(changes) { _, value in value }
+        return try JSONDecoder().decode(GradingHistory.self, from: JSONSerialization.data(withJSONObject: body))
+    }
+
+    @Test("A disputed return never projects a grade or a payout and preserves the submitted history separately")
+    func returnConflictProjection() throws {
+        let variants: [[String: Any]] = [
+            [:], ["grading_status": "returned"], ["grading_conflict": ""],
+            ["grading_status": "submitted"], ["grading_status": ""],
+            ["grading_status": "odd", "grading_conflict": ""], ["grading_status": true, "grading_conflict": ""],
+            ["grading_status": "returned", "grading_conflict": false],
+            ["grading_status": "returned", "grading_conflict": NSNull()],
+        ]
+        let legacy = try returnCard(["grading_status": "returned"], omit: ["grading_conflict"])
+        let partial = try returnCard(["grading_status": "returned", "grading_conflict": ""], omit: ["capture_id"])
+        let hidden = try returnCard(omit: ["grading_status", "grading_conflict", "capture_id", "specimen_id"])
+        for card in try variants.map({ try returnCard($0) }) + [legacy, partial, hidden] {
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(card))
+            for c in [card, reopened] {
+                #expect(c.hasGradingConflict && c.gradingIssue?.isEmpty == false && c.aiGradingPaused)
+                #expect(c.review.recommendation == "Check PSA history" && c.review.grade == nil && c.review.source == .none)
+                #expect(c.review.reason == c.gradingIssue && c.review.comparison == nil && c.review.interval == nil)
+                let state = c.gradingStatus == "submitted" ? "At PSA · Check PSA history" : "Check PSA history"
+                #expect(c.reviewSummary == nil && c.location?.title == state + " · Blue · 2")
+                #expect(c.setAside == "possible miscut, check both faces")
+                #expect(c.ownGrade == "10" && c.value == "11" && c.location?.box == "Blue")
+                #expect(c.priceUngraded == "5" && c.pricePsa10 == "100")
+                #expect(c.ladder.first?.price == "100" && c.ladder.first?.net == "" && c.ladder.first?.mark == "")
+                #expect(!c.canRequestAIGrade && !c.canBatchAIGrade && !c.hasAIGrade && c.gradeAction(expanded: true) == nil)
+                #expect(CardLogic.primaryGrade(of: c) == nil && c.visibleEvidenceLimit == nil && c.aiProbabilities.isEmpty)
+                #expect(!c.hasSubmissionQuote && c.gradingGainAmount == nil && c.longGainAmount == nil && c.aiEV == nil)
+                #expect(c.personalGradeScenario == nil && !c.worthGrading && !c.longShot && c.unreliableSubmission)
+            }
+        }
+        #expect(legacy.gradingStatus == "returned")
+        let verified = try returnCard(["grading_status": "returned", "grading_conflict": ""])
+        let copy = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(verified))
+        #expect(!copy.hasGradingConflict && copy.gradingConflict == "" && copy.gradingStatus == "returned")
+        let box: [String: Any] = ["box": "PSA 10", "row": "2", "binder": "", "divider": "", "page": "",
+                                  "slot": "", "title": "PSA 10 · 2", "container": "PSA 10", "custom": true]
+        let normal = try returnCard(["grading_status": "", "grading_conflict": "", "location": box],
+                                    omit: ["review_summary"])
+        #expect(!normal.hasGradingConflict && normal.location?.title == "PSA 10 · 2")
+        let ordinary = Card(cardId: "B", frontFile: "b.jpg", aiGrade: "6")
+        let ranked = CardLogic.filterAndSort(cards: [legacy, ordinary], search: "", batch: "",
+                                             filter: .all, sort: .grade, activeSet: nil)
+        #expect(ranked.first?.cardId == "B")
+        #expect(copy.location?.title == "PSA 7 · Blue · 2" && copy.reviewSummary?.reason == "Certificate 0000047.")
+    }
+
+    @Test("A saved return stays historical even with a matching title, a missing label, or a separate linked record")
+    func returnConflictHistory() throws {
+        let same = try returnCard(["player": "JAY FIELDS", "year": "1975", "card_number": "007"])
+        let switched = try returnCard()
+        let history = try returnedHistory()
+        for card in [same, switched] {
+            let access = try #require(history.access(for: card))
+            #expect(access.warning == history.blocked && !access.canSubmit && !access.canReturn && access.canVoid)
+        }
+        let record = try #require(history.latest)
+        #expect(record.submittedIdentity == "Jay Fields · 1975 · Test · #007 · A")
+        #expect(record.historicalTitle == "Historical PSA return" && record.certificate == "0000047")
+        let missing = try returnedHistory(record: ["id": "order", "status": "returned"])
+        #expect(missing.latest?.submittedIdentity == "Original identity unavailable · Original card ID unavailable")
+        #expect(missing.latest?.historicalTitle == "Historical PSA return" && missing.access(for: same)?.canVoid == false)
+        let linked = try returnedHistory(["specimen_id": "separate", "captures": []])
+        #expect(linked.access(for: same)?.canVoid == true && linked.access(for: same)?.canReturn == false)
+        let duplicate = ["id": "order", "status": "returned", "card_id": "A"]
+        let repeated = try returnedHistory(["records": [duplicate, duplicate]])
+        #expect(repeated.access(for: same)?.canVoid == false && !repeated.permits(.void(confirmed: true)))
+        let other = try returnedHistory(record: ["id": "order", "status": "returned", "card_id": "B"])
+        #expect(other.access(for: same)?.canVoid == false && !other.permits(.void(confirmed: true)))
+        let verified = try returnCard(["grading_status": "returned", "grading_conflict": ""])
+        let current = try returnedHistory(["blocked": ""])
+        #expect(current.access(for: verified)?.canSubmit == true)
+        let unknown = try returnedHistory(["blocked": ""], record: ["id": "bad", "status": "returned", "card_id": "B"])
+        #expect(unknown.access(for: verified)?.canSubmit == false)
+        #expect(!unknown.permits(.submit(day: "2026-12-29", reference: "wrong copy")))
+        let justVoided = try returnedHistory(["blocked": ""], record: ["id": "bad", "status": "voided", "card_id": "A"])
+        #expect(justVoided.latest == nil && justVoided.access(for: verified)?.canVoid == false)
+        #expect(justVoided.access(for: verified)?.canSubmit == false)
+        for fields: [String: Any] in [["card_id": "B"], ["capture_id": "other"], ["specimen_id": "other"],
+                                     ["captures": [] as [String], "blocked": ""],
+                                     ["captures": [["card_id": "B", "capture_id": "cap"]]]] {
+            let mismatch = try returnedHistory(fields)
+            #expect(mismatch.access(for: same) == nil)
+        }
+    }
+
+    @Test("Switching copies, libraries, identities or face revisions invalidates an open historical confirmation")
+    func returnConflictScope() throws {
+        let card = try returnCard()
+        func key(_ value: Card, source: String = "local", version: Int = 3, online: Bool = true) -> [String] {
+            value.gradingHistoryKey(source: source, imageVersion: version, online: online)
+        }
+        #expect(key(card) != key(card, source: "other") && key(card) != key(card, version: 4) && key(card) != key(card, online: false))
+        for field in ["card_id", "capture_id", "specimen_id", "front_file", "back_file", "front_original", "back_original",
+                      "year", "brand", "card_number", "player", "card_code", "image_revision", "edit_version",
+                      "grading_status", "grading_conflict"] {
+            let changed = try returnCard([field: "replacement"])
+            #expect(key(changed) != key(card))
+        }
+    }
+
+    @Test("A disputed copy is never prepared for rollers, queued by a stale plan or given a gain")
+    @MainActor func returnConflictRoutes() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        let card = try returnCard(["grading_status": "", "grading_conflict": "Check the submitted copy.",
+                                   "triage": "", "value": "", "price_ungraded": "", "own_grade": ""])
+        #expect(store.requiresNonFeederCapture(card))
+        let queued = try returnCard()
+        store.state.cards = [queued]
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        let stale = try JSONDecoder().decode(GradeDecision.self, from: Data(#"""
+        {"card_id":"A","edit_version":"v1","group":"ready","reason":"Ready","queued":false,"in_focus":true,
+         "inspection":{"checks":{},"note":"","stale":false},"cost":2000,"gain":7500,"ladder":[]}
+        """#.utf8))
+        #expect(stale.matches("hold", card: card) && !stale.matches("ready", card: card) && !stale.matches("focus", card: card))
+        let attempts: [GradingCenterAction] = [.add("A"), .recheck("A"), .propose, .queue(["B","A"])]
+        for action in attempts { #expect(action.blockedByGradingConflict(in: [card], proposed: ["A"])) }
+        #expect(!GradingCenterAction.remove("A").blockedByGradingConflict(in: [card], proposed: ["A"]))
+        #expect(!GradingCenterAction.add("B").blockedByGradingConflict(in: [card], proposed: ["A"]))
+    }
+
+    @Test("A blocked submission only permits voiding its own original record after deliberate confirmation")
+    func returnConflictCorrections() async throws {
+        let history = try returnedHistory()
+        let pendingRecord = ["id": "pending", "card_id": "A", "status": "submitted"]
+        let pending = try returnedHistory(record: pendingRecord)
+        let unblocked = try returnedHistory(["blocked": ""], record: pendingRecord)
+        let card = try returnCard(["grading_status": "submitted", "grading_conflict": ""], omit: ["review_summary", "location"])
+        #expect(card.gradingStatus == "submitted" && !card.hasGradingConflict)
+        #expect(pending.latest?.historicalTitle == "At PSA · Original submission" && pending.latest?.grade == nil)
+        #expect(unblocked.access(for: card)?.canReturn == true && pending.access(for: card)?.canReturn == false)
+        let send = GradingAction.returned(day: "2026-12-29", certificate: "0000048", grade: "6",
+                                           evidence: "PSA holder", confirmed: true)
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config))
+        MockURLProtocol.handler = { request in
+            seen.record(path: request.url!.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = #"""
+            {"card_id":"A","capture_id":"cap","specimen_id":"copy","original_card_id":"A",
+             "today":"2026-12-29","blocked":"","version":"v3","captures":[{"card_id":"A","capture_id":"cap"}],
+             "records":[{"id":"order","card_id":"A","status":"voided","grade":"7","certificate":"0000047"}]}
+            """#
+            return (HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let blocked: [(GradingHistory, GradingAction)] = [
+            (history, .void(confirmed: false)), (history, .submit(day: "2026-12-29", reference: "")),
+            (history, send), (pending, send), (try returnedHistory(["version": ""]), .void(confirmed: true)),
+        ]
+        for (record, action) in blocked {
+            await #expect(throws: APIError.self) { _ = try await api.recordGrading(record, action: action) }
+        }
+        #expect(seen.last(path: "/api/grading") == nil)
+        let updated = try await api.recordGrading(history, action: .void(confirmed: true))
+        let payload = try #require(seen.last(path: "/api/grading")?.json)
+        #expect(payload["action"] as? String == "void" && payload["confirmed"] as? Bool == true)
+        #expect(payload["version"] as? String == "v2" && payload["submission_id"] as? String == "order")
+        #expect(payload["card_id"] as? String == "A" && payload["certificate"] == nil)
+        #expect(updated.latest == nil && updated.records.first?.historicalTitle == "Voided submission")
+        await #expect(throws: APIError.self) { _ = try await api.gradingHistory("wrong") }
+    }
+}

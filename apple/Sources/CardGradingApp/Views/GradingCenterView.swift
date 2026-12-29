@@ -136,7 +136,14 @@ struct GradingCenterView: View {
 
     @ViewBuilder private func content(_ data: GradingCenter, proxy: ScrollViewProxy) -> some View {
         if let focus {
-            if let item = data.decision(focus), let card = store.card(withId: focus),
+            if let card = store.card(withId: focus), let issue = card.gradingIssue {
+                NoticeBanner(text: issue, tone: .warn)
+                Button("Check PSA history") { present(.history(cardID: focus)) }.buttonStyle(.primary)
+                if data.plan.ids.contains(focus) {
+                    Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
+                        .disabled(dirty || !store.connectionStatus.isOnline)
+                }
+            } else if let item = data.decision(focus), let card = store.card(withId: focus),
                card.editVersion == item.editVersion {
                 GradingDecisionView(data: data, item: item, card: card, inputs: $inputs, dirty: dirty,
                                     open: select, present: present, request: request,
@@ -213,6 +220,10 @@ struct GradingCenterView: View {
 
     private func update(_ action: GradingCenterAction) async {
         guard !saving else { return }
+        if action.blockedByGradingConflict(in: store.state.cards, proposed: data?.plan.proposed ?? []) {
+            error = "Check the original PSA submission before changing this grading plan."
+            return
+        }
         guard let client = store.client else { error = "Reconnect to review grading decisions."; return }
         saving = true
         error = nil

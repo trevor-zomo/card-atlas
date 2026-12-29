@@ -26,6 +26,19 @@ struct SubmissionQueueView: View {
                     submissionSummaryStrip
                     submissionCardsList
                     let submitted = store.keptCards.filter { $0.gradingStatus == "submitted" }
+                    let disputed = store.keptCards.filter { $0.hasGradingConflict && $0.gradingStatus != "submitted" }
+                    if !disputed.isEmpty {
+                        SectionCard {
+                            Text("Check PSA history").font(.headline)
+                            ForEach(disputed) { card in
+                                Button {
+                                    historyPage = .history(cardID: card.cardId)
+                                } label: {
+                                    Text(card.rescanTitle + " · " + card.cardId)
+                                }.buttonStyle(.tonal)
+                            }
+                        }
+                    }
                     if !submitted.isEmpty {
                         SectionCard {
                             Text("At PSA").font(.headline)
@@ -36,6 +49,9 @@ struct SubmissionQueueView: View {
                                     VStack(alignment: .leading) {
                                         Text(CardLogic.displayTitle(card)).font(.item.weight(.semibold))
                                         Text(CardLogic.displaySubtitle(card) + " · " + card.cardId).font(.note)
+                                        if card.hasGradingConflict {
+                                            Text("Check PSA history").font(.note).foregroundStyle(AppColors.warn)
+                                        }
                                     }
                                     Spacer()
                                     Image(systemName: "chevron.right")
@@ -284,7 +300,7 @@ struct SubmissionQueueView: View {
                             .lineLimit(1)
 
                         HStack(spacing: 6) {
-                            if !card.ownGrade.isEmpty {
+                            if !card.hasGradingConflict && !card.ownGrade.isEmpty {
                                 PillBadge(text: "My grade \(card.ownGrade)", tone: .gold, compact: true)
                             } else if let grade = card.aiGradeNumber {
                                 PillBadge(text: "AI \(grade)", tone: issue != nil || card.gradeReview?.level == "low" ? .warn :

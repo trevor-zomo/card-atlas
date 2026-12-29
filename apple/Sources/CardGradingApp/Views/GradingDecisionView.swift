@@ -36,7 +36,7 @@ struct GradingList: View {
         let cards = Dictionary(uniqueKeysWithValues: store.keptCards.map { ($0.id, $0) })
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = data.items.filter { item in
-            guard item.matches(filter) else { return false }
+            guard item.matches(filter, card: cards[item.id]) else { return false }
             guard !search.isEmpty, let card = cards[item.id] else { return true }
             return [card.player, "#" + card.cardNumber, card.year, card.brand, card.physicalLocation]
                 .joined(separator: " ").localizedCaseInsensitiveContains(search)
@@ -49,7 +49,7 @@ struct GradingList: View {
             FlowLayout(spacing: 8) {
                 Picker("Decision", selection: $filter) {
                     ForEach(GradeDecision.groups, id: \.self) { key in
-                        let count = data.items.lazy.filter { $0.matches(key) }.count
+                        let count = data.items.lazy.filter { $0.matches(key, card: cards[$0.id]) }.count
                         Text("\(GradeDecision.title(key)) (\(count.formatted()))").tag(key)
                     }
                 }.pickerStyle(.menu).labelsHidden().accessibilityLabel("Decision")
@@ -76,6 +76,7 @@ struct GradingRow: View {
     let open: (String) -> Void
 
     private var reason: String {
+        if let issue = card?.gradingIssue { return issue }
         guard let card, card.editVersion == item.editVersion, item.group == "inspect",
               card.review.comparison?.aboveLimit == true, let detail = card.gradeReview?.limiter,
               !detail.isEmpty else { return item.reason }
@@ -95,9 +96,10 @@ struct GradingRow: View {
                         Text([card.year, CardLogic.nice(card.brand), card.boxLocation].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.note).foregroundStyle(AppColors.muted)
                     }
-                    Text(GradeDecision.title(item.group) + (item.queued ? " · Queued" : ""))
+                    let group = card?.hasGradingConflict == true ? "hold" : item.group
+                    Text(GradeDecision.title(group) + (item.queued ? " · Queued" : ""))
                         .font(.note.bold()).foregroundStyle(AppColors.accent)
-                    if item.group != "ready" {
+                    if group != "ready" {
                         Text(FeederReview.displayAdvice(card?.currentEvidenceNote(reason) ?? reason)).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
                     }
                     if let card, card.editVersion == item.editVersion,

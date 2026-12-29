@@ -251,6 +251,7 @@ public enum CardLogic {
 
     /// The card's single headline PSA grade (1 to 10): owner override first, then AI grade, then scan fallback.
     public static func primaryGrade(of card: Card) -> Int? {
+        guard !card.hasGradingConflict else { return nil }
         if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
             return own
         }
@@ -498,6 +499,7 @@ public enum CardLogic {
             result.sort { ($0.year.isEmpty ? "9999" : $0.year) < ($1.year.isEmpty ? "9999" : $1.year) }
         case .grade:
             func rank(_ c: Card) -> (Int, Int, Double) {
+                if c.hasGradingConflict { return (-1, 0, -1) }
                 if let own = Int(c.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
                     return (own, 3, Double(own))
                 }
@@ -931,6 +933,7 @@ public extension Card {
 
     /// An older aggregate can include a ceiling price, another player's estimate or a paused scan.
     internal var unreliableSubmission: Bool {
+        if hasGradingConflict { return true }
         if hasUnconfirmedPrice && priceUnconfirmed != true { return true }
         if submissionEligible != nil && priceUnconfirmed != nil {
             return (submissionEligible == true && !hasSubmissionQuote) ||

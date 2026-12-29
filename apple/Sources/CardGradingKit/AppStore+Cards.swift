@@ -4,6 +4,7 @@ extension Card {
     /// A cached payout can match the exact grade even when the model no longer
     /// supports it. Preserve owner and legacy grade-only comparisons.
     public var submissionEstimateIssue: String? {
+        if hasGradingConflict { return "Check PSA history" }
         let hasModel = aiEV != nil || !aiProbMap.isEmpty || !aiExpected.isEmpty ||
             !aiModel.isEmpty || reviewSummary?.interval != nil
         guard hasModel, ownGrade.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,

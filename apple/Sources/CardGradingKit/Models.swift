@@ -541,7 +541,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var automaticGradingPaused: Bool { isProtected || hasCutFlag }
     /// A review can pause predictions without changing the rules for handling the physical card.
     public var aiGradingPaused: Bool {
-        automaticGradingPaused || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
+        automaticGradingPaused || hasGradingConflict || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
             !edgeReview.isEmpty || !cornerTipReview.isEmpty || backingHeld
     }
     public var canRequestAIGrade: Bool { !aiGradingPaused && !frontFile.isEmpty }
@@ -552,6 +552,20 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var specimenID: String?
     public var captureID: String?
     public var gradingStatus: String?
+    /// Empty means the server checked the return. Older snapshots omit this field.
+    public var gradingConflict: String?
+
+    public var hasGradingConflict: Bool {
+        gradingStatus == "conflict" || gradingConflict?.isEmpty == false
+    }
+
+    public var gradingIssue: String? {
+        guard hasGradingConflict else { return nil }
+        let description = gradingConflict?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return description.isEmpty ? Self.checkSubmission : description
+    }
+
+    private static let checkSubmission = "Check the original submission in PSA history. The return is unverified for these scans."
     public var feederHold: String?
 
     // Computed server fields
@@ -607,6 +621,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case backOriginal = "back_original"
         case aiGrade = "ai_grade"
         case specimenID = "specimen_id", captureID = "capture_id", gradingStatus = "grading_status"
+        case gradingConflict = "grading_conflict"
         case feederHold = "feeder_hold"
         case gradeReview = "grade_review"
         case reviewSummary = "review_summary"
@@ -1031,7 +1046,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         triage = c.decodeFlexibleString(.triage)
         specimenID = try? c.decode(String.self, forKey: .specimenID)
         captureID = try? c.decode(String.self, forKey: .captureID)
-        gradingStatus = try? c.decode(String.self, forKey: .gradingStatus)
+        gradingStatus = c.contains(.gradingStatus) ? ((try? c.decode(String.self, forKey: .gradingStatus)) ?? "conflict") : nil
+        gradingConflict = c.contains(.gradingConflict) ? ((try? c.decode(String.self, forKey: .gradingConflict)) ?? Self.checkSubmission) : nil
         feederHold = try c.decodeIfPresent(String.self, forKey: .feederHold)
         judgedGrade = c.decodeFlexibleString(.judgedGrade)
         judgedPrice = c.decodeFlexibleString(.judgedPrice)
@@ -1074,6 +1090,59 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
                 submissionEligible = false
             }
         }
+        excludeUnverifiedReturn()
         excludeUnverifiedProjections()
+    }
+
+    /// A legacy server could project the original PSA grade onto a different card after repair.
+    /// The server checks images and identity. A matching title alone cannot clear a conflict.
+    private mutating func excludeUnverifiedReturn() {
+        let returned = gradingStatus == "returned"
+        let submittedCopy = specimenID?.isEmpty == false && captureID?.isEmpty == false
+        let title = location?.title ?? ""
+        let namedStorage = title.hasPrefix("PSA ") && [location?.box, location?.binder].compactMap { $0 }.contains {
+            !$0.isEmpty && (title == $0 || title.hasPrefix($0 + " · "))
+        }
+        let hasLabel = (title.hasPrefix("PSA ") && !namedStorage && title.prefixMatch(of: #/PSA (?:10|[1-9](?:[.]5)?)(?: · |$)/#) != nil) ||
+            reviewSummary?.recommendation.hasPrefix("PSA ") == true || reviewSummary?.reason.hasPrefix("Certificate ") == true
+        if !(["", "returned", "submitted", "conflict"].contains(gradingStatus ?? "")) ||
+            (hasLabel && (!returned || !submittedCopy)) ||
+            (returned && (hasLabel || specimenID != nil || captureID != nil) &&
+                (!submittedCopy || gradingConflict == nil)) {
+            if gradingConflict?.isEmpty != false { gradingConflict = Self.checkSubmission }
+        }
+        guard let issue = gradingIssue else { return }
+        // Keep storage fields editable. A server-generated title can include an unrelated grade.
+        if let place = location {
+            let details = [place.box, place.row, place.divider, place.binder, place.page, place.slot]
+            let state = gradingStatus == "submitted" ? "At PSA · Check PSA history" : "Check PSA history"
+            let title = ([state] + details.filter { !$0.isEmpty }).joined(separator: " · ")
+            location = .init(box: place.box, row: place.row, divider: place.divider, binder: place.binder,
+                             page: place.page, slot: place.slot, title: title, container: place.container, custom: place.custom)
+        }
+        submissionEligible = false
+        reviewSummary = nil
+        gradingNote = issue
+        judgedPrice = ""
+        judgedGrade = ""
+        gradingGain = ""
+        longGain = ""
+        longGrade = ""
+        longPrice = ""
+        longShot = false
+        worthGrading = false
+        closerLook = ""
+        aiEV = nil
+        if !setAside.isEmpty {
+            let reasons = setAside.components(separatedBy: "; ").filter {
+                !$0.localizedCaseInsensitiveContains("worth grading") &&
+                    !$0.hasPrefix("Check the physical card. The quote of ")
+            }
+            setAside = reasons.isEmpty ? "Set aside and check the original PSA submission." : reasons.joined(separator: "; ")
+        }
+        for index in ladder.indices {
+            ladder[index].mark = ""
+            ladder[index].net = ""
+        }
     }
 }

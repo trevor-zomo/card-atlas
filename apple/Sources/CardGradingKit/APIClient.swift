@@ -1629,10 +1629,15 @@ extension APIClient: UploadTransport {
 
 extension APIClient {
     public func gradingHistory(_ cardID: String) async throws -> GradingHistory {
-        try await sendJSON(path: "/api/grading", query: [.init(name: "card_id", value: cardID)])
+        let response: GradingHistory = try await sendJSON(path: "/api/grading", query: [.init(name: "card_id", value: cardID)])
+        guard response.cardID == cardID else { throw APIError.decodeError("PSA history belongs to a different card.") }
+        return response
     }
 
     public func recordGrading(_ history: GradingHistory, action: GradingAction) async throws -> GradingHistory {
+        guard history.permits(action) else {
+            throw APIError.httpError(409, "Check the original submission and reload PSA history before saving.")
+        }
         var body: [String: Any] = ["card_id": history.cardID, "version": history.version]
         switch action {
         case .submit(let day, let reference):
@@ -1666,9 +1671,49 @@ public struct GradingHistory: Decodable, Sendable {
     public struct Record: Decodable, Identifiable, Sendable {
         public let id, cardID, status, submitted, reference, aiGrade, aiModel: String
         public let grade, certificate, evidence, verifiedDate, difference: String?
+        public let player, year, brand, cardNumber: String?
         enum CodingKeys: String, CodingKey {
             case id, status, submitted, reference, grade, certificate, evidence, difference
+            case player, year, brand, cardNumber = "card_number"
             case cardID = "card_id", aiGrade = "ai_grade", aiModel = "ai_model", verifiedDate = "verified_date"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            status = try c.decode(String.self, forKey: .status)
+            cardID = (try? c.decode(String.self, forKey: .cardID)) ?? ""
+            submitted = (try? c.decode(String.self, forKey: .submitted)) ?? ""
+            reference = (try? c.decode(String.self, forKey: .reference)) ?? ""
+            aiGrade = (try? c.decode(String.self, forKey: .aiGrade)) ?? ""
+            aiModel = (try? c.decode(String.self, forKey: .aiModel)) ?? ""
+            player = try? c.decode(String.self, forKey: .player)
+            year = try? c.decode(String.self, forKey: .year)
+            brand = try? c.decode(String.self, forKey: .brand)
+            cardNumber = try? c.decode(String.self, forKey: .cardNumber)
+            grade = try? c.decode(String.self, forKey: .grade)
+            certificate = try? c.decode(String.self, forKey: .certificate)
+            evidence = try? c.decode(String.self, forKey: .evidence)
+            verifiedDate = try? c.decode(String.self, forKey: .verifiedDate)
+            difference = try? c.decode(String.self, forKey: .difference)
+        }
+
+        /// A historical result belongs to the submitted snapshot, even on a later scan of the same player.
+        public var submittedIdentity: String {
+            let number = cardNumber.flatMap { $0.isEmpty ? nil : ($0.hasPrefix("#") ? $0 : "#" + $0) }
+            let parts = [player.map(CardLogic.nice), year, brand.map(CardLogic.nice), number].compactMap { $0 }
+                .filter { !$0.isEmpty }
+            let identity = parts.isEmpty ? "Original identity unavailable" : parts.joined(separator: " · ")
+            return identity + " · " + (cardID.isEmpty ? "Original card ID unavailable" : cardID)
+        }
+
+        public var historicalTitle: String {
+            switch status {
+            case "submitted": "At PSA · Original submission"
+            case "returned": "Historical PSA return"
+            case "voided": "Voided submission"
+            default: "Submission history"
+            }
         }
     }
 
@@ -1677,9 +1722,78 @@ public struct GradingHistory: Decodable, Sendable {
     public let captures: [Capture]
     public var latest: Record? { records.first { $0.status != "voided" } }
 
+    public struct Access: Equatable, Sendable {
+        public let warning: String
+        public let canSubmit, canReturn, canVoid: Bool
+    }
+
+    private var ownsLatest: Bool {
+        guard let latest, !latest.id.isEmpty, !cardID.isEmpty, latest.cardID == cardID,
+              ["submitted", "returned"].contains(latest.status) else { return false }
+        return records.filter { $0.id == latest.id }.count == 1
+    }
+
+    private var matchingCapture: Bool {
+        let members = captures.filter { $0.cardID == cardID || $0.captureID == captureID }
+        return members.count == 1 && members[0].cardID == cardID && members[0].captureID == captureID
+    }
+
+    private var separateHistory: Bool {
+        captures.isEmpty && !blocked.isEmpty && !records.isEmpty && records.allSatisfy { $0.cardID == cardID }
+    }
+
+    /// A linked scan with separate history may have a different specimen and no group members.
+    /// Keep that history readable only for the requested capture and its own blocked records.
+    public func access(for card: Card) -> Access? {
+        guard !cardID.isEmpty, cardID == card.cardId, !captureID.isEmpty, captureID == card.captureID,
+              !specimenID.isEmpty else { return nil }
+        let regular = matchingCapture && specimenID == card.specimenID
+        guard regular || separateHistory else { return nil }
+        let warning: String
+        if !blocked.isEmpty {
+            warning = blocked
+        } else if let issue = card.gradingIssue {
+            warning = issue
+        } else if version.isEmpty || (latest != nil && !ownsLatest) ||
+                    (latest?.status ?? "") != (card.gradingStatus ?? "") {
+            warning = "The PSA record changed. Reload the collection before editing it."
+        } else {
+            warning = ""
+        }
+        let active = latest?.status
+        return .init(warning: warning,
+                     canSubmit: regular && warning.isEmpty && (active == nil || active == "returned"),
+                     canReturn: regular && warning.isEmpty && ownsLatest && active == "submitted",
+                     canVoid: ownsLatest && !version.isEmpty && (warning.isEmpty || !blocked.isEmpty || card.hasGradingConflict))
+    }
+
+    /// Enforce confirmation and the original owning record even if a stale control is tapped.
+    func permits(_ action: GradingAction) -> Bool {
+        guard !version.isEmpty, !cardID.isEmpty, !captureID.isEmpty, !specimenID.isEmpty,
+              matchingCapture || separateHistory else { return false }
+        switch action {
+        case .submit:
+            return blocked.isEmpty && (latest == nil || (ownsLatest && latest?.status == "returned"))
+        case .returned(_, _, _, _, let confirmed):
+            return confirmed && blocked.isEmpty && ownsLatest && latest?.status == "submitted"
+        case .void(let confirmed):
+            return confirmed && ownsLatest
+        }
+    }
+
     enum CodingKeys: String, CodingKey {
         case records, captures, version, today, blocked
         case cardID = "card_id", specimenID = "specimen_id", captureID = "capture_id", originalCardID = "original_card_id"
+    }
+}
+
+extension Card {
+    /// SwiftUI uses the same key to discard an open editor and to reject late replies.
+    public func gradingHistoryKey(source: String, imageVersion: Int, online: Bool) -> [String] {
+        [source, cardId, String(imageVersion), String(online), specimenID ?? "", captureID ?? "",
+         activityID ?? "", editVersion ?? "", imageRevision ?? "", scannedAt, frontFile, backFile,
+         frontOriginal, backOriginal, year, brand, player, cardNumber, cardCode, dpi,
+         gradingStatus ?? "", gradingConflict ?? "", location?.title ?? "", protection, duplicate, sameAs]
     }
 }
 

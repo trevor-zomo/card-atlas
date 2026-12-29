@@ -117,7 +117,10 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
         }
     }
     public var canAdd: Bool { !queued && group != "hold" && group != "recorded" }
-    public func matches(_ key: String) -> Bool { key == "all" || (key == "focus" ? inFocus : key == group) }
+    public func matches(_ key: String, card: Card? = nil) -> Bool {
+        if card?.hasGradingConflict == true { return key == "all" || key == "hold" }
+        return key == "all" || (key == "focus" ? inFocus : key == group)
+    }
 }
 
 /// Amounts use integer cents. Missing quotes stay nil even if a lower grade is priced.
@@ -173,4 +176,16 @@ public enum GradingCenterAction: Sendable {
     case open, inspect(String, checks: [String: String], note: String)
     case costs(budget: Int, shipping: Int, insurance: Int)
     case add(String), remove(String), recheck(String), propose, queue([String])
+
+    /// Recheck the current cards after a draft or confirmation has been shown.
+    public func blockedByGradingConflict(in cards: [Card], proposed: [String]) -> Bool {
+        let ids: Set<String>
+        switch self {
+        case .add(let id), .recheck(let id), .inspect(let id, _, _): ids = [id]
+        case .propose: ids = Set(proposed)
+        case .queue(let selected): ids = Set(selected)
+        case .open, .costs, .remove: return false
+        }
+        return cards.contains { ids.contains($0.cardId) && $0.hasGradingConflict }
+    }
 }

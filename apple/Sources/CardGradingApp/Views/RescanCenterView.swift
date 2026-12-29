@@ -411,6 +411,7 @@ extension Card {
     }
 
     var scanSummary: String {
+        if hasGradingConflict { return "Check PSA history" }
         var facts = [String]()
         if !ownGrade.isEmpty { facts.append("Your grade \(ownGrade)") }
         if aiGradingPaused {
