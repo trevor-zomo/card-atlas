@@ -961,6 +961,33 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/identities/decide", method: "POST", bodyDict: payload, timeout: 90)
     }
 
+    #if os(macOS)
+    /// Both image files were supplied. Use the same pair checks and wire fields as a staged Apple read.
+    public static func localPairReading(_ reading: DeviceCardReading, identicalFaces: Bool) throws
+        -> (decision: String, payload: [String: Any]?) {
+        let decision: String
+        // A repeated numbered back can satisfy both OCR checks without independent front evidence.
+        if reading.disputesPair || (identicalFaces && reading.hasReviewEvidence) {
+            // This must precede the identity check. A disputed read can deliberately withhold a name.
+            decision = "dispute"
+        } else if !reading.hasReviewEvidence {
+            return ("unreadable", nil)
+        } else if reading.confidence == .sure, reading.isIdentifiable, !reading.conflictingFields,
+                  let proof = reading.evidence, proof.sure, !proof.twin,
+                  proof.warning.isEmpty, reading.identifyNote.isEmpty,
+                  !GuideMatcher.words(reading.player).isEmpty,
+                  GuideMatcher.words(proof.front) == GuideMatcher.words(reading.player),
+                  proof.back.isEmpty || GuideMatcher.words(proof.back) == GuideMatcher.words(reading.player),
+                  !GuideSet.numberKey(reading.cardNumber).isEmpty,
+                  GuideSet.numberKey(proof.number) == GuideSet.numberKey(reading.cardNumber) {
+            decision = "identify"
+        } else {
+            decision = "review"
+        }
+        return (decision, try stagedReading(reading))
+    }
+    #endif
+
     private static func stagedReading(_ reading: DeviceCardReading) throws -> [String: Any] {
         var values: [String: Any] = [
             "year": reading.year, "brand": reading.brand, "card_number": reading.cardNumber,

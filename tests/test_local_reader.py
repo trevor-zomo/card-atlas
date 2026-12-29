@@ -1,0 +1,329 @@
+"""The optional offline reader never owns a physical scan or replaces the user's decision."""
+
+import contextlib
+import copy
+import json
+import shlex
+import sys
+import time
+
+import pytest
+from PIL import Image
+
+from card_grading import (
+    app,
+    dashboard,
+    identity_drafts,
+    local_reader,
+    match_evidence,
+    prices,
+    reader_pipe,
+    sets,
+)
+from test_device_review import READING, ROSE, request, rows, snapshot
+from test_device_review import api as fixture_api
+
+service = fixture_api
+ROUTE = "/api/identities/local/v1"
+READ = dict(ROSE, team="Reds", player_position="", read_by="Mac", identify_note="",
+            evidence=dict(front="Pete Rose", back="", number="320", sure=True, twin=False, warning=""))
+PAIR = dict(reading=READ, suggestions=[ROSE], front_rotation=0, back_rotation=0)
+
+
+def plan(api, batch=""):
+    return dict(batch=batch, targets=[dict(card_id=i["card_id"], version=i["version"])
+                                     for i in api.state()["identity_queue"]["items"] if i.get("can_read_local")])
+
+
+def post(api, *, body=None):
+    return request(api, ROUTE, plan(api) if body is None else body, key=dashboard.source(api.library)["key"])
+
+
+def wait(api):
+    until = time.monotonic() + 8
+    while api.running("work") and time.monotonic() < until:
+        time.sleep(.01)
+    job = api.jobs["work"]
+    assert job and job.state != "running", job
+    return job
+
+
+@pytest.fixture
+def enabled(service):
+    service.mac_reader = service.library / "fixture-reader"
+    return service
+
+
+def answer(monkeypatch, decision="identify", payload=PAIR, callback=None):
+    @contextlib.contextmanager
+    def stub(executable, job, guide):
+        assert json.loads(guide)["format"] == 1
+        assert job.stoppable and job.kind == "identities"
+
+        class Reader:
+            def read(self, front, back):
+                assert front != back and front.startswith(b"\xff\xd8") and back.startswith(b"\xff\xd8")
+                if callback:
+                    callback()
+                return decision, copy.deepcopy(payload)
+
+        yield Reader()
+
+    monkeypatch.setattr(reader_pipe, "session", stub)
+
+
+def helper(api, code):
+    program = api.library / "fake.py"
+    program.write_text("import sys,json,time\nassert sys.argv[1:] == ['--stdio-v1']\n" + code)
+    api.mac_reader.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", str(program)]) + ' "$@"\n')
+    api.mac_reader.chmod(0o700)
+
+
+HEADER = """assert json.loads(input())["version"] == 1
+print('{"version":1,"ready":true}', flush=True)
+item=json.loads(input())
+assert set(item)=={"id","front","back"} and item["front"]!=item["back"]
+"""
+
+
+def test_mac_reader_opt_in_and_missing_executable(service, tmp_path, monkeypatch):
+    assert "local_reader" not in service.state()["identity_queue"]
+    assert post(service, body={"batch": "", "targets": []})[0] == 503
+    monkeypatch.setattr(reader_pipe.sys, "platform", "fixture")
+    unused = tmp_path / "unused"
+    with pytest.raises(app.ApiError, match="CardAtlasReader"):
+        app.make_server(unused, port=0, mac_reader=True)
+    assert not unused.exists()
+
+
+def test_one_process_one_pair_saved_once_and_priced(enabled):
+    api = enabled
+    helper(api, HEADER + f"reply={dict(decision='identify', payload=PAIR)!r}\n"
+           "print(json.dumps(dict(reply,id=item['id'])),flush=True)\nassert sys.stdin.read()==''\n")
+    body = plan(api, "A")
+    assert [i["card_id"] for i in body["targets"]] == ["A"]
+    before = snapshot(api)
+    assert post(api, body=body)[0] == 200
+    job = wait(api)
+    assert job.state == "done" and not job.problem and job.total == job.done == 1, job.as_dict()
+    assert "1 identified" in job.message and "1 with raw prices" in job.message
+    current = rows(api)
+    assert current[0]["player"] == ROSE["player"] and current[0]["price_ungraded"] == "2.50"
+    assert current[0]["read_by"] == "Mac" and current[0]["read_number"] == "320"
+    assert not identity_drafts.records(api.library)
+    changes = {(now["card_id"], k): (old.get(k), now.get(k))
+               for now, old in zip(current[1:], before[0][1:], strict=True) for k in now.keys() | old.keys()
+               if (now.get(k) or "") != (old.get(k) or "")}
+    # A matching code adds a look-alike hint. Both physical originals and the existing pending target stay put.
+    assert changes == {("B", "same_as"): ("", "A")}
+    assert all(not row.get("duplicate") for row in current) and current[2]["rescan_target"] == "B"
+    assert snapshot(api)[3] == before[3]
+    assert post(api, body=body)[0] == 409 and not plan(api)["targets"]
+
+
+@pytest.mark.parametrize("flag", ["protected", "staged", "hand-price", "pending", "manual", "absent", "single",
+                                  "hardlink", "edited", "batch", "later"])
+def test_worklist_requires_unread_original_both_sides_and_current_version(enabled, flag):
+    api = enabled
+    body = plan(api)
+    columns, cards = app.read_catalogue(api.library)
+    if flag == "protected":
+        cards[0]["protection"] = "manual"
+    if flag in ("staged", "later"):
+        request_body = dict(PAIR, card_id="A", version=body["targets"][0]["version"],
+                            action="stage" if flag == "staged" else "later")
+        assert request(api, "/api/identities/decide", request_body)[0] == 200
+    if flag == "hand-price":
+        cards[0].update(price_product=prices.BY_HAND, price_ungraded="20")
+    if flag in ("pending", "manual"):
+        other = cards[2 if flag == "pending" else 1]
+        body["targets"] = [dict(card_id=other["card_id"], version=identity_drafts.version(api.library, other, {}))]
+    if flag == "single":
+        cards[0]["back_file"] = ""
+    if flag in ("absent", "hardlink", "edited"):
+        path = api.library / cards[0]["back_file"]
+        path.unlink()
+        if flag == "hardlink":
+            path.hardlink_to(api.library / cards[0]["front_file"])
+        if flag == "edited":
+            Image.new("RGB", (180, 280), "green").save(path)
+    if flag == "batch":
+        body["batch"] = "other"
+    if flag in ("protected", "hand-price", "single"):
+        app.write_catalogue(api.library, columns, cards)
+    before = snapshot(api)
+    assert post(api, body=body)[0] == 409
+    assert snapshot(api) == before and not api.jobs["work"]
+
+
+def test_request_selects_exact_unique_rows_in_current_library(enabled):
+    body = plan(enabled)
+    target, = body["targets"]
+    assert request(enabled, ROUTE, body)[0] == 409
+    assert request(enabled, ROUTE, body, key="other")[0] == 409
+    for items in ([], 3, [target, target], ["A"], [{"card_id": "A"}], [target | {"version": False}],
+                  [target | {"extra": "B"}], [target | {"card_id": " A"}], [target] * 501):
+        assert post(enabled, body={"batch": "", "targets": items})[0] == 400
+    assert post(enabled, body=body | {"executable": "ignored"})[0] == 400
+    assert not enabled.jobs["work"]
+
+
+@pytest.mark.parametrize("flag", ["review", "unsure", "wrong-number", "same-number", "draft", "price",
+                                  "crossed", "unlisted", "twin", "wrong-brand", "suggestion"])
+def test_uncertainty_never_writes_an_identity_or_uses_a_suggested_price(enabled, flag, monkeypatch):
+    decision = "identify"
+    reading = copy.deepcopy(READ)
+    if flag in ("review", "draft"):
+        decision = "review"
+    if flag == "unsure":
+        reading["evidence"]["sure"] = False
+    if flag == "wrong-number":
+        reading["evidence"]["number"] = "321"
+    if flag == "same-number":
+        sets.add_set(enabled.library, "1976", "Topps", ["Pete Rose #320|1"], "fixture")
+    if flag == "price":
+        def failed(*args, **kwargs):
+            raise prices.PriceError("Price could not be loaded")
+        monkeypatch.setattr(prices, "price_row", failed)
+    if flag == "crossed":
+        decision, reading = "dispute", READING
+    if flag == "twin":
+        reading["evidence"]["twin"] = True
+    if flag == "unlisted":
+        reading["year"] = "1974"
+    if flag == "wrong-brand":
+        reading["brand"] = "FLEER"
+    if flag == "suggestion":
+        reading["player"] = reading["evidence"]["front"] = "SOMEONE ELSE"
+    payload = PAIR | {"reading": reading}
+    answer(monkeypatch, decision, payload)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done", job.as_dict()
+    assert not rows(enabled)[0].get("price_ungraded") and not rows(enabled)[0].get("card_code")
+    record = identity_drafts.records(enabled.library)["A"]
+    assert record["suggestions"] == [ROSE] and record["reading"]["read_number"]
+    assert not plan(enabled)["targets"]
+    if flag in ("crossed", "wrong-number"):
+        assert enabled.state()["identity_queue"]["items"][0]["check_pair"]
+    if flag == "price":
+        assert "pricing" in job.problem
+
+
+@pytest.mark.parametrize("mode", ["untagged", "reframed"])
+def test_same_side_validation_cannot_grant_an_identity(enabled, monkeypatch, mode):
+    # Test the admission path. Registered real and synthetic pairs exercise the detector separately.
+    if mode == "untagged":
+        front = enabled.library / "images/A-front.jpg"
+        (enabled.library / "images/A-back.jpg").write_bytes(front.read_bytes())
+    else:
+        monkeypatch.setattr(local_reader.reader_pair, "repeated_face", lambda f, b: True)
+    answer(monkeypatch, callback=lambda: pytest.fail("Do not run recognition on the repeated side"))
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and not job.problem, job.as_dict()
+    draft = identity_drafts.records(enabled.library)["A"]
+    assert draft["reading"]["read_warning"] == match_evidence.REPEATED_FACE
+    assert not rows(enabled)[0].get("card_code") and not draft["suggestions"]
+    item, = enabled.state()["identity_queue"]["items"]
+    assert item["check_pair"] and item["can_read_local"] is False
+
+
+@pytest.mark.parametrize("bad", ["identifier", "duplicate-key", "bad-shape", "null", "extra", "oversized", "eof",
+                                 "timeout", "bad-guide"])
+def test_reader_protocol_errors_stop_without_committing_or_retrying(enabled, monkeypatch, bad):
+    cases = {
+        "identifier": """print('{"id":"not_the_pair","decision":"error"}')""",
+        "duplicate-key": """print('{"id":"old","id":"'+item['id']+'","decision":"error"}')""",
+        "bad-shape": """print(json.dumps({"id":item["id"], "decision":"identify", "payload":[]}))""",
+        "null": "print('null')",
+        "extra": """print(json.dumps({"id":item["id"],"decision":"error","extra":0}))""",
+        "oversized": "print('X'*65537)",
+        "eof": "sys.exit(0)",
+        "timeout": "time.sleep(30)",
+        "bad-guide": """print('{"version":1,"ready":false}')""",
+    }
+    code = ("" if bad == "bad-guide" else HEADER) + cases[bad] + "\n"
+    helper(enabled, code)
+    if bad == "timeout":
+        monkeypatch.setattr(reader_pipe, "TIMEOUT", .4)
+    before = snapshot(enabled)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "failed" and "reader" in job.message and job.done == 0, job.as_dict()
+    assert job.process is None and snapshot(enabled) == before
+
+
+@pytest.mark.parametrize("edit", ["image", "hand", "note", "guide", "stop"])
+def test_slow_read_does_not_replace_later_evidence_or_a_decision(enabled, monkeypatch, edit):
+    def change():
+        if edit == "guide":
+            sets.add_set(enabled.library, "1989", "Fleer", ["Pete Rose #4"], "fixture")
+        elif edit == "stop":
+            enabled.cancel("work")
+        elif edit == "image":
+            Image.new("RGB", (180, 280), "red").save(enabled.library / "images/A-back.jpg")
+        else:
+            columns, cards = app.read_catalogue(enabled.library)
+            cards[0].update({"note": "Keep my note"} if edit == "note" else {"read_by": "hand", "player": "PLAYER"})
+            app.write_catalogue(enabled.library, columns, cards)
+
+    answer(monkeypatch, callback=change)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.problem or job.cancelled or job.state == "failed", job.as_dict()
+    assert not rows(enabled)[0].get("card_code") and not identity_drafts.records(enabled.library)
+    assert not rows(enabled)[0].get("price_ungraded")
+    if edit == "note":
+        assert rows(enabled)[0]["note"] == "Keep my note"
+    if edit == "hand":
+        assert rows(enabled)[0]["player"] == "PLAYER"
+
+
+def test_stop_interrupts_the_reader_process_and_does_not_reset_the_queue(enabled):
+    marker = enabled.library / "ready"
+    helper(enabled, HEADER + f"open({str(marker)!r},'w').close()\ntime.sleep(30)\n")
+    original = snapshot(enabled)
+    assert post(enabled)[0] == 200
+    until = time.monotonic() + 4
+    while not marker.exists() and time.monotonic() < until:
+        time.sleep(.01)
+    assert marker.exists()
+    active = enabled.jobs["work"]
+    assert active.stoppable and active.process
+    process = active.process
+    assert post(enabled)[0] == 409
+    assert request(enabled, "/api/cancel", {"lane": "work", "number": active.number})[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and job.cancelled and process.poll() is not None
+    assert not job.done and snapshot(enabled) == original
+
+
+def test_partial_job_keeps_earlier_commits_and_later_rows_continue(enabled, monkeypatch):
+    columns, cards = app.read_catalogue(enabled.library)
+    for cid in ("D", "E"):
+        card = dict(card_id=cid, batch=cid, scanned_at=cid, status="ok")
+        for side, color in zip(("front", "back"), ("green", "blue") if cid == "D" else ("red", "gold"), strict=True):
+            rel = f"images/{cid}-{side}.jpg"
+            Image.new("RGB", (180, 280), color).save(enabled.library / rel)
+            card[side + "_file"] = rel
+        cards.append(card)
+    app.write_catalogue(enabled.library, columns, cards)
+
+    @contextlib.contextmanager
+    def stub(*args):
+        outcomes = iter([("identify", PAIR), ("unreadable", None), ("review", PAIR)])
+
+        class Reader:
+            def read(self, *args):
+                return next(outcomes)
+
+        yield Reader()
+
+    monkeypatch.setattr(reader_pipe, "session", stub)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.done == job.total == 3 and job.problem and "1 skipped" in job.message
+    assert rows(enabled)[0]["price_ungraded"] == "2.50" and not rows(enabled)[3].get("card_code")
+    assert set(identity_drafts.records(enabled.library)) == {"E"}
+    assert [i["card_id"] for i in plan(enabled)["targets"]] == ["D"]

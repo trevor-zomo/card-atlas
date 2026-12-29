@@ -187,6 +187,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		9B27004D82E74F2E86B6B75D /* CardAtlasReader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = CardAtlasReader.swift; path = Sources/CardAtlasReader/CardAtlasReader.swift; sourceTree = "<group>"; };
 		35D0013D19E8BB7DB1B4150E /* render_screens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = scripts/render_screens.swift; sourceTree = "<group>"; };
 		05D3C59B84120E7ACDE6AFF7 /* APIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "APIClient.swift"; path = "Sources/CardGradingKit/APIClient.swift"; sourceTree = "<group>"; };
 		1C38BBD9BAC2714771ADBBA4 /* ActivityRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ActivityRows.swift"; path = "Sources/CardGradingKit/ActivityRows.swift"; sourceTree = "<group>"; };
@@ -322,6 +323,7 @@
 			children = (
 				E85C1A3941052E46CE0328B7,
 				8B7D052E4656606FC9D1D077,
+				9B27004D82E74F2E86B6B75D /* CardAtlasReader.swift */,
 			);
 			name = Sources;
 			sourceTree = "<group>";

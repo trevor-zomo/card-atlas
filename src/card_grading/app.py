@@ -49,6 +49,7 @@ from card_grading import (
     identity_review,
     inbox,
     load_history,
+    local_reader,
     measurement_review,
     miscut,
     offline,
@@ -182,6 +183,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                  grader_url: str = grader.DEFAULT_GRADER_URL):
         catalogue.recover_backup(library)
         self.library = library
+        self.mac_reader: Path | None = None
         self.url = url   # the model server(s) that read the cards, until the library's settings name others
         self.grader_url = grader_url
         # the job of each lane: the one that is running there, or the last that did (see ``SCAN_LANE``)
@@ -427,6 +429,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         "last_import": ""}
         holds = evidence_checks.holds(self.library, rows, grading=True)
         cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds)
+        if self.mac_reader is not None:
+            local_reader.annotate(self, identities, rows, settings)
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)

@@ -1,0 +1,258 @@
+"""Read a specific selection of saved, unassigned pairs on this Mac, using only the local set lists."""
+
+from __future__ import annotations
+
+import io
+from http import HTTPStatus
+from pathlib import Path
+
+import cv2
+from PIL import Image
+
+from card_grading import (
+    activity,
+    dashboard,
+    duplicates,
+    evidence_checks,
+    identify,
+    identity_drafts,
+    identity_review,
+    match_evidence,
+    pricedb,
+    prices,
+    protection,
+    reader_pair,
+    reader_pipe,
+    sets,
+)
+from card_grading.app_settings import READER_URL, STEP_READ, ApiError, Job, _safe_card_id, read_catalogue
+
+_LIMIT = 500
+_UNAVAILABLE = "The Mac reader is unavailable. Use the checklist or read the scans on an Apple device."
+_CHANGED = "The library or set lists changed. Refresh Identification and check the remaining cards."
+
+
+def _paths(library: Path, row: dict) -> tuple[Path, Path] | None:
+    """Only the two saved working files, without redirects or links to the same file."""
+    root = library.resolve()
+    pair = (root / (row.get("front_file") or ""), root / (row.get("back_file") or ""))
+    try:
+        if (all(p.is_relative_to(root / "images") and p.resolve() == p and p.is_file()
+                and 0 < p.stat().st_size <= reader_pipe.MAX_IMAGE for p in pair)
+                and not pair[0].samefile(pair[1])):
+            return pair
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
+def _eligible(library: Path, item: dict, row: dict) -> bool:
+    return bool(item["status"] == "waiting" and item["can_read"] and not item["check_pair"] and not item["read"]
+                and duplicates.original(row) and not row.get("card_code") and not protection.held(row)
+                and not row.get("read_by") and row.get("price_product") != prices.BY_HAND
+                and _paths(library, row))
+
+
+def annotate(app, queue: dict, rows: list[dict], settings: dict) -> None:
+    """Reuse the version in Identification, which includes both image digests and the last draft."""
+    queue["local_reader"] = True
+    queue["external_reader"] = bool((settings.get(READER_URL) or "").strip())
+    by_id = {r["card_id"]: r for r in rows}
+    waiting = {i["card_id"] for i in queue["items"] if _eligible(app.library, i, by_id[i["card_id"]])}
+    if waiting:
+        waiting.difference_update(evidence_checks.holds(app.library, rows, only=waiting))
+    for item in queue["items"]:
+        item["can_read_local"] = item["card_id"] in waiting
+
+
+def _targets(body: dict) -> tuple[str, dict[str, str]]:
+    items, batch = body.get("targets"), body.get("batch")
+    if (body.keys() != {"batch", "targets"} or not isinstance(batch, str) or not isinstance(items, list)
+            or not 1 <= len(items) <= _LIMIT):
+        raise ApiError(f"Choose up to {_LIMIT} unread cards from Identification.")
+    selected = {}
+    for item in items:
+        if (not isinstance(item, dict) or item.keys() != {"card_id", "version"}
+                or not isinstance(item["card_id"], str) or _safe_card_id(item["card_id"]) != item["card_id"]
+                or item["card_id"] in selected or not isinstance(item["version"], str) or not item["version"]):
+            raise ApiError("Choose each unread card once, with its current version.")
+        selected[item["card_id"]] = item["version"]
+    return batch, selected
+
+
+def _check_library(app, key: str, guide: str | None = None) -> None:
+    if not key or key != dashboard.source(app.library)["key"]:
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+    if guide is not None and app.guide_at_hand()[1] != guide:
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+
+
+def _current(app, batch: str, selected: dict[str, str]) -> dict[str, dict]:
+    """Require an unchanged selection at submission and recheck each pair around the slow Vision call."""
+    _, rows = read_catalogue(app.library)
+    known = identity_drafts.records(app.library, ids=list(selected))
+    current = {}
+    for row in rows:
+        cid = row["card_id"]
+        if cid not in selected or (batch and row.get("batch") != batch):
+            continue
+        record = identity_drafts.current(app.library, row, known)
+        item = identity_review._item(app.library, row, record)
+        if cid in current or item["version"] != selected[cid] or not _eligible(app.library, item, row):
+            raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+        current[cid] = row
+    if selected.keys() != current.keys() or evidence_checks.holds(app.library, rows, only=set(selected)):
+        raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+    return current
+
+
+def _files(library: Path, row: dict) -> tuple[bytes, bytes]:
+    paths = _paths(library, row)
+    if not paths:
+        raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+
+    def read(path):
+        with path.open("rb") as stream:
+            data = stream.read(reader_pipe.MAX_IMAGE + 1)
+        if not data or len(data) > reader_pipe.MAX_IMAGE:
+            raise ApiError("Check the size of the saved images.")
+        return data
+
+    return read(paths[0]), read(paths[1])
+
+
+def _repeated(front: bytes, back: bytes) -> bool:
+    with Image.open(io.BytesIO(front)) as a, Image.open(io.BytesIO(back)) as b:
+        for image in (a, b):
+            if image.format != "JPEG" or image.width * image.height > 32_000_000:
+                raise ApiError("Check the two saved JPEGs.")
+            image.load()
+        return front == back or reader_pair.repeated_face(a, b)
+
+
+def _supported(reading: dict, checklist) -> bool:
+    """The back need not spell the player's name, but it must provide the same printed number."""
+    proof = reading["evidence"]
+    name = identify._words(reading["player"])
+    key = pricedb.card_key(reading)
+    if (not proof["sure"] or proof["twin"] or proof["warning"] or reading["identify_note"]
+            or not all(key) or not name or identify._words(proof["front"]) != name
+            or (proof["back"] and identify._words(proof["back"]) != name)
+            or not proof["number"] or pricedb.card_key(reading | {"card_number": proof["number"]}) != key
+            or match_evidence.device_conflict(reading, proof) or sets.product_warning(reading, checklist)):
+        return False
+    entry = checklist.cards.get(key)
+    if not entry or identify._words(entry["player"]) != name:
+        return False
+    # Avoid choosing between the same printed name and number on two products using the winning score alone.
+    return not any(pricedb.card_key(other) != key and identify._words(other["player"]) == name
+                   for other in checklist.numbered.get(key[2], []))
+
+
+def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict) -> tuple[str, bool]:
+    """Use the same locked activity and media transactions as a read from an Apple client."""
+    stamp = activity.version(row)
+    if decision == "repeat":
+        reading = {"read_by": "Mac", "identify_note": match_evidence.REPEATED_FACE,
+                   "evidence": {"warning": match_evidence.REPEATED_FACE}}
+        identity_review.decide(app, {"card_id": cid, "version": version, "action": "stage",
+                                     "reading": reading, "suggestions": []})
+        return "review", False
+    if (payload.keys() != {"reading", "front_rotation", "back_rotation", "suggestions"}
+            or any(payload.get(s + "_rotation") not in (0, 90, 180, 270) for s in ("front", "back"))):
+        raise ApiError(reader_pipe.BAD_REPLY)
+    reading = identity_review._device_pair(payload | {"review_only": True})
+    if reading["read_by"] != "Mac":
+        raise ApiError(reader_pipe.BAD_REPLY)
+    payload = payload | {"reading": reading}
+    if match_evidence.review_conflict(reading):
+        app.device_read_card(cid, payload | {"review_only": True, "_version": stamp, "version": version},
+                             library_key=key)
+        return "review", False
+    if decision == "identify" and _supported(reading, sets.load_checklist(app.library)):
+        try:
+            result = app.device_read_card(cid, reading | {"_version": stamp,
+                                          "front_rotation": payload["front_rotation"],
+                                          "back_rotation": payload["back_rotation"]}, library_key=key)
+        except (prices.PriceError, pricedb.PriceDbError):
+            # File changes roll back with the ordinary device operation. Keep the text for human review.
+            identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"})
+            return "pricing", False
+        if result.get("card_code") and not result.get("identify_note"):
+            return "identified", bool(result.get("price_ungraded") and not prices.unconfirmed_price(result))
+        return "review", False
+    identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"})
+    return "review", False
+
+
+def start(app, body: dict, key: str | None) -> dict:
+    executable = app.mac_reader
+    if executable is None:
+        raise ApiError(_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
+    batch, selected = _targets(body)
+    total = len(selected)
+
+    def work(job: Job) -> str:
+        job.at(STEP_READ, 0, total)
+        job.card_ids = list(selected)
+        guide, revision = app.guide()
+        counts = dict(identified=0, review=0, pricing=0, skipped=0, priced=0)
+        try:
+            with reader_pipe.session(executable, job, guide) as reader:
+                for index, (cid, version) in enumerate(selected.items(), 1):
+                    if job.stop.is_set():
+                        break
+                    item = {cid: version}
+                    _check_library(app, key, revision)
+                    try:
+                        with app.lock:
+                            row = _current(app, batch, item)[cid]
+                            images = _files(app.library, row)
+                        repeat = _repeated(*images)
+                    except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
+                        counts["skipped"] += 1
+                        job.say(f"{cid} · Check both saved images and refresh the selection.")
+                        job.at(STEP_READ, index, total)
+                        continue
+                    # The library lock is free throughout recognition. Never submit the same pair again on error.
+                    decision, payload = ("repeat", {}) if repeat else reader.read(*images)
+                    if job.stop.is_set():
+                        break
+                    if payload is None:
+                        counts["skipped"] += 1
+                        job.say(f"{cid} · Could not read both images. Check this card in Identification.")
+                    else:
+                        with app.lock:
+                            _check_library(app, key, revision)
+                            try:
+                                current = _current(app, batch, item)[cid]
+                                if (activity.version(current) != activity.version(row)
+                                        or _files(app.library, current) != images):
+                                    raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+                                if job.stop.is_set():
+                                    break
+                                result, priced = _store(app, key, cid, version, current, decision, payload)
+                                counts[result] += 1
+                                counts["priced"] += int(priced)
+                            except (ApiError, OSError, sets.SetError, pricedb.PriceDbError, prices.PriceError) as error:
+                                counts["skipped"] += 1
+                                job.say(f"{cid} · Check this card in Identification. {error}")
+                    job.at(STEP_READ, index, total)
+        except (ApiError, reader_pipe.Stopped):
+            if not job.stop.is_set():
+                raise
+        if job.stop.is_set():
+            job.cancelled = True
+        if counts["skipped"]:
+            job.went_wrong(f"{counts['skipped']} skipped. Check the images or refresh Identification.")
+        if counts["pricing"]:
+            job.went_wrong(f"{counts['pricing']} readings saved for review after a local pricing error.")
+        prefix = f"Stopped after {job.done} of {total}. " if job.cancelled else ""
+        return (f"{prefix}{counts['identified']} identified on this Mac, {counts['priced']} with raw prices. "
+                f"{counts['review'] + counts['pricing']} saved for review. {counts['skipped']} skipped.")
+
+    with app.lock:
+        _check_library(app, key)
+        app._require_idle_writer()
+        _current(app, batch, selected)
+        return app.start("Read on this Mac", work, writes_catalogue=False, kind="identities", stoppable=True)

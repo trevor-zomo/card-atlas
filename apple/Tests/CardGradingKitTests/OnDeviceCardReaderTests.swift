@@ -1315,3 +1315,96 @@ struct OnDeviceCardReaderTests {
         ])
     }
 }
+
+#if os(macOS)
+@Suite("Offline Mac pair reader")
+struct LocalPairReadingTests {
+    private func confirmed() -> DeviceCardReading {
+        var reading = DeviceCardReading(confidence: .sure, year: "1975", brand: "Topps", cardNumber: "320",
+                                       player: "PETE ROSE", readBy: "Mac", frontRotationCW: 90, backRotationCW: 180)
+        reading.evidence = FaceEvidence(front: "Pete Rose", back: "PETE ROSE", number: "320", sure: true)
+        return reading
+    }
+
+    @Test("Both names and the printed number corroborate an unambiguous staged read")
+    func corroborated() throws {
+        let result = try APIClient.localPairReading(confirmed(), identicalFaces: false)
+        #expect(result.decision == "identify")
+        let payload = try #require(result.payload)
+        #expect(Set(payload.keys) == ["reading", "suggestions", "front_rotation", "back_rotation"])
+        #expect(payload["front_rotation"] as? Int == 90)
+        #expect(payload["back_rotation"] as? Int == 180)
+        let fields = try #require(payload["reading"] as? [String: Any])
+        #expect(fields["card_number"] as? String == "320")
+        #expect(fields["read_by"] as? String == "Mac")
+        let proof = try #require(fields["evidence"] as? [String: Any])
+        #expect(proof["front"] as? String == "Pete Rose")
+        #expect(proof["back"] as? String == "PETE ROSE")
+        var numbered = confirmed()
+        numbered.evidence?.back = ""
+        #expect(try APIClient.localPairReading(numbered, identicalFaces: false).decision == "identify")
+        numbered.evidence?.back = "NOLAN RYAN"
+        #expect(try APIClient.localPairReading(numbered, identicalFaces: false).decision == "dispute")
+    }
+
+    @Test("A repeated numbered back is not independent front evidence. Blank duplicates remain unreadable.")
+    func repeatedFace() throws {
+        let repeated = try APIClient.localPairReading(confirmed(), identicalFaces: true)
+        #expect(repeated.decision == "dispute")
+        #expect(repeated.payload != nil)
+        let blank = try APIClient.localPairReading(DeviceCardReading(), identicalFaces: true)
+        #expect(blank.decision == "unreadable")
+        #expect(blank.payload == nil)
+    }
+
+    @Test("Disagreements take precedence even if the reader withheld the identity")
+    func crossed() throws {
+        var conflict = confirmed()
+        conflict.evidence?.number = "321"
+        #expect(try APIClient.localPairReading(conflict, identicalFaces: false).decision == "dispute")
+        conflict.confidence = .unreadable
+        conflict.player = ""
+        conflict.cardNumber = ""
+        conflict.evidence?.front = "NOLAN RYAN"
+        let reply = try APIClient.localPairReading(conflict, identicalFaces: false)
+        #expect(reply.decision == "dispute")
+        #expect(reply.payload != nil)
+        conflict.evidence?.front = ""
+        conflict.evidence?.warning = FaceEvidence.unconfirmedFront
+        #expect(try APIClient.localPairReading(conflict, identicalFaces: false).decision == "dispute")
+    }
+
+    @Test("A warning, partial read, weak match, twin or one-sided evidence needs review")
+    func review() throws {
+        let edits: [(inout DeviceCardReading) -> Void] = [
+            { $0.confidence = .likely }, { $0.confidence = .ocrOnly }, { $0.confidence = .unreadable },
+            { $0.year = "" }, { $0.evidence = nil }, { $0.evidence?.sure = false },
+            { $0.evidence?.number = "" }, { $0.evidence?.twin = true }, { $0.evidence?.warning = "Check the set" },
+            { $0.identifyNote = "Check the year" }
+        ]
+        for edit in edits {
+            var reading = confirmed()
+            edit(&reading)
+            let result = try APIClient.localPairReading(reading, identicalFaces: false)
+            #expect(result.decision == "review")
+            #expect(result.payload != nil)
+        }
+    }
+
+    @Test("An empty read has no draft. Real suggestions retain the existing maximum of five.")
+    func noRead() throws {
+        var empty = DeviceCardReading(player: "unknown", identifyNote: "No text", frontRotationCW: 90)
+        let unreadable = try APIClient.localPairReading(empty, identicalFaces: false)
+        #expect(unreadable.decision == "unreadable")
+        #expect(unreadable.payload == nil)
+        empty.suggestions = (1...7).map {
+            GuideCandidate(setId: "1975", year: "1975", brand: "Topps",
+                           card: GuideCard(number: String($0), player: "PETE ROSE"),
+                           evidence: GuideEvidence(), score: 1, sizeTwin: false)
+        }
+        let result = try APIClient.localPairReading(empty, identicalFaces: false)
+        #expect(result.decision == "review")
+        #expect((result.payload?["suggestions"] as? [[String: Any]])?.count == 5)
+    }
+}
+#endif

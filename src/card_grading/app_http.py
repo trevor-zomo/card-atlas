@@ -38,8 +38,10 @@ from card_grading import (
     identify,
     identity_review,
     inbox,
+    local_reader,
     measurement_review,
     quick_review,
+    reader_pipe,
     repairs,
     rescan_center,
     specimens,
@@ -443,6 +445,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                     if self.headers.get("Origin", "").startswith("https://"):
                         cookie += "; Secure"
                     self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
+                elif path == "/api/identities/local/v1":
+                    self._json(local_reader.start(app, body, expected))
                 elif path == "/api/cancel":
                     lane = str(body.get("lane") or "")
                     with app.lock:
@@ -493,10 +497,12 @@ def make_handler(app: CardApp, check_host: bool = True,
 
 def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
                 url: str = identify.DEFAULT_URL, token: str | None = None,
-                grader_url: str = grader.DEFAULT_GRADER_URL) -> ThreadingHTTPServer:
+                grader_url: str = grader.DEFAULT_GRADER_URL, *, mac_reader: bool = False) -> ThreadingHTTPServer:
+    helper = reader_pipe.installed() if mac_reader else None
     library.mkdir(parents=True, exist_ok=True)
     from card_grading.app import CardApp
     card_app = CardApp(library, url, grader_url=grader_url)
+    card_app.mac_reader = helper
 
     class Server(ThreadingHTTPServer):
         # A library view can request many thumbnails and API responses at once.
@@ -533,12 +539,16 @@ def main(argv: list[str] | None = None) -> None:
                         help="Address of the ConvNeXt-V2 PSA grader server (Tools sets it; default: %(default)s)")
     parser.add_argument("--no_browser", action="store_true", help="Do not open the app in the browser")
     parser.add_argument("--open-calibration", action="store_true", help="Open the scanner calibration panel")
+    parser.add_argument("--mac-reader", action="store_true",
+                        help="Enable explicit, offline reading of saved pairs with the local CardAtlasReader build")
     args = parser.parse_args(argv)
     host = "0.0.0.0" if args.lan else args.host
 
     try:
-        server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url)
-    except catalogue.CatalogueError as error:
+        extra = {"mac_reader": True} if args.mac_reader else {}
+        server = make_server(args.library, host, args.port, args.url, token=args.token, grader_url=args.grader_url,
+                             **extra)
+    except (catalogue.CatalogueError, ApiError) as error:
         raise SystemExit(str(error)) from error
     except OSError as error:
         if error.filename is not None:   # it is not about the port

@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--local-reader] [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -3433,6 +3433,206 @@ async function verifyScanPolling() {
     assert.match($("own-grade-help").textContent,/Automatic grading stays paused/);
     page.fetch = ordinary;
     report.gradeHolds = {held:true, selected:posted[0][1].card_ids, lateIgnored:true};
+  }
+  if (flags.includes("--local-reader") && !errors.length) {
+    const run = script => vm.runInContext(script, page), $ = getElementById;
+    const modal = $("identity-review"), filters = $("identity-filters"), body = $("identity-body");
+    const all = node => node && typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
+    const button = (parent = filters, name = "local") => all(parent).find(n => n.dataset.read === name);
+    const message = () => $("identity-message").textContent;
+    modal.showModal = () => { modal.open = true; };
+    modal.close = () => { modal.open = false; modal.onclose(); };
+    filters.querySelectorAll = selector => selector === "select" ? filters.children.filter(n => n.tagName === "SELECT") : [];
+    modal.querySelectorAll = selector => selector === "[data-read]" ?
+      [...all(filters), ...all(body)].filter(n => n.dataset.read) : [];
+    const item = (n, props) => ({card_id:"local-" + n, version:"v" + n, status:"waiting", read:false,
+      check_pair:false, can_read:true, can_read_local:true, ...props});
+    const target = n => ({card_id:"local-" + n, version:"v" + n});
+    const queue = {confirmed:0, items:[item(1), item(2), item(3), item(4,{check_pair:true}), item(5,{read:true}),
+      item(6,{status:"later"}), item(7,{status:"review"}), item(8,{status:"suggested"}), item(9,{status:undefined}),
+      item(10,{can_read_local:"yes"}), item(11,{can_read_local:false}), item(12,{version:"  "}), item(13,{version:7})]};
+    const live = {...state, identity_queue:queue, jobs:{...state.jobs, scan:null, work:null},
+      cards:queue.items.map(({card_id}) => ({...state.cards[0], card_id, batch:card_id === "local-2" ? "B" : "A"}))};
+    const ordinary = page.fetch, posts = [], stops = [];
+    const reply = (data, status = 200) => ({ok:status === 200, status, json:async () => JSON.parse(JSON.stringify(data))});
+    const job = {number:31, kind:"identities", name:"Local read", lane:"work", state:"running",
+      message:"Reading", cancellable:true, done:1, total:2, log:[]};
+    let onPost, release, oldState, holdState = false, failState = false, holdJobs = false, oldJobs;
+    page.fetch = async (url, options = {}) => {
+      if (url === "/api/state") {
+        if (holdState) {
+          holdState = false;
+          const previous = reply(JSON.parse(JSON.stringify(live)));
+          return new Promise(resolve => { oldState = () => resolve(previous); });
+        }
+        if (failState) { failState = false; throw new TypeError("State unavailable"); }
+        return reply(live);
+      }
+      if (url === "/api/jobs" && holdJobs) {
+        holdJobs = false;
+        const previous = reply(JSON.parse(JSON.stringify(live.jobs)));
+        return new Promise(resolve => { oldJobs = () => resolve(previous); });
+      }
+      if (url === "/api/jobs") return reply(live.jobs);
+      if (url.startsWith("/api/identities?")) {
+        const current = queue.items.find(i => url.endsWith("=" + i.card_id));
+        return reply({...current, fields:{}, facts:[], candidates:[], front_rotation:0, back_rotation:0});
+      }
+      if (url === "/api/cancel") {
+        stops.push(JSON.parse(options.body));
+        return reply({...live.jobs.work, cancellable:false});
+      }
+      if (!options.method) return ordinary(url, options);
+      posts.push({url, options, body:JSON.parse(options.body)});
+      return onPost();
+    };
+    // Other harness scenes can leave a selection that is absent from this synthetic library.
+    await run('selected=null; selectedIds.clear(); refresh()');
+    await run('openIdentities("waiting", "local-1")');
+    assert.equal(button(), undefined);
+    assert.equal(button(body), undefined);
+    assert.match(words(filters), /Read [0-9]+ missing/);
+    assert.equal(words(button(body,"single")), "Read this card");
+    queue.local_reader = true;
+    await run("refresh()");
+    assert.match(words(button()), /3 unread/);
+    assert.match(words(filters), /Apple Vision.*both sides.*library Mac.*stay there.*saved and priced automatically.*local guide.*review.*No AI grading or scanning/);
+    assert.match(words(button(filters,"batch")), /with model/);
+    assert.match(words(button(body,"single")), /with model/);
+    const oldBox = button();
+    filters.children[0].value = "A";
+    filters.children[0].onchange();
+    await settled();
+    await oldBox.onclick();
+    assert.match(message(), /changed/);
+    assert.match(words(button()), /2 unread/);
+    const stale = button(body);
+    for (const change of ['state.identity_queue.items[0].version="new"', 'state.identity_queue.items[0].check_pair=true',
+        'state.identity_queue.local_reader=false', 'state.home.source.key="other"']) {
+      const saved = button();
+      run(change);
+      await saved.onclick();
+      await stale.onclick();
+      await run("refresh()");
+    }
+    run("pollErrors=3");
+    await button().onclick();
+    run("pollErrors=0; idReview.editing=true");
+    await button().onclick();
+    run("idReview.editing=false");
+    assert.equal(posts.length, 0);
+    onPost = () => new Promise(resolve => { release = resolve; });
+    holdJobs = true;
+    const idlePoll = run("tick()");
+    const pending = button().onclick();
+    assert.ok(button().disabled && filters.children[0].disabled);
+    filters.children[0].value = "B";
+    filters.children[0].onchange();
+    assert.equal(filters.children[0].value, "A");
+    await button().onclick();
+    assert.equal(posts.length, 1);
+    assert.deepEqual(posts[0].body, {batch:"A", targets:[target(1),target(3)]});
+    live.jobs.work = job;
+    release(reply(job));
+    await pending;
+    failState = true;
+    oldJobs();
+    await idlePoll;
+    failState = false;
+    const [progress,bar,stop] = $("identity-progress").children;
+    assert.equal(progress.textContent, "Reading 1 of 2");
+    assert.equal(bar.value, 1);
+    assert.ok(!stop.hidden && button().disabled);
+    await stop.onclick();
+    assert.deepEqual(stops, [{lane:"work", number:31}]);
+    live.jobs.work = {...job, state:"done", message:"Saved exact matches."};
+    queue.items = [item(2)];
+    queue.external_reader = false;
+    failState = true;
+    await run("tick()");
+    assert.equal(message(), "Saved exact matches.");
+    assert.ok(stop.hidden && button().disabled);
+    await button().onclick();
+    await run("tick()");
+    assert.equal(posts.length, 1);
+    assert.equal(filters.children[0].value, "A");
+    assert.equal(button(), undefined);
+    modal.close();
+    await run('openIdentities()');
+    assert.equal(filters.children[0].value, "A");
+    assert.equal(button(), undefined);
+    modal.close();
+    await run('inboxDialog.open=true; openIdentities("waiting","local-2")');
+    run("inboxDialog.open=false");
+    assert.ok(filters.hidden && button(body));
+    assert.match(words(body), /Apple Vision/);
+    assert.equal(button(body,"single"), undefined);
+    assert.equal(button(filters,"batch"), undefined);
+    for (const [replyOnce, notice] of [
+      [() => reply({error:"Cards changed."},409), /Cards changed/],
+      [() => reply({error:"Sign in again."},401), /Sign in again/],
+      [() => ({...reply(job), redirected:true}), /confirm/],
+      [() => reply({...job, lane:"scan"}), /confirm/],
+      [() => { throw new TypeError("lost response"); }, /confirm/]
+    ]) {
+      const before = posts.length;
+      onPost = replyOnce;
+      await button(body).onclick();
+      assert.match(message(), notice);
+      assert.ok(button(body).disabled);
+      await button(body).onclick();
+      await run("tick()");
+      assert.equal(posts.length, before + 1);
+      assert.deepEqual(posts.at(-1).body, {batch:"B", targets:[target(2)]});
+      assert.ok(!button(body).disabled);
+    }
+    // A request begun before an ambiguous POST cannot confirm its outcome or clear its retry.
+    holdState = true;
+    const staleState = run("refresh()");
+    await button(body).onclick();
+    oldState();
+    await staleState;
+    assert.ok(button(body).disabled && run("refreshPending"));
+    await run("tick()");
+    assert.ok(!button(body).disabled);
+    onPost = () => reply(live.jobs.work = {...job, number:32, total:1, done:0});
+    await button(body).onclick();
+    assert.ok(!$("identity-progress").hidden && !stop.hidden);
+    live.jobs.work = {...live.jobs.work, state:"failed", problem:"Vision unavailable."};
+    await run("tick()");
+    assert.match(message(), /Vision unavailable/);
+    assert.ok(stop.hidden && !button(body).disabled);
+    onPost = () => reply(live.jobs.work = {...job, number:331, state:"failed", message:"Permission denied."});
+    await button(body).onclick();
+    assert.match(message(), /Permission denied/);
+    assert.ok(button(body).disabled);
+    await run("tick()");
+    assert.ok(!button(body).disabled);
+    modal.close();
+    queue.items = Array.from({length:501}, (_,i) => item(i+1));
+    live.cards = queue.items.map(({card_id}) => ({...state.cards[0], card_id, batch:"A"}));
+    await run("refresh()");
+    await run('openIdentities("waiting","local-1")');
+    assert.match(words(button()), /first 500/);
+    onPost = () => new Promise(resolve => { release = resolve; });
+    const late = button().onclick();
+    assert.deepEqual(posts.at(-1).body, {batch:"", targets:Array.from({length:500}, (_,i) => target(i+1))});
+    live.jobs.work = {...job, number:33, state:"done", message:"500 reviewed."};
+    await run("tick()");
+    release(reply({...job, number:33}));
+    await late;
+    await settled();
+    assert.equal(run("lanes.work.state"), "done");
+    assert.equal(message(), "500 reviewed.");
+    for (const {url, options} of posts) {
+      assert.equal(url, "/api/identities/local/v1");
+      assert.equal(options.method, "POST");
+      assert.equal(options.redirect, "error");
+      assert.equal(options.headers["X-Card-Library"], state.home.source.key);
+      assert.equal(options.headers["Content-Type"], "application/json");
+    }
+    report.localReader = {box:posts[0].body, stop:stops[0], localOnly:true, failedReceipts:6, limit:posts.at(-1).body.targets.length};
+    page.fetch = ordinary;
   }
   if (flags.length && feedRequests.length) report.feedRequests = feedRequests;
   report.errors = errors;

@@ -84,7 +84,7 @@ class PipelineMixin:
 
     def start(self, name: str, work, writes_catalogue: bool = True, upload_id: str = "",
               lane: str = WORK_LANE, kind: str = "tool", automatic: bool = False, request_id: str = "",
-              *, recovery_id: str = "") -> dict:
+              *, recovery_id: str = "", stoppable: bool = False) -> dict:
         """Run ``work(job)`` in the background, in a lane. It returns the message that is shown when it is done.
 
         One job runs in a lane at a time: a scan does not wait for the cards of the last one to be
@@ -96,7 +96,7 @@ class PipelineMixin:
                 raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
             job = Job(name, writes_catalogue, upload_id, lane, kind, automatic, request_id, recovery_id=recovery_id)
             # An immediate Stop must work before the worker gets its first time slice.
-            job.stoppable = lane == SCAN_LANE and kind in ("scan", "calibration")
+            job.stoppable = stoppable or (lane == SCAN_LANE and kind in ("scan", "calibration"))
             self.jobs[lane] = job
 
         def run() -> None:

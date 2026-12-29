@@ -217,7 +217,9 @@ DIFFERENT_NAMES = "The reader found different names. One may be a team name or p
 WRONG_NUMBER = "The number read from the back differs from the suggestion. Check the printed number."
 WRONG_FRONT = "The name read from the front differs from the suggestion. Check the spelling and number."
 WRONG_BACK = "The name read from the back differs from the suggestion. Check the spelling and number."
+REPEATED_FACE = "Both pictures appear to show the same side. Check the front and back."
 PAIR_WARNINGS = {
+    REPEATED_FACE,
     FRONT_UNCONFIRMED, SET_UNCONFIRMED, CLUB_CONFLICT, DIFFERENT_NAMES, WRONG_NUMBER, WRONG_FRONT, WRONG_BACK,
     SIZE_WARNING, SIZE_MISMATCH,
     CLUB_UNCONFIRMED,

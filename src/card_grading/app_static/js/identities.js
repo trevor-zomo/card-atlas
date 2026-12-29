@@ -1,7 +1,7 @@
-// Only an explicit confirmation changes a card. Loading, searching and reading create no inventory entries.
+// Loading and searching never change a card. Local reading explicitly opts into saving clear matches.
 const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
-  choices:[], timer:null, readJob:null, library:null, checkedPair:false, only:""};
+  choices:[], timer:null, readJob:null, localJob:null, readAfter:-1, actions:null, library:null, checkedPair:false, only:""};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + (state.home?.source?.key || state.library);
 function lastIdentity() {
@@ -30,6 +30,87 @@ function identityItems(boxOnly = false) {
       idReview.filter === "pairs" ? item.check_pair && item.status !== "later" :
       item.status === idReview.filter && (!item.check_pair || idReview.filter === "later"))));
 }
+const localReadNote = () => h("small", {},
+  "Apple Vision reads both sides on the library Mac. Images stay there. Clear exact matches are saved and priced " +
+  "automatically from the local guide. Uncertain reads go to review. No AI grading or scanning.");
+function localReadPlan(data) {
+  const library = state.home?.source?.key;
+  if (identityQueue().local_reader !== true || typeof library !== "string" || !library.trim()) return null;
+  if (!data && idReview.only) return null;
+  if (data && (data !== idReview.data || data.card_id !== idReview.card ||
+      data.status !== "waiting" || data.read || data.check_pair || data.can_read_local === false)) return null;
+  const cards = centerCards(), seen = new Set(), targets = [];
+  const batch = data ? cards.get(data.card_id)?.batch ?? "" : idReview.box;
+  if (typeof batch !== "string") return null;
+  for (const item of identityItems(true)) {
+    const {card_id, version} = item;
+    if (data && card_id !== data.card_id) continue;
+    if (seen.has(card_id)) return null;
+    seen.add(card_id);
+    if (!cards.has(card_id) || typeof card_id !== "string" || !card_id.trim() ||
+        item.can_read_local !== true || item.status !== "waiting" || item.read || item.check_pair ||
+        typeof version !== "string" || !version.trim() || (data && data.version !== version)) continue;
+    if (targets.length === 500) return {library, body:{batch, targets}, more:true};
+    targets.push({card_id, version});
+  }
+  return targets.length ? {library, body:{batch, targets}, more:false} : null;
+}
+function localReadButton(data) {
+  const plan = localReadPlan(data);
+  if (!plan) return null;
+  const count = (plan.more ? "first 500" : plan.body.targets.length) + " unread";
+  const button = centerButton("Read & price " + (data ? "this card" : count) + " on Mac",
+    () => readLocalIdentities(plan, data), data && !idReview.only ? "" : "primary");
+  button.dataset.read = "local";
+  return button;
+}
+
+function waitForLocalCards() {
+  // An older state reply cannot confirm this read or clear the pending refresh.
+  idReview.readAfter = appliedRequest = ++stateRequest;
+  refreshPending = true;
+}
+async function readLocalIdentities(plan, data) {
+  if (!identityDialog.open || idReview.writing || secondClick || busy("work") || disconnected() ||
+      idReview.readAfter >= appliedRequest) return;
+  if (idReview.editing) return identityMessage("Finish editing before reading on the Mac.");
+  if (JSON.stringify(plan) !== JSON.stringify(localReadPlan(data)))
+    return identityMessage("The library, box or cards changed. Check the list before reading.");
+  const before = lanes.work?.number;
+  idReview.writing = true;
+  identityProgress();
+  identityMessage("Starting the read on the library Mac…");
+  try {
+    let job = await requestJSON("/api/identities/local/v1", {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify(plan.body),
+      signal:window.AbortSignal?.timeout?.(30000)});
+    if (!validEnvelope(job) || job.kind !== "identities" || job.lane !== "work" ||
+        !Number.isSafeInteger(job.number) || job.number <= 0 || !Array.isArray(job.log) ||
+        !["running","done","failed"].includes(job.state) ||
+        job.number === before || (lanes.work?.number !== before &&
+          (lanes.work?.number !== job.number || lanes.work.kind !== job.kind)))
+      throw new Error("Unexpected read receipt.");
+    // A jobs poll can overtake this reply, including the final result.
+    if (lanes.work?.number === job.number && (!busy("work") || job.state === "running")) job = lanes.work;
+    idReview.readJob = job.number;
+    idReview.localJob = job.state === "running" ? job.number : null;
+    identityMessage("Reading on the library Mac. Clear matches will be saved and priced.");
+    // A pending idle poll must not hide Stop. trackJob schedules the next poll.
+    polling = null;
+    if (!idReview.localJob || stateRequest > appliedRequest) waitForLocalCards();
+    trackJob(job);
+  } catch (error) {
+    // The Mac may have accepted the work. Only retry the state read.
+    waitForLocalCards();
+    identityMessage(error?.status === 401 ? "Sign in again, then check the list before reading." :
+      error?.status >= 400 && error.status < 500 && error.message ? error.message :
+      "Couldn’t confirm the Mac read. Check Jobs and the refreshed list before starting another read.");
+  } finally {
+    idReview.writing = false;
+    if (identityDialog.open) identityProgress();
+  }
+}
+
 function identityProgress() {
   const {items, confirmed} = identityQueue(), total = items.length + confirmed;
   const job = lanes.work, running = busy("work") && job.kind === "identities";
@@ -37,29 +118,44 @@ function identityProgress() {
   // (made once and then changed in place: Stop is still there when the press on it ends, and keeps the keyboard)
   const box = $("identity-progress");
   if (!box.children.length)
-    box.append(h("span"), h("progress"), centerButton("Stop", () => run("/api/cancel", {lane:"work"})));
+    box.append(h("span"), h("progress"), centerButton("Stop", null));
+  box.hidden = !!idReview.only && !running;
   const [words, bar, stop] = box.children;
   words.textContent = running ? reading : confirmed + " confirmed · " + items.length + " left";
   Object.assign(bar, {max:running ? job.total || 1 : total || 1, value:running ? job.done || 0 : confirmed,
     ariaLabel:running ? "Cards read" : "Identities confirmed"});
   stop.hidden = !running || !job.cancellable;
+  stop.onclick = stop.hidden ? null : () => run("/api/cancel", {lane:"work", number:job.number});
   if (stop.hidden) stop.blur();
   if (idReview.readJob && !running && job?.number === idReview.readJob) {
     idReview.readJob = null;
-    identityMessage(job.problem || job.message);
+    if (idReview.localJob === job.number) {
+      // The final jobs poll may precede the updated cards, or that state read may fail.
+      if (state.jobs?.work?.number !== job.number || state.jobs.work.state !== job.state) waitForLocalCards();
+      idReview.localJob = null;
+    }
+    identityMessage(job.problem || job.message || (job.state === "failed" ? "The read failed. Check Jobs." : "Reading finished."));
   }
+  for (const select of $("identity-filters").querySelectorAll("select")) select.disabled = idReview.writing;
   for (const button of identityDialog.querySelectorAll("[data-read]"))
-    button.disabled = busy("work") || idReview.writing || disconnected();
+    button.disabled = busy("work") || idReview.writing || disconnected() ||
+      (button.dataset.read === "local" && idReview.readAfter >= appliedRequest);
   if (!idReview.writing) holdFocus(identityDialog);
 }
 function identityFilters() {
   const cards = centerCards();
   const batches = [...new Set(identityQueue().items.map(i => cards.get(i.card_id)?.batch).filter(Boolean))].sort();
-  if (idReview.box && !batches.includes(idReview.box)) idReview.box = "";
+  const local = identityQueue().local_reader === true;
+  if (idReview.box && !batches.includes(idReview.box)) {
+    // Finishing the selected box must not silently select all remaining boxes.
+    if (local) batches.unshift(idReview.box);
+    else idReview.box = "";
+  }
   const select = (label, key, options) => {
     const el = h("select", {ariaLabel:label}, options.map(([value,name]) => h("option", {value}, name)));
     el.value = idReview[key];
     el.onchange = () => {
+      if (idReview.writing) { el.value = idReview[key]; return; }
       idReview[key] = el.value;
       if (key === "box") idReview.filter = "active";
       identityMessage();
@@ -73,14 +169,18 @@ function identityFilters() {
   const check = here.filter(item => item.status === "review" && !item.check_pair).length;
   const suggested = here.filter(item => item.status === "suggested" && !item.check_pair).length;
   const pairs = here.filter(item => item.check_pair && item.status !== "later").length;
-  const read = centerButton("Read " + waiting + " missing", () => readIdentities({batch:idReview.box}), "primary");
+  const mac = localReadButton();
+  const read = centerButton("Read " + waiting + " missing" + (local ? " with model" : ""),
+    () => readIdentities({batch:idReview.box}), local ? "" : "primary");
   read.dataset.read = "batch";
   $("identity-filters").replaceChildren(select("Box", "box", [["","All boxes"], ...batches.map(s => [s,s])]),
     select("Review list", "filter", [["active","To review (" + (here.length - later) + ")"],
       ["waiting","Unread (" + waiting + ")"], ["suggested","Suggestions (" + suggested + ")"],
       ["review","Check details (" + check + ")"],
       ["pairs","Conflicts (" + pairs + ")"],
-      ["later","Later (" + later + ")"]]), waiting ? read : "");
+      ["later","Later (" + later + ")"]]), ...(mac ? [mac] : []),
+    ...(waiting && identityQueue().external_reader !== false ? [read] : []), ...(mac ? [localReadNote()] : []));
+  if (idReview.data && idReview.actions) identityActions(idReview.actions, idReview.data);
   identityProgress();
 }
 
@@ -105,7 +205,7 @@ function openIdentities(filter = "", preferred = "") {
   if (idReview.library !== identityKey())
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity()});
   if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
-  if (!identityItems().length && identityQueue().items.length) {
+  if (!identityItems().length && identityQueue().items.length && !(identityQueue().local_reader === true && idReview.box)) {
     idReview.box = "";
     idReview.filter = identityQueue().items.every(i => i.status === "later") ? "later" : "active";
   }
@@ -125,7 +225,7 @@ function moveIdentity(delta) {
 async function showIdentity(preferred = "") {
   const serial = ++idReview.serial;
   clearTimeout(idReview.timer);
-  Object.assign(idReview, {data:null, choices:[], editing:false, checkedPair:false});
+  Object.assign(idReview, {data:null, actions:null, choices:[], editing:false, checkedPair:false});
   identityFilters();
   const items = identityItems(), item = items.find(i => i.card_id === preferred) || items[0];
   const host = $("identity-body"), nav = $("identity-nav");
@@ -182,6 +282,22 @@ function identityImage(card, side, angle) {
     onclick:() => openLightbox(imageUrl(card, side), title, "", "", angle)}, picture), h("figcaption", {}, label));
 }
 
+function identityActions(actions, data) {
+  actions.replaceChildren();
+  if (state.scan_repairs && !data.check_pair)
+    actions.append(centerButton("Repair scans", () => openRepairs(data.card_id)));
+  const mac = localReadButton(data);
+  if (mac) actions.append(mac);
+  if (identityQueue().external_reader !== false && data.can_read && data.status !== "later") {
+    const label = data.read ? "Read again" : "Read this card";
+    const read = centerButton(label + (identityQueue().local_reader === true ? " with model" : ""),
+      () => readIdentities({card_id:data.card_id}));
+    read.dataset.read = "single";
+    actions.append(read);
+  }
+  if (mac && idReview.only) actions.append(localReadNote());
+}
+
 function renderIdentity(card, data) {
   const hint = data.box_hint;
   const note = hint && hint.count + " of " + hint.total + " identified in " + card.batch +
@@ -202,14 +318,8 @@ function renderIdentity(card, data) {
     placeholder:"Search player or #number", autocomplete:"off"});
   search.oninput = () => searchIdentities(search.value.trim(), choices);
   const edit = centerButton("Edit details", () => editIdentity(data.candidates[0] || data.fields));
-  const actions = h("div", {className:"center-actions"});
-  if (state.scan_repairs && !data.check_pair)
-    actions.append(centerButton("Repair scans", () => openRepairs(card.card_id)));
-  if (data.can_read && data.status !== "later") {
-    const read = centerButton(data.read ? "Read again" : "Read this card", () => readIdentities({card_id:data.card_id}));
-    read.dataset.read = "single";
-    actions.append(read);
-  }
+  const actions = idReview.actions = h("div", {className:"center-actions"});
+  identityActions(actions, data);
   const later = data.status === "later";
   const defer = centerButton(later ? "Return to list" : "Review later", () => identityDecision(later ? "resume" : "later"));
   defer.dataset.decision = "defer";
@@ -361,7 +471,7 @@ async function identityDecision(action, fields) {
 }
 
 async function readIdentities(scope) {
-  if (busy("work") || idReview.writing) return;
+  if (identityQueue().external_reader === false || busy("work") || idReview.writing) return;
   idReview.writing = true;
   try {
     const job = await api("/api/identities/read", scope);
@@ -390,7 +500,7 @@ identityDialog.onclose = () => {
   idReview.only = "";
   ++idReview.serial;
   clearTimeout(idReview.timer);
-  idReview.data = null;
+  idReview.data = idReview.actions = null;
 };
 $("tool-identities").onclick = () => openIdentities();
 $("identity-close").onclick = () => identityDialog.close();
