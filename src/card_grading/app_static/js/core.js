@@ -313,11 +313,18 @@ const numberOnlyPrice = card => /looked up by its card number alone/i.test(card.
 // Old caches can join the right number to a different player or printing. Only
 // compare unambiguous numbers and names here. The guide owns set-specific notation.
 function conflictingGuide(card) {
-  if (["card_code","player"].some(key => Object.hasOwn(card, key) && !String(card[key] ?? "").trim())) return true;
+  const identity = ["card_code","player","year","brand","card_number"];
+  if (identity.some(key => (card.price_binding || Object.hasOwn(card, key)) && !String(card[key] ?? "").trim())) return true;
   if (/prices are for the cheapest/i.test(card.price_note)) return true;
   const match = /^price guide:\s*([^#]+?)\s+#(\S+)/i.exec(card.price_product);
   if (!match) return false;
   const [, title, number] = match;
+  const product = /^(\d{4})-([A-Z0-9]+)-/i.exec(card.card_code);
+  if (product && card.year && card.brand) {
+    const maker = String(card.brand).trim().toUpperCase();
+    if (/^\d{4}$/.test(card.year) && product[1] !== String(card.year)) return true;
+    if (/^[A-Z0-9 ]+$/.test(maker) && product[2].toUpperCase() !== maker.replaceAll(" ", "")) return true;
+  }
   const code = /^\d{4}-[A-Z0-9]+-(\d+)-([A-Z]+)$/i.exec(card.card_code);
   const printed = String(card.card_number ?? "").trim().replace(/^#/, "");
   if (/^\d+$/.test(number) && [printed, code?.[1]].some(n =>
@@ -325,14 +332,21 @@ function conflictingGuide(card) {
   if (!card.card_code && !card.card_number) return false;
   const name = value => String(value || "").trim().toUpperCase().replace(/[.’']/g, "").replace(/\s+/g, " ");
   const listed = /^([A-Z]+) ([A-Z]+)$/.exec(name(title)), player = name(card.player);
+  const edition = /^(.+) \(([^)]+)\)$/.exec(name(title));
+  if (edition && edition[1] === player && edition[2] !== "BASE") return true;
   if (!listed || !/^[A-Z]+(?: [A-Z]+)?$/.test(player)) return false;
   return player.replace(" ", "") !== listed[1] + listed[2] || (!!code && code[2].toUpperCase() !== listed[2]);
 }
+const productConflict = card => /Check the sport and series before choosing the set\./i.test(card.identify_note);
+const PRICE_FIELDS = ["price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
 function priceUnconfirmed(card) {
   if (Object.hasOwn(card, "price_unconfirmed") && card.price_unconfirmed !== false) return true;
   if (card.price_product === "entered by hand") return false;
+  if (/Comparison only\. Confirm the complete title and printing/i.test(card.price_note)) return true;
   // A cached false flag cannot clear an explicit warning or a missing identity.
-  return numberOnlyPrice(card) || card.price_binding === "review" ||
+  if (!String(card.price_product || "").trim() && card.card_id && PRICE_FIELDS.some(key => Number(card[key]) > 0))
+    return true;
+  return numberOnlyPrice(card) || productConflict(card) || card.price_binding === "review" ||
     /^price guide:/i.test(card.price_product) && conflictingGuide(card);
 }
 const worth = card => amount(priceUnconfirmed(card) ? card.value : card.worth) || 0;
@@ -353,13 +367,14 @@ const rawQuote = card => priceAt(card, "raw");
 function aboveScanLimit(card, grade) {
   const quote = card.review_summary?.comparison;
   return (quote?.above_limit === true && Number(quote.grade) === Number(grade)) ||
-    [card.grade_review?.ceiling, card.scan_grade].some(limit =>
+    [card.grade_review?.ceiling, card.grade_review?.evidence_limit, card.scan_grade, card.condition_grade,
+      card.centring_grade].some(limit =>
       limit != null && limit !== "" && Number(grade) > Number(limit));
 }
 // A measured ceiling sets a limit. Only an owner grade or an estimate selects a quote.
 function quotedGrade(card, higher = false) {
   const review = card.grade_review;
-  if ((!card.front_file && !card.back_file) || aiGradingPaused(card) || isRescan(card) ||
+  if (!card.front_file || !card.back_file || aiGradingPaused(card) || isRescan(card) ||
       (review?.edge_status != null && !["clear", "stable"].includes(review.edge_status))) return null;
   // The manual queue can contain a returned copy. A copy still at PSA is never eligible.
   if (card.grading_status && (higher || card.grading_status !== "returned" || card.triage !== "submit")) return null;
@@ -386,6 +401,61 @@ function quoteComparison(card, grade, sale = priceAt(card, grade)) {
   const fee = quoteCents(state.settings?.fee);
   if (!price || fee == null || fee < 0 || aboveScanLimit(card, grade)) return null;
   return {grade, raw, price, fee, net:price - fee, gain:raw ? price - fee - raw : null, break_even:raw ? raw + fee : null};
+}
+function modelPercent(share) {
+  if (share > 0 && share < .005) return "<1%";
+  if (share < 1 && share >= .995) return ">99%";
+  return Math.round(Math.min(1, share) * 100) + "%";
+}
+// Use the actual decimal probabilities, including tiny positive tails. Integer
+// weights preserve a half-cent tie until the normalized sale is rounded.
+function weightedSale(quotes) {
+  const terms = quotes.map(([probability, cents]) => {
+    const [mantissa, exponent] = probability.toExponential().split("e");
+    const digits = mantissa.replace(".", "");
+    return {weight:BigInt(digits), places:digits.length - 1 - Number(exponent), price:BigInt(cents)};
+  });
+  const precision = Math.max(...terms.map(t => t.places));
+  let total = 0n, value = 0n;
+  for (const term of terms) {
+    const weight = term.weight * 10n ** BigInt(precision - term.places);
+    total += weight;
+    value += term.price * weight;
+  }
+  return Number((value + total / 2n) / total);
+}
+// A complete expected value is separate from a comparison at one exact grade.
+function modelQuote(card) {
+  const cached = card.ai_ev, raw = quoteCents(rawQuote(card)), fee = quoteCents(state.settings?.fee);
+  if (!cached || !card.ai_grade || !raw || fee == null || fee < 0) return null;
+  if (cached.above_limit) return {above:true};
+  const own = quoteCents(card.value), baseline = own > 0 ? own : raw;
+  const grades = Object.entries(card.ai_prob_map || {}), quotes = [];
+  if (grades.length !== 10) return null;
+  let total = 0, covered = 0, profit = 0, high = 0, missing = false;
+  for (const [label, p] of grades) {
+    if (!/^(?:[1-9]|10)$/.test(label) || !Number.isFinite(p) || p < 0 || p > 1) return null;
+    if (!p) continue;
+    const grade = Number(label), price = quoteCents(priceAt(card, grade));
+    if (aboveScanLimit(card, grade)) return {above:true};
+    total += p;
+    if (!price) { missing = true; continue; }
+    covered += p;
+    quotes.push([p,price]);
+    if (price > fee + baseline) profit += p;
+    if (grade >= 8) high += p;
+  }
+  if (Math.abs(total - 1) > .000501) return null;
+  if (missing) return {coverage:covered / total};
+  if ((Object.hasOwn(cached, "fully_quoted") && cached.fully_quoted !== true) ||
+      !Number.isFinite(cached.p_covered) || (cached.p_covered !== 1 && Math.abs(cached.p_covered - total) > 1e-8))
+    return {coverage:null};
+  // A single price edit can leave the old aggregate alongside today's quotes.
+  const value = weightedSale(quotes), net = value - fee - baseline;
+  return {complete:true, value, fee, net, gain:value - fee - raw, personal:own > 0,
+    profit:profit / total, high:high / total,
+    current:quoteCents(cached.expected_value) === value && quoteCents(cached.raw_value) === baseline &&
+      quoteCents(cached.fee) === fee && quoteCents(cached.expected_net) === net};
 }
 // A manually queued, entirely hand-priced comparison can have a cost without
 // any capture. A missing-image scan cannot become one by losing its file paths.
@@ -424,9 +494,10 @@ function supportedGain(card, higher) {
 }
 const gain = card => supportedGain(card, false);
 const meetsTarget = value => value !== null && value >= (state.settings?.min_gain ?? 0);
-const worthGrading = card => !card.grading_status && !!card.worth_grading && meetsTarget(gain(card));
+const adviceSupported = card => !productConflict(card) && (!!card.own_grade || modelQuote(card)?.current === true);
+const worthGrading = card => !card.grading_status && !!card.worth_grading && meetsTarget(gain(card)) && adviceSupported(card);
 const gain10 = card => supportedGain(card, true);
-const longShot = card => !!card.long_shot && meetsTarget(gain10(card));
+const longShot = card => !!card.long_shot && meetsTarget(gain10(card)) && adviceSupported(card);
 const isUnread = card => !!card.unread;
 const needsLook = card => !!card.needs_look;
 const needsAttention = card => needsLook(card) || undecided(card);
@@ -435,7 +506,7 @@ const toSetAside = card => !!card.set_aside && card.kept_apart !== "yes" && !isR
 function setAsideReason(card) {
   const uncertain = priceUnconfirmed(card);
   const current = gain(card), changed = current !== null && current !== amount(card.grading_gain);
-  if (!uncertain && current !== null && !changed) return card.set_aside;
+  if (!uncertain && current !== null && !changed && adviceSupported(card)) return card.set_aside;
   const reasons = (card.set_aside || "").split("; ").filter(text =>
     !/^(?:could be )?worth grading:/i.test(text) &&
     !((uncertain || changed) && /^(?:sells for about|a variation of this card sells for) \$/i.test(text)));
@@ -478,16 +549,10 @@ const couldEarn = card => worthGrading(card) ? gain(card) : gain10(card);
 function expectedNet(card) {
   const raw = rawQuote(card), ev = card.ai_ev;
   if (!raw || card.grading_status) return null;
-  if (card.own_grade || !ev) return gain(card);
+  if (card.own_grade || (!ev && !Object.keys(card.ai_prob_map || {}).length)) return gain(card);
   if (!quotedGrade(card)) return null;
-  if (ev.above_limit || !Number.isFinite(ev.expected_net) || !Number.isFinite(ev.p_covered) ||
-      ev.p_covered < .9995 || ev.p_covered > 1 || !card.ai_grade) return null;
-  // The table compares with raw. A personal valuation can be used in the
-  // labelled model scenario in detail, but must never appear as a raw price.
-  if (ev.raw_value === raw) return ev.expected_net;
-  if (ev.raw_value === amount(card.value) && Number.isFinite(ev.expected_value) && Number.isFinite(ev.fee))
-    return (Math.round(ev.expected_value * 100) - Math.round(ev.fee * 100) - Math.round(raw * 100)) / 100;
-  return null;
+  const model = modelQuote(card);
+  return model?.complete ? model.gain / 100 : null;
 }
 const hasAIGrade = card => !!card.ai_grade && !aiGradingPaused(card);
 const canBatchAIGrade = card => !!card?.front_file && !isRescan(card) && !aiGradingPaused(card);

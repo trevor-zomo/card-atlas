@@ -1207,40 +1207,48 @@ function renderAiPanel(card) {
     h("div", { className: "ai-summary" },
       h("div", { className: "exp" }, `Model average ${expVal}`),
       h("div", { className: "muted" },
-        `${Math.round(pModal * 100)}% at grade ${gInt} \u00b7 ${Math.round(Math.min(1, pWithin1) * 100)}% within one grade`)));
+        `${modelPercent(pModal)} at grade ${gInt} \u00b7 ${modelPercent(pWithin1)} within one grade`)));
 
   const bars = h("div", { className: "ai-bars" }, ...pVals.map((p, idx) => {
     const g = idx + 1;
-    const pct = Math.round(p * 100);
     const barH = p > 0 ? Math.max(4, Math.round((p / maxP) * 100)) : 0;
     const cls = "ai-col" + (g === gInt ? " modal" : "");
-    return h("div", { className: cls, title: `PSA ${g}: ${(p * 100).toFixed(1)}%` },
-      h("span", { className: "ai-pct" }, pct > 0 ? `${pct}%` : (p > 0 ? "<1%" : "\u00b7")),
+    const chance = Math.round(p * 10000) / 100;
+    const label = chance > 0 && chance < 100 ? chance + "%" : modelPercent(p);
+    return h("div", { className: cls, title: "PSA " + g + ": " + label },
+      h("span", { className: "ai-pct" }, p > 0 ? modelPercent(p) : "\u00b7"),
       h("div", { className: "ai-track" }, h("div", { className: "ai-fill", style: `height:${barH}%` })),
       h("span", { className: "ai-g" }, String(g)));
   }));
 
-  const ev = card.ai_ev, personal = amount(card.value), raw = rawQuote(card);
-  const basis = personal > 0 && ev?.raw_value === personal ? "your value" :
-    ev?.raw_value == null || ev.raw_value === raw ? "raw" : null;
-  const evNode = ev?.above_limit && raw > 0 ?
-    h("div", {className:"review-warning"}, "The model includes grades above the scan limit. Its hypothetical gain of ",
-      ev.expected_net < 0 ? "−" : "", money(Math.abs(ev.expected_net)),
-      " after fees is excluded from submission recommendations.") :
-    ev && raw > 0 && basis ? h("div", { className: "ai-ev" },
-    h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "Expected graded value"),
-      h("div", { className: "v" }, money(ev.expected_value))),
-    h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, `${ev.p_covered >= .9995 && quotedGrade(card) ? "Expected" : "Hypothetical"} gain vs. ${basis} after the ${moneyShort(ev.fee)} fee`),
-      h("div", { className: "v " + (ev.expected_net >= 0 ? "pos" : "neg") },
-        `${ev.expected_net >= 0 ? "+" : "-"}${money(Math.abs(ev.expected_net))}`)),
-    h("div", { className: "ai-ev-item" },
-      h("div", { className: "k" }, "Estimated profit chance / PSA 8 or better"),
-      h("div", { className: "muted" }, `Exact price coverage ${Math.round(ev.p_covered * 100)}%` +
-        (ev.p_covered < .9995 ? ". Missing grades use lower-grade or raw prices." : "")),
-      h("div", { className: "v" }, `${ev.p_covered >= .9995 ? Math.round(ev.p_profitable * 100) + "%" : "Unknown"} / ${Math.round((ev.p_8_plus || 0) * 100)}%`)))
-    : h("div", { className: "muted", style: "font-size:11.5px;margin-top:10px" }, "Add raw and graded prices to estimate the gain after fees.");
+  const model = modelQuote(card);
+  let evNode;
+  if (model?.above) {
+    evNode = h("div", {className:"review-warning"},
+      "The model includes grades above the scan limit. This hypothetical estimate is excluded from submission recommendations.");
+  } else if (model?.complete) {
+    const expected = quotedGrade(card) ? "Expected" : "Hypothetical";
+    evNode = h("div", { className:"ai-ev" },
+      h("div", { className:"ai-ev-item" },
+        h("div", {className:"k"}, "Expected graded value"),
+        h("div", {className:"v"}, money(model.value / 100))),
+      h("div", { className:"ai-ev-item" },
+        h("div", {className:"k"}, expected + " gain vs. " + (model.personal ? "your value" : "raw") +
+          " after the " + moneyShort(model.fee / 100) + " fee"),
+        h("div", {className:"v " + (model.net >= 0 ? "pos" : "neg")},
+          (model.net >= 0 ? "+" : "−") + money(Math.abs(model.net) / 100))),
+      h("div", { className:"ai-ev-item" },
+        h("div", {className:"k"}, "Estimated profit chance / PSA 8 or better"),
+        h("div", {className:"muted"}, "Exact price coverage 100%"),
+        h("div", {className:"v"}, modelPercent(model.profit) + " / " + modelPercent(model.high))));
+  } else {
+    const pct = model?.coverage == null ? null : Math.round(model.coverage * 10000) / 100;
+    evNode = h("div", {className:"muted"}, model
+      ? "Exact price coverage " + (pct == null || pct >= 100 ? "incomplete" : pct + "%") +
+        ". Every grade with a chance of occurring needs its own quote to estimate a gain."
+      : priceUnconfirmed(card) ? "Verify the current prices before estimating a gain." :
+        "Add raw and graded prices to estimate the gain after fees.");
+  }
 
   $("ai-panel").replaceChildren(head, hero, bars, evNode);
 }
@@ -1481,7 +1489,7 @@ async function decideAll(proposal, duplicate) {
 }
 
 const REFRESH_FIELDS = ["year", "brand", "card_number", "player", "duplicate", "value", "miscut", "protection",
-  "price_ungraded", ...Array.from({length: 10}, (_, i) => "price_psa" + (i + 1))];
+  ...PRICE_FIELDS];
 // Keep the most recent input visible during background refreshes. Serializing writes per card
 // also keeps a slow earlier edit from overwriting a correction made a moment later.
 const cardEdits = new Map();
@@ -1712,19 +1720,31 @@ async function remeasureCard() {
 async function aiGradeCurrentCard() {
   const cardId = selected, target = current();
   if (!target?.front_file || aiGradingCard || aiGradingPaused(target)) return;
+  // A grade reply is a whole card. An edit, library read or new set of
+  // prices during grading takes precedence, even while a button is held.
+  const request = stateRequest, snapshot = state;
+  const context = () => JSON.stringify([state.library, state.home?.source?.key, state.jobs?.revision,
+    state.settings?.fee, state.settings?.min_gain, centerCards().get(cardId)]);
+  const before = context();
   aiGradingCard = true;
   renderCardReview(current());
   if ($("aigrade-card")) $("aigrade-card").disabled = true;
   try {
     const card = await api(`/api/card/${encodeURIComponent(cardId)}/ai_grade`, {});
+    await new Promise(unlessHeld);
     const latest = centerCards().get(cardId);
-    if (!latest || card.card_id !== cardId || aiGradingPaused(latest)) return;
+    if (state !== snapshot || libraryChanged || stateRequest !== request || stateRequest > appliedRequest ||
+        latest !== target || context() !== before || cardEdits.has(cardId) || card?.card_id !== cardId ||
+        aiGradingPaused(latest)) return;
     replaceCard(card);
     const result = hasAIGrade(card) ? "AI estimate " + card.ai_grade : gradeSummary(card).reason;
     if (selected === cardId) showEditStatus(cardId, result);
     else toast((nice(card.player) || cardId) + " · " + result);
   } catch (error) { toast(error.message); }
   finally {
+    // A lost or superseded reply can still represent a saved grade. Fetch
+    // the authoritative card and queue on the next safe poll, never regrade.
+    refreshPending = true;
     aiGradingCard = false;
     if (current()) fillDetail(false);
   }

@@ -30,7 +30,8 @@ function gradeSummary(card) {
   if (priceUnconfirmed(card)) return {...fallback, recommendation:"Check identity",
     reason:numberOnlyPrice(card) ? "The guide matched only the card number. Verify the player and set before using these prices." :
       "Verify the player, set and printing before using the guide prices."};
-  if (card.grading_status && saved) return {...saved, comparison:null};
+  if (card.grading_status && saved) return saved.recommendation === "Consider grading" ?
+    {...fallback, recommendation:"Check grading status"} : {...saved, comparison:null};
   const quote = saved?.comparison;
   if (quote?.grade != null) {
     const grade = Number(card.own_grade || card.ai_grade);
@@ -48,6 +49,18 @@ function gradeSummary(card) {
       return {...saved, hypothetical:true, recommendation:"Hypothetical comparison", reason};
     return {...fallback, recommendation:"Grade needed", reason};
   }
+  if (["Consider grading","Below your target"].includes(saved?.recommendation) ||
+      /^Across the AI estimates/.test(saved?.reason)) {
+    if (productConflict(card)) return {...fallback, comparison:quote, reason:"Check the sport and series before choosing the set."};
+    const model = !card.own_grade && modelQuote(card);
+    const net = card.own_grade ? gain(card) : model?.current ? model.net / 100 : null;
+    if (model && !model.complete) return {...fallback, comparison:quote,
+      recommendation:model.above ? "Check the grade" : "Check graded prices",
+      reason:model.above ? "The model includes grades above the scan limit." :
+        "Some grades in the estimate have no confirmed price."};
+    const advice = net <= 0 ? "Keep raw" : meetsTarget(net) ? "Consider grading" : "Below your target";
+    if (net == null || saved.recommendation !== advice) return {...fallback, comparison:quote};
+  }
   return saved || fallback;
 }
 function scanLimitReason(card) {
@@ -62,7 +75,7 @@ const reviewPrice = price => amount(price) > 0 ? money(price) : "—";
 function modelRangeText(interval) {
   if (!interval) return "";
   const grades = interval.low === interval.high ? "Grade " + interval.low : "Grades " + interval.low + "–" + interval.high;
-  return grades + " · " + Math.round(interval.share * 100) + "% of model probability";
+  return grades + " · " + modelPercent(interval.share) + " of model probability";
 }
 const reviewButton = (title, action, className = "small") =>
   h("button", {type: "button", className, onclick: action}, title);

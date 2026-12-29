@@ -2642,12 +2642,12 @@ async function verifyScanPolling() {
     result.estimate = words(getElementById("review-summary"));
     run('renderAiPanel({...current(), grade_review:{action:"optional"}, ai_grade:"8", ai_expected:"8.07", ai_prob_map:null})');
     result.archive = words(getElementById("ai-panel"));
-    run(`renderCardReview({...current(), ai_grade:"4", price_ungraded:"4.25", price_psa4:"12.00",
+    run(`renderCardReview({...current(), price_product:"entered by hand", ai_grade:"4", price_ungraded:"4.25", price_psa4:"12.00",
       review_summary: {source:"ai",grade:4, recommendation:"Keep raw",
         comparison:{grade:4,raw:425,price:1200,fee:2500,net:-1300,gain:-1725,break_even:2925}}})`);
     result.comparison = words(getElementById("price-summary"));
     result.quickPrice = words(getElementById("value-preview"));
-    run(`renderCardReview({...current(), price_ungraded:"4.25", review_summary: {source:"scan",grade:8,
+    run(`renderCardReview({...current(), price_product:"entered by hand", price_ungraded:"4.25", review_summary: {source:"scan",grade:8,
         comparison:{grade:null,raw:425,fee:2500,break_even:2925}}})`);
     result.unpriced = words(getElementById("price-summary"));
     result.marks = run('borderShare({border_marks:"0.13"})');
@@ -3170,7 +3170,7 @@ async function verifyScanPolling() {
     const run = script => vm.runInContext(script, page);
     const old = run("({cards:state.cards, home:state.home, settings:state.settings, rescan_session:state.rescan_session})");
     const card = {card_id:"handled", batch:"A", scanned_at:"test", edit_version:"edit", image_revision:"image",
-      year:"1976", closer_look:"Check the corners", price_ungraded:"0.50", price_psa10:"500", scan_grade:"9"};
+      year:"1976", closer_look:"Check the corners", price_product:"entered by hand", price_ungraded:"0.50", price_psa10:"500", scan_grade:"9"};
     const note = "looked up by its card number alone: the card's name was not read with certainty";
     const pulls = (kind, state = "waiting") => [{card_id:card.card_id, kinds:[kind], state}];
     const drafts = run("cardEdits");
@@ -3190,7 +3190,8 @@ async function verifyScanPolling() {
       run('state.home={...state.home,storage:{pulls:[]}}; state.settings={fee:25,min_gain:50,keep_value:5}; state.rescan_session=null');
       check({},false);
       check({price_unconfirmed:true,price_ungraded:"",worth:"",submission_eligible:false},true);
-      check({price_note:"Additional check; " + note},true);
+      check({price_product:""},true);
+      check({price_product:"price guide: Fixture", price_note:"Additional check; " + note},true);
       check({price_note:note,price_product:"entered by hand"},false);
       check({price_unconfirmed:"false"},true);
       for (const fields of [{feeder_hold:"Same-copy hold"}, {worth_grading:true}, {set_aside:"Pull"},
@@ -3296,6 +3297,29 @@ async function verifyScanPolling() {
     const guide = {...automatic, card_number:"574", player:"RICKEY HENDERSON",
       card_code:"1981-FLEER-574-HENDERSON", price_product:"price guide: RICKEY HENDERSON #574 (fixture)"};
     assert.equal(gain(guide),115);
+    const bound = {...guide, year:"1981", brand:"FLEER", price_binding:"a".repeat(64)};
+    const conflict = {identify_note:"Check the sport and series before choosing the set."};
+    assert.equal(gain(bound),115);
+    for (const fields of [{year:""}, {brand:""}, {card_number:""}, {card_number:undefined}, {price_product:""},
+        {price_product:" ", price_binding:""}, {year:"1982"}, {brand:"TOPPS"}, conflict,
+        {price_note:"Comparison only. Confirm the complete title and printing before using this price."},
+        {price_product:"price guide: RICKEY HENDERSON (GOLD) #574"}]) {
+      const stale = {...bound,...fields};
+      withheld(stale);
+      assert.equal(rawQuote(stale),null);
+      assert.match(queue([stale]), /No supported gain/);
+    }
+    for (const side of ["front_file","back_file"]) {
+      const partial = {...bound,[side]:""};
+      withheld(partial);
+      assert.match(queue([partial]),/No supported gain/);
+    }
+    assert.equal(rawQuote({price_ungraded:"7"}),7);
+    assert.equal(rawQuote({card_id:"unknown", price_ungraded:"7"}),null);
+    const manualConflict = {...bound,...conflict,price_product:"entered by hand"};
+    assert.equal(gain(manualConflict),115);
+    assert.ok(!worthGrading(manualConflict));
+    assert.notEqual(gradeSummary(manualConflict).recommendation,"Consider grading");
     assert.match(gradeSummary({...numberOnly, price_unconfirmed:false}).reason,/only the card number/);
     for (const changes of [{price_binding:"review"}, {player:"DAVE FROST", price_binding:"a".repeat(64)},
         {card_code:"1981-FLEER-574-FROST"}, {card_code:"1981-FLEER-123-HENDERSON"}, {card_number:"431"},
@@ -3320,11 +3344,65 @@ async function verifyScanPolling() {
     for (const c of [exact, model]) {
       assert.equal(gain(c),115);
       assert.equal(expectedNet(c),115);
-      assert.ok(worthGrading(c));
+      assert.equal(worthGrading(c), c === exact); // No distribution to support an AI recommendation yet.
       assert.match(queue([c]), /\+\$115.00/);
       withheld({...c, price_psa8:"", price_psa7:"150", judged_grade:"7"});
       withheld({...c, submission_eligible:false});
     }
+    // A quote at one selected grade is separate from the full model distribution.
+    const probabilities = values => ({...Object.fromEntries(Array.from({length:10}, (_, i) => [i + 1, 0])), ...values});
+    const ev = {expected_value:150, expected_net:115, raw_value:10, fee:25, p_covered:1};
+    const estimate = {...model, scan_grade:"10", grade_review:{...model.grade_review,ceiling:10},
+      ai_prob_map:probabilities({8:1}), ai_ev:{...ev,fully_quoted:true},
+      review_summary:{...model.review_summary,source:"ai"}};
+    const panel = c => { run("renderAiPanel")(c); return words($("ai-panel")); };
+    for (const legacy of [estimate,{...estimate,ai_ev:ev},
+        {...estimate,ai_ev:{...ev,p_covered:.9995},ai_prob_map:probabilities({8:.9995})}]) {
+      assert.equal(gradeSummary(legacy).recommendation,"Consider grading");
+      assert.ok(worthGrading(legacy));
+      assert.equal(expectedNet(legacy),115);
+      assert.match(panel(legacy),/Exact price coverage 100%/);
+    }
+    const tie = {...estimate, price_psa9:"150.01", ai_prob_map:probabilities({8:.5,9:.5}),
+      ai_ev:{...estimate.ai_ev,expected_value:150.01,expected_net:115.01}};
+    assert.equal(expectedNet(tie),115.01);
+    assert.match(panel(tie),/Expected graded value.*\$150.01/);
+    for (const tail of [.0001,.0004,.0005,.0006]) {
+      const gap = {...estimate,price_psa9:"5000",ai_prob_map:probabilities({8:(10000-tail*10000)/10000,10:tail})};
+      for (const c of [gap, {...gap,ai_ev:{...ev,p_covered:1-tail}}, {...gap,ai_ev:{...ev,fully_quoted:false}}]) {
+        assert.equal(gain(c),115);
+        assert.match(queue([c]),/\+\$115.00/);
+        assert.equal(expectedNet(c),null);
+        assert.ok(!worthGrading(c));
+        assert.doesNotMatch(setAsideReason(c),/worth grading/i);
+        assert.equal(gradeSummary(c).recommendation,"Check graded prices");
+        assert.match(panel(c),/Exact price coverage 99\./);
+        assert.doesNotMatch(panel(c),/100%|Expected graded value/);
+      }
+    }
+    const tiny = {...estimate, ai_prob_map:probabilities({8:.9999999,10:1e-7})};
+    assert.match(panel(tiny), /Exact price coverage incomplete/);
+    assert.equal(expectedNet({...tiny,price_psa10:"50150"}),115.01);
+    const incomplete = {...estimate, ai_ev:{...ev,fully_quoted:false}};
+    for (const c of [incomplete, {...estimate,ai_prob_map:probabilities({8:.7})},
+        {...estimate,ai_prob_map:probabilities({8:1,9:.00001})}, {...estimate,ai_prob_map:{8:1}},
+        {...estimate,ai_prob_map:probabilities({8:.9999,10:.0001}),price_psa10:"200",condition_grade:"9"}]) {
+      assert.equal(expectedNet(c),null);
+      assert.notEqual(gradeSummary(c).recommendation,"Consider grading");
+      assert.doesNotMatch(panel(c),/Exact price coverage 100%|Expected graded value/);
+    }
+    assert.equal(expectedNet({...incomplete,own_grade:"8"}),115);
+    for (const [change, result] of [[{price_psa8:"11"},-24],[{price_ungraded:"148"},-23]]) {
+      const update = {...estimate,...change};
+      assert.equal(expectedNet(update),result);
+      assert.doesNotMatch(table(update),/\+?\$115/);
+      assert.doesNotMatch(panel(update),/\$115/);
+      assert.notEqual(gradeSummary(update).recommendation,"Consider grading");
+    }
+    run("state.settings.fee=200");
+    assert.equal(expectedNet(estimate),-60);
+    assert.match(panel(estimate),/−\$60\.00/);
+    run("state.settings.fee=25");
     // Individual edits can leave previous amounts and prose alongside a new raw quote.
     const stale = {...automatic, price_product:"entered by hand", price_ungraded:"148", worth:"148"};
     assert.equal(gain(stale),-23);
@@ -3430,7 +3508,9 @@ async function verifyScanPolling() {
       assert.equal(gain10({...c, scan_grade:"10"}),null);
       const possible = {...c, scan_grade:"10", grade_review:{...c.grade_review, ceiling:10}};
       assert.equal(gain10(possible),465);
-      assert.ok(longShot(possible));
+      assert.equal(longShot(possible),!!c.own_grade);
+      if (!c.own_grade) assert.ok(longShot({...possible, ai_prob_map:probabilities({9:1}),
+        ai_ev:{expected_value:35,expected_net:0,raw_value:10,fee:25,p_covered:1,fully_quoted:true}}));
     }
     // Planner prices remain visible even where the limit rules out the proceeds.
     const planner = run("gradeLadder");
@@ -3445,6 +3525,58 @@ async function verifyScanPolling() {
       assert.doesNotMatch(output, /\$475|\$465/);
     }
     assert.match(words(planner({ladder:[high]}, allowed)), /\$475.00 +\+\$465.00/);
+    // Keep the server's proposal intact. A stale or partially priced offer must
+    // be reloaded, even if the library changed after the confirmation appeared.
+    const oldGrading = run("({...grading})"), fetchBefore = page.fetch, sent = [];
+    const id = estimate.card_id;
+    const item = {card_id:id,raw:1000,gain:11500,group:"ready",in_focus:true,reason:"Gain $115",
+      inspection:{checks:{},note:""}, ladder:[{grade:8,price:15000,net:12500,gain:11500}],cost:2500};
+    const proposal = {fee:2500,target:5000,items:[item],plan:{ids:[],proposed:[id],shipping:0,insurance:0,total:0,
+      can_queue:false,blocked:[],changed:[]}};
+    const draft = {...proposal,plan:{...proposal.plan,ids:[id],can_queue:true,total:2500,gain:11500}};
+    const showPlan = (data, card) => {
+      page.testPlan = data;
+      page.planCard = card;
+      run('state.cards=[planCard]; Object.assign(grading,{data:testPlan,page:"plan",library:state.home.source.key}); drawGrading()');
+      return words($("grading-actions"));
+    };
+    try {
+      page.fetch = async (url,options) => {
+        sent.push([url,JSON.parse(options.body)]);
+        throw new Error("Offline test");
+      };
+      assert.match(showPlan(proposal,estimate),/Use 1 card/);
+      for (const c of [incomplete,manualConflict,{...estimate,price_ungraded:"148"},{...estimate,grading_status:"submitted"}]) {
+        assert.doesNotMatch(showPlan(proposal,c),/Use 1 card/);
+        await run('gradingRequest("propose",{card_ids:grading.data.plan.proposed})');
+        showPlan(draft,c);
+        assert.doesNotMatch(words($("grading-body")), /Est. vs. raw \+\$115|Gain \$115/);
+        assert.ok($("grading-actions").children.at(-1).disabled);
+      }
+      showPlan(draft,{...estimate,price_ungraded:"148"});
+      run('gradeGo("card",planCard.card_id)');
+      assert.match(words($("grading-body")), /Prices or fees changed/);
+      assert.doesNotMatch(words($("grading-body")), /\$115/);
+      showPlan(draft,estimate);
+      assert.ok(!$("grading-actions").children.at(-1).disabled);
+      $("grading-actions").children.at(-1).onclick();
+      page.planCard = incomplete;
+      run("state.cards=[planCard]");
+      await $("grading-actions").children.at(-1).onclick();
+      assert.deepEqual(sent,[]);
+      assert.match($("grading-note").textContent,/Reload to check/);
+      showPlan(proposal,estimate);
+      await $("grading-actions").children.at(-1).onclick();
+      showPlan(draft,estimate);
+      $("grading-actions").children.at(-1).onclick();
+      await $("grading-actions").children.at(-1).onclick();
+      assert.deepEqual(sent.map(([url,b]) => [url,b.action,b.card_ids,b.confirmed]), [
+        ["/api/grading-center","propose",[id],undefined], ["/api/grading-center","queue",[id],true]]);
+    } finally {
+      page.fetch = fetchBefore;
+      page.originalGrading = oldGrading;
+      run("Object.assign(grading,originalGrading)");
+    }
     report.pricingEvidence = {legacyHeld:true, manualGain:gain(byHand), mixed:queue([exact,pending],"230.00"),
       ceilingHeld:true, higherHeld:true};
     Object.assign($("filter"), {value:filter, selectedOptions});
@@ -3465,7 +3597,7 @@ async function verifyScanPolling() {
       ai_ev:{expected_net:888}, worth_grading:true, grading_gain:"888", price_ungraded:"2", value:"4",
       review_summary:{source:"ai", grade:10, interval:{low:9,high:10,share:1}, recommendation:"Consider grading",
         reason:"Stale", comparison:{grade:10,price:88800,gain:88800}}};
-    const allowed = {...card, card_id:"allowed", batch:"B", grade_review:{...review, ai_paused:false}};
+    const allowed = {...card, card_id:"allowed", batch:"B", price_product:"entered by hand", grade_review:{...review, ai_paused:false}};
     const noScore = /AI (?:estimate |grade )?10|Scan (?:limit |≤)10|Up to 10|Get AI grade|Grade again|Consider grading|Stale|888|High confidence/;
     assert.equal(aiGradingPaused({...card,grade_review:review}), false);
     assert.equal(aiGradingPaused(allowed), false);
@@ -3493,10 +3625,12 @@ async function verifyScanPolling() {
     }
     const priced = {...allowed, own_grade:"8", judged_grade:"8", judged_price:"150", grading_gain:"115", worth_grading:true,
       price_psa8:"150", price_psa7:"125", ai_grade:"7", value:"30", price_ungraded:"10", worth:"30",
+      ai_prob_map:Object.fromEntries(Array.from({length:10}, (_, i) => [i+1,i === 6 ? 1 : 0])),
       ai_ev:{raw_value:30,expected_net:70,expected_value:125,fee:25,p_covered:1,p_profitable:1}};
     assert.equal(expectedNet(priced),115);
     assert.doesNotMatch(words(tile(priced)), /\bEV\b/);
     assert.equal(expectedNet({...priced, own_grade:""}),90);
+    assert.equal(expectedNet({...priced, own_grade:"",ai_prob_map:null}),null);
     assert.equal(expectedNet({...priced, own_grade:"", ai_ev:{...priced.ai_ev,p_covered:.7}}),null);
     assert.equal(expectedNet({...priced, price_ungraded:""}),null);
     assert.equal(expectedNet({...priced, judged_grade:"7",judged_price:"125"}),null);
@@ -3568,6 +3702,74 @@ async function verifyScanPolling() {
     await pending;
     assert.ok(run("aiGradingPaused(current()) && !current().ai_grade"));
     assert.match($("own-grade-help").textContent,/Automatic grading stays paused/);
+    const before = {...allowed,edit_version:"before",price_ungraded:"10",ai_grade:"8"};
+    const reply = {...before,edit_version:"grade-reply",ai_grade:"7"};
+    const response = value => ({ok:true, json:async () => value});
+    page.beforeGrade = run("state");
+    page.gradeInput = before;
+    const start = () => run('state={...beforeGrade,cards:[{...gradeInput}],settings:{...beforeGrade.settings}};' +
+      'selected="allowed"; refreshPending=false');
+    const gradePath = "/api/card/allowed/ai_grade";
+    let deliver, finishRead;
+    page.fetch = async url => {
+      if (url === gradePath) return new Promise(resolve => { deliver = () => resolve(response(reply)); });
+      if (url === "/api/state") return new Promise(resolve => { finishRead = resolve; });
+      throw Error("Unexpected grade request " + url);
+    };
+    start();
+    const valid = aiGradeCurrentCard();
+    deliver();
+    await valid;
+    assert.equal(run("current().edit_version"),"grade-reply");
+    // A restored value in a newer snapshot is still newer. In-place edits and
+    // a fee or library change are not always accompanied by a new card version.
+    for (const update of ['current().price_ungraded="148"', 'current().grading_status="submitted"',
+        'state.settings.fee=200', 'state.settings.min_gain=400', 'state.library+="-changed"',
+        'state.home={...state.home,source:{...state.home.source,key:"other"}}',
+        'state.cards=[{...current()}]', 'state={...state}', 'state.jobs={...state.jobs,revision:"newer"}']) {
+      start();
+      const task = aiGradeCurrentCard();
+      run(update);
+      deliver();
+      await task;
+      assert.equal(run("current().edit_version"),"before",update);
+      assert.ok(run("refreshPending && !aiGradingCard"));
+    }
+    start();
+    const duringRead = aiGradeCurrentCard(), reading = run("refresh()");
+    deliver();
+    await duringRead;
+    assert.equal(run("current().edit_version"),"before");
+    finishRead(response({...page.beforeGrade,cards:[{...before,edit_version:"newer",price_ungraded:"148"}]}));
+    await reading;
+    assert.equal(run("current().edit_version"),"newer");
+    start();
+    const heldGrade = aiGradeCurrentCard(), timer = run("hold(2000); held");
+    deliver();
+    await settled();
+    run('state.cards=[{...current(),edit_version:"during-click"}]');
+    timers[timer - 1]();
+    await heldGrade;
+    assert.equal(run("current().edit_version"),"during-click");
+    // The write might have succeeded even when its reply and the first
+    // recovery read both failed. Only repeat the read.
+    start();
+    const attempts = [];
+    page.fetch = async url => {
+      attempts.push(url);
+      if (attempts.length <= 2) throw new TypeError("Lost response");
+      // The bundled preview starts with two unknown service states. Give
+      // this recovery read explicit results so only the write and retry run.
+      return response({...page.beforeGrade,cards:[reply],
+        reader:{...page.beforeGrade.reader,reachable:false},grader:{...page.beforeGrade.grader,reachable:false}});
+    };
+    await aiGradeCurrentCard();
+    await run("tick()");
+    assert.ok(run("refreshPending && current().edit_version === 'before'"));
+    await run("tick()");
+    assert.deepEqual(attempts,[gradePath,"/api/state","/api/state"]);
+    assert.ok(run("!refreshPending && current().edit_version === 'grade-reply'"));
+    run("state=beforeGrade");
     page.fetch = ordinary;
     report.gradeHolds = {held:true, selected:posted[0][1].card_ids, lateIgnored:true};
   }
