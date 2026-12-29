@@ -114,14 +114,32 @@ class Load:
             raise CaptureError("The scanner manifest changed during review. Keep both copies.")
         _verify_files(self.source, archive, self.record, strict=not self.external)
 
-    def already_added(self, rows: list[dict]) -> bool:
+    def already_added(self, library: Path, rows: list[dict]) -> bool:
         """The same bytes can arrive from a moved saved folder. Never combine two fresh acquisitions."""
-        existing = [row for row in rows if row.get("load_id") == self.key
-                    or (self.replay and row.get("source_digest") == self.record["source_digest"])]
+        existing = [row for row in rows if row.get("load_id") == self.key]
+        if any(r.get("source_digest") and r["source_digest"] != self.record["source_digest"] for r in existing):
+            raise CaptureError("An earlier load has this ID but different pages. Keep both transfers for review.")
+        if not existing and self.replay:
+            existing = [row for row in rows if row.get("source_digest") == self.record["source_digest"]]
+            if len({r.get("load_id") for r in existing}) > 1:
+                raise CaptureError("These files match several acquisitions. Keep the saved pages and check the loads.")
         if not existing:
             return False
         if len(existing) != self.record["cards"]:
             raise CaptureError("Part of this transfer is in the library. Reconcile the saved load first.")
+        root = library.resolve()
+        for row in existing:
+            for side in ("front", "back"):
+                if not row.get(side + "_original"):
+                    continue
+                path = root / (row.get(side + "_file") or "")
+                if path.resolve() != path or not path.is_relative_to(root / "images") or not path.is_file():
+                    raise CaptureError("A saved crop is missing. Keep the original transfer and repair the card.")
+                try:
+                    with Image.open(path) as image:
+                        image.load()
+                except (OSError, ValueError, Image.DecompressionBombError) as error:
+                    raise CaptureError("A saved crop is unreadable. Keep the original transfer for repair.") from error
         return True
 
 
@@ -304,6 +322,8 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict, meta
                     stated = scans.stated_dpi(image)
                     if image.format != "TIFF" or image.n_frames != 1:
                         raise CaptureError(f"Expected one TIFF frame in {name}. Check all sides before pairing.")
+                    # A complete TIFF header does not guarantee that the last strip arrived.
+                    image.load()
                     if stated and stated_dpi and abs(stated - stated_dpi) > 1:
                         raise CaptureError("The scanner pages disagree on resolution. Check both sides.")
                     stated_dpi = stated or stated_dpi
@@ -336,15 +356,31 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
     receipts = [name for name in RECEIPTS if (folder / name).exists() or (folder / name).is_symlink()]
     names = tifs + jpgs + receipts
     external = not key
-    if (folder / "manifest.json").exists():
+    if any((folder / name).is_symlink() or not (folder / name).is_file() for name in names):
+        raise CaptureError("The scanner folder must contain regular files.")
+    if (folder / "manifest.json").exists() or (folder / "manifest.json").is_symlink():
         original = read_object(folder / "manifest.json")
         if (not isinstance(original.get("files"), dict) or set(original["files"]) != set(names)
                 or any(digest(folder / name) != original["files"][name] for name in names)):
             raise CaptureError("The source archive changed. Check its original manifest before importing.")
+        settings = original.get("settings")
+        if (original.get("version") != 1 or original.get("pages") != tifs or not isinstance(settings, dict)
+                or any(type(settings.get(k, False)) is not bool for k in ("protected", "single_sided", "photo"))
+                or settings.get("turned_sides", []) not in ([], ["front"], ["back"])
+                or original.get("cards") != (len(tifs) if settings.get("single_sided") else (len(tifs) + 1) // 2)
+                or (meta.get("single_sided") and not settings.get("single_sided"))):
+            raise CaptureError("The archived page settings disagree. Check the original load and its side order.")
+        if (folder.resolve().parent == library.resolve() / ARCHIVES
+                and folder.name == original.get("load_id") and re.fullmatch("[a-f0-9]{32}", folder.name)):
+            # An archive opened from this very library already has a unique acquisition ID.
+            # Reusing a content-based ID here could select a different, moved copy of the same files.
+            key = folder.name
+            meta = settings | meta
+        # Preserve capture facts but never carry a target, previous library ID or authorization across libraries.
+        meta = {k: settings[k] for k in ("single_sided", "turned_sides", "dpi", "pilot_cards",
+                                         "protected", "photo") if k in settings} | meta
     if not external:
         _check_contents(folder, set(names) | {".scanning"})
-    if any((folder / name).is_symlink() or not (folder / name).is_file() for name in names):
-        raise CaptureError("The scanner folder must contain regular files.")
     base = library / ARCHIVES
     if base.resolve() != library.resolve() / ARCHIVES:
         raise CaptureError("Cannot store scanner evidence outside the library.")

@@ -22,6 +22,7 @@ from card_grading import (  # noqa: E402
 )
 from card_grading.app_settings import ApiError, Job  # noqa: E402
 
+SCAN_ENTRY = capture.scan_pages
 DEVICE = "epsonds:net:127.0.0.1"
 PILOT = dict(batch="Stack", device=DEVICE, resolution=600, single_sided=False, full_area=False,
              pilot_cards=1, loose_confirmed=True, request_id="first-feed-confirmation")
@@ -474,3 +475,176 @@ def test_conventional_transport_never_drops_partial_or_extra_rgb_rows(size):
     with pytest.raises(RuntimeError, match="Unexpected SANE page length"):
         sane_client._frame_to_image(params, bytes(size))
     assert sane_client._frame_to_image(params, bytes(18)).size == (2, 3)
+
+
+def test_each_physical_entry_requires_an_explicit_confirmation(tmp_path, monkeypatch):
+    from card_grading import sane_client
+    monkeypatch.setattr(capture, "find_scanner", forbidden)
+    monkeypatch.setattr(capture, "list_scanners", forbidden)
+    monkeypatch.setattr(capture.subprocess, "Popen", forbidden)
+    monkeypatch.setattr(sane_client, "_load_libsane", forbidden)
+    with pytest.raises(SystemExit):
+        capture.main(["--library", str(tmp_path), "--batch", "Box"])
+    with pytest.raises(SystemExit):
+        sane_client.main(["scan", "--device", DEVICE, "--output-dir", str(tmp_path)])
+    for invalid in (False, None, 1, "true"):
+        with pytest.raises(capture.CaptureError, match="Confirm"):
+            SCAN_ENTRY(tmp_path, operator_confirmed=invalid)
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_second_look_target_becoming_protected_stops_before_feed(tmp_path, monkeypatch, late):
+    original, = capture.import_folder(pages(tmp_path / "source")[0].parent, tmp_path, "Stack")
+    api = sync_api(tmp_path)
+    plugin = tmp_path / "stub"
+    plugin.touch()
+    monkeypatch.setattr(card_driver, "PLUGIN", plugin)
+
+    def change():
+        api.update_card(original["card_id"], {"protection": "manual"})
+
+    def discover():
+        if not late:
+            change()
+        return [{"device": DEVICE, "preferred": True}]
+
+    real = scanner_evidence.atomic_json
+
+    def save(path, payload):
+        real(path, payload)
+        if late and path.name == "request.json":
+            change()
+
+    monkeypatch.setattr(capture, "list_scanners", discover)
+    monkeypatch.setattr(scanner_evidence, "atomic_json", save)
+    with pytest.raises(ApiError, match="protected"):
+        api.scan(PILOT | {"rescan_target": original["card_id"], "second_look": True}, pilot=True)
+    assert not app.list_failed_scans(tmp_path)
+    api.close()
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_interrupted_distinct_confirmed_request_keeps_its_own_acquisition(tmp_path, monkeypatch, second):
+    monkeypatch.setattr(capture, "scan_pages", pages)
+    first, = capture.scan_into_library(tmp_path, "Box", device=DEVICE, request_id="load-a-01", operator_confirmed=True)
+    options = {"second_look": "yes", "rescan_target": first["card_id"]} if second else None
+
+    def cancel(*a):
+        raise capture.ReviewStopped("Keep for later")
+
+    with pytest.raises(capture.ReviewStopped):
+        capture.scan_into_library(tmp_path, "Box", device=DEVICE, request_id="load-b-01", operator_confirmed=True,
+                                  on_check=cancel, rescan=options)
+    saved, = app.list_failed_scans(tmp_path)
+    monkeypatch.setattr(capture, "scan_pages", forbidden)
+    api = sync_api(tmp_path)
+    api.retry_failed_scan({"name": saved["name"]})
+    original, new = app.read_catalogue(tmp_path)[1]
+    assert original["source_digest"] == new["source_digest"] and original["load_id"] != new["load_id"]
+    assert new["card_id"] == "Box-0002" and (new.get("rescan_target") or "") == (first["card_id"] if second else "")
+    assert not app.list_failed_scans(tmp_path)
+    assert len(list((tmp_path / scanner_evidence.ARCHIVES).glob("*/manifest.json"))) == 2
+    api.close()
+
+
+@pytest.mark.parametrize("fronts, protected", [(True, False), (False, True), (True, True)])
+def test_restoring_an_archive_preserves_side_count_and_protection(tmp_path, fronts, protected):
+    from card_grading import grader
+    source = tmp_path / "scan"
+    pages(source)
+    original = capture.import_folder(source, tmp_path, "A", single_sided=fronts, protected=protected)
+    archive = tmp_path / scanner_evidence.ARCHIVES / original[0]["load_id"]
+    restored = capture.import_folder(archive, tmp_path / "new", "B")
+    assert len(original) == len(restored) == (2 if fronts else 1)
+    for row in restored:
+        assert bool(row["back_file"]) is not fronts
+        assert bool(row.get("protection")) is protected
+        assert not grader.batch_eligible(row)
+    if protected:
+        with pytest.raises(capture.CaptureError, match="protected"):
+            capture.import_folder(archive, tmp_path / "third", "C", rescan={"second_look": "yes"})
+
+
+def test_unreadable_last_strip_does_not_publish_or_consume_the_spool(tmp_path):
+    saved = tmp_path / capture.FAILED_SCANS_DIR / "Stack-20261228-100000"
+    first, last = pages(saved)
+    last.write_bytes(last.read_bytes()[:-3000])
+    with pytest.raises(capture.CaptureError, match="Cannot read scanner page"):
+        capture.import_folder(saved, tmp_path, "Stack")
+    assert first.is_file() and last.is_file() and not app.read_catalogue(tmp_path)[1]
+
+
+@pytest.mark.parametrize("degrees", [90, 180, 270])
+def test_one_face_rotated_cannot_act_as_its_own_back(tmp_path, degrees):
+    from card_grading import grader
+    first, second = pages(tmp_path / "inputs")
+    with Image.open(first) as image:
+        image.paste((120, 144, 9), (50, 200, 200, 540))
+        image.save(tmp_path / "copy.tif", dpi=(300, 300))
+        image.rotate(degrees, expand=True).save(second, dpi=(300, 300))
+    shutil.copyfile(tmp_path / "copy.tif", first)
+    row, = capture.import_folder(first.parent, tmp_path, "Test")
+    assert capture.pair_flagged(row) and not grader.batch_eligible(row)
+    assert not app_cards.measured_row(tmp_path, row) and not identify.needs_read(row)
+
+
+def test_known_pages_of_different_acquisitions_trigger_a_persistent_pair_hold(tmp_path):
+    first = pages(tmp_path / "first")
+    other = pages(tmp_path / "other")
+    for i, path in enumerate(other):
+        Image.new("RGB", (750, 1050), (121 + 45 * i, 52, 29)).save(path, dpi=(300, 300))
+    for paths in (first, other):
+        capture.import_folder(paths[0].parent, tmp_path, "Stack")
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    for path in (first[0], other[1]):
+        shutil.copyfile(path, mixed / path.name)
+    suspect, = capture.import_folder(mixed, tmp_path, "Stack")
+    assert capture.pair_flagged(suspect) and "different saved pairs" in suspect["note"]
+    assert not app_cards.measured_row(tmp_path, suspect)
+
+
+def test_lossy_working_crops_do_not_identify_an_exact_source_replay(tmp_path):
+    def load(name, edit):
+        paths = pages(tmp_path / name)
+        for i, path in enumerate(paths):
+            with Image.open(path) as original:
+                image = original.copy()
+            if edit:
+                pixel = image.getpixel((60, 66))
+                image.putpixel((60, 66), (pixel[0] ^ 1, *pixel[1:]))
+            image.save(path.with_name("card_" + ("front" if i == 0 else "back") + ".tif"), dpi=(300, 300))
+            path.unlink()
+        return capture.import_folder(paths[0].parent, tmp_path, "Box")[0]
+    a, b = load("first", False), load("second", True)
+    for side in ("front", "back"):
+        assert a[side + "_input_sha256"] != b[side + "_input_sha256"]
+        assert (tmp_path / a[side + "_file"]).read_bytes() == (tmp_path / b[side + "_file"]).read_bytes()
+    assert not rescan_center._exact_replay(tmp_path, a, b)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_retry_after_publication_never_discards_a_load_with_damaged_crops(tmp_path, monkeypatch, missing):
+    monkeypatch.setattr(capture, "scan_pages", pages)
+
+    def leave_spool(*args):
+        raise OSError("simulated failure after commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "retire_saved_scan", leave_spool)
+        with pytest.raises(capture.CaptureError, match="added"):
+            capture.scan_into_library(tmp_path, "Box", device=DEVICE, operator_confirmed=True)
+    row, = app.read_catalogue(tmp_path)[1]
+    path = tmp_path / row["front_file"]
+    if missing:
+        path.unlink()
+    else:
+        path.write_bytes(b"corrupted")
+    folder, = app.list_failed_scans(tmp_path)
+    api = sync_api(tmp_path)
+    with pytest.raises(capture.CaptureError, match="crop"):
+        api.retry_failed_scan({"name": folder["name"]})
+    assert app.list_failed_scans(tmp_path) and len(app.read_catalogue(tmp_path)[1]) == 1
+    assert capture.archived_source(tmp_path, row, "front") is not None
+    api.close()

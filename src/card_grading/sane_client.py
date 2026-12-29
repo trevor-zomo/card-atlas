@@ -595,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
     inspect_p = sub.add_parser("inspect", help="Read FF-680W capabilities without starting the feeder")
     inspect_p.add_argument("--device", required=True)
     scan_p = sub.add_parser("scan")
+    scan_p.add_argument("--confirm-loose", action="store_true", required=True,
+                        help="Confirm this pass contains only eligible loose paper, never plastic or valuable cards.")
     scan_p.add_argument("--device", required=True)
     scan_p.add_argument("--output-dir", required=True)
     scan_p.add_argument("--source", default="ADF Duplex")

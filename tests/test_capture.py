@@ -384,7 +384,7 @@ def test_fronts_of_fed_cards_are_turned_the_right_way_up(tmp_path, monkeypatch):
         library = tmp_path / ("flipped" if arguments else "plain")
         run, _ = fake_scanimage([front, back])
         monkeypatch.setattr(capture.subprocess, "run", run)
-        capture.main(["--library", str(library), "--batch", "box06", *arguments])
+        capture.main(["--confirm-loose", "--library", str(library), "--batch", "box06", *arguments])
         (row,) = read_catalogue(library)
         assert row["status"] == "ok"
         tops = []
@@ -425,7 +425,8 @@ def test_scanning_the_feeder_fills_the_library(tmp_path, monkeypatch):
     run, calls = fake_scanimage([front, back, front, back])
     monkeypatch.setattr(capture.subprocess, "run", run)
 
-    capture.main(["--library", str(tmp_path), "--batch", "box02", "--device", "epsonds:libusb:001:004",
+    capture.main(["--confirm-loose", "--library", str(tmp_path),
+                  "--batch", "box02", "--device", "epsonds:libusb:001:004",
                   "--scanimage_option=--depth=8"])
 
     (command,) = calls
@@ -448,8 +449,9 @@ def test_scanimage_calibration_caps_the_pair_and_leaves_stack_commands_alone(tmp
     run, commands = fake_scanimage([card, card])
     monkeypatch.setattr(capture.subprocess, "run", run)
     device = "epsonds:libusb:001:004"
-    capture.scan_pages(tmp_path, device=device, calibration=True, scan_area_mm=None, resolution=600)
-    capture.scan_pages(tmp_path, device=device)
+    capture.scan_pages(tmp_path, operator_confirmed=True,
+                       device=device, calibration=True, scan_area_mm=None, resolution=600)
+    capture.scan_pages(tmp_path, operator_confirmed=True, device=device)
     test, ordinary = commands
     assert "--batch-count=2" in test and "ADF Duplex" in test and "600" in test
     assert "-x" not in test and "-y" not in test and "--adf-crp=yes" not in test
@@ -471,7 +473,7 @@ def test_ten_card_calibration_is_explicit_and_capped_even_on_scanimage(tmp_path,
         capture.scan_pages(tmp_path, device=device, calibration_cards=10)
     with pytest.raises(capture.CaptureError):
         capture.scan_pages(tmp_path, calibration=True, calibration_cards=10)
-    capture.scan_pages(tmp_path, device=device, calibration=True, calibration_cards=10)
+    capture.scan_pages(tmp_path, operator_confirmed=True, device=device, calibration=True, calibration_cards=10)
     command, = commands
     assert "--batch-count=20" in command and "ADF Duplex" in command
 
@@ -497,7 +499,8 @@ def test_wifi_fallback_checks_a_new_address_after_the_quick_probe(monkeypatch):
 def test_fronts_only_full_area_and_driver_crop(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40), size=(1500, 2100))] * 3, page_dpi=600)
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box03", "--single_sided", "--resolution", "600",
+    capture.main(["--confirm-loose", "--library", str(tmp_path),
+                  "--batch", "box03", "--single_sided", "--resolution", "600",
                   "--full_area", "--driver_crop"])
     rows = read_catalogue(tmp_path)
     assert len(rows) == 3 and all(row["note"] == "no back image" for row in rows)
@@ -512,13 +515,13 @@ def test_the_card_scanner_is_preferred_over_other_scanners(tmp_path, monkeypatch
     card = make_card((200, 40, 40), size=(750, 1050))
     run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32", "epsonds:libusb:000:014"])
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box04"])
+    capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
     assert calls[0][:3] == ["scanimage", "--device-name", "epsonds:libusb:000:014"]
 
     # without an Epson document scanner the choice is left to scanimage
     run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32"])
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box04"])
+    capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
     assert "--device-name" not in calls[0]
 
 
@@ -526,7 +529,7 @@ def test_pages_that_state_no_resolution_get_the_scan_resolution(tmp_path, monkey
     card = make_card((200, 40, 40), size=(750, 1050))
     run, _ = fake_scanimage([card, card], page_dpi=None)
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--library", str(tmp_path), "--batch", "box05"])
+    capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box05"])
     assert [(row["status"], row["dpi"]) for row in read_catalogue(tmp_path)] == [("ok", "300")]
 
 
@@ -536,15 +539,15 @@ def test_problems_are_reported_plainly(tmp_path, monkeypatch):
 
     monkeypatch.setattr(capture.subprocess, "run", missing)
     with pytest.raises(SystemExit, match="--from_folder"):
-        capture.main(["--library", str(tmp_path), "--batch", "box01"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box01"])
 
     run, _ = fake_scanimage([], stderr="scanimage: no SANE devices found")
     monkeypatch.setattr(capture.subprocess, "run", run)
     with pytest.raises(SystemExit, match="no SANE devices found"):
-        capture.main(["--library", str(tmp_path), "--batch", "box01"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box01"])
 
     with pytest.raises(SystemExit, match="600 dpi"):
-        capture.main(["--library", str(tmp_path), "--batch", "box01", "--resolution", "1200"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box01", "--resolution", "1200"])
     with pytest.raises(SystemExit, match="batch name"):
         capture.main(["--library", str(tmp_path), "--batch", "../elsewhere", "--from_folder", str(tmp_path)])
     assert not (tmp_path / capture.CATALOGUE_FILE).exists()
@@ -554,7 +557,7 @@ def test_batch_name_is_checked_before_the_scanner_runs(tmp_path, monkeypatch):
     run, calls = fake_scanimage([make_card((200, 40, 40))])
     monkeypatch.setattr(capture.subprocess, "run", run)
     with pytest.raises(SystemExit, match="batch name"):
-        capture.main(["--library", str(tmp_path), "--batch", "my box"])
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "my box"])
     assert calls == []
 
 
@@ -735,7 +738,7 @@ def test_pages_are_kept_when_they_cannot_be_added_to_the_library(tmp_path, monke
 
     monkeypatch.setattr(capture, "write_catalogue", full_disk)
     with pytest.raises(capture.CaptureError, match="No space left on device.*were kept in"):
-        capture.scan_into_library(tmp_path, "box01")
+        capture.scan_into_library(tmp_path, "box01", operator_confirmed=True)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     assert sorted(page.name for page in kept.iterdir()) == ["page_0001.tif", "page_0002.tif"]
 
@@ -1091,7 +1094,7 @@ def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(
                              fed_short_edge_first(print_card()), fed_short_edge_first(photo_card(2))])
     monkeypatch.setattr(capture.subprocess, "run", run)
     library = tmp_path / "library"
-    rows = capture.scan_into_library(library, "box01")
+    rows = capture.scan_into_library(library, "box01", operator_confirmed=True)
     assert [(row["status"], row["note"]) for row in rows] == [("ok", capture.NOTE_CUT_OFF)] * 2
     assert all(capture.is_cut_off(row) for row in rows) and not (library / capture.FAILED_SCANS_DIR).exists()
     for row in rows:
@@ -1192,7 +1195,7 @@ def test_list_scanners_handles_spaces_and_scan_pages_detects_jams_and_cancel(tmp
     jam_run, _ = fake_scanimage([make_card((200, 40, 40))], stderr="scanimage: sane_read: Document feeder jammed")
     monkeypatch.setattr(capture.subprocess, "run", jam_run)
     with pytest.raises(capture.CaptureError, match="jammed"):
-        capture.scan_pages(tmp_path, device="epsonds:libusb:001:004")
+        capture.scan_pages(tmp_path, operator_confirmed=True, device="epsonds:libusb:001:004")
 
     # Cooperative cancellation via Popen + stop_event terminates the process cleanly
     terminated = []
@@ -1217,7 +1220,8 @@ def test_list_scanners_handles_spaces_and_scan_pages_detects_jams_and_cancel(tmp
     stop.set()
     seen_procs = []
     with pytest.raises(capture.CaptureError, match="stopped"):
-        capture.scan_pages(tmp_path, device="epsonds:libusb:001:004", on_process=seen_procs.append, stop_event=stop)
+        capture.scan_pages(tmp_path, operator_confirmed=True,
+                           device="epsonds:libusb:001:004", on_process=seen_procs.append, stop_event=stop)
     assert terminated == [True] and seen_procs[-1] is None
 
 
@@ -1237,7 +1241,7 @@ def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_
     monkeypatch.setattr(capture, "write_catalogue", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")))
     saved = []
     with pytest.raises(capture.CaptureError, match="kept in"):
-        capture.scan_into_library(tmp_path, "retry01", resolution=600, on_saved=saved.append)
+        capture.scan_into_library(tmp_path, "retry01", resolution=600, on_saved=saved.append, operator_confirmed=True)
     monkeypatch.setattr(capture, "write_catalogue", orig_write)
     (kept,) = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
     assert saved == [kept.name] and capture.failed_batch(kept.name) == "retry01"
@@ -1274,7 +1278,8 @@ def test_a_page_that_the_disk_has_no_room_for_is_no_page_of_the_scan(tmp_path, m
         whole(image, path, **options)
 
     monkeypatch.setattr(Image.Image, "save", save)
-    assert sane_client.main(["scan", "--device", "epsonds:net:192.0.2.1", "--output-dir", str(tmp_path)]) != 0
+    assert sane_client.main(["scan", "--confirm-loose", "--device", "epsonds:net:192.0.2.1",
+                             "--output-dir", str(tmp_path)]) != 0
     assert [page.name for page in tmp_path.glob("*.tif")] == ["page_0001.tif"]
     with Image.open(tmp_path / "page_0001.tif") as page:
         assert page.size == (2, 3)

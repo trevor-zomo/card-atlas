@@ -115,7 +115,9 @@ def test_mixed_pairs_keep_exact_pages_and_exclude_both_faces_from_grading(tmp_pa
     page().save(scan, dpi=(300, 300))
     paper().save(plain, dpi=(300, 300))
     monkeypatch.setattr(capture, "backs_first", lambda margins: [True, False])
-    held, loose = capture.import_cards([capture.CardScan(plain, scan), capture.CardScan(plain, plain)],
+    back = tmp_path / "back.png"
+    paper((64, 57, 81)).save(back, dpi=(300, 300))
+    held, loose = capture.import_cards([capture.CardScan(plain, scan), capture.CardScan(plain, back)],
                                        tmp_path, "Box")
     assert held["protection"] == "detected" and held["status"] == "ok"
     assert not protection.held(loose) and not loose.get("front_original")
@@ -198,7 +200,9 @@ def test_photo_checks_import_and_retake_use_the_same_inner_crop_without_dpi(tmp_
 def test_manual_flag_excludes_stale_evidence_and_keeps_identification_and_guide_prices(tmp_path, serve_library):
     original = tmp_path / "scan.png"
     paper().save(original, dpi=(300, 300))
-    row, = capture.import_cards([capture.CardScan(original, original)], tmp_path, "Box")
+    back = tmp_path / "back.png"
+    paper((64, 57, 81)).save(back, dpi=(300, 300))
+    row, = capture.import_cards([capture.CardScan(original, back)], tmp_path, "Box")
     cid = row["card_id"]
     row.update(centering_worst="52", corners_seen="4", back_corners_seen="4", scan_grade="9",
                condition_grade="9", ai_grade="8", ai_model="stale", ai_probs="1 2 3", own_grade="7", value="11.00")

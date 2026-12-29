@@ -10,7 +10,7 @@ and a catalogue with one row per card:
 USAGE:
     # scan the cards in the feeder (Linux and macOS, needs SANE's scanimage; the Epson
     # FastFoto FF-680W is supported over USB or Wi-Fi). Start with the short edge first.
-    card-grading-scan --library ./my_cards --batch box01
+    card-grading-scan --library ./my_cards --batch box01 --confirm-loose
 
     # or import what the scanner's own software saved to a folder
     card-grading-scan --library ./my_cards --batch box01 --from_folder ./fastfoto_output
@@ -841,8 +841,6 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     enable cooperative cancellation (used by the web app), and ``on_pages`` is told how many
     pages the feeder has given so far, as they come. Calibration is bounded to one or ten duplex pairs.
     """
-    if operator_confirmed is False or (pilot_cards and operator_confirmed is not True):
-        raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
     if type(pilot_cards) is not int or pilot_cards not in (0, *card_driver.PILOT_COUNTS):
         raise CaptureError("Choose 1, 3, 4, 5 or 10 loose cards for the pilot.")
     if pilot_cards:
@@ -868,6 +866,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             raise CaptureError("The private FF-680W card driver has not been built on this computer")
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
+    if operator_confirmed is not True:
+        raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
     device = device or find_scanner()
     use_direct_libsane = (
         bool(device and device.startswith("epsonds:" if calibration else "epsonds:net:"))
@@ -877,7 +877,7 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     )
     if card_mode or use_direct_libsane:
         command = [
-            sys.executable, "-m", "card_grading.sane_client", "scan",
+            sys.executable, "-m", "card_grading.sane_client", "scan", "--confirm-loose",
             "--device", device,
             "--output-dir", str(folder),
             "--source", "ADF Duplex" if duplex else "ADF Front",
@@ -1223,8 +1223,10 @@ def swap_sides(library: Path, row: dict) -> None:
                 os.utime(path)   # so that what shows the images sees that they changed
     # Source pages are immutable and numbered in import order. Only the
     # references change when a reader or collector corrects the sides.
-    if row.get("front_original") or row.get("back_original"):
-        row["front_original"], row["back_original"] = row.get("back_original", ""), row.get("front_original", "")
+    for field in ("original", "input_sha256"):
+        front, back = "front_" + field, "back_" + field
+        if row.get(front) or row.get(back):
+            row[front], row[back] = row.get(back, ""), row.get(front, "")
 
 
 def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None) -> list[dict]:
@@ -1479,6 +1481,35 @@ class CroppedPage(NamedTuple):
     source: Path | None = None
     protected: bool = False
     source_stamp: tuple = ()
+    input_sha256: str = ""
+    thumbnail: bytes = b""
+    warnings: tuple[str, ...] = ()
+
+
+def known_pairs(rows: list[dict]) -> dict[str, set[str]]:
+    """Exact source bytes can refute a proposed pair across old loads, never establish a physical copy."""
+    result: dict[str, set[str]] = {}
+    for row in rows:
+        a, b = (row.get(side + "_input_sha256") for side in ("front", "back"))
+        if a and b and not pair_flagged(row):
+            result.setdefault(a, set()).add(b)
+            result.setdefault(b, set()).add(a)
+    return result
+
+
+def pair_warning(pages: list[CroppedPage | None], known: dict[str, set[str]]) -> str:
+    front, back = pages
+    if not front or not back or not front.thumbnail or not back.thumbnail:
+        return ""
+    a, b = front.input_sha256, back.input_sha256
+    if a in known and b in known and b not in known[a]:
+        return "These pages belong to different saved pairs. Verify the original cards."
+    # Compare colours, including 90, 180 and 270 degree rotations. The tolerance
+    # covers rounding when a resized box straddles two source pixels.
+    x, y = (np.frombuffer(p.thumbnail, np.uint8).reshape(48, 48, 3) for p in pages)
+    if a == b or any(cv2.norm(x, np.rot90(y, k), cv2.NORM_L1) / x.size < 1.5 for k in range(4)):
+        return "Both images look like the same face. Check the duplex pair."
+    return ""
 
 
 def possible_miscut(pages: list[CroppedPage | None]) -> bool:
@@ -1495,7 +1526,7 @@ def _source_stamp(path: Path) -> tuple:
 
 def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                stop_event: threading.Event | None, *, portrait: bool = True, photo: bool = False,
-               protected: bool = False) -> CroppedPage:
+               protected: bool = False, original_digest: str = "", check_page: bool = False) -> CroppedPage:
     """Crop a page to its card, and keep the card in the file ``kept`` until the load is added.
 
     Returns the file, a note on the scan, its resolution, how much the card looks like a front
@@ -1509,9 +1540,13 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
         raise CaptureError("Import was stopped")
     try:
         stamp = _source_stamp(source)
+        original_digest = original_digest or scanner_evidence.digest(source)
         with Image.open(source) as image:
             dpi = scans.stated_dpi(image)
             image.load()
+            # Match rotations on incoming pixels, before independent edge fitting
+            # and JPEG encoding can make identical sides appear different.
+            thumb = image.resize((48, 48), Image.Resampling.BOX).convert("RGB")
             turn_as_held(image)
             if not dpi and fallback_dpi:
                 dpi = fallback_dpi
@@ -1525,10 +1560,20 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             del analysis
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         return CroppedPage(None, f"the scan could not be read ({error})", source, None, "", "", "")
+    if _source_stamp(source) != stamp:
+        raise CaptureError("The source image changed during import. Check the original pages.")
+    warnings = []
+    if check_page:
+        # Optional interactive review must not be the only route to a quality hold.
+        from card_grading import capture_quality
+        warnings = [w["code"] for w in capture_quality.visual(card, "", note)]
+    elif min(card.size) < 170 or all(hi - lo < 4 for lo, hi in thumb.getextrema()):
+        warnings.append("blur")
     score, size = picture_score(card), size_of(card, dpi)
     card.save(kept)   # (as it is: a TIFF without compression loses nothing and is written in no time)
     return CroppedPage(kept, note, dpi, score, size, scans.feed_edge(card),
-                       "" if protected else miscut.edge_band(card, dpi), source, protected, stamp)
+                       "" if protected else miscut.edge_band(card, dpi), source, protected, stamp,
+                       original_digest, thumb.tobytes(), tuple(warnings))
 
 
 SOURCE_EXTENSIONS = {"JPEG": "jpg", "TIFF": "tif", "PNG": "png", "BMP": "bmp", "WEBP": "webp"}
@@ -1670,7 +1715,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   protected: bool = False, transfer: scanner_evidence.Load | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     def replay(rows):
-        return transfer.already_added(rows) if transfer else any(row.get("load_id") == load_id for row in rows)
+        return transfer.already_added(library, rows) if transfer else any(row.get("load_id") == load_id for row in rows)
 
     if load_id and replay(read_catalogue(library / CATALOGUE_FILE)[1]):
         return []   # Check again after review under the catalogue lock.
@@ -1683,7 +1728,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     try:
         cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
             page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
-            portrait=not preserve_sides, photo=photo, protected=protected), pages)
+            portrait=not preserve_sides, photo=photo, protected=protected,
+            original_digest=transfer.record["files"][page[2].name] if transfer else "",
+            check_page=bool(transfer and not on_check)), pages)
         for (index, side, _), result in zip(pages, cropped, strict=True):
             loaded[index][side] = result
             if side == 1 and on_progress is not None:
@@ -1747,6 +1794,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         load_id = load_id or uuid.uuid4().hex
 
         rows, fingerprints = [], {}
+        previous_pairs = known_pairs(existing)
         for index, sides in enumerate(ordered):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
@@ -1781,6 +1829,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 if side == "front":
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
+                row[f"{side}_input_sha256"] = scanned.input_sha256
                 if not note or note == NOTE_CUT_OFF:
                     row[SIZE_COLUMN] = row[SIZE_COLUMN] or size
                 if note == NOTE_CUT_OFF:
@@ -1797,15 +1846,15 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             row["status"] = STATUS_REVIEW if notes else STATUS_OK
             row["note"] = "; ".join([*notes, *([NOTE_CUT_OFF] if cut_off else [])])
             row[SIDES_COLUMN] = SIDES_CHECKED
-            issues = checks.get(index + 1) or []
-            original = card_scans[index]
-            hashes = transfer.record["files"] if transfer else {}
-            repeated = bool(transfer and original.back and hashes[original.front.name] == hashes[original.back.name])
-            if repeated:
-                # The page files decoded successfully. The separate durable pair hold
-                # blocks identification, measurements and grading until repair.
-                row["note"] = "; ".join(filter(None, (row["note"], "Identical images. Check the duplex pair.")))
-            if ((repeated or (mispaired is not None and index >= mispaired))
+            issues = list(checks.get(index + 1) or [])
+            for side, page in zip(("front", "back"), sides, strict=True):
+                warnings = page.warnings if page and page.path else ("missing",) if transfer else ()
+                issues.extend({"code": code, "side": side} for code in warnings)
+            warning = pair_warning(sides, previous_pairs)
+            if warning and transfer:
+                # A persistent pair hold blocks identification and grading until repair.
+                row["note"] = "; ".join(filter(None, (row["note"], warning)))
+            if ((warning or (mispaired is not None and index >= mispaired))
                     and not any(w["code"] == "pair" for w in issues)):
                 issues = [*issues, {"code": "pair", "side": ""}]
             # Cut review has a reversible field of its own. A dismissed flag
@@ -1897,8 +1946,21 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
             raise CaptureError("This saved scan lost its settings or they changed. Check the original load receipt.")
         if not saved and single_sided and not (folder / "sane.json").exists():
             meta = {"single_sided": True}
-        transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=True)
+        if not saved and protected:
+            meta["protected"] = True
+        if not saved and photo:
+            meta["photo"] = True
+        # An interrupted physical acquisition has its own durable key. Equal input bytes
+        # from a different confirmed load must not consume this load or its rescan target.
+        transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=not (saved and intent.exists()))
         paths, load_id, dpi = list(transfer.pages), transfer.key, transfer.dpi
+        settings = transfer.record["settings"]
+        protected |= settings.get("protected", False)
+        if protected and rescan:
+            raise CaptureError("Import protected scans separately from grading rescans.")
+        single_sided = settings.get("single_sided", single_sided)
+        turned_sides = tuple(settings.get("turned_sides", turned_sides))
+        photo |= settings.get("photo", False)
         if transfer.private:
             single_sided = False
             photo, preserve_sides = False, False
@@ -1932,7 +1994,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       on_progress: Callable[[int, int, str], None] | None = None,
                       on_pages: Callable[[int], None] | None = None, rescan: dict | None = None,
                       on_check: Callable | None = None, on_saved: Callable[[str], None] | None = None, *,
-                      pilot_cards: int = 0, operator_confirmed: bool | None = None, request_id: str = "") -> list[dict]:
+                      pilot_cards: int = 0, operator_confirmed: bool | None = None, request_id: str = "",
+                      before_feed: Callable[[], None] | None = None) -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -1965,6 +2028,8 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                     "model": "FF-680W", "profile": "600-overscan-end", "dpi": resolution, "card_count": pilot_cards,
                     "pilot_cards": pilot_cards, "readback_required": True, "flipped": flip,
                     **card_driver.Options(detail=True).fields()})
+            if before_feed:
+                before_feed()
             pages = scan_pages(folder, resolution, device, duplex=not single_sided,
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
                                on_process=on_process, stop_event=stop_event,
@@ -2035,11 +2100,16 @@ def main(argv: list[str] | None = None) -> None:
                              "upside down")
     parser.add_argument("--driver_crop", action="store_true",
                         help="Ask the scanner driver to straighten and crop the cards")
+    parser.add_argument("--confirm-loose", action="store_true",
+                        help="Confirm this pass contains only inexpensive, flat, undamaged, loose uncoated paper. "
+                             "Never feed sleeves, holders, plastic or valuable cards.")
     parser.add_argument("--scanimage_option", action="append", default=[],
                         help="Extra option passed on to scanimage, e.g. --scanimage_option=--depth=8 (repeatable)")
     args = parser.parse_args(argv)
     if args.protected and args.from_folder is None:
         parser.error("--protected requires --from_folder with saved images")
+    if args.from_folder is None and not args.confirm_loose:
+        parser.error("Check the load before using --confirm-loose. Keep valuable or protected cards out of the feeder.")
 
     try:
         if args.from_folder is not None:
@@ -2048,7 +2118,8 @@ def main(argv: list[str] | None = None) -> None:
         else:
             rows = scan_into_library(args.library, args.batch, args.resolution, args.device, args.single_sided,
                                      args.driver_crop, tuple(args.scanimage_option),
-                                     None if args.full_area else tuple(args.scan_area), args.flip)
+                                     None if args.full_area else tuple(args.scan_area), args.flip,
+                                     operator_confirmed=True, request_id=uuid.uuid4().hex)
     except (CaptureError, OSError) as error:
         raise SystemExit(str(error)) from error
 

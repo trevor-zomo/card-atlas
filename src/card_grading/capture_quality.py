@@ -340,7 +340,9 @@ def load_review(app, job, options):
         return None
 
     def review(loaded, swaps, mispaired):
-        known = index(app.library, read_catalogue(app.library)[1])
+        rows = read_catalogue(app.library)[1]
+        known = index(app.library, rows)
+        previous = capture.known_pairs(rows)
         flagged = {}
         for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
             if job.stop.is_set() or app._closed.is_set():
@@ -359,6 +361,9 @@ def load_review(app, job, options):
                     notes[side] = page.note
             issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
+            if warning := capture.pair_warning(pages, previous):
+                if not any(w["code"] == "pair" for w in issues):
+                    issues.append(issue("pair", advice=warning))
             if mispaired is not None and i - 1 >= mispaired:
                 issues.append(issue("pair", advice="A page may be missing. Check the order of this load."))
             if (job.kind != "upload" and not any(w["code"] == "pair" for w in issues)

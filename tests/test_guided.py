@@ -1,5 +1,7 @@
 """A scan, a match and a saved measurement are three different events in a guided session."""
 
+import hashlib
+
 import pytest
 from PIL import Image
 
@@ -15,7 +17,12 @@ def library(tmp_path, monkeypatch):
     for n in "123":
         img = f"{n}.png"
         Image.new("RGB", (160, 225), (40, int(n), 10)).save(tmp_path / img)
-        rows.append(dict(card_id=n, batch="a", front_file=img, back_file=img, scanned_at=n, status="ok",
+        back = f"{n}_back.png"
+        Image.new("RGB", (160, 225), (20, 50, int(n))).save(tmp_path / back)
+        # These guided-session controls replay the original files. New acquisitions require a copy decision.
+        rows.append(dict(card_id=n, batch="a", front_file=img, back_file=back, scanned_at=n, status="ok",
+                         front_input_sha256=hashlib.sha256((tmp_path / img).read_bytes()).hexdigest(),
+                         back_input_sha256=hashlib.sha256((tmp_path / back).read_bytes()).hexdigest(),
                          player="SAMPLE", card_code="code-" + n, corners_seen="2", back_corners_seen="2",
                          feed_edge_ceilings="[]", centering_worst="53", condition_grade="6", scan_grade="6",
                          own_grade="7", dpi="600"))

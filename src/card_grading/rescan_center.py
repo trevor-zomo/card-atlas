@@ -224,6 +224,11 @@ def _exact_replay(library: Path, first: dict, again: dict) -> bool:
         return False  # A new physical acquisition always requires a copy decision, even for matching crops.
     try:
         for key in ("front_file", "back_file"):
+            # Lossy recoding can collapse two different inputs to the same crop.
+            # The only automatic case is a replay of both original source files.
+            digest = key.removesuffix("_file") + "_input_sha256"
+            if not first.get(digest) or first[digest] != again.get(digest):
+                return False
             a, b = (_replayed_bytes(root, r[key]) for r in (first, again))
             if not a or a != b:
                 return False

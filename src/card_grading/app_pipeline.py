@@ -499,12 +499,20 @@ class PipelineMixin:
                 if device is None:
                     raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
                                    "or USB, and press Scan feeder again.")
+            def check_selection():
+                if job.stop.is_set() or self._closed.is_set():
+                    raise ApiError("Stopped before starting the feeder.")
+                if rescan and rescan_center.prepare(self.library, options | {"batch": batch}) != rescan:
+                    raise ApiError("The selected copy changed. Check it before confirming a new pass.")
+
+            check_selection()
             job.at("scan", 0, count)
             job.say(f"Scanning the feeder at {resolution} dpi"
                     + (" (full area)" if scan_area is None else "") + " ...")
             rows = capture.scan_into_library(
                 self.library, batch, resolution, device, flip=bool(options.get("flip")),
                 operator_confirmed=confirmed, pilot_cards=count, request_id=options.get("request_id") or "",
+                before_feed=check_selection,
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),

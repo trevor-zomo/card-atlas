@@ -158,7 +158,7 @@ def loopback():
                     return capture.inspect_scanner("epsonds:net:127.0.0.1")
                 return capture.scan_pages(folder, device="epsonds:net:127.0.0.1", calibration=True, resolution=dpi,
                                           calibration_cards=calibration_cards, card_mode=mode, card_speed=card_speed,
-                                          card_options=card_options)
+                                          card_options=card_options, operator_confirmed=True)
             finally:
                 sim.result()
 
@@ -669,7 +669,7 @@ def test_standard_wifi_calibration_caps_the_reader_and_cancels(tmp_path, monkeyp
     monkeypatch.setattr(sane_client, "_load_libsane", lambda: reader)
     monkeypatch.setattr(sane_client, "_read_options", lambda *a: {})
     monkeypatch.setattr(sane_client, "_set_option", lambda *a, **kw: {})
-    args = ["scan", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path)]
+    args = ["scan", "--confirm-loose", "--device", "epsonds:net:127.0.0.1", "--output-dir", str(tmp_path)]
     if count == 10:
         args += ["--calibration-cards", "10"]
         assert sane_client.main(args) == 1 and reader.starts == 0
