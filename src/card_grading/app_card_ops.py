@@ -376,13 +376,15 @@ class CardOpsMixin:
                 return {"measured": False, "width": width, "height": height, "protection": row["protection"]}
             if miscut.held(row):
                 return {"measured": False, "width": width, "height": height, "miscut": row["miscut"]}
+            if scan_backing.issue(row) or not intact_sources(self.library, row):
+                raise ApiError("Check the original pages and scanner resolution before measuring.", HTTPStatus.CONFLICT)
             candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start)
             check = print_frame.check_front(front, plan, candidates, measured)
             extra = {"print_frame": check} if check and check.get("paths") else {}
             if measured is not None:
-                left_ratio = round(Centering._shares(measured.left, measured.right)[0], 1)
+                left_ratio = round(Centering._shares(*measured._sides())[0], 1)
                 top_ratio = round(Centering._shares(*measured._ends())[0], 1)
                 result = {
                     "measured": True,
@@ -395,6 +397,10 @@ class CardOpsMixin:
                     "left_ratio": left_ratio,
                     "top_ratio": top_ratio,
                 }
+                if measured.made_up:
+                    result["inferred_edge"] = measured.made_up
+                if measured.framed:
+                    result["framed"] = True
                 if plan:
                     a, b, _, c, d, _ = plan.matrix
                     x, y = plan.source_point(plan.guard, plan.guard)

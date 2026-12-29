@@ -8,8 +8,8 @@ border of 1971 Topps with a white line around the picture (see ``measure_dark_fr
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
@@ -74,8 +74,9 @@ DARK_FRAMED_TOP_SHARE = 0.86
 class Centering:
     """The widths, in pixels, of the four borders of a card.
 
-    ``top_share`` is the share that the top border has of top and bottom on a well-centred card
-    of the design: not a half when the design has more above its picture than below it.
+    The widths always name edges in the image. On a well-centred card ``top_share`` is the
+    expected fraction of top and bottom at the top, and ``left_share`` likewise for the left.
+    A printed header offsets just one of these axes, depending on the way the card lies.
     ``made_up`` names the side whose border the scan did not show whole (the scan begins there):
     its width is what the design leaves for it beside the other three.
     """
@@ -86,36 +87,47 @@ class Centering:
     bottom: float
     top_share: float = 0.5
     made_up: str = ""
+    left_share: float = 0.5
 
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
-        return Centering(*(getattr(self, side) * factor for side in ("left", "right", "top", "bottom")),
-                         top_share=self.top_share, made_up=self.made_up)
+        return replace(self, left=self.left * factor, right=self.right * factor,
+                       top=self.top * factor, bottom=self.bottom * factor)
 
     @staticmethod
     def _shares(first: float, second: float) -> tuple[float, float]:
         total = first + second
         return (50.0, 50.0) if total == 0 else (100 * first / total, 100 * second / total)
 
-    def _ends(self) -> tuple[float, float]:
-        """Top and bottom as they count for the centring: on a design with more at one end, as far
-        from even as the picture is from its place, measured by the width of a side border."""
-        if self.top_share == 0.5:
-            return self.top, self.bottom
-        shift = self.top - self.top_share * (self.top + self.bottom)
-        side = (self.left + self.right) / 2
+    @staticmethod
+    def _adjusted(first: float, second: float, share: float, side: float) -> tuple[float, float]:
+        """Measure displacement from the design's intended position in units of a side border."""
+        if share == 0.5:
+            return first, second
+        # Always measure from the shorter end. Use the calibrated percentages
+        # (100 - 66 or 100 - 86) so flipping a frame cannot move a half-percent
+        # tie across a grade boundary through floating-point cancellation.
+        header_pct = 100 * max(share, 1 - share)
+        shorter = (100 - header_pct) / 100 * (first + second)
+        shift = shorter - second if share > 0.5 else first - shorter
         return max(0.0, side + shift), max(0.0, side - shift)
+
+    def _sides(self) -> tuple[float, float]:
+        return self._adjusted(self.left, self.right, self.left_share, (self.top + self.bottom) / 2)
+
+    def _ends(self) -> tuple[float, float]:
+        return self._adjusted(self.top, self.bottom, self.top_share, (self.left + self.right) / 2)
 
     @property
     def framed(self) -> bool:
         """Whether the borders were measured to a line around the picture, on a design with more at one end
         (see ``measure_framed``), and not as a plain border of one colour."""
-        return self.top_share != 0.5
+        return self.top_share != 0.5 or self.left_share != 0.5
 
     @property
     def left_right(self) -> str:
         """The left and right borders as shares of their sum, for example ``'45/55'``."""
-        return "{:.0f}/{:.0f}".format(*self._shares(self.left, self.right))
+        return "{:.0f}/{:.0f}".format(*self._shares(*self._sides()))
 
     @property
     def top_bottom(self) -> str:
@@ -124,7 +136,7 @@ class Centering:
     @property
     def worst(self) -> float:
         """The larger share of the more off-centre direction: 50 is perfectly centred, 100 has no border on one side."""
-        return max(*self._shares(self.left, self.right), *self._shares(*self._ends()))
+        return max(*self._shares(*self._sides()), *self._shares(*self._ends()))
 
 
 def combined(centrings: list[Centering], *, support: list[set[str]] | None = None) -> Centering | None:
@@ -145,7 +157,7 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
         if not seen:
             made_up = side
         borders[side] = float(np.mean(seen or [getattr(centring, side) for centring in centrings]))
-    return Centering(**borders, top_share=centrings[0].top_share, made_up=made_up)
+    return replace(centrings[0], **borders, made_up=made_up)
 
 
 def _border_width(profile: np.ndarray, inset: float | None = None) -> int | None:
@@ -291,11 +303,29 @@ class BorderAnalysis:
         height, width = self.pixels.shape[:2]
         if min(height, width) < 50:
             return None
-        if width <= height:
-            if borders := _dark_framed(self, start) or _framed(self, start):
-                return borders
+        if borders := _measure_frame(self, start, _dark_framed, _framed):
+            return borders
         colour, plain = self.border(start)
         return _measure_plain(self.pixels, colour, start) if plain else None
+
+
+def _measure_frame(face: BorderAnalysis, start: str,
+                   *readers: Callable[[BorderAnalysis, str], Centering | None]) -> Centering | None:
+    """Apply the same frame tests in the design's axes, then report widths in the image's axes."""
+    sideways = face.pixels.shape[1] > face.pixels.shape[0]
+    feed = start
+    if sideways:
+        # A counterclockwise quarter turn is a view of the original samples. Both
+        # detectors already recognise either end as the header from the print.
+        face = BorderAnalysis(np.rot90(face.pixels))
+        feed = {"left": "bottom", "right": "top", "top": "left", "bottom": "right", "": ""}[start]
+    for read in readers:
+        if borders := read(face, feed):
+            if not sideways:
+                return borders
+            return Centering(borders.bottom, borders.top, borders.left, borders.right,
+                             left_share=1 - borders.top_share, made_up=start if borders.made_up else "")
+    return None
 
 
 def _profiles(down: slice, across: slice, *masks: np.ndarray) -> Iterator[tuple[str, tuple[np.ndarray, ...]]]:
@@ -314,11 +344,11 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
     ``start`` is the side at which the scan began, when it may not show that edge of the card
     (see ``scan_start``): its border is what the design leaves for it beside the other three.
     Returns ``None`` when there is no such line, or the borders do not have the proportions of
-    that design. The image has to be upright or upside down.
+    that design. The header may be at any of the four edges.
     """
-    if image.width < 50 or image.width > image.height:
+    if min(image.size) < 50:
         return None
-    return _framed(BorderAnalysis(rgb.pixels(image)), start)
+    return _measure_frame(BorderAnalysis(rgb.pixels(image)), start, _framed)
 
 
 def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
@@ -392,11 +422,11 @@ def measure_dark_framed(image: Image.Image, start: str = "") -> Centering | None
     ``start`` is the side at which the scan began, when it may not show that edge of the card
     (see ``scan_start``): if no backing shows on that side, its border is made up from the other
     three. Returns ``None`` when there is no such dark border and white frame, or the borders do
-    not have the proportions of that design. The image has to be upright or upside down.
+    not have the proportions of that design. The header may be at any of the four edges.
     """
-    if image.width < 50 or image.width > image.height:
+    if min(image.size) < 50:
         return None
-    return _dark_framed(BorderAnalysis(rgb.pixels(image)), start)
+    return _measure_frame(BorderAnalysis(rgb.pixels(image)), start, _dark_framed)
 
 
 def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
