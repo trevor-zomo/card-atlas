@@ -783,3 +783,73 @@ def test_a_removed_intake_warning_cannot_supply_the_lost_tips(api):
     _, (restored,) = app.read_catalogue(library)
     assert not restored["feed_cut_before_edit"] and capture.is_cut_off(restored)
     assert restored["corners_seen"] == restored["back_corners_seen"] == "2"
+
+
+@pytest.mark.parametrize("change", ["turn", "swap", "assess"])
+def test_a_disputed_pair_survives_orientation_changes(api, monkeypatch, change):
+    from card_grading import activity, app_pipeline, identity_review, sets
+
+    root = api.library
+    columns, (row,) = app.read_catalogue(root)
+    row.update(card_code="", identify_note="uncertain")
+    fields = {key: row[key] for key in app_cards.CODE_FIELDS}
+    if change == "assess":
+        row.update(dict.fromkeys(app_cards.MEASURE_COLUMNS, ""))
+        monkeypatch.setattr(app_pipeline, "fix_sides", rejected)
+    app.write_catalogue(root, columns, [row])
+    sets.add_set(root, row["year"], row["brand"], ["Test Player #1|4|100|200", "Wrong Player #2|30"], "test")
+    assert prices.price_library(root) == (1, 1)
+    proof = dict(front="TEST PLAYER", back="WRONG PLAYER", number="1", warning="", sure=False, twin=False)
+    staged = identity_review.decide(api, dict(card_id=CID, action="stage", reading=fields | {"evidence": proof},
+                                              version=identity_review.detail(api, CID)["version"]))
+    assert not staged["confirmed"] and not staged["price"]
+    if change == "turn":
+        edit = api.rotate_card(CID, "front", 90)
+    elif change == "swap":
+        edit = api.swap_card(CID)
+    else:
+        api.assess({"redo": True})
+    for _ in range(2 if change != "assess" else 1):
+        assert prices.price_library(root, redo=True) == (0, 0)
+        stored = app.read_catalogue(root)[1]
+        assert not stored[0]["price_product"] and not stored[0]["price_ungraded"]
+        assert evidence_checks.problem(root, stored, CID, grading=True) == "pair"
+        assert identity_review.detail(api, CID)["check_pair"]
+        with pytest.raises(app.ApiError):
+            api.ai_grade_card(CID)
+        if change != "assess" and _ == 0:
+            activity.undo(api, {"id": edit["activity_id"]})
+    shown = identity_review.detail(api, CID)
+    assert "Back name · Wrong Player" in shown["facts"]
+    choice = dict(card_id=CID, action="confirm", version=shown["version"], fields=fields)
+    with pytest.raises(app.ApiError, match="physical card"):
+        identity_review.decide(api, choice)
+    assert identity_review.decide(api, choice | {"checked_pair": True})["price"] == "4.00"
+
+
+@pytest.mark.parametrize("signal", ["raw", "draft", "pair", "glare", "clear"])
+def test_protected_peer_only_blocks_grading_for_a_pair_dispute(api, monkeypatch, signal):
+    from card_grading import identity_review
+
+    columns, (row,) = app.read_catalogue(api.library)
+    row["card_code"] = ""
+    peer = row | dict(card_id="A-0002", protection=protection.MANUAL, capture_source="photo", triage="")
+    if signal == "raw":
+        peer.update(read_source="device", read_front="TEST PLAYER", read_back="WRONG PLAYER")
+    elif signal in {"pair", "glare"}:
+        peer["capture_checks"] = json.dumps([{"code": signal, "side": "back"}])
+    elif signal == "draft":
+        app.write_catalogue(api.library, columns, [row, peer])
+        proof = dict(front="TEST PLAYER", back="WRONG PLAYER", number="1")
+        identity_review.decide(api, dict(action="stage", card_id="A-0002", reading={"evidence": proof},
+                                         version=identity_review.detail(api, "A-0002")["version"]))
+    # A pre-existing link may predate the pair check.
+    peer.update(duplicate="rescan", same_as=CID)
+    app.write_catalogue(api.library, columns, [row, peer])
+    if signal in {"clear", "glare"}:
+        monkeypatch.setattr(grader, "grade_for_model", lambda *args: answer())
+        assert api.ai_grade_card(CID)["ai_grade"] == "10"
+    else:
+        assert evidence_checks.problem(api.library, [row, peer], CID, grading=True) == "pair"
+        with pytest.raises(app.ApiError):
+            api.ai_grade_card(CID)

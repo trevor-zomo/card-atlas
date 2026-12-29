@@ -584,6 +584,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "feeder_confirmation": True,
             "feeder_receipts": True,
             "reviewed_rescans": True,
+            "device_review_v1": True,
             "ff680w_pilot": card_driver.pilot_available(),
             "targeted_rescans": True,
             "guided_rescans": True,

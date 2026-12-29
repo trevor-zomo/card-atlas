@@ -935,6 +935,253 @@ struct OnDeviceCardReaderTests {
         #expect(reading.year == "1999" && reading.isIdentifiable)
     }
 
+
+    @Test("A sport printed beside the publisher can distinguish a name also listed in the base set")
+    func sportLogo() {
+        let guide = GuideMatcher(guide: OfflineGuide(version: "sports", sets: [
+            GuideSet(year: "1982", brand: "TOPPS", cards: [
+                GuideCard(number: "167", player: "ERA LEADERS: NOLAN RYAN / STEVE MCCATTY | MARK GASTINEAU")
+            ]),
+            GuideSet(year: "1982", brand: "TOPPS FOOTBALL", cards: [
+                GuideCard(number: "167", player: "MARK GASTINEAU")
+            ])
+        ]))
+        func read(_ face: String, _ reverse: String, _ lists: GuideMatcher?) -> DeviceCardReading {
+            let front = SideOCRResult(lines: [ReadLine("MARK GASTINEAU"), ReadLine(face)])
+            let back = SideOCRResult(lines: [ReadLine("#167"), ReadLine("MARK GASTINEAU"),
+                ReadLine("HEIGHT 6-6"), ReadLine("© 1982 TOPPS"), ReadLine(reverse)])
+            return OnDeviceCardReader.interpret(front: front, back: back, matcher: lists)
+        }
+        for lists in [guide, nil] {
+            for (face, reverse) in [("TOPPS FOOTBALL", ""), ("", "TOPPS FOOTBALL")] {
+                let reading = read(face, reverse, lists)
+                #expect(reading.isIdentifiable && reading.brand == "TOPPS FOOTBALL")
+                #expect(reading.player == "MARK GASTINEAU" && reading.cardNumber == "167")
+            }
+            #expect(!read("TOPPS FOOTBALL", "TOPPS HOCKEY", lists).isIdentifiable)
+        }
+        #expect(!read("", "", guide).isIdentifiable)
+        #expect(!read("JETS", "NFL", guide).isIdentifiable)
+        #expect(read("Played Topps football as a child", "", nil).brand == "TOPPS")
+        let variants = GuideMatcher(guide: OfflineGuide(version: "series", sets: [
+            "TOPPS FOOTBALL", "TOPPS CHROME FOOTBALL"
+        ].map { GuideSet(year: "1982", brand: $0, cards: [GuideCard(number: "167", player: "MARK GASTINEAU")]) }))
+        #expect(!read("TOPPS FOOTBALL", "", variants).isIdentifiable)
+    }
+
+    @Test("Separate adjacent copyrights and hold conflicting publisher dates")
+    func adjacentCopyrights() {
+        let lists = GuideMatcher(guide: OfflineGuide(version: "years", sets: ["1976", "1981"].map {
+            GuideSet(year: $0, brand: "TOPPS FOOTBALL", cards: [GuideCard(number: "525", player: "BERT JONES")])
+        }))
+        let front = SideOCRResult(lines: [ReadLine("QUARTERBACK"), ReadLine("BERT JONES")])
+        for guide in [lists, nil] {
+            func check(_ labels: [String]) -> DeviceCardReading {
+                let back = SideOCRResult(lines: [ReadLine("525"), ReadLine("BERT JONES • QB"),
+                    ReadLine("Height: 6-3"), ReadLine("Drafted 1973")] + labels.map { ReadLine($0) })
+                return OnDeviceCardReader.interpret(front: front, back: back, matcher: guide)
+            }
+            for lines in [["© 1976 TOPPS • © 1981 NFL logos"], ["© 1981 NFL logos / © 1976 TOPPS"],
+                          ["© 1976 TOPPS", "© 1976 TOPPS"]] {
+                let result = check(lines)
+                #expect(result.isIdentifiable && result.year == "1976")
+            }
+            for lines in [["© 1981 TOPPS", "© 1976 TOPPS"], ["© 1976 TOPPS", "© 1981 TOPPS"],
+                          ["© 1976 TOPPS © 1981 TOPPS"], ["© 1976 TOPPS REPRINT 1981"],
+                          ["O 1976 TOPPS", "© 1981 TOPPS"], ["Q 1976 TOPPS", "© 1981 TOPPS"]] {
+                let result = check(lines)
+                #expect(!result.isIdentifiable && result.year.isEmpty && result.evidence?.sure == false)
+                #expect(result.player == "BERT JONES" && result.cardNumber == "525")
+            }
+        }
+    }
+
+    @Test("Prefer a publisher's date to a league copyright for a repeated player and number")
+    func repeatedNumberCopyright() {
+        let cards = [GuideCard(number: "525", player: "BERT JONES")]
+        let lists = GuideMatcher(guide: OfflineGuide(version: "years", sets: ["1976", "1981"].map {
+            GuideSet(year: $0, brand: "TOPPS FOOTBALL", cards: cards)
+        }))
+        let front = SideOCRResult(lines: [ReadLine("QUARTERBACK"), ReadLine("BERT JONES")])
+        for stamp in ["O 1976, TOPPS", "* * Q 1976, TOPPS", "© 1976 TOPPS CHEWING GUM, INC."] {
+            for copyright in ["© 1971 League logos", "© 1981 League logos"] {
+                for labels in [[copyright, stamp], [stamp, copyright]] {
+                    let back = SideOCRResult(lines: [ReadLine("525"), ReadLine("BERT JONES • QB"),
+                        ReadLine("Height: 6-3"), ReadLine("Drafted: Colts #1-1973")] + labels.map { ReadLine($0) })
+                    for matcher in [lists, nil] {
+                        let r = OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+                        #expect(r.isIdentifiable && r.year == "1976" && r.cardNumber == "525")
+                        #expect(r.player == "BERT JONES" && r.evidence?.back == "BERT JONES")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("An unlisted player needs a publication date independent of the biography and statistics")
+    func undatedBiography() {
+        let front = SideOCRResult(lines: [ReadLine("BILL BUTLER")])
+        let lines = [ReadLine("681"), ReadLine("BILL BUTLER"), ReadLine("PITCHER"),
+                     ReadLine("Named to TOPPS"), ReadLine("1969 All-Stars"), ReadLine("1970"), ReadLine("LIFE")]
+        for label in ["", "© 1970 League logos", "Since 1970 he was with the Royals"] {
+            let r = OnDeviceCardReader.interpret(front: front, back: .init(lines: lines + [ReadLine(label)]), matcher: nil)
+            #expect(!r.isIdentifiable && r.year.isEmpty)
+            #expect(r.player == "BILL BUTLER" && r.cardNumber == "681" && r.evidence?.number == "681")
+            #expect(r.evidence?.sure == false && r.identifyNote.contains("year"))
+        }
+        let back = SideOCRResult(lines: lines + [ReadLine("1971 TOPPS")])
+        #expect(OnDeviceCardReader.interpret(front: front, back: back, matcher: nil).isIdentifiable)
+    }
+
+    @Test("Use an independent plain or stacked heading above the statistics on an uncached card")
+    func actualHeader() {
+        let columns = ["Year", "Club", "1973", "1974", "Memphis", "San Antonio", "New Orleans"].map {
+            ReadLine($0, x: 0.1, y: 0.7, width: 0.15, height: 0.025)
+        }
+        for name in ["GERALD GOVAN", "MIKE MARSHALL"] {
+            let front = SideOCRResult(lines: [ReadLine(name)])
+            let expected = name == "GERALD GOVAN" ? ["GERALD", "GOVAN"] : [name]
+            for labels in [expected, ["DAVE", "HOLLINS"], ["DAVE COLLINS"]] {
+                let title = labels.enumerated().map { index, text in
+                    ReadLine(text, x: 0.3, y: 0.1 + Double(index) * 0.06, width: 0.36, height: 0.05)
+                }
+                let back = SideOCRResult(lines: [ReadLine("#276")] + columns + title + [
+                    ReadLine("© 1970 Association © 1971 Club logos", x: 0.07, y: 0.88, width: 0.7, height: 0.02),
+                    ReadLine("©1975 TOPPS", x: 0.1, y: 0.94, width: 0.7, height: 0.02)])
+                let r = OnDeviceCardReader.interpret(front: front, back: back, matcher: nil)
+                if labels == expected {
+                    #expect(r.isIdentifiable && r.year == "1975" && r.player == name)
+                    #expect(r.evidence?.front == name && r.evidence?.back == name && r.evidence?.sure == false)
+                } else {
+                    #expect(!r.isIdentifiable && r.identifyNote.contains("pair"))
+                }
+            }
+        }
+    }
+
+    @Test("On an uncached card a series logo on either face outweighs the publisher alone")
+    func uncachedSeries() {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "series", sets: ["TOPPS", "TOPPS CHROME"].map {
+            GuideSet(year: "1996", brand: $0 + " BASKETBALL", cards: [GuideCard(number: "138", player: "KOBE BRYANT")])
+        }))
+        for lists in [matcher, nil] {
+            for suffix in ["", " • G"] {
+                func read(_ front: String, _ back: String) -> DeviceCardReading {
+                    OnDeviceCardReader.interpret(front: .init(lines: [ReadLine("KOBE BRYANT"), ReadLine(front)]),
+                        back: .init(lines: [ReadLine("#138"), ReadLine("KOBE BRYANT" + suffix),
+                            ReadLine("Height: 6-6"), ReadLine("© 1996 TOPPS"), ReadLine(back)]), matcher: lists)
+                }
+                for r in [read("TOPPS CHROME", ""), read("", "TOPPS CHROME")] {
+                    #expect(r.isIdentifiable && r.brand.hasPrefix("TOPPS CHROME"))
+                    #expect(r.year == "1996" && r.player == "KOBE BRYANT" && r.cardNumber == "138")
+                }
+                for r in [read("TOPPS CHROME", "TOPPS FINEST"), read("BOWMAN CHROME", "")] {
+                    #expect(!r.isIdentifiable && r.evidence?.sure == false)
+                    #expect(r.identifyNote.contains("series"))
+                }
+            }
+        }
+    }
+    @Test("An imprint must be read consistently on two crops before retrying an exact numbered heading")
+    func damagedDate() {
+        let sets = [("1976", "130"), ("1978", "280")].map {
+            GuideSet(year: $0.0, brand: "TOPPS FOOTBALL", cards: [GuideCard(number: $0.1, player: "JOHN DUTTON")])
+        }
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "years", sets: sets))
+        for lists in [matcher, nil] {
+            let season = lists == nil ? [] : [ReadLine("1975 AFC")]
+            let front = SideOCRResult(lines: season + [ReadLine("DEFENSIVE END"), ReadLine("JOHN DUTTON")])
+            let date = lists == nil ? "1876" : "1978"
+            let back = SideOCRResult(lines: [
+                ReadLine("130", x: 0.04, y: 0.06, width: 0.07, height: 0.06),
+                ReadLine("BALTIMORE COLTS"), ReadLine("JOHN DUTTON-DE"), ReadLine("In the game since 1970"),
+                ReadLine("© \(date), TOPPS", x: 0.76, y: 0.8, width: 0.16, height: 0.04)
+            ])
+            let r = OnDeviceCardReader.interpret(front: front, back: back, matcher: lists)
+            #expect(!r.isIdentifiable)
+            let good = "© 1976 TOPPS"
+            for other in ["© 1976 FLEER", "© 1978 TOPPS", "© 1976 League marks", "In 1976 he led the league", ""] {
+                let disputed = OnDeviceCardReader.correctedDate(r, front: front, back: back) { _, scale in
+                    [scale == 3 ? good : other]
+                }
+                #expect(disputed == nil)
+            }
+            let agreed = OnDeviceCardReader.correctedDate(r, front: front, back: back) { _, _ in [good] }
+            #expect(agreed != nil)
+            if let agreed {
+                let retry = OnDeviceCardReader.interpret(front: front, back: agreed, matcher: lists)
+                #expect(retry.year == "1976" && retry.cardNumber == "130" && retry.player == "JOHN DUTTON")
+                #expect(retry.confidence == (lists == nil ? .ocrOnly : .sure))
+            }
+            var wrong = r
+            wrong.evidence?.front = "ANOTHER PLAYER"
+            #expect(OnDeviceCardReader.correctedDate(wrong, front: front, back: back) { _, _ in [good] } == nil)
+        }
+    }
+    @Test("Printings listed at one number preserve the two independently read player names")
+    func namesOnSharedChecklistRow() {
+        let card = GuideCard(number: "514", player: "BILLY TRAVERS | BILL TRAVERS | JERRY AUGUSTINE")
+        let set = GuideSet(year: "1981", brand: "FLEER", cards: [card])
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "players", sets: [set]))
+        for a in card.names {
+            let front = SideOCRResult(lines: [ReadLine(a)])
+            for b in card.names + [""] {
+                let back = SideOCRResult(lines: [
+                    ReadLine("#514", x: 0.04, y: 0.07, width: 0.08, height: 0.05),
+                    ReadLine(b, x: 0.2, y: 0.07, width: 0.45, height: 0.05),
+                    ReadLine("HEIGHT 6-6"), ReadLine("© 1981 FLEER")
+                ])
+                let result = OnDeviceCardReader.interpret(front: front, back: back, matcher: matcher)
+                #expect(result.evidence?.front == a && result.evidence?.back == b)
+                if a == b {
+                    #expect(result.confidence == .sure && result.player == a)
+                    #expect(result.evidence?.sure == true && result.suggestions.first?.card.names.first == a)
+                } else {
+                    #expect(!result.isIdentifiable && result.evidence?.sure == false)
+                    #expect(result.identifyNote.contains(b.isEmpty ? "printings" : "differ"))
+                }
+            }
+        }
+        #expect(matcher.guide.sets.first?.cards.first == card)
+    }
+
+
+    @Test("Touching corner digits require an exact candidate and two consistent crop readings")
+    func splitCornerDigits() {
+        let card = GuideCard(number: "59", player: "GENE MAUCH")
+        let guide = GuideMatcher(guide: OfflineGuide(version: "split", sets: [
+            GuideSet(year: "1971", brand: "TOPPS", cards: [card])
+        ]))
+        let front = SideOCRResult(lines: [ReadLine("GENE MAUCH")])
+        let left = ReadLine("5", x: 0.05, y: 0.06, width: 0.02, height: 0.05)
+        let right = ReadLine("9", x: 0.07, y: 0.06, width: 0.02, height: 0.05)
+        let back = SideOCRResult(lines: [left, right, ReadLine("GENE MAUCH"), ReadLine("© 1971 TOPPS")])
+        let exact = OnDeviceCardReader.interpret(front: front,
+            back: .init(lines: [ReadLine("#59"), ReadLine("GENE MAUCH"), ReadLine("© 1971 TOPPS")]), matcher: guide)
+        var draft = exact
+        draft.confidence = .unreadable
+        draft.cardNumber = ""
+        draft.evidence?.number = ""
+        draft.evidence?.sure = false
+        #expect(OnDeviceCardReader.joinedNumber(draft, back: back) { _, _ in ["59"] }?.lines.first?.text == "59")
+        for other in [["95"], ["5", "9"], [], ["59", "8"]] {
+            #expect(OnDeviceCardReader.joinedNumber(draft, back: back) { _, scale in
+                scale == 1 ? ["59"] : other
+            } == nil)
+        }
+        var apart = back
+        apart.lines[1].x = 0.14
+        #expect(OnDeviceCardReader.joinedNumber(draft, back: apart) { _, _ in ["59"] } == nil)
+        var stacked = back
+        stacked.lines[1].y = 0.12
+        #expect(OnDeviceCardReader.joinedNumber(draft, back: stacked) { _, _ in ["59"] } == nil)
+        var unknown = draft
+        unknown.suggestions = []
+        #expect(OnDeviceCardReader.joinedNumber(unknown, back: back) { _, _ in ["59"] } == nil)
+        draft.evidence?.back = "ANOTHER PLAYER"
+        #expect(OnDeviceCardReader.joinedNumber(draft, back: back) { _, _ in ["59"] } == nil)
+    }
+
     // MARK: - Activity Rows Integration
 
     @Test("Blocked reader row offers readOnDevice action only when enabled")

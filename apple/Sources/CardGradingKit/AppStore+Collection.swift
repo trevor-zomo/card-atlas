@@ -106,8 +106,9 @@ extension AppStore {
         }
         let source = collectionSource
         let matcher = guideMatcher, engine = visionEngine, cards = keptCards, device = deviceReaderName
-        let sets = Self.ownedSetIds(from: cards)
+        let sets = Self.ownedSetIds(from: cards), read = deviceReader
         var readings = [String: DeviceCardReading]()
+        var checkPair = false
         for scan in request.scans where !scan.manual {
             func data(for side: RepairSide) async throws -> Data? {
                 if let original = request.original(for: scan, side: side) {
@@ -124,17 +125,20 @@ extension AppStore {
             guard source == collectionSource else { throw CancellationError() }
             let front = try await data(for: .front), back = try await data(for: .back)
             let reading = await Task.detached(priority: .userInitiated) {
-                await OnDeviceCardReader.readCard(frontData: front, backData: back, matcher: matcher,
-                    visionEngine: engine, cards: cards, ownedSets: sets, deviceName: device)
+                await read(front, back, matcher, engine, cards, sets, device)
             }.value
             // A local read without any text leaves the library reader a chance to try.
-            if !reading.player.isEmpty || !reading.cardNumber.isEmpty ||
-                !reading.suggestions.isEmpty || reading.evidence != nil {
+            if reading.hasReviewEvidence {
                 readings[scan.id] = reading
+                if front != nil && back != nil && reading.disputesPair { checkPair = true }
             }
         }
         try Task.checkCancellation()
         guard source == collectionSource else { throw CancellationError() }
+        if checkPair {
+            try await client.requireDeviceReview()
+            guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
+        }
         let result = try await client.applyRepair(request, preview: preview, verified: verified,
                                                   readings: readings, checkedIDs: checkedIDs)
         guard source == collectionSource else { throw CancellationError() }

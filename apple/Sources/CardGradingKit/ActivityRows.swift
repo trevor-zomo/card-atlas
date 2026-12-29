@@ -357,6 +357,7 @@ public enum Activity {
         done: Int,
         total: Int,
         identified: Int,
+        reviewed: Int = 0,
         deviceName: String
     ) -> ActivityRow {
         let clampedDone = min(done, total)
@@ -367,10 +368,11 @@ public enum Activity {
         if done == 0 {
             detail = "Using Apple Vision fallback"
         } else {
-            let left = max(0, clampedDone - identified)
-            detail = left > 0
-                ? "\(identified.formatted()) identified \u{00b7} \(left.formatted()) left for server"
-                : "\(identified.formatted()) identified"
+            let left = max(0, clampedDone - identified - reviewed)
+            var counts = ["\(identified.formatted()) identified"]
+            if reviewed > 0 { counts.append("\(reviewed.formatted()) for review") }
+            if left > 0 { counts.append("\(left.formatted()) left for server") }
+            detail = counts.joined(separator: " · ")
         }
         let fraction = total > 0 ? min(1, max(0, Double(clampedDone) / Double(total))) : nil
         return ActivityRow(

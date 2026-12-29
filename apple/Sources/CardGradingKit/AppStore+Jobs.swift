@@ -178,7 +178,17 @@ extension AppStore {
                 done: progress.done,
                 total: progress.total,
                 identified: progress.identified,
+                reviewed: progress.done - progress.identified - progress.skipped,
                 deviceName: deviceReaderName
+            )
+        }
+        if !isWorkLaneBusy, deviceReadingCardIds.isEmpty, !unsavedPairReviews.isEmpty {
+            let ids = unsavedPairReviews.keys.sorted()
+            return ActivityRow(
+                lane: .work, tone: .warn, systemImage: "exclamationmark.triangle",
+                title: "Pair review not saved for \(Activity.cards(ids.count))",
+                detail: "Check both scans for \(ids[0]) before grading.",
+                log: ids.count > 1 ? ids : [], signature: "pair-review \(ids[0])"
             )
         }
         var waiting = queue(at: now)
@@ -615,6 +625,9 @@ extension AppStore {
     }
 
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
+        guard canDispatchReaderWork(batch: batch, cardID: cardID) else {
+            throw APIError.httpError(409, "Finish the on-device pair review before starting the library reader.")
+        }
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
         let job = try await client.readMissingIdentities(batch: batch, cardID: cardID)
         guard isCurrent(client) else { throw CancellationError() }
@@ -966,12 +979,28 @@ extension AppStore {
         }
     }
 
+    // A direct grade or library retry must not race an unfinished review request.
+    func canDispatchReaderWork(batch: String = "", cardID: String? = nil) -> Bool {
+        guard !isReadingOnDevice else { return false }
+        if let cardID {
+            return !deviceReadingCardIds.contains(cardID) && unsavedPairReviews[cardID] == nil
+                && state.identityQueue?.items.first(where: { $0.id == cardID })?.checkPair != true
+        }
+        return deviceReadingCardIds.union(unsavedPairReviews.keys).allSatisfy {
+            !batch.isEmpty && card(withId: $0)?.batch != batch
+        }
+    }
+
     // MARK: - Label and Score, and the Tools
 
     /// Labels and scores the cards that wait, in every box: they are measured, read, checked
     /// against their sets, priced and AI graded. This is what the server does by itself after a
     /// scan, started by hand.
     public func labelAndScoreNow(quiet: Bool = false) async {
+        guard canDispatchReaderWork() else {
+            if !quiet { showToast("Finish the on-device pair review before grading.") }
+            return
+        }
         guard let client else { showToast("Offline — connect to the server to label and score cards"); return }
         do {
             let job = try await client.startProcessUnread()
@@ -1002,15 +1031,20 @@ extension AppStore {
     /// Labels and scores the cards of the chosen box (or of all): with `redo`, cards that were read before too.
     public func startProcess(redo: Bool) async {
         let batch = toolsBatch
+        guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         await startTool("label and score cards") { try await $0.startProcess(redo: redo, batch: batch) }
     }
 
     public func startIdentify(redo: Bool) async {
         let batch = toolsBatch
+        guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         await startTool("read cards") { try await $0.startIdentify(redo: redo, batch: batch) }
     }
 
     public func startMeasurementPreview(_ scope: MeasurementScope) async throws -> JobStatus {
+        guard canDispatchReaderWork(batch: scope.parameters["batch"] ?? "", cardID: scope.parameters["card_id"]) else {
+            throw APIError.httpError(409, "Finish the on-device pair review before measuring.")
+        }
         guard let client else { throw APIError.networkError("Connect to the library to preview scans.") }
         let job = try await client.previewMeasurements(scope)
         guard isCurrent(client) else { throw CancellationError() }
@@ -1050,8 +1084,11 @@ extension AppStore {
     /// Has the AI grader grade the cards of the chosen box (or of all) that it has not graded; with `redo`, all of them.
     public func startAIGrade(redo: Bool) async {
         let batch = toolsBatch
+        guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
+        let held = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
         guard state.cards.contains(where: {
-            (batch.isEmpty || $0.batch == batch) && $0.canBatchAIGrade && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
+            !held.contains($0.id) && (batch.isEmpty || $0.batch == batch)
+                && $0.canBatchAIGrade && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
         }) else { return }
         await startTool("AI grade cards") { try await $0.startAIGrade(batch: batch, redo: redo) }
     }

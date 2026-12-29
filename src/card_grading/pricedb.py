@@ -422,22 +422,48 @@ def _day(as_of: str) -> list[int]:
     return numbers
 
 
-def _printing(line: dict) -> tuple[str, set[str]]:
-    """The surname that a line has, and its remarks on the printing: "NETTLES" and "CRAIG ON BACK"."""
-    name = re.sub(r"#\S+", "", line["player"].upper())   # what was fetched is called "DON MATTINGLY #8 [RC]"
-    remarks = {" ".join(remark.split()) for remark in re.findall(r"[(\[]([^)\]]*)[)\]]", name)}
-    return _surname(re.sub(r"[(\[][^)\]]*[)\]]", " ", name)), remarks - {"ROOKIE CARD", ROOKIE_REMARK}
+# A single subset caption can describe a numbered card without naming a separate printing.
+SUBSET_CAPTIONS = {"(IN ACTION)", "(BOYHOOD PHOTO)", "(ALL TIME ALL STAR)", "(ALL STAR ROOKIE)",
+                   "(HIGHLIGHT)", "(TURN BACK THE CLOCK)"}
+
+
+def printing_label(text: str) -> tuple[list[str], str]:
+    """Keep the entire qualification, including any serial numbers, apart from the printed name."""
+    name, opening, rest = text.replace("[", "(").replace("]", ")").partition("(")
+    return _words(name), " ".join((opening + rest).upper().split())
+
+
+def guide_label(line: dict) -> tuple[list[str], str]:
+    """Some cached titles include their own printed number, e.g. "DON MATTINGLY #8 [RC]"."""
+    text = line["player"]
+    if "#" in text and (number := line.get("card_number")):
+        text = re.sub(r"\s+#" + re.escape(number) + r"(?=\s|$)", "", text, count=1, flags=re.I)
+    return printing_label(text)
+
+
+def _printing(line: dict) -> tuple[list[str], str]:
+    player, label = guide_label(line)
+    return player, re.sub(r"\s*\((?:ROOKIE CARD|RC)\)$", "", label)
 
 
 def _same_printing(line: dict, other: dict, *, alone: bool) -> bool:
-    """Whether two lines of one card number are of the same player and the same printing.
+    """Only merge lower grades for the same name and printing, even between single-row imports."""
+    (player, label), (other_player, other_label) = _printing(line), _printing(other)
+    if not player or player != other_player:
+        return False
+    if label == other_label:
+        return True
+    if not alone or (label and other_label):
+        return False
+    return subset_caption(player, label or other_label)
 
-    When each is the only line that its list has for the number (``alone``), a remark tells no printings apart: one
-    list says "IN ACTION", or who is on the card, and the other does not.
-    """
-    (player, remarks), (other_player, other_remarks) = _printing(line), _printing(other)
-    return ((alone or remarks == other_remarks)
-            and (not player or not other_player or _nearly_equal(player, other_player)))
+
+def subset_caption(player: list[str], caption: str) -> bool:
+    """A descriptive subtitle of a single numbered card, never a printing choice."""
+    # The names of the two MVPs can be printed after a season title.
+    return caption in SUBSET_CAPTIONS or bool(
+        player and player[-1] in ("MVP'S", "MVPS")
+        and re.fullmatch(r"\([A-Z]\. [A-Z'-]+ [A-Z]\. [A-Z'-]+\)", caption))
 
 
 def _newest_lines(lines: list[dict]) -> list[dict]:
@@ -778,7 +804,51 @@ class SqliteChecklist(_SqliteView):
         self._cache_sets: dict[tuple[str, str], list[dict]] = {}
         self._cache_cards: dict[tuple[str, str, str], dict | None] = {}
         self._cache_numbered: dict[str, list[dict]] = {}
+        self._price_products: dict[tuple[str, str], list[dict]] = {}
+        self._guide_numbers: dict[tuple[str, str], dict[tuple[str, ...], set[str]]] = {}
+        self._guide_ready: bool | None = None
         self._has_db = ensure_synced(library, sync_guide=False, sync_checklist=True)
+
+    def _guide_available(self) -> bool:
+        if self._guide_ready is None:
+            try:
+                self._guide_ready = ensure_synced(self.library, sync_checklist=False)
+            except PriceDbError:
+                # An unreadable guide must not disable identification from a working checklist.
+                self._guide_ready = False
+        return self._guide_ready
+
+    def other_number(self, key: tuple[str, str, str], title: list[str], *, listed: bool) -> bool:
+        """Another numbered entry can disprove uniqueness, never supply a missing printed number."""
+        if not self._guide_available():
+            return False
+        product = key[:2]
+        with self._lock:
+            if product not in self._guide_numbers:
+                numbers: dict[tuple[str, ...], set[str]] = {}
+                for row in self._query(
+                        "SELECT player, card_number, number_key FROM guide WHERE year=? AND brand_key=?", product):
+                    name = tuple(guide_label(row)[0])
+                    if name:
+                        numbers.setdefault(name, set()).add(row["number_key"])
+                self._guide_numbers[product] = numbers
+            numbers = self._guide_numbers[product].get(tuple(title), set())
+            return (listed or key[2] in numbers) and bool(numbers - {key[2]})
+
+    def price_only_products(self, year: str, number: str) -> list[dict]:
+        """Extra titles can warn about an ambiguous product, never supply a checklist identity."""
+        if not self._guide_available():
+            return []
+        key = year, number
+        with self._lock:
+            if key not in self._price_products:
+                rows = self._query(
+                    """SELECT g.year, g.brand, g.card_number, g.player FROM guide AS g
+                       WHERE g.year=? AND g.number_key=? AND NOT EXISTS (
+                           SELECT 1 FROM checklist AS c WHERE c.year=g.year AND c.brand_key=g.brand_key
+                           AND c.number_key=g.number_key)""", key)
+                self._price_products[key] = [entry | {"player": " ".join(guide_label(entry)[0])} for entry in rows]
+            return self._price_products[key]
 
     @property
     def cards(self) -> _LazyMap:
@@ -1109,8 +1179,8 @@ def import_pricecharting_csv(
 
                 known = sets_names.setdefault(set_key, {}).setdefault(parsed_card["card_number"], [])
                 name = parsed_card["name"]
-                if not any(name == existing or existing.startswith(name) for existing in known):
-                    known[:] = [existing for existing in known if not name.startswith(existing)] + [name]
+                if name not in known:
+                    known.append(name)
 
                 if any(amounts.values()):
                     display_player = (
@@ -1152,8 +1222,9 @@ def import_pricecharting_csv(
 
                     # Preserve earlier mid-grade / PSA 8 prices if incoming import has none for a card
                     prior: dict[str, list[dict]] = {}
-                    for row in _newest_lines([dict(row) for row in conn.execute(
-                            "SELECT * FROM guide WHERE year = ? AND brand_key = ?", (set_year, brand_key))]):
+                    previous_lines = [dict(row) for row in conn.execute(
+                        "SELECT * FROM guide WHERE year = ? AND brand_key = ?", (set_year, brand_key))]
+                    for row in _newest_lines(previous_lines):
                         prior.setdefault(row["number_key"], []).append(row)
 
                     checklist_batch = [
@@ -1177,16 +1248,29 @@ def import_pricecharting_csv(
                     )
                     checklist_inserted += len(checklist_batch)
 
-                    conn.executemany("DELETE FROM guide WHERE year = ? AND brand_key = ? AND number_key = ?",
-                                     [line[:3] for line in checklist_batch])
                     guide_batch = []
                     entries = [(entry["card_number"].strip().lstrip("#").lower(), entry)
                                for entry in sets_guide.get(set_key, [])]
-                    lines_of = collections.Counter(num_key for num_key, _ in entries)
+                    incoming: dict[str, list[dict]] = {}
+                    for num_key, entry in entries:
+                        incoming.setdefault(num_key, []).append(entry)
+                    # The export replaces its earlier numbers, but another player or printing from
+                    # the local CSV must remain available even if its file has not changed.
+                    replaced = {line[2] for line in checklist_batch}
+                    remove = []
+                    for old in previous_lines:
+                        number = old["number_key"]
+                        if number not in replaced:
+                            continue
+                        options = incoming.get(number, [])
+                        alone = len(prior[number]) == len(options) == 1
+                        if old["origin"] != "csv" or any(_same_printing(old, new, alone=alone) for new in options):
+                            remove.append((old["id"],))
+                    conn.executemany("DELETE FROM guide WHERE id = ?", remove)
                     for num_key, entry in entries:
                         earlier = prior.get(num_key, [])
                         previous = next((row for row in earlier if _same_printing(
-                            row, entry, alone=len(earlier) == lines_of[num_key] == 1)), None)
+                            row, entry, alone=len(earlier) == len(incoming[num_key]) == 1)), None)
                         if previous:
                             keep_lower_prices(entry, previous)
                         if entry["price_psa8"]:

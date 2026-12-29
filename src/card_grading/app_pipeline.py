@@ -1078,7 +1078,12 @@ class PipelineMixin:
                     return f"Skipped {cards_of(protected)}. {protection.PAUSED}"
                 fresh = [row for row in scoped if row.get("duplicate") != duplicates.RESCAN
                          and not any(row.get(k) for k in MEASURE_COLUMNS)]
-                unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
+                unchecked = 0
+                if any(not row.get(capture.SIDES_COLUMN) for row in fresh):
+                    # A background side correction would discard the draft tied to these scan bytes.
+                    held = identity_drafts.held_ids(self.library, fresh)
+                    fresh = [row for row in fresh if row["card_id"] not in held]
+                    unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
                 if unchecked:
                     job.say(f"Checking which side of {cards_of(unchecked)} is the front ...")
                     try:

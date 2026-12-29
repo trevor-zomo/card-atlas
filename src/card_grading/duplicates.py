@@ -210,7 +210,7 @@ def mark_same_codes(rows: list[dict]) -> set[str]:
             # Correcting an identity must never silently transfer a rescan to another physical copy.
             target = row.get(SAME_AS_COLUMN)
             if (target not in originals or codes.get(target) != code
-                    or match_evidence.player_conflict(originals[target], row)):
+                    or match_evidence.identity_conflict(originals[target], row)):
                 row.update(rescan_target=target or "", rescan_stamp=originals.get(target, {}).get("scanned_at") or "",
                            rescan_code=codes.get(target) or "")
                 hold(row, "The card identity changed. Check both scans before linking them again.")

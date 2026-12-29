@@ -55,13 +55,16 @@ class Index:
                 number = card["number"]
                 number_key = pricedb.number_key(year_key, maker, number)
                 printed = normalize(number)
-                for name in card["player"].split(sets.NAMES_SEPARATOR):
+                names = card["player"].split(sets.NAMES_SEPARATOR)
+                # The export has one amount per number. A shared number needs a fresh, named lookup.
+                raw = (card.get("ungraded") or "") if len(names) == 1 else ""
+                for name in names:
                     player = normalize(name)
                     if not player:
                         continue
                     key = (year_key, maker, number_key, player)
                     text = f"{player} {label} {printed}"
-                    self.by_key[key] = _Listing(year, brand, number, name, card.get("ungraded") or "", text)
+                    self.by_key[key] = _Listing(year, brand, number, name, raw, text)
                     self.by_name[player].append(key)
                     self.by_last[player.rsplit(" ", 1)[-1]].append(key)
                     self.by_number[number_key].append(key)

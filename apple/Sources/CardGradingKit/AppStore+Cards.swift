@@ -249,13 +249,14 @@ extension AppStore {
     @discardableResult
     public func aiGradeCard(_ cardId: String) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
-        guard card(withId: cardId)?.canRequestAIGrade == true, !aiGradingCardIds.contains(cardId) else { return false }
+        guard canDispatchReaderWork(cardID: cardId), let card = card(withId: cardId), !card.pendingMatch, card.canRequestAIGrade,
+              !aiGradingCardIds.contains(cardId) else { return false }
         aiGradingCardIds.insert(cardId)
         defer { if isCurrent(client) { aiGradingCardIds.remove(cardId) } }
         do {
             let updated = try await client.aiGradeCard(cardId)
-            guard isCurrent(client), updated.cardId == cardId,
-                  card(withId: cardId)?.canRequestAIGrade == true else { return false }
+            guard isCurrent(client), updated.cardId == cardId, canDispatchReaderWork(cardID: cardId),
+                  self.card(withId: cardId)?.canRequestAIGrade == true else { return false }
             replaceCard(updated)
             return updated.hasAIGrade
         } catch APIError.httpError(404, _) {

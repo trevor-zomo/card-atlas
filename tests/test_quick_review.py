@@ -188,3 +188,41 @@ def test_topps_name_line_requires_exact_text_and_maps_back_to_the_whole_scan(mon
     assert .20 < bounds["width"] < .22 and .03 < bounds["height"] < .04
     assert printed_clues._highlight(front, "Bob Jones", "front", ("1971", "TOPPS")) is None
     assert printed_clues._highlight(front, "Bob Smith", "front", ("1975", "TOPPS")) is None
+
+
+@pytest.mark.parametrize("other_price", ["7.00", ""])
+def test_alias_at_the_same_number_previews_only_its_own_quote(api, other_price):
+    sets.add_set(api.library, "1981", "Fleer", ["Bob Smith #32|2.50|8|24", f"Jim Smith #32|{other_price}"], "fixture")
+    fields = FIELDS | dict(player="JIM SMITH")
+    proof = dict(front="Jim Smith", number="32", back="Jim Smith")
+    identity_review.decide(api, dict(action="stage", version=identity_review.detail(api, "0")["version"],
+                                     card_id="0", reading=fields | dict(evidence=proof), suggestions=[fields]))
+    session = request(api, "start", size=10)
+    shown = {i["card_id"]: i["ungraded"] for i in session["items"]}
+    assert shown["0"] == other_price and shown["1"] == "2.50"
+    session = request(api, "mark", session, card_id="0", choice="confirm")
+    receipt = request(api, "finish", session, choices={"0": "confirm"})
+    assert receipt["priced"] == bool(other_price)
+    prices.price_library(api.library)
+    saved = app.read_catalogue(api.library)[1][0]
+    assert saved["price_ungraded"] == shown["0"] and not saved["price_psa9"]
+
+
+def test_quote_changing_during_confirmation_aborts_the_entire_group(api, monkeypatch):
+    state = request(api, "start", size=10)
+    choices = {"0": "confirm", "1": "confirm"}
+    for cid in choices:
+        state = request(api, "mark", state, card_id=cid, choice="confirm")
+    original = identity_review.apply_identity
+
+    def changed(app, row, *args):
+        record = original(app, row, *args)
+        if row["card_id"] == "1":
+            row["price_ungraded"] = "7.50"
+        return record
+
+    monkeypatch.setattr(identity_review, "apply_identity", changed)
+    with pytest.raises(app.ApiError, match="No decisions"):
+        request(api, "finish", state, choices=choices)
+    assert not any(r.get("card_code") for r in app.read_catalogue(api.library)[1])
+    assert request(api, "open") == state

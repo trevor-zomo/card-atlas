@@ -119,6 +119,11 @@ public final class AppStore: ObservableObject {
                 if !card.backFile.isEmpty { stamps[card.backFile] = card.imageStamp }
             }
             scanStamps = stamps
+            if !unsavedPairReviews.isEmpty {
+                let current = Set(state.cards.filter { $0.readBy != "hand" && unsavedPairReviews[$0.id] == $0.imageStamp }.map(\.id))
+                unsavedPairReviews = unsavedPairReviews.filter { current.contains($0.key) }
+                for item in state.identityQueue?.items ?? [] where item.checkPair == true { unsavedPairReviews[item.id] = nil }
+            }
         }
     }
     private(set) var legacyImageOwner: String?
@@ -331,6 +336,9 @@ public final class AppStore: ObservableObject {
     var prefetchTask: Task<Void, Never>?
     var visionIndexTask: Task<Void, Never>?
     var deviceReadTask: Task<Void, Never>?
+    var deviceReader = OnDeviceCardReader.readCard
+    // Only for this connection and these exact scans. No OCR or images are kept here.
+    var unsavedPairReviews: [String: String] = [:]
     var pollErrors: Int = 0
     var pollTicks: Int = 0
     /// How long an app that is offline waits before it looks for the server again (seconds).
@@ -510,6 +518,7 @@ public final class AppStore: ObservableObject {
         keptClient = nil
         aiGradingCardIds = []
         deviceReadingCardIds = []
+        unsavedPairReviews = [:]
         imageVersions = [:]
         resetScanners()
         isCheckingFeeder = false

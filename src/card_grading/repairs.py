@@ -499,11 +499,9 @@ def _quotes(app, rows, selected, drafts):
         draft = drafts.get(cid)
         if not draft or draft.get("needs_read") or not draft.get("suggestions"):
             continue
-        if identity := identity_review.describe(app, rows, row, draft)["quick"]:
-            quote = dict(identity)
-            prices.price_row(quote, app.library)
-            if raw := quote.get("price_ungraded"):
-                quotes[cid] = raw
+        info = identity_review.describe(app, rows, row, draft)
+        if info["quick"] and (raw := info["candidates"][0]["ungraded"]):
+            quotes[cid] = raw
     return quotes
 
 

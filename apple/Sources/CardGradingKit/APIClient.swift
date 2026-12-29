@@ -566,9 +566,53 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))", method: "POST", bodyDict: fields)
     }
 
-    /// Saves an on-device (iPhone/Mac) fallback read for one card. Falls back to `rotateCard` +
-    /// `updateCard` on an older server that does not have `/device_read` yet.
+    /// A review-only read can have no candidate ID. Never send these fields as
+    /// a catalogue edit, even when the server lacks the device reader endpoint.
+    func requireDeviceReview() async throws {
+        let key = try checkedLibrary()
+        let info = try await captureServer().info
+        guard info.ok, info.app == "card-grading", info.deviceReviewV1, info.libraryKey == key else {
+            throw APIError.httpError(412, "Reconnect to the updated library server to save the pair for review.")
+        }
+    }
+
+    func submitDeviceReview(_ card: Card, item: IdentityItem?, reading: DeviceCardReading,
+                            validate: @MainActor @Sendable () throws -> Void) async throws {
+        struct Receipt: Decodable {
+            let card_id, activity_id: String
+            let review_only, check_pair, confirmed: Bool
+            let ok: Bool?
+            let error: String?
+        }
+        guard let version = card.editVersion, !version.isEmpty,
+              card.readBy != "hand", card.cardCode.isEmpty, reading.disputesPair(on: card),
+              card.pendingMatch ? (item == nil && card.deviceReviewVersion?.isEmpty == false)
+                                : (item?.cardID == card.id && item?.version.isEmpty == false) else {
+            throw APIError.httpError(409, "Refresh and check both scans before saving this pair for review.")
+        }
+        try await requireDeviceReview()
+        try await validate()
+        try Task.checkCancellation()
+        var payload = try Self.stagedReading(reading)
+        payload["review_only"] = true
+        payload["_version"] = version
+        if card.pendingMatch { payload["device_review_version"] = card.deviceReviewVersion }
+        else { payload["version"] = item?.version }
+        let request = try makeRequest(path: "/api/card/\(Self.encodedCardId(card.id))/device_read",
+                                      method: "POST", body: JSONSerialization.data(withJSONObject: payload), timeout: 90)
+        let reply: Receipt = try await execute(request, delegate: FeederRedirectPolicy())
+        guard reply.review_only, reply.check_pair, !reply.confirmed, reply.card_id == card.id,
+              !reply.activity_id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, reply.ok != false, reply.error == nil else {
+            throw APIError.decodeError("The server did not confirm the scan pair review. Refresh and check both scans.")
+        }
+    }
+
+    /// Only legacy readings without a version or face evidence can fall back
+    /// to separate rotation and edit calls on an older server.
     public func submitDeviceRead(_ cardId: String, reading: DeviceCardReading, version: String? = nil) async throws -> Card {
+        guard reading.isIdentifiable, !reading.conflictingFields else {
+            throw APIError.httpError(409, "Check this reading in Identify cards.")
+        }
         var payload: [String: Any] = [
             "year": reading.year,
             "brand": reading.brand,
@@ -592,8 +636,8 @@ public struct APIClient: Sendable {
                 method: "POST",
                 bodyDict: payload
             )
-        } catch APIError.httpError(404, _) where version == nil {
-            // A missing versioned card must never fall through to separate unguarded edits.
+        } catch APIError.httpError(404, _) where version == nil && reading.evidence == nil {
+            // A missing card or face evidence must never fall through to separate unguarded edits.
             if reading.frontRotationCW != 0 {
                 _ = try? await rotateCard(cardId, side: "front", degrees: reading.frontRotationCW)
             }

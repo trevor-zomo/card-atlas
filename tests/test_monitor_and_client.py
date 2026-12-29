@@ -90,7 +90,9 @@ def test_pricing_display_without_exact_prices(js_runtime):
     source = (ROOT / "src/card_grading/app_static/js/detail.js").read_text()
     panel = source[source.index("function renderAiPanel("):source.index("function renderLadder(")]
     inspection = (ROOT / "src/card_grading/app_static/js/inspection.ts").read_text()
-    gate = inspection[inspection.index("function aiGradingPaused("):inspection.index("// Row counts mark")]
+    rim = inspection[inspection.index("function hasRimChecks("):inspection.index("// Saved labels use")]
+    gate = rim.replace("row?: RimChecks): boolean", "row)") + inspection[
+        inspection.index("function aiGradingPaused("):inspection.index("// Row counts mark")]
     gate = gate.replace("card: InspectionCard): boolean", "card)")
     subprocess.run([js_runtime, "-"], input=gate + panel + """
 const assert = require("node:assert/strict");
@@ -100,6 +102,9 @@ let result;
 function h(tag, attrs, ...parts) { return parts.join(" "); }
 function $() { return {replaceChildren(...parts) { result = parts.join(" "); }}; }
 const card = {ai_grade:9, ai_prob_map:{"9":1}};
+assert.equal(aiGradingPaused({...card, corner_tip_review: "front"}), true);
+assert.equal(aiGradingPaused({...card, edge_review: "back"}), true);
+assert.equal(aiGradingPaused(card), false);
 renderAiPanel(card);
 assert.ok(result.includes("Add raw and graded prices"));
 card.ai_ev = {expected_net:70, expected_value:100, fee:20, p_profitable:1, p_covered:0, p_8_plus:1};

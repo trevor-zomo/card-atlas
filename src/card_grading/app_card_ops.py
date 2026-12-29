@@ -44,6 +44,7 @@ from card_grading import (
     scanner_bands,
     scanner_evidence,
     scans,
+    sets,
     severity,
     specimens,
     storage,
@@ -581,7 +582,7 @@ class CardOpsMixin:
             # Even a single identity edit changes the draft signature. Check the saved
             # evidence first, before losing either the warning or the collector's draft.
             if any(k in cleaned for k in (*CODE_FIELDS, "team", "player_position")) and (
-                    identity_review.needs_pair_check(self.library, row)):
+                    match_evidence.pair_hold(row) or identity_review.needs_pair_check(self.library, row)):
                 raise ApiError("Check both scans in Identify cards before saving these details.",
                                HTTPStatus.UNPROCESSABLE_ENTITY)
             if "note" in cleaned:
@@ -598,9 +599,12 @@ class CardOpsMixin:
                 # Clearing a flag and entering a price in one edit must not
                 # turn newly retrieved guide quotes into hand-entered prices.
                 prices.set_cut(row, cleaned["miscut"], self.library, refresh_prices=not editing_prices)
+            if editing_prices:
+                # The catalogue records one source per ladder. Only keep prior hand entries
+                # when a collector starts a manual quote, even during an identity correction.
+                prices.forget_prices(row)
             row.update(cleaned)
             if editing_prices:
-                # prices of your own are kept when the prices are looked up again
                 entered = any(row.get(field) for field in prices.PRICE_FIELDS)
                 row.update(price_product=prices.BY_HAND if entered else "", price_note="",
                            priced_at=datetime.date.today().isoformat() if entered else "")
@@ -624,13 +628,15 @@ class CardOpsMixin:
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version,
                           separate="duplicate" in cleaned)
 
-    def device_read_card(self, card_id: str, reading: dict) -> dict:
+    def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None) -> dict:
         """Save an on-device (iPhone/Mac) fallback read for one card.
 
         Unlike ``update_card``, this marks ``read_by`` with the device name (never ``"hand"``),
         preserves an optional ``identify_note`` for uncertain matches, never overwrites a card
         already corrected by hand, and optionally turns scans upright in one atomic step.
         """
+        if "review_only" in reading:
+            return identity_review.stage_device_pair(self, card_id, reading, library_key)
         allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by", "evidence",
                    "front_rotation", "back_rotation", "_version")
         unknown = set(reading) - set(allowed)
@@ -699,19 +705,85 @@ class CardOpsMixin:
             if card_id in identity_drafts.held_ids(self.library, [row]):
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
                                HTTPStatus.CONFLICT)
-            if proof and not duplicates.pending(row):
-                conflict = match_evidence.face_conflict(cleaned | {
-                    "read_front": proof["front"], "read_back": proof["back"], "read_number": proof["number"]})
-                if conflict:
-                    raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
-                # an identified card does not become another one by a number that was not read on its back
-                known = row.get("card_code") or ""
-                if known and not proof["number"] and known != identify.card_code(*(cleaned[f] for f in CODE_FIELDS)):
-                    raise ApiError("The card number could not be read on the back, so this card was not changed. "
-                                   "Correct it by hand, or add a clearer picture of the back.", HTTPStatus.CONFLICT)
+
+            def retire_unsupported_quote() -> None:
+                # A repeat cannot validate an old quote when the guide has gained a competing edition.
+                # Check the saved evidence independently of the incoming suggestion.
+                if row.get("card_code") and row.get("price_product") and row["price_product"] != prices.BY_HAND:
+                    checked = row.copy()
+                    if prices.price_row(checked, self.library) and not checked.get("price_product"):
+                        row.update(checked)
+                        activity.commit(self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id)
+
+            # Work on a copy until both faces and any local checklist agree with the proposed identity.
+            candidate = row | cleaned | {"read_by": read_by, "identify_note": note}
+            files = {key: row.get(key) for key in ("front_file", "back_file")}
+            conflict = match_evidence.device_conflict(files | cleaned, proof, note)
+            if (not conflict and proof and not proof["number"] and not proof["sure"] and not proof["warning"]
+                    and not proof["twin"] and row.get("card_code")
+                    and all(row.get(key) == cleaned.get(key) for key in CODE_FIELDS)):
+                # A repeat proposing the exact saved identity without reading
+                # the number has no new evidence, including about the size.
+                retire_unsupported_quote()
+                return self._card_result(row, rows)
+            if proof:
+                candidate["read_source"] = "device"
+                note = match_evidence.apply_device(self.library, candidate, proof, note)
+                candidate["identify_note"] = note
+            elif not conflict and match_evidence.size_listings(candidate, sets.load_checklist(self.library)):
+                conflict = match_evidence.SIZE_UNCONFIRMED
+            new_code = identify.card_code(*(candidate.get(field) or "" for field in CODE_FIELDS))
+            candidate["card_code"] = new_code
+            if proof and not conflict:
+                conflict = match_evidence.pair_hold(candidate)
+                if not conflict and all(files.values()) and (proof["number"] or not row.get("card_code")):
+                    checklist = sets.load_checklist(self.library)
+                    listed = sets.as_listed(candidate, checklist)
+                    conflict = match_evidence.pair_hold(candidate | listed)
+                    # The device could read a year but explicitly had no list to verify the printing.
+                    if (not proof["sure"] and "(not in set lists)" in (note or proof["warning"])
+                            and not listed.get("card_code")):
+                        conflict = conflict or match_evidence.SET_UNCONFIRMED
+            if conflict:
+                if duplicates.pending(row):
+                    # This scan belongs to the copy comparison, outside the identification queue.
+                    row.update(candidate, card_code="", read_warning=conflict, identify_note=note or conflict)
+                    duplicates.hold(row, conflict)
+                    prices.forget_prices(row)
+                    change = activity.commit(self.library, "Check the scan pair", (columns, rows), focus=card_id)
+                    return self._card_result(row, rows) | {"activity_id": change}
+                if row.get("card_code"):
+                    retire_unsupported_quote()
+                else:
+                    identity_review.hold_device_read(self, row, reading, rotations, conflict, snapshot=(columns, rows))
+                raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
+            if sets.weaker_printing(row, row | cleaned):
+                retire_unsupported_quote()
+                raise ApiError("This reading omits the saved series or printing. Correct the card by hand if needed.",
+                               HTTPStatus.CONFLICT)
+            if warning := sets.product_warning(row | cleaned, sets.load_checklist(self.library)):
+                if row.get("card_code"):
+                    retire_unsupported_quote()
+                else:
+                    identity_review.hold_device_read(self, row, reading, rotations, snapshot=(columns, rows))
+                raise ApiError(warning + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
+
+            known = row.get("card_code") or ""
+            if proof and known and not proof["number"] and known != new_code:
+                retire_unsupported_quote()
+                raise ApiError("The card number could not be read on the back, so this card was not changed. "
+                               "Correct it by hand, or add a clearer picture of the back.", HTTPStatus.CONFLICT)
+            corroborated = any(row.get(k) for k in ("read_source", "read_front", "read_back", "read_number"))
+            if known and ((not proof and corroborated)
+                          or (proof and (match_evidence.weaker_read(row, candidate) or not proof["sure"]))):
+                retire_unsupported_quote()
+                return self._card_result(row, rows)
 
             approvals = approved_turns(self.library, rows, {card_id} if rotations else set())
             with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
+                before = same_card(rows)
+                previous_quote = prices.quote_identity(row)
+                row.update(candidate)
                 for side, deg in rotations.items():
                     rel = row.get(f"{side}_file") or ""
                     if not rel:
@@ -726,23 +798,12 @@ class CardOpsMixin:
                     scanner_evidence.record_crop(self.library, row, side)
                     rotated = True
 
-                before = same_card(rows)
-                old_code = row.get("card_code") or ""
-                row.update(cleaned)
-                row[identify.READ_BY_COLUMN] = read_by
-                tidied = identify.tidy(row)
-                if tidied:
-                    row.update(tidied)
-                if proof:
-                    row["read_source"] = "device"
-                    note = match_evidence.apply_device(self.library, row, proof, note)
-                new_code = identify.card_code(*(row.get(field) or "" for field in CODE_FIELDS))
-                row["card_code"] = new_code
+                row.update(identify.tidy(row))
                 missing_msg = "year, maker, card number or player is missing"
                 row["identify_note"] = note if note else ("" if new_code else missing_msg)
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
                                               if row.get("player") else "")
-                if new_code != old_code:
+                if prices.quote_identity(row) != previous_quote:
                     prices.forget_prices(row)
                     if new_code:
                         prices.price_row(row, self.library)
@@ -786,6 +847,7 @@ class CardOpsMixin:
                 raise ApiError(f"The card has no {side} image")
             if not intact_sources(self.library, row):
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
+            identity_review.retain_pair_check(self.library, row)
             approvals = approved_turns(self.library, rows, {card_id})
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
                 capture.keep_original(self.library, row[f"{side}_file"])
@@ -811,6 +873,7 @@ class CardOpsMixin:
             activity.check_version(row, version)
             if not intact_sources(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
+            identity_review.retain_pair_check(self.library, row)
             with activity.media(self.library, activity.image_paths([row], ("front", "back"))) as saved:
                 try:
                     capture.swap_sides(self.library, row)

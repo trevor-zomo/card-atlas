@@ -108,19 +108,23 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         if roots is not None and root not in roots:
             continue
         members.setdefault(root, []).append(row)
-        if protection.held(row):
-            continue
         cid = row["card_id"]
-        groups[cid] = root
-        if row.get(scan_backing.ASSESSMENT):
-            expected.setdefault(root, set()).update(str(row[scan_backing.ASSESSMENT]).split("|"))
-            present.setdefault(root, set()).add(scan_backing.assessment_key(row, row))
+        # Plastic rules out measuring a photo. A dispute about which faces belong
+        # together still applies to every linked scan of the physical card.
         if (root != _root(row) or (root == cid and row.get("duplicate") == duplicates.RESCAN)
                 or capture.pair_flagged(row) or confidence.repeated_image(row)
                 or confidence.capture_issue(row) == confidence.PAIR_ISSUE
                 or identity_review.needs_pair_check(library, row, records=records)):
             blocked[root] = "pair"
-        elif not app_cards.intact_sources(library, row):
+        if protection.held(row):
+            continue
+        groups[cid] = root
+        if blocked.get(root) == "pair":
+            continue
+        if row.get(scan_backing.ASSESSMENT):
+            expected.setdefault(root, set()).update(str(row[scan_backing.ASSESSMENT]).split("|"))
+            present.setdefault(root, set()).add(scan_backing.assessment_key(row, row))
+        if not app_cards.intact_sources(library, row):
             blocked.setdefault(root, "missing")
         elif (grading and not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
               and row[grader.AI_MEDIA] != grader.pair_digest(library, row)):

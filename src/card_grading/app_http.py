@@ -446,7 +446,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif card and card.group(2) == "/ai_grade":
                     self._json(app.ai_grade_card(urllib.parse.unquote(card.group(1))))
                 elif card and card.group(2) == "/device_read":
-                    self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body))
+                    self._json(app.device_read_card(urllib.parse.unquote(card.group(1)), body, library_key=expected))
                 elif card and card.group(2) == "/delete":
                     self._json(app.delete_card(urllib.parse.unquote(card.group(1)), body.get("_version")))
                 elif card and card.group(2) == "/rotate":

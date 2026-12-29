@@ -125,6 +125,8 @@ def _commit(app, session, options):
         else:
             fields = {k: item[k] for k in identity_review.CODE_FIELDS}
             records[cid] = identity_review.apply_identity(app, row, saved[cid], fields)
+            if (row.get("price_ungraded") or "") != item["ungraded"]:
+                raise ApiError(STALE, HTTPStatus.CONFLICT)
             confirmed.append(cid)
     if confirmed:
         identity_review.refresh_links(app.library, rows)

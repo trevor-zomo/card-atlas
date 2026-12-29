@@ -2283,6 +2283,293 @@ struct LanesTests {
         }
     }
 
+    private static let reviewPing = #"{"ok":true,"app":"card-grading","library_key":"A","device_review_v1":true}"#
+    private static let reviewSaved = #"{"card_id":"A1","review_only":true,"confirmed":false,"check_pair":true,"activity_id":"saved"}"#
+    private static let readPath = "/api/card/A1/device_read"
+    private static let decidePath = "/api/identities/decide"
+
+    private static func crossed() -> DeviceCardReading {
+        // A partial OCR result can contain two names but no suggestion, identity or special warning.
+        var read = DeviceCardReading(cardNumber: "320", identifyNote: "Only part of the card was read.",
+                                     readBy: "Mac", frontRotationCW: 90, backRotationCW: 180)
+        read.evidence = FaceEvidence(front: "NOLAN RYAN", back: "PETE ROSE", number: "320", warning: read.identifyNote)
+        return read
+    }
+
+    @MainActor private func prepareRead(_ store: AppStore, _ result: DeviceCardReading,
+                                         pending: Bool = false, ping: String = reviewPing,
+                                         reply: String = reviewSaved, status: Int = 200) throws {
+        let item = #"{"card_id":"A1","version":"draft-v1","can_read":true,"read":false,"status":"waiting","check_pair":false}"#
+        let snapshot = """
+        {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+        "second_look":"\(pending ? "yes" : "")","edit_version":"card-v1","device_review_version":"pair-v1","front_file":"f.jpg","back_file":"b.jpg"}],
+        "identity_queue":{"confirmed":0,"items":[\(pending ? "" : item)]},
+        "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+        """
+        store.state = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+        store.connectionStatus = .online
+        store.guideMatcher = GuideMatcher(guide: OfflineGuide(version: "test", sets: []))
+        store.deviceReader = { _, _, _, _, _, _, _ in result }
+        LaneServer.handler = { _, path, _ in
+            switch path {
+            case "/image/f.jpg", "/image/b.jpg": return (200, "scan")
+            case "/api/state": return (200, snapshot)
+            case "/api/ping": return (200, ping)
+            case Self.readPath: return (status, reply)
+            case "/api/repairs/apply":
+                return (200, #"{"activity_id":"change","card_ids":["A1"],"manual":[],"needs_read":[]}"#)
+            case Self.decidePath: return (200, #"{"confirmed":false,"price":"","price_note":"","activity_id":"saved"}"#)
+            default: return (404, "{}")
+            }
+        }
+    }
+
+    @Test("Single, bulk and Identify deliver conflicting evidence without adopting, rotating or grading it")
+    @MainActor func deviceReviewDelivery() async throws {
+        for way in ["single", "bulk", "identify", "pending"] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed(), pending: way == "pending")
+                if way == "bulk" { store.startDeviceRead(batch: "one") }
+                else if way == "identify" { store.stageDeviceIdentities(cardID: "A1") }
+                else { #expect(await store.readCardOnDevice("A1") == false) }
+                await store.deviceReadTask?.value
+                let posted = LaneServer.requests(to: Self.readPath)
+                #expect(posted.count == 1, "\(way)")
+                #expect(LaneServer.requests(to: Self.decidePath).isEmpty)
+                #expect(LaneServer.requests(to: "/api/card/A1/rotate").isEmpty)
+                #expect(LaneServer.requests(to: "/api/card/A1").isEmpty)
+                #expect(LaneServer.requests(to: "/api/card/A1/ai_grade").isEmpty)
+                #expect(store.imageVersions["A1"] == nil)
+                guard let body = posted.first else { return }
+                #expect(LaneServer.destinations(for: Self.readPath) == ["A"])
+                #expect(body["review_only"] as? Bool == true && body["_version"] as? String == "card-v1")
+                #expect(body["version"] as? String == (way == "pending" ? nil : "draft-v1"))
+                #expect(body["device_review_version"] as? String == (way == "pending" ? "pair-v1" : nil))
+                #expect(body["front_rotation"] as? Int == 90 && body["back_rotation"] as? Int == 180)
+                #expect(body["player"] == nil && body["action"] == nil && body["checked_pair"] == nil)
+                let reading = try #require(body["reading"] as? [String: Any])
+                let proof = try #require(reading["evidence"] as? [String: Any])
+                #expect(reading["player"] as? String == "" && proof["number"] as? String == "320")
+                #expect(proof["front"] as? String == "NOLAN RYAN" && proof["back"] as? String == "PETE ROSE")
+                #expect(proof["warning"] as? String == Self.crossed().identifyNote)
+                #expect(store.toastMessage?.lowercased().contains("review") == true)
+            }
+        }
+    }
+
+    @Test("A weak or empty retry cannot stage a blank draft or replace a pair warning")
+    @MainActor func deviceReviewRetry() async throws {
+        try await withStore { store in
+            var empty = DeviceCardReading(identifyNote: "Only part of the card was read.")
+            empty.evidence = FaceEvidence(warning: empty.identifyNote)
+            try prepareRead(store, empty)
+            store.stageDeviceIdentities(cardID: "A1")
+            await store.deviceReadTask?.value
+            #expect(LaneServer.requests(to: Self.decidePath).isEmpty)
+            var clean = DeviceCardReading(confidence: .sure, year: "1975", brand: "Topps", cardNumber: "320", player: "PETE ROSE")
+            clean.evidence = FaceEvidence(front: "PETE ROSE", back: "PETE ROSE", number: "320", sure: true)
+            try prepareRead(store, clean)
+            let held = IdentityItem(cardID: "A1", version: "draft-v2", status: .review, read: true, canRead: true, checkPair: true)
+            store.state.identityQueue = IdentityQueue(items: [held], confirmed: 0)
+            _ = await store.readCardOnDevice("A1")
+            store.startDeviceRead()
+            await store.deviceReadTask?.value
+            store.stageDeviceIdentities(cardID: "A1")
+            await store.deviceReadTask?.value
+            #expect(LaneServer.requests(to: Self.readPath).isEmpty && LaneServer.requests(to: Self.decidePath).isEmpty)
+        }
+    }
+
+    @Test("An older, wrong or failed server cannot turn a dispute into an edit or hide it as a weak retry")
+    @MainActor func deviceReviewFailure() async throws {
+        let wrong = Self.reviewPing.replacingOccurrences(of: "\"A\"", with: "\"B\"")
+        let malformed = Self.reviewPing.replacingOccurrences(of: "true}", with: "1}")
+        let failed = Self.reviewPing.replacingOccurrences(of: "\"ok\":true", with: "\"ok\":false")
+        let missing = Self.reviewPing.replacingOccurrences(of: ",\"device_review_v1\":true", with: "")
+        for ping in [wrong, malformed, failed, missing] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed(), ping: ping)
+                _ = await store.readCardOnDevice("A1")
+                #expect(store.toastMessage != nil && store.unsavedPairReviews["A1"] != nil)
+                let row = try #require(store.labelAndScoreRow(includePaused: false))
+                #expect(row.tone == .warn && row.detail.contains("A1") && !row.actions.contains(.runNow))
+                store.deviceReader = { _, _, _, _, _, _, _ in
+                    DeviceCardReading(confidence: .likely, year: "1975", brand: "Topps", cardNumber: "320", player: "PETE ROSE")
+                }
+                _ = await store.readCardOnDevice("A1")
+                #expect(await store.aiGradeCard("A1") == false)
+                await store.startAIGrade(redo: true)
+                await store.labelAndScoreNow()
+                await store.startIdentify(redo: true)
+                for path in [Self.readPath, Self.decidePath, "/api/card/A1", "/api/card/A1/rotate",
+                             "/api/card/A1/ai_grade", "/api/ai_grade", "/api/process", "/api/identify"] {
+                    #expect(LaneServer.requests(to: path).isEmpty, "\(path)")
+                }
+                try prepareRead(store, Self.crossed())
+                #expect(await store.readCardOnDevice("A1") == false)
+                #expect(LaneServer.requests(to: Self.readPath).count == 1)
+                #expect(store.unsavedPairReviews.isEmpty)
+            }
+        }
+    }
+
+    @Test("Only an explicit hold on this card counts as saved for review")
+    @MainActor func deviceReviewReceipts() async throws {
+        let saved = Self.reviewSaved
+        for (code, body) in [(404, #"{"error":"Update required"}"#), (409, #"{"error":"Stale scans"}"#), (200, "{}"),
+                             (200, saved.replacingOccurrences(of: "A1", with: "A2")),
+                             (200, saved.replacingOccurrences(of: "saved", with: "")),
+                             (200, saved.replacingOccurrences(of: "false", with: "true")),
+                             (200, saved.replacingOccurrences(of: "true", with: "false")),
+                             (200, saved.replacingOccurrences(of: "{", with: #"{"error":"Failed","#))] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed(), reply: body, status: code)
+                store.startDeviceRead()
+                await store.deviceReadTask?.value
+                #expect(store.unsavedPairReviews["A1"] != nil)
+                #expect(store.toastMessage?.contains("A1") == true)
+                #expect(LaneServer.requests(to: Self.readPath).count == 1)
+                #expect(LaneServer.requests(to: Self.decidePath).isEmpty && LaneServer.requests(to: "/api/card/A1").isEmpty)
+            }
+        }
+    }
+
+    @Test("A hand edit, draft change or cancellation during the capability check stops the review write")
+    @MainActor func deviceReviewStale() async throws {
+        for change in ["hand", "draft", "cancel"] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed())
+                var wait = LaneServer.delayNext("/api/ping").makeAsyncIterator()
+                store.startDeviceRead()
+                let answer = try #require(await wait.next())
+                #expect(await store.aiGradeCard("A1") == false)
+                switch change {
+                case "hand": store.state.cards[0].readBy = "hand"
+                case "draft": store.state.identityQueue = nil
+                default: store.cancelDeviceRead()
+                }
+                answer(200, Self.reviewPing)
+                await store.deviceReadTask?.value
+                #expect(LaneServer.requests(to: Self.readPath).isEmpty && LaneServer.requests(to: Self.decidePath).isEmpty)
+                #expect(LaneServer.requests(to: "/api/card/A1/ai_grade").isEmpty)
+            }
+        }
+    }
+
+    @Test("Clean one-sided and team results remain eligible. Ambiguous protected printings go to the waiting draft")
+    @MainActor func deviceReviewControls() async throws {
+        try await withStore { store in
+            var result = DeviceCardReading(confidence: .sure, year: "1971", brand: "Topps", cardNumber: "652",
+                                           player: "BRAVES TEAM", team: "Braves")
+            result.evidence = FaceEvidence(number: "652", warning: "Check the club heading and printed number before linking team cards.",
+                                            sure: true)
+            let saved = #"{"card_id":"A1","read_by":"Mac","card_code":"1971-TOPPS-652-TEAM","player":"BRAVES TEAM"}"#
+            try prepareRead(store, result, reply: saved)
+            #expect(await store.readCardOnDevice("A1"))
+            result.evidence = FaceEvidence(back: "BRAVES TEAM", number: "652")
+            try prepareRead(store, result, reply: saved)
+            store.state.cards[0].frontFile = ""
+            #expect(await store.readCardOnDevice("A1"))
+            #expect(LaneServer.requests(to: Self.readPath).count == 2 && LaneServer.requests(to: "/api/ping").isEmpty)
+            result.confidence = .unreadable
+            result.evidence = FaceEvidence(front: "Braves Team", back: "BRAVES TEAM", number: "652")
+            result.suggestions = [GuideCandidate(setId: "1971", year: "1971", brand: "TOPPS",
+                card: GuideCard(number: "652", player: "BRAVES TEAM"), evidence: GuideEvidence(), score: 1, sizeTwin: false)]
+            try prepareRead(store, result)
+            store.state.cards[0].protection = "manual"
+            #expect(await store.readCardOnDevice("A1") == false)
+            let draft = try #require(LaneServer.requests(to: Self.decidePath).first)
+            #expect(draft["action"] as? String == "stage" && draft["version"] as? String == "draft-v1")
+            #expect(LaneServer.requests(to: Self.readPath).count == 2 && draft["checked_pair"] == nil)
+        }
+    }
+
+    @Test("A missing card, draft or pending image version cannot authorize a review")
+    @MainActor func deviceReviewVersions() async throws {
+        for missing in ["card", "draft", "pending"] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed(), pending: missing == "pending")
+                switch missing {
+                case "draft": store.state.identityQueue = nil
+                case "pending": store.state.cards[0].deviceReviewVersion = nil
+                default: store.state.cards[0].editVersion = nil
+                }
+                #expect(await store.readCardOnDevice("A1") == false)
+                #expect(LaneServer.requests(to: Self.readPath).isEmpty && LaneServer.requests(to: Self.decidePath).isEmpty)
+                #expect(store.unsavedPairReviews["A1"] != nil)
+            }
+        }
+    }
+
+    @Test("A replacement back is checked as a pair even when the original had no back")
+    @MainActor func deviceReviewRepair() async throws {
+        try await withStore { store in
+            let card = RepairScan(cardID: "A1", version: "v", frontName: "", backName: "", number: "", warning: "",
+                                  frontFile: "f.jpg", backFile: "", imageRevision: nil,
+                                  place: 1, total: 1, frontRotation: 0, backRotation: 0, manual: false)
+            let change = RepairRequest(card: card, side: .back, source: .replacement(Data([1, 2, 3])))
+            let preview = RepairPreview(preview: "reviewed", checks: [.init(cardID: "A1", issues: [])], thumbnail: nil)
+            let apply = "/api/repairs/apply"
+            try prepareRead(store, Self.crossed(), ping: "{}")
+            store.state.cards[0].backFile = ""
+            do {
+                _ = try await store.repairScans(change, preview: preview, verified: true)
+                Issue.record("The repair escaped its pair check")
+            } catch APIError.httpError(412, _) {}
+            #expect(LaneServer.requests(to: apply).isEmpty)
+            try prepareRead(store, Self.crossed())
+            store.state.cards[0].backFile = ""
+            _ = try await store.repairScans(change, preview: preview, verified: true)
+            let body = try #require(LaneServer.requests(to: apply).first)
+            let stage = try #require((body["readings"] as? [String: [String: Any]])?["A1"])
+            let fields = try #require(stage["reading"] as? [String: Any])
+            #expect((fields["evidence"] as? [String: Any])?["back"] as? String == "PETE ROSE")
+            var empty = DeviceCardReading(player: "N/A")
+            empty.evidence = FaceEvidence(back: "UNKNOWN", warning: "Only part of the card was read.")
+            try prepareRead(store, empty)
+            _ = try await store.repairScans(change, preview: preview, verified: true)
+            let last = try #require(LaneServer.requests(to: apply).last)
+            #expect((last["readings"] as? [String: Any])?.isEmpty == true)
+            #expect(LaneServer.requests(to: Self.readPath).isEmpty)
+        }
+    }
+
+    @Test("Only observed contradictions or a missing front with back evidence make a dispute")
+    @MainActor func deviceReviewEvidence() async throws {
+        let warning = "Different names appear on the two faces. Check the scan pair."
+        var result = DeviceCardReading(identifyNote: warning)
+        result.evidence = FaceEvidence(front: "NONE.", back: "Not   visible.", warning: warning)
+        #expect(!result.hasReviewEvidence && !result.disputesPair)
+        result.evidence = FaceEvidence(front: "Pete Rose", back: "PETE ROSE", number: "320", warning: warning)
+        #expect(result.hasReviewEvidence && !result.disputesPair)
+        result.cardNumber = "420"
+        #expect(result.disputesPair)
+        result.cardNumber = "#320"
+        #expect(!result.disputesPair)
+        result.player = "Nolan Ryan"
+        #expect(result.disputesPair)
+        result.confidence = .sure
+        result.year = "1975"
+        result.brand = "Topps"
+        try await withStore { store in
+            try prepareRead(store, result, status: 404)
+            let api = try #require(store.client)
+            do {
+                _ = try await api.submitDeviceRead("A1", reading: result)
+                Issue.record("Contradictory fields reached the direct writer")
+            } catch APIError.httpError(409, _) {}
+            #expect(LaneServer.requests(to: Self.readPath).isEmpty)
+            result.player = "PETE ROSE"
+            do {
+                _ = try await api.submitDeviceRead("A1", reading: result)
+                Issue.record("An older server silently dropped face evidence")
+            } catch APIError.httpError(404, _) {}
+            #expect(LaneServer.requests(to: Self.readPath).count == 1)
+            #expect(LaneServer.requests(to: "/api/card/A1/rotate").isEmpty && LaneServer.requests(to: "/api/card/A1").isEmpty)
+        }
+    }
+
     @Test("Device reads require every declared face and the same card throughout loading")
     @MainActor func deviceReadFaces() async throws {
         try await withStore { store in

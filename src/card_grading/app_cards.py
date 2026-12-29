@@ -122,7 +122,7 @@ def _ladder(outlook: prices.GradingOutlook) -> list[dict]:
         price = prices._price(row, prices.GRADED_FIELDS[grade])
         mark = "judged" if judged and judged[0] == grade else "long" if shot and shot[0] == grade else ""
         rungs.append({"grade": str(grade), "price": money(price or None),
-                      "net": money(price - ungraded - fee) if price else "", "mark": mark,
+                      "net": money(price - ungraded - fee) if price and ungraded else "", "mark": mark,
                       "ruled_out": grade > allowed})
     return rungs
 
@@ -603,7 +603,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     scans of the same card: they are measured with it, so that what one scan does not show is
     taken from another (see ``condition.assess_scans``), turned to lie as the card does in ``row``.
     """
-    if protection.held(row) or capture.pair_flagged(row) or confidence.repeated_image(row):
+    if (protection.held(row) or capture.pair_flagged(row) or confidence.repeated_image(row)
+            or any(match_evidence.pair_hold(r) for r in (row, *rescans))):
         return {}
     if rescans and match_evidence.copy_conflict(library, [row, *rescans]):
         return {scan_backing.COLUMN: "pair"}
@@ -706,6 +707,10 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
     for index, row in enumerate(rows, start=1):
         if stop is not None and stop():
             break
+        if any(match_evidence.pair_hold(s) for s in groups.get(row["card_id"], (row,))):
+            if on_progress is not None:
+                on_progress(index, total)
+            continue
         grader.bind_legacy_estimate(row)
         row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
         if row.get("front_file") and not protection.held(row) and not capture.pair_flagged(row):

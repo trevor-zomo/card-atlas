@@ -149,6 +149,7 @@ public struct GuideMatch: Sendable, Equatable {
     var isTeamRecords = false
     public var conflictingFaces: Bool = false
     public var needsSeriesReview: Bool = false
+    var needsPrintingReview = false
 
     public static let nothing = GuideMatch(
         confidence: .none, candidates: [], readName: "", readNumber: "", readYear: "", readMaker: "", note: ""
@@ -490,7 +491,17 @@ public struct GuideMatcher: Sendable {
     /// CORP. were misread.
     private static func namesOnlyTheSet(_ words: [String], _ makers: Set<String>) -> Bool {
         words.contains { $0 != "O" && makers.contains($0) }
-            && words.allSatisfy { makers.contains($0) || ["O", "C", "CO", "INC", "GUM", "COMPANY"].contains($0) }
+            && words.allSatisfy { makers.contains($0) || ["O", "C", "Q", "CO", "INC", "GUM", "COMPANY"].contains($0) }
+    }
+
+    /// A league logo and the card can have different copyrights. Prefer the
+    /// date printed with the publisher, including a damaged © in "O 1976 TOPPS".
+    static func publisherLine(_ text: String, maker: String) -> Bool {
+        let words = Self.words(text)
+        guard !maker.isEmpty, hasImprint(maker, in: words) else { return false }
+        return text.contains("©") || text.uppercased().contains("(C)")
+            || !Set(["COPYRIGHT", "PRINTED", "PRTD", "CHEWING", "CORP"]).isDisjoint(with: words)
+            || namesOnlyTheSet(words, Set(Self.words(maker)))
     }
 
     /// How large a piece of text is printed, whichever way it runs: from the room that each of its characters takes.
@@ -628,6 +639,7 @@ public struct GuideMatcher: Sendable {
         // the lines that name a card, or the surname of one, with the number that they begin with
         var naming: [(line: ReadLine, entries: Set<Int>, leading: String?)] = []
         var seasons: [(year: Int, line: ReadLine)] = []
+        var publisherYear: Int?
         var clubWords: [String] = []
         var bestNameLine: (text: String, rank: Int) = ("", 0)
         let upright = lines.filter { $0.text.count >= 4 && $0.width > $0.height }.count * 2 >= lines.filter { $0.text.count >= 4 }.count
@@ -711,7 +723,10 @@ public struct GuideMatcher: Sendable {
             let years = Self.years(in: text)
             if let latest = years.max() {
                 if isCopyright || Self.namesOnlyTheSet(words, makers) {
-                    side.copyrightYear = max(side.copyrightYear ?? 0, latest)
+                    if Self.publisherLine(text, maker: side.maker) {
+                        publisherYear = max(publisherYear ?? 0, latest)
+                    }
+                    side.copyrightYear = publisherYear ?? max(side.copyrightYear ?? 0, latest)
                 } else if !words.contains("BORN") {   // a birthday says nothing of the set's year
                     side.years.formUnion(years)
                     // a season of the record: a line that is a year, or begins with one ("1974 PIRATES")
@@ -890,6 +905,14 @@ public struct GuideMatcher: Sendable {
 
     static let sports = ["FOOTBALL", "BASKETBALL", "HOCKEY"]
 
+    /// Require the complete label. A team, position or sport in a story
+    /// does not identify a publisher's particular product.
+    static func sportLabel(_ words: [String], maker: String) -> String? {
+        guard let sport = words.last, sports.contains(sport), !maker.isEmpty,
+              words.dropLast().elementsEqual(Self.words(maker)) else { return nil }
+        return maker.uppercased() + " " + sport
+    }
+
     static func isOPC(_ words: [String]) -> Bool {
         words.contains("OPC") || words.contains("OPEECHEE") ||
             (words.contains("PEE") && (" " + words.joined(separator: " ") + " ").contains(" O PEE CHEE "))
@@ -1009,6 +1032,19 @@ public struct GuideMatcher: Sendable {
         }
     }
 
+    /// A checklist row can name several different printings. An index hit
+    /// identifies the row, but only a printed name identifies its player.
+    private static func printingNames(_ card: GuideCard, on lines: [ReadLine]) -> Set<String> {
+        let labels = lines.map { words($0.text) }
+        return Set(card.names.filter { title in
+            let name = words(title)
+            return labels.contains { label in
+                label == name || (label.count == name.count + 1 && label.starts(with: name)
+                    && ["P", "C", "OF", "IF", "SS", "RF", "CF", "LF", "PITCHER", "CATCHER"].contains(label.last!))
+            }
+        })
+    }
+
     /// Examine the designated front and back independently. A name taken from the back
     /// alone cannot corroborate a front, and a season statistic cannot stand in for a number.
     func faceEvidence(front: [ReadLine], back: [ReadLine], match: GuideMatch) -> FaceEvidence {
@@ -1032,12 +1068,17 @@ public struct GuideMatcher: Sendable {
         }
         if evidence.front.isEmpty { evidence.front = singlePlayer(on: face) ?? "" }
         if evidence.back.isEmpty && !title && !reverse.isTeamRecords { evidence.back = singlePlayer(on: reverse) ?? "" }
+        if top.card.names.count > 1, entryIsPerson(top) {
+            let left = Self.printingNames(top.card, on: front), right = Self.printingNames(top.card, on: back)
+            evidence.front = left.count == 1 ? left.first! : ""
+            evidence.back = right.count == 1 ? right.first! : ""
+        }
         if !evidence.front.isEmpty && !evidence.back.isEmpty && Self.words(evidence.front) != Self.words(evidence.back) {
             evidence.warning = "The names on the front and back differ. Check both images."
         } else if top.evidence.year == .conflict || top.evidence.maker == .conflict {
             evidence.warning = "The maker or year conflicts with the checklist."
         } else if reverse.isTeamRecords && evidence.front.isEmpty {
-            evidence.warning = "Check the club heading and printed number before linking team cards."
+            evidence.warning = FaceEvidence.clubHeading
         } else if evidence.front.isEmpty || evidence.number.isEmpty {
             evidence.warning = "Check the name on the front and the printed number on the back."
         } else if title {
@@ -1140,6 +1181,7 @@ public struct GuideMatcher: Sendable {
         let latestSeason = backs.compactMap(\.latestSeason).max()
         let frontYears = read.filter { !$0.isBack }.reduce(into: Set<Int>()) { $0.formUnion($1.years) }
         let maker = read.map(\.maker).first { !$0.isEmpty } ?? ""
+        let sportLabels = Set(sides.joined().compactMap { Self.sportLabel(Self.words($0.text), maker: maker) })
         let series = read.reduce(into: Set<String>()) { $0.formUnion($1.series) }
         let otherMaker = maker.isEmpty ? (read.map(\.otherMaker).first { !$0.isEmpty } ?? "") : ""
         // a front that is titled as a card of several players: a player's name on it is not the card's
@@ -1163,6 +1205,11 @@ public struct GuideMatcher: Sendable {
             return .unknown
         }
         func makerEvidence(_ entry: Entry) -> GuideEvidence.Maker {
+            if !sportLabels.isEmpty {
+                let brand = guide.sets[entry.set].brand.uppercased()
+                guard sportLabels.count == 1, let mark = sportLabels.first, let sport = mark.split(separator: " ").last,
+                      brand.hasSuffix(" " + sport) else { return .conflict }
+            }
             if !series.isEmpty {
                 return series.count == 1 && series.first == seriesBySet[entry.set] ? .agrees : .conflict
             }
@@ -1288,13 +1335,30 @@ public struct GuideMatcher: Sendable {
         )
         guard let top = candidates.first else {
             if match.isTeamRecords {
-                match.note = "Check the club on both faces and the number beside Team Records."
+                match.note = FaceEvidence.unconfirmedClub
             } else if !otherMaker.isEmpty {
                 match.note = "This reads as a \(otherMaker) card: no set of your lists."
             } else {
                 match.note = read.isEmpty ? "No text could be read on the photo." : "No card of your lists has this name or number."
             }
             return match
+        }
+
+        if top.card.names.count > 1, entryIsPerson(top) {
+            let labels = sides.filter { !$0.isEmpty }.map { Self.printingNames(top.card, on: $0) }
+            let seen = Set(labels.flatMap { $0 })
+            guard seen.count == 1, let selected = seen.first, labels.allSatisfy({ $0.count == 1 }) else {
+                match.confidence = .unsure
+                match.conflictingFaces = seen.count > 1 && labels.allSatisfy { $0.count == 1 }
+                match.needsPrintingReview = true
+                match.note = match.conflictingFaces ? "The names on the front and back differ. Check both images."
+                    : "Several printings share this number. Check the name on both faces."
+                return match
+            }
+            // The device and review suggestions use the first listed name.
+            // Reorder the result only, preserving the complete local guide.
+            let others = top.card.names.filter { $0 != selected }
+            match.candidates[0].card.player = ([selected] + others).joined(separator: " | ")
         }
 
         // A complete name and number on one back can still be paired with a different front.
@@ -1377,12 +1441,15 @@ public struct GuideMatcher: Sendable {
 
         if series.isEmpty, top.evidence.name == .exact, top.evidence.number == .printed,
            top.evidence.year == .printed, top.evidence.maker == .agrees {
+            let selected = Self.words(match.candidates[0].card.names.first ?? top.card.player)
             let alternatives = candidates.filter {
                 $0.year == top.year && $0.card.number == top.card.number && $0.evidence.name == .exact
                     && $0.evidence.maker == .agrees && $0.evidence.number == .printed
-                    && Self.words($0.card.player) == Self.words(top.card.player)
+                    && $0.card.names.contains(where: { Self.words($0) == selected })
             }
-            let labels = Set(alternatives.compactMap { Self.printedSeries(in: Self.words($0.brand)) })
+            let labels = Set(alternatives.compactMap {
+                Self.printedSeries(in: Self.words($0.brand)) ?? Self.sportLabel(Self.words($0.brand), maker: maker)
+            })
             if !labels.isEmpty, Set(alternatives.map(\.brand)).count > 1 {
                 let logos = labels.sorted().map(CardLogic.nice).joined(separator: " or ")
                 match.confidence = .unsure

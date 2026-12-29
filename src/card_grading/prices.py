@@ -43,9 +43,10 @@ import re
 from pathlib import Path
 from typing import NamedTuple
 
-from card_grading import duplicates, identity_drafts, miscut, pricedb, protection, scan_backing
+from card_grading import duplicates, identify, identity_drafts, miscut, pricedb, protection, scan_backing
 from card_grading.capture import CATALOGUE_FILE, catalogue_exists, catalogue_lock, pair_flagged, read_catalogue
 from card_grading.identify import STARTER_REASON, _nearly_equal, _surname, _words, paired_name
+from card_grading.pricedb import printing_label
 
 PRICE_FIELDS = pricedb.PRICE_FIELDS
 # the graded prices, the highest grade first
@@ -71,6 +72,7 @@ MAX_JUDGED_GRADE = 9
 MAX_JUDGED_GRADE_OLDER = 8
 OLDER_BEFORE_YEAR = 1980
 
+NOTE_PRODUCT = "Check the sport and series before choosing the set."
 NOTE_NO_PRICES = "the card is listed, but without prices"
 NOTE_NOT_LISTED = "not among the cards of its set that the price guide lists"
 NOTE_NO_GUIDE = "the price guide does not cover this set yet"
@@ -127,8 +129,21 @@ class PriceGuide:
         listed = self.cards.get(key)
         if listed:
             for name in player.split(pricedb.NAMES_SEPARATOR):
-                if matches := _named(listed, name):
-                    return _quote(self, set_key, matches)
+                # A checklist name is a literal title. Never infer it from a surname or a photo credit.
+                title, label = printing_label(name)
+                matches = [entry for entry in listed if pricedb.guide_label(entry)[0] == title]
+                if label:
+                    matches = _named(matches, name)
+                if matches and not _needs_printing(name, matches, listed):
+                    quote = _quote(self, set_key, matches)
+                    if len(matches) == 1 and pricedb.NAMES_SEPARATOR in player and not label:
+                        # Preserve the format-1 comparison for explicitly listed alternate names.
+                        names = [printing_label(alias)[0] for alias in player.split(pricedb.NAMES_SEPARATOR)]
+                        variants = [e for e in listed if pricedb.guide_label(e)[0] in names]
+                        other = max(variants, key=lambda e: _price(e, "price_ungraded"))
+                        if quote.amounts and _price(other, "price_ungraded") > _price(quote.entry, "price_ungraded"):
+                            quote = quote._replace(dearest=other)
+                    return quote
         return None
 
     def grade9_multiple(self, set_key: tuple[str, str]) -> float | None:
@@ -179,22 +194,86 @@ def _cheapest(listed: list[dict]) -> dict:
 def _named(listed: list[dict], player: str) -> list[dict]:
     if len(listed) == 1 and player == listed[0]["player"]:
         return listed
+    if "(" in player or "[" in player:
+        # A named printing or literal parenthetical title cannot borrow a different edition's ladder.
+        label = printing_label(player)
+        return [entry for entry in listed if pricedb.guide_label(entry) == label]
     return [entry for entry in listed if _same_player(player, entry["player"])]
+
+
+def _base(entry: dict) -> bool:
+    return pricedb.guide_label(entry)[1] in ("", "(ROOKIE CARD)", "(RC)")
+
+
+def _needs_printing(player: str, matches: list[dict], listed: list[dict], *, compare: bool = True) -> bool:
+    """A lone price for a special printing does not establish that it is the card in hand."""
+    if printing_label(player)[1] or any(map(_base, matches)):
+        return False
+    if len(matches) > 1:
+        # A legacy comparative estimate explicitly shows the cheapest and the dearest options.
+        return not compare
+    name, label = pricedb.guide_label(matches[0])
+    # A sole subset title describes the numbered card. Never choose among competing printings this way.
+    if len(listed) == 1 and pricedb.subset_caption(name, label.removesuffix(" (ROOKIE CARD)")):
+        return False
+    # The printed region can itself be part of a normalized card number.
+    year, maker, number = _key(matches[0])
+    if number and not number[0].isdigit() and pricedb.set_number(
+            year, maker, number[1:], label.strip("()")).lower() == number:
+        return False
+    # Alternate spellings and photo credits describe another named listing at this number.
+    # The full name above, never a name in the credit, has to identify the card.
+    credit = _words(label.removeprefix("(PHOTO ").removesuffix(" PHOTO)"))
+    for other in listed:
+        alternate = pricedb.guide_label(other)[0]
+        if alternate == name or not alternate or not name:
+            continue
+        if label.startswith("(PHOTO ") or label.endswith(" PHOTO)"):
+            if credit == alternate:
+                return False
+        elif len(credit) == 1 and credit[0][0] == name[0][0] and credit + name[1:] == alternate:
+            return False
+    return True
 
 
 def _match_printing(row: dict, listed: list[dict]) -> tuple[list[dict], str]:
     """Return eligible variations and any identity warning for this card number."""
-    if printed := paired_name(row):
-        # A different sport can have the same number and surname. Trust two agreeing faces.
-        matches = [entry for entry in listed
-                   if _words(entry["player"].partition("(")[0].partition("[")[0]) == printed]
-        if not matches:
-            return [], "The guide lists a different player at this number. Check the sport and set before pricing."
-        return matches, ""
-    if not row.get("card_code"):
-        return listed, NOTE_BY_NUMBER
-    if matches := _named(listed, row.get("player") or ""):
-        return matches, ""
+    player = row.get("player") or ""
+    printed = paired_name(row)
+    legacy = not (row.get("read_source") or row.get(identify.READ_BY_COLUMN))
+    number_only = not printed and not row.get("card_code")
+    name, qualification = printing_label(player)
+    # Modern reader rows can omit read_by. Never let a fragment or a common surname
+    # select a different title at the same number, even before a code has been assigned.
+    named_read = bool(row.get(identify.READ_BY_COLUMN) or row.get("read_source") == "reader"
+                      or row.get("read_source") and row.get("front_file") and row.get("back_file"))
+    if qualification:
+        matches = _named(listed, player)
+    elif named_read and not name:
+        return [], "Enter the full player or title before pricing."
+    elif number_only and not named_read:
+        matches = listed
+    elif printed or named_read or len(name) >= 2:
+        # A full confirmed name must agree, even when a surname or photo credit matches.
+        matches = [entry for entry in listed if pricedb.guide_label(entry)[0] == name]
+        if not matches and legacy and not printed and len(listed) == 1:
+            # Older catalogues omit the reader. Tolerate spacing and an isolated surname typo
+            # only when there is a single listing and the given name agrees.
+            known = pricedb.guide_label(listed[0])[0]
+            if known and name[0] == known[0] and ("".join(name) == "".join(known) or
+                    len(name) == len(known) == 2 and _nearly_equal(name[1], known[1])):
+                matches = listed
+    else:
+        matches = _named(listed, player)
+    if matches:
+        if _needs_printing(player, matches, listed, compare=legacy and not printed):
+            return [], "Check the printing before pricing. The guide lists " + " or ".join(
+                dict.fromkeys(entry["player"] for entry in matches)) + "."
+        return matches, NOTE_BY_NUMBER if number_only else ""
+    if qualification:
+        return [], "The guide has no match for this full title. Check the sport, set and printing before pricing."
+    if printed:
+        return [], "The guide lists a different player at this number. Check the sport and set before pricing."
     others = " or ".join(dict.fromkeys(entry["player"] for entry in listed))
     return [], (f"the price guide has {others} as #{listed[0]['card_number']} of this set, not {row.get('player')}: "
                 "the card number or the name was misread, so no prices were filled in")
@@ -202,11 +281,12 @@ def _match_printing(row: dict, listed: list[dict]) -> tuple[list[dict], str]:
 
 def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], listed: list[dict]) -> GuideQuote:
     """Use one printing and the same outlier rule for the catalogue and the phone."""
-    entry = _cheapest(listed)
+    # A lower price on a parallel is not evidence of that printing.
+    entry = _cheapest([line for line in listed if _base(line)] or listed)
     amounts = {column: amount for column in PRICE_FIELDS
-               if (value := entry.get(column)) and (amount := _amount(value))}
+               if (value := entry.get(column)) and (amount := _amount(value)) and float(amount) > 0}
     dearest = None
-    if len(listed) > 1:
+    if amounts and len(listed) > 1:
         other = max(listed, key=lambda row: _price(row, "price_ungraded"))
         if _price(other, "price_ungraded") > _price(entry, "price_ungraded"):
             dearest = other
@@ -240,8 +320,15 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
     may also request the source of the chosen price without parsing the display description.
     """
     result = dict.fromkeys(PRICE_COLUMNS, "") | {"priced_at": priced_at or datetime.date.today().isoformat()}
+    from card_grading import match_evidence
+
     if miscut.held(row):
         return result | {"price_note": miscut.PRICE_NOTE}, None
+    if (row.get("read_warning") or (row.get("front_file") and row.get("back_file"))) and (
+            conflict := match_evidence.pair_hold(row)):
+        return result | {"price_note": conflict}, None
+    if not row.get("card_code") and (row.get("identify_note") or "").startswith(NOTE_PRODUCT):
+        return result | {"price_note": row["identify_note"]}, None
     guide = guide if isinstance(guide, (PriceGuide, pricedb.SqliteGuide)) else PriceGuide(guide)
     key = _key(row)
     listed = guide.cards.get(key, [])
@@ -253,6 +340,8 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
         return result | {"price_note": identity_note}, None
 
     entry, amounts, dearest, omitted = _quote(guide, key[:2], listed)
+    if not amounts:
+        return result | {"price_note": "; ".join(filter(None, (NOTE_NO_PRICES, identity_note)))}, None
     result.update(amounts)
     if include_source:
         result["source"] = entry["source"]
@@ -261,18 +350,23 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
         f" ({source})" if source else "")
     notes = []
     if len(listed) > 1:
-        notes.append(f"{len(listed)} variations of this card are listed: the prices are of the cheapest")
+        choice = "base card" if _base(entry) else "cheapest"
+        notes.append(f"{len(listed)} variations of this card are listed. Prices are for the {choice}")
         if dearest is not None:
             result["price_dearest"] = _amount(dearest["price_ungraded"])
             notes.append(f"the dearest is {dearest['player']}, ${result['price_dearest']} ungraded")
-    elif not amounts:
-        notes.append(NOTE_NO_PRICES)
     if identity_note:
         notes.append(identity_note)
     if omitted:
         notes.append(omitted)
     result["price_note"] = "; ".join(notes)
     return result, dearest
+
+
+def quote_identity(row: dict) -> tuple:
+    """A code contains only the surname. The complete title and matching evidence also select the quote."""
+    return (*(row.get(k) or "" for k in (*identify.CODE_FIELDS, "card_code")),
+            bool(paired_name(row)), bool(row.get("read_source")), bool(row.get(identify.READ_BY_COLUMN)))
 
 
 def forget_prices(row: dict) -> None:
@@ -282,6 +376,9 @@ def forget_prices(row: dict) -> None:
     """
     if row.get("price_product") != BY_HAND:
         row.update(dict.fromkeys(PRICE_COLUMNS, ""))
+    elif row.get("price_dearest"):
+        # An alternate printing is always guide metadata, never a hand-entered amount.
+        row["price_dearest"] = ""
 
 
 def set_cut(row: dict, status: str, library: Path, *, refresh_prices: bool = True) -> None:
@@ -504,8 +601,9 @@ class GradingOutlook:
         self.worth = raw_worth(row)
         self.judged = judged_grade(row)
         self.shot = long_shot(row)
-        self.gain = _gain(self.judged, self.raw, fee)
-        self.long_gain = _gain(self.shot, self.raw, fee)
+        # An incomplete quote can show the graded amount, but cannot establish a gain over raw.
+        self.gain = _gain(self.judged, self.raw, fee) if self.raw else None
+        self.long_gain = _gain(self.shot, self.raw, fee) if self.raw else None
 
     def note(self) -> str:
         """Explain a missing estimate when a card has prices."""
@@ -579,23 +677,68 @@ def set_aside_reasons(row: dict, fee: float = 25.0, min_gain: float = 50.0, keep
     return GradingOutlook(row, fee).set_aside(min_gain, keep_value)
 
 
+def _local_prices(row: dict, guide: pricedb.SqliteGuide, checklist: pricedb.SqliteChecklist) -> dict:
+    """A newly imported second series can invalidate an old automatic quote before an identity refresh."""
+    from card_grading import match_evidence, sets
+
+    size = match_evidence.size_choice(row, checklist)
+    if size.get("read_warning") or (size and _key(row | size) != _key(row)):
+        # A refresh may discover a second edition. Never quote a different
+        # printing implicitly. Identification must resolve that change first.
+        row = row | {"read_warning": size.get("read_warning") or match_evidence.SIZE_UNCONFIRMED}
+    elif warning := sets.product_warning(row, checklist):
+        row = row | {"card_code": "", "identify_note": warning}
+    elif sets.checklist_disagrees(row, checklist):
+        row = row | {"read_warning": match_evidence.SET_UNCONFIRMED}
+    return guide_prices(row, guide)
+
+
+def disputed_reading(record: dict) -> bool:
+    """A staged pair or product conflict invalidates a previous automatic quote."""
+    from card_grading import match_evidence
+
+    reading = record.get("reading") or {}
+    return bool(match_evidence.pair_hold(reading) or (reading.get("read_warning") or "").startswith(NOTE_PRODUCT))
+
+
+def _review_hold(library: Path, row: dict, drafts: dict | None = None) -> bool:
+    """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
+    from card_grading import match_evidence
+
+    if pair_flagged(row) or match_evidence.pair_hold(row):
+        forget_prices(row)
+        return True
+    if row.get("card_code") or not row.get("card_id"):
+        return False
+    if drafts is None:
+        drafts = identity_drafts.records(library, ids=[row["card_id"]])
+    record = identity_drafts.current(library, row, drafts)
+    if disputed_reading(record):
+        forget_prices(row)
+    return bool(record)
+
+
 def price_row(row: dict, library: Path, redo: bool = False) -> bool:
     """Look up a single card in the library's local SQLite price guide and update ``row`` in place.
 
-    Leaves hand-entered prices alone unless ``redo`` is set. Returns whether ``row`` changed.
+    Replace hand prices only on a successful explicit refresh. Returns whether ``row`` changed.
     """
+    before = {col: row.get(col, "") for col in PRICE_COLUMNS}
+    if _review_hold(library, row):
+        return any(row.get(col, "") != before[col] for col in PRICE_COLUMNS)
     if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
         return False
     key = _key(row)
-    before = {col: row.get(col, "") for col in PRICE_COLUMNS}
     if miscut.held(row):
         row.update(guide_prices(row, []))
     elif not all(key):
         forget_prices(row)
     elif (library / GUIDE_FILE).is_file() or (library / pricedb.DB_FILE).is_file():
         try:
-            with pricedb.SqliteGuide(library) as guide:
-                row.update(guide_prices(row, guide))
+            with pricedb.SqliteGuide(library) as guide, pricedb.SqliteChecklist(library) as checklist:
+                result = _local_prices(row, guide, checklist)
+                if result["price_product"] or row.get("price_product") != BY_HAND:
+                    row.update(result)
         except pricedb.PriceDbError:
             return False
     return any(row.get(col, "") != before[col] for col in PRICE_COLUMNS)
@@ -607,9 +750,9 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
 
     Only cards in the requested box are eligible, including when replacing hand-entered prices.
     Every card whose year, maker and card number are known is looked up again, as the guide may
-    have changed, but for the cards whose prices were typed into the app: those are only replaced
-    with ``redo``. Cards in identity review retain their prices until confirmation. Other cards
-    that can no longer be looked up lose the prices of an earlier look-up.
+    have changed. Hand prices are only replaced with ``redo`` and a matching quote. Cards in review retain
+    their prices until confirmation unless the scans disagree. A disputed pair loses earlier automatic quotes,
+    as do other cards that can no longer be looked up.
     Returns the number of distinct cards that were looked up, and how many of them the guide has
     prices for.
     """
@@ -620,16 +763,19 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
         load_guide(library)
     try:
         guide = pricedb.SqliteGuide(library)
+        checklist = pricedb.SqliteChecklist(library)
     except pricedb.PriceDbError as error:
         raise PriceError(str(error)) from error
-    with guide, catalogue_lock(library):
+    with guide, checklist, catalogue_lock(library):
         columns, rows = read_catalogue(catalogue_path)
         before = [dict(row) for row in rows]
-        held = identity_drafts.held_ids(library, rows)
+        drafts = identity_drafts.records(library)
         looked_up, found, uncovered = set(), set(), set()
         for row in rows:
             # A previous, disputed number can still be a valid key for a different player.
-            if (batch is not None and row.get("batch") != batch) or row.get("card_id") in held:
+            if batch is not None and row.get("batch") != batch:
+                continue
+            if _review_hold(library, row, drafts):
                 continue
             if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
                 continue
@@ -641,14 +787,18 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
                 if any(row.get(column) for column in PRICE_COLUMNS):
                     forget_prices(row)
                 continue
-            result = guide_prices(row, guide)
-            row.update(result)
-            looked_up.add(key)
+            result = _local_prices(row, guide, checklist)
+            if result["price_product"] or row.get("price_product") != BY_HAND:
+                row.update(result)
+            # Distinct named printings may share the same year, maker and printed number.
+            title, label = printing_label(row.get("player") or "")
+            printing = key, tuple(title), label
+            looked_up.add(printing)
             if result["price_product"]:
-                if key not in found:
+                if printing not in found:
                     say(f"{row.get('card_code') or ' '.join(key)}: " + " / ".join(
                         f"{pricedb.PRICE_LABELS[col]} ${result[col]}" for col in PRICE_FIELDS if result[col]))
-                found.add(key)
+                found.add(printing)
             elif result["price_note"] == NOTE_NO_GUIDE:
                 uncovered.add(f"{row.get('year')} {(row.get('brand') or '').title()}")
         if uncovered:
@@ -722,7 +872,7 @@ def main(argv: list[str] | None = None) -> None:
                 if duplicates.original(r) and r["card_id"] not in sent]
 
     def listed(title: str, gain, grade) -> None:
-        gains = [(gain(row), row) for row in rows]
+        gains = [(gain(row), row) for row in rows if _price(row, "price_ungraded") > 0]
         worth = sorted(((earned, row) for earned, row in gains if earned is not None and earned >= args.min_gain),
                        key=lambda pair: -pair[0])
         if worth:

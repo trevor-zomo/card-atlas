@@ -109,7 +109,7 @@ class Checklist:
 
 def load_checklist(library: Path) -> Checklist | pricedb.SqliteChecklist:
     """The checklist of a library (backed by ``prices.db`` when available); empty when it has none."""
-    if not (library / CHECKLIST_FILE).is_file() and not (library / pricedb.DB_FILE).is_file():
+    if not any((library / name).is_file() for name in (CHECKLIST_FILE, pricedb.DB_FILE, prices.GUIDE_FILE)):
         return Checklist([])
     try:
         return pricedb.SqliteChecklist(library)
@@ -204,8 +204,8 @@ def _set_rows(year: str, brand: str, lines: list[str], source: str, as_of: str) 
         except pricedb.PriceDbError as error:
             raise SetError(str(error)) from error
         known = names.setdefault(card["card_number"], [])
-        if not any(card["name"] == name or name.startswith(card["name"]) for name in known):
-            known[:] = [name for name in known if not card["name"].startswith(name)] + [card["name"]]
+        if card["name"] not in known:
+            known.append(card["name"])
     checklist = [{"year": year, "brand": brand, "card_number": number, "player": NAMES_SEPARATOR.join(known),
                   "source": source, "as_of": as_of}
                  for number, known in sorted(names.items(), key=lambda item: _number_order(item[0]))]
@@ -642,11 +642,79 @@ def _as_both_faces_say(row: dict, remarks: list[str], checklist: Checklist) -> d
     return {"card_code": "", "identify_note": "; ".join([problem, *remarks])}
 
 
+def weaker_printing(known: dict, proposal: dict) -> bool:
+    """A reread of the same numbered card that omits a saved printing adds no evidence."""
+    if not known.get("card_code"):
+        return False
+    year, maker, number = prices._key(known)
+    new_year, new_maker, new_number = prices._key(proposal)
+    if (year, number) != (new_year, new_number):
+        return False
+    name, label = prices.printing_label(known.get("player") or "")
+    new_name, new_label = prices.printing_label(proposal.get("player") or "")
+    if not name or name != new_name:
+        return False
+    if maker == new_maker:
+        return bool(label and not new_label)
+    # Even a partial checklist cannot make a publisher-only reread more precise
+    # than the original series. Match whole words so SP never becomes SPx.
+    words = (known.get("brand") or "").lower().split()
+    if words and words[-1] in pricedb.SPORTS:
+        sport = words.pop()
+        new_maker = new_maker.removesuffix(sport)
+    return any(_in_full(new_maker) == pricedb._brand_key(" ".join(words[:i])) for i in range(1, len(words)))
+
+
+def product_warning(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> str:
+    """A publisher and a sport can identify several series with the same printed name and number.
+
+    Compare complete words so SP never matches SPx. Size twins have their own measurement check.
+    A collector's explicit set choice takes precedence. Prices and box contents are not evidence.
+    """
+    year, maker, number = prices._key(row)
+    if (not year or not number or _is_mini(row) or maker.endswith(MINI_SET)
+            or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND):
+        return ""
+    name = identify._words(row.get("player") or "")
+    if not name:
+        return ""
+    # The set importer moves bracketed printing names to the guide. A printing by
+    # itself cannot decide between two series that both list the underlying card.
+    title, label = prices.printing_label(row.get("player") or "")
+    sport = next((s for s in pricedb.SPORTS if maker.endswith(s)), "")
+    publisher = _in_full(maker.removesuffix(sport))
+    publisher = {"opc": "opeechee", "hoops": "nbahoops"}.get(publisher, publisher)
+    products = set()
+    # Consult other known products only to rule out an ambiguous match. A quote is not a checklist.
+    extras = checklist.price_only_products(year, number) if isinstance(checklist, pricedb.SqliteChecklist) else ()
+    for entry in (*checklist.numbered.get(number, ()), *extras):
+        if entry["year"] != year or entry["brand"].upper().endswith(MINI_BRAND):
+            continue
+        aliases = [identify._words(alias) for alias in entry["player"].split(NAMES_SEPARATOR)]
+        if name not in aliases and not (label and title in aliases):
+            continue
+        brand = entry["brand"].strip().upper()
+        words = brand.lower().split()
+        if not words:
+            continue
+        category = words[-1] if words[-1] in pricedb.SPORTS else "baseball"
+        if sport and sport != category:
+            continue
+        if publisher and not any(pricedb._brand_key(" ".join(words[:i])) == publisher
+                                 for i in range(1, len(words) + 1)):
+            continue
+        products.add(brand)
+    if len(products) > 1:
+        return prices.NOTE_PRODUCT + " " + " or ".join(map(_brand_label, sorted(products))) + "."
+    return ""
+
+
 def sport_match(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> str:
     """Qualify a bare maker only if both faces and the number select one sport."""
     year, maker, number = prices._key(row)
     if (not year or not maker or not number or maker.endswith((*pricedb.SPORTS, MINI_SET)) or _is_mini(row)
-            or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not _unlisted_read(row, checklist)):
+            or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not _unlisted_read(row, checklist)
+            or product_warning(row, checklist)):
         return ""
     printed = identify.paired_name(row)
     matches = []
@@ -687,6 +755,8 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
                or (note.endswith("could be read") and note not in unread)]
     sides = [note for note in notes if note.startswith(NOTE_NAME_DIFFERS)]
     found = {}
+    if warning := product_warning(row, checklist):
+        return {"card_code": "", "identify_note": warning}
     if brand := sport_match(row, checklist):
         found["brand"] = brand
         row = row | found
@@ -761,6 +831,18 @@ def check_identity(row: dict, checklist: Checklist) -> dict:
     team = identify._words(row.get("team") or "")
     if agreed is None and team and any(identify._words(name) == team for name in listed):
         agreed = listed[0]   # the card of a team: the set names it by the team, the card names its manager
+    if agreed and row.get(identify.READ_BY_COLUMN) and len(names) == 1:
+        # A set checklist often collapses multiple printings into one base name.
+        # Keep a specified title and never let a shared surname replace a different given name.
+        printed, printing = prices.printing_label(names[0])
+        candidate, _ = prices.printing_label(agreed)
+        if printing:
+            agreed = names[0] if printed == candidate else None
+        elif (min(len(printed), len(candidate)) >= 2 and "/" not in agreed and "/" not in names[0]
+              and not NO_PLAYER_WORDS.intersection(printed + candidate)
+              and (printed[0] != candidate[0] or identify.NAME_SUFFIXES.intersection(printed)
+                   != identify.NAME_SUFFIXES.intersection(candidate))):
+            agreed = None
     if agreed is None:
         problem = (f"the set has {entry['player']} as #{row.get('card_number')}, and the card was read as "
                    f"{' and '.join(dict.fromkeys(names))}: the number or the name was misread")
@@ -780,7 +862,8 @@ def load_sets(rows: list[dict], checklist: Checklist) -> dict[tuple[str, str], t
     """For every feeder load that is mostly of one set of the checklist: the year and the maker of that set."""
     counted: dict[tuple[str, str], dict[tuple[str, str], int]] = {}
     for row in rows:
-        if row.get("card_code") and prices._key(row)[:2] in checklist.sets and not _unlisted_read(row, checklist):
+        if (row.get("card_code") and prices._key(row)[:2] in checklist.sets and not _unlisted_read(row, checklist)
+                and not product_warning(row, checklist)):
             of_load = counted.setdefault(load_key(row), {})
             of_set = (row.get("year") or "", row.get("brand") or "")
             of_load[of_set] = of_load.get(of_set, 0) + 1
@@ -805,6 +888,8 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
     agree on that player, a stack only tells the year of a card: its set is of the maker and size.
     """
     now = row | result
+    if (result.get("identify_note") or "").startswith(prices.NOTE_PRODUCT):
+        return result
     if of_load is None or not now.get("card_number") or (
             now.get("card_code") and prices._key(now)[:2] in checklist.sets and not _unlisted_read(now, checklist)):
         return result
@@ -821,9 +906,81 @@ def _as_of_its_load(row: dict, result: dict, checklist: Checklist, of_load: tupl
     return {"year": year, "brand": brand} | placed
 
 
+def checklist_disagrees(row: dict, checklist: Checklist | pricedb.SqliteChecklist) -> bool:
+    """A complete scan cannot use a quote to overrule a different player at the exact checklist key."""
+    if (row.get("read_source") not in ("reader", "device") or row.get(identify.READ_BY_COLUMN) == identify.BY_HAND
+            or not row.get("front_file") or not row.get("back_file") or not row.get("player")):
+        return False
+    key = prices._key(row)
+    entry = checklist.cards.get(key)
+    name, printing = prices.printing_label(row["player"])
+
+    def same_title(item):
+        # A checklist often holds only the base name. The guide still has to match the printing.
+        return any(name == title and label in ("", "(ROOKIE CARD)", "(RC)", printing)
+                   for title, label in map(prices.printing_label, item["player"].split(NAMES_SEPARATOR)))
+
+    if entry and not same_title(entry):
+        return True
+    # A suggested number cannot select among several copies of a printed title in one set.
+    if identify._printed(row, "read_number") or not all(key):
+        return False
+    if entry and any(prices._key(other) != key and same_title(other)
+                     for other in checklist.sets.get(key[:2], ())):
+        return True
+    return isinstance(checklist, pricedb.SqliteChecklist) and checklist.other_number(key, name, listed=bool(entry))
+
+
+def _different_product(row: dict, listed: dict) -> bool:
+    """Independent readings can expand a publisher's imprint, never silently change the year or product."""
+    year, maker, _ = prices._key(row)
+    chosen_year, chosen_maker, _ = prices._key(row | listed)
+    if year and year != chosen_year:
+        return True
+    if not maker or maker == chosen_maker:
+        return False
+    publisher = _in_full(maker)
+    publisher = {"opc": "opeechee", "hoops": "nbahoops"}.get(publisher, publisher)
+    if publisher == chosen_maker or (_is_mini(row) and chosen_maker == publisher + MINI_SET):
+        return False
+    return not (identify.paired_name(row) and any(
+        chosen_maker == publisher + sport for sport in pricedb.QUALIFIED_SPORTS))
+
+
 def as_listed(row: dict, checklist: Checklist, of_load: tuple[str, str] | None = None) -> dict:
     """The columns of a card that was read which the lists change: that of its set, or that of its load's set."""
-    return _as_of_its_load(row, check_identity(row, checklist), checklist, of_load)
+    from card_grading import match_evidence
+
+    size = match_evidence.size_choice(row, checklist)
+    if size.get("read_warning"):
+        return size
+    return size | _as_listed(row | size, checklist, of_load)
+
+
+def _as_listed(row: dict, checklist: Checklist, of_load: tuple[str, str] | None) -> dict:
+    from card_grading import match_evidence
+
+    listed = check_identity(row, checklist)
+    if row.get("read_source") in ("reader", "device") and row.get(identify.READ_BY_COLUMN) != identify.BY_HAND:
+        # A load can rank suggestions. It cannot settle a disputed year or choose among several sets.
+        if _different_product(row, listed) or (
+                row.get("read_source") == "device"
+                and not (listed.get("identify_note") or "").startswith(prices.NOTE_PRODUCT)
+                and checklist_disagrees(row | listed, checklist)):
+            if match_evidence.pair_hold(row):
+                return match_evidence.reconciled(row, listed)
+            listed = {"card_code": "", "read_warning": match_evidence.SET_UNCONFIRMED,
+                      "identify_note": match_evidence.SET_UNCONFIRMED}
+    else:
+        listed = _as_of_its_load(row, listed, checklist, of_load)
+    if (row.get("read_source") == "reader" and "card_code" not in listed and _unlisted_read(row, checklist)
+            and not match_evidence.pair_hold(row)):
+        # With no list the two readings stand on their own. If the named set has another player,
+        # leave the maker open to a better reading, even when both sides agreed on the name.
+        return listed | {"card_code": ""} if prices._key(row) in checklist.cards else {}
+    if (listed.get("identify_note") or "").startswith(prices.NOTE_PRODUCT) and not match_evidence.pair_hold(row):
+        return listed
+    return match_evidence.reconciled(row, listed)
 
 
 def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None, *,
@@ -856,8 +1013,8 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
         result = as_listed(row, checklist, of_loads.get(load_key(row)))
         different = any((row.get(column) or "") != value for column, value in result.items())
         if different:
-            if result.get("card_code") != (row.get("card_code") or ""):
-                prices.forget_prices(row)   # they were looked up for the card that this was taken for
+            if prices.quote_identity(row | result) != prices.quote_identity(row):
+                prices.forget_prices(row)
             row.update(result)
         # ... and its team and position are put in the one form that they are kept in. After the check:
         # a team's own card is known by the team's name in full, as it was read

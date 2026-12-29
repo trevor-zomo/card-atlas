@@ -21,6 +21,7 @@ from card_grading import (
     evidence_checks,
     grade_explanation,
     identify,
+    identity_drafts,
     match_evidence,
     measurement_review,
     miscut,
@@ -471,6 +472,8 @@ def resolve(app, options: dict) -> dict:
             app._check_selection(rows, targets, options)
         if decision == "separate":
             check_separate(app.library, row, rows)
+            # Moving a disputed scan into Identify must preserve its display angles and checklist choices.
+            draft = identity_drafts.current(app.library, row, identity_drafts.records(app.library, ids=[cid]))
             row.update(second_look="", duplicate="", same_as="", rescan_target="", rescan_stamp="", rescan_code="",
                        rescan_reason="", rescan_suggestion="")
             detached = duplicates.mark_same_codes(rows)
@@ -478,9 +481,15 @@ def resolve(app, options: dict) -> dict:
                 remeasure_groups(app.library, rows, detached)
             if row.get("same_as"):
                 row["duplicate"] = duplicates.COPY
-            receipt = activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid)
+
+            def keep_draft(db):
+                if draft and match_evidence.pair_hold(row):
+                    draft["signature"] = identity_drafts.signature(app.library, row)
+                    identity_drafts.store(db, cid, draft)
+
+            receipt = activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid, review=keep_draft)
             response = {"card_id": cid, "linked": False, "activity_id": receipt}
-            if capture.pair_flagged(row):
+            if capture.pair_flagged(row) or match_evidence.pair_hold(row):
                 response["check_pair"] = True
             return response
         if decision != "link":
@@ -530,6 +539,8 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
     waiting = capture.saved_targets(library, all_rows) if library is not None else duplicates.waiting_targets(all_rows)
     by_id = {r["card_id"]: r for group in originals.values() for r in group}
     copies = {r["card_id"]: (i, len(group)) for group in originals.values() for i, r in enumerate(group, 1)}
+    pending = [r["card_id"] for r in rows if duplicates.pending(r) and r.get("read_warning")]
+    drafts = identity_drafts.records(library, ids=pending) if pending and library is not None else {}
     items = []
     for row, view in zip(rows, views, strict=True):
         cid = row["card_id"]
@@ -540,11 +551,18 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         item = {"card_id": cid, "kind": "capture", "pulled": False, "locations": [], "target_id": "",
                 "candidates": [], "requested": False}
         if duplicates.pending(row):
+            if library is not None:
+                # Pending scans have no Identify item. Bind reviews to both images, even on older photos.
+                view["device_review_version"] = identity_drafts.signature(library, row)
+                draft = drafts.get(cid, {})
+                if draft.get("signature") == view["device_review_version"]:
+                    item.update(front_rotation=draft.get("front_rotation", 0),
+                                back_rotation=draft.get("back_rotation", 0))
             candidates = _candidates(row, originals)
             target = row.get("rescan_target") or row.get("rescan_suggestion") or ""
             reason = row.get("rescan_reason") or "Confirm the original before combining scans."
             if not row.get("card_code"):
-                reason = "Identify this new scan before linking it to an original."
+                reason = match_evidence.pair_hold(row) or "Identify this new scan before linking it to an original."
             elif not candidates:
                 selected = by_id.get(row.get("rescan_target"))
                 if selected and any(row.get(k) != selected.get(k) for k in ("year", "brand")):

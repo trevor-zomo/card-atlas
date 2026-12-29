@@ -156,3 +156,35 @@ def test_raw_pair_dispute_needs_explicit_confirmation_even_after_restaging(tmp_p
         _review(service, row, "confirm", fields=fields)
     _review(service, row, "confirm", fields=fields, checked_pair=True)
     assert not identity_review.needs_pair_check(tmp_path, read_catalogue(tmp_path)[1][0])
+
+
+def test_same_code_cannot_combine_different_parallel_printings(tmp_path):
+    def parallel(cid, color, **values):
+        return _card(tmp_path, cid, player=f"NOLAN RYAN ({color} REFRACTOR)", read_by=identify.BY_HAND, **values)
+
+    first, second = _save(tmp_path, [parallel("A", "RED"), parallel("B", "BLUE", second_look="review")])
+    assert first["card_code"] == second["card_code"]
+    with pytest.raises(ApiError, match="printings"):
+        _resolve(Offline(tmp_path), first, second)
+    assert read_catalogue(tmp_path)[1] == [first, second]
+    second.update(second_look="", duplicate="rescan", same_as="A")
+    assert evidence_checks.holds(tmp_path, [first, second], grading=True)["A"] == "pair"
+    assert duplicates.mark_same_codes([first, second]) == {"A", "B"}
+    assert duplicates.pending(second) and not second["same_as"]
+
+
+@pytest.mark.parametrize("change", [dict(year="1980"), dict(brand="FLEER UPDATE"), dict(card_number="534")])
+def test_old_link_cannot_supply_evidence_for_a_different_year_set_or_number(tmp_path, change):
+    first = _card(tmp_path, "A")
+    second = _card(tmp_path, "B", duplicate="rescan", same_as="A") | change
+    second["card_code"] = identify.card_code(*(second[k] for k in identify.CODE_FIELDS))
+    assert first["card_code"] != second["card_code"]
+    rows = _save(tmp_path, [first, second])
+    assert evidence_checks.holds(tmp_path, rows, grading=True)["A"] == "pair"
+    assert app_cards.measured_row(tmp_path, first, (second,)) == {scan_backing.COLUMN: "pair"}
+
+
+def test_consistent_printing_and_number_formatting_permit_a_copy_comparison(tmp_path):
+    first = dict(year="1984", brand="FLEER UPDATE", card_number="U-1", player="TEST PLAYER [RED REFRACTOR]")
+    second = first | dict(card_number="U1", player="TEST PLAYER (RED REFRACTOR) (ROOKIE CARD)")
+    assert not match_evidence.copy_conflict(tmp_path, [first, second])

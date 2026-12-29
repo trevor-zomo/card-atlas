@@ -11,18 +11,21 @@ from card_grading import (
     capture_quality,
     catalogue,
     checklist_search,
+    dashboard,
     duplicates,
     grader,
     identify,
     identity_drafts,
     match_evidence,
+    pricedb,
     prices,
     rescan_center,
     scanner_evidence,
     sets,
 )
-from card_grading.app_cards import CODE_FIELDS, clean_field, measure_centering, remeasure_groups
+from card_grading.app_cards import CODE_FIELDS, clean_field, intact_sources, measure_centering, remeasure_groups
 from card_grading.app_settings import (
+    MAX_FIELD_LENGTH,
     READER_MODEL,
     READER_URL,
     STEP_READ,
@@ -34,14 +37,15 @@ from card_grading.app_settings import (
 from card_grading.checklist_search import checklist_key, name_key
 
 CONFLICT = "This card changed. Refresh and check both sides before confirming."
-SIZE_WARNING = "The two faces give different measurements. Check the card size."
+SIZE_WARNING = match_evidence.SIZE_WARNING
 READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_front", "read_back", "read_number",
                "read_warning")
 
 
 def _eligible(row: dict) -> bool:
     return duplicates.original(row) and (
-        not row.get("card_code") or capture_quality.pair_flagged(row) or bool(_saved_conflict(row)))
+        not row.get("card_code") or capture_quality.pair_flagged(row)
+        or bool(match_evidence.pair_hold(row)) or bool(_saved_conflict(row)))
 
 
 def _saved_conflict(row: dict) -> str:
@@ -57,7 +61,7 @@ def _pair_problem(reading: dict, size: str = "") -> str:
         return SIZE_WARNING
     if capture_quality.pair_flagged(reading):
         return capture_quality.PAIR
-    return match_evidence.face_conflict(reading)
+    return match_evidence.pair_hold(reading)
 
 
 def _warning(reading: dict) -> str:
@@ -80,6 +84,15 @@ def needs_pair_check(library, row: dict, *, records=None) -> bool:
     return bool(_pair_problem(_reading(row, record), match_evidence.scan_size(library, row)))
 
 
+def retain_pair_check(library, row: dict) -> None:
+    """Turning or swapping the same two images expires a draft without resolving a disputed pair."""
+    if capture_quality.pair_flagged(row) or not needs_pair_check(library, row):
+        return
+    checks = json.loads(row.get("capture_checks") or "[]")
+    row["capture_checks"] = json.dumps([*checks, {"code": "pair", "side": ""}])
+    prices.forget_prices(row)
+
+
 def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
     reading = _reading(row, record)
     # Staged readings already carry the size check. A collector can also search
@@ -89,7 +102,8 @@ def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
     status = "waiting"
     if record.get("later"):
         status = "later"
-    elif record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND:
+    elif (record.get("reading") or row.get("identify_note") or row.get("read_by") == identify.BY_HAND
+          or match_evidence.pair_hold(row)):
         status = "suggested" if record.get("suggestions") and not _warning(reading) else "review"
     return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
             "check_pair": bool(_saved_conflict(row) or _pair_problem(reading, size or "")),
@@ -99,6 +113,7 @@ def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
 def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
     saved = identity_drafts.records(library)
     items, confirmed = [], 0
+    checklist = None
     for row, view in zip(rows, views, strict=True):
         if not _eligible(row):
             rec = saved.get(row["card_id"], {})
@@ -108,6 +123,11 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
             continue
         record = identity_drafts.current(library, row, saved)
         item = _item(library, row, record)
+        if item["status"] == "suggested":
+            if checklist is None:
+                checklist = sets.load_checklist(library)
+            if sets.product_warning(row | _reading(row, record), checklist):
+                item["status"] = "review"
         if guide and item["check_pair"]:
             if clue := checklist_conflict(guide, _reading(row, record)):
                 item["pair_hint"] = clue
@@ -158,6 +178,8 @@ def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
     mini = (year, base + sets.MINI_SET, number, name)
     if brand.endswith(sets.MINI_SET) and size != "mini":
         return []
+    if (twins := match_evidence.size_listings(reading, sets.load_checklist(app.library))) and not twins.get(size):
+        return []
     if mini in guide and not size:
         # A photograph cannot distinguish the standard set from its Mini edition.
         return []
@@ -176,14 +198,18 @@ def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None
         return None
     reading = _reading(row, draft)
     hint = match_evidence.box_hint(rows, row)
-    if not hint or reading.get("read_warning") == SIZE_WARNING:
+    if (not hint or reading.get("read_warning") == SIZE_WARNING
+            or (reading.get("read_warning") or "").startswith(prices.NOTE_PRODUCT)):
         return None
     size = match_evidence.scan_size(app.library, row)
     if size == "conflict" or checklist_conflict(app.guide_at_hand, reading):
         return None
     try:
         index = checklist_search.index(app.guide_at_hand()[0])
-    except (ApiError, OSError):
+        checklist = sets.load_checklist(app.library)
+        if sets.product_warning(row | reading, checklist):
+            return None
+    except (ApiError, OSError, sets.SetError):
         return None
     options = checklist_search.candidates(index, row, draft, hint, size, "")
     if not options:
@@ -194,6 +220,8 @@ def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None
     if key[:2] != prices._key(hint)[:2] or not number:
         return None
     if maker.endswith(sets.MINI_SET) != (size == "mini"):
+        return None
+    if (twins := match_evidence.size_listings(best, checklist)) and not twins.get(size):
         return None
     if not size and (year, maker + sets.MINI_SET, number, key[3]) in index:
         return None
@@ -228,12 +256,16 @@ def describe(app, rows, row, record, query: str = "") -> dict:
     index = checklist_search.index(app.guide()[0])
     options = checklist_search.candidates(index, row, record, hint, size, query.strip()[:120])
     warning = checklist_conflict(app.guide, reading) or _warning(reading)
+    if not warning and record.get("reading"):
+        warning = sets.product_warning(row | reading, sets.load_checklist(app.library))
     if size == "conflict":
         warning = SIZE_WARNING
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
     item = _item(app.library, row, record, size)
+    if warning.startswith(prices.NOTE_PRODUCT) and item["status"] == "suggested":
+        item["status"] = "review"
     quick = None
     if options and not query and not warning and item["status"] == "suggested" and not item["check_pair"]:
         # Only expose a one-tap confirmation when the leading choice also fits unique
@@ -244,8 +276,21 @@ def describe(app, rows, row, record, query: str = "") -> dict:
             printed = (reading.get("read_number") or "").strip().lstrip("#").lower()
             if printed == number and player and name_key(reading.get("read_front") or "") == player:
                 quick = matches[0]
+    # The format-1 checklist can display a comparative quote for a shared number.
+    # Preview the exact hand-confirmed choice for both search and Quick Review.
+    if options:
+        try:
+            with pricedb.SqliteGuide(app.library) as guide:
+                for option in options:
+                    projected = option | {"read_by": identify.BY_HAND, "miscut": row.get("miscut"),
+                                          "card_code": identify.card_code(*(option[k] for k in CODE_FIELDS))}
+                    option["ungraded"] = (row.get("price_ungraded") or "" if row.get("price_product") == prices.BY_HAND
+                                          else prices.guide_prices(projected, guide)["price_ungraded"])
+        except pricedb.PriceDbError:
+            for option in options:
+                option["ungraded"] = ""
     clue = None
-    if not query and (item["check_pair"] or item["status"] == "review"):
+    if not query and not warning.startswith(prices.NOTE_PRODUCT) and (item["check_pair"] or item["status"] == "review"):
         clue = cleanup_clue(app, rows, row, {cid: record})
     return item | {"quick": quick, "clue": clue,
         "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
@@ -253,13 +298,39 @@ def describe(app, rows, row, record, query: str = "") -> dict:
         "front_rotation": record.get("front_rotation", 0), "back_rotation": record.get("back_rotation", 0)}
 
 
-def _record(app, row: dict, reading: dict, source: str, suggestions: list | None, rotations: tuple = (0, 0)) -> dict:
+def _record(app, row: dict, reading: dict, source: str, suggestions: list | None, rotations: tuple = (0, 0), *,
+            previous: dict | None = None) -> dict:
     fields = {k: " ".join(str(reading.get(k) or "").split())[:200] for k in READ_FIELDS}
     size = match_evidence.scan_size(app.library, row)
     if size == "conflict":
         fields["read_warning"] = SIZE_WARNING
-    elif identify.paired_name(fields):
-        if brand := sets.sport_match(row | fields, sets.load_checklist(app.library)):
+    elif source == "Apple Vision" and reading.get("evidence"):
+        proof = reading["evidence"]
+        cleaned = {key: fields["read_" + key] for key in ("front", "back", "number", "warning")}
+        conflict = match_evidence.device_conflict(row | fields, proof | cleaned, fields["identify_note"])
+        if conflict:
+            fields["read_warning"] = conflict
+    elif reading.get("read_source") == "reader":
+        if conflict := match_evidence.face_conflict(row | fields | {"read_source": "reader"}):
+            fields["read_warning"] = conflict
+    original = _reading(row, previous or {})
+    if prior := _pair_problem(original):
+        # A new dispute or a known gap can change the repair plan. Keep
+        # those observations together. A matching suggestion alone cannot
+        # replace the last independent evidence of a conflicting pair.
+        conflict = _pair_problem(fields)
+        new_pair = conflict and fields["read_front"] and (fields["read_back"] or fields["read_number"])
+        missing = (capture.MISSING_PAGE in (row.get("note") or "") and fields["read_front"]
+                   and not (fields["read_back"] or fields["read_number"]))
+        fields["read_warning"] = conflict or prior
+        if not new_pair and not missing and match_evidence.pair_hold(original):
+            for key in ("read_front", "read_back", "read_number"):
+                fields[key] = original.get(key) or ""
+    if not _pair_problem(fields):
+        checklist = sets.load_checklist(app.library)
+        if warning := sets.product_warning(row | fields, checklist):
+            fields["read_warning"] = warning
+        elif identify.paired_name(fields) and (brand := sets.sport_match(row | fields, checklist)):
             fields["brand"] = brand
     if suggestions is None:
         suggestions = _reader_suggestions(app, fields, size)
@@ -267,7 +338,7 @@ def _record(app, row: dict, reading: dict, source: str, suggestions: list | None
             "suggestions": suggestions, "front_rotation": rotations[0], "back_rotation": rotations[1]}
 
 
-def _stage(app, options: dict, row: dict) -> dict:
+def _stage(app, options: dict, row: dict, previous: dict | None = None) -> dict:
     if row.get("read_by") == identify.BY_HAND:
         raise ApiError("Keep the hand-entered fields. Edit them directly to finish.", HTTPStatus.CONFLICT)
     reading = options.get("reading")
@@ -287,7 +358,125 @@ def _stage(app, options: dict, row: dict) -> dict:
         raise ApiError("Check the scan orientation.")
     observed = reading | {"read_front": proof.get("front"), "read_back": proof.get("back"),
                           "read_number": proof.get("number"), "read_warning": proof.get("warning")}
-    return _record(app, row, observed, "Apple Vision", candidates, angles)
+    return _record(app, row, observed, "Apple Vision", candidates, angles, previous=previous)
+
+
+def _device_pair(options: dict) -> dict:
+    """This explicit review operation has no identity, price, link or image-edit controls."""
+    allowed = {"review_only", "_version", "version", "device_review_version", "reading", "suggestions",
+               "front_rotation", "back_rotation"}
+    if options.get("review_only") is not True or options.keys() - allowed:
+        raise ApiError("Choose review only to check the two scans.")
+    reading = options.get("reading")
+    required = {*CODE_FIELDS, "identify_note", "read_by", "evidence"}
+    if (not isinstance(reading, dict) or not required <= reading.keys()
+            or reading.keys() - required - {"team", "player_position"}):
+        raise ApiError("Include the reading and evidence from both scans.")
+    proof = reading["evidence"]
+    fields = {"front", "back", "number", "warning"}
+    if (not isinstance(proof, dict) or proof.keys() != fields | {"sure", "twin"}
+            or not all(isinstance(proof[k], bool) for k in ("sure", "twin"))
+            or not all(isinstance(v, str) and len(v) <= MAX_FIELD_LENGTH for v in
+                       [*(reading[k] for k in reading if k != "evidence"), *(proof[k] for k in fields)])):
+        raise ApiError("Check the front and back readings.")
+    by = reading["read_by"].strip()
+    if not by or by.lower() == identify.BY_HAND:
+        raise ApiError("Include the device that read the scans.")
+    suggestions = options.get("suggestions", [])
+    if (not isinstance(suggestions, list) or len(suggestions) > 5
+            or any(not isinstance(item, dict) or item.keys() != set(CODE_FIELDS)
+                   or not all(isinstance(v, str) and v.strip() for v in item.values()) for item in suggestions)):
+        raise ApiError("Include up to five checklist cards.")
+    if any(type(options.get(side + "_rotation", 0)) is not int for side in ("front", "back")):
+        raise ApiError("Check the scan orientation.")
+
+    def printed(data, keys):
+        values = {k: identify._printed(data, k) for k in keys}
+        return {k: "" if text.strip(".") == "?" else text for k, text in values.items()}
+
+    # An OCR placeholder must neither create a mismatch nor become a printed fact.
+    return reading | printed(reading, CODE_FIELDS) | {
+        "evidence": proof | printed(proof, ("front", "back", "number"))}
+
+
+def _retire_disputed_quote(row: dict, record: dict) -> bool:
+    """Staging retires known guide prices atomically. Preserve hand and unattributed entries."""
+    if not row.get("price_product") or row["price_product"] == prices.BY_HAND or not prices.disputed_reading(record):
+        return False
+    prices.forget_prices(row)
+    return True
+
+
+def stage_device_pair(app, card_id: str, options: dict, library_key: str | None) -> dict:
+    """Stage a disputed pair with one undoable receipt, never using the ordinary adoption path."""
+    cid = _safe_card_id(card_id)
+    reading = _device_pair(options)
+    with app.lock:
+        app._require_idle_writer()
+        if library_key != dashboard.source(app.library)["key"]:
+            raise ApiError("Reconnect to the library before saving this review.", HTTPStatus.CONFLICT)
+        columns, rows = read_catalogue(app.library)
+        row = next((r for r in rows if r["card_id"] == cid), None)
+        if (not row or row.get("card_code") or row.get("read_by") == identify.BY_HAND
+                or row.get("duplicate") == duplicates.RESCAN or capture.pair_flagged(row)
+                or match_evidence.pair_hold(row) or identity_drafts.current(
+                    app.library, row, identity_drafts.records(app.library, ids=[cid]))):
+            raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        activity.check_version(row, options.get("_version") or "")
+        pending = duplicates.pending(row)
+        if pending:
+            fresh = "version" not in options and options.get("device_review_version") == identity_drafts.signature(
+                app.library, row)
+        else:
+            fresh = "device_review_version" not in options and options.get("version") == identity_drafts.version(
+                app.library, row, {})
+        root = app.library.resolve()
+        images = [root / (row.get(side + "_file") or "") for side in ("front", "back")]
+        if (not fresh or not intact_sources(app.library, row)
+                or not all(p.is_relative_to(root) and p.resolve() == p and p.is_file() for p in images)
+                or images[0].samefile(images[1])):
+            raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        if not match_evidence.review_conflict(reading):
+            raise ApiError("The reading does not show a scan pair disagreement.")
+        record = _stage(app, options | {"reading": reading}, row)
+        fields = record["reading"]
+        conflict = _pair_problem(fields)
+        if not conflict:
+            raise ApiError("Check the reading from each side before saving.")
+        update = None
+        if pending:
+            # Matches reads facts from the capture. Do not adopt even a complete proposed player or number.
+            row.update({k: fields[k] for k in ("read_front", "read_back", "read_number")})
+            row.update(read_by=reading["read_by"].strip(), read_source="device", read_warning=conflict,
+                       identify_note=conflict, read_size="")
+            duplicates.hold(row, conflict)
+            prices.forget_prices(row)
+            record["signature"] = identity_drafts.signature(app.library, row)
+            update = columns, rows
+        elif _retire_disputed_quote(row, record):
+            update = columns, rows
+        change = activity.commit(app.library, "Check the scan pair", update, kind="identity", subjects=[cid],
+                                 focus=cid, review=lambda db: identity_drafts.store(db, cid, record))
+        return {"card_id": cid, "review_only": True, "check_pair": True, "confirmed": False, "activity_id": change}
+
+
+def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: str = "", *, snapshot) -> None:
+    """Remember rejected evidence on an unassigned card without adopting fields or rotating images.
+
+    Caller holds the writer lock and has already protected manual entries and active drafts.
+    """
+    if row.get("card_code") or not _eligible(row):
+        return
+    cid = row["card_id"]
+    record = _stage(app, {"reading": reading, **{key + "_rotation": n for key, n in rotations.items()}}, row)
+    if conflict:
+        record["reading"]["read_warning"] = conflict
+    pair = conflict or _pair_problem(_reading(row, record))
+    if pair or record["reading"]["read_warning"].startswith(prices.NOTE_PRODUCT):
+        title = "Check the scan pair" if pair else "Check the set"
+        update = snapshot if _retire_disputed_quote(row, record) else None
+        activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
+                        review=lambda db: identity_drafts.store(db, cid, record))
 
 
 def apply_identity(app, row, record, fields, *, checked_pair=False):
@@ -307,7 +496,7 @@ def apply_identity(app, row, record, fields, *, checked_pair=False):
     reading = record.get("reading") or {}
     if identify.paired_name(reading | cleaned):
         row.update({field: reading[field] for field in ("read_front", "read_back", "read_number")})
-    row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="")
+    row.update(cleaned, read_by=identify.BY_HAND, card_code=code, identify_note="", read_warning="")
     if capture.MISSING_PAGE in (row.get("note") or ""):
         row["note"] = "; ".join(part for part in row["note"].split("; ")
                                  if not part.startswith(capture.MISSING_PAGE))
@@ -336,7 +525,9 @@ def decide(app, options: dict) -> dict:
         row, record = _find(app, rows, cid, version=options.get("version") or "")
         update = None
         if action == "stage":
-            record = _stage(app, options, row)
+            record = _stage(app, options, row, record)
+            if _retire_disputed_quote(row, record):
+                update = columns, rows
         elif action in ("later", "resume"):
             record = record | {"signature": identity_drafts.signature(app.library, row), "later": action == "later"}
         elif action == "confirm":
@@ -349,7 +540,7 @@ def decide(app, options: dict) -> dict:
                  "stage": "Read scans on device"}[action]
         change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                                  review=lambda db: identity_drafts.store(db, cid, record))
-        return {"card_id": cid, "activity_id": change, "confirmed": bool(update),
+        return {"card_id": cid, "activity_id": change, "confirmed": action == "confirm",
                 "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}
 
 
@@ -366,7 +557,7 @@ def read_missing(app, options: dict) -> dict:
             if ((cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
                     or row.get("read_by") == identify.BY_HAND or row.get("card_code")):
                 continue
-            if not _eligible(row) and not (cid and duplicates.pending(row)):
+            if not _eligible(row) and not (cid and duplicates.pending(row) and not match_evidence.pair_hold(row)):
                 continue
             record = identity_drafts.current(app.library, row, saved)
             if not cid and (record or row.get("identify_note")) and not record.get("needs_read"):
@@ -406,6 +597,11 @@ def read_missing(app, options: dict) -> dict:
                     # Turn only this scan, after checking it has not changed since the read.
                     angles = {side: angle for side, angle in zip(("front", "back"), found.get(key, (0, 0)), strict=True)
                               if angle and now.get(side + "_file")}
+                    reading.update(sets.as_listed(now | reading, sets.load_checklist(app.library)))
+                    if conflict := match_evidence.pair_hold(now | reading):
+                        duplicates.hold(now, conflict)
+                        prices.forget_prices(now)
+                        angles = {}
                     with activity.media(app.library, activity.image_paths([now], angles), keep=False):
                         for side, angle in angles.items():
                             if not scanner_evidence.intact_crop(app.library, now, side):
@@ -417,8 +613,8 @@ def read_missing(app, options: dict) -> dict:
                             measure_centering(app.library, [now], latest)
                             with app._thumbnails_lock:
                                 app._thumbnails.clear()
+                        prices.forget_prices(now)
                         now.update(reading)
-                        now.update(sets.check_identity(now, sets.load_checklist(app.library)))
                         if now.get("card_code"):
                             prices.price_row(now, app.library)
                         catalogue.commit_review(app.library, lambda db: db.execute("DELETE FROM image_recovery"),
@@ -427,8 +623,9 @@ def read_missing(app, options: dict) -> dict:
                     kept += 1
                 else:
                     angles = tuple((-(angle or 0)) % 360 for angle in found.get(key, (0, 0)))
-                    draft = _record(app, now, reading, "Card reader", None, angles)
-                    activity.commit(app.library, "Read scans", kind="identity", subjects=[key],
+                    draft = _record(app, now, reading, "Card reader", None, angles, previous=current)
+                    update = (columns, latest) if _retire_disputed_quote(now, draft) else None
+                    activity.commit(app.library, "Read scans", update, kind="identity", subjects=[key],
                                     review=lambda db, k=key, d=draft: identity_drafts.store(db, k, d))
                     kept += 1
             job.at(STEP_READ, index + 1, len(todo))

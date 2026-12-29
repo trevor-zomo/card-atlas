@@ -557,12 +557,14 @@ def _team_read(front: str, back: str) -> str:
     return heading if heading and (stated or not club_of(front)) else front or heading
 
 
+def _printed(reading: dict, field: str) -> str:
+    found = " ".join(str(reading.get(field) or "").split())
+    return "" if found.upper().strip(".") in NOTHING_READ else found
+
+
 def identity(front: dict, back: dict) -> dict:
     """Tidy what the model read on the two sides into the catalogue's identity columns."""
-    def text(reading: dict, field: str) -> str:
-        found = " ".join(str(reading.get(field) or "").split())
-        return "" if found.upper().strip(".") in NOTHING_READ else found
-
+    text = _printed
     front_player, back_player = text(front, "player").upper(), text(back, "player").upper()
     year = re.search(r"(18|19|20)\d\d", text(back, "year"))
     number = re.fullmatch(r"(?:No\.?|#)?\s*([A-Za-z]{0,3}-?\d+[A-Za-z]?|\d{1,3}\.\d)", text(back, "card_number"))
@@ -722,10 +724,18 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
                 back_way = upright_rotation(back, UPRIGHT_PROMPT, url, model)
             readings = read(front_way, back_way)
             result = blank | identity(*readings)
-        if row.get("second_look") or row.get("_review_only"):
-            result.update(read_source="reader", read_front=str(readings[0].get("player") or "").strip()[:200],
-                          read_back=str(readings[1].get("player") or "").strip()[:200],
-                          read_number=result.get("card_number") or "", read_warning="", read_size="")
+        # Keep independent readings for the ordinary pipeline too. A single combined player
+        # loses information the checklist, price lookup and grading queue all need.
+        from card_grading import match_evidence
+
+        result.update(read_source="reader", read_front=_printed(readings[0], "player")[:200],
+                      read_back=_printed(readings[1], "player")[:200],
+                      read_number=result.get("card_number") or "", read_warning="", read_size="")
+        front_club, back_club = (club_of(_printed(side, "team")) for side in readings)
+        if (front_club and back_club and front_club != back_club
+                and (not result["read_back"] or is_team_card(result["player"]))):
+            result["read_warning"] = match_evidence.CLUB_CONFLICT
+        result.update(match_evidence.reconciled(row | result, {}))
     except (json.JSONDecodeError, KeyError, IndexError, TypeError):
         return blank | {"identify_note": "the model's answer could not be understood"}, {}, ""
     except _Unread as error:
@@ -788,7 +798,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     if not catalogue_exists(library):
         raise IdentifyError(f"{library} has no catalogue: scan or import cards first")
     rules = load_watchlist(library)
-    from card_grading import activity, app_cards, catalogue, grader, sets  # these modules build on this one
+    from card_grading import activity, app_cards, catalogue, grader, match_evidence, prices, sets
     with catalogue_lock(library):
         activity.recover(library)
         _, rows = read_catalogue(catalogue_path)
@@ -815,6 +825,12 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     def keeps(row: dict, result: dict) -> bool:
         """Whether less was read of a card than is known of it: that changes neither what is known nor its photos.
         A card without a code takes what the lists can place all the same."""
+        if match_evidence.weaker_read(row, result):
+            return True
+        if result and row.get("card_code"):
+            proposed = row | result
+            if sets.weaker_printing(row, proposed) or sets.product_warning(proposed, checklist):
+                return True
         return sets.is_less(result, row) and (bool(row.get("card_code")) or not verified(result))
 
     # the first cards of every feeder load, whose way up is found in full, and the others
@@ -844,6 +860,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             with catalogue_lock(library):
                 columns, current = read_catalogue(catalogue_path)
                 turns, images = {}, set()
+                held_now = identity_drafts.held_ids(library, current)
+                of_loads = sets.load_sets(current, checklist)
                 for row in current:
                     result, to_turn = results.get(row["card_id"], (None, {}))
                     if result is not None and (pair_flagged(row) or not app_cards.intact_sources(library, row)):
@@ -853,9 +871,24 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                             changed_media.add(row["card_id"])
                             unread.append(restore)
                         continue
+                    if row["card_id"] in held_now or row.get(READ_BY_COLUMN) == BY_HAND:
+                        results.pop(row["card_id"], None)
+                        continue
                     if result and keeps(row, result):   # (it may have been read on the phone meanwhile)
-                        to_turn = {}
-                        results[row["card_id"]] = {}, to_turn
+                        results[row["card_id"]] = {}, {}
+                        continue
+                    if result and (result.get("read_source") == "reader" or row.get("card_code")):
+                        # Reconcile before rotating. A list can supply a maker or sport, but a different
+                        # printed name or number is a physical check, even if the raw code looked complete.
+                        listed = sets.as_listed(row | result, checklist, of_loads.get(load_key(row)))
+                        if result.get("read_source") == "reader" or listed.get("card_code") == row["card_code"]:
+                            result = result | listed
+                        if match_evidence.weaker_read(row, result):
+                            results[row["card_id"]] = {}, {}
+                            continue
+                        if match_evidence.pair_hold(result):
+                            to_turn = {}
+                        results[row["card_id"]] = result, to_turn
                     turn = _as_read(library, row, to_turn)
                     if turn:
                         turns[row["card_id"]] = turn
@@ -874,8 +907,6 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         """What ``save`` does under the library's lock, with ``turns``: how far to turn which images of which cards."""
         before = [dict(row) for row in current]
         approvals = app_cards.approved_turns(library, current, set(turns))
-        held_now = identity_drafts.held_ids(library, current)
-        of_loads = sets.load_sets(current, checklist)
         to_measure = set()
         for row in current:
             if (row["card_id"] in changed_media and not row.get("identify_note")
@@ -883,13 +914,14 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     and not app_cards.intact_sources(library, row)):
                 row["identify_note"] = restore
             result = results.get(row["card_id"], (None, {}))[0]
-            if result is not None and row.get(READ_BY_COLUMN) != BY_HAND and row["card_id"] not in held_now:
-                if row.get("card_code"):
-                    # The lists may say more than a card prints, or name it otherwise ("TOPPS MINI"). One that was read
-                    # as the card that it is known as keeps its code all the time: its second scan is linked by that
-                    listed = sets.as_listed(row | result, checklist, of_loads.get(load_key(row)))
-                    if listed.get("card_code") == row["card_code"]:
-                        result = result | listed
+            if result:
+                conflict = match_evidence.pair_hold(result)
+                if not conflict and (warning := sets.product_warning(row | result, checklist)):
+                    result = result | {"card_code": "", "identify_note": warning}
+                if conflict or prices.quote_identity(row | result) != prices.quote_identity(row):
+                    prices.forget_prices(row)
+                if conflict and duplicates.pending(row):
+                    duplicates.hold(row, conflict)
                 row.update(result)
                 row[ALERT_COLUMN] = alert(row)
             if row["card_id"] in turns:

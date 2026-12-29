@@ -13,7 +13,6 @@ from card_grading import (
     condition,
     duplicates,
     grade_explanation,
-    identify,
     miscut,
     prices,
     protection,
@@ -120,12 +119,10 @@ def linked_capture_issue(row: dict) -> CaptureIssue | None:
 def capture_issue(row: dict) -> CaptureIssue | None:
     """Check intake evidence without opening files or confusing an ordinary feed edge with damage."""
     # Intake and identity modules also load app_settings, which registers our catalogue columns.
-    if row.get("read_by") != identify.BY_HAND and (row.get("read_front") or row.get("read_number")
-                                                   or row.get("read_warning")):
-        from card_grading import identity_review
+    from card_grading import match_evidence
 
-        if identity_review._pair_problem(row):
-            return PAIR_ISSUE
+    if match_evidence.pair_hold(row):
+        return PAIR_ISSUE
     if row.get("capture_checks") or row.get("note") or row.get("feed_cut_before_edit") or capture.unreadable_side(row):
         from card_grading import capture_quality
 
