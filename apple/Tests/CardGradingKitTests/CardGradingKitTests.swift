@@ -228,6 +228,341 @@ struct CardGradingKitTests {
         }
     }
 
+    private func reviewedCopy(_ scan: Card, _ earlier: Card, on api: APIClient,
+                              candidates: [String] = []) throws -> CopyReview.Approval {
+        let pair = CopyReview(scan, earlier: earlier, client: api, scanVersion: 3, earlierVersion: 4,
+                              candidates: candidates)
+        var faces = CopyReview.Faces()
+        for id in [scan.id, earlier.id] {
+            for side in RepairSide.allCases { faces.show(pair, cardID: id, side: side, available: true) }
+        }
+        return try #require(faces.confirm(pair, physicallyVerified: true))
+    }
+
+    private func copyCard(_ id: String) -> Card {
+        var card = Card(cardId: id)
+        card.frontFile = "\(id)-front.jpg"
+        card.backFile = "\(id)-back.jpg"
+        card.cardCode = "C"
+        card.editVersion = "version-\(id)"
+        card.scannedAt = "pass-\(id)"
+        return card
+    }
+
+    @Test("Only four distinct, currently displayed faces and explicit physical verification permit a link")
+    func copyReviewEvidence() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        var scan = copyCard("B")
+        scan.sameAs = "A"
+        let earlier = copyCard("A")
+        func review(_ b: Card, _ a: Card, _ revision: Int = 1, choices: [String] = []) -> CopyReview {
+            CopyReview(b, earlier: a, client: api, scanVersion: revision, earlierVersion: 1, candidates: choices)
+        }
+        let pair = review(scan, earlier)
+        var faces = CopyReview.Faces()
+        for id in ["A", "B"] {
+            for side in RepairSide.allCases {
+                #expect(!faces.canConfirm(pair))
+                faces.show(pair, cardID: id, side: side, available: true)
+                faces.show(pair, cardID: id, side: side, available: true)
+            }
+        }
+        #expect(faces.canConfirm(pair))
+        #expect(faces.confirm(pair, physicallyVerified: false) == nil)
+        #expect(faces.confirm(pair, physicallyVerified: true)?.review == pair)
+        for id in ["A", "B"] {
+            for side in RepairSide.allCases {
+                faces.show(pair, cardID: id, side: side, available: false)
+                faces.show(pair, cardID: "C", side: side, available: true)
+                #expect(faces.confirm(pair, physicallyVerified: true) == nil)
+                faces.show(pair, cardID: id, side: side, available: true)
+            }
+        }
+        let fresh = review(scan, earlier, 2)
+        #expect(fresh != pair && !faces.canConfirm(fresh))
+        faces.show(fresh, cardID: scan.id, side: .front, available: true)
+        #expect(!faces.canConfirm(pair) && !faces.canConfirm(fresh))
+        for change: (inout Card) -> Void in [
+            { $0.editVersion = nil }, { $0.editVersion = "" }, { $0.frontFile = "" }, { $0.backFile = " " },
+            { $0.backFile = $0.frontFile }, { $0.rescanBlocked = "Same physical pass" },
+            { $0.cardCode = "" }, { $0.cardCode = "another" }, { $0.duplicate = "rescan" }
+        ] {
+            var b = scan, a = earlier
+            change(&b)
+            change(&a)
+            #expect(review(b, earlier).linkIssue != nil)
+            #expect(review(scan, a).linkIssue != nil)
+        }
+        var pending = scan
+        pending.secondLook = "review"
+        #expect(review(pending, earlier, choices: ["X"]).linkIssue != nil)
+        #expect(review(pending, earlier, choices: ["X", "A"]).linkIssue == nil)
+        #expect(review(scan, copyCard("D")).linkIssue != nil)
+        var unknown = earlier
+        unknown.cardCode = ""
+        scan.cardCode = ""
+        #expect(review(scan, unknown).linkIssue != nil)
+        scan.cardCode = "  "
+        unknown.cardCode = scan.cardCode
+        #expect(review(scan, unknown).linkIssue != nil)
+    }
+
+    @Test("File reuse is a clue, never a replacement for the comparison target or a release of a server hold")
+    func copyReviewProjection() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        let base = #"{"card_id":"B","same_as":"A","front_file":"bf","back_file":"bb","card_code":"C","edit_version":"b""#
+        func scan(_ fields: String) throws -> Card {
+            try JSONDecoder().decode(Card.self, from: Data((base + fields + "}").utf8))
+        }
+        let plain = try scan("")
+        #expect(plain.repeatedFileNotice == nil && plain.rescanBlocked == nil)
+        let different = try scan(#","same_files_as":"D""#)
+        let warning = try #require(different.repeatedFileNotice)
+        #expect(warning.contains("D") && warning.contains("A") && warning.contains("all three"))
+        #expect(different.sameAs == "A")
+        #expect(try scan(#","same_files_as":"A""#).repeatedFileNotice?.contains("all three") == false)
+        let earlier = copyCard("A")
+        let proof = try reviewedCopy(different, earlier, on: api)
+        #expect(proof.review.earlier.id == "A")
+        for block in [#""Different cards in one pass.""#, "false", "1", "null", "[]"] {
+            let held = try scan(",\"same_files_as\":\"D\",\"rescan_blocked\":" + block)
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(held))
+            #expect(held == reopened && reopened.repeatedFileNotice == warning)
+            let pair = CopyReview(reopened, earlier: earlier, client: api, scanVersion: 0, earlierVersion: 0, candidates: [])
+            #expect(pair.linkIssue?.isEmpty == false)
+            #expect(pair.linkIssue == reopened.rescanBlocked)
+        }
+    }
+
+    @Test("A reviewed pair cannot authorize another target, connection, version, bulk link or implicit undo")
+    func copyReviewRequests() async throws {
+        let seen = RequestLog()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let url = URL(string: "http://library.test")!
+        let api = APIClient(baseURL: url, session: session, libraryKey: "abc")
+        let switched = APIClient(baseURL: url, session: session, libraryKey: "abc")
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
+            let body = #"{"card_id":"B","changed":1,"linked":false,"activity_id":"undo-id"}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let earlier = copyCard("A")
+        var scan = copyCard("B")
+        scan.sameAs = earlier.id
+        scan.sameFilesAs = "D"
+        let proof = try reviewedCopy(scan, earlier, on: api)
+        let group = try #require(DuplicateSelection(cards: [scan], source: "here", libraryKey: "abc"))
+        await #expect(throws: APIError.self) { try await api.decideDuplicates(group, duplicate: "rescan") }
+        await #expect(throws: APIError.self) { try await api.compareDuplicate(scan, with: earlier, sameCopy: true) }
+        for action in ["copy", "rescan"] {
+            await #expect(throws: APIError.self) {
+                try await api.updateCard("B", changes: ["duplicate": action], version: "b")
+            }
+        }
+        await #expect(throws: APIError.self) { try await api.updateCard("B", changes: ["duplicate": ""]) }
+        await #expect(throws: APIError.self) {
+            try await api.updateCard("B", changes: ["duplicate": "", "player": "Changed"], version: "new")
+        }
+        await #expect(throws: APIError.self) {
+            try await switched.compareDuplicate(scan, with: earlier, sameCopy: true, approval: proof)
+        }
+        for change: (inout Card) -> Void in [
+            { $0.editVersion = "newer" }, { $0.imageRevision = "newer" }, { $0.backFile = "changed.jpg" },
+            { $0.rescanBlocked = "Different physical cards" }, { $0.duplicate = "copy" }, { $0.sameFilesAs = "X" }
+        ] {
+            var new = scan, old = earlier
+            change(&new)
+            change(&old)
+            await #expect(throws: APIError.self) {
+                try await api.compareDuplicate(new, with: earlier, sameCopy: true, approval: proof)
+            }
+            await #expect(throws: APIError.self) {
+                try await api.compareDuplicate(scan, with: old, sameCopy: true, approval: proof)
+            }
+        }
+        var pending = scan
+        pending.secondLook = "review"
+        let match = try reviewedCopy(pending, earlier, on: api, candidates: ["A", "D"])
+        await #expect(throws: APIError.self) {
+            try await api.resolveRescan(pending, original: copyCard("D"), approval: match)
+        }
+        await #expect(throws: APIError.self) { try await api.resolveRescan(pending, original: nil, approval: match) }
+        await #expect(throws: APIError.self) {
+            try await api.compareDuplicate(scan, with: earlier, sameCopy: false, approval: proof)
+        }
+        for path in ["/api/duplicates/confirm", "/api/rescans/match", "/api/card/B"] {
+            #expect(seen.last(path: path) == nil)
+        }
+
+        scan.backFile = ""
+        scan.rescanBlocked = "Different cards in one pass"
+        let copies = try await api.compareDuplicate(scan, with: earlier, sameCopy: false)
+        #expect(copies.activityID == "undo-id")
+        let sent = try #require(seen.last(path: "/api/duplicates/confirm")?.json)
+        #expect(sent["duplicate"] as? String == "copy")
+        #expect(sent["comparison"] as? [String: String] == ["A": "version-A"])
+        #expect(sent["_versions"] as? [String: String] == ["B": "version-B"])
+        pending.rescanBlocked = scan.rescanBlocked
+        let kept = try await api.resolveRescan(pending, original: nil)
+        #expect(!kept.linked && kept.activityID == "undo-id")
+        let separate = try #require(seen.last(path: "/api/rescans/match")?.json)
+        #expect(separate["decision"] as? String == "separate" && separate["target_id"] == nil)
+        #expect(separate["_versions"] as? [String: String] == ["B": "version-B"])
+        _ = try await api.updateCard("B", changes: ["duplicate": ""], version: "b-new")
+        #expect(seen.last(path: "/api/card/B")?.json as? [String: String] == ["duplicate": "", "_version": "b-new"])
+        #expect(seen.last(path: "/api/ping") == nil)
+    }
+
+    @Test("Comparison rejects old thumbnails, changed face versions, withdrawn targets and stale libraries")
+    @MainActor func copyReviewStore() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "CardGradingKitTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            MockURLProtocol.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let cache = OfflineCache(directory: dir.appendingPathComponent("cache"))
+        let store = AppStore(defaultServerURL: "http://library.test:8765", cache: cache,
+                             guideStore: OfflineGuideStore(directory: dir.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: dir.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: URLSession(configuration: config))
+        let fixture = """
+        {"library":"first","home":{"source":{"key":"abc","label":"Mac","host":"Office","name":"first"},
+         "tasks":[],"recent":[],"batch":"one","boxes":[]},"cards":[],
+         "rescan_center":[{"card_id":"B","kind":"match","priority":-1,"pulled":false,"requested":false,
+         "locations":[],"target_id":"A","reason":"Compare scans","candidates":["A","D"]}]}
+        """
+        store.state = try JSONDecoder().decode(AppState.self, from: Data(fixture.utf8))
+        let earlier = copyCard("A")
+        var pending = copyCard("B")
+        pending.secondLook = "review"
+        store.state.cards = [earlier, pending, copyCard("D")]
+        store.connectionStatus = .online
+        let api = try #require(store.client)
+        let pair = try #require(store.copyReview(pending, earlier: earlier))
+        #expect(pair.linkIssue == nil)
+        try store.checkCopyReview(pair, using: api)
+
+        let path = pending.backFile
+        await cache.saveImage(Data([5]), etag: "stale", relativePath: store.imageCacheKey(path), width: 1080)
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/image/" + path)
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let ordinary = await store.loadImageData(relativePath: path, width: 1080)
+        let failed = await store.loadImageData(relativePath: path, width: 1080, requireCurrent: true)
+        #expect(ordinary == Data([5]) && failed == nil)
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/image/" + path)
+            #expect(request.value(forHTTPHeaderField: "If-None-Match") == nil)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data([6]))
+        }
+        let live = await store.loadImageData(relativePath: path, width: 1080, requireCurrent: true)
+        #expect(live == Data([6]))
+        var faces = CopyReview.Faces()
+        for id in [pending.id, earlier.id] {
+            for side in RepairSide.allCases { faces.show(pair, cardID: id, side: side, available: true) }
+        }
+        let approval = try #require(faces.confirm(pair, physicallyVerified: true))
+        store.imageVersions[earlier.id] = 1
+        #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(url.path == "/api/ping" && request.httpMethod == "GET")
+            let ping = #"{"ok":true,"app":"card-grading","library_key":"abc","rescan_positions_v1":true}"#
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(ping.utf8))
+        }
+        do {
+            _ = try await api.resolveRescan(pending, original: earlier, approval: approval)
+            Issue.record("The capability check must not revive a stale face approval.")
+        } catch APIError.httpError(let status, _) { #expect(status == 409) }
+        let revised = try #require(store.copyReview(pending, earlier: earlier))
+        try store.checkCopyReview(revised, using: api)
+        store.state.rescanCenter = []
+        #expect(throws: APIError.self) { try store.checkCopyReview(revised, using: api) }
+        #expect(store.copyReview(pending, earlier: earlier)?.linkIssue != nil)
+        store.state.cards[0].editVersion = "new"
+        #expect(store.copyReview(pending, earlier: earlier) == nil)
+        store.state.cards[0] = earlier
+        let beforeSwitch = try #require(store.copyReview(pending, earlier: earlier))
+        store.state.library = "other"
+        #expect(throws: APIError.self) { try store.checkCopyReview(beforeSwitch, using: api) }
+        store.state.library = "first"
+        #expect(throws: APIError.self) { try store.checkCopyReview(beforeSwitch, using: api) }
+        store.connectionStatus = .connecting
+        #expect(store.copyReview(pending, earlier: earlier) == nil)
+        let unavailable = await store.loadImageData(relativePath: path, width: 1080, requireCurrent: true)
+        #expect(unavailable == nil)
+    }
+
+    @Test("A mistaken attestation cannot publish a link or pending request through an older server")
+    func copyReviewServerPreflight() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config),
+                            libraryKey: "abc")
+        var scan = copyCard("B")
+        scan.sameAs = "A"
+        let earlier = copyCard("A")
+        let direct = try reviewedCopy(scan, earlier, on: api)
+        var pending = scan
+        pending.secondLook = "review"
+        let explicit = try reviewedCopy(pending, earlier, on: api, candidates: ["A"])
+        defer { MockURLProtocol.handler = nil }
+        let legacy = #"{"ok":true,"app":"card-grading","library_key":"abc","reviewed_rescans":true"#
+        let valid = legacy + #","rescan_positions_v1":true}"#
+        let replies = [legacy + "}", valid.replacingOccurrences(of: "abc", with: "other"),
+                       valid.replacingOccurrences(of: "card-grading", with: "other"),
+                       valid.replacingOccurrences(of: #""ok":true"#, with: #""ok":false"#)]
+            + ["false", "1", "null", #""true""#, "[]", "{}"].map { legacy + #","rescan_positions_v1":\#($0)}"# }
+        for reply in replies {
+            let seen = RequestLog()
+            MockURLProtocol.handler = { request in
+                let url = request.url!
+                seen.record(path: url.path, query: "", body: Data())
+                #expect(url.path == "/api/ping" && request.httpMethod == "GET")
+                #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+                #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(reply.utf8))
+            }
+            do {
+                _ = try await api.compareDuplicate(scan, with: earlier, sameCopy: true, approval: direct)
+                Issue.record("Unverified server accepted a copy link")
+            } catch APIError.httpError(let status, let message) {
+                #expect(status == 412 && message.contains("Update") && message.contains("separate"))
+            }
+            await #expect(throws: APIError.self) {
+                try await api.resolveRescan(pending, original: earlier, approval: explicit)
+            }
+            #expect(seen.last(path: "/api/ping") != nil)
+            #expect(seen.last(path: "/api/rescans/match") == nil && seen.last(path: "/api/duplicates/confirm") == nil)
+        }
+        for displaced in ["/api/ping", "/api/duplicates/confirm"] {
+            let seen = RequestLog()
+            MockURLProtocol.handler = { request in
+                let url = request.url!
+                seen.record(path: url.path, query: "", body: Data())
+                let actual = url.path == displaced ? URL(string: "http://other.test" + url.path)! : url
+                let body = url.path == "/api/ping" ? valid : #"{"changed":1}"#
+                return (HTTPURLResponse(url: actual, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            await #expect(throws: APIError.self) {
+                try await api.compareDuplicate(scan, with: earlier, sameCopy: true, approval: direct)
+            }
+            #expect((seen.last(path: "/api/duplicates/confirm") == nil) == (displaced == "/api/ping"))
+        }
+    }
+
     @Test("Storage, reviews and copy decisions send their displayed versions and library")
     func organizationRequests() async throws {
         let seen = RequestLog()
@@ -237,6 +572,10 @@ struct CardGradingKitTests {
                                libraryKey: "abc")
         MockURLProtocol.handler = { request in
             let url = request.url!
+            if url.path == "/api/ping" {
+                let ping = #"{"ok":true,"app":"card-grading","library_key":"abc","rescan_positions_v1":true}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(ping.utf8))
+            }
             let key = request.value(forHTTPHeaderField: "X-Card-Library")
             #expect(key == "abc")
             seen.record(path: url.path, query: "", body: MockURLProtocol.bodyData(of: request))
@@ -260,13 +599,23 @@ struct CardGradingKitTests {
         _ = try await client.toggleLater(item)
         #expect(seen.last(path: "/api/inbox")?.json as? [String: String] == [
             "action":"later", "card_id":"B", "version":"work", "library_key":"abc"])
-        let copy = try await client.compareDuplicate(scan, with: original, sameCopy: true)
+        await #expect(throws: APIError.self) { try await client.compareDuplicate(scan, with: original, sameCopy: true) }
+        #expect(seen.last(path: "/api/duplicates/confirm") == nil)
+        original.frontFile = "af"; original.backFile = "ab"; original.cardCode = "C"
+        scan.frontFile = "bf"; scan.backFile = "bb"; scan.cardCode = "C"
+        let approval = try reviewedCopy(scan, original, on: client)
+        let copy = try await client.compareDuplicate(scan, with: original, sameCopy: true, approval: approval)
         #expect(copy.activityID == "event")
         let comparison = try #require(seen.last(path: "/api/duplicates/confirm")?.json)
         #expect(comparison["_versions"] as? [String: String] == ["B":"b2"])
         #expect(comparison["comparison"] as? [String: String] == ["A":"a1"])
         #expect(comparison["duplicate"] as? String == "rescan")
-        let matched = try await client.resolveRescan(scan, original: original)
+        await #expect(throws: APIError.self) { try await client.resolveRescan(scan, original: original) }
+        #expect(seen.last(path: "/api/rescans/match") == nil)
+        var pending = scan
+        pending.secondLook = "review"
+        let match = try reviewedCopy(pending, original, on: client, candidates: [original.id])
+        let matched = try await client.resolveRescan(pending, original: original, approval: match)
         #expect(matched.activityID == "event")
         #expect(seen.last(path: "/api/rescans/match")?.json["_versions"] as? [String: String] == ["B":"b2","A":"a1"])
         var draft = StorageDestination()
@@ -891,6 +1240,7 @@ struct CardGradingKitTests {
             seen.record(path: url.path, query: url.query ?? "", body: MockURLProtocol.bodyData(of: request))
             let body: String
             switch url.path {
+            case "/api/ping": body = #"{"ok":true,"app":"card-grading","library_key":"abc","rescan_positions_v1":true}"#
             case "/api/measurements/preview": body = #"{"number":1,"state":"done","run_id":"r"}"#
             case "/api/measurements" where url.query == nil: body = "{\"runs\":[\(run)]}"
             case "/api/rescans/pull": body = #"{"card_id":"a","pulled":true}"#
@@ -929,8 +1279,18 @@ struct CardGradingKitTests {
         #expect(undo["action"] as? String == "undo" && undo["card_ids"] as? [String] == ["a", "c"])
         _ = try await api.setPulled(true, card: state.cards[0])
         #expect(seen.last(path: "/api/rescans/pull")?.json["stamp"] as? String == "first")
-        _ = try await api.resolveRescan(state.cards[1], original: state.cards[0])
+        await #expect(throws: APIError.self) { try await api.resolveRescan(state.cards[1], original: state.cards[0]) }
+        #expect(seen.last(path: "/api/rescans/match") == nil)
+        let current = APIClient(baseURL: URL(string: "http://library.test")!, session: URLSession(configuration: config),
+                                libraryKey: "abc")
+        var original = state.cards[0], scan = state.cards[1]
+        original.frontFile = "af"; original.backFile = "ab"; original.editVersion = "first"
+        scan.frontFile = "bf"; scan.backFile = "bb"; scan.editVersion = "later"
+        let proof = try reviewedCopy(scan, original, on: current, candidates: state.rescanCenter?.first?.candidates ?? [])
+        _ = try await current.resolveRescan(scan, original: original, approval: proof)
         let match = try #require(seen.last(path: "/api/rescans/match")?.json)
+        #expect(match["library_key"] as? String == "abc")
+        #expect(match["_versions"] as? [String: String] == ["a": "first", "b": "later"])
         #expect(match["target_id"] as? String == "a" && match["target_stamp"] as? String == "first")
         #expect(match["card_id"] as? String == "b" && match["decision"] as? String == "link")
     }

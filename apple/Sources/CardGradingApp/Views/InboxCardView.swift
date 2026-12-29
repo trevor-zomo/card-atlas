@@ -21,7 +21,6 @@ struct InboxCardView: View {
     @State private var detail: IdentityDetail?
     @State private var ready = Set<RepairSide>()
     @State private var chosen = ""
-    @State private var proposed: Card?
     @State private var evidenceError: String?
 
     #if os(macOS)
@@ -48,11 +47,6 @@ struct InboxCardView: View {
     }
 
     private var original: Card? { choices.first(where: { $0.id == chosen }) ?? choices.first }
-
-    private func canLink(_ other: Card) -> Bool {
-        if let match { return match.candidates.contains(other.id) }
-        return !other.cardCode.isEmpty && other.cardCode == card.cardCode
-    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -88,14 +82,6 @@ struct InboxCardView: View {
             }
         }
         .task(id: identity?.version) { await loadDetail() }
-        .confirmationDialog("Link these scans as one physical card?", isPresented: Binding(
-            get: { proposed != nil }, set: { if !$0 { proposed = nil } }
-        ), titleVisibility: .visible, presenting: proposed) { frozen in
-            Button("Confirm rescan") { decide(other: frozen, same: true) }
-            Button("Cancel", role: .cancel) {}
-        } message: { frozen in
-            Text("Keep both scans of \(frozen.id). Only the original will count toward your collection value.")
-        }
     }
 
     @ViewBuilder private var evidence: some View {
@@ -147,13 +133,12 @@ struct InboxCardView: View {
         if available.count > 1 {
             Picker("Earlier copy", selection: Binding(get: { original?.id ?? "" }, set: { chosen = $0 })) {
                 ForEach(available) { other in Text("\(other.copyLabel) · \(other.id)").tag(other.id) }
-            }.pickerStyle(.menu)
+            }.pickerStyle(.menu).disabled(save.busy)
         }
         if let original {
-            InboxComparison(earlier: original, scan: card).id(original.id)
-            Text(canLink(original) ? "Separate copy counts both cards. Same card combines the scans." :
-                "Check the earlier card’s identity before linking these scans. You can also keep a separate copy.")
-                .font(.note).foregroundStyle(AppColors.muted)
+            InboxComparison(earlier: original, scan: card) { approval in
+                decide(other: original, approval: approval)
+            }.disabled(save.busy)
         } else {
             CatalogPair(card: card)
             Text("No matching original is available. Check the card details.").font(.reading)
@@ -162,14 +147,12 @@ struct InboxCardView: View {
 
     @ViewBuilder private var actions: some View {
         if comparing {
-            if let original, canLink(original) {
-                Button("Same card") { proposed = original }.buttonStyle(.tonal(.accent))
-            } else if let original, store.state.identityQueue?.items.contains(where: { $0.id == original.id }) == true {
+            if let original, store.state.identityQueue?.items.contains(where: { $0.id == original.id }) == true {
                 Button("Verify earlier card") { editor = InboxEditor(id: original.id) }.buttonStyle(.primary)
             } else {
                 Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
             }
-            Button("Separate copy") { decide(other: original, same: false) }.buttonStyle(.tonal(.accent))
+            Button("Separate copy") { decide(other: original, approval: nil) }.buttonStyle(.tonal(.accent))
                 .disabled(original == nil && item.kind != "match")
         } else if item.kind == "rescan" {
             let active = store.state.rescanSession?.current != nil
@@ -221,49 +204,139 @@ struct InboxCardView: View {
         }
     }
 
-    private func decide(other: Card?, same: Bool) {
+    private func decide(other: Card?, approval: CopyReview.Approval?) {
+        if item.kind != "match" {
+            if let other { save.decideCopy(card, earlier: other, in: store, approval: approval) }
+            return
+        }
         save.perform(store) { client in
-            if item.kind == "match" {
-                let result = try await client.resolveRescan(card, original: same ? other : nil)
-                return (result.linked ? "Scans linked. Check measurement history for proposed changes." :
-                            result.separateMessage, result.activityID)
+            guard store.isCurrent(client), store.card(withId: card.id) == card,
+                  approval == nil || original == approval?.review.earlier else {
+                throw APIError.httpError(409, "Check the current match again before saving.")
             }
-            guard let other else { throw APIError.httpError(409, "Check the earlier card again.") }
-            let reply = try await client.compareDuplicate(card, with: other, sameCopy: same)
-            let message = (reply.toConfirm ?? 0) > 0 ? "Choose a matching original to finish." :
-                same ? "Linked to \(other.id). Check measurement history for proposed changes." : "Kept as a separate copy."
+            if let approval { try store.checkCopyReview(approval.review, using: client) }
+            let result = try await client.resolveRescan(card, original: approval?.review.earlier, approval: approval)
+            return (result.linked ? "Scans linked. Check measurement history for proposed changes." :
+                        result.separateMessage, result.activityID)
+        }
+    }
+}
+
+extension CollectionSave {
+    func decideCopy(_ scan: Card, earlier: Card, in store: AppStore, approval: CopyReview.Approval?) {
+        guard let pair = store.copyReview(scan, earlier: earlier), approval == nil || approval?.review == pair else {
+            problem = "These scans changed. Review both cards again before saving."
+            return
+        }
+        perform(store) { client in
+            try store.checkCopyReview(pair, using: client)
+            let reply = try await client.compareDuplicate(scan, with: earlier, sameCopy: approval != nil,
+                                                          approval: approval)
+            let message = (reply.toConfirm ?? 0) > 0 ? "Choose the original in Rescan Center to finish." :
+                approval == nil ? "Kept as a separate copy." :
+                "Linked to \(earlier.id). Check measurement history for proposed changes."
             return (message, reply.activityID)
         }
     }
 }
 
+/// Shared by the card, inbox, in-hand review and Rescan Center. Never select an original by file similarity.
 struct InboxComparison: View {
+    @EnvironmentObject private var store: AppStore
     let earlier, scan: Card
-    @State private var side = RepairSide.front
-    @State private var turns: [String: Int] = [:]
+    let confirm: (CopyReview.Approval) -> Void
 
     var body: some View {
-        Picker("Face", selection: $side) {
-            Text("Front").tag(RepairSide.front)
-            Text("Back").tag(RepairSide.back)
-        }.pickerStyle(.segmented).labelsHidden()
-        HStack(alignment: .top, spacing: 12) {
-            face(earlier, title: "Earlier card")
-            face(scan, title: "New scan")
+        if let notice = scan.repeatedFileNotice { NoticeBanner(text: notice, tone: .warn) }
+        if let review = store.copyReview(scan, earlier: earlier) {
+            CopyComparison(review: review, confirm: confirm).id(review)
+        } else {
+            Text("Earlier card · \(earlier.id)").font(.item.bold())
+            CatalogPair(card: earlier)
+            Text("New scan · \(scan.id)").font(.item.bold())
+            CatalogPair(card: scan)
+            Text("Reconnect and refresh before deciding.").font(.note).foregroundStyle(AppColors.muted)
+        }
+    }
+}
+
+private struct CopyComparison: View {
+    @EnvironmentObject private var store: AppStore
+    let review: CopyReview
+    let confirm: (CopyReview.Approval) -> Void
+    @State private var faces = CopyReview.Faces()
+    @State private var turns: [String: Int] = [:]
+    @State private var verified: CopyReview?
+    @State private var proposed: CopyReview?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Compare wear, edges and print marks. Identical artwork can belong to different copies.")
+                .font(.reading)
+            HStack(alignment: .top, spacing: 12) {
+                heading(review.earlier, title: "Earlier card")
+                heading(review.scan, title: "New scan")
+            }
+            ForEach(RepairSide.allCases, id: \.self) { side in
+                Text(side == .front ? "Fronts" : "Backs").font(.item.bold())
+                HStack(alignment: .top, spacing: 12) {
+                    face(review.earlier, side: side)
+                    face(review.scan, side: side)
+                }
+            }
+            if let issue = review.linkIssue {
+                NoticeBanner(text: issue, tone: .warn)
+            } else if !faces.canConfirm(review) {
+                Text("All four images must load before linking. Check the scans or keep separate copies.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            } else {
+                Toggle("I checked both sides and tracked this exact physical card through both scans.",
+                       isOn: Binding(get: { verified == review }, set: { verified = $0 ? review : nil }))
+                    .font(.reading)
+                Text("If unsure, keep separate copies.").font(.note).foregroundStyle(AppColors.muted)
+                Button("Link as rescan…") { proposed = review }.buttonStyle(.tonal(.accent))
+                    .disabled(verified != review)
+            }
+        }
+        .confirmationDialog("Same physical card?", isPresented: Binding(
+            get: { proposed != nil }, set: { if !$0 { proposed = nil } }
+        ), titleVisibility: .visible, presenting: proposed) { pair in
+            Button("Confirm rescan") {
+                guard store.copyReview(pair.scan, earlier: pair.earlier) == pair,
+                      let approval = faces.confirm(pair, physicallyVerified: verified == pair) else {
+                    store.showToast("These scans changed. Review both cards again before linking.")
+                    return
+                }
+                verified = nil
+                confirm(approval)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { pair in
+            Text("Confirm \(pair.scan.id) is another scan of \(pair.earlier.id). Both scans stay saved. Only \(pair.earlier.id) will count toward the collection.")
         }
     }
 
-    private func face(_ card: Card, title: String) -> some View {
-        let key = card.id + side.rawValue
-        return VStack(spacing: 6) {
+    private func heading(_ card: Card, title: String) -> some View {
+        VStack(spacing: 5) {
             Text(title).font(.item.bold())
-            CatalogFace(card: card, side: side, angle: turns[key] ?? 0, height: InboxCardView.evidenceHeight)
+            Text(card.rescanTitle).font(.note)
             Text(card.id).font(.note.bold()).textSelection(.enabled)
             if let location = card.location { Text(location.title).font(.note) }
             Text(card.scanSummary).font(.note).foregroundStyle(AppColors.muted)
+        }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
+    }
+
+    private func face(_ card: Card, side: RepairSide) -> some View {
+        let key = card.id + side.rawValue
+        return VStack(spacing: 6) {
+            CatalogFace(card: card, side: side, angle: turns[key] ?? 0,
+                        height: InboxCardView.evidenceHeight, requireCurrent: true) {
+                if !$0 { verified = nil; proposed = nil }
+                faces.show(review, cardID: card.id, side: side, available: $0)
+            }
             Button("Rotate view") { turns[key] = ((turns[key] ?? 0) + 90) % 360 }
                 .buttonStyle(.tonal).controlSize(.small)
-                .accessibilityLabel("Rotate view of \(card.id)")
-        }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
+                .accessibilityLabel("Rotate \(side.rawValue) of \(card.id)")
+        }.frame(maxWidth: .infinity)
     }
 }

@@ -110,3 +110,132 @@ public struct DuplicateSelection: Equatable, Sendable {
         self.libraryKey = libraryKey
     }
 }
+
+/// A comparison lives only while the collector reviews this exact pair on one connection.
+public struct CopyReview: Sendable, Hashable {
+    public let scan, earlier: Card
+    let clientID: UUID
+    let libraryKey: String
+    let scanVersion, earlierVersion: Int
+    let candidates: [String]
+    private let source: Source?
+
+    private struct Source: Equatable, Sendable {
+        let store: AppStore
+        static func == (lhs: Self, rhs: Self) -> Bool { lhs.store === rhs.store }
+    }
+
+    init(_ scan: Card, earlier: Card, client: APIClient, scanVersion: Int, earlierVersion: Int,
+         candidates: [String], store: AppStore? = nil) {
+        source = store.map(Source.init)
+        self.scan = scan
+        self.earlier = earlier
+        clientID = client.instanceID
+        libraryKey = client.libraryKey ?? ""
+        self.scanVersion = scanVersion
+        self.earlierVersion = earlierVersion
+        self.candidates = candidates
+    }
+
+    @MainActor func recheck(using client: APIClient) throws {
+        try source?.store.checkCopyReview(self, using: client)
+    }
+
+    // SwiftUI uses the complete comparison for identity. Any changed field drops the loaded faces and attestation.
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(clientID)
+        hasher.combine(scan.id)
+        hasher.combine(scan.editVersion)
+        hasher.combine(scanVersion)
+        hasher.combine(earlier.id)
+        hasher.combine(earlier.editVersion)
+        hasher.combine(earlierVersion)
+    }
+
+    public var linkIssue: String? {
+        if let block = scan.rescanBlocked, !block.isEmpty { return block }
+        if let block = earlier.rescanBlocked, !block.isEmpty { return block }
+        guard scan.id != earlier.id, !scan.id.isEmpty, !earlier.id.isEmpty, scan.duplicate.isEmpty,
+              !CardLogic.isRescan(earlier),
+              scan.pendingMatch ? candidates.contains(earlier.id) : scan.sameAs == earlier.id else {
+            return "Check the current original in Rescan Center before linking."
+        }
+        guard !libraryKey.isEmpty, let edit = scan.editVersion, !edit.isEmpty,
+              let prior = earlier.editVersion, !prior.isEmpty else {
+            return "Refresh both records on the current library before linking."
+        }
+        for card in [scan, earlier] {
+            let front = card.frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
+            let back = card.backFile.trimmingCharacters(in: .whitespacesAndNewlines)
+            if front.isEmpty || back.isEmpty || front == back || card.gradeReview?.action == "verify" {
+                return "Check both faces of \(card.id) in Scan repair before linking."
+            }
+        }
+        guard !scan.cardCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              scan.cardCode == earlier.cardCode else {
+            return "Check both identities before linking. You can still keep separate copies."
+        }
+        return nil
+    }
+
+    public struct Approval: Sendable {
+        public let review: CopyReview
+        fileprivate init(_ review: CopyReview) { self.review = review }
+    }
+
+    public struct Faces {
+        private var displayed: CopyReview?
+        private var ready = Set<String>()
+
+        public init() {}
+
+        public mutating func show(_ pair: CopyReview, cardID: String, side: RepairSide, available: Bool) {
+            guard cardID == pair.scan.id || cardID == pair.earlier.id else { return }
+            if displayed != pair {
+                displayed = pair
+                ready.removeAll()
+            }
+            let key = (cardID == pair.scan.id ? "scan-" : "earlier-") + side.rawValue
+            if available { ready.insert(key) }
+            else { ready.remove(key) }
+        }
+
+        public func canConfirm(_ pair: CopyReview) -> Bool {
+            displayed == pair && pair.linkIssue == nil && ready.count == 4
+        }
+
+        /// Called by the individual physical-copy confirmation, never by image matching or a bulk action.
+        public func confirm(_ pair: CopyReview, physicallyVerified: Bool) -> Approval? {
+            guard physicallyVerified && canConfirm(pair) else { return nil }
+            return Approval(pair)
+        }
+    }
+}
+
+extension Card {
+    public var repeatedFileNotice: String? {
+        guard duplicate.isEmpty, let id = sameFilesAs, !id.isEmpty, id != cardId else { return nil }
+        let notice = "Both original files also appear on \(id). Matching files cannot identify a physical copy. "
+        if !sameAs.isEmpty && id != sameAs {
+            return notice + "The design suggests \(sameAs), a different record. Check all three before deciding."
+        }
+        return notice + "Verify the physical card before linking."
+    }
+}
+
+extension AppStore {
+    public func copyReview(_ scan: Card, earlier: Card) -> CopyReview? {
+        guard let client, connectionStatus.isOnline, card(withId: scan.id) == scan,
+              card(withId: earlier.id) == earlier else { return nil }
+        let match = state.rescanCenter?.first { $0.id == scan.id && $0.kind == .match }
+        return CopyReview(scan, earlier: earlier, client: client, scanVersion: imageVersions[scan.id] ?? 0,
+                          earlierVersion: imageVersions[earlier.id] ?? 0, candidates: match?.candidates ?? [], store: self)
+    }
+
+    /// Check again inside the queued write, including face versions and the current match list.
+    public func checkCopyReview(_ review: CopyReview, using client: APIClient) throws {
+        guard isCurrent(client), copyReview(review.scan, earlier: review.earlier) == review else {
+            throw APIError.httpError(409, "These scans changed. Review both cards again before saving.")
+        }
+    }
+}

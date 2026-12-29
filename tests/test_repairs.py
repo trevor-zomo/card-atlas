@@ -9,6 +9,7 @@ import pytest
 from PIL import Image, ImageDraw, ImageFilter
 
 from card_grading import (
+    acquisition_positions,
     activity,
     app,
     capture,
@@ -544,6 +545,33 @@ def suggested(api, cid=A):
     request = dict(card_id=cid, version=detail["card"]["version"], side="back", plan=plan["key"],
                    library_key=api.state()["home"]["source"]["key"])
     return plan, request
+
+
+@pytest.mark.parametrize("path", ["photo", "exchange", "suggestion"])
+def test_face_repair_cannot_dissolve_a_conflicting_copy_group(library, monkeypatch, path):
+    api = library
+    columns, original = app.read_catalogue(api.library)
+    original[-1].update(same_as=B, duplicate=duplicates.RESCAN)
+    app.write_catalogue(api.library, columns, original)
+    if path == "photo":
+        request = options(api, B, other=None)
+    elif path == "exchange":
+        request = options(api)
+    else:
+        _, request = suggested(api)
+    proposal = checked(api, request)
+    before, images, drafts = rows(api), pics(api), identity_drafts.records(api.library)
+
+    def resolve(library, members):
+        return {r["card_id"]: (acquisition_positions.Position(frozenset({"same"}), 1 if r["card_id"] == B else 2)
+                               if r["card_id"] in {B, D} else acquisition_positions.Position()) for r in members}
+
+    monkeypatch.setattr(acquisition_positions, "resolve", resolve)
+    for op in (repairs.preview, repairs.apply):
+        with pytest.raises(app.ApiError, match="feeder positions") as error:
+            op(api, proposal)
+        assert error.value.status == 409
+        assert rows(api) == before and pics(api) == images and identity_drafts.records(api.library) == drafts
 
 
 def test_suggested_exchange_checks_every_copy_and_prices_new_drafts(library):

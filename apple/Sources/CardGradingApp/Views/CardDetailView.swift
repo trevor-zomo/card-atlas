@@ -748,50 +748,9 @@ struct CardDetailView: View {
     }
 
     private func duplicateNotice(_ card: Card) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "doc.on.doc.fill")
-                    .foregroundStyle(card.duplicate.isEmpty ? AppColors.warn : AppColors.muted)
-
-                if card.duplicate == "rescan" {
-                    Text("Rescan of \(card.sameAs) (hidden from library)")
-                        .font(.reading)
-                    Spacer()
-                    Button("Open") { openRelated(card.sameAs) }
-                        .buttonStyle(.tonal).controlSize(.small)
-                    Button("Undo") { saveField("duplicate", "") }
-                        .buttonStyle(.tonal).controlSize(.small)
-                        .disabled(!store.connectionStatus.isOnline)
-                } else if card.duplicate == "copy" {
-                    Text("Another copy of \(card.sameAs)")
-                        .font(.reading)
-                    Spacer()
-                    Button("Open") { openRelated(card.sameAs) }
-                        .buttonStyle(.tonal).controlSize(.small)
-                    Button("Undo") { saveField("duplicate", "") }
-                        .buttonStyle(.tonal).controlSize(.small)
-                        .disabled(!store.connectionStatus.isOnline)
-                } else {
-                    Text("Possible duplicate of \(card.sameAs)")
-                        .font(.reading)
-                    Spacer()
-                    Button("Open") { openRelated(card.sameAs) }
-                        .buttonStyle(.tonal).controlSize(.small)
-                    Button("Rescan") { saveField("duplicate", "rescan") }
-                        .buttonStyle(.tonal).controlSize(.small)
-                        .disabled(!store.connectionStatus.isOnline)
-                    Button("Copy") { saveField("duplicate", "copy") }
-                        .buttonStyle(.tonal).controlSize(.small)
-                        .disabled(!store.connectionStatus.isOnline)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            card.duplicate.isEmpty ? AppColors.warnSoft : AppColors.raisedBackground,
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
+        DuplicateNotice(card: card, open: { openRelated(card.sameAs) },
+                        review: { reviewPage = .pair(card.id) })
+            .id([store.collectionSource, card.id])
     }
 
     // MARK: - Metadata Footer
@@ -876,6 +835,68 @@ struct CardDetailView: View {
             currentId = last
         } else {
             dismiss()
+        }
+    }
+}
+
+private struct DuplicateNotice: View {
+    @EnvironmentObject private var store: AppStore
+    @StateObject private var save = CollectionSave()
+    let card: Card
+    let open, review: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            FlowLayout(spacing: 8) {
+                Label(title, systemImage: "doc.on.doc.fill").font(.reading)
+                    .foregroundStyle(card.duplicate.isEmpty ? AppColors.warn : AppColors.ink)
+                Button("Open earlier card", action: open).buttonStyle(.tonal).controlSize(.small)
+                if card.pendingMatch {
+                    Button("Check match", action: review).buttonStyle(.primary)
+                } else if save.receipt == nil, card.duplicate == "copy" || card.duplicate == "rescan" {
+                    Button("Undo decision", action: undo)
+                        .buttonStyle(.tonal).controlSize(.small)
+                        .disabled(!store.connectionStatus.isOnline || save.busy || card.editVersion?.isEmpty != false)
+                }
+            }
+            if CardLogic.isUndecidedDuplicate(card) {
+                if let earlier = store.card(withId: card.sameAs) {
+                    InboxComparison(earlier: earlier, scan: card) { approval in
+                        save.decideCopy(card, earlier: earlier, in: store, approval: approval)
+                    }.disabled(save.busy)
+                    Button("Separate copy") {
+                        save.decideCopy(card, earlier: earlier, in: store, approval: nil)
+                    }.buttonStyle(.tonal).disabled(save.busy || !store.connectionStatus.isOnline)
+                } else {
+                    Text("Reload the earlier card before deciding.").font(.reading)
+                }
+            }
+            CollectionFeedback(save: save)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+            card.duplicate.isEmpty ? AppColors.warnSoft : AppColors.raisedBackground,
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+    }
+
+    private var title: String {
+        switch card.duplicate {
+        case "rescan": "Rescan of \(card.sameAs) (hidden from library)"
+        case "copy": "Another copy of \(card.sameAs)"
+        default: "Possible duplicate of \(card.sameAs)"
+        }
+    }
+
+    private func undo() {
+        save.perform(store) { client in
+            guard store.isCurrent(client), store.card(withId: card.id) == card,
+                  let version = card.editVersion, !version.isEmpty else {
+                throw APIError.httpError(409, "Refresh this card before undoing its copy decision.")
+            }
+            _ = try await client.updateCard(card.id, changes: ["duplicate": ""], version: version)
+            return ("Copy decision undone.", nil)
         }
     }
 }

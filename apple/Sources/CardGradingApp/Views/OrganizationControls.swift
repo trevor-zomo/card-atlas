@@ -86,6 +86,7 @@ struct CatalogFace: View {
     let side: RepairSide
     var angle = 0
     var height: CGFloat = 240
+    var requireCurrent = false
     var availability: ((Bool) -> Void)?
     @State private var zoom = false
 
@@ -96,7 +97,8 @@ struct CatalogFace: View {
         Button { zoom = true } label: {
             GeometryReader { area in
                 let sideways = angle % 180 != 0
-                CachedCardImage(relativePath: path, width: 1080, version: version, onAvailability: availability)
+                CachedCardImage(relativePath: path, width: 1080, version: version,
+                                requireCurrent: requireCurrent, onAvailability: availability)
                     .id(path)
                     .frame(width: sideways ? area.size.height : area.size.width,
                            height: sideways ? area.size.width : area.size.height)

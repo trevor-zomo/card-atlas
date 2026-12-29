@@ -18,13 +18,14 @@ struct CachedCardImage: View {
     let version: Int
     var contentMode: ContentMode = .fit
     var darkStage: Bool = false
+    var requireCurrent = false
     var onAvailability: ((Bool) -> Void)?
 
     @State private var image: PlatformImage?
     @State private var isLoading: Bool = false
 
     private var taskKey: String {
-        "\(store.imageCacheKey(relativePath))|\(width ?? 0)|\(version)"
+        "\(store.imageCacheKey(relativePath))|\(width ?? 0)|\(version)|\(requireCurrent)"
     }
 
     var body: some View {
@@ -64,7 +65,7 @@ struct CachedCardImage: View {
             let data = await store.loadImageData(
                 relativePath: relativePath,
                 width: width,
-                forceRefresh: version > 0
+                forceRefresh: version > 0, requireCurrent: requireCurrent
             )
             if !Task.isCancelled {
                 if let data, let decoded = PlatformImage(data: data) {

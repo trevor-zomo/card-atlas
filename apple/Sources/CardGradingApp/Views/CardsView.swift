@@ -7,7 +7,7 @@ struct CardsView: View {
 
     @State private var visibleLimit: Int = 180
     @State private var storagePage: CollectionPage?
-    @State private var pendingBulkDecision: (selection: DuplicateSelection, decision: String)?
+    @State private var pendingBulkDecision: DuplicateSelection?
 
     private struct QuickChip: Identifiable {
         let filter: CardFilter
@@ -362,21 +362,18 @@ struct CardsView: View {
         let current = DuplicateSelection(cards: filtered, source: store.collectionSource,
                                          libraryKey: store.state.home?.source.key)
         return FlowLayout(spacing: 8) {
-            if let proposal = pendingBulkDecision, proposal.selection == current {
-                let desc = proposal.decision == "rescan" ? "rescans (hidden)" : "other copies"
+            if let proposal = pendingBulkDecision, proposal == current {
                 let box = store.selectedCardBatch.isEmpty ? "" : " in \(store.selectedCardBatch)"
-                Text("Mark \(Activity.cards(filtered.count))\(box) as \(desc)?").font(.note.weight(.medium))
+                Text("Keep \(Activity.cards(filtered.count))\(box) as separate copies?").font(.note.weight(.medium))
                 Button("Confirm") {
                     pendingBulkDecision = nil
-                    Task { await store.decideDuplicates(proposal.selection, duplicate: proposal.decision) }
+                    Task { await store.decideDuplicates(proposal, duplicate: "copy") }
                 }.buttonStyle(.primary).disabled(!store.connectionStatus.isOnline)
                 Button("Cancel") { pendingBulkDecision = nil }.buttonStyle(.tonal)
             } else if let current {
                 Label("\(filtered.count) possible \(filtered.count == 1 ? "duplicate" : "duplicates")",
                       systemImage: "doc.on.doc.fill").font(.note.weight(.medium))
-                Button("All rescans") { pendingBulkDecision = (current, "rescan") }
-                    .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
-                Button("All copies") { pendingBulkDecision = (current, "copy") }
+                Button("Keep all separate") { pendingBulkDecision = current }
                     .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
             } else {
                 Text("Refresh or update the server to confirm multiple cards.").font(.note)

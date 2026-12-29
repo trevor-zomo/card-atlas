@@ -950,7 +950,7 @@ extension AppStore {
     // MARK: - Duplicates & Settings
 
     public func decideDuplicates(_ selection: DuplicateSelection, duplicate: String) async {
-        guard let client, connectionStatus.isOnline, selectedFilter == .undecided,
+        guard duplicate == "copy", let client, connectionStatus.isOnline, selectedFilter == .undecided,
               selection == DuplicateSelection(cards: filteredCards, source: collectionSource,
                                               libraryKey: state.home?.source.key) else {
             showToast("Selection changed. Review the cards and confirm again.")
@@ -959,8 +959,7 @@ extension AppStore {
         do {
             let res = try await client.decideDuplicates(selection, duplicate: duplicate)
             guard selection.source == collectionSource else { return }
-            if let count = res.toConfirm, count > 0 { showToast("\(count) to confirm in Rescan Center") }
-            else { showToast("\(Activity.cards(res.changed)) updated") }
+            showToast("\(Activity.cards(res.changed)) kept separate", undo: res.activityID)
             await refresh()
         } catch {
             guard selection.source == collectionSource else { return }

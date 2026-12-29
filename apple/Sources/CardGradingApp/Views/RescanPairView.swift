@@ -18,6 +18,7 @@ struct RescanPairView: View {
     @State private var turnedFaces = Set<String>()
     @State private var manuallyTurned = Set<String>()
     @State private var printWarning: String?
+    @State private var checked: CopyReview?
 
     private var linked: Bool { scan.duplicate == "rescan" }
     private var side: String { back ? "back" : "front" }
@@ -38,7 +39,8 @@ struct RescanPairView: View {
     var body: some View {
         let choices = originals
         let original = choices.first(where: { $0.cardId == selection }) ?? choices.first
-        let eligible = printWarning == nil && original.map { item?.candidates.contains($0.cardId) == true } == true
+        let pair = original.flatMap { store.copyReview(scan, earlier: $0) }
+        let eligible = original.map { item?.candidates.contains($0.cardId) == true } == true
         VStack(alignment: .leading, spacing: 14) {
             if inSession {
                 Button("Back to session") { navigate(.session) }.buttonStyle(.tonal)
@@ -59,7 +61,7 @@ struct RescanPairView: View {
                     ForEach(choices) { card in
                         Text([card.copyLabel, card.cardId].filter { !$0.isEmpty }.joined(separator: " · ")).tag(card.cardId)
                     }
-                }.pickerStyle(.menu)
+                }.pickerStyle(.menu).disabled(saving)
             }
             Picker("Face", selection: $back) {
                 Text("Front").tag(false)
@@ -85,10 +87,17 @@ struct RescanPairView: View {
             if let printWarning { NoticeBanner(text: printWarning, tone: .warn) }
             if let errorMessage { NoticeBanner(text: errorMessage, tone: .alert) }
             if !linked && !compareCopies {
+                if let block = pair?.linkIssue ?? scan.rescanBlocked, !block.isEmpty {
+                    NoticeBanner(text: block, tone: .warn)
+                } else if eligible, let original, let pair, printWarning == nil, checked == pair {
+                    DisclosureGroup("Check all four images before linking") {
+                        InboxComparison(earlier: original, scan: scan) { approval in
+                            Task { await resolve(approval) }
+                        }.padding(.top, 10)
+                    }.disabled(saving).id(pair)
+                }
                 FlowLayout(spacing: 10) {
-                    if eligible, let original {
-                        Button("Confirm same copy") { Task { await resolve(original) } }.buttonStyle(.primary)
-                    } else {
+                    if !eligible || printWarning != nil {
                         Button("Edit new scan") { edit(scan) }.buttonStyle(.tonal)
                     }
                     Button("Keep separate") { Task { await resolve(nil) } }.buttonStyle(.tonal)
@@ -99,14 +108,20 @@ struct RescanPairView: View {
                     .font(.note).foregroundStyle(AppColors.muted)
             }
         }
-        .task(id: [scan.cardId, original?.cardId ?? "", scan.imageRevision ?? "", original?.imageRevision ?? ""]) {
+        .task(id: pair) {
+            checked = nil
             turnedFaces.removeAll()
             manuallyTurned.removeAll()
             printWarning = nil
             errorMessage = nil
             guard let original, let client = store.client, store.connectionStatus.isOnline else { return }
             let comparison = try? await client.compareScans(scan: scan.cardId, original: original.cardId)
-            guard let comparison, !Task.isCancelled else { return }
+            guard !Task.isCancelled, store.isCurrent(client) else { return }
+            guard let comparison else {
+                if scan.pendingMatch { printWarning = "Couldn’t compare these scans. Refresh to check them again." }
+                return
+            }
+            checked = pair
             printWarning = comparison.warning
             turnedFaces.formUnion(comparison.halfTurn.subtracting(manuallyTurned))
         }
@@ -179,20 +194,33 @@ struct RescanPairView: View {
         }.font(.note).foregroundStyle(AppColors.muted).monospacedDigit()
     }
 
-    private func resolve(_ card: Card?) async {
+    private func resolve(_ approval: CopyReview.Approval?) async {
         guard !saving, let client = store.client else { return }
         saving = true
         let fromSession = inSession
         defer { saving = false }
         do {
-            let result = try await client.resolveRescan(scan, original: card)
-            await store.refresh()
-            if fromSession {
-                navigate(.session)
-                if result.checkPair == true { store.showToast(result.separateMessage) }
+            guard store.connectionStatus.isOnline, store.card(withId: scan.id) == scan else {
+                throw APIError.httpError(409, "Refresh the current match before saving.")
             }
+            if let approval {
+                try store.checkCopyReview(approval.review, using: client)
+                let selected = originals.first { $0.id == selection } ?? originals.first
+                guard selected == approval.review.earlier, checked == approval.review, printWarning == nil else {
+                    throw APIError.httpError(409, "Check the selected original before linking.")
+                }
+            }
+            let result = try await client.resolveRescan(scan, original: approval?.review.earlier, approval: approval)
+            guard store.isCurrent(client) else { return }
+            await store.refresh()
+            guard store.isCurrent(client) else { return }
+            if fromSession { navigate(.session) }
             else if let run = result.runID { navigate(.run(run)) }
-            else { navigate(.matches); store.showToast(result.separateMessage) }
-        } catch { errorMessage = error.localizedDescription }
+            else { navigate(.matches) }
+            store.showToast(result.linked ? "Scans linked. Check measurement history for proposed changes." :
+                                result.separateMessage, undo: result.activityID)
+        } catch {
+            if store.isCurrent(client) { errorMessage = error.localizedDescription }
+        }
     }
 }

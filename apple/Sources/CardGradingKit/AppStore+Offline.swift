@@ -367,9 +367,17 @@ extension AppStore {
         scanSource.key(path, stamp: scanStamps[path] ?? "")
     }
 
-    public func loadImageData(relativePath: String, width: Int?, forceRefresh: Bool = false) async -> Data? {
+    public func loadImageData(relativePath: String, width: Int?, forceRefresh: Bool = false,
+                              requireCurrent: Bool = false) async -> Data? {
         guard !relativePath.isEmpty else { return nil }
         let key = imageCacheKey(relativePath)
+        if requireCurrent {
+            // Physical-copy decisions must never count a cached face after a failed or stale read.
+            guard connectionStatus.isOnline, let client,
+                  let data = try? await client.fetchImageData(relativePath: relativePath, width: width).data,
+                  !Task.isCancelled, isCurrent(client), key == imageCacheKey(relativePath) else { return nil }
+            return data
+        }
         let cached = await cache.cachedImage(relativePath: key, width: width)
         guard key == imageCacheKey(relativePath), !Task.isCancelled else { return nil }
         if !forceRefresh, let cached, !connectionStatus.isOnline {

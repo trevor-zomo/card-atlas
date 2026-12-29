@@ -180,11 +180,13 @@ class Inventory:
 
         cid = saved["card_id"]
         view.pop("position_review", None)
+        view.pop("position_conflict", None)
         if cid in self.blocked:
             view["rescan_blocked"] = self.blocked[cid]
             view["feeder_hold"] = self.blocked[cid]
         if cid in self.plans:
             view["edit_version"] = activity.version(saved)
+            view["position_conflict"] = True
             if cid in self.invalid:
                 view["rescan_blocked"] += " " + OWNER_REVIEW
             else:

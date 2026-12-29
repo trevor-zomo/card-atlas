@@ -3548,6 +3548,8 @@ struct LanesTests {
         store.selectedCardBatch = "one"
         let frozen = try #require(DuplicateSelection(cards: store.filteredCards, source: store.collectionSource,
                                                      libraryKey: store.state.home?.source.key))
+        await store.decideDuplicates(frozen, duplicate: "rescan")
+        #expect(LaneServer.requests(to: endpoint).isEmpty)
         store.selectedCardBatch = "two"
         await store.decideDuplicates(frozen, duplicate: "rescan")
         store.selectedCardBatch = "one"

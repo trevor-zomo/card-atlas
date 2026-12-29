@@ -11,9 +11,6 @@ struct InHandReview: View {
     @Binding var presented: CollectionPage?
     let next: () -> Void
     @State private var editor: InboxEditor?
-    @State private var linking: Comparison?
-
-    private struct Comparison { let candidate, original: Card }
 
     private var item: ReviewItem? { store.state.home?.inbox?.items.first { $0.id == id } }
     private var held: PullEntry? {
@@ -71,14 +68,6 @@ struct InHandReview: View {
                 IdentityReviewView(cardID: step.id, cleanup: handoff)
             }
         }
-        .confirmationDialog("Link these scans as one physical card?", isPresented: Binding(
-            get: { linking != nil }, set: { if !$0 { linking = nil } }
-        ), titleVisibility: .visible, presenting: linking) { pair in
-            Button("Confirm rescan") { decide(pair, same: true) }
-            Button("Cancel", role: .cancel) {}
-        } message: { pair in
-            Text("Keep both scans. Only \(pair.original.id) will count toward your collection value.")
-        }
     }
 
     private var advance: some View {
@@ -86,25 +75,15 @@ struct InHandReview: View {
     }
 
     @ViewBuilder private func compare(_ card: Card, original: Card) -> some View {
-        InboxComparison(earlier: original, scan: card).id([card.editVersion, original.editVersion])
-        let pair = Comparison(candidate: card, original: original)
+        InboxComparison(earlier: original, scan: card) { approval in
+            save.decideCopy(card, earlier: original, in: store, approval: approval)
+        }.disabled(save.busy)
         FlowLayout(spacing: 10) {
-            if !original.cardCode.isEmpty && original.cardCode == card.cardCode {
-                Button("Same card") { linking = pair }.buttonStyle(.tonal)
-            } else {
-                Button("Check earlier card") { presented = .card(original.id, [original.id]) }.buttonStyle(.tonal)
-            }
-            Button("Separate copy") { decide(pair, same: false) }.buttonStyle(.tonal)
-        }.disabled(!store.connectionStatus.isOnline)
-    }
-
-    private func decide(_ pair: Comparison, same: Bool) {
-        save.perform(store) { client in
-            let reply = try await client.compareDuplicate(pair.candidate, with: pair.original, sameCopy: same)
-            let message = (reply.toConfirm ?? 0) > 0 ? "Choose a matching original to finish." :
-                same ? "Linked to \(pair.original.id)." : "Kept as a separate copy."
-            return (message, reply.activityID)
-        }
+            Button("Check earlier card") { presented = .card(original.id, [original.id]) }.buttonStyle(.tonal)
+            Button("Separate copy") {
+                save.decideCopy(card, earlier: original, in: store, approval: nil)
+            }.buttonStyle(.tonal)
+        }.disabled(!store.connectionStatus.isOnline || save.busy)
     }
 
     private func controls(_ card: Card) -> some View {

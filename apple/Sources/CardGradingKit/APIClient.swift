@@ -218,7 +218,8 @@ public struct APIClient: Sendable {
         method: String = "GET",
         query: [URLQueryItem] = [],
         bodyDict: [String: Any]? = nil,
-        timeout: TimeInterval? = nil
+        timeout: TimeInterval? = nil,
+        rejectRedirects: Bool = false
     ) async throws -> T {
         let bodyData: Data?
         if let bodyDict {
@@ -228,7 +229,8 @@ public struct APIClient: Sendable {
         } else {
             bodyData = nil
         }
-        return try await execute(makeRequest(path: path, method: method, query: query, body: bodyData, timeout: timeout))
+        let request = try makeRequest(path: path, method: method, query: query, body: bodyData, timeout: timeout)
+        return try await execute(request, delegate: rejectRedirects ? FeederRedirectPolicy() : nil)
     }
 
     private func sendEncodable<Body: Encodable, T: Decodable>(
@@ -564,6 +566,12 @@ public struct APIClient: Sendable {
     // MARK: - Card Edits
 
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async throws -> Card {
+        if let decision = changes["duplicate"] {
+            guard decision.isEmpty, changes.count == 1, version?.isEmpty == false else {
+                throw APIError.httpError(409, "Review both cards before changing a copy decision.")
+            }
+            _ = try checkedLibrary()
+        }
         var fields = changes
         fields["_version"] = version
         return try await sendJSON(path: "/api/card/\(Self.encodedCardId(cardId))", method: "POST", bodyDict: fields)
@@ -692,7 +700,10 @@ public struct APIClient: Sendable {
     }
 
     public func decideDuplicates(_ selection: DuplicateSelection, duplicate: String) async throws -> ChangedResponse {
-        try await sendJSON(
+        guard duplicate == "copy", try checkedLibrary() == selection.libraryKey else {
+            throw APIError.httpError(409, "Review each physical copy individually before linking scans.")
+        }
+        return try await sendJSON(
             path: "/api/duplicates/confirm",
             method: "POST",
             bodyDict: ["card_ids": selection.versions.keys.sorted(), "duplicate": duplicate,
@@ -748,18 +759,20 @@ public struct APIClient: Sendable {
                            bodyDict: ["card_id": card.cardId, "stamp": card.scannedAt, "pulled": pulled])
     }
 
-    public func resolveRescan(_ scan: Card, original: Card?) async throws -> MatchResult {
-        var payload: [String: Any] = ["card_id": scan.cardId, "stamp": scan.scannedAt, "code": scan.cardCode,
-                       "decision": original == nil ? "separate" : "link"]
-        if let libraryKey, scan.editVersion != nil {
-            payload["library_key"] = libraryKey
-            payload["_versions"] = try versions([scan] + (original.map { [$0] } ?? []))
+    public func resolveRescan(_ scan: Card, original: Card?, approval: CopyReview.Approval? = nil) async throws -> MatchResult {
+        guard scan.pendingMatch, scan.duplicate.isEmpty else {
+            throw APIError.httpError(409, "Refresh the pending scans before deciding.")
         }
+        try await checkLink(approval, scan: scan, earlier: original)
+        var payload: [String: Any] = ["card_id": scan.cardId, "stamp": scan.scannedAt, "code": scan.cardCode,
+            "decision": original == nil ? "separate" : "link", "library_key": try checkedLibrary(),
+            "_versions": try versions([scan] + (original.map { [$0] } ?? []))]
         if let original {
             payload["target_id"] = original.cardId
             payload["target_stamp"] = original.scannedAt
         }
-        return try await sendJSON(path: "/api/rescans/match", method: "POST", bodyDict: payload, timeout: 60)
+        return try await sendJSON(path: "/api/rescans/match", method: "POST", bodyDict: payload, timeout: 60,
+                                  rejectRedirects: approval != nil)
     }
 
     @discardableResult
@@ -872,14 +885,31 @@ public struct APIClient: Sendable {
                        "card_id": item.id, "version": item.version])
     }
 
-    public func compareDuplicate(_ card: Card, with earlier: Card, sameCopy: Bool) async throws -> ChangedResponse {
-        guard card.sameAs == earlier.id, card.id != earlier.id else {
+    private func checkLink(_ approval: CopyReview.Approval?, scan: Card, earlier: Card?) async throws {
+        if earlier == nil && approval == nil { return }
+        guard let pair = approval?.review, pair.clientID == instanceID, pair.scan == scan,
+              pair.earlier == earlier, pair.linkIssue == nil else {
+            throw APIError.httpError(409, "Compare both sides of both cards and confirm the exact physical copy.")
+        }
+        // Earlier servers could join two different feeder positions, even after an explicit comparison.
+        guard let info = try? await captureServer().info, info.ok, info.app == "card-grading",
+              info.rescanPositionsV1, info.libraryKey == pair.libraryKey else {
+            throw APIError.httpError(412, "Update the library server and reconnect before linking scans. You can still keep separate copies.")
+        }
+        try Task.checkCancellation()
+        try await pair.recheck(using: self)
+    }
+
+    public func compareDuplicate(_ card: Card, with earlier: Card, sameCopy: Bool,
+                                 approval: CopyReview.Approval? = nil) async throws -> ChangedResponse {
+        try await checkLink(approval, scan: card, earlier: sameCopy ? earlier : nil)
+        guard CardLogic.isUndecidedDuplicate(card), card.sameAs == earlier.id, card.id != earlier.id else {
             throw APIError.httpError(409, "Check the current comparison before saving.")
         }
         return try await sendJSON(path: "/api/duplicates/confirm", method: "POST",
             bodyDict: ["library_key": try checkedLibrary(), "card_ids": [card.id],
                        "_versions": try versions([card]), "comparison": try versions([earlier]),
-                       "duplicate": sameCopy ? "rescan" : "copy"], timeout: 90)
+                       "duplicate": sameCopy ? "rescan" : "copy"], timeout: 90, rejectRedirects: sameCopy)
     }
 
     public func moveCards(_ cards: [Card], to destination: StorageDestination?) async throws -> ChangedResponse {

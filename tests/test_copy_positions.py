@@ -182,6 +182,7 @@ def test_historical_group_restores_owners_and_withholds_measurements_before_one_
             "members": ["A", "B"], "counted": ["A", "B"], "unassigned": []}
         for v, saved in zip((a, b), before, strict=True):
             assert v["edit_version"] == activity.version(saved)
+            assert v["position_conflict"] is True
             assert v[scan_backing.COLUMN] == scan_backing.POSITIONS
             assert v["grade_review"]["action"] == "verify" and v["feeder_hold"]
             assert not any(v.get(k) for k in ("corners_seen", "back_corners_seen", "scan_grade", "condition_grade"))
@@ -209,7 +210,7 @@ def test_historical_group_restores_owners_and_withholds_measurements_before_one_
     with closing(app.CardApp(tmp_path, "", "")) as service:
         aa, bb = service.state()["cards"]
         assert [v["specimen_id"] for v in (aa, bb)] == [v["specimen_id"] for v in (a, b)]
-        assert all("position_review" not in v for v in (aa, bb))
+        assert all("position_review" not in v and "position_conflict" not in v for v in (aa, bb))
         after = app.read_catalogue(tmp_path)[1]
         assert [v["storage_box"] for v in after] == ["", "West"]
         assert [v["value"] for v in after] == ["12", "4"]
@@ -263,6 +264,7 @@ def test_inconsistent_owner_data_is_never_applied(tmp_path, monkeypatch, transfe
     rows = pair(tmp_path, duplicate="rescan", rescan_moved=transfer)
     with closing(app.CardApp(tmp_path, "", "")) as service:
         for v in service.state()["cards"]:
+            assert v["position_conflict"] is True
             assert "position_review" not in v and copy_positions.OWNER_REVIEW in v["rescan_blocked"]
         plan = copy_positions.Inventory(tmp_path, rows).plans["A"]
         body = dict(card_ids=["A", "B"], position_review=plan, library_key=dashboard.source(tmp_path)["key"],

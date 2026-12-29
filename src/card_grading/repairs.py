@@ -18,6 +18,7 @@ from card_grading import (
     activity,
     capture,
     capture_quality,
+    copy_positions,
     dashboard,
     duplicates,
     evidence_checks,
@@ -241,6 +242,15 @@ class Proposal:
 
 
 def _selection(app, options, rows, records):
+    """A face replacement can dissolve a rescan link. Recheck every source and destination."""
+    selected, sources, choices = _choices(app, options, rows, records)
+    involved = {row["card_id"] for row in selected}
+    involved.update(source["card_id"] for source in sources.values() if source)
+    copy_positions.check_change(app.library, rows, involved)
+    return selected, sources, choices
+
+
+def _choices(app, options, rows, records):
     cid = _safe_card_id(options.get("card_id"))
     selected = [_original(rows, cid)]
     if "plan" in options:
