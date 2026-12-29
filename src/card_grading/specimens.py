@@ -41,7 +41,7 @@ def _key(row):
     return row["card_id"], row.get("scanned_at") or ""
 
 
-def registry(library, rows):
+def registry(library, rows, *, allocate=True):
     """Each scan retains its own UUID pair. Resolve only confirmed rescan edges at read time.
 
     Undoing a match recovers both previous identities. Never join on card_code, same_as alone,
@@ -56,7 +56,11 @@ def registry(library, rows):
 
     keys = index(catalogue.review_data(library, query))
     missing = {_key(row) for row in rows} - keys.keys()
-    if missing:
+    if missing and not allocate:
+        # An eligibility check must never mint IDs. Distinct in-memory keys
+        # keep unrecorded roots separate, and cannot equal a stored UUID.
+        keys.update((key, (None, key)) for key in missing)
+    elif missing:
         def add(db):
             db.executemany("INSERT OR IGNORE INTO capture_identities VALUES(?,?,?,?)",
                            [(cid, stamp, str(uuid.uuid4()), str(uuid.uuid4())) for cid, stamp in missing])
@@ -303,7 +307,7 @@ def projections(library, rows, *, links=None, selected=None):
     if not entries:
         return {}
     if links is None:
-        links = registry(library, rows)
+        links = registry(library, rows, allocate=False)
     owners = {link["own_specimen_id"]: cid for cid, link in links.items()}
     wanted = {link["specimen_id"] for cid, link in links.items() if selected is None or cid in selected}
     latest, ambiguous = {}, set()

@@ -335,6 +335,12 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                             and (issue := _editable_margin(library, row))):
                         blocked[root] = issue
                         break
+        # A return on the wrong copy must not silently start a new grading job.
+        # The submission check only asks for non-grading evidence, so a disputed
+        # result never blocks a scan repair, an identification or its own Undo.
+        for cid, record in specimens.projections(library, rows, selected=set(groups)).items():
+            if record.conflict:
+                blocked.setdefault(groups[cid], scan_backing.RETURN_REVIEW)
     result = {cid: blocked[root] for cid, root in groups.items() if root in blocked}
     # Plastic excludes measurement. It cannot make an unresolved pair
     # reliable for identification, pricing, or later removal of the label.

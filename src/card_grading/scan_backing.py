@@ -43,6 +43,7 @@ OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS,
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
 UNCLEAR_MARGIN = "backing_clearance_review"
+RETURN_REVIEW = "submission_evidence_review"
 # Only a new conflict in a rechecked historical image withdraws that face's
 # saved ratios from the current view. The original measurements remain available.
 FRAME_RECHECKS = {
@@ -51,7 +52,8 @@ FRAME_RECHECKS = {
     "both_frames_recheck": {"front", "back"},
 }
 MEASUREMENT_RECHECKS = (RECHECK, *FRAME_RECHECKS)
-PROJECTION_HOLDS = (*MEASUREMENT_RECHECKS, REPEATED_MARGIN, UNCLEAR_MARGIN)
+PROJECTION_HOLDS = (*MEASUREMENT_RECHECKS, REPEATED_MARGIN, UNCLEAR_MARGIN, RETURN_REVIEW)
+RETURN_ADVICE = "Check the physical copy and the original PSA submission in Card history before grading."
 CLEARANCE_ADVICE = ("The image shows too little clear backing at an edge. Inspect the original or use a separate "
                     "image showing all four edges.")
 REPEATED_ADVICE = "The saved image shows a repeating pattern at the border. Check the original scan before grading."
@@ -62,6 +64,8 @@ _READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", 
 
 def review_advice(row: dict) -> str:
     """Keep physical observations visible while a disputed result has no numeric projection."""
+    if row.get(RETURN_REVIEW):
+        return RETURN_ADVICE
     if row.get(RECHECK):
         return RECHECK_ADVICE
     if row.get(UNCLEAR_MARGIN):

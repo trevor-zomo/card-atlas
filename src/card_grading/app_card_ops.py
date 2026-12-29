@@ -1001,6 +1001,8 @@ class CardOpsMixin:
             if previous and grader._evidence(row) != previous[1]:
                 raise ApiError("The measurements changed during grading. Check both images again.", HTTPStatus.CONFLICT)
             if problem := evidence_checks.problem(self.library, rows, card_id, grading=True):
+                if problem == scan_backing.RETURN_REVIEW:
+                    raise ApiError(scan_backing.RETURN_ADVICE, HTTPStatus.CONFLICT)
                 if problem == scan_backing.UNCLEAR_MARGIN:
                     raise ApiError(scan_backing.CLEARANCE_ADVICE, HTTPStatus.CONFLICT)
                 if problem == scan_backing.REPEATED_MARGIN:

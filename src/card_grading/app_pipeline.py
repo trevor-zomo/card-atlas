@@ -33,6 +33,7 @@ from card_grading import (
     recovery_reservations,
     recovery_transfer,
     rescan_center,
+    scan_backing,
     scanner_evidence,
     scanner_guard,
     sets,
@@ -1235,9 +1236,15 @@ class PipelineMixin:
             todo = [r for r in candidates if r["card_id"] not in holds and r["card_id"] not in photos
                     and grader.batch_eligible(r) and (self.library / r["front_file"]).is_file()
                     and (self.library / r["back_file"]).is_file()]
-            if disputed:
-                job.say(f"Check the saved files and paired faces for {', '.join(disputed[:5])}.")
+            returns = [cid for cid in disputed if holds[cid] == scan_backing.RETURN_REVIEW]
+            if returns:
+                job.say(f"Check PSA history for {', '.join(returns[:5])}.")
+            other_holds = [cid for cid in disputed if holds[cid] != scan_backing.RETURN_REVIEW]
+            if other_holds:
+                job.say(f"Check the saved files and paired faces for {', '.join(other_holds[:5])}.")
             if not todo:
+                if returns and not other_holds:
+                    return scan_backing.RETURN_ADVICE
                 if holds:
                     return "Check the saved images, original transfer and duplex pairs before grading."
                 if any(protection.held(row) for row in scoped):
