@@ -1113,6 +1113,38 @@ def keep_lower_prices(entry: dict, previous: dict) -> None:
             entry["source"] = f"{entry['source']}; PSA {'/'.join(kept)}: {source}".strip("; ")
 
 
+def _withhold_product(row: dict, warning: str) -> bool:
+    """Retire an automatic quote while retaining the saved identity for the collector to resolve."""
+    from card_grading import prices
+
+    if row.get("price_product") == BY_HAND:
+        return False
+    held = prices.guide_prices(row | {"card_code": "", "identify_note": warning}, [])
+    if all(row.get(k, "") == v for k, v in held.items()):
+        return False
+    row.update(held)
+    return True
+
+
+def _check_imported_products(library: Path, affected: set[tuple[str, str]]) -> None:
+    """An import may end with database statistics, or its requested follow-up lookup may never run."""
+    from card_grading import activity, sets
+
+    if not catalogue_exists(library):
+        return
+    columns, rows = read_catalogue(library / CATALOGUE_FILE)
+    changed = False
+    with SqliteChecklist(library) as checklist:
+        for row in rows:
+            if not row.get("card_code") or not row.get("price_product") or row["price_product"] == BY_HAND:
+                continue
+            year, _, number = card_key(row)
+            if (year, number) in affected and (warning := sets.product_warning(row, checklist)):
+                changed |= _withhold_product(row, warning)
+    if changed:
+        activity.commit(library, "Updated prices", (columns + PRICE_COLUMNS, rows), kind="prices")
+
+
 def import_pricecharting_csv(
     library: Path,
     source: str | Path,
@@ -1248,6 +1280,7 @@ def import_pricecharting_csv(
     psa8_inserted = 0
 
     with catalogue_lock(library):
+        affected = set()
         with contextlib.closing(_connect(library)) as conn:
             with _price_transaction(conn):
                 for set_key, numbers in sets_names.items():
@@ -1291,6 +1324,7 @@ def import_pricecharting_csv(
                     # The export replaces its earlier numbers, but another player or printing from
                     # the local CSV must remain available even if its file has not changed.
                     replaced = {line[2] for line in checklist_batch}
+                    affected.update((set_year, number) for number in replaced)
                     remove = []
                     for old in previous_lines:
                         number = old["number_key"]
@@ -1315,6 +1349,7 @@ def import_pricecharting_csv(
                     guide_inserted += len(guide_batch)
 
                 _set_meta(conn, "last_import", f"{label} ({as_of})")
+        _check_imported_products(library, affected)
 
     say(
         f"Imported {len(sets_names)} set(s): {checklist_inserted} checklist cards, "
@@ -1507,27 +1542,37 @@ def sync_from_api(
     if not catalogue_exists(library):
         raise PriceDbError(f"{library} has no catalogue: scan or import cards first")
 
+    from card_grading import sets
+
     ensure_synced(library, sync_guide=True, sync_checklist=True)
     _, rows = read_catalogue(catalogue_path)
 
     by_key: dict[tuple[str, str, str], list[dict]] = {}
-    for row in rows:
-        if batch and row.get("batch") != batch:
-            continue
-        if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
-            continue
-        key = card_key(row)
-        if not all(key) or not row.get("card_code"):
-            continue
-        if not redo and only_missing:
-            # Look up cards missing prices altogether OR missing PSA 8
-            has_any = any(row.get(col) for col in PRICE_FIELDS)
-            if has_any and row.get("price_psa8"):
+    disputed: set[tuple[str, str, str]] = set()
+    with SqliteChecklist(library) as checklist:
+        for row in rows:
+            if batch and row.get("batch") != batch:
                 continue
-        by_key.setdefault(key, []).append(row)
+            if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
+                continue
+            key = card_key(row)
+            if not all(key) or not row.get("card_code"):
+                continue
+            # A newly added series can invalidate even a complete automatic quote.
+            if warning := sets.product_warning(row, checklist):
+                if key not in disputed:
+                    say(f"{row['card_code']} — {warning}")
+                disputed.add(key)
+                continue
+            if not redo and only_missing:
+                # Look up cards missing prices altogether OR missing PSA 8
+                has_any = any(row.get(col) for col in PRICE_FIELDS)
+                if has_any and row.get("price_psa8"):
+                    continue
+            by_key.setdefault(key, []).append(row)
 
     todo = list(by_key.items())
-    if not todo:
+    if not todo and not disputed:
         return 0, 0
 
     as_of = datetime.date.today().isoformat()
@@ -1537,21 +1582,42 @@ def sync_from_api(
     found = 0
     failure: Exception | None = None
 
+    def cache_match(key: tuple[str, str, str], row: dict, product: dict, amounts: dict) -> bool:
+        # The guide can change while waiting for the adapter. Never hold a catalogue lock during a request.
+        with catalogue_lock(library), SqliteChecklist(library) as checklist:
+            if sets.product_warning(row, checklist):
+                disputed.add(key)
+                return False
+            _upsert_api_entry(library, row, product, amounts, as_of)
+            return True
+
     def flush() -> None:
         nonlocal saved
-        if not updates:
+        if not updates and not disputed:
             return
         from card_grading import activity, prices
 
-        with catalogue_lock(library):
+        with catalogue_lock(library), SqliteChecklist(library) as checklist:
             columns, current = read_catalogue(catalogue_path)
+            # A newly cached explicit series can also disqualify a bare maker at the same number.
+            affected = {(year, number) for year, _, number in updates}
             changed = False
             for row in current:
-                if miscut.held(row) or (row.get("price_product") == BY_HAND and not redo):
+                if (batch and row.get("batch") != batch) or miscut.held(row):
                     continue
-                product, patch = updates.get(card_key(row), ({}, {}))
+                key = card_key(row)
+                rival = row.get("price_product") and (key[0], key[2]) in affected
+                if not row.get("card_code") or (not rival and key not in updates and key not in disputed):
+                    continue
+                # An explicit set choice on one copy cannot resolve another copy with the same printed number.
+                if warning := sets.product_warning(row, checklist):
+                    changed |= _withhold_product(row, warning)
+                    continue
+                if row.get("price_product") == BY_HAND and not redo:
+                    continue
+                product, patch = updates.get(key, ({}, {}))
                 # a misread number puts another player's card under the same key
-                if patch and row.get("card_code") and is_api_match(row, product):
+                if patch and is_api_match(row, product):
                     prices.forget_prices(row)
                     row.update(patch)
                     row["price_dearest"] = ""
@@ -1561,6 +1627,7 @@ def sync_from_api(
                 saved = activity.commit(library, "Updated prices", (columns + PRICE_COLUMNS, current), kind="prices",
                                         after_record=activity.continues(saved)) or saved
         updates.clear()
+        disputed.clear()
 
     try:
         for index, (key, group) in enumerate(todo):
@@ -1578,9 +1645,8 @@ def sync_from_api(
             match = next((row for row in group if product is not None and is_api_match(row, product)), None)
             if match is not None:
                 amounts = extract_api_prices(product)
-                if any(amounts.values()):
+                if any(amounts.values()) and cache_match(key, match, product, amounts):
                     found += 1
-                    _upsert_api_entry(library, match, product, amounts, as_of)
                     label = f"PriceCharting API: {product.get('console-name', '')} — {product.get('product-name', '')}"
                     # Do not import the first matching copy's saved prices into the rest of the group.
                     patch = amounts.copy()
@@ -1597,7 +1663,8 @@ def sync_from_api(
                         )
                     )
                 else:
-                    say(f"{looked_up} of {len(todo)}: {sample.get('card_code')} — found, no prices")
+                    note = "check the series before pricing" if any(amounts.values()) else "found, no prices"
+                    say(f"{looked_up} of {len(todo)}: {sample.get('card_code')} — {note}")
             else:
                 say(f"{looked_up} of {len(todo)}: {sample.get('card_code')} — no match")
 
