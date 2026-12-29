@@ -56,6 +56,18 @@ def pixels(path: Path | None) -> str:
     return ""
 
 
+def _source_pixels(path: Path, digest: str, seen: dict[str, str]) -> str:
+    """Share a successful decode only between independently verified files in this lookup."""
+    stamp = scanner_evidence.file_stamp(path)
+    if not stamp or not scanner_evidence.matches(path, digest):
+        return ""
+    key = seen.get(digest) or pixels(path)
+    if not key or scanner_evidence.file_stamp(path) != stamp:
+        return ""
+    seen[digest] = key
+    return key
+
+
 def _ambiguous(pairs):
     partners = defaultdict(set)
     for a, b in pairs.values():
@@ -180,13 +192,23 @@ def _source(library: Path, row: dict, side: str) -> Path | None:
     return None
 
 
-def _crop(root: Path, row: dict, side: str) -> str:
+def _crop(root: Path, row: dict, side: str, source_sizes: set[str] | None = None) -> str:
     try:
         path = root / (row.get(side + "_file") or "")
-        if (path.is_relative_to(root / "images") and path.resolve() == path
-                and (not (receipt := row.get(side + "_crop_sha256")) or scanner_evidence.matches(path, receipt))):
-            return pixels(path)
-    except (OSError, RuntimeError, ValueError, TypeError):
+        if not path.is_relative_to(root / "images") or path.resolve() != path:
+            return ""
+        receipt = row.get(side + "_crop_sha256")
+        if receipt and not scanner_evidence.matches(path, receipt):
+            return ""
+        if source_sizes and receipt:
+            # raster() orders the dimensions before hashing. A quarter turn
+            # or a different EXIF orientation cannot change that ordered pair.
+            with Image.open(path) as image:
+                short, long = sorted(image.size)
+                if image.format == "JPEG" and f"{short}x{long}" not in source_sizes:
+                    return ""
+        return pixels(path)
+    except (OSError, RuntimeError, ValueError, TypeError, OverflowError, SyntaxError, Image.DecompressionBombError):
         pass
     return ""
 
@@ -198,7 +220,8 @@ class _Index:
     Compare full samples with full samples, and detect submitting a working file as a new source.
     """
 
-    def __init__(self, library: Path, rows: list[dict], decoded: dict[str, str] | None = None):
+    def __init__(self, library: Path, rows: list[dict], decoded: dict[str, str] | None = None, *,
+                 review_only: bool = False):
         from card_grading.page_history import Earlier
 
         root = library.resolve()
@@ -207,6 +230,7 @@ class _Index:
         self.verified = set()
         self.archived_pairs = set()
         older = unarchived(rows)
+        seen = {}
         for row in rows:
             cid = row["card_id"]
             intact = 0
@@ -215,7 +239,7 @@ class _Index:
                 if not digest or not row.get(side + "_file"):
                     continue
                 path = _source(library, row, side)
-                key = pixels(path) if path else _recorded(row, side)
+                key = _source_pixels(path, digest, seen) if path else _recorded(row, side)
                 if key:
                     if path:
                         intact += 1
@@ -225,16 +249,24 @@ class _Index:
                         aliases.setdefault(old, key)
             if intact == len(SIDES):
                 self.archived_pairs.add(cid)
-            if cid in self.verified:
-                self.crops[cid] = tuple(_crop(root, row, side) for side in SIDES)
         self.aliases = aliases
         self.sources = {r["card_id"]: self.resolve(tuple(r.get(s + "_input_sha256") or "" for s in SIDES))
                         for r in rows}
         for row in older:
             if any(row[s + "_input_sha256"] in aliases for s in SIDES):
-                cid = row["card_id"]
-                self.verified.add(cid)
-                self.crops[cid] = tuple(_crop(root, row, s) for s in SIDES)
+                self.verified.add(row["card_id"])
+
+        # With every original verified and every crop bound, review compares
+        # crops only against these sources. Imports, repairs and older editable
+        # faces also need other comparisons, so retain their full crop keys.
+        sizes = None
+        if (review_only and len(self.archived_pairs) == len(rows)
+                and all(row.get(side + "_crop_sha256") for row in rows for side in SIDES)):
+            sizes = {key.partition(":")[0] for pair in self.sources.values() for key in pair}
+        for row in rows:
+            cid = row["card_id"]
+            if cid in self.verified:
+                self.crops[cid] = tuple(_crop(root, row, side, sizes) for side in SIDES)
         self.earlier = Earlier(library, rows, self)
 
     def resolve(self, pair):
@@ -345,7 +377,7 @@ def review(library: Path, rows: list[dict]) -> tuple[set[str], dict[str, str]]:
 
     if not rows:
         return set(), {}
-    index = _Index(library, rows)
+    index = _Index(library, rows, review_only=True)
     return disputed(library, rows, index=index), protection.shared(library, rows, index=index)
 
 
