@@ -233,5 +233,121 @@ extension Card {
         copyCount > 1 && copyNumber > 0 ? "Copy \(copyNumber) of \(copyCount)" : ""
     }
 
-    public var pendingMatch: Bool { secondLook == "yes" || secondLook == "review" }
+    public var pendingMatch: Bool { !hasPositionConflict && (secondLook == "yes" || secondLook == "review") }
+}
+
+/// A past link spans distinct positions in one feeder pass. Preserve the server's feeder order.
+public struct PositionReview: Codable, Sendable, Hashable {
+    public let members, counted, unassigned: [String]
+
+    static let invalid = Self(members: [], counted: [], unassigned: [])
+
+    public var complete: Bool {
+        let split = counted + unassigned
+        return counted.count >= 2 && members.count == split.count && members == members.sorted()
+            && Set(members).count == members.count && Set(members) == Set(split)
+            && members.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+}
+
+extension Card {
+    /// A damaged owner record can leave the group locked without a safe separation plan.
+    public var hasPositionConflict: Bool { positionConflict == true || positionReview != nil }
+
+    public var positionIssue: String? {
+        guard hasPositionConflict else { return nil }
+        let reason = rescanBlocked?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return reason.isEmpty ? "Check these feeder positions in Rescan Center. Grading is paused." : reason
+    }
+
+    var positionUnassigned: Bool {
+        guard let plan = positionReview else { return false }
+        return !plan.complete || !plan.counted.contains(id)
+    }
+}
+
+/// Only the current library can freeze a complete group for a single confirmation.
+public struct PositionDecision: Equatable, Sendable {
+    public let plan: PositionReview
+    let cards: [Card]
+    let clientID: UUID
+    let imageVersions: [Int]
+
+    fileprivate init(_ plan: PositionReview, cards: [Card], client: APIClient, imageVersions: [Int]) {
+        self.plan = plan
+        self.cards = cards
+        clientID = client.instanceID
+        self.imageVersions = imageVersions
+    }
+}
+
+public struct PositionResult: Decodable, Sendable {
+    public let counted, unassigned: [String]
+    public let activityID: String
+
+    enum CodingKeys: String, CodingKey {
+        case counted, unassigned
+        case activityID = "activity_id"
+    }
+}
+
+extension AppStore {
+    /// One entry per conflict in catalogue order. Invalid projections remain visible but cannot authorize changes.
+    public var positionGroups: [Card] {
+        var seen = Set<PositionReview>()
+        return state.cards.filter { card in
+            guard let plan = card.positionReview else { return card.hasPositionConflict }
+            return !plan.complete || seen.insert(plan).inserted
+        }
+    }
+
+    public func positionDecision(for card: Card) -> PositionDecision? {
+        guard connectionStatus.isOnline, let client, client.libraryKey?.isEmpty == false,
+              let plan = card.positionReview, plan.complete, plan.members.contains(card.id),
+              self.card(withId: card.id) == card else { return nil }
+        let members = Set(plan.members)
+        var current = [String: Card]()
+        for row in state.cards {
+            if members.contains(row.id) {
+                guard current[row.id] == nil, row.positionReview == plan, row.positionConflict != false,
+                      row.rescanBlocked?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                      let version = row.editVersion, !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                else { return nil }
+                current[row.id] = row
+            } else if let other = row.positionReview, !members.isDisjoint(with: other.members) {
+                return nil
+            }
+        }
+        guard current.count == members.count else { return nil }
+        return PositionDecision(plan, cards: plan.members.compactMap { current[$0] }, client: client,
+                                imageVersions: plan.members.map { imageVersions[$0] ?? 0 })
+    }
+
+    func checkPositions(_ decision: PositionDecision, using client: APIClient) throws {
+        guard isCurrent(client), decision.clientID == client.instanceID, let first = decision.cards.first,
+              positionDecision(for: first) == decision else {
+            throw APIError.httpError(409, "These feeder positions changed. Refresh and review the whole group again.")
+        }
+    }
+
+    /// No automatic retry or undo. Check the library after a lost acknowledgement.
+    public func reopenPositions(_ decision: PositionDecision, confirmed: Bool) async throws -> PositionResult {
+        guard confirmed, !reopeningPositions, let client else {
+            throw APIError.httpError(409, "Confirm one group of feeder positions at a time.")
+        }
+        try checkPositions(decision, using: client)
+        reopeningPositions = true
+        defer { reopeningPositions = false }
+        let result: PositionResult
+        do {
+            result = try await client.reopenPositions(decision, in: self)
+        } catch {
+            if isCurrent(client) { await refresh() }
+            throw error
+        }
+        guard isCurrent(client) else { throw CancellationError() }
+        await refresh()
+        guard isCurrent(client) else { throw CancellationError() }
+        return result
+    }
 }

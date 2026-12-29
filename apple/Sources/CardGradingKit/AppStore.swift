@@ -145,6 +145,7 @@ public final class AppStore: ObservableObject {
     var scannerReceipts = false
     var feederGeneration = UUID()
     @Published public internal(set) var isSubmittingFeeder = false
+    @Published public internal(set) var reopeningPositions = false
     // Keep an interrupted pass tied to its original library across reconnects and relaunches.
     // No request body, credential or reusable consent is stored.
     @Published var pendingFeederChecks: Set<String> {

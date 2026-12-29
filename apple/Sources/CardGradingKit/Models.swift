@@ -470,6 +470,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     /// Display-only file reuse clue. The suggested physical match stays independent.
     public var sameFilesAs: String?
     public var rescanBlocked: String?
+    public var positionConflict: Bool?
+    public var positionReview: PositionReview?
     public var duplicate: String
     public var secondLook: String
     public var copyNumber = 0
@@ -541,7 +543,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var frontOriginal: String
     public var backOriginal: String
     public var isProtected: Bool { !protection.isEmpty }
-    public var automaticGradingPaused: Bool { isProtected || hasCutFlag }
+    public var automaticGradingPaused: Bool { isProtected || hasCutFlag || hasPositionConflict }
     /// A review can pause predictions without changing the rules for handling the physical card.
     public var aiGradingPaused: Bool {
         automaticGradingPaused || hasGradingConflict || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
@@ -641,6 +643,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case scannedAt = "scanned_at"
         case sameAs = "same_as"
         case sameFilesAs = "same_files_as", rescanBlocked = "rescan_blocked"
+        case positionConflict = "position_conflict", positionReview = "position_review"
         case secondLook = "second_look"
         case copyNumber = "copy_number", copyCount = "copy_count"
         case cardSize = "card_size"
@@ -977,6 +980,12 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         sameFilesAs = try? c.decode(String.self, forKey: .sameFilesAs)
         if c.contains(.rescanBlocked) {
             rescanBlocked = (try? c.decode(String.self, forKey: .rescanBlocked)) ?? "Review the original scans before linking."
+        }
+        if c.contains(.positionConflict) {
+            positionConflict = (try? c.decode(Bool.self, forKey: .positionConflict)) ?? true
+        }
+        if c.contains(.positionReview) {
+            positionReview = (try? c.decode(PositionReview.self, forKey: .positionReview)) ?? .invalid
         }
         duplicate = c.decodeFlexibleString(.duplicate)
         secondLook = c.decodeFlexibleString(.secondLook)

@@ -347,7 +347,7 @@ struct SubmissionQueueView: View {
                     .foregroundStyle(AppColors.muted)
             }
             .buttonStyle(.plain)
-            .disabled(!store.connectionStatus.isOnline)
+            .disabled(card.hasPositionConflict || !store.connectionStatus.isOnline)
             .help("Remove from queue")
         }
     }

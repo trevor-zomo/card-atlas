@@ -100,10 +100,16 @@ struct CardDetailView: View {
                 if let card {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            reviewContent(card, proxy: proxy)
-                                .frame(maxWidth: 980)
-                                .frame(maxWidth: .infinity)
-                                .padding(16)
+                            Group {
+                                if let issue = card.positionIssue {
+                                    positionContent(card, issue: issue)
+                                } else {
+                                    reviewContent(card, proxy: proxy)
+                                }
+                            }
+                            .frame(maxWidth: 980)
+                            .frame(maxWidth: .infinity)
+                            .padding(16)
                         }
                         .onChange(of: currentId) { _, _ in proxy.scrollTo("identity", anchor: .top) }
                     }
@@ -150,7 +156,7 @@ struct CardDetailView: View {
                             .fixedSize()
                     }
 
-                    if let card {
+                    if let card, !card.hasPositionConflict {
                         Button {
                             showEditSheet = true
                         } label: {
@@ -273,6 +279,11 @@ struct CardDetailView: View {
             .onChange(of: store.state.cards) { _, _ in
                 if store.card(withId: currentId) == nil {
                     dismiss()
+                } else if card?.hasPositionConflict == true {
+                    pendingDeletion = nil
+                    preparingRescan = false
+                    showEditSheet = false
+                    showComparison = false
                 }
             }
             .overlay(alignment: .bottom) { LibraryToast().padding(.bottom, 12) }
@@ -402,6 +413,35 @@ struct CardDetailView: View {
         case .measure: measureCard(card.cardId)
         case .rescan: preparingRescan = true
         case .inspect: inspect(.all)
+        }
+    }
+
+    private func positionContent(_ card: Card, issue: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            cardHeaderStrip(card).id("identity")
+            NoticeBanner(text: issue, tone: .warn)
+            Text("Grading and edits are paused. Review this group in Tools › Rescan Center › Matches.")
+                .font(.reading)
+            if let plan = card.positionReview, plan.complete {
+                Text(plan.counted.contains(card.id) ? "Counted separately · \(card.id)" :
+                        "Unassigned · \(card.id) is excluded from totals").font(.heading)
+                Button("Review feeder positions") { reviewPage = .pair(card.id) }.buttonStyle(.primary)
+            }
+            CatalogPair(card: card, height: 290)
+            FlowLayout(spacing: 8) {
+                if card.isProtected {
+                    Label("Protected", systemImage: "shield").font(.item)
+                } else {
+                    Button("Mark protected") { saveField("protection", "manual", version: card.editVersion) }
+                        .disabled(!store.connectionStatus.isOnline || savingGrade || card.editVersion?.isEmpty != false)
+                }
+                if !card.frontOriginal.isEmpty { Button("Original front") { zoomedSide = "original front" } }
+                if !card.backOriginal.isEmpty { Button("Original back") { zoomedSide = "original back" } }
+                if store.state.recentActivity != nil {
+                    Button("Card history") { collectionPage = .history(cardID: card.id) }
+                }
+            }.buttonStyle(.tonal)
+            metadataFooter(card)
         }
     }
 
@@ -794,13 +834,13 @@ struct CardDetailView: View {
         }
     }
 
-    private func saveField(_ field: String, _ newValue: String) {
+    private func saveField(_ field: String, _ newValue: String, version: String? = nil) {
         guard !savingGrade else { return }
         savingGrade = true
         let id = currentId
         saveLabel = "Saving…"
         Task {
-            let ok = await store.updateCard(id, changes: [field: newValue])
+            let ok = await store.updateCard(id, changes: [field: newValue], version: version)
             savingGrade = false
             if currentId == id {
                 saveLabel = ok ? "Saved" : "Not saved"

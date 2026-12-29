@@ -185,7 +185,7 @@ extension AppStore {
             return "A pass for this copy is already in progress. Check the result before saving these photos."
         }
         guard draft.secondLook, draft.batch == target.batch, draft.destination != nil,
-              let card = card(withId: target.cardID), !card.isProtected, !CardLogic.isRescan(card),
+              let card = card(withId: target.cardID), !card.hasPositionConflict, !card.isProtected, !CardLogic.isRescan(card),
               target == RescanTarget(card, library: state.library, step: target.step) else {
             return "The original copy is no longer available for this rescan. Check \(target.cardID) in the library."
         }
@@ -559,7 +559,7 @@ extension AppStore {
         let items = Dictionary((state.identityQueue?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let targets = state.cards.filter { card in
             let item = items[card.id]
-            guard card.readBy != "hand", scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
+            guard !card.hasPositionConflict, card.readBy != "hand", scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
                 return false
             }
             return staging ? (cardID.map { $0 == card.id } ?? (item?.status == .waiting)) : card.unread
@@ -668,7 +668,7 @@ extension AppStore {
             showToast("Offline \u{2014} connect to the server to read a card")
             return false
         }
-        guard let card = card(withId: cardId) else { return false }
+        guard let card = card(withId: cardId), !card.hasPositionConflict else { return false }
         guard !isReadingOnDevice, !deviceReadingCardIds.contains(cardId) else { return false }
         let item = state.identityQueue?.items.first { $0.id == cardId }
         if card.readBy == "hand" {

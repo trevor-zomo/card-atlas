@@ -115,6 +115,7 @@ struct IdentityReviewView: View {
     }
     private var canSave: Bool {
         store.connectionStatus.isOnline && !busy && !loading && detail?.item == current && problem.isEmpty
+            && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict != true
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
     private var canConfirm: Bool {
@@ -245,7 +246,12 @@ struct IdentityReviewView: View {
 
     @ViewBuilder private var content: some View {
         if let item = current, let card = store.card(withId: item.cardID) {
-            if let detail, detail.item.cardID == item.cardID {
+            if let issue = card.positionIssue {
+                VStack(spacing: 14) {
+                    NoticeBanner(text: issue, tone: .warn)
+                    Button("Review feeder positions") { page = .rescan(.pair(card.id)) }.buttonStyle(.tonal)
+                }.padding().frame(maxHeight: .infinity)
+            } else if let detail, detail.item.cardID == item.cardID {
                 GeometryReader { area in
                     if area.size.width >= 740 {
                         HStack(alignment: .top, spacing: 14) {
@@ -474,6 +480,7 @@ struct IdentityReviewView: View {
         Task {
             defer { busy = false }
             do {
+                if let issue = store.card(withId: item.id)?.positionIssue { throw APIError.httpError(409, issue) }
                 let saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
                 guard source == store.collectionSource else { return }
                 reset()

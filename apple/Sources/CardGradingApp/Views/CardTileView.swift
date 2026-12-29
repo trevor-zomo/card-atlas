@@ -10,7 +10,7 @@ struct CardTileView: View {
     /// The card's single headline grade: my own grade (gold), else AI grade (indigo; green for 9+),
     /// else scan ceiling fallback only before AI grading has run.
     private var floatingPill: (text: String, tone: BadgeTone, quiet: Bool)? {
-        if card.hasGradingConflict { return nil }
+        if card.hasGradingConflict || card.hasPositionConflict { return nil }
         if !card.ownGrade.isEmpty {
             return ("My \(card.ownGrade)", .gold, false)
         }
@@ -27,6 +27,7 @@ struct CardTileView: View {
     }
 
     private var statusIndicator: (text: String, tone: BadgeTone)? {
+        if card.hasPositionConflict { return ("Check positions", .warn) }
         if card.hasGradingConflict { return ("Check PSA history", .warn) }
         if !card.edgeReview.isEmpty || !card.cornerTipReview.isEmpty { return ("Check scans", .warn) }
         let triage = CardLogic.triageStatus(of: card)

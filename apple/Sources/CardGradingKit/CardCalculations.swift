@@ -179,11 +179,12 @@ public enum CardLogic {
     }
 
     public static func isRescan(_ card: Card) -> Bool {
-        card.duplicate == "rescan" || card.pendingMatch
+        if card.positionReview != nil { return card.positionUnassigned }
+        return card.duplicate == "rescan" || card.secondLook == "yes" || card.secondLook == "review"
     }
 
     public static func isUndecidedDuplicate(_ card: Card) -> Bool {
-        !card.sameAs.isEmpty && card.duplicate.isEmpty && !card.pendingMatch
+        !card.hasPositionConflict && !card.sameAs.isEmpty && card.duplicate.isEmpty && !card.pendingMatch
     }
 
     /// Reads a money string from the server ("12.00"); `nil` when it is empty.
@@ -251,7 +252,7 @@ public enum CardLogic {
 
     /// The card's single headline PSA grade (1 to 10): owner override first, then AI grade, then scan fallback.
     public static func primaryGrade(of card: Card) -> Int? {
-        guard !card.hasGradingConflict else { return nil }
+        guard !card.hasGradingConflict, !card.hasPositionConflict else { return nil }
         if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
             return own
         }

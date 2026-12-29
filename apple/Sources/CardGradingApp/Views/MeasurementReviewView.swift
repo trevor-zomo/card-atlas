@@ -196,6 +196,7 @@ struct MeasurementRunView: View {
 
     @ViewBuilder private func results(_ run: MeasurementRun) -> some View {
         let changes = run.changes ?? []
+        let held = Set(store.state.cards.filter(\.hasPositionConflict).map(\.id))
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = changes.filter {
             (status == nil || $0.state == status) &&
@@ -214,11 +215,11 @@ struct MeasurementRunView: View {
         } else {
             if status == nil && search.isEmpty {
                 FlowLayout(spacing: 8) {
-                    if run.pending > 1 {
+                    if run.pending > 1 && !changes.contains(where: { $0.state == .pending && held.contains($0.id) }) {
                         Button("Apply \(run.pending) changes") { request(.apply, changes, .pending) }.buttonStyle(.primary)
                         Button("Keep all current") { request(.dismiss, changes, .pending) }.buttonStyle(.tonal)
                     }
-                    if run.saved > 1 {
+                    if run.saved > 1 && !changes.contains(where: { $0.state == .saved && held.contains($0.id) }) {
                         Button("Undo \(run.saved) saved") { request(.undo, changes, .saved) }.buttonStyle(.tonal)
                     }
                 }.disabled(saving || !store.connectionStatus.isOnline)
@@ -263,7 +264,9 @@ struct MeasurementRunView: View {
                     }
                 }.fixedSize(horizontal: false, vertical: true)
             }
-            if change.state == .protected, let card, !CardLogic.isRescan(card) {
+            if let card, card.hasPositionConflict {
+                Button("Review feeder positions") { navigate(.pair(card.id)) }.buttonStyle(.tonal)
+            } else if change.state == .protected, let card, !CardLogic.isRescan(card) {
                 Button("Prepare rescan") { prepare(card) }.buttonStyle(.tonal)
             } else {
                 FlowLayout(spacing: 8) {
@@ -292,6 +295,10 @@ struct MeasurementRunView: View {
         failure = nil
         message = nil
         do {
+            let ids = Set(decision.ids)
+            guard !store.state.cards.contains(where: { ids.contains($0.id) && $0.hasPositionConflict }) else {
+                throw APIError.httpError(409, "Review feeder positions before changing these measurements.")
+            }
             _ = try await client.decideMeasurements(decision.action, runID: id, cardIDs: decision.ids)
             await store.refresh()
             await load()

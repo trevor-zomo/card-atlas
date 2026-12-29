@@ -885,6 +885,32 @@ public struct APIClient: Sendable {
                        "card_id": item.id, "version": item.version])
     }
 
+    private func requirePositionChecks() async throws {
+        guard let info = try? await captureServer().info, info.ok, info.app == "card-grading",
+              info.rescanPositionsV1, let key = libraryKey, !key.isEmpty, info.libraryKey == key else {
+            throw APIError.httpError(412, "Update the library server and reconnect before changing rescan links. You can still keep separate copies.")
+        }
+        try Task.checkCancellation()
+    }
+
+    func reopenPositions(_ decision: PositionDecision, in store: AppStore) async throws -> PositionResult {
+        try await requirePositionChecks()
+        try await store.checkPositions(decision, using: self)
+        let plan = decision.plan
+        let result: PositionResult = try await sendJSON(
+            path: "/api/rescans/reopen", method: "POST",
+            bodyDict: ["card_ids": plan.members, "library_key": try checkedLibrary(),
+                       "_versions": try versions(decision.cards),
+                       "position_review": ["members": plan.members, "counted": plan.counted,
+                                           "unassigned": plan.unassigned]],
+            timeout: 90, rejectRedirects: true)
+        guard result.counted == plan.counted, result.unassigned == plan.unassigned,
+              !result.activityID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw APIError.httpError(409, "The response did not match this group. Check the refreshed library and Activity.")
+        }
+        return result
+    }
+
     private func checkLink(_ approval: CopyReview.Approval?, scan: Card, earlier: Card?) async throws {
         if earlier == nil && approval == nil { return }
         guard let pair = approval?.review, pair.clientID == instanceID, pair.scan == scan,
@@ -892,18 +918,15 @@ public struct APIClient: Sendable {
             throw APIError.httpError(409, "Compare both sides of both cards and confirm the exact physical copy.")
         }
         // Earlier servers could join two different feeder positions, even after an explicit comparison.
-        guard let info = try? await captureServer().info, info.ok, info.app == "card-grading",
-              info.rescanPositionsV1, info.libraryKey == pair.libraryKey else {
-            throw APIError.httpError(412, "Update the library server and reconnect before linking scans. You can still keep separate copies.")
-        }
-        try Task.checkCancellation()
+        try await requirePositionChecks()
         try await pair.recheck(using: self)
     }
 
     public func compareDuplicate(_ card: Card, with earlier: Card, sameCopy: Bool,
                                  approval: CopyReview.Approval? = nil) async throws -> ChangedResponse {
         try await checkLink(approval, scan: card, earlier: sameCopy ? earlier : nil)
-        guard CardLogic.isUndecidedDuplicate(card), card.sameAs == earlier.id, card.id != earlier.id else {
+        guard CardLogic.isUndecidedDuplicate(card), !earlier.hasPositionConflict,
+              card.sameAs == earlier.id, card.id != earlier.id else {
             throw APIError.httpError(409, "Check the current comparison before saving.")
         }
         return try await sendJSON(path: "/api/duplicates/confirm", method: "POST",

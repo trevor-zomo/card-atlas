@@ -206,7 +206,9 @@ struct QuickReviewView: View {
 
     private func scan(_ session: QuickSession, item: QuickCandidate) -> some View {
         let marked = session.marked.count
+        let issue = store.card(withId: item.id)?.positionIssue
         return VStack(spacing: 0) {
+            if let issue { NoticeBanner(text: issue, tone: .warn) }
             GeometryReader { proxy in
                 let height = max(165, min(420, proxy.size.height - 285))
                 ScrollView {
@@ -274,7 +276,7 @@ struct QuickReviewView: View {
                 Spacer(minLength: 0)
                 Button("Later") { choose(.later) }.keyboardShortcut("l", modifiers: []).buttonStyle(.tonal)
                 Button("Mark match") { choose(.confirm) }.keyboardShortcut("m", modifiers: [])
-                    .buttonStyle(.primary).disabled(images == nil || problem != nil)
+                    .buttonStyle(.primary).disabled(images == nil || problem != nil || issue != nil)
             }.padding(12).background(AppColors.panelBackground)
         }
         .task(id: item.version) { await loadImages(session, item) }
@@ -283,6 +285,7 @@ struct QuickReviewView: View {
     private func review(_ session: QuickSession) -> some View {
         let marked = session.marked.count, matches = session.items.filter { $0.choice == .confirm }.count
         let left = session.items.count - marked
+        let held = session.marked.contains { $0.choice == .confirm && store.card(withId: $0.id)?.hasPositionConflict == true }
         return VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -295,6 +298,7 @@ struct QuickReviewView: View {
                                       title: "\(CardLogic.nice(item.player)) · #\(item.number)",
                                       subtitle: "\(item.id) · \(action)") { show(offset) }
                     }
+                    if held { NoticeBanner(text: "Clear disputed matches or review their feeder positions first.", tone: .warn) }
                     Button("Discard group…") { discard = true }.buttonStyle(.tonal(.alert))
                 }.padding(16)
             }
@@ -303,7 +307,7 @@ struct QuickReviewView: View {
                 Spacer()
                 if marked > 0 {
                     Button("Confirm \(marked) \(marked == 1 ? "choice" : "choices")") { send(.finish) }
-                        .buttonStyle(.primary).disabled(problem != nil)
+                        .buttonStyle(.primary).disabled(problem != nil || held)
                 }
             }.padding(12).background(AppColors.panelBackground)
         }
@@ -372,6 +376,7 @@ struct QuickReviewView: View {
 
     private func choose(_ choice: QuickChoice) {
         guard let current, !saving, choice != .confirm || (images != nil && problem == nil) else { return }
+        if choice == .confirm && store.card(withId: current.id)?.hasPositionConflict == true { return }
         send(.mark(current.id, choice))
     }
 

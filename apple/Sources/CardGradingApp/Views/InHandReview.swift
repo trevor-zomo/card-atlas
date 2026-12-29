@@ -28,7 +28,7 @@ struct InHandReview: View {
                             Text(card.rescanTitle).font(.heading)
                             Text([CardLogic.displaySubtitle(card), card.copyLabel, id].filter { !$0.isEmpty }.joined(separator: " · "))
                                 .font(.note).foregroundStyle(AppColors.muted)
-                            if let item, item.kind == "duplicate", let original = store.card(withId: item.targetID) {
+                            if !card.hasPositionConflict, let item, item.kind == "duplicate", let original = store.card(withId: item.targetID) {
                                 compare(card, original: original)
                             } else {
                                 CatalogPair(card: card, height: 225)
@@ -36,7 +36,12 @@ struct InHandReview: View {
                             Text(FeederReview.displayAdvice(item?.reason ?? "Compare both sides with the card you’re holding.")).font(.reading)
                             if !card.setAside.isEmpty { Text(card.setAside).font(.note).foregroundStyle(AppColors.muted) }
                         }
-                        controls(card)
+                        if let issue = card.positionIssue {
+                            NoticeBanner(text: issue, tone: .warn)
+                            Button("Review feeder positions") { presented = .rescan(.pair(id)) }.buttonStyle(.tonal)
+                        } else {
+                            controls(card)
+                        }
                         Text("This card stays on the return list until you put it back.")
                             .font(.note).foregroundStyle(AppColors.muted)
                     }.frame(maxWidth: 690).frame(maxWidth: .infinity).padding(16)
@@ -123,12 +128,12 @@ struct PrepareCopyRescan: View {
 
     var body: some View {
         Button("Prepare rescan") { target = card }
-            .disabled(CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
+            .disabled(card.hasPositionConflict || CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
             .confirmationDialog("Prepare a second scan?", isPresented: Binding(
                 get: { target != nil }, set: { if !$0 { target = nil } }
             ), titleVisibility: .visible, presenting: target) { copy in
                 Button("Set up in Add cards") {
-                    guard let current = store.card(withId: copy.id), current.editVersion == copy.editVersion,
+                    guard let current = store.card(withId: copy.id), !current.hasPositionConflict, current.editVersion == copy.editVersion,
                           !store.isScanLaneBusy else {
                         store.showToast("Check the card again before rescanning.")
                         return

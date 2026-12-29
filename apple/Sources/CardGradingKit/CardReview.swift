@@ -119,7 +119,7 @@ public extension Card {
 
     /// The overview and expanded explanation should always agree on the next useful step.
     func gradeAction(expanded: Bool) -> GradeAction? {
-        if hasGradingConflict { return nil }
+        if hasGradingConflict || hasPositionConflict { return nil }
         let action = gradeReview?.action
         if action == "verify" { return .verify }
         if isProtected { return nil }
@@ -135,6 +135,10 @@ public extension Card {
 
     /// Older snapshots can still show the original source. Never infer a probability or a price.
     var review: CardReviewSummary {
+        if let positionIssue {
+            return CardReviewSummary(source: .none, grade: nil, interval: nil,
+                                     recommendation: "Grading paused", reason: positionIssue)
+        }
         if let gradingIssue {
             return CardReviewSummary(source: .none, grade: nil, interval: nil,
                                      recommendation: "Check PSA history", reason: gradingIssue)
@@ -338,6 +342,7 @@ public extension Card {
     }
 
     var gradeReviewAdvice: String {
+        if let positionIssue { return positionIssue }
         if let gradingIssue { return gradingIssue }
         if let advice = gradeReview?.advice, !advice.isEmpty { return currentEvidenceNote(advice) }
         return "Review both images and check the saved measurements."

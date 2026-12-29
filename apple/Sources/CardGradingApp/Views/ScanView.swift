@@ -1402,7 +1402,7 @@ struct ScanView: View {
                     }
                     .buttonStyle(.tonal)
                     .controlSize(.small)
-                    .disabled(!store.connectionStatus.isOnline)
+                    .disabled(card.hasPositionConflict || !store.connectionStatus.isOnline)
                 }
             }
 
@@ -1419,7 +1419,7 @@ struct ScanView: View {
                     }
                 }
                 .buttonStyle(.tonal)
-                .disabled(isMarkingAside || !store.connectionStatus.isOnline)
+                .disabled(isMarkingAside || !store.connectionStatus.isOnline || shown.contains(where: \.hasPositionConflict))
             }
         }
         .padding(.top, 10)

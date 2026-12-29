@@ -153,6 +153,7 @@ public struct CopyReview: Sendable, Hashable {
     }
 
     public var linkIssue: String? {
+        if let issue = scan.positionIssue ?? earlier.positionIssue { return issue }
         if let block = scan.rescanBlocked, !block.isEmpty { return block }
         if let block = earlier.rescanBlocked, !block.isEmpty { return block }
         guard scan.id != earlier.id, !scan.id.isEmpty, !earlier.id.isEmpty, scan.duplicate.isEmpty,

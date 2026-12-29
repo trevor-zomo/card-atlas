@@ -74,7 +74,11 @@ struct ScanRepairView: View {
                         }
                         if let message { NoticeBanner(text: message, tone: .accent) }
                         if let saved { finished(saved) }
-                        else if let proposal { preview(proposal) }
+                        else if let focus, let issue = store.card(withId: focus)?.positionIssue {
+                            if cleanup == nil { navigation }
+                            NoticeBanner(text: issue, tone: .warn)
+                            Button("Review feeder positions") { page = .rescan(.pair(focus)) }.buttonStyle(.tonal)
+                        } else if let proposal { preview(proposal) }
                         else if let pendingPhoto { confirmPhoto(pendingPhoto) }
                         else if focus != nil {
                             if cleanup == nil { navigation }
@@ -454,8 +458,16 @@ struct ScanRepairView: View {
         }
     }
 
+    private func canRepair(_ request: RepairRequest) -> Bool {
+        if let held = request.scans.first(where: { store.card(withId: $0.id)?.hasPositionConflict == true }) {
+            error = "Review the feeder positions for \(held.id) before changing any of these scans."
+            return false
+        }
+        return true
+    }
+
     private func request(_ request: RepairRequest, handling: ImageHandling? = nil) {
-        guard let client = store.client, !loading, request.card.id == focus,
+        guard let client = store.client, !loading, request.card.id == focus, canRepair(request),
               request.replacement == nil || request.acceptsPhoto(handling) else { return }
         let source = store.collectionSource
         error = nil
@@ -511,7 +523,7 @@ struct ScanRepairView: View {
         Task {
             defer { saving = false }
             do {
-                guard proposal.source == store.collectionSource else { return }
+                guard proposal.source == store.collectionSource, canRepair(proposal.request) else { return }
                 let result = try await store.repairScans(proposal.request, preview: proposal.preview,
                                                          verified: true, checkedIDs: checked)
                 self.proposal = nil

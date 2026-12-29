@@ -499,6 +499,10 @@ extension AppStore {
 
     /// Prepare the next capture without touching hardware or changing the usual scan resolution.
     public func prepareRescan(for card: Card, step: String? = nil) {
+        guard !card.hasPositionConflict, self.card(withId: card.id)?.hasPositionConflict != true else {
+            showToast("Review feeder positions in Rescan Center before preparing a rescan.")
+            return
+        }
         guard !card.isProtected else { showToast("Grading rescans require loose-card images."); return }
         guard CardLogic.boxNameError(card.batch) == nil, !CardLogic.isRescan(card) else { return }
         scanBatch = card.batch
@@ -1155,6 +1159,9 @@ extension AppStore {
     }
 
     public func startMeasurementPreview(_ scope: MeasurementScope) async throws -> JobStatus {
+        if case .card(let id) = scope, let issue = card(withId: id)?.positionIssue {
+            throw APIError.httpError(409, issue)
+        }
         guard canDispatchReaderWork(batch: scope.parameters["batch"] ?? "", cardID: scope.parameters["card_id"]) else {
             throw APIError.httpError(409, "Finish the on-device pair review before measuring.")
         }

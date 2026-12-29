@@ -36,7 +36,7 @@ struct StorageCard: View {
                             }.buttonStyle(.tonal(.accent))
                         }
                         Button("Move card") { move = StorageMove(cards: [card]) }
-                            .buttonStyle(.tonal(.accent)).disabled(!store.connectionStatus.isOnline)
+                            .buttonStyle(.tonal(.accent)).disabled(card.hasPositionConflict || !store.connectionStatus.isOnline)
                         let mine = entry?.kinds.contains("personal") == true
                         Button(mine ? "Remove my pick" : "Add to pull list") {
                             change(mine ? .remove : .add, entry)
@@ -129,8 +129,9 @@ struct MoveCardsView: View {
     }
 
     private var current: Bool {
-        let ids = Dictionary(uniqueKeysWithValues: store.state.cards.map { ($0.id, $0.editVersion ?? "") })
-        return selection.cards.allSatisfy { ids[$0.id] == $0.editVersion && $0.editVersion != nil }
+        let ids = Dictionary(uniqueKeysWithValues: store.state.cards.filter { !$0.hasPositionConflict }
+            .map { ($0.id, $0.editVersion ?? "") })
+        return selection.cards.allSatisfy { !$0.hasPositionConflict && ids[$0.id] == $0.editVersion && $0.editVersion != nil }
     }
 
     var body: some View {
@@ -218,6 +219,7 @@ struct MoveCardsView: View {
 
     private func move(to destination: StorageDestination?) {
         save.perform(store) { client in
+            guard current else { throw APIError.httpError(409, "Review the selected cards before moving them.") }
             let result = try await client.moveCards(selection.cards, to: destination)
             let message = result.changed == 0 ? "Already at this location." :
                 destination == nil ? "Restored the original locations." : "Location saved."

@@ -63,12 +63,16 @@ struct InboxCardView: View {
                             .filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.note).foregroundStyle(AppColors.muted)
                     }
-                    if comparing { comparison }
+                    if let issue = card.positionIssue {
+                        NoticeBanner(text: issue, tone: .warn)
+                        CatalogPair(card: card)
+                        Button("Review feeder positions") { presented = .rescan(.pair(card.id)) }.buttonStyle(.tonal)
+                    } else if comparing { comparison }
                     else { evidence }
                 }.frame(maxWidth: 690).frame(maxWidth: .infinity).padding(16)
             }
             CollectionFeedback(save: save)
-            if store.connectionStatus.isOnline {
+            if store.connectionStatus.isOnline && !card.hasPositionConflict {
                 FlowLayout(spacing: 9) {
                     actions
                     Button(item.later ? "Return to inbox" : "Review later") {
@@ -190,7 +194,7 @@ struct InboxCardView: View {
     private func loadDetail() async {
         detail = nil
         evidenceError = nil
-        guard !comparing, let identity, store.connectionStatus.isOnline, let client = store.client else { return }
+        guard !card.hasPositionConflict, !comparing, let identity, store.connectionStatus.isOnline, let client = store.client else { return }
         do {
             let result = try await client.identityDetail(item.id)
             guard !Task.isCancelled, store.isCurrent(client) else { return }

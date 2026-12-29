@@ -3519,6 +3519,165 @@ struct LanesTests {
         #expect(LaneServer.requests(to: "/api/card/A").isEmpty)
     }
 
+    private let positionPing = #"{"ok":true,"app":"card-grading","library_key":"mac","rescan_positions_v1":true}"#
+    private let positionEndpoint = "/api/rescans/reopen"
+
+    /// A was scanned on another pass. The second pass proves C and B are distinct, in that order.
+    private func positionState(separated: Bool = false) -> String {
+        let plan = #"{"members":["A","B","C"],"counted":["C","B"],"unassigned":["A"]}"#
+        let flags = separated ? "" :
+            #","rescan_blocked":"C and B occupied different feeder positions.","position_conflict":true,"position_review":\#(plan)"#
+        let cards = ["A", "B", "C"].map { id in
+            let version = separated ? "new-\(id)" : id
+            let held = id == "A" ? "review" : ""
+            return #"{"card_id":"\#(id)","front_file":"\#(id).jpg","own_grade":"9","second_look":"\#(held)","edit_version":"\#(version)"\#(flags)}"#
+        }
+        return """
+        {"library":"cards","home":{"source":{"key":"mac","label":"Mac","host":"Office","name":"cards"},
+         "tasks":[],"recent":[],"batch":"one","boxes":[]},"cards":[\(cards.joined(separator: ","))]}
+        """
+    }
+
+    @Test("Historical position conflicts preserve feeder order and pause ordinary decisions until separated")
+    @MainActor func positionReviewProjection() async throws {
+        try await withStore { store in
+            let decoder = JSONDecoder()
+            let fixture = try decoder.decode(AppState.self, from: Data(positionState().utf8))
+            store.state = try decoder.decode(AppState.self, from: JSONEncoder().encode(fixture))
+            store.connectionStatus = .online
+            let a = store.state.cards[0], b = store.state.cards[1]
+            #expect(store.positionGroups.map(\.id) == ["A"])
+            #expect(store.keptCards.map(\.id) == ["B", "C"])
+            #expect(a.positionIssue == "C and B occupied different feeder positions.")
+            #expect(!a.pendingMatch && b.hasPositionConflict && !b.canRequestAIGrade)
+            #expect(b.gradeAction(expanded: false) == nil && b.review.grade == nil && CardLogic.primaryGrade(of: b) == nil)
+            #expect(store.copyReview(a, earlier: b)?.linkIssue == a.positionIssue)
+            #expect(await !store.aiGradeCard(b.id))
+            #expect(await !store.deleteCard(a.id))
+            #expect(await !store.updateCard(b.id, changes: ["value": "50"]))
+            #expect(await !store.updateCard(a.id, changes: ["protection": ""]))
+            #expect(await !store.updateCard(a.id, changes: ["protection": "manual", "own_grade": "10"]))
+            await store.rotateCard(b.id, side: "front", degrees: 90)
+            await store.swapCard(a.id)
+            await store.setTriage(cards: [b], status: .submit)
+            await store.setKeptApart(cards: [a, b], value: "yes")
+            await #expect(throws: APIError.self) { try await store.startMeasurementPreview(.card(b.id)) }
+            #expect(LaneServer.routes.isEmpty)
+
+            let protected = positionState().replacingOccurrences(of: #""edit_version":"A""#,
+                with: #""edit_version":"revised","protection":"manual""#)
+            let reply = try decoder.decode(AppState.self, from: Data(protected.utf8)).cards[0]
+            let body = String(decoding: try JSONEncoder().encode(reply), as: UTF8.self)
+            LaneServer.handler = { _, path, _ in (200, path == "/api/card/A" ? body : protected) }
+            #expect(await store.updateCard(a.id, changes: ["protection": "manual"], version: "A"))
+            #expect(store.state.cards[0].isProtected && store.state.cards[0].hasPositionConflict)
+            #expect(LaneServer.routes == ["POST /api/card/A", "GET /api/state"])
+            #expect(LaneServer.requests(to: "/api/card/A").first?["_version"] as? String == "A")
+        }
+    }
+
+    @Test("Only a complete current group can authorize a single confirmed separation")
+    @MainActor func positionReviewValidation() async throws {
+        try await withStore { store in
+            let decoder = JSONDecoder()
+            store.state = try decoder.decode(AppState.self, from: Data(positionState().utf8))
+            let rows = store.state.cards, first = rows[0]
+            #expect(store.positionDecision(for: first) == nil)
+            store.connectionStatus = .online
+            let decision = try #require(store.positionDecision(for: first))
+            #expect(decision.plan.counted == ["C", "B"] && decision.plan.unassigned == ["A"])
+            await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: false) }
+            for raw in [#""position_conflict":true"#, #""position_review":"malformed""#,
+                        #""position_review":{"members":["A","A"],"counted":["A","A"],"unassigned":[]}"#,
+                        #""position_review":{"members":["A","B"],"counted":["B"],"unassigned":["A"]}"#] {
+                let card = try decoder.decode(Card.self, from: Data(#"{"card_id":"A",\#(raw)}"#.utf8))
+                store.state.cards = [card]
+                #expect(card.hasPositionConflict && store.positionDecision(for: card) == nil)
+            }
+            let mutations: [(inout [Card]) -> Void] = [
+                { $0.removeLast() }, { $0.append(first) }, { $0[1].positionReview = nil },
+                { $0[1].editVersion = " " }, { $0[2].rescanBlocked = nil },
+                { $0[1].positionReview = PositionReview(members: ["A","B","C"], counted: ["B","C"], unassigned: ["A"]) }
+            ]
+            for change in mutations {
+                var altered = rows
+                change(&altered)
+                store.state.cards = altered
+                #expect(store.positionDecision(for: first) == nil)
+            }
+            store.state.cards = rows
+            store.imageVersions["C"] = 1
+            await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: true) }
+            store.imageVersions.removeAll()
+            store.state.library = "replacement"
+            store.state.library = "cards"
+            await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: true) }
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
+    @Test("Separation rechecks the current library, group and versions after a fresh capability check")
+    @MainActor func positionReviewPreflight() async throws {
+        try await withStore { store in
+            let snapshot = positionState()
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            store.connectionStatus = .online
+            let decision = try #require(store.positionDecision(for: store.state.cards[1]))
+            for ping in [positionPing.replacingOccurrences(of: "mac", with: "other"),
+                         positionPing.replacingOccurrences(of: "_v1\":true", with: "_v1\":1")] {
+                LaneServer.handler = { _, path, _ in (200, path == "/api/ping" ? ping : snapshot) }
+                await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: true) }
+                #expect(!store.reopeningPositions)
+            }
+            var pending = LaneServer.delayNext("/api/ping").makeAsyncIterator()
+            let request = Task { try await store.reopenPositions(decision, confirmed: true) }
+            let reply = try #require(await pending.next())
+            #expect(store.reopeningPositions)
+            await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: true) }
+            store.state.cards[2].editVersion = "changed"
+            reply(200, positionPing)
+            await #expect(throws: APIError.self) { try await request.value }
+            #expect(!store.reopeningPositions && LaneServer.requests(to: positionEndpoint).isEmpty)
+            #expect(LaneServer.requests(to: "/api/ping").count == 3)
+        }
+    }
+
+    @Test("A separation posts exactly one reviewed group and refreshes after success or rejection without undo or retry")
+    @MainActor func positionReviewRequest() async throws {
+        let receipt = #"{"counted":["C","B"],"unassigned":["A"],"activity_id":"receipt"}"#
+        let replies = [(200, receipt), (409, #"{"error":"Changed"}"#), (200, receipt.replacingOccurrences(of: "C", with: "B")),
+                       (200, receipt.replacingOccurrences(of: "receipt", with: "")), (-1001, "")]
+        for (code, body) in replies {
+            try await withStore { store in
+                let snapshot = positionState(separated: true)
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(positionState().utf8))
+                store.connectionStatus = .online
+                let decision = try #require(store.positionDecision(for: store.state.cards[2]))
+                LaneServer.handler = { _, path, _ in
+                    if path == "/api/ping" { return (200, positionPing) }
+                    return path == positionEndpoint ? (code, body) : (200, snapshot)
+                }
+                if code == 200 && body == receipt {
+                    let result = try await store.reopenPositions(decision, confirmed: true)
+                    #expect(result.activityID == "receipt" && result.counted == ["C", "B"] && result.unassigned == ["A"])
+                } else {
+                    await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: true) }
+                }
+                #expect(store.positionGroups.isEmpty && store.state.cards[0].pendingMatch)
+                #expect(!store.reopeningPositions && store.toastUndoID == nil)
+                #expect(store.state.cards[2].editVersion == "new-C")
+                await #expect(throws: APIError.self) { try await store.reopenPositions(decision, confirmed: true) }
+                #expect(LaneServer.routes == ["GET /api/ping", "POST " + positionEndpoint, "GET /api/state"])
+                #expect(LaneServer.destinations(for: positionEndpoint) == ["mac"])
+                let posted = try #require(LaneServer.requests(to: positionEndpoint).first)
+                #expect(posted["card_ids"] as? [String] == ["A", "B", "C"] && posted["library_key"] as? String == "mac")
+                #expect(posted["_versions"] as? [String:String] == ["A":"A","B":"B","C":"C"])
+                let plan = try #require(posted["position_review"] as? [String: [String]])
+                #expect(plan == ["members":["A","B","C"], "counted":["C","B"], "unassigned":["A"]])
+            }
+        }
+    }
+
     @Test("A duplicate confirmation never follows an equal-count box, changed card, search or library")
     @MainActor func duplicateSelection() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

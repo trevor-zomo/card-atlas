@@ -275,14 +275,33 @@ extension AppStore {
             return false
         }
         let totalsChanged = replaceCard(updated)
-        if let id = updated.activityID { showToast(message, undo: id) }
+        if let id = updated.activityID { showToast(message, undo: edit.card.hasPositionConflict ? nil : id) }
         await saveEditedSnapshot(from: client, refresh: totalsChanged || updated.activityID != nil || refresh)
         return isCurrent(client)
+    }
+
+    /// Check the displayed selection and the current library, including a refresh during confirmation.
+    private func canEdit(_ cards: [Card]) -> Bool {
+        guard !cards.isEmpty else { return false }
+        let ids = Set(cards.map(\.id))
+        guard !cards.contains(where: \.hasPositionConflict),
+              !state.cards.contains(where: { ids.contains($0.id) && $0.hasPositionConflict }) else {
+            showToast("Review feeder positions in Rescan Center before editing these cards.")
+            return false
+        }
+        return true
     }
 
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to edit"); return false }
         guard let edit = beginEdit(cardId) else { return false }
+        if edit.card.hasPositionConflict {
+            guard changes == ["protection": "manual"], !edit.card.isProtected, connectionStatus.isOnline,
+                  edit.card.editVersion?.isEmpty == false, version == nil || version == edit.card.editVersion else {
+                showToast("Review feeder positions in Rescan Center before editing this card.")
+                return false
+            }
+        }
         do {
             let updated = try await client.updateCard(cardId, changes: changes,
                                                       version: version ?? edit.card.editVersion)
@@ -301,7 +320,7 @@ extension AppStore {
 
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
-        guard let edit = beginEdit(cardId) else { return }
+        guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
                                                       version: edit.card.editVersion)
@@ -314,8 +333,9 @@ extension AppStore {
 
     public func swapCard(_ cardId: String) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
+        guard let card = card(withId: cardId), canEdit([card]) else { return }
         do {
-            let updated = try await client.swapCard(cardId, version: card(withId: cardId)?.editVersion)
+            let updated = try await client.swapCard(cardId, version: card.editVersion)
             guard await invalidateScanImages(updated, sides: ["front", "back"], client: client) else { return }
             if let id = updated.activityID { showToast("Swapped front and back", undo: id) }
             await refresh()
@@ -356,6 +376,7 @@ extension AppStore {
     /// A refresh while a dialog is open must never authorize deletion of a newer edit.
     public func deleteCard(_ confirmed: Card, source: String) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to delete"); return false }
+        guard canEdit([confirmed]) else { return false }
         guard source == collectionSource, let current = card(withId: confirmed.cardId),
               current.editVersion == confirmed.editVersion,
               confirmed.editVersion != nil || current == confirmed else {
@@ -381,7 +402,7 @@ extension AppStore {
     }
 
     public func setKeptApart(cards: [Card], value: String) async {
-        guard let client, !cards.isEmpty else { return }
+        guard let client, canEdit(cards) else { return }
         do {
             if cards.count == 1 {
                 guard let edit = beginEdit(cards[0].id) else { return }
@@ -399,7 +420,7 @@ extension AppStore {
     }
 
     public func setTriage(cards: [Card], status: TriageStatus) async {
-        guard !cards.isEmpty else { return }
+        guard canEdit(cards) else { return }
         guard let client else {
             showToast("Offline — connect to the server to update triage")
             return
