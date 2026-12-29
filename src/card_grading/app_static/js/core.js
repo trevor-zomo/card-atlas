@@ -718,7 +718,7 @@ const FILTER_TESTS = {
   aside: toSetAside,
   submit: card => card.triage === "submit",
   submitted: card => card.grading_status === "submitted",
-  returned: card => card.grading_status === "returned",
+  returned: card => card.grading_status === "returned" && !disputedReturn(card),
   closer: closerLook,
   evaluate: card => card.triage === "evaluate",
   pass: card => card.triage === "pass",

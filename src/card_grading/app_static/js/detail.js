@@ -1332,7 +1332,7 @@ function fillDetail(fields) {
   $("edit-card").setAttribute("aria-label", card.card_code ? "Edit card details and prices" : "Add details and prices");
   const set = [card.year, nice(card.brand), card.card_number && "#" + card.card_number].filter(Boolean).join(" ");
   $("did").textContent = [set, nice(card.team)].filter(Boolean).join(" · ");
-  $("location-line").textContent = [card.location?.title || card.batch,
+  $("location-line").textContent = [cardLocation(card),
     !card.location && place(card) && place(card) + " in its stack"].filter(Boolean).join(" · ");
   $("dmeta").textContent = [
     card.card_id, $("location-line").textContent,

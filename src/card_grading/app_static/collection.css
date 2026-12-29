@@ -158,6 +158,10 @@ button.repair-face { cursor:zoom-in; }
 .psa-panel { gap:14px; }
 .psa-panel .center-note { margin:0; line-height:1.4; }
 .psa-panel .psa-record strong { color:var(--accent); font-size:17px; }
+.psa-record { overflow-wrap:anywhere; }
+.psa-record summary { cursor:pointer; color:var(--accent); padding:10px 0; }
+.psa-record details[open] { display:grid; gap:6px; }
+.psa-panel .psa-actions button { white-space:normal; overflow-wrap:anywhere; }
 .psa-actions { display:flex; gap:9px; align-items:center; flex-wrap:wrap; }
 .psa-panel button { min-height:42px; font-size:15px; }
 .psa-form { width:100%; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:12px; }

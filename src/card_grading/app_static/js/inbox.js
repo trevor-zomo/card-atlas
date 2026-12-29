@@ -461,7 +461,7 @@ function reviewOne(body,actions,item,card,serial) {
   const kind = item.kind;
   if (kind !== "duplicate") body.append(h("div", {className:"issue-heading"}, h("div", {},
     h("h3", {}, reviewName(kind)), centerText(card.card_code ? centerCardLabel(card) : cid)),
-    card.location && !isRescan(card) && centerButton(card.location.title, () => openStorage("card",{cid}))));
+    card.location && !isRescan(card) && centerButton(cardLocation(card), () => openStorage("card",{cid}))));
   const defer = centerButton(item.later ? "Return to inbox" : "Review later", () =>
     saveFlow(reviewFlow, () => api("/api/inbox", {library_key:state.home.source.key, action:item.later ? "resume" : "later",
       card_id:cid, version:item.version}), () => item.later ? "Returned to the inbox." : "Saved for later."));

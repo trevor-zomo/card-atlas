@@ -4059,6 +4059,84 @@ function checkGuideTitles(run) {
     run("state=beforeGrade");
     page.fetch = ordinary;
     report.gradeHolds = {held:true, selected:posted[0][1].card_ids, lateIgnored:true};
+    // A valid return belongs to its original pair of images, even on two copies of one printing.
+    const {historyState,gradingPanel,refreshGradingHistory,cardLocation} =
+      run("({historyState,gradingPanel,refreshGradingHistory,cardLocation})");
+    const dialog = $("activity-history"), history = element("certificate");
+    const sent = {id:"record",status:"returned",submitted:"2026-01-01",verified_date:"2026-02-01",
+      reference:"Order A",card_id:"item",year:"1973",brand:"TOPPS",player:"HOWARD STEVENS",card_number:"288",
+      grade:"6",certificate:"01020304",evidence:"PSA holder",ai_grade:"7"};
+    const row = {...allowed,card_id:"item",grading_status:"returned",grading_conflict:"",
+      capture_id:"scan",specimen_id:"physical",location:{title:"PSA 6 · Box 3"},
+      review_summary:{recommendation:"PSA 6",reason:"Certificate 01020304"}};
+    const info = {card_id:"item",original_card_id:"item",specimen_id:"physical",capture_id:"scan",
+      records:[sent],captures:[{}],version:"frozen",blocked:""};
+    const allHistory = node => node && typeof node === "object" ? [node,...node.children.flatMap(allHistory)] : [];
+    const collapsed = node => node.tagName === "DETAILS" && !node.open ? "" :
+      typeof node === "object" ? node.children.map(collapsed).join(" ") : String(node);
+    const setHistory = card => {
+      page.forHistory = card;
+      run("state={...beforeGrade,cards:[forHistory]}");
+    };
+    const preview = async (card,change = {}) => {
+      setHistory(card);
+      page.fetch = async url => {
+        assert.equal(url, "/api/grading?card_id=item");
+        return response({...info,...change});
+      };
+      await gradingPanel(history,card);
+    };
+    dialog.open = true;
+    historyState.card = "item";
+    await preview(row);
+    assert.match(collapsed(history),/PSA 6.*Howard Stevens.*01020304/);
+    assert.ok(FILTER_TESTS.returned(row));
+    const dispute = {...row,grading_status:"conflict",grading_conflict:"Check this original submission."};
+    setHistory(dispute);
+    refreshGradingHistory();
+    assert.match(words(history), /Reload grading history/);
+    assert.doesNotMatch(words(history),/PSA 6|01020304/);
+    for (const card of [dispute,{...dispute,player:"DICK HIMES",card_number:"303"},
+      {...row,grading_conflict:undefined},{...row,grading_conflict:"Conflict"}]) {
+      await preview(card);
+      assert.ok(!FILTER_TESTS.returned(card) && requiresNonFeeder(card) && aiGradingPaused(card));
+      assert.equal(gradeSummary(card).recommendation, "Check PSA history");
+      assert.equal(cardLocation(card),"Check PSA history · Box 3");
+      assert.doesNotMatch(collapsed(history),/PSA 6|01020304|estimate at submission|Record another submission/);
+      assert.match(collapsed(history),/Earlier submission.*Howard Stevens.*#288.*item/);
+      assert.match(words(allHistory(history).find(n => n.tagName === "DETAILS")),/PSA 6.*01020304/);
+      const reviewVoid = allHistory(history).find(n => n.tagName === "BUTTON" && words(n).includes("voiding"));
+      reviewVoid.onclick();
+      assert.match(words(history),/Only void a record entered in error/);
+      assert.ok(allHistory(history).some(n => n.type === "checkbox" && n.required && !n.checked));
+    }
+    await preview(row,{blocked:"Check both saved faces."});
+    assert.doesNotMatch(collapsed(history),/PSA 6|01020304|Record another submission/);
+    await preview(row,{specimen_id:"other",blocked:"This scan has a separate grading history.",captures:[]});
+    assert.match(collapsed(history),/Separate history for this scan.*Earlier submission/);
+    assert.doesNotMatch(collapsed(history),/PSA 6|01020304|Record another submission/);
+    allHistory(history).find(n => n.tagName === "BUTTON" && words(n).includes("voiding")).onclick();
+    assert.match(words(history),/Check the rescan link first/);
+    await preview(row,{specimen_id:"other"});
+    assert.doesNotMatch(words(history),/PSA 6|01020304/);
+    await preview(row,{capture_id:"other"});
+    assert.match(words(history),/card changed/);
+    assert.doesNotMatch(words(history),/PSA 6|01020304/);
+    let finishHistory;
+    page.fetch = () => new Promise(resolve => { finishHistory = () => resolve(response(info)); });
+    const staleHistory = gradingPanel(history,row);
+    setHistory(dispute);
+    refreshGradingHistory();
+    finishHistory();
+    await staleHistory;
+    assert.match(words(history), /Reload grading history/);
+    assert.doesNotMatch(words(history),/PSA 6|01020304/);
+    dialog.open = false;
+    historyState.panel = null;
+    historyState.card = "";
+    run("state=beforeGrade");
+    page.fetch = ordinary;
+    report.returnHistory = {conflicts:4, historicalOnly:true, changedWhileOpen:true};
   }
   if (flags.includes("--local-reader") && !errors.length) {
     const run = script => vm.runInContext(script, page), $ = getElementById;

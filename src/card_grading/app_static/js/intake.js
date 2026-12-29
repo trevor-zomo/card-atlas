@@ -280,7 +280,7 @@ function requiresNonFeeder(card) {
     ["protection", "miscut", "triage", "kept_apart", "value", "own_grade"].includes(key) || key.startsWith("price_"))))
     return true;
   if (current?.card_id === card.card_id && current.feeder_allowed !== true) return true;
-  return !!(card.feeder_hold || card.protection || card.grading_status || card.miscut || card.set_aside || card.kept_apart === "yes" ||
+  return !!(card.feeder_hold || card.protection || card.grading_status || disputedReturn(card) || card.miscut || card.set_aside || card.kept_apart === "yes" ||
     card.worth_grading || card.triage === "submit" || card.grade_review?.action === "verify" ||
     mandatoryPull(card) || handlingPriceHold(card));
 }

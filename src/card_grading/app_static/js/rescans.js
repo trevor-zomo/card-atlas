@@ -7,7 +7,7 @@ const centerMatches = () => centerRows().filter(p => p.kind === "match");
 const centerCaptures = () => centerRows().filter(p => p.kind === "capture");
 const cardTitle = card => [nice(card.player), card.card_number && "#" + card.card_number].filter(Boolean).join(" ") || card.card_id;
 const copyName = card => card.copy_count > 1 ? "Copy " + card.copy_number + " of " + card.copy_count : "";
-const locateCard = card => [card.location?.title || card.batch, !card.location && card.load_place && "Card " + card.load_place + " of " + card.load_size,
+const locateCard = card => [cardLocation(card), !card.location && card.load_place && "Card " + card.load_place + " of " + card.load_size,
   copyName(card), card.card_id].filter(Boolean).join(" · ");
 const centerButton = (title, handler, kind = "") => reviewButton(title, handler, "small " + kind);
 const centerText = text => h("p", {className: "center-note"}, text);

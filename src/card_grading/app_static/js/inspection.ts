@@ -10,6 +10,10 @@ interface RimChecks {
 }
 
 interface InspectionCard extends RimChecks {
+  specimen_id?: string;
+  capture_id?: string;
+  grading_status?: string;
+  grading_conflict?: string;
   front_file: string;
   back_file: string;
   dpi?: string | number;
@@ -130,10 +134,15 @@ function rimLocations(card: RimChecks, report?: RimChecks) {
   return {saved, current, sides};
 }
 
+function disputedReturn(card: InspectionCard): boolean {
+  return card.grading_status === "conflict" || !!card.grading_conflict ||
+    (card.grading_status === "returned" && !!(card.specimen_id || card.capture_id) && card.grading_conflict !== "");
+}
+
 // Only an explicit boolean false releases a supplied hold. Keep legacy backing and pair checks.
 function aiGradingPaused(card: InspectionCard): boolean {
   const review = card.grade_review;
-  return !!(card.protection || card.miscut || review?.action === "verify" || hasRimChecks(card) ||
+  return !!(disputedReturn(card) || card.protection || card.miscut || review?.action === "verify" || hasRimChecks(card) ||
     (review !== undefined && (!review || typeof review !== "object" || Array.isArray(review) ||
       Object.hasOwn(review, "ai_paused") && review.ai_paused !== false)) ||
     backingCoverage(card)?.held);

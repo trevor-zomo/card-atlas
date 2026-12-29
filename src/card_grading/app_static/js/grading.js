@@ -355,14 +355,14 @@ function gradePlan() {
 }
 function gradeOutcomes() {
   const results = grading.data.outcomes;
-  gradingBody.append(h("h3",{},"PSA returns"),gradeFacts([["Returned",results.comparisons.length],
+  gradingBody.append(h("h3",{},"PSA return history"),gradeFacts([["Returned",results.comparisons.length],
     ["AI exact",results.exact],["AI too high",results.high],["AI too low",results.low]]),
-    centerText("Each result uses the prediction saved when you recorded that physical copy as submitted."));
+    centerText("These comparisons use the card and estimate recorded at submission. Check Card history before applying a return to the current scans."));
   if (!results.comparisons.length) gradingBody.append(centerText("No recorded returns yet. Open a card’s PSA history to log a submission and its eventual grade."));
   for (const trend of results.recurring) gradingBody.append(h("div",{className:"grade-advice"},
     trend.model + " estimated " + (trend.direction === "over" ? "too high" : "too low") + " on " + cardsOf(trend.count) + "."));
   for (const result of results.comparisons) {
-    const title = [nice(result.player),result.number && "#" + result.number,result.card_id].filter(Boolean).join(" · ");
+    const title = [nice(result.player),result.year,result.number && "#" + result.number,result.card_id].filter(Boolean).join(" · ");
     const subtitle = [result.date,result.model,result.predicted ? "AI " + result.predicted : "No saved estimate",
       "PSA " + result.actual,result.difference != null ? "Difference " + (result.difference > 0 ? "+" : "") + result.difference : ""].filter(Boolean).join(" · ");
     gradingBody.append(homeLink("history",title,subtitle,() => openActivity(result.card_id)));

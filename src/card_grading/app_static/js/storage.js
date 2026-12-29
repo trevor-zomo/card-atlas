@@ -5,7 +5,13 @@ const pullKinds = {review:"Review", aside:"Set aside", rescan:"Rescan", submit:"
 const pullStates = {waiting:"To pull",pulled:"Pulled",returned:"Returned"};
 const storageOrder = () => new Map((state.home?.storage?.containers || []).flatMap(c => c.card_ids).map((id,i) => [id,i]));
 const containerName = place => (place.kind === "binder" ? "Binder " : "") + place.name;
-const cardLocation = card => card?.location?.title || card?.batch || "";
+function cardLocation(card) {
+  const place = card?.location?.title || card?.batch || "";
+  if (!card || !disputedReturn(card)) return place;
+  // A previous server could prefix a stale result directly to the storage title.
+  const actual = place.replace(/^(?:PSA [0-9.]+|Check PSA history)(?: · |$)/, "");
+  return ["Check PSA history",actual].filter(Boolean).join(" · ");
+}
 const pullReasons = item => item.kinds.map(k => pullKinds[k]).join(" · ") || "Return to storage";
 
 function openStorage(page = "boxes", options = {}) {

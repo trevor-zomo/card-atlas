@@ -37,6 +37,7 @@ function drawPage() {
 
   renderHome(kept);
   refreshInbox();
+  refreshGradingHistory();
   refreshStorage();
   renderCenterEntry();
   renderFailedScans();
