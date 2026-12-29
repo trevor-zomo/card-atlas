@@ -23,7 +23,7 @@ from synthetic_surround import scanner_surround
 
 pytest.importorskip("cv2")
 
-from card_grading import app, backup, capture, card_driver, grader, identify  # noqa: E402
+from card_grading import app, backup, capture, card_driver, grader, identify, prices  # noqa: E402
 
 BORDER = (245, 245, 238)
 
@@ -2586,7 +2586,7 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
         year="1975", brand="TOPPS MINI", card_number="228", player="GEORGE BRETT",
         card_code="1975-TOPPSMINI-228-BRETT",
         centering_left_right="48/52", centering_top_bottom="50/50", centering_worst="52",
-        condition_grade="8", own_grade="8", price_ungraded="75.00", price_psa8="1150.00",
+        condition_grade="8", own_grade="8", price_ungraded="75.00", price_psa8="1150.00", price_product=prices.BY_HAND,
         triage="submit", note="clean corners",
     )
     rows[1].update(
@@ -2689,10 +2689,12 @@ def test_the_server_says_what_grading_a_card_earns_and_the_page_only_shows_it(se
     # a card of 1981, centred well and with sharp corners as far as its scan showed
     rows[0].update(year="1981", brand="FLEER", card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN",
                    centering_worst="55", condition_grade="10", corners_seen="4", price_ungraded="12.00",
+                   price_product="price guide: NOLAN RYAN #57",
                    own_grade="9", price_psa8="30.00", price_psa9="120.00", price_psa10="500.00", triage="submit")
     # a card of before 1980 that the guide only has a grade 9 price for, and one that was read without a code
     rows[1].update(year="1975", brand="TOPPS MINI", card_number="590", player="CESAR CEDENO",
-                   card_code="1975-TOPPSMINI-590-CEDENO", price_ungraded="2.38", price_psa9="1495.00", value="4")
+                   card_code="1975-TOPPSMINI-590-CEDENO", price_ungraded="2.38", price_psa9="1495.00", value="4",
+                   price_product="price guide: CESAR CEDENO #590")
     rows[2].update(identify_note="no year could be read", player="NOLAN RYAN", duplicate="rescan", same_as="box01-0001",
                    triage="submit", price_ungraded="12.00")
     app.write_catalogue(library, columns, rows)
@@ -2771,6 +2773,7 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     """One list in place of the second-look box, the 600 dpi choice, the rescan mark and its queue."""
     settings = app.DEFAULT_SETTINGS
     card = {"card_id": "a", "year": "1981", "price_ungraded": "12.00", "price_psa9": "120.00", "dpi": "600",
+            "price_product": prices.BY_HAND,
             "centering_worst": "55", "condition_grade": "9", "corners_seen": "2"}
     assert app.closer_look(card, settings, 600) == "2 of 4 front corners seen"
     unseen = card | {"corners_seen": "0", "condition_grade": ""}
@@ -2792,6 +2795,7 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
 
     columns, rows = app.read_catalogue(library)
     common = dict(year="1981", brand="FLEER", price_ungraded="12.00", price_psa9="120.00", centering_worst="55",
+                  price_product=prices.BY_HAND,
                   condition_grade="9", back_corners_seen="4", feed_edge_ceilings="[]")
     rows[0].update(common, card_number="57", player="NOLAN RYAN", card_code="1981-FLEER-57-RYAN", corners_seen="2",
                    price_psa9="320.00")

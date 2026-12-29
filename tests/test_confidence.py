@@ -205,7 +205,7 @@ def test_a_ten_takes_every_front_corner_from_a_fine_scan(tmp_path):
     assert "limited image resolution" in app_cards.card_view(row)["grade_review"]["limiter"]
     assert confidence.review(row, 600, {})["edge_status"] != "pending"
     # the card stays on the list of those to look at more closely
-    row.update(price_ungraded="5", price_psa9="400")
+    row.update(price_ungraded="5", price_psa9="400", price_product=prices.BY_HAND)
     settings = {"fee": 25, "min_gain": 20}
     assert app_cards.closer_look(row, settings, 600) == "2 of 4 front corners seen at 500 dpi or more"
     # ... until a fine scan has shown the other two as well
@@ -233,7 +233,7 @@ def test_a_fine_front_does_not_claim_coarse_back_corners(tmp_path, reverse):
         "back top-left corner (coarse)", "back top-right corner (coarse)"]
     review = confidence.review(row, 600, {})
     assert review["level"] == "moderate" and "coarser scan" in review["explanation"]["support"]
-    row.update(price_ungraded="5", price_psa9="400")
+    row.update(price_ungraded="5", price_psa9="400", price_product=prices.BY_HAND)
     assert app_cards.closer_look(row, {"fee": 25, "min_gain": 20}, 600) == "2 of 4 back corners seen at 500 dpi or more"
 
 

@@ -82,6 +82,7 @@ NOTE_NO_GUIDE = "the price guide does not cover this set yet"
 NOTE_BY_NUMBER = "looked up by its card number alone: the card's name was not read with certainty"
 NOTE_COMPARISON = "Comparison only. Confirm the complete title and printing before using this price."
 CHECK_QUOTE = "Confirm the player and printing, then refresh the local price or enter your own."
+NEEDS_RAW = "Add the ungraded price before comparing gains."
 
 
 class PriceError(Exception):
@@ -318,11 +319,30 @@ def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], li
     return GuideQuote(entry, amounts, dearest, omitted)
 
 
+def _identity_issue(row: dict) -> bool:
+    """A stored code and a product warning cannot be overruled by recomputing the price signature."""
+    if any(NOTE_PRODUCT.casefold() in (row.get(field) or "").casefold()
+           for field in ("identify_note", "read_warning")):
+        return True
+    if not row.get("card_id"):
+        return False
+    fields = [row.get(key) for key in identify.CODE_FIELDS]
+    if not all(isinstance(v, str) and v.strip() for v in fields):
+        return True
+    code = row.get("card_code") or ""
+    if not isinstance(code, str):
+        return True
+    # Early catalogue codes kept the apostrophe in titles such as 1963 MVP'S.
+    prefix, split, title = code.rpartition("-")
+    normalized = prefix + split + title.replace("'", "").replace("’", "")
+    return not split or normalized != identify.card_code(*fields)
+
+
 def _resolved_printing(row: dict, chosen: dict, matches: list[dict], listed: list[dict]) -> bool:
     """A plausible search result is insufficient to fund a submission."""
     player = row.get("player") or ""
     name, label = printing_label(player)
-    if not name or not (row.get("card_code") or "").strip() or not all(_key(row)):
+    if not name or not (row.get("card_code") or "").strip() or not all(_key(row)) or _identity_issue(row):
         return False
     if _needs_printing(player, matches, listed, compare=False):
         return False
@@ -369,8 +389,8 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
     if (row.get("read_warning") or (row.get("front_file") and row.get("back_file"))) and (
             conflict := match_evidence.pair_hold(row)):
         return result | {"price_note": conflict}, None
-    if not row.get("card_code") and (row.get("identify_note") or "").startswith(NOTE_PRODUCT):
-        return result | {"price_note": row["identify_note"]}, None
+    if any(NOTE_PRODUCT in (row.get(field) or "") for field in ("identify_note", "read_warning")):
+        return result | {"price_note": row.get("identify_note") or NOTE_PRODUCT}, None
     guide = guide if isinstance(guide, (PriceGuide, pricedb.SqliteGuide)) else PriceGuide(guide)
     key = _key(row)
     listed = guide.cards.get(key, [])
@@ -444,7 +464,7 @@ def _legacy_match(row: dict, product: str) -> bool:
     year, maker, number, player = (row.get(k) or "" for k in ("year", "brand", "card_number", "player"))
     if not all(isinstance(value, str) and value.strip() for value in (year, maker, number, player, product)):
         return False
-    if identify.card_code(year, maker, number, player) != row.get("card_code"):
+    if _identity_issue(row):
         return False
     prefix = f"price guide: {player} #{number}".casefold()
     product = product.casefold()
@@ -455,11 +475,19 @@ def unconfirmed_price(row: dict) -> bool:
     """Never treat a stored comparison or a quote for a previous identity as a current price."""
     product = row.get("price_product") or ""
     binding = row.get("price_binding") or ""
+    note = row.get("price_note") or ""
+    if (NOTE_BY_NUMBER in note or NOTE_COMPARISON in note or "prices are for the cheapest" in note.casefold()
+            or NOTE_PRODUCT in note):
+        return True
     if product == BY_HAND:
         return bool(binding)
-    note = row.get("price_note") or ""
-    if row.get("price_unconfirmed") is True or NOTE_BY_NUMBER in note or NOTE_COMPARISON in note:
+    if row.get("price_unconfirmed") is True:
         return True
+    if row.get("card_id"):
+        if not product.strip():
+            return bool(binding or any(row.get(k) for k in (*PRICE_FIELDS, "price_dearest")))
+        if _identity_issue(row):
+            return True
     if binding:
         return binding == "review" or binding != _binding(row)
     return bool(row.get("card_id") and product and not _legacy_match(row, product))
@@ -614,6 +642,10 @@ def _grading_hold(row: dict) -> str:
         return CHECK_QUOTE
     if issue := confidence.capture_issue(row):
         return issue.advice
+    if row.get("card_id") and not confidence.has_capture(row):
+        if row.get("price_product") != BY_HAND or not own_grade(row):
+            return "Add both images or enter your own grade and prices for a manual comparison."
+        return ""
     if confidence.scan_record(row):
         return confidence.owner_issue(row) if own_grade(row) else confidence.projection_issue(row)
     return ""
@@ -632,7 +664,7 @@ def judged_grade(row: dict) -> tuple[int, float] | None:
     if explicit is not None:
         from card_grading import confidence
 
-        if confidence.has_capture(row):
+        if row.get("card_id") or confidence.has_capture(row):
             column = GRADED_FIELDS.get(explicit)
             return (explicit, amount) if column and (amount := _price(row, column)) else None
     reachable = explicit if explicit is not None else min(max_judged_grade(row), ruled_out_above(row))
@@ -658,6 +690,8 @@ def submission_hold(row: dict, judged: tuple[int, float] | None) -> str:
         return f"Grade {requested} is above the measured limit."
     if not judged or judged[0] != requested:
         return f"Check the price at grade {requested}. A price for another grade cannot be used."
+    if row.get("card_id") and not _price(row, "price_ungraded"):
+        return NEEDS_RAW
     return ""
 
 
@@ -727,7 +761,7 @@ class GradingOutlook:
             return "the guide has only an ungraded price for this card"
         from card_grading import confidence
 
-        if (explicit := own_grade(row) or ai_grade(row)) and confidence.has_capture(row):
+        if (explicit := own_grade(row) or ai_grade(row)) and (row.get("card_id") or confidence.has_capture(row)):
             return f"the guide has no quote at grade {explicit}. Other prices appear in the ladder"
         if (own := own_grade(row)) is not None:
             return f"your grade is PSA {own}, and the guide has no price for that grade or a lower one"
@@ -754,7 +788,7 @@ class GradingOutlook:
         from card_grading import confidence
 
         if (self.judged and gain is not None and gain >= min_gain
-                and (not confidence.has_capture(row) or not submission_hold(row, self.judged))):
+                and (not (row.get("card_id") or confidence.has_capture(row)) or not submission_hold(row, self.judged))):
             caveat = ""
             if primary_grade(row) is None:
                 caveat = ", but its scan says nothing of its condition"
@@ -783,7 +817,7 @@ def _quoted_gain(row: dict, quote: tuple[int, float] | None, fee: float) -> floa
     from card_grading import confidence
 
     raw = _price(row, "price_ungraded")
-    return _gain(quote, raw, fee) if raw or not confidence.scan_record(row) else None
+    return _gain(quote, raw, fee) if raw or not (row.get("card_id") or confidence.scan_record(row)) else None
 
 
 def grading_gain(row: dict, fee: float) -> float | None:
@@ -845,7 +879,8 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None) -> bool:
     # A disputed amount from a legacy catalogue might have been entered by hand.
     # Keep it off the current card and out of the totals without deleting the value during refresh.
     unattributed = not row.get("price_product") and row.get("price_binding") == "review"
-    if pair_flagged(row) or match_evidence.pair_hold(row):
+    if (pair_flagged(row) or match_evidence.pair_hold(row)
+            or any(NOTE_PRODUCT in (row.get(field) or "") for field in ("identify_note", "read_warning"))):
         if not unattributed:
             forget_prices(row)
         return True

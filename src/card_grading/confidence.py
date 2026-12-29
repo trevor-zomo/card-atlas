@@ -180,10 +180,7 @@ def _measurement_issue(row: dict) -> CaptureIssue | None:
 def scan_record(row: dict) -> bool:
     """A saved measurement still belongs to its scan after image columns are omitted."""
     return ("front_file" in row or "back_file" in row or bool(row.get("capture_source"))
-            or bool(row.get("card_id") and any(row.get(k) not in (None, "") for k in (
-                "corners_seen", "back_corners_seen", "measured_sites", "scan_grade", "condition_grade",
-                "centering_worst", "scan_limit", EDGE_COLUMN, scan_backing.COLUMN, scan_backing.MEASURE_MEDIA,
-                scan_backing.ASSESSMENT, "source_digest", "folder_originals"))))
+            or bool(row.get("card_id") and has_capture(row)))
 
 
 def pair_issue(row: dict, *, has_photo: bool = False) -> CaptureIssue | None:
@@ -238,15 +235,24 @@ def fine_scale(row: dict) -> bool:
     return _dpi(row.get("dpi")) >= condition.FINE_DPI and row.get("capture_source") != "photo"
 
 
+_SCAN_TRACES = (
+    "corners_seen", "back_corners_seen", "scan_grade", "condition_grade", "centering_worst", "scan_limit",
+    "centering_left_right", "centering_top_bottom", "condition_note", "corner_wear", "border_marks",
+    "load_id", "dpi", "card_size", "read_source", "read_media_sha256", "scan_pairing", "manifest_sha256",
+    "ai_grade", "ai_expected", "ai_probs", "ai_model", "ai_media_sha256", "ai_evidence_sha256",
+    EDGE_COLUMN, scan_backing.COLUMN, scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT,
+    *(side + "_" + key for side in ("front", "back")
+      for key in ("original", "crop_sha256", "input_sha256", "backing_sha256", "fragment", "fragment_sha256")),
+)
+
+
 def has_capture(row: dict) -> bool:
     """Empty image columns also occur on manual price comparisons without any scans."""
     if any(row.get(key) for key in ("front_file", "back_file", "capture_source", "source_digest",
                                     "folder_originals", "front_backing", "back_backing", "measured_sites")):
         return True
     # Omitting the images of a measured copy cannot turn it into an unbounded manual comparison.
-    return bool(row.get("card_id") and any(row.get(k) not in (None, "") for k in (
-        "corners_seen", "back_corners_seen", "scan_grade", "condition_grade", "centering_worst", "scan_limit",
-        EDGE_COLUMN, scan_backing.COLUMN, scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)))
+    return bool(row.get("card_id") and any(row.get(k) not in (None, "") for k in _SCAN_TRACES))
 
 
 def owner_issue(row: dict) -> str:

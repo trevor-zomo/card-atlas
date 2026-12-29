@@ -26,7 +26,8 @@ def sample(**changes):
                 corners_seen="4", back_corners_seen="4", centering_worst="51", condition_grade="9",
                 condition_note="back top-left corner worn back 0.11 mm", corner_wear="0.11", dpi="600",
                 feed_edge_ceilings="[]", ai_grade="9", ai_probs=grader.format_probs({9: 1}),
-                price_ungraded="12", price_psa8="110", price_psa9="180", price_psa10="500") | changes
+                price_product="price guide: DICK HIMES #303", price_ungraded="12", price_psa8="110",
+                price_psa9="180", price_psa10="500") | changes
 
 
 @pytest.mark.parametrize("change", [

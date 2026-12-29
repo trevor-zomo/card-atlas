@@ -213,7 +213,11 @@ def test_import_sportscardspro_csv_fills_psa8_checklist_and_preserves_across_csv
     assert (rows[0]["price_ungraded"], rows[0]["price_psa7"], rows[0]["price_psa8"], rows[0]["price_psa9"]) == (
         "75.00", "250.00", "1150.00", "2900.00"
     )
-    assert prices.judged_grade(rows[0]) == (8, 1150.0)
+    # A standalone guide still shows the historical grade 8 comparison.
+    # The image-free catalogue entry cannot recommend a physical submission.
+    guide_only = {k: v for k, v in rows[0].items() if k != "card_id"}
+    assert prices.judged_grade(guide_only) == (8, 1150.0)
+    assert prices.judged_grade(rows[0]) is None and prices.submission_quote(rows[0]) is None
     assert (rows[1]["price_ungraded"], rows[1]["price_psa8"], rows[1]["price_psa9"], rows[1]["price_psa10"]) == (
         "2.25", "11.50", "32.00", "175.00"
     )

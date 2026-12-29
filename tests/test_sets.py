@@ -78,11 +78,19 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
 
 
 def test_vintage_prices_round_trip_through_free_lists_sqlite_catalogue_and_offline_guide(tmp_path):
-    library = make_library(tmp_path, [card("1", "TEST PLAYER", ai_grade="3")])
+    from card_grading import grader, scan_backing
+
+    measured = card("1", "TEST PLAYER", front_file="a.jpg", back_file="b.jpg", dpi="600",
+                    corners_seen="4", back_corners_seen="4", condition_grade="7", centering_worst="54",
+                    feed_edge_ceilings="[]", measured_sites="|".join(s + " corner" for s in sorted(scan_backing.SITES)),
+                    ai_grade="3", ai_probs=grader.format_probs({3: 1.0}))
+    measured[grader.AI_EVIDENCE] = grader._evidence(measured, result=True)
+    library = make_library(tmp_path, [measured])
     sets.add_set(library, "1981", "Fleer", ["Test Player #1|2|90|100|80|70|60|Sales|50|40|30|20|10"])
     assert prices.price_library(library) == (1, 1)
     row, = read(library / "cards.csv")
     assert prices.judged_grade(row) == (3, 30)
+    assert prices.judged_grade(row | dict(front_file="", back_file="")) is None
     assert [row[f"price_psa{n}"] for n in range(1, 11)] == [f"{n}0.00" for n in range(1, 11)]
     exported = offline.guide_export(library)["sets"][0]["cards"][0]
     assert exported["psa1"] == "10.00" and exported["psa5"] == "50.00"
@@ -361,10 +369,11 @@ def test_a_checklist_correction_separates_the_measurements_of_mismatched_scans(t
 
 
 def test_the_inventory_says_what_is_there_and_what_is_missing(tmp_path, capsys):
-    rows = [card("650", "REGGIE JACKSON", "box01-0001", price_ungraded="1.86"),
-            card("650", "REGGIE JACKSON", "box01-0002", price_ungraded="1.86"),
+    guide = "price guide: REGGIE JACKSON #650"
+    rows = [card("650", "REGGIE JACKSON", "box01-0001", price_product=guide, price_ungraded="1.86"),
+            card("650", "REGGIE JACKSON", "box01-0002", price_product=guide, price_ungraded="1.86"),
             card("650", "REGGIE JACKSON", "box01-0003", duplicate="rescan"),          # the same card once more
-            card("200", "TOM SEAVER", "box01-0004", value="5.00", price_ungraded="1.44"),
+            card("200", "TOM SEAVER", "box01-0004", value="5.00", price_product=prices.BY_HAND, price_ungraded="1.44"),
             card("999", "NO SUCH CARD", "box01-0005"),
             card("228", "GEORGE BRETT", "box01-0006") | {"year": "1975", "brand": "TOPPS"}]
     library = make_library(tmp_path, rows)

@@ -55,7 +55,8 @@ def saved(tmp_path, monkeypatch):
     assert app_cards.intact_sources(lib, row) and not grader.batch_eligible(row)
     # Simulate a completed assessment and a concentrated model result from a previous session.
     row.update(card_code="1976-TOPPS-303-HIMES", player="DICK HIMES", year="1976", brand="TOPPS",
-               card_number="303", price_ungraded="4.00", price_psa9="200.00", triage="submit",
+               card_number="303", price_product="price guide: DICK HIMES #303",
+               price_ungraded="4.00", price_psa9="200.00", triage="submit",
                corners_seen="4", back_corners_seen="4", condition_grade="9", centering_worst="54",
                scan_grade="9", feed_edge_ceilings="[]", ai_grade="9", ai_probs=grader.format_probs({9: 1.0}))
     assert grader.batch_eligible(row)
@@ -151,8 +152,9 @@ def test_identification_conflict_is_a_real_hold_before_any_model_or_export(saved
     api = saved
     columns, (row,) = app.read_catalogue(api.library)
     row.update(dict.fromkeys((*app_cards.CODE_FIELDS, "card_code"), ""))
-    if hand:
-        row.update(price_product=prices.BY_HAND)
+    # The automatic case represents an older, unattributed ladder whose amounts must survive review.
+    row.update(price_product=prices.BY_HAND if hand else "")
+    assert prices.unconfirmed_price(row) == (not hand)
     app.write_catalogue(api.library, columns, [row])
     row, = app.read_catalogue(api.library)[1]
     cid = row["card_id"]

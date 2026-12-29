@@ -18,6 +18,7 @@ from card_grading import (
     grader,
     inbox,
     load_history,
+    prices,
     repairs,
     scan_backing,
 )
@@ -29,11 +30,12 @@ def library(tmp_path, monkeypatch):
     common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
                   front_file="images/a.jpg", back_file="images/b.jpg")
     rows = [
-        dict(card_id="early", position=1, card_code="old", price_ungraded="20"),
+        dict(card_id="early", position=1, card_code="old", price_product=prices.BY_HAND, price_ungraded="20"),
         dict(card_id="other", position=2, card_code="other"),
         dict(card_id="one", position=3, load_id="first", card_code="A", value="10"),
         dict(card_id="two", position=4, load_id="first"),
-        dict(card_id="three", position=5, load_id="second", card_code="B", price_ungraded="4.20"),
+        dict(card_id="three", position=5, load_id="second", card_code="B", price_product=prices.BY_HAND,
+             price_ungraded="4.20"),
         dict(card_id="four", position=6, load_id="second", card_code="A", same_as="one", duplicate="rescan",
              value="200"),
         dict(card_id="five", position=7, load_id="second", second_look="review"),

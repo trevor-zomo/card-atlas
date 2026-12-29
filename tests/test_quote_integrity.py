@@ -10,7 +10,8 @@ from test_submission_evidence import exported, sample, saved
 
 
 def named(title="ALEX SMITH", **extra):
-    return sample("7", player=title, card_code=identify.card_code("1975", "TOPPS", "7", title)) | extra
+    return sample("7", player=title, card_code=identify.card_code("1975", "TOPPS", "7", title),
+                  price_product=f"price guide: {title} #7") | extra
 
 
 def line(title="ALEX SMITH", raw="10", grade="150"):
@@ -125,7 +126,7 @@ def test_money_settings_round_each_fee_once_before_queue_and_export(tmp_path):
 def test_existing_price_adapter_cannot_mix_players_printings_or_copy_specific_quotes(tmp_path):
     rows = [named(), named("JON SMITH"), named("ALEX SMITH (GOLD)"), named()]
     for index, row in enumerate(rows):
-        row.update(card_id=f"row-{index}", price_ungraded=str(15 + index), price_psa8="")
+        row.update(card_id=f"row-{index}", price_product="", price_ungraded=str(15 + index), price_psa8="")
     app.write_catalogue(tmp_path, [], rows)
     (tmp_path / pricedb.GUIDE_FILE).write_text(
         "year,brand,card_number,player,price_ungraded,price_psa8,source,as_of\n"

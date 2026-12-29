@@ -185,7 +185,7 @@ def closer_look(row: dict, settings: dict, finest_dpi: float) -> str:
 
 def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: float) -> str:
     row = outlook.row
-    if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+    if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN or miscut.held(row):
         return ""
     if not any(earned is not None and earned >= min_gain for earned in (outlook.gain, outlook.long_gain)):
         # An incomplete inspection can justify another look without valuing the copy at a forecast grade.
@@ -309,7 +309,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     outlook = prices.GradingOutlook(valuation, fee)
     reason = prices.submission_hold(valuation, outlook.judged)
     view["submission_eligible"] = not reason
-    if reason and confidence.has_capture(valuation):
+    if reason and reason != prices.NEEDS_RAW and (valuation.get("card_id") or confidence.has_capture(valuation)):
         # The price ladder remains available, without treating a ceiling as a prediction.
         outlook.judged = outlook.shot = outlook.gain = outlook.long_gain = None
     view["worth"] = money(outlook.worth or None)
@@ -365,7 +365,9 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view.pop(grader.AI_MEDIA, None)
     view.pop(grader.AI_EVIDENCE, None)
     # Use the complete record for site and edge evidence. These fields stay out of the response.
-    view["review_summary"] = card_review.summary(valuation | view, effective_settings, ai_probs)
+    # Suppressing stale model output must not erase the only trace of an earlier scan.
+    view["review_summary"] = card_review.summary(valuation | view, effective_settings, ai_probs,
+                                                 captured=confidence.has_capture(valuation))
     return view
 
 

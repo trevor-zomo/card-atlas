@@ -16,7 +16,8 @@ def sample(cid, **changes):
                front_file=f"images/{cid}_front.jpg", back_file=f"images/{cid}_back.jpg", centering_worst="55",
                condition_grade="9", feed_edge_ceilings="[]", corners_seen="4", back_corners_seen="4",
                measured_sites="|".join(s + " corner" for s in sorted(scan_backing.SITES)),
-               own_grade="8", price_ungraded="10.00", price_psa8="150.00", triage="submit")
+               own_grade="8", price_ungraded="10.00", price_psa8="150.00", triage="submit",
+               price_product=f"price guide: TEST PLAYER #{cid}")
     return row | changes
 
 

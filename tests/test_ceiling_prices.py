@@ -17,7 +17,7 @@ def test_a_personal_valuation_does_not_supply_a_missing_raw_quote():
 
 def test_owner_can_check_an_exact_quote_while_the_pair_awaits_measurement():
     row = dict(card_id="B-1", card_code="KNOWN", front_file="f.jpg", back_file="b.jpg", dpi="300",
-               price_ungraded="10", price_psa9="120", own_grade="9", triage="submit")
+               price_ungraded="10", price_psa9="120", own_grade="9", triage="submit", price_product=prices.BY_HAND)
     view = app_cards.card_view(row)
     assert (view["judged_grade"], view["judged_price"]) == ("9", "120.00")
     assert not view["grading_gain"] and not view["worth_grading"] and view["grade_review"]["ai_paused"]
@@ -33,7 +33,7 @@ def test_submission_never_treats_a_missing_raw_quote_as_a_free_card(raw):
     row = dict(card_id="A-1", card_code="CODE", year="1975", front_file="f.jpg", back_file="b.jpg",
                dpi="600", feed_edge_ceilings="[]", corners_seen="4", back_corners_seen="4",
                centering_worst="51", condition_grade="9", own_grade="8", price_ungraded=raw, price_psa8="500",
-               price_psa9="700", triage="submit")
+               price_psa9="700", triage="submit", price_product=prices.BY_HAND)
     view = app_cards.card_view(row)
     assert view["judged_price"] == "500.00" and view["long_price"] == "700.00"
     assert not view["grading_gain"] and not view["long_gain"]

@@ -28,13 +28,14 @@ from synthetic_surround import textured_backing
 
 
 def sample(**changes):
-    row = dict(card_id="A-0001", batch="A", position="1", card_code="1991-TOPPS-1", player="TEST PLAYER",
+    row = dict(card_id="A-0001", batch="A", position="1", card_code="1991-TOPPS-1-PLAYER", player="TEST PLAYER",
                 year="1991", brand="TOPPS", card_number="1", scanned_at="2026-01-03", status="ok",
                 front_file="images/front.png", back_file="images/back.png", dpi="600", capture_source="scanner",
                 centering_worst="52", corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]",
                 condition_grade="10", scan_grade="10", ai_grade="10", ai_model="fixture",
                 ai_probs=grader.format_probs({10: 1}), ai_expected="10.00", triage="submit",
-                price_ungraded="4", price_psa9="100", price_psa10="200") | changes
+                price_product="price guide: TEST PLAYER #1", price_ungraded="4",
+                price_psa9="100", price_psa10="200") | changes
     row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
     return row
 

@@ -14,7 +14,8 @@ def test_submission_csv_labels_visible_limits_and_withholds_stale_readings(tmp_p
     root.mkdir()
     row = dict(card_id="A-1", year="1975", batch="A", triage="submit", dpi="600", note="owner note",
                centering_worst="69", condition_grade="8", scan_grade="8", feed_edge_ceilings="[]",
-               corners_seen="2", back_corners_seen="2", price_ungraded="0.92", price_psa8="500",
+               corners_seen="2", back_corners_seen="2", price_product=prices.BY_HAND,
+               price_ungraded="0.92", price_psa8="500",
                backing_sites="front top-left|front top-right", backing_review="back bottom-left|back bottom-right")
     for side, color in (("front", "red"), ("back", "blue")):
         row[side + "_file"] = f"images/{side}.png"

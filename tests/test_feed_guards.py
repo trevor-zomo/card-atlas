@@ -17,6 +17,7 @@ from card_grading import (
     grading_center,
     guided,
     measurement_review,
+    prices,
     protection,
     rescan_center,
     sane_client,
@@ -219,6 +220,23 @@ def test_no_substitution_after_device_selection(api, monkeypatch, devices):
 
 
 @pytest.mark.parametrize("pilot", [True, False])
+def test_unattributed_price_stops_a_feeder_rescan_before_discovery(api, pilot):
+    row, = capture.import_folder(pair(api.library / "source"), api.library, "Box")
+    columns, rows = app.read_catalogue(api.library)
+    rows[0].update(price_ungraded="0.15", price_product="")
+    app.write_catalogue(api.library, columns, rows)
+    options = OPTIONS | dict(second_look=True, rescan_target=row["card_id"],
+                             rescan_revision=api.library_revision())
+    if pilot:
+        options["pilot_cards"] = 1
+    with pytest.raises(ApiError, match="Confirm the player and printing") as error:
+        api.scan(options, pilot=pilot)
+    assert int(error.value.status) == 412
+    assert not list((api.library / ".scan_requests").glob("*.started"))
+    assert rescan_center.prepare(api.library, options)["rescan_target"] == row["card_id"]
+
+
+@pytest.mark.parametrize("pilot", [True, False])
 @pytest.mark.parametrize("selection", ["direct", "guided", "closer", "during_discovery"])
 def test_recorded_crease_excludes_a_physical_copy_but_keeps_file_import(api, monkeypatch, selection, pilot):
     # Address a specific inexpensive card using each rescan path. Nothing may reach scan_pages.
@@ -230,7 +248,7 @@ def test_recorded_crease_excludes_a_physical_copy_but_keeps_file_import(api, mon
                dpi="600", front_file="images/front.png", back_file="images/back.png",
                corners_seen="2", back_corners_seen="2",
                feed_edge_ceilings="[]", centering_worst="53", condition_grade="6", scan_grade="6", own_grade="7",
-               price_ungraded="0.15")
+               price_product=prices.BY_HAND, price_ungraded="0.15")
     app.write_catalogue(api.library, [], [row])
     record = dict(stamp="1", locations=["front top-left corner"], reason="Check corner.", priority=0, manual=True)
     catalogue.commit_review(api.library, lambda db: measurement_review.save_record(db, "1", record))

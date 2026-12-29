@@ -11,7 +11,9 @@ from card_grading.app_settings import ApiError
 
 
 def report(**changes):
-    row = dict(card_id="card-1", card_code="EXAMPLE", front_file="f.jpg", back_file="b.jpg", dpi="600",
+    row = dict(card_id="card-1", card_code="1976-TOPPS-7-PLAYER", front_file="f.jpg", back_file="b.jpg", dpi="600",
+               year="1976", brand="TOPPS", card_number="7", player="TEST PLAYER",
+               price_product="price guide: TEST PLAYER #7",
                corners_seen="4", back_corners_seen="4", centering_worst="56", condition_grade="8",
                feed_edge_ceilings="[]", price_ungraded="10.00", price_psa8="100.00", price_psa9="125.00")
     row.update(changes)
@@ -22,17 +24,22 @@ def report(**changes):
 
 
 def test_each_card_view_reuses_one_outlook_and_refreshes_after_edits():
-    row = dict(card_id="one", card_code="CODE", own_grade="7", ai_grade="9", dpi="300",
-               price_ungraded="2", price_psa6="90", price_psa8="125", price_psa9="200")
+    row = dict(card_id="one", card_code="CODE", own_grade="7", dpi="300",
+               front_file="f.jpg", back_file="b.jpg", corners_seen="4", back_corners_seen="4",
+               centering_worst="55", condition_grade="9", feed_edge_ceilings="[]", price_product=prices.BY_HAND,
+               price_ungraded="2", price_psa6="90", price_psa7="90", price_psa8="125", price_psa9="200")
     with (patch.object(prices, "judged_grade", wraps=prices.judged_grade) as judged,
           patch.object(prices, "long_shot", wraps=prices.long_shot) as shot):
         view = app_cards.card_view(row)
         assert judged.call_count == shot.call_count == 1
-    assert view["judged_grade"] == "6" and view["grading_gain"] == "63.00"
+    assert view["judged_grade"] == "7" and view["grading_gain"] == "63.00"
     assert view["long_grade"] == "8" and view["long_gain"] == "98.00"
-    assert "PSA 6" in view["set_aside"] and view["closer_look"]
-    assert [(r["grade"], r["mark"]) for r in view["ladder"] if r["mark"]] == [("6", "judged"), ("8", "long")]
-    assert view["review_summary"]["comparison"]["price"] is None  # no exact 7 price
+    assert "PSA 7" in view["set_aside"] and view["closer_look"]
+    assert [(r["grade"], r["mark"]) for r in view["ladder"] if r["mark"]] == [("7", "judged"), ("8", "long")]
+    missing = app_cards.card_view(row | {"price_psa7": ""})
+    assert missing["review_summary"]["comparison"]["price"] is None
+    assert not missing["judged_grade"] and not missing["grading_gain"] and not missing["long_gain"]
+    assert "PSA 6" not in missing["set_aside"] and not missing["submission_eligible"]
 
     row.update(own_grade="8", price_psa8="103")
     edited = app_cards.card_view(row, app_cards.DEFAULT_SETTINGS | {"fee": 35})
@@ -98,6 +105,7 @@ def test_comparison_prices_the_selected_grade_in_cents_and_keeps_the_limit_separ
     missing = report(ai_grade="5", price_psa4="150", price_psa6="250")["comparison"]
     assert missing["grade"] == 5 and missing["price"] is missing["net"] is missing["gain"] is None
     row = {"card_id": "test", "card_code": "A", "own_grade": "1", "price_psa1": "9.95", "price_ungraded": "1.99"}
+    row["price_product"] = prices.BY_HAND
     free = app_cards.card_view(row, {"fee": 0, "min_gain": 2, "keep_value": 0})["review_summary"]["comparison"]
     assert (free["fee"], free["net"], free["gain"]) == (0, 995, 796)
 

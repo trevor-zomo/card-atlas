@@ -32,7 +32,7 @@ def api(tmp_path, monkeypatch):
                    status="ok", dpi="600", centering_worst="56", condition_grade="8", feed_edge_ceilings="[]",
                    corners_seen="4", back_corners_seen="4", own_grade="8", ai_grade="8", ai_model="frozen-model",
                    ai_probs=grader.format_probs({8: 1}),
-                   price_ungraded="10.00", price_psa6="28.00", price_psa7="35.00",
+                   price_product=prices.BY_HAND, price_ungraded="10.00", price_psa6="28.00", price_psa7="35.00",
                    price_psa8=str(150 - 25 * n), price_psa10="499.00")
         for side in ("front", "back"):
             rel = f"images/{cid}_{side}.jpg"
