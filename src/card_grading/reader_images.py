@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
@@ -16,8 +17,9 @@ _CHANGED = "The saved pair changed during reading. Check both images in Identifi
 class ReadPair:
     """Use the observed bytes for rotation and verify both files inside the write transaction."""
 
-    def __init__(self, library: Path, row: dict, images: tuple[bytes, bytes]):
+    def __init__(self, library: Path, row: dict, images: tuple[bytes, bytes], checking: Callable[[], None]):
         self.root = library.resolve()
+        self.check_source = checking
         self.scanned = row.copy()
         self.inputs = {row[f"{side}_file"]: data for side, data in zip(("front", "back"), images, strict=True)}
         self.expected = {name: hashlib.sha256(data).hexdigest() for name, data in self.inputs.items()}
@@ -61,3 +63,4 @@ class ReadPair:
         self.check()
         if not intact_originals(self.root, self.scanned):
             raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        self.check_source()

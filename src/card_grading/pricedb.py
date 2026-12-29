@@ -186,6 +186,7 @@ CREATE TABLE IF NOT EXISTS guide (
 );
 CREATE INDEX IF NOT EXISTS idx_guide_card ON guide (year, brand_key, number_key);
 CREATE INDEX IF NOT EXISTS idx_guide_set ON guide (year, brand_key);
+CREATE INDEX IF NOT EXISTS idx_guide_number ON guide (number_key);
 """
 
 
@@ -373,7 +374,8 @@ def _file_sig(path: Path) -> str:
     if not path.is_file():
         return ""
     st = path.stat()
-    return f"{st.st_mtime_ns}:{st.st_size}"
+    # A replacement can preserve both length and modification time. Include in-place edits as well.
+    return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
 
 
 def _init_db(conn: sqlite3.Connection) -> None:
@@ -805,7 +807,7 @@ class SqliteChecklist(_SqliteView):
         self._cache_cards: dict[tuple[str, str, str], dict | None] = {}
         self._cache_numbered: dict[str, list[dict]] = {}
         self._cache_year_numbered: dict[tuple[str, str], list[dict]] = {}
-        self._price_products: dict[tuple[str, str], list[dict]] = {}
+        self._price_products: dict[tuple[str | None, str], list[dict]] = {}
         self._guide_numbers: dict[tuple[str, str], dict[tuple[str, ...], set[str]]] = {}
         self._guide_ready: bool | None = None
         self._has_db = ensure_synced(library, sync_guide=False, sync_checklist=True)
@@ -848,8 +850,8 @@ class SqliteChecklist(_SqliteView):
                        FROM checklist WHERE year=? AND number_key=?""", key)
             return self._cache_year_numbered[key]
 
-    def price_only_products(self, year: str, number: str) -> list[dict]:
-        """Extra titles can warn about an ambiguous product, never supply a checklist identity."""
+    def price_only_products(self, year: str | None, number: str) -> list[dict]:
+        """Use extra titles only to veto a match. An uncertain year requires checking all years."""
         if not self._guide_available():
             return []
         key = year, number
@@ -857,10 +859,11 @@ class SqliteChecklist(_SqliteView):
             if key not in self._price_products:
                 rows = self._query(
                     """SELECT g.year, g.brand, g.card_number, g.player FROM guide AS g
-                       WHERE g.year=? AND g.number_key=? AND NOT EXISTS (
+                       WHERE g.number_key=? AND (? IS NULL OR g.year=?) AND NOT EXISTS (
                            SELECT 1 FROM checklist AS c WHERE c.year=g.year AND c.brand_key=g.brand_key
-                           AND c.number_key=g.number_key)""", key)
-                self._price_products[key] = [entry | {"player": " ".join(guide_label(entry)[0])} for entry in rows]
+                           AND c.number_key=g.number_key)""", (number, year, year))
+                self._price_products[key] = [entry | {"player": " ".join(guide_label(entry | {"player": alias})[0])}
+                                             for entry in rows for alias in entry["player"].split(NAMES_SEPARATOR)]
             return self._price_products[key]
 
     @property

@@ -218,8 +218,10 @@ WRONG_NUMBER = "The number read from the back differs from the suggestion. Check
 WRONG_FRONT = "The name read from the front differs from the suggestion. Check the spelling and number."
 WRONG_BACK = "The name read from the back differs from the suggestion. Check the spelling and number."
 REPEATED_FACE = "Both pictures appear to show the same side. Check the front and back."
+PAIR_DISPUTED = "The reader flagged a disagreement. Compare the front and back before confirming."
+SPORT_CONFLICT = "The printed position does not match the sport. Check the set and both faces."
 PAIR_WARNINGS = {
-    REPEATED_FACE,
+    REPEATED_FACE, PAIR_DISPUTED, SPORT_CONFLICT,
     FRONT_UNCONFIRMED, SET_UNCONFIRMED, CLUB_CONFLICT, DIFFERENT_NAMES, WRONG_NUMBER, WRONG_FRONT, WRONG_BACK,
     SIZE_WARNING, SIZE_MISMATCH,
     CLUB_UNCONFIRMED,
@@ -291,7 +293,7 @@ def face_conflict(row: dict) -> str:
             and prices._key(row | {"card_number": row["read_number"]})[2] != prices._key(row)[2]):
         return WRONG_NUMBER
     player = identify._words(row.get("player") or "")
-    if (row.get("team") and "TEAM" in player and identify.is_team_card(row.get("player") or "")
+    if (row.get("team") and identify.is_team_card(row.get("player") or "")
             and identify.club_of(row["player"]) != identify.team_name(row["team"])):
         return CLUB_CONFLICT
     if front and front != player:

@@ -131,30 +131,53 @@ def _repeated(front: bytes, back: bytes) -> bool:
         return front == back or reader_pair.repeated_face(a, b)
 
 
+def _wrong_sport(reading: dict) -> bool:
+    """A clear position can contradict a checklist. Never infer a product from a position."""
+    # As with sets.product_warning, unqualified checklist brands denote baseball.
+    brand = (reading.get("brand") or "").lower().split()
+    if not brand:
+        return False
+    sport = brand[-1] if brand[-1] in pricedb.SPORTS else "baseball"
+    position = " ".join((reading.get("player_position") or "").split()).title()
+    if position in {"Point Guard", "Shooting Guard", "Small Forward", "Power Forward"}:
+        return sport != "basketball"
+    if position in identify.OTHER_POSITIONS - {"Center"}:
+        return sport != "football"
+    return sport != "baseball" and position in set(identify.POSITIONS.values()) - {"Coach", "Manager"}
+
+
 def _supported(reading: dict, checklist) -> bool:
-    """The back need not spell the player's name, but it must provide the same printed number."""
+    """Require two independent name readings, a printed number and a single matching product."""
     proof = reading["evidence"]
     name = identify._words(reading["player"])
     key = pricedb.card_key(reading)
     if (not proof["sure"] or proof["twin"] or proof["warning"] or reading["identify_note"]
             or not all(key) or not name or identify._words(proof["front"]) != name
-            or (proof["back"] and identify._words(proof["back"]) != name)
+            or identify._words(proof["back"]) != name or _wrong_sport(reading)
             or not proof["number"] or pricedb.card_key(reading | {"card_number": proof["number"]}) != key
             or match_evidence.device_conflict(reading, proof) or sets.product_warning(reading, checklist)):
         return False
     entry = checklist.cards.get(key)
     if not entry or identify._words(entry["player"]) != name:
         return False
-    # Avoid choosing between the same printed name and number on two products using the winning score alone.
-    return not any(pricedb.card_key(other) != key and identify._words(other["player"]) == name
-                   for other in checklist.numbered.get(key[2], []))
+    # Another year or publisher in the guide can disprove uniqueness, even without a separate checklist.
+    extras = checklist.price_only_products(None, key[2]) if isinstance(checklist, pricedb.SqliteChecklist) else ()
+    for other in (*checklist.numbered.get(key[2], ()), *extras):
+        if pricedb.card_key(other) != key and any(identify._words(alias) == name
+                                                for alias in other["player"].split(sets.NAMES_SEPARATOR)):
+            return False
+    return True
 
 
 def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict,
-           images: tuple[bytes, bytes]) -> tuple[str, bool]:
+           images: tuple[bytes, bytes], revision: str) -> tuple[str, bool]:
     """Use the same locked activity and media transactions as a read from an Apple client."""
     stamp = activity.version(row)
-    observed = reader_images.ReadPair(app.library, row, images)
+
+    def observed_pair():
+        return reader_images.ReadPair(app.library, row, images, lambda: _check_library(app, key, revision))
+
+    observed = observed_pair()
     if decision == "repeat":
         reading = {"read_by": "Image check", "identify_note": match_evidence.REPEATED_FACE,
                    "evidence": {"warning": match_evidence.REPEATED_FACE}}
@@ -167,8 +190,17 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
     reading = identity_review._device_pair(payload | {"review_only": True})
     if reading["read_by"] != "Mac":
         raise ApiError(reader_pipe.BAD_REPLY)
+    conflict = match_evidence.review_conflict(reading)
+    warning = ""
+    if not conflict:
+        if decision == "dispute":
+            warning = match_evidence.PAIR_DISPUTED
+        elif decision == "identify" and _wrong_sport(reading):
+            warning = match_evidence.SPORT_CONFLICT
+    if warning:
+        reading = reading | {"evidence": reading["evidence"] | {"warning": warning, "sure": False}}
     payload = payload | {"reading": reading}
-    if match_evidence.review_conflict(reading):
+    if conflict:
         app.device_read_card(cid, payload | {"review_only": True, "_version": stamp, "version": version},
                              library_key=key, observed=observed)
         return "review", False
@@ -179,13 +211,18 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
                                 "back_rotation": payload["back_rotation"]}, library_key=key, observed=observed)
         except (prices.PriceError, pricedb.PriceDbError):
             # Recheck the pre-rotation inputs after the media journal rolls back. Keep the text for review.
-            observed = reader_images.ReadPair(app.library, row, images)
+            observed = observed_pair()
             identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"},
                                    observed=observed)
             return "pricing", False
         if result.get("card_code") and not result.get("identify_note"):
             return "identified", bool(result.get("price_ungraded") and not prices.unconfirmed_price(result))
         return "review", False
+    if decision == "identify" and not reading["evidence"]["warning"] and not reading["identify_note"]:
+        reason = ("Check the printed name on the back before choosing the set."
+                  if not reading["evidence"]["back"] else "Confirm the name, year, maker and printed number.")
+        payload["reading"] = reading | {"evidence": reading["evidence"] |
+                                        {"warning": prices.NOTE_PRODUCT + " " + reason, "sure": False}}
     identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"},
                            observed=observed)
     return "review", False
@@ -239,7 +276,8 @@ def start(app, body: dict, key: str | None) -> dict:
                                     raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
                                 if job.stop.is_set():
                                     break
-                                result, priced = _store(app, key, cid, version, current, decision, payload, images)
+                                result, priced = _store(app, key, cid, version, current, decision, payload,
+                                                        images, revision)
                                 job.card_ids.append(cid)
                                 counts[result] += 1
                                 counts["priced"] += int(priced)

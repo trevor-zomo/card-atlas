@@ -2,7 +2,9 @@
 
 import contextlib
 import copy
+import csv
 import json
+import os
 import shlex
 import sys
 import time
@@ -17,6 +19,7 @@ from card_grading import (
     capture,
     dashboard,
     identity_drafts,
+    identity_review,
     local_reader,
     match_evidence,
     prices,
@@ -31,7 +34,7 @@ service = fixture_api
 KEEP_ORIGINAL = capture.keep_original
 ROUTE = "/api/identities/local/v1"
 READ = dict(ROSE, team="Reds", player_position="", read_by="Mac", identify_note="",
-            evidence=dict(front="Pete Rose", back="", number="320", sure=True, twin=False, warning=""))
+            evidence=dict(front="Pete Rose", back="Pete Rose", number="320", sure=True, twin=False, warning=""))
 PAIR = dict(reading=READ, suggestions=[ROSE], front_rotation=0, back_rotation=0)
 
 
@@ -439,3 +442,97 @@ def test_stop_before_guide_finishes_keeps_the_entire_selection_unread(enabled, m
         job = wait(enabled)
     assert job.cancelled and job.state == "done" and not job.done and "card_ids" not in job.as_dict()
     assert plan(enabled) == body
+
+
+@pytest.mark.parametrize("mode", ["bare-name", "alias", "price-only", "other-year", "wrong-sport", "wrong-team",
+                                  "disputed", "missing-back", "unknown-maker", "unrelated", "exact-team"])
+def test_mac_reader_checks_other_issuers_both_face_names_and_the_sport(enabled, monkeypatch, mode):
+    reading = copy.deepcopy(READ)
+    if mode in ("bare-name", "alias"):
+        lines = ["Pete Rose #320"]
+        if mode == "alias":
+            lines.insert(0, "Peter Rose #320")
+        sets.add_set(enabled.library, "1975", "O-Pee-Chee", lines, "fixture")
+    elif mode in ("price-only", "other-year", "unrelated"):
+        year = "1976" if mode == "other-year" else "1975"
+        title = "Johnny Bench" if mode == "unrelated" else "Peter Rose | Pete Rose"
+        with (enabled.library / prices.GUIDE_FILE).open("a", newline="") as out:
+            csv.DictWriter(out, fieldnames=prices.GUIDE_COLUMNS).writerow(
+                dict(year=year, brand="O-Pee-Chee", player=title, card_number="320", price_ungraded="55"))
+    elif mode in ("wrong-team", "exact-team"):
+        sets.add_set(enabled.library, "1975", "Topps", ["Chicago Cubs #320|2.50"], "fixture")
+        reading.update(player="CHICAGO CUBS", team="Cubs" if mode == "exact-team" else "Royals")
+        reading["evidence"].update(front="Chicago Cubs", back="Chicago Cubs")
+    elif mode == "missing-back":
+        reading["evidence"]["back"] = ""
+    elif mode == "wrong-sport":
+        reading["player_position"] = "Defensive Tackle"
+    elif mode == "unknown-maker":
+        reading["brand"] = "Bowman"
+    payload = PAIR | {"reading": reading, "suggestions": [{k: reading[k] for k in ROSE}]}
+    answer(monkeypatch, "dispute" if mode == "disputed" else "identify", payload)
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and not job.problem and job.as_dict()["card_ids"] == ["A"], job.as_dict()
+    row = rows(enabled)[0]
+    if mode in ("unrelated", "exact-team"):
+        assert row["card_code"] and row["price_ungraded"] == "2.50"
+        return
+    assert not row.get("card_code") and not row.get("price_ungraded")
+    detail = identity_review.detail(enabled, "A")
+    assert detail["status"] == "review" and detail["warning"] and not detail["quick"], detail
+    assert detail["check_pair"] == (mode in ("wrong-team", "wrong-sport", "disputed"))
+
+
+@pytest.mark.parametrize("method", ["replace", "rewrite"])
+@pytest.mark.parametrize("when", ["read", "commit"])
+def test_guide_change_preserving_mtime_and_length_cannot_bind_an_older_reader_reply(enabled, monkeypatch, method, when):
+    guide = enabled.library / prices.GUIDE_FILE
+    old = guide.stat()
+
+    def change():
+        data = guide.read_bytes()
+        assert b"2.50" in data
+        path = guide.with_suffix(".new") if method == "replace" else guide
+        path.write_bytes(data.replace(b"2.50", b"9.98"))
+        os.utime(path, ns=(old.st_atime_ns, old.st_mtime_ns))
+        if method == "replace":
+            path.replace(guide)
+        assert (guide.stat().st_size, guide.stat().st_mtime_ns) == (old.st_size, old.st_mtime_ns)
+
+    saved = activity._event
+
+    def update(*args, **kwargs):
+        saved(*args, **kwargs)
+        change()
+
+    with monkeypatch.context() as active:
+        if when == "commit":
+            active.setattr(activity, "_event", update)
+        answer(active, callback=change if when == "read" else None)
+        assert post(enabled)[0] == 200
+        job = wait(enabled)
+    assert job.state == ("failed" if when == "read" else "done") and "card_ids" not in job.as_dict()
+    if when == "commit":
+        assert "1 skipped" in job.problem and not activity.recent(enabled.library)["items"]
+    assert not rows(enabled)[0].get("card_code") and not rows(enabled)[0].get("price_ungraded")
+    assert not identity_drafts.records(enabled.library)
+    answer(monkeypatch)
+    assert post(enabled)[0] == 200
+    assert wait(enabled).state == "done"
+    assert rows(enabled)[0]["price_ungraded"] == "9.98"
+
+
+def test_dispute_hides_an_unknown_source_without_deleting_the_saved_amount(enabled, monkeypatch):
+    columns, cards = app.read_catalogue(enabled.library)
+    cards[0].update(price_ungraded="14", price_psa9="250")
+    app.write_catalogue(enabled.library, columns, cards)
+    answer(monkeypatch, "dispute", PAIR | {"reading": READING})
+    assert post(enabled)[0] == 200
+    job = wait(enabled)
+    assert job.state == "done" and "1 saved for review" in job.message
+    row = rows(enabled)[0]
+    assert row["price_ungraded"] == "14" and row["price_psa9"] == "250"
+    current = next(r for r in enabled.state()["cards"] if r["card_id"] == "A")
+    assert current["price_unconfirmed"] and not current["price_ungraded"] and not current["price_psa9"]
+    assert not current["submission_eligible"]

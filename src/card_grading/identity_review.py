@@ -401,9 +401,14 @@ def _device_pair(options: dict) -> dict:
 
 
 def _retire_disputed_quote(row: dict, record: dict) -> bool:
-    """Staging retires known guide prices atomically. Preserve hand and unattributed entries."""
-    if not row.get("price_product") or row["price_product"] == prices.BY_HAND or not prices.disputed_reading(record):
+    """Retire guide prices. Hide unattributed amounts until reconciled without erasing the saved values."""
+    if row.get("price_product") == prices.BY_HAND or not prices.disputed_reading(record):
         return False
+    if not row.get("price_product"):
+        if not any(row.get(k) for k in (*prices.PRICE_FIELDS, "price_dearest")) or row.get("price_binding") == "review":
+            return False
+        row["price_binding"] = "review"
+        return True
     prices.forget_prices(row)
     return True
 
