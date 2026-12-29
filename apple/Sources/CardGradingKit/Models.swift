@@ -581,6 +581,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var backingReview: String?
     public var backingConflicts: String?
     public var centeringConflict: String?
+    var centeringInferred, centeringCropped: String?
     public var measurementHold: String?
     public var closerLook: String
     public var ladder: [LadderRow]
@@ -678,6 +679,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case backingReview = "backing_review"
         case backingConflicts = "backing_conflicts"
         case centeringConflict = "centering_conflict"
+        case centeringInferred = "centering_inferred", centeringCropped = "centering_cropped"
         case measurementHold = "measurement_hold"
         case closerLook = "closer_look"
     }
@@ -1053,6 +1055,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         backingReview = try? c.decode(String.self, forKey: .backingReview)
         backingConflicts = try? c.decode(String.self, forKey: .backingConflicts)
         centeringConflict = try? c.decode(String.self, forKey: .centeringConflict)
+        centeringInferred = try? c.decode(String.self, forKey: .centeringInferred)
+        centeringCropped = try? c.decode(String.self, forKey: .centeringCropped)
         measurementHold = try? c.decode(String.self, forKey: .measurementHold)
         closerLook = c.decodeFlexibleString(.closerLook)
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []

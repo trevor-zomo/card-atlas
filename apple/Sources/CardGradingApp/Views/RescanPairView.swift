@@ -164,15 +164,18 @@ struct RescanPairView: View {
     }
 
     private func metrics(_ card: Card, turned: Bool) -> some View {
-        func ratio(_ value: String) -> String {
-            turned ? value.split(separator: "/").reversed().joined(separator: "/") : value
-        }
-        return VStack(spacing: 3) {
+        VStack(spacing: 3) {
             if !card.cardSize.isEmpty { Text("\(CardLogic.nice(card.cardSize)) size") }
-            if !card.centeringLeftRight.isEmpty { Text("Left/right \(ratio(card.centeringLeftRight))") }
-            if !card.centeringTopBottom.isEmpty { Text("Top/bottom \(ratio(card.centeringTopBottom))") }
-            if !card.cornerWear.isEmpty { Text("Corner wear \(card.cornerWear) mm") }
-            if let marks = card.borderShare { Text("Border marks \(marks)") }
+            if let axes = card.currentCentering?.oriented(halfTurn: turned) {
+                if !axes.leftRight.isEmpty { Text("Left/right \(axes.leftRight)") }
+                if !axes.topBottom.isEmpty { Text("Top/bottom \(axes.topBottom)") }
+            } else {
+                Text("Centering unavailable")
+            }
+            if card.hasCompleteFaces {
+                if !card.cornerWear.isEmpty { Text("Corner wear \(card.cornerWear) mm") }
+                if let marks = card.borderShare { Text("Border marks \(marks)") }
+            }
         }.font(.note).foregroundStyle(AppColors.muted).monospacedDigit()
     }
 

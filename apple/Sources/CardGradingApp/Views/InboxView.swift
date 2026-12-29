@@ -217,7 +217,7 @@ struct InboxView: View {
             parts.append("Back " + (review.backCorners.map { "\($0)/4" } ?? "unknown"))
             if let count = load.coverage?.backing[card.id] { parts.append("\(count)/8 supported") }
             if [.backing, .unverified, .inspect, .rescan].contains(group) {
-                parts.append(FeederReview.displayAdvice(review.advice))
+                parts.append(FeederReview.displayAdvice(card.currentEvidenceNote(review.advice)))
             }
         }
         if group == .copies, !card.sameAs.isEmpty { parts.append("Compare with " + card.sameAs) }

@@ -38,7 +38,7 @@ struct CardDetailView: View {
     // Inspector UI state
     @State private var activeStageSide: String = "front"
     @State private var stageMode: StageOverlayMode = .card
-    @State private var inspectGeometry: CardInspectGeometry?
+    @State private var geometrySample: (key: [String], value: CardInspectGeometry)?
     @State private var loupeSide: String = "front"
     @State private var zoomedSide: String?
     @State private var zoomedCorner: CornerPosition?
@@ -80,8 +80,18 @@ struct CardDetailView: View {
         return idx + 1 < cardIds.count
     }
 
-    private var geometryTaskKey: String {
-        "\(currentId)|\(store.imageVersions[currentId] ?? 0)|\(card?.centeringWorst ?? "")|\(card?.miscut ?? "")|\(card?.protection ?? "")|\(store.serverURLString)|\(store.connectionStatus.isOnline)"
+    private var geometryTaskKey: [String] {
+        let card = self.card
+        return [store.collectionSource, currentId, String(store.imageVersions[currentId] ?? 0),
+                store.connectionStatus.isOnline ? "online" : "offline", card?.captureID ?? "",
+                card?.imageRevision ?? "", card?.frontFile ?? "", card?.backFile ?? "",
+                card?.currentCentering?.label ?? ""]
+    }
+
+    /// A hold can appear while the overlay or lightbox is open, before the next task runs.
+    private var inspectGeometry: CardInspectGeometry? {
+        guard let sample = geometrySample, sample.key == geometryTaskKey else { return nil }
+        return card?.currentCentering?.checkedOverlay(sample.value)
     }
 
     var body: some View {
@@ -237,15 +247,15 @@ struct CardDetailView: View {
             }
             .task(id: geometryTaskKey) {
                 let key = geometryTaskKey
-                inspectGeometry = nil
-                if card?.automaticGradingPaused == true {
+                geometrySample = nil
+                if card?.currentCentering == nil {
                     if card?.isProtected == true || stageMode == .centering { stageMode = .card }
                     return
                 }
                 guard card?.frontFile.isEmpty == false, store.connectionStatus.isOnline else { return }
                 let geometry = await store.loadInspectGeometry(cardId: currentId)
                 guard !Task.isCancelled, key == geometryTaskKey else { return }
-                inspectGeometry = geometry
+                if let geometry { geometrySample = (key, geometry) }
             }
             .onChange(of: store.collectionSource) { _, _ in dismiss() }
             .onChange(of: currentId) { _, _ in
@@ -815,12 +825,13 @@ struct CardDetailView: View {
     }
 
     private func reloadGeometry() {
-        guard card?.automaticGradingPaused != true else { return }
-        let cardId = currentId
+        geometrySample = nil
+        guard card?.currentCentering != nil, store.connectionStatus.isOnline else { return }
+        let cardId = currentId, key = geometryTaskKey
         Task {
-            let key = geometryTaskKey
-            let geometry = await store.loadInspectGeometry(cardId: cardId)
-            if currentId == cardId && key == geometryTaskKey { inspectGeometry = geometry }
+            guard let geometry = await store.loadInspectGeometry(cardId: cardId),
+                  currentId == cardId, key == geometryTaskKey else { return }
+            geometrySample = (key, geometry)
         }
     }
 

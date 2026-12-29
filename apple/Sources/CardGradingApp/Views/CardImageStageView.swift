@@ -370,11 +370,10 @@ struct CenteringOverlayShape: View {
                     .stroke(lineColor, lineWidth: 1.75)
 
                 // L/R and T/B ratio badge at top-center
-                let lRaw = geometry.leftRatio <= 1.0 ? geometry.leftRatio * 100.0 : geometry.leftRatio
-                let tRaw = geometry.topRatio <= 1.0 ? geometry.topRatio * 100.0 : geometry.topRatio
-                let lPct = Int(lRaw.rounded())
+                // The checked overlay is already in percent, including small genuine margins.
+                let lPct = Int(geometry.leftRatio.rounded())
                 let rPct = max(0, 100 - lPct)
-                let tPct = Int(tRaw.rounded())
+                let tPct = Int(geometry.topRatio.rounded())
                 let bPct = max(0, 100 - tPct)
 
                 Text("L/R \(lPct)/\(rPct)  \u{00b7}  T/B \(tPct)/\(bPct)")

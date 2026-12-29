@@ -296,3 +296,144 @@ struct PhotoCaptureTests {
         #expect(CardPhoto.jpeg(Data()) == nil)
     }
 }
+
+@Suite("Current centering from saved evidence")
+struct CurrentCenteringTests {
+    private func card(_ fields: [String: Any] = [:]) throws -> Card {
+        var row: [String: Any] = [
+            "card_id": "A", "front_file": "front.jpg", "back_file": "back.jpg",
+            "centering_left_right": "46/54", "centering_top_bottom": "51/49", "centering_worst": "54",
+            "corners_seen": "4", "back_corners_seen": "4", "own_grade": "6", "condition_note": "Worn edge",
+        ]
+        row.merge(fields) { _, value in value }
+        return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: row))
+    }
+
+    @Test("Both counts and the projection must agree, including after reopening an older snapshot")
+    func heldRowsKeepHistory() throws {
+        let held: [[String: Any]] = [
+            ["protection": "manual"], ["protection": "detected"], ["miscut": "review"],
+            ["front_file": ""], ["back_file": "front.jpg"], ["back_file": ""],
+            ["corners_seen": ""], ["back_corners_seen": ""], ["corners_seen": 5], ["back_corners_seen": "3"],
+            ["edge_review": "front"], ["corner_tip_review": "back"], ["backing_sites": "unverified"],
+            ["backing_conflicts": "front"], ["backing_sites": "front top-right"], ["measurement_hold": "recheck"],
+            ["centering_inferred": "top"], ["centering_cropped": "right"], ["centering_conflict": "back"],
+            ["grade_review": ["ai_paused": true, "front_corners": 4, "back_corners": 4]],
+            ["grade_review": ["action": "verify", "front_corners": 4, "back_corners": 4]],
+            ["grade_review": ["action": "measure", "front_corners": 4, "back_corners": 4]],
+            ["grade_review": ["edge_status": "sensitive", "front_corners": 4, "back_corners": 4]],
+            ["grade_review": ["edge_status": "incomplete", "front_corners": 4, "back_corners": 4]],
+            ["grade_review": ["ai_paused": false, "front_corners": 2, "back_corners": 4]],
+            ["grade_review": ["front_corners": 4]], ["grade_review": ["front_corners": "4", "back_corners": "4"]],
+            ["corners_seen": 2, "grade_review": ["front_corners": 4, "back_corners": 4]],
+        ]
+        for fields in held {
+            let item = try card(fields)
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(item))
+            for value in [item, reopened] {
+                #expect(value.currentCentering == nil && value.savedMatchCentering == nil)
+                #expect(value.centeringLeftRight == "46/54" && value.centeringTopBottom == "51/49")
+                #expect(value.centeringWorst == "54" && value.conditionNote == "Worn edge" && value.ownGrade == "6")
+            }
+        }
+    }
+
+    @Test("A held ratio cannot reappear as a current limiting split in the review summary")
+    func savedLimit() throws {
+        let note = "Limited to 8 by centring at 60/40."
+        let row = try card(["grade_review": ["front_corners": 4, "back_corners": 2, "limiter": note]])
+        #expect(row.gradeReview?.limiter == note)
+        #expect(!row.scanLimitReason.contains("60/40"))
+        let held = try card(["grade_review": ["ai_paused": true, "advice": "Check the back.", "limiter": note]])
+        #expect(held.scanLimitReason == "Check the back.")
+        let advice = "Centering 60 / 40. Check the back."
+        let legacy = try card(["grade_review": ["ai_paused": true, "advice": advice]])
+        #expect(legacy.gradeReview?.advice == advice)
+        #expect(legacy.gradeReviewAdvice == "Centering an unverified split. Check the back.")
+        let message = "2/4 back corners. Centering 60/40, provisional."
+        #expect(legacy.currentEvidenceNote(message) == "2/4 back corners. Centering an unverified split, provisional.")
+        #expect(legacy.currentEvidenceNote("Front centering is provisional.") == "Front centering is provisional.")
+        let valid = try card()
+        #expect(valid.currentEvidenceNote(advice) == advice)
+        let old = try card(["corners_seen": "", "back_corners_seen": ""])
+        #expect(old.currentCentering == nil && old.savedMatchCentering == "46/54 · 51/49")
+    }
+
+    @Test("A half turn changes both axes of an allowed comparison without altering the saved sides")
+    func orientation() throws {
+        for c in [try card(), try card(["grade_review": ["front_corners": 4, "back_corners": 4]]),
+                  try card(["corners_seen": "", "back_corners_seen": "",
+                            "grade_review": ["front_corners": 4, "back_corners": 4]])] {
+            let axes = try #require(c.currentCentering)
+            #expect(axes.worst == 54 && axes.oriented(halfTurn: false).leftRight == "46/54")
+            let turned = axes.oriented(halfTurn: true)
+            #expect(turned.topBottom == "49/51" && turned.leftRight == "54/46")
+            #expect(c.currentCentering?.label == "46/54 · 51/49")
+        }
+        let single = try card(["centering_top_bottom": "", "centering_worst": ""])
+        #expect(single.currentCentering?.label == "46/54")
+        #expect(single.currentCentering?.oriented(halfTurn: true).topBottom == "")
+    }
+
+    @Test("Malformed, impossible, inconsistent and absent splits cannot be ranked or displayed")
+    func invalidSplits() throws {
+        for invalid in ["n/a", "-3/103", "50/50/0", "1/NaN", "0/0", "inf/100", "42/57", "50/50"] {
+            let row = try card(["centering_left_right": invalid])
+            #expect(row.currentCentering == nil && row.savedMatchCentering == nil)
+        }
+        let wide = try card(["card_id": "B", "centering_top_bottom": "66/34", "centering_worst": "66"])
+        let blocked = try card(["card_id": "C", "centering_worst": "50", "protection": "manual"])
+        let partial = try card(["card_id": "D", "centering_worst": "99", "centering_top_bottom": "1/99",
+                                "back_corners_seen": 1])
+        let ok = try card()
+        func ids(_ direction: CardSort) -> [String] {
+            CardLogic.filterAndSort(cards: [blocked, wide, partial, ok], search: "", batch: "",
+                                    filter: .all, sort: direction, activeSet: nil).map(\.cardId)
+        }
+        #expect(ids(.centeringBest) == ["A", "B", "C", "D"])
+        #expect(ids(.centeringWorst) == ["B", "A", "C", "D"])
+    }
+
+    @Test("An overlay needs the current saved pair, matching axes and valid frame geometry")
+    func geometry() throws {
+        let item = try card()
+        let axes = try #require(item.currentCentering)
+        let fresh = CardInspectGeometry(measured: true, width: 750, height: 1050, left: 46, right: 54,
+                                        top: 51, bottom: 49, leftRatio: 45.9, topRatio: 51.2)
+        #expect(axes.checkedOverlay(fresh) == fresh)
+        var legacy = fresh
+        legacy.leftRatio = 0.46
+        legacy.topRatio = 0.51
+        let scaled = try #require(axes.checkedOverlay(legacy))
+        #expect(scaled.leftRatio == 46 && scaled.topRatio == 51)
+        legacy.left = 1
+        #expect(axes.checkedOverlay(legacy) == nil)
+        for value in [0.46, -1, 46.5, 75, 101, .nan, .infinity] {
+            var stale = fresh
+            stale.leftRatio = value
+            #expect(axes.checkedOverlay(stale) == nil)
+        }
+        var invalid = fresh
+        invalid.right = invalid.width - invalid.left
+        #expect(axes.checkedOverlay(invalid) == nil)
+        invalid = fresh
+        invalid.inferredEdge = "top"
+        #expect(axes.checkedOverlay(invalid) == nil)
+        let tiny = try card(["centering_left_right": "1/99", "centering_worst": "99"])
+        var measured = fresh
+        measured.leftRatio = 0.8
+        #expect(tiny.currentCentering?.checkedOverlay(measured)?.leftRatio == 0.8)
+        let missing = try JSONDecoder().decode(CardInspectGeometry.self, from: Data("""
+        {"measured":true,"width":750,"height":1050,"left":3,"right":97,"top":51,"bottom":49,"top_ratio":51}
+        """.utf8))
+        #expect(!missing.measured)
+        for malformed in [["left": "nan"], ["width": "1e93"], ["top": "2.5"], ["right": ""]] {
+            var body = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(fresh)) as? [String: Any])
+            for (key, value) in malformed { body[key] = value.isEmpty ? nil : value }
+            let invalid = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONSerialization.data(withJSONObject: body))
+            #expect(!invalid.measured && axes.checkedOverlay(invalid) == nil)
+        }
+        let held = try card(["grade_review": ["ai_paused": true, "front_corners": 4, "back_corners": 4]])
+        #expect(held.currentCentering?.checkedOverlay(fresh) == nil)
+    }
+}

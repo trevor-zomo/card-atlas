@@ -63,6 +63,7 @@ struct CardGradeReviewSection: View {
 
     private func factorRow(_ factor: GradeExplanation.Factor) -> some View {
         let hasImage = card.hasImage(on: factor.area == "centering" ? "front" : factor.side)
+        let held = factor.area == "centering" && card.currentCentering == nil
         let available = !card.hasCutFlag && hasImage && store.connectionStatus.isOnline
         return Button {
             inspect(factor)
@@ -72,11 +73,12 @@ struct CardGradeReviewSection: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text(factor.name).font(.item.weight(.semibold))
                         Spacer(minLength: 4)
-                        Text(card.aiGradingPaused ? "Paused" : (factor.limit.map { "Up to \($0)" } ?? "Unknown"))
+                        Text(card.aiGradingPaused || held ? "Paused" : (factor.limit.map { "Up to \($0)" } ?? "Unknown"))
                             .font(.note.weight(.semibold)).monospacedDigit()
                     }
-                    Text(factor.detail).font(.note)
-                    if !card.aiGradingPaused && factor.binding {
+                    Text(held ? "Check both faces and the saved border measurements before using a split." : factor.detail)
+                        .font(.note)
+                    if !card.aiGradingPaused && !held && factor.binding {
                         Text("Sets the scan limit").font(.fine.weight(.semibold)).foregroundStyle(AppColors.accent)
                     }
                 }
@@ -87,7 +89,7 @@ struct CardGradeReviewSection: View {
                 }
             }
             .padding(12)
-            .background(!card.aiGradingPaused && factor.binding ? AppColors.accentSoft : AppColors.chipBackground,
+            .background(!card.aiGradingPaused && !held && factor.binding ? AppColors.accentSoft : AppColors.chipBackground,
                         in: RoundedRectangle(cornerRadius: 12))
             .contentShape(Rectangle())
         }
@@ -126,20 +128,20 @@ struct CardGradeReviewSection: View {
                     ForEach(why.factors) { factor in factorRow(factor) }
                 }
             } else if let why = review.explanation {
-                Text(why.support).font(.note).foregroundStyle(AppColors.muted)
-                Text(why.basis).font(.reading)
+                Text(card.currentEvidenceNote(why.support)).font(.note).foregroundStyle(AppColors.muted)
+                Text(card.currentEvidenceNote(why.basis)).font(.reading)
                 ForEach(why.factors) { factor in factorRow(factor) }
                 Text("Would another scan help?").font(.item.weight(.semibold))
-                Text(why.outlook).font(.reading)
+                Text(card.currentEvidenceNote(why.outlook)).font(.reading)
                 if review.action == "rescan" || review.action == "optional" {
-                    Text(FeederReview.displayAdvice(review.advice)).font(.note).foregroundStyle(AppColors.muted)
+                    Text(FeederReview.displayAdvice(card.currentEvidenceNote(review.advice))).font(.note).foregroundStyle(AppColors.muted)
                 }
             } else {
-                Text(review.limiter).font(.reading)
+                Text(card.scanLimitReason).font(.reading)
                 warnings
                 Divider()
                 Text(action).font(.item.weight(.semibold))
-                Text(FeederReview.displayAdvice(review.advice)).font(.note).foregroundStyle(AppColors.muted)
+                Text(FeederReview.displayAdvice(card.currentEvidenceNote(review.advice))).font(.note).foregroundStyle(AppColors.muted)
             }
             if let step = card.gradeAction(expanded: true) {
                 GradeActionButton(action: step, isMeasuring: isMeasuring, perform: perform)
@@ -162,7 +164,7 @@ struct CardGradeReviewSection: View {
 
     private var warnings: some View {
         ForEach(review.warnings.filter { $0 != review.advice }, id: \.self) { warning in
-            Text(FeederReview.displayAdvice(warning)).font(.note).foregroundStyle(AppColors.warn)
+            Text(FeederReview.displayAdvice(card.currentEvidenceNote(warning))).font(.note).foregroundStyle(AppColors.warn)
         }
     }
 }
@@ -178,26 +180,9 @@ struct CardCenteringSectionView: View {
     let onMeasure: () -> Void
 
     var body: some View {
-        let lrSplit: (Double, Double)? = {
-            if let s = CardLogic.parseCenteringSplit(card.centeringLeftRight) {
-                return (s.0 * 100.0, s.1 * 100.0)
-            }
-            if let g = inspectGeometry, g.measured {
-                let first = g.leftRatio <= 1.0 ? g.leftRatio * 100.0 : g.leftRatio
-                return (first, max(0, 100.0 - first))
-            }
-            return nil
-        }()
-        let tbSplit: (Double, Double)? = {
-            if let s = CardLogic.parseCenteringSplit(card.centeringTopBottom) {
-                return (s.0 * 100.0, s.1 * 100.0)
-            }
-            if let g = inspectGeometry, g.measured {
-                let first = g.topRatio <= 1.0 ? g.topRatio * 100.0 : g.topRatio
-                return (first, max(0, 100.0 - first))
-            }
-            return nil
-        }()
+        let evidence = card.currentCentering
+        let lrSplit = evidence.flatMap { CardLogic.parseCenteringSplit($0.leftRight) }
+        let tbSplit = evidence.flatMap { CardLogic.parseCenteringSplit($0.topBottom) }
         // The gauges only show the split; the grade the centring allows is the server's.
         let gaugeTint: Color = {
             guard let g = Int(card.centringGrade) else { return AppColors.muted }
@@ -223,7 +208,7 @@ struct CardCenteringSectionView: View {
                             compact: true
                         )
                     }
-                    if let worst = Int(card.centeringWorst), worst >= 50, worst <= 99 {
+                    if let worst = evidence?.worst {
                         PillBadge(
                             text: "\(worst)/\(100 - worst)",
                             tone: worst <= 55 ? .good : (worst <= 65 ? .neutral : .warn),
@@ -235,7 +220,7 @@ struct CardCenteringSectionView: View {
 
             if lrSplit == nil && tbSplit == nil {
                 HStack {
-                    Text("Centring has not been measured for this card yet.")
+                    Text("No verified split is available. Check both faces and all eight corners. Review earlier runs in Measurement history.")
                         .font(.reading)
                         .foregroundStyle(AppColors.muted)
                     Spacer()
@@ -253,8 +238,8 @@ struct CardCenteringSectionView: View {
                             axisLabel: "Left / Right",
                             leadingTag: "L",
                             trailingTag: "R",
-                            firstPercent: lr.0,
-                            secondPercent: lr.1,
+                            firstPercent: lr.0 * 100,
+                            secondPercent: lr.1 * 100,
                             tint: gaugeTint
                         )
                     }
@@ -263,8 +248,8 @@ struct CardCenteringSectionView: View {
                             axisLabel: "Top / Bottom",
                             leadingTag: "T",
                             trailingTag: "B",
-                            firstPercent: tb.0,
-                            secondPercent: tb.1,
+                            firstPercent: tb.0 * 100,
+                            secondPercent: tb.1 * 100,
                             tint: gaugeTint
                         )
                     }

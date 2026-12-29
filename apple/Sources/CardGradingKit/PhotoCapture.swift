@@ -145,20 +145,97 @@ public enum ImageHandling: Equatable, Sendable {
     }
 }
 
-extension Card {
-    /// The matched library copy may be a different specimen. Only display its
-    /// own unpaused measurements, never a live estimate of an unknown perimeter.
-    public var savedMatchCentering: String? {
-        guard !aiGradingPaused, !incompleteScanPair,
-              !frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              [cornersSeen, backCornersSeen].allSatisfy({ $0.isEmpty || Int($0) == 4 }),
-              [gradeReview?.frontCorners, gradeReview?.backCorners].compactMap({ $0 }).allSatisfy({ $0 == 4 }),
-              !centeringLeftRight.isEmpty else { return nil }
-        let ratios = [centeringLeftRight, centeringTopBottom].filter { !$0.isEmpty }
-        for ratio in ratios {
-            guard let split = CardLogic.parseCenteringSplit(ratio), split.0.isFinite, split.1.isFinite else { return nil }
+/// A display projection. Keep the original axis strings in the card and measurement history.
+public struct CenteringReadout: Equatable, Sendable {
+    public let leftRight, topBottom: String
+    public let worst: Int?
+    public var label: String { [leftRight, topBottom].filter { !$0.isEmpty }.joined(separator: " · ") }
+
+    fileprivate init?(_ card: Card) {
+        leftRight = card.centeringLeftRight
+        topBottom = card.centeringTopBottom
+        let axes = [leftRight, topBottom].filter { !$0.isEmpty }
+        guard !axes.isEmpty else { return nil }
+        var widest = 0.0
+        for axis in axes {
+            let pair = axis.components(separatedBy: "/").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard pair.count == 2, let split = CardLogic.parseCenteringSplit(axis),
+                  split.0.isFinite, split.1.isFinite else { return nil }
+            let sum = pair[0] + pair[1]
+            guard abs(sum - 100) < 0.000001 || abs(sum - 1) < 0.000001 else { return nil }
+            widest = max(widest, 100 * max(split.0, split.1))
         }
-        return ratios.joined(separator: " · ")
+        if card.centeringWorst.isEmpty {
+            worst = nil
+        } else {
+            guard let printed = Int(card.centeringWorst), (50...100).contains(printed),
+                  abs(Double(printed) - widest) <= 0.5 else { return nil }
+            worst = printed
+        }
+    }
+
+    public func oriented(halfTurn: Bool) -> (leftRight: String, topBottom: String) {
+        func orient(_ s: String) -> String {
+            halfTurn ? s.components(separatedBy: "/").reversed().joined(separator: "/") : s
+        }
+        return (orient(leftRight), orient(topBottom))
+    }
+
+    /// The current server returns percentages rounded to a tenth. Legacy servers also used
+    /// fractions. Require one convention for both axes and agreement with the saved scan.
+    public func checkedOverlay(_ value: CardInspectGeometry?) -> CardInspectGeometry? {
+        guard var g = value, g.measured, g.inferredEdge?.isEmpty != false,
+              g.left >= 0, g.right >= 0, g.top >= 0, g.bottom >= 0,
+              g.width > g.right, g.height > g.bottom,
+              g.width - g.right > g.left, g.height - g.bottom > g.top,
+              (0...100).contains(g.leftRatio), (0...100).contains(g.topRatio),
+              let left = CardLogic.parseCenteringSplit(leftRight)?.0,
+              let top = CardLogic.parseCenteringSplit(topBottom)?.0 else { return nil }
+        func agrees(_ pct: Double, _ saved: Double) -> Bool {
+            abs(pct - 100 * saved) <= 0.5 && pct.rounded() == (100 * saved).rounded()
+        }
+        if agrees(g.leftRatio, left), agrees(g.topRatio, top) { return g }
+        guard g.leftRatio <= 1, g.topRatio <= 1,
+              agrees(g.leftRatio * 100, left), agrees(g.topRatio * 100, top),
+              g.left + g.right > 0, g.top + g.bottom > 0,
+              agrees(100 * Double(g.left) / Double(g.left + g.right), left),
+              agrees(100 * Double(g.top) / Double(g.top + g.bottom), top) else { return nil }
+        g.leftRatio *= 100
+        g.topRatio *= 100
+        return g
+    }
+}
+
+extension Card {
+    private var unheldFaces: Bool {
+        !aiGradingPaused && !incompleteScanPair && !frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && gradeReview?.action != "measure"
+            && gradeReview?.edgeStatus != "sensitive" && gradeReview?.edgeStatus != "incomplete"
+            && centeringInferred?.isEmpty != false && centeringCropped?.isEmpty != false
+    }
+
+    /// A supplied row or review needs both counts. A missing or malformed
+    /// count must not be rescued by a contradictory second source.
+    public var hasCompleteFaces: Bool {
+        guard unheldFaces else { return false }
+        let row = !cornersSeen.isEmpty || !backCornersSeen.isEmpty
+        let review = gradeReview != nil
+        return (row || review)
+            && (!row || (cornersSeen == "4" && backCornersSeen == "4"))
+            && (!review || (gradeReview?.frontCorners == 4 && gradeReview?.backCorners == 4))
+    }
+
+    public var currentCentering: CenteringReadout? {
+        hasCompleteFaces ? CenteringReadout(self) : nil
+    }
+
+    /// Preserve the earlier saved-copy label for old unheld photos without counts.
+    /// Those historical values may never drive gauges, comparison or ranking.
+    public var savedMatchCentering: String? {
+        if let currentCentering { return currentCentering.label }
+        guard unheldFaces, cornersSeen.isEmpty, backCornersSeen.isEmpty,
+              gradeReview == nil, backingSites?.isEmpty != false else { return nil }
+        return CenteringReadout(self)?.label
     }
 }
 

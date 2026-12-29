@@ -516,17 +516,13 @@ public enum CardLogic {
             // same most likely grade apart; cards that it has not graded come last
             func expected(_ c: Card) -> Double { c.aiExpectedGrade ?? c.aiGradeNumber.map(Double.init) ?? -1 }
             result.sort { expected($0) > expected($1) }
-        case .centeringBest:
-            result.sort { a, b in
-                let ca = Int(a.centeringWorst) ?? 0
-                let cb = Int(b.centeringWorst) ?? 0
-                if ca == 0 && cb == 0 { return false }
-                if ca == 0 { return false }
-                if cb == 0 { return true }
-                return ca < cb
-            }
-        case .centeringWorst:
-            result.sort { (Int($0.centeringWorst) ?? 0) > (Int($1.centeringWorst) ?? 0) }
+        case .centeringBest, .centeringWorst:
+            // Validate each card once. Withheld and unmeasured cards sort last in both directions.
+            result = result.map { ($0, $0.currentCentering?.worst) }.sorted { a, b in
+                guard let first = a.1 else { return false }
+                guard let second = b.1 else { return true }
+                return sort == .centeringBest ? first < second : first > second
+            }.map(\.0)
         }
 
         return result

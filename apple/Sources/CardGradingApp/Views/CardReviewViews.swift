@@ -161,7 +161,7 @@ struct CardReviewOverview: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 Text(summary.recommendation).font(.item.weight(.semibold))
-                Text(FeederReview.displayAdvice(summary.reason)).font(.note).foregroundStyle(AppColors.muted)
+                Text(FeederReview.displayAdvice(card.currentEvidenceNote(summary.reason))).font(.note).foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 if card.hasCutFlag && card.gradeReview?.action != "verify" {
                     FlowLayout(spacing: 8) {
@@ -235,8 +235,7 @@ struct ConditionOverview: View {
     }
 
     private var ratios: String {
-        let label = [card.centeringLeftRight, card.centeringTopBottom].filter { !$0.isEmpty }.joined(separator: " · ")
-        return label.isEmpty ? "Check borders" : label
+        card.currentCentering?.label ?? (card.hasCompleteFaces ? "Check borders" : "Paused")
     }
 
     var body: some View {
@@ -340,7 +339,8 @@ struct CompareCardsSheet: View {
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("Find a card to compare")
                     let options = matches
-                    if let other = options.first(where: { $0.cardId == otherID }) ?? options.first {
+                    if let card = store.card(withId: card.cardId),
+                       let other = options.first(where: { $0.cardId == otherID }) ?? options.first {
                         Picker("Compare with", selection: Binding(get: { other.cardId }, set: { otherID = $0 })) {
                             ForEach(options.prefix(100)) { c in
                                 Text("\(CardLogic.displayTitle(c)) · \(CardLogic.displaySubtitle(c)) · \(c.cardId)")
@@ -379,9 +379,15 @@ struct CompareCardsSheet: View {
                                        other.aiGradingPaused ? "Paused" : other.aiGrade)
                             comparison("Scan limit", card.aiGradingPaused ? "" : card.scanGrade,
                                        other.aiGradingPaused ? "" : other.scanGrade)
-                            comparison("Left / right", card.centeringLeftRight, other.centeringLeftRight)
-                            comparison("Top / bottom", card.centeringTopBottom, other.centeringTopBottom)
-                            comparison("Wear (mm)", card.cornerWear, other.cornerWear)
+                            let first = card.currentCentering, second = other.currentCentering
+                            comparison("Front left / right", first?.leftRight ?? "", second?.leftRight ?? "")
+                            comparison("Front top / bottom", first?.topBottom ?? "", second?.topBottom ?? "")
+                            comparison("Wear (mm)", card.hasCompleteFaces ? card.cornerWear : "",
+                                       other.hasCompleteFaces ? other.cornerWear : "")
+                            if first == nil || second == nil {
+                                Text("A dash means the current scan doesn’t establish that measurement.")
+                                    .font(.note).foregroundStyle(AppColors.muted)
+                            }
                             comparison("Raw", quote(card.priceUngraded), quote(other.priceUngraded))
                             comparison("PSA 8", quote(card.pricePsa8), quote(other.pricePsa8))
                             comparison("PSA 9", quote(card.pricePsa9), quote(other.pricePsa9))

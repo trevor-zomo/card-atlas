@@ -192,6 +192,7 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
     public var bottom: Int
     public var leftRatio: Double
     public var topRatio: Double
+    var inferredEdge: String?
     public var method: String
     public var confidence: Double
 
@@ -209,6 +210,7 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
         case measured, width, height, left, right, top, bottom, method, confidence
         case leftRatio = "left_ratio"
         case topRatio = "top_ratio"
+        case inferredEdge = "inferred_edge"
     }
 
     public init(
@@ -239,15 +241,26 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        measured = c.decodeFlexibleBool(.measured, default: false)
-        width = c.decodeFlexibleInt(.width) ?? 0
-        height = c.decodeFlexibleInt(.height) ?? 0
-        left = c.decodeFlexibleInt(.left) ?? 0
-        right = c.decodeFlexibleInt(.right) ?? 0
-        top = c.decodeFlexibleInt(.top) ?? 0
-        bottom = c.decodeFlexibleInt(.bottom) ?? 0
-        leftRatio = c.decodeFlexibleDouble(.leftRatio) ?? 0
-        topRatio = c.decodeFlexibleDouble(.topRatio) ?? 0
+        let lr = c.decodeFlexibleDouble(.leftRatio), tb = c.decodeFlexibleDouble(.topRatio)
+        var valid = true
+        func pixels(_ key: CodingKeys) -> Int {
+            guard let value = c.decodeFlexibleDouble(key), let n = Int(exactly: value) else {
+                valid = false
+                return 0
+            }
+            return n
+        }
+        width = pixels(.width)
+        height = pixels(.height)
+        left = pixels(.left)
+        right = pixels(.right)
+        top = pixels(.top)
+        bottom = pixels(.bottom)
+        inferredEdge = try? c.decode(String.self, forKey: .inferredEdge)
+        measured = c.decodeFlexibleBool(.measured, default: false) && valid
+            && lr?.isFinite == true && tb?.isFinite == true && (!c.contains(.inferredEdge) || inferredEdge != nil)
+        leftRatio = lr ?? 0
+        topRatio = tb ?? 0
         method = c.decodeFlexibleString(.method)
         confidence = c.decodeFlexibleDouble(.confidence) ?? 1.0
     }

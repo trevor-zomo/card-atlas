@@ -1177,7 +1177,7 @@ struct CardShowScannerView: View {
                 )
                 if let centeringText = card.savedMatchCentering {
                     hudMetricPill(
-                        title: "Saved centering",
+                        title: card.hasCompleteFaces ? "Saved centering" : "Earlier centering · unverified",
                         value: centeringText,
                         tint: AppColors.ink
                     )

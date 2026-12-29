@@ -319,13 +319,27 @@ public extension Card {
         return bound
     }
 
+    /// An older summary can repeat the split independently of the saved axis fields.
+    /// Preserve warnings, operator notes and the original summary in the snapshot.
+    func currentEvidenceNote(_ note: String) -> String {
+        guard note.contains("/"), currentCentering == nil,
+              note.localizedCaseInsensitiveContains("centring") || note.localizedCaseInsensitiveContains("centering")
+        else { return note }
+        return note.replacing(#/\b([0-9]+(?:\.[0-9]+)?)\s*/\s*([0-9]+(?:\.[0-9]+)?)\b/#) { match in
+            guard let first = Double(match.1), let second = Double(match.2) else { return String(match.0) }
+            let sum = first + second
+            return abs(sum - 100) < 0.000001 || abs(sum - 1) < 0.000001 ? "an unverified split" : String(match.0)
+        }
+    }
+
     var gradeReviewAdvice: String {
-        if let advice = gradeReview?.advice, !advice.isEmpty { return advice }
+        if let advice = gradeReview?.advice, !advice.isEmpty { return currentEvidenceNote(advice) }
         return "Review both images and check the saved measurements."
     }
 
     var scanLimitReason: String {
-        aiGradingPaused ? FeederReview.displayAdvice(gradeReviewAdvice) : gradeReview?.limiter ?? conditionNote
+        if aiGradingPaused { return FeederReview.displayAdvice(gradeReviewAdvice) }
+        return currentEvidenceNote(gradeReview?.limiter ?? conditionNote)
     }
 
     var borderShare: String? {
