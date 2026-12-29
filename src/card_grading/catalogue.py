@@ -492,6 +492,7 @@ def _replace_db_contents(
     digest: str | None = None,
     receipt: tuple[str, str, list[str], str] | None = None,
     review: Callable[[sqlite3.Connection], None] | None = None,
+    before_commit: Callable[[], None] | None = None,
 ) -> None:
     norm_rows = [_normalize_row(row, columns) for row in rows]
     conn.execute("BEGIN IMMEDIATE")
@@ -517,6 +518,8 @@ def _replace_db_contents(
                           ("columns_json", json.dumps(columns, ensure_ascii=False))])
         _note_csv(conn, csv_sig, digest)
         _mark_changed(conn)
+        if before_commit is not None:
+            before_commit()
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -797,7 +800,8 @@ def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: s
 
 
 def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
-                  catalogue: tuple[list[str], list[dict]] | None = None, *, publishing: bool = False) -> None:
+                  catalogue: tuple[list[str], list[dict]] | None = None, *, publishing: bool = False,
+                  before_commit: Callable[[], None] | None = None) -> None:
     """Commit review metadata and any corresponding card changes as one locked transaction.
 
     Like commit_upload, the caller holds the library lock. A preview never rewrites the CSV.
@@ -811,11 +815,13 @@ def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
                 review(conn)
                 if conn.total_changes > before:
                     _mark_changed(conn)
+                if before_commit is not None:
+                    before_commit()
             return
         columns, rows = catalogue
         columns = list(dict.fromkeys([*columns, *(key for row in rows for key in row if key)]))
         _require_seen(conn, path)
-        _replace_db_contents(conn, columns, rows, _csv_signature(path), review=review)
+        _replace_db_contents(conn, columns, rows, _csv_signature(path), review=review, before_commit=before_commit)
         previous = _seen_sha256(_get_meta(conn)) if publishing else None
     if _csv_sync_enabled(None):
         export_csv(library, previous)

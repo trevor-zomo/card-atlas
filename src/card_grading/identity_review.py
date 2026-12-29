@@ -464,6 +464,7 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
             update = columns, rows
         change = activity.commit(app.library, "Check the scan pair", update, kind="identity", subjects=[cid],
                                  focus=cid, review=lambda db: identity_drafts.store(db, cid, record),
+                                 before_commit=observed.recheck if observed else None,
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "review_only": True, "check_pair": True, "confirmed": False, "activity_id": change}
 
@@ -486,6 +487,7 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
         update = snapshot if _retire_disputed_quote(row, record) else None
         activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                         review=lambda db: identity_drafts.store(db, cid, record),
+                        before_commit=observed.recheck if observed else None,
                         after_record=observed.committed_images if observed else None)
 
 
@@ -552,6 +554,7 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
                  "stage": "Check repeated image" if repeated else "Read scans on device"}[action]
         change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                                  review=lambda db: identity_drafts.store(db, cid, record),
+                                 before_commit=observed.recheck if observed else None,
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "activity_id": change, "confirmed": action == "confirm",
                 "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}

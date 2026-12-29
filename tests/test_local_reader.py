@@ -17,6 +17,7 @@ from card_grading import (
     app,
     app_card_ops,
     capture,
+    catalogue,
     dashboard,
     identity_drafts,
     identity_review,
@@ -343,23 +344,39 @@ def test_partial_job_keeps_earlier_commits_and_later_rows_continue(enabled, monk
 
 
 @pytest.mark.parametrize("decision", ["identify", "review", "dispute", "repeat"])
-@pytest.mark.parametrize("when", ["store", "commit"])
+@pytest.mark.parametrize("when", ["store", "commit", "before_commit"])
 def test_replaced_legacy_input_cannot_receive_a_reading_price_or_draft(enabled, monkeypatch, decision, when):
     """The file can also change after the slow call and the last selection/version check."""
     before = snapshot(enabled)
-    point, method = (local_reader, "_store") if when == "store" else (activity, "_event")
+    point, method = {"store": (local_reader, "_store"), "commit": (activity, "_event"),
+                     "before_commit": (catalogue, "_mark_changed")}[when]
     saved = getattr(point, method)
     back = enabled.library / "images/A-back.jpg"
     changed = []
+    ready = False
+    if when == "before_commit":
+        original_check = reader_images.ReadPair.committed_images
+
+        def checked(*args):
+            nonlocal ready
+            original_check(*args)
+            ready = True
+
+        monkeypatch.setattr(reader_images.ReadPair, "committed_images", checked)
 
     def replace(*args, **kwargs):
-        if when == "commit":
+        if when != "store":
             result = saved(*args, **kwargs)
+        if when == "before_commit":
+            # Earlier job bookkeeping is a different transaction.
+            if not ready or changed:
+                return result
+            assert args[0].in_transaction
         replacement = back.with_suffix(".new.jpg")
         Image.new("RGB", (180, 280), "silver").save(replacement)
         replacement.replace(back)
         changed.append(back.read_bytes())
-        return result if when == "commit" else saved(*args, **kwargs)
+        return result if when != "store" else saved(*args, **kwargs)
 
     monkeypatch.setattr(point, method, replace)
     if decision == "repeat":

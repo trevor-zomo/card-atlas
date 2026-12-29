@@ -302,10 +302,11 @@ def grading_event(db, row, title, values):
 
 
 def commit(library: Path, title: str, update=None, *, review=None, subjects=(), kind="edit", focus="",
-           images=None, run_id="", after_record=None, store=None) -> str:
+           images=None, run_id="", after_record=None, store=None, before_commit=None) -> str:
     """Record only actual changes, including secondary copy links and derived prices.
 
     The review callback runs while the old catalogue is still visible in the same transaction.
+    An optional final check runs after the rows are written, with rollback still possible.
     Metadata-only decisions do not rewrite the CSV. A measurement run keeps its existing undo UI.
     ``store`` takes the place of ``catalogue.commit_review`` for a change that is already in ``cards.csv``.
     """
@@ -360,7 +361,11 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         if after_record:
             after_record(db, event_id)
 
-    (store or catalogue.commit_review)(library, save, update)
+    writer = store or catalogue.commit_review
+    if before_commit is None:
+        writer(library, save, update)
+    else:
+        writer(library, save, update, before_commit=before_commit)
     return result
 
 

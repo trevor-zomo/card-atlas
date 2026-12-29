@@ -853,6 +853,7 @@ class CardOpsMixin:
                     remeasure_groups(self.library, rows, to_measure, turned_groups=approvals)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
                                 subjects=[card_id], images=saved,
+                                before_commit=observed.recheck if observed else None,
                                 after_record=observed.committed_images if observed else None)
             if rotated:
                 with self._thumbnails_lock:

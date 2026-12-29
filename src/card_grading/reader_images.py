@@ -58,6 +58,10 @@ class ReadPair:
 
     def committed_images(self, _db, _event_id: str) -> None:
         """Raising here also rolls back labels, prices, activity and the media journal."""
+        self.recheck()
+
+    def recheck(self) -> None:
+        """Check again after SQLite prepares all rows, immediately before commit."""
         from card_grading.app_cards import intact_originals
 
         self.check()
