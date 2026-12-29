@@ -20,6 +20,7 @@ from card_grading import (
     capture_quality,
     dashboard,
     duplicates,
+    evidence_checks,
     grader,
     identify,
     identity_drafts,
@@ -28,6 +29,7 @@ from card_grading import (
     pairing,
     prices,
     protection,
+    scan_backing,
     scanner_evidence,
     specimens,
 )
@@ -39,7 +41,17 @@ SIDES = ("front", "back")
 CHANGED = "A scan or its review changed. Reopen Scan repair and check both sides again."
 
 
-def queue(rows, identities):
+def _hold_reason(row, hold):
+    if hold == "pair":
+        return "Check the paired faces and linked copies before grading."
+    if hold == "missing":
+        return "Restore the original files or check the scanner receipt and image scale."
+    if row.get(scan_backing.COLUMN) == "alignment":
+        return "Check the order and orientation of the linked scans."
+    return ""
+
+
+def queue(rows, identities, *, holds=None):
     """Existing scans participate without reprocessing or changing any card to open Home."""
     conflicts = {item["card_id"]: item.get("pair_hint") for item in identities["items"] if item["check_pair"]}
     items = []
@@ -50,6 +62,8 @@ def queue(rows, identities):
         checks = [i for i in capture_quality.recorded(row) if i["code"] != "duplicate"]
         if cid in conflicts or capture_quality.pair_flagged(row):
             kind, reason = "pair", conflicts.get(cid) or "Check both sides"
+        elif reason := _hold_reason(row, (holds or {}).get(cid)):
+            kind = "pair" if (holds or {}).get(cid) == "pair" else "quality"
         elif not row.get("front_file") or not row.get("back_file"):
             kind, reason = "missing", "Missing " + ("front" if not row.get("front_file") else "back")
         elif checks:
@@ -134,6 +148,8 @@ def detail(app, card_id, around="") -> dict:
         places = load_places(rows)
         records = identity_drafts.records(app.library)
         focus = describe(app, row, records, places)
+        hold = evidence_checks.problem(app.library, rows, row["card_id"])
+        reason = _hold_reason(row, hold)
         load = [r for r in rows if load_key(r) == load_key(row) and duplicates.original(r)]
         load.sort(key=lambda r: places[r["card_id"]][0])
         center = next((i for i, r in enumerate(load) if r["card_id"] == (around or row["card_id"])), None)
@@ -151,8 +167,11 @@ def detail(app, card_id, around="") -> dict:
         if focus["warning"]:
             issues = [i for i in issues if i["code"] != "pair"]
             issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))
+        elif reason:
+            issues.insert(0, capture_quality.issue("pair" if hold == "pair" else "missing", advice=reason))
         suggestion = None
-    if focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues) or not focus["back_file"]:
+    if hold != "missing" and (focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues)
+                              or not focus["back_file"]):
         # (without the lock: this may wait until the lists are made)
         suggestion = _suggest(app, rows, load, row["card_id"], records, places)
     return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,

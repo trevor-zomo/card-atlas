@@ -16,6 +16,7 @@ from card_grading import (
     capture_quality,
     defect_evidence,
     duplicates,
+    evidence_checks,
     grade_explanation,
     identify,
     match_evidence,
@@ -82,6 +83,8 @@ def prepare(library: Path, options: dict) -> dict | None:
                        HTTPStatus.PRECONDITION_FAILED)
     if capture.pair_flagged(row):
         raise ApiError(capture_quality.PAIR, HTTPStatus.PRECONDITION_FAILED)
+    if evidence_checks.problem(library, rows, cid):
+        raise ApiError("Check the scan pair and original files before another pass.", HTTPStatus.PRECONDITION_FAILED)
     if (options.get("rescan_stamp") and options["rescan_stamp"] != row.get("scanned_at")
             or options.get("rescan_code") and options["rescan_code"] != row.get("card_code")):
         raise ApiError("The selected original changed. Check it before uploading again.",
@@ -409,7 +412,8 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         record = records.get(cid, {})
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
-        if miscut.held(row) or protection.held(row) or capture.pair_flagged(row):
+        if (miscut.held(row) or protection.held(row) or capture.pair_flagged(row)
+                or view.get("backing_sites") in ("pair", "alignment", "missing")):
             continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),

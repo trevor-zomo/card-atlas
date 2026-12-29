@@ -38,6 +38,7 @@ from card_grading import (
     condition,
     dashboard,
     duplicates,
+    evidence_checks,
     grade_explanation,
     grader,
     grading_center,
@@ -355,22 +356,27 @@ class CardApp(CardOpsMixin, PipelineMixin):
     def library_revision(self) -> str:
         # The CSV may also be edited outside this process. Include its signature even
         # before read_catalogue has imported a new version into SQLite.
-        inputs = (dashboard.source(self.library)["key"], catalogue.revision(self.library),
+        revision = catalogue.revision(self.library)
+        inputs = (dashboard.source(self.library)["key"], revision,
+                  evidence_checks.media_revision(self.library, revision),
                   catalogue._csv_signature(self.library / CATALOGUE_FILE),
                   catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library),
                   self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
-    def review_cards(self, rows, settings, places):
+    def review_cards(self, rows, settings, places, *, holds=None):
         """Use the same scan and identity safeguards in Home and the grading planner."""
         finest = finest_scans(rows)
         photos = photo_groups(rows)
-        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos) for row in rows]
+        if holds is None:
+            holds = evidence_checks.holds(self.library, rows)
+        cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
+                           hold=holds.get(row["card_id"], "")) for row in rows]
         specimens.enrich(self.library, rows, cards)
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand)
         rescans = rescan_center.center(rows, cards, records)
-        checks = repairs.queue(rows, identities)
+        checks = repairs.queue(rows, identities, holds=holds)
         flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
         for view in cards:
             if view["card_id"] in flagged:
@@ -394,13 +400,14 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        cards, records, identities, rescans, checks = self.review_cards(rows, settings, places)
+        holds = evidence_checks.holds(self.library, rows)
+        cards, records, identities, rescans, checks = self.review_cards(rows, settings, places, holds=holds)
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places)
-        waiting = self.waiting(rows)
+        waiting = self.waiting(rows, holds=holds)
         home["loads"] = load_history.history(self.library, cards, identities, waiting)
         home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, requests, home["loads"])
         home["quick_review"] = quick_review.summary(self.library)
@@ -424,7 +431,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
             "totals": {"cards": len(kept), "value": money(sum(worth(row) for row in kept))},
-            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"]),
+            "submission": submission([row for row in kept if row["card_id"] not in away], settings["fee"], holds),
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
             "stale_measurements": sum(stale.values()),
             "stale_by_batch": dict(stale),
@@ -453,7 +460,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
         return jobs | {"revision": revision or self.library_revision()}
 
-    def waiting(self, rows: list[dict]) -> dict[str, list[dict]]:
+    def waiting(self, rows: list[dict], *, holds=None) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
 
         A card that a step could do nothing with (an image that cannot be opened, say) does not
@@ -467,8 +474,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
             if pricable:
                 pending[STEP_PRICE] = pricable
-        return {
-            **pending,
+        candidates = {
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")
                            and not protection.held(row) and not capture.pair_flagged(row)
                            and row.get("duplicate") != duplicates.RESCAN
@@ -479,6 +485,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
                          and not (row.get("ai_grade") and row.get("ai_probs"))
                          and row["card_id"] not in gave_up_grading],
         }
+        if holds is None:
+            ids = {r["card_id"] for group in candidates.values() for r in group}
+            holds = evidence_checks.holds(self.library, rows, ids) if ids else {}
+        return pending | {k: [r for r in group if r["card_id"] not in holds] for k, group in candidates.items()}
 
     def queue_state(self, rows: list[dict] | None = None, settings: dict | None = None,
                     *, waiting: dict | None = None) -> dict:

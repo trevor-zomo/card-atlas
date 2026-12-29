@@ -62,11 +62,11 @@ def _reading(row: dict, record: dict) -> dict:
                                              "note": row.get("note") or ""}
 
 
-def needs_pair_check(library, row: dict) -> bool:
+def needs_pair_check(library, row: dict, *, records=None) -> bool:
     """Check before the first field edit, while staged evidence still matches the original row."""
     if not _eligible(row):
         return False
-    record = identity_drafts.current(library, row, identity_drafts.records(library))
+    record = identity_drafts.current(library, row, identity_drafts.records(library) if records is None else records)
     return bool(_pair_problem(_reading(row, record), match_evidence.scan_size(library, row)))
 
 

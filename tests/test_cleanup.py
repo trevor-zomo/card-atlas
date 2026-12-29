@@ -23,7 +23,8 @@ def library(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
     Image.new("RGB", (240, 336), (35, 50, 72)).save(tmp_path / "test.jpg")
-    common = dict(front_file="test.jpg", back_file="test.jpg", scanned_at="old", batch="box", status="ok")
+    Image.new("RGB", (240, 336), (83, 72, 54)).save(tmp_path / "other.jpg")
+    common = dict(front_file="test.jpg", back_file="other.jpg", scanned_at="old", batch="box", status="ok")
     rows = [
         dict(card_id="read", identify_note="Check name"),
         dict(card_id="both", identify_note="Check name", capture_checks='[{"code":"pair","side":""}]'),

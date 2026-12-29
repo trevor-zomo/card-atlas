@@ -14,7 +14,7 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, cleanup, duplicates, measurement_review, rescan_center, specimens
+from card_grading import catalogue, cleanup, duplicates, evidence_checks, measurement_review, rescan_center, specimens
 from card_grading.app_cards import card_view, finest_scans
 from card_grading.app_settings import SCAN_LANE, ApiError, read_catalogue
 
@@ -37,6 +37,8 @@ def _start(app, rows: list[dict], ids: list[str]) -> dict:
         raise ApiError("Select one or more different cards from the pull list.")
     cards = {r["card_id"]: r for r in rows if duplicates.original(r)}
     selected = [cards[cid] for cid in ids if cid in cards]
+    if evidence_checks.holds(app.library, rows, set(ids)):
+        raise ApiError("Check the scans and their original files before preparing another pass.", HTTPStatus.CONFLICT)
     finest, settings = finest_scans(rows), app.settings()
     views = [card_view(row, settings, finest=finest) for row in selected]
     specimens.enrich(app.library, rows, views)
@@ -62,6 +64,8 @@ def _current(library, rows, session) -> dict:
     if (not original or (original.get("scanned_at") or "") != request["stamp"]
             or (request["code"] and request["code"] != original.get("card_code"))):
         return current | {"phase": "changed", "message": "The original changed. Set it aside and check the card."}
+    if evidence_checks.problem(library, rows, cid):
+        return current | {"phase": "changed", "message": "Check the existing scans and original files first."}
     captures = [r for r in rows if r.get("rescan_step") == session["step"]]
     if not captures:
         return current | {"phase": "ready", "message": "Feed the opposite edge first. Include both sides."}

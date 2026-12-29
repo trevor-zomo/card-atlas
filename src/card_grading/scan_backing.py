@@ -134,7 +134,7 @@ def issue(row: dict) -> str:
 
 def unverified(row: dict) -> bool:
     """Withhold numeric scan limits for missing or inconsistent scanner originals."""
-    if row.get(COLUMN) in ("missing", "unverified"):
+    if row.get(COLUMN) in ("missing", "unverified", "pair", "alignment"):
         return True
     if not row.get("front_backing") and not row.get("back_backing"):
         return False
@@ -223,6 +223,10 @@ def advice(row: dict) -> tuple[str, str] | None:
     sites = row.get(COLUMN)
     if not sites and not row.get("front_backing") and not row.get("back_backing"):
         return None
+    if sites == "pair":
+        return "verify", "Check both faces of the original and all linked captures before grading."
+    if sites == "alignment":
+        return "verify", "The artwork did not align. Check the front and back of each linked scan."
     problem = issue(row)
     if problem == "dpi":
         return "inspect", "The scanner frame and DPI disagree. Check the original transfer before measuring."

@@ -25,6 +25,7 @@ from card_grading import (
     defects,
     duplex_index,
     duplicates,
+    evidence_checks,
     finding_reviews,
     grade_explanation,
     grader,
@@ -59,6 +60,7 @@ from card_grading.app_cards import (
     card_view,
     clean_field,
     finest_scans,
+    for_review,
     intact_originals,
     intact_sources,
     load_places,
@@ -405,6 +407,7 @@ class CardOpsMixin:
     def submission_csv(self) -> bytes:
         """Export all non-rescan cards triaged as ``submit`` as a PSA submission CSV."""
         _, rows = read_catalogue(self.library)
+        holds = evidence_checks.holds(self.library, rows)
         away = specimens.at_psa(self.library, rows)
         fee = self.settings()["fee"]
         output = io.StringIO()
@@ -415,6 +418,7 @@ class CardOpsMixin:
                 continue
             if (row.get(TRIAGE_COLUMN) or "") != "submit" or row["card_id"] in away:
                 continue
+            row = for_review(row, holds.get(row["card_id"], ""))
             scanned = prices.scan_grade(row)
             paused = miscut.held(row) or protection.held(row)
             outlook = prices.GradingOutlook(row, fee)
@@ -443,7 +447,8 @@ class CardOpsMixin:
     def _card_result(self, row: dict, rows: list[dict]) -> dict:
         """Keep the copy label and any protected findings when the UI replaces a single row."""
         view = card_view(row, self.settings(), load_places(rows), finest_scans(rows),
-                         has_photo=row["card_id"] in photo_groups(rows))
+                         has_photo=row["card_id"] in photo_groups(rows),
+                         hold=evidence_checks.problem(self.library, rows, row["card_id"]))
         specimens.enrich(self.library, rows, [view])
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows)
         if duplicates.original(row) and identity_review.needs_pair_check(self.library, row):
@@ -466,6 +471,7 @@ class CardOpsMixin:
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
             was_cut = capture.is_cut_off(row)
+            was_disputed = capture.pair_flagged(row)
             previous_cut = row.get("miscut", "")
             was_protected = protection.held(row)
             change(row)
@@ -488,7 +494,8 @@ class CardOpsMixin:
                     run = rescan_center.commit_links(self, columns, rows, joined)
                     return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
             recheck = set()
-            if protection_changed or was_cut != capture.is_cut_off(row):
+            if (protection_changed or was_cut != capture.is_cut_off(row)
+                    or (was_disputed != capture.pair_flagged(row) and card_id in after)):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
             changed_groups = [other for other in rows
                               if other["card_id"] in recheck
@@ -765,7 +772,7 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             if protection.held(card):
                 raise ApiError(protection.PAUSED)
-            if capture.pair_flagged(card):
+            if capture.pair_flagged(card) or evidence_checks.problem(self.library, rows, card_id) == "pair":
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
             _, run = measurement_review.measure(self, rows, {card_id}, f"One card · {card_id}", preview=False)
             _, rows = read_catalogue(self.library)
@@ -790,7 +797,9 @@ class CardOpsMixin:
                 raise ApiError(issue.advice, HTTPStatus.CONFLICT)
             if confidence.repeated_image(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
-            if not intact_sources(self.library, row):
+            if problem := evidence_checks.problem(self.library, rows, card_id):
+                if problem == "pair":
+                    raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
                 raise ApiError("Check the original scanner transfer before grading.", HTTPStatus.CONFLICT)
             front_rel = (row.get("front_file") or "").strip()
             front_path = (self.library / front_rel) if front_rel else None
@@ -823,7 +832,8 @@ class CardOpsMixin:
                 raise ApiError(issue.advice, HTTPStatus.CONFLICT)
             if confidence.repeated_image(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
-            if (not intact_sources(self.library, row) or grader.image_revision(self.library, row) != revision
+            if (evidence_checks.problem(self.library, rows, card_id)
+                    or grader.image_revision(self.library, row) != revision
                     or self.settings()[GRADER_URL] != grader_url):
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result)
@@ -952,14 +962,13 @@ class CardOpsMixin:
                     receipt = activity.commit(self.library, "Requested rescan match", (columns, rows))
                 waiting = sum(duplicates.pending(row) for row in changed)
             else:
-                together = {row["card_id"] for row in changed} | {row[duplicates.SAME_AS_COLUMN] for row in changed}
                 before = same_card(rows)
                 for row in changed:
                     row[duplicates.DUPLICATE_COLUMN] = decision
                 duplicates.take_back(rows)
                 after = same_card(rows)
-                again = [row for row in rows if row["card_id"] in together
-                         and [other["card_id"] for other in before.get(row["card_id"], [])]
+                again = [row for row in rows
+                         if [other["card_id"] for other in before.get(row["card_id"], [])]
                          != [other["card_id"] for other in after.get(row["card_id"], [])]]
                 measure_centering(self.library, again, rows)
                 receipt = activity.commit(self.library, "Changed copy decision", (columns, rows))

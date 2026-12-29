@@ -165,6 +165,9 @@ def test_disputed_pairs_take_priority_over_model_prices_and_capture_issues(field
     assert not grader.batch_eligible(row)
     review = check_provisional(row)
     assert review["action"] == "verify" and review["level"] == "low"
+    assert review["prediction"] is review["ceiling"] is review["within_one"] is None
+    view = app_cards.card_view(row)
+    assert not view["scan_grade"] and not view["ai_grade"] and not view["review_summary"]["grade"]
     assert "Verify the pair first" in review["explanation"]["outlook"]
     assert decision(app_cards.card_view(row))["group"] == "hold"
 

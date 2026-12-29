@@ -40,9 +40,15 @@ def signature(library: Path, row: dict) -> str:
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def records(library: Path) -> dict[str, dict]:
+def records(library: Path, *, ids: list[str] | None = None) -> dict[str, dict]:
+    query = "SELECT card_id, record FROM identity_reviews"
+    if ids is not None and len(ids) < 500:
+        if not ids:
+            return {}
+        query += " WHERE card_id IN (" + ",".join("?" for _ in ids) + ")"
+        return {cid: json.loads(data) for cid, data in catalogue.review_data(library, query, tuple(ids))}
     return {cid: json.loads(data) for cid, data in catalogue.review_data(
-        library, "SELECT card_id, record FROM identity_reviews")}
+        library, query)}
 
 
 def current(library: Path, row: dict, saved: dict) -> dict:

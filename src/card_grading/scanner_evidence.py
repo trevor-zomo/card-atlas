@@ -50,7 +50,9 @@ def file_stamp(path: Path) -> tuple:
     return ()
 
 
-@lru_cache(maxsize=8192)
+# A one-card transfer can have eleven distinct files. Leave room for well
+# over a thousand separate loads plus edits without cycling the cache on every poll.
+@lru_cache(maxsize=32768)
 def _digest_at(path: Path, stamp: tuple) -> str:
     # Reading every full-resolution TIFF on every UI poll would swamp the feeder.
     # Never retain file contents or bless a file which changed while being read.

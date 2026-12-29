@@ -18,6 +18,7 @@ from card_grading import (
     condition,
     confidence,
     duplicates,
+    evidence_checks,
     prices,
     protection,
     scan_backing,
@@ -280,6 +281,9 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 c["state"] = dst
         else:
             columns, rows = read_catalogue(app.library)
+            if action == "apply" and evidence_checks.holds(app.library, rows, wanted):
+                raise ApiError("The evidence changed since this review. Check both sides and the original files.",
+                               HTTPStatus.CONFLICT)
             groups = _groups(rows)
             for c in chosen:
                 group = groups.get(c["card_id"], [])
@@ -304,7 +308,11 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
     Legacy callers can populate a new scan. Replacing an existing limit needs an explicit decision.
     A physical rescan link is committed with its review, never halfway through a join.
     """
-    groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)]
+    held = evidence_checks.holds(app.library, rows, wanted)
+    if linked and held:
+        raise ApiError("Check the original files and paired faces before linking these scans.", HTTPStatus.CONFLICT)
+    groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)
+              and held.get(g[0]["card_id"]) != "pair"]
     dpi = finest_scans(rows)
     changes, centred = [], 0
     guided = {s["same_as"]: s for s in rows if linked and s["card_id"] in wanted and s.get("rescan_step")}
@@ -315,6 +323,10 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             return 0, {}
         cid = group[0]["card_id"]
         change = _change(app.library, group, dpi[cid], guided.get(cid))
+        if (linked and change and change["after"].get(scan_backing.COLUMN) == "alignment"
+                and any(r.get("source_digest") for r in group)):
+            raise ApiError("The artwork does not align. Verify both faces and the physical copy before linking.",
+                           HTTPStatus.CONFLICT)
         if change:
             changes.append(change)
         centred += bool((change["after"] if change else group[0]).get("centering_worst"))
@@ -328,6 +340,8 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             return 0, {}
         columns, current = linked or read_catalogue(app.library)
         fresh = _groups(current)
+        if evidence_checks.holds(app.library, current, wanted) != held:
+            raise ApiError("The scan evidence changed while measuring. Check the saved scans.", HTTPStatus.CONFLICT)
         update = linked
         for change in changes:
             group = fresh.get(change["card_id"], [])

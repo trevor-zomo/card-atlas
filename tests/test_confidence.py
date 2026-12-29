@@ -103,8 +103,11 @@ def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
     card.paste((150, 40, 40), (40, 40, 710, 1010))
     scan = Image.new("RGB", (778, 1078), (198, 207, 215))
     scan.paste(card, (14, 14))
+    scan.paste((196, 131, 89), (121, 87, 377, 431))
     scan.save(tmp_path / "f.png")
-    scan.save(tmp_path / "b.png")
+    back = scan.copy()
+    back.paste((30, 55, 92), (222, 255, 506, 889))
+    back.save(tmp_path / "b.png")
     row = measured()
     app_cards.measure_centering(tmp_path, [row])
     assert row["corners_seen"] == row["back_corners_seen"] == "4"
@@ -112,8 +115,10 @@ def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
     assert app_cards.card_view(row)["grade_review"]["level"] == "high"
     scan.crop((14, 0, 778, 1078)).save(tmp_path / "first.png")
     scan.crop((0, 0, 764, 1078)).save(tmp_path / "second.png")
-    first = measured(front_file="first.png", back_file="first.png", note=capture.NOTE_CUT_OFF)
-    second = measured(card_id="two", front_file="second.png", back_file="second.png", note=capture.NOTE_CUT_OFF)
+    back.crop((14, 0, 778, 1078)).save(tmp_path / "first-b.png")
+    back.crop((0, 0, 764, 1078)).save(tmp_path / "second-b.png")
+    first = measured(front_file="first.png", back_file="first-b.png", note=capture.NOTE_CUT_OFF)
+    second = measured(card_id="two", front_file="second.png", back_file="second-b.png", note=capture.NOTE_CUT_OFF)
     for side in (first, second):
         solo = app_cards.measured_row(tmp_path, side)
         assert solo["back_corners_seen"] == solo["corners_seen"] == "2"
@@ -134,9 +139,16 @@ def drawn(folder, name, scale=1, box=(0, 0, 778, 1078), *, worn=False, turn=0, d
     if worn:
         draw.polygon([(14 * scale, 14 * scale), (19 * scale, 14 * scale), (14 * scale, 19 * scale)], (198, 207, 215))
         draw.polygon([(763 * scale, 14 * scale), (756 * scale, 14 * scale), (763 * scale, 21 * scale)], (198, 207, 215))
-    scan = scan.crop([n * scale for n in box]).rotate(turn, expand=True)
-    scan.save(folder / name, **({"dpi": (dpi, dpi)} if dpi else {}))
-    return {"front_file": name, "back_file": name}
+    def save(path):
+        image = scan.crop([n * scale for n in box]).rotate(turn, expand=True)
+        image.save(folder / path, **({"dpi": (dpi, dpi)} if dpi else {}))
+
+    save(name)
+    # Preserve the same physical geometry while giving the second face different artwork.
+    draw.rectangle([n * scale for n in (220, 190, 300, 435)], fill=(40, 115, 58))
+    back = name.removesuffix(".png") + "-reverse.png"
+    save(back)
+    return {"front_file": name, "back_file": back}
 
 
 @pytest.mark.parametrize("turn", [90, 180, 270])
@@ -160,16 +172,18 @@ def test_a_second_look_is_measured_the_same_way_up_as_the_first(tmp_path, turn):
 
 
 def test_linked_feeder_crops_count_each_physical_corner_once(tmp_path):
-    drawn(tmp_path, "card.png")
-    with Image.open(tmp_path / "card.png") as card:
-        for name, turn in (("first.jpg", 0), ("opposite.jpg", 180)):
-            # Each raw scan starts hard against row zero, whichever end went in first.
-            image = card.rotate(turn).crop((0, 14, *card.size))
-            scans.mark_edge(image, "top")
-            image.save(tmp_path / name, quality=100, comment=image.info["comment"])
-    first = measured(front_file="first.jpg", back_file="first.jpg", dpi="300", note=capture.NOTE_CUT_OFF)
+    for face, path in drawn(tmp_path, "card.png").items():
+        with Image.open(tmp_path / path) as card:
+            for name, turn in (("first", 0), ("opposite", 180)):
+                # Each raw scan starts hard against row zero, whichever end went in first.
+                image = card.rotate(turn).crop((0, 14, *card.size))
+                scans.mark_edge(image, "top")
+                image.save(tmp_path / f"{name}-{face}.jpg", quality=100, comment=image.info["comment"])
+    first = measured(front_file="first-front_file.jpg", back_file="first-back_file.jpg", dpi="300",
+                     note=capture.NOTE_CUT_OFF)
+    assert not app_cards.measured_row(tmp_path, first | {"back_file": first["front_file"]})
     repeat = first | {"card_id": "two", "duplicate": "rescan", "same_as": "one"}
-    opposite = repeat | {"front_file": "opposite.jpg", "back_file": "opposite.jpg"}
+    opposite = repeat | {"front_file": "opposite-front_file.jpg", "back_file": "opposite-back_file.jpg"}
     same = app_cards.measured_row(tmp_path, first, (repeat,))
     assert same["corners_seen"] == same["back_corners_seen"] == "2"
     for a, b in ((first, opposite), (opposite, first)):

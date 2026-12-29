@@ -16,6 +16,7 @@ from card_grading import (
     catalogue,
     dashboard,
     duplicates,
+    evidence_checks,
     identity_review,
     load_history,
     measurement_review,
@@ -153,7 +154,7 @@ def update(app, options):
         cid = _safe_card_id(options.get("card_id"))
         focus = [r for r in rows if r["card_id"] == cid]
         identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide_at_hand)
-        checks = repairs.queue(focus, identities)
+        checks = repairs.queue(focus, identities, holds=evidence_checks.holds(library, rows, {cid}))
         current = next(_issues(library, focus, identities, checks, measurement_review.requests(library, rows)), None)
         if not current or current[0]["version"] != options.get("version") or current[0]["later"] == (action == "later"):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)

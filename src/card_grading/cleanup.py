@@ -13,7 +13,16 @@ from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import catalogue, dashboard, duplicates, identity_drafts, identity_review, measurement_review, repairs
+from card_grading import (
+    catalogue,
+    dashboard,
+    duplicates,
+    evidence_checks,
+    identity_drafts,
+    identity_review,
+    measurement_review,
+    repairs,
+)
 from card_grading.app_cards import load_places
 from card_grading.app_settings import ApiError, read_catalogue
 
@@ -94,7 +103,8 @@ def view(app, rows, identities, checks, records, places):
 
 def _snapshot(app, rows):
     identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand)
-    plan = _plan(rows, identities, repairs.queue(rows, identities), measurement_review.requests(app.library, rows))
+    checks = repairs.queue(rows, identities, holds=evidence_checks.holds(app.library, rows))
+    plan = _plan(rows, identities, checks, measurement_review.requests(app.library, rows))
     session = _load(app.library)
     return session, plan, _progress(app, rows, session, plan)
 

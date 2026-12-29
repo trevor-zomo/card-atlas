@@ -269,7 +269,10 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     # margin for any wear on the unchecked tips. A 10 also needs fine detail.
     uncertain = predicted is not None and (not dpi or coarse or repeated or (predicted == ceiling and partial)
                                             or (predicted == 10 and dpi < condition.FINE_DPI))
-    if predicted is None and ceiling is None:
+    if row.get(scan_backing.COLUMN) == "pair":
+        # A pair dispute is low confidence even when all numeric projections were withheld.
+        level = "low"
+    elif predicted is None and ceiling is None:
         level = "unrated"
     elif (issue or missing_face or pending or unstable or scarce or conflict or ceiling is None
           or uncertain or (within is not None and within < 0.5)):

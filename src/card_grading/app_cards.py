@@ -196,8 +196,23 @@ def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: fl
     return "; ".join(reasons)
 
 
+def for_review(row: dict, hold: str = "") -> dict:
+    """Hide superseded projections while retaining the original row for edits, undo and review."""
+    if confidence.repeated_image(row) or confidence.capture_issue(row) == confidence.PAIR_ISSUE:
+        hold = "pair"
+    if not hold and scan_backing.issue(row):
+        hold = "missing"
+    if not hold and row.get(scan_backing.COLUMN) in ("missing", "alignment", "pair"):
+        hold = row[scan_backing.COLUMN]
+    if not hold:
+        return row
+    fields = dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
+    fields[scan_backing.COLUMN] = hold
+    return row | fields
+
+
 def card_view(row: dict, settings: dict | None = None, places: dict | None = None,
-              finest: dict[str, float] | None = None, *, has_photo: bool = False) -> dict:
+              finest: dict[str, float] | None = None, *, has_photo: bool = False, hold: str = "") -> dict:
     """A card as the page gets it: its row, and what follows from it.
 
     That is the grade that grading it is judged by and the higher grade that it may still reach
@@ -207,6 +222,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     (``finest`` says how fine the scans of every card are: see ``finest_scans``), and its place
     in its feeder load. All of it is worked out here, once: the page and the apps only show it.
     """
+    version = activity.version(row)
+    row = for_review(row, hold)
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items()
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
@@ -214,7 +231,7 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
                               "front_crop_sha256", "back_crop_sha256", duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
-    view["edit_version"] = activity.version(row)
+    view["edit_version"] = version
     if protection.held(row) or capture.pair_flagged(row):
         # Also guard imported catalogues that already contain stale estimates.
         # A personal grade belongs to the collector and remains labelled as such.
@@ -276,14 +293,15 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     return view
 
 
-def submission(rows: list[dict], fee: float) -> dict:
+def submission(rows: list[dict], fee: float, holds: dict[str, str] | None = None) -> dict:
     """What the cards that are marked to be sent in for grading come to (``triage`` says "submit").
 
     ``graded_value`` takes every card in the grade that grading it is judged by; a card without
     a price for such a grade counts as what it sells for ungraded, so it only costs its fee.
     ``net`` is what is left of that after the cards' ungraded prices and the fees.
     """
-    cards = [row for row in rows if (row.get(TRIAGE_COLUMN) or "") == "submit"]
+    cards = [for_review(row, (holds or {}).get(row.get("card_id"), "")) for row in rows
+             if (row.get(TRIAGE_COLUMN) or "") == "submit"]
     raw = sum(prices._price(row, "price_ungraded") for row in cards)
     graded = sum(judged[1] if (judged := prices.judged_grade(row)) else prices._price(row, "price_ungraded")
                  for row in cards)
@@ -421,12 +439,22 @@ def _without_coarse_ten(columns: dict, images: list[tuple], stated: list[bool]) 
     return columns
 
 
+class _Unaligned(Exception):
+    """The two prints cannot establish a common corner orientation."""
+
+
 def _same_way_up(first: Image.Image, image: Image.Image) -> Image.Image:
     """A face in a later scan of a card, turned in memory to lie as it does in the first one.
 
     Turn the recorded feed edge with the print so the same physical corners stay excluded.
     """
     turns = 0 if image is first else artwork_turns(first, image)
+    if turns is None:
+        # A literal replay has no independent information, but comparing it in its
+        # stored orientation is well-defined even on a completely blank design.
+        if first == image and scans.feed_edge(first) == scans.feed_edge(image):
+            return image
+        raise _Unaligned
     return scans.rotated_card(image, -90 * turns) if turns else image
 
 
@@ -470,13 +498,13 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     scans of the same card: they are measured with it, so that what one scan does not show is
     taken from another (see ``condition.assess_scans``), turned to lie as the card does in ``row``.
     """
-    if protection.held(row) or capture.pair_flagged(row):
+    if protection.held(row) or capture.pair_flagged(row) or confidence.repeated_image(row):
         return {}
     opened: list[Image.Image] = []
     try:
         images, stated, first, sources = [], [], {}, []
         for scan in (row, *rescans):
-            if protection.held(scan) or capture.pair_flagged(scan):
+            if protection.held(scan) or capture.pair_flagged(scan) or confidence.repeated_image(scan):
                 continue
             if scan_backing.issue(scan) or not intact_sources(library, scan):
                 return {scan_backing.COLUMN: "missing"}
@@ -501,6 +529,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             sources.append(scan)
             stated.append(known)
         return _without_coarse_ten(measure_images(images, images[0][3], sources=sources), images, stated)
+    except _Unaligned:
+        return {scan_backing.COLUMN: "alignment"}
     except (OSError, ValueError):
         return {}
     finally:
@@ -581,7 +611,7 @@ def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
                                         (earlier, card_dpi(earlier, other)[0], _same_way_up(image, other))):
                     start = scan_start(face) if capture.is_cut_off(scan) else ""
                     seen.append((measure_centering_of(face, start), start, dpi))
-        except (OSError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, _Unaligned):
             continue
         if all(centring is not None for centring, _, _ in seen):
             (first, first_start, first_dpi), (second, second_start, second_dpi) = seen

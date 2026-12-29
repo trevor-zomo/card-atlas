@@ -10,7 +10,7 @@ import uuid
 from http import HTTPStatus
 from pathlib import Path
 
-from card_grading import activity, capture, catalogue, duplicates, prices
+from card_grading import activity, capture, catalogue, duplicates, evidence_checks, prices
 from card_grading.app_settings import ApiError, _safe_card_id, read_catalogue
 
 STALE = "This grading record changed. Reopen Card history before saving."
@@ -188,6 +188,8 @@ def _context(library, rows, cid):
         block = "Confirm the year, maker, number and player before recording a submission."
     elif len(hashes) != 2:
         block = "Both scans are needed to identify this copy."
+    elif evidence_checks.problem(library, rows, cid):
+        block = "Check the scan pair and original files before recording a submission."
     else:
         for cap, snapshot in catalogue.review_data(
                 library, "SELECT capture_id,snapshot FROM grading_submissions "
@@ -197,11 +199,11 @@ def _context(library, rows, cid):
                     or any(saved[k] != (row.get(k) or "") for k in (*IDENTITY, "dpi"))):
                 block = "The scans or identification changed. Check the original submission before recording a grade."
     captures = [dict(card_id=i, capture_id=v["capture_id"]) for i, v in links.items() if v["specimen_id"] == sid]
-    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link],
+    token = hashlib.sha256(json.dumps([activity.version(row), hashes, sid, entries, link, block],
                                       sort_keys=True).encode()).hexdigest()
     return row, hashes, dict(specimen_id=sid, capture_id=link["capture_id"], original_card_id=link["original_card_id"],
                              card_id=cid, version=token, records=entries, captures=captures, blocked=block,
-                             today=dt.date.today().isoformat(), ai_grade=row.get("ai_grade") or "")
+                             today=dt.date.today().isoformat(), ai_grade="" if block else row.get("ai_grade") or "")
 
 
 def detail(app, card_id):
