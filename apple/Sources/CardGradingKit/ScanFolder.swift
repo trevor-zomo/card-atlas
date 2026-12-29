@@ -22,19 +22,25 @@ public enum ScanFolder {
         init(_ message: String) { errorDescription = message }
     }
 
-    static func read(_ folderURL: URL, singleSided: Bool) throws -> [CapturedCard] {
+    public static let copyNotice = "HEIC photos are sent as JPEG copies. Keep the original HEIC files."
+
+    static func read(_ folderURL: URL, singleSided: Bool, forUpload: Bool = true) throws -> [CapturedCard] {
         let allowedExts: Set<String> = ["jpg", "jpeg", "png", "tif", "tiff", "heic"]
-        guard let entries = try? FileManager.default.contentsOfDirectory(
+        guard let contents = try? FileManager.default.contentsOfDirectory(
             at: folderURL,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
+            includingPropertiesForKeys: [.isRegularFileKey, .isHiddenKey]
         ) else {
             throw ReadError("Couldn’t open \(folderURL.lastPathComponent). Choose the folder again.")
         }
-        var imageURLs = entries.filter { url in
-            guard allowedExts.contains(url.pathExtension.lowercased()),
-                  let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
-            return values.isRegularFile == true && values.isSymbolicLink != true
+        // Inspect transfer markers even when hidden. Hidden pictures stay excluded.
+        let entries = try contents.filter { try $0.resourceValues(forKeys: [.isHiddenKey]).isHidden != true }
+        var imageURLs = try entries.filter { url in
+            guard allowedExts.contains(url.pathExtension.lowercased()) else { return false }
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard values.isSymbolicLink != true else {
+                throw ReadError("Remove links from the folder before pairing scans.")
+            }
+            return values.isRegularFile == true
         }
         guard !imageURLs.isEmpty else {
             throw ReadError("No JPEG, PNG, TIFF or HEIC images in \(folderURL.lastPathComponent).")
@@ -54,36 +60,121 @@ public enum ScanFolder {
                     + "back1.jpg). No cards were added.")
             }
         }
+        try validateNames(imageURLs, entries: entries, contents: contents, pairing: pairing)
+        // An indivisible pair must fit unchanged. Check before reading large files,
+        // then check the exact bytes again after loading and after any replacement.
+        if forUpload {
+            func size(_ url: URL) throws -> Int {
+                try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            }
+            for pair in pairs {
+                try UploadQueue.checkScanSize(front: size(pair.front), back: pair.back.map(size))
+            }
+        }
         var cards: [CapturedCard] = []
         for pair in pairs {
-            guard let front = Self.jpegData(from: pair.front) else {
-                throw ReadError("Couldn’t read \(pair.front.lastPathComponent). No cards were added.")
-            }
-            var back: Data?
-            if let url = pair.back {
-                guard let data = Self.jpegData(from: url) else {
-                    throw ReadError("Couldn’t read \(url.lastPathComponent). No cards were added.")
-                }
-                back = data
-            }
-            cards.append(CapturedCard(front: front, back: back, scanPairing: pairing))
+            let front = try page(from: pair.front, preserveScan: true)
+            let back = try pair.back.map { try page(from: $0, preserveScan: true) }
+            if forUpload { try UploadQueue.checkScanSize(front: front.data.count, back: back?.data.count) }
+            var card = CapturedCard(front: front.data, back: back?.data, scanPairing: pairing)
+            // A converted HEIC photo cannot establish physical scanner measurements.
+            if front.converted || back?.converted == true { card.replacement = true }
+            cards.append(card)
         }
         return cards
     }
 
-    /// The upload queue stores JPEGs. Preserve scan resolution and orientation when converting.
+    /// The upload protocol replaces filenames with card positions. Reject ambiguous
+    /// pairings and scanner receipts here, while the original names are still available.
+    private static func validateNames(_ urls: [URL], entries: [URL], contents: [URL], pairing: ScanPairing) throws {
+        let names = urls.map { stem($0).lowercased() }
+        let distinct = Set(names)
+        guard names.count == distinct.count else {
+            throw ReadError("Keep only one image of each side. Two files have the same name without the extension.")
+        }
+        let unreadable = ["heif", "webp", "avif", "gif", "dng", "bmp", "jp2", "jxl", "jpe"]
+        if let missing = entries.first(where: {
+            unreadable.contains($0.pathExtension.lowercased()) && !distinct.contains(stem($0).lowercased())
+        }) {
+            throw ReadError("Convert \(missing.lastPathComponent) to JPEG first. Skipping that image could shift the pairs.")
+        }
+        // Named front/back pairs can share a card number. In an alternating
+        // sequence each number belongs to a page, beginning at one.
+        let sides = urls.compactMap(saidSide)
+        let labels = pairing == .alternating ? urls.map {
+            (saidSide($0)?.card ?? stem($0).lowercased()).trimmingCharacters(in: CharacterSet(charactersIn: " _-"))
+        } : names
+        let pages = labels.compactMap { $0.wholeMatch(of: /((?:page|scan|sheet|capture)[ _-]?)?([0-9]+)/) }
+        if pairing == .alternating && !sides.isEmpty &&
+            (sides.count != urls.count || (!pages.isEmpty && Set(sides.map(\.side)).count == 1)) {
+            throw ReadError("Check the named sides and page numbers before pairing.")
+        }
+        if !pages.isEmpty && (pairing == .alternating || names.contains(where: { $0.hasPrefix("page") })) {
+            guard Set(pages.map { $0.1 }).count == 1,
+                  pages.compactMap({ Int($0.2) }).sorted() == Array(1...urls.count) else {
+                throw ReadError("Mixed or missing page numbers. Check the complete sequence before pairing.")
+            }
+        }
+        if contents.contains(where: { url in
+            let name = url.lastPathComponent.lowercased()
+            if [".scanning", "sane.json", "acquisition.json"].contains(name) { return true }
+            return !pages.isEmpty && (["transfer.json", "manifest.json", "request.json", "report.json"].contains(name)
+                || ["part", "tmp", "raw"].contains(url.pathExtension.lowercased()))
+        }) {
+            throw ReadError("Check this scanner transfer on the library computer before importing its pages.")
+        }
+
+        let roles = distinct.filter { $0.hasSuffix("_a") || $0.hasSuffix("_b") }
+        let fronts = Set(sides.filter { $0.side == "front" }.map(\.card))
+        let backs = Set(sides.filter { $0.side == "back" }.map(\.card))
+        if !roles.isEmpty {
+            let originals = distinct.subtracting(roles)
+            guard fronts.isEmpty || backs.isEmpty,
+                  roles.allSatisfy({ originals.contains(String($0.dropLast(2))) }) else {
+                throw ReadError("Check the FastFoto names and keep each original with its own back and enhanced copy.")
+            }
+            return
+        }
+        guard !fronts.isEmpty, !backs.isEmpty else { return }
+        let mismatch = ReadError("Check the front and back names and page numbers before pairing.")
+        guard sides.count == urls.count, fronts.count + backs.count == urls.count else { throw mismatch }
+        if !fronts.isDisjoint(with: backs) {
+            guard fronts.isSubset(of: backs) || backs.isSubset(of: fronts) else { throw mismatch }
+            return
+        }
+        // Distinct numbers on fronts and backs must count consecutive pages of one sequence.
+        let ordered = urls.sorted { stem($0).localizedStandardCompare(stem($1)) == .orderedAscending }.compactMap(saidSide)
+        let numbers = ordered.compactMap { $0.card.wholeMatch(of: /(.*?)([0-9]+)([^0-9]*)/) }
+        let sequence = numbers.compactMap { Int($0.2) }
+        guard sequence.count == urls.count, Set(numbers.map { $0.1 }).count == 1,
+              Set(numbers.map { $0.3 }).count == 1,
+              zip(ordered, ordered.dropFirst()).allSatisfy({ $0.side != $1.side }),
+              zip(sequence, sequence.dropFirst()).allSatisfy({ $1 - $0 == 1 }) else { throw mismatch }
+    }
+
+    /// Photo pickers require JPEG. Folder imports retain the original bytes of supported pages.
     public static func jpegData(from url: URL) -> Data? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else {
-            return nil
+        try? page(from: url, preserveScan: false).data
+    }
+
+    private static func page(from url: URL, preserveScan: Bool) throws -> (data: Data, converted: Bool) {
+        let unreadable = ReadError("Couldn’t read \(url.lastPathComponent). No cards were added.")
+        // Decode the same bytes that will enter the queue. A second read could select a newer file.
+        guard let bytes = try? Data(contentsOf: url),
+              let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let type = CGImageSourceGetType(source) as String? else { throw unreadable }
+        if (type == UTType.tiff.identifier || type == UTType.png.identifier), CGImageSourceGetCount(source) != 1 {
+            throw ReadError("Save each page of \(url.lastPathComponent) as a separate image before pairing.")
         }
-        if CGImageSourceGetType(source) as String? == UTType.jpeg.identifier {
-            return try? Data(contentsOf: url)
+        guard let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              CGImageSourceGetStatusAtIndex(source, 0) == .statusComplete else { throw unreadable }
+        if type == UTType.jpeg.identifier || (preserveScan && [UTType.tiff.identifier, UTType.png.identifier].contains(type)) {
+            return (bytes, false)
         }
+        if preserveScan && type != UTType.heic.identifier && type != UTType.heif.identifier { throw unreadable }
         let out = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
-            return nil
+            throw unreadable
         }
         var options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.92]
         if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
@@ -91,9 +182,9 @@ public enum ScanFolder {
                 options[key] = props[key]
             }
         }
-        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return out as Data
+        CGImageDestinationAddImage(dest, image, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { throw unreadable }
+        return (out as Data, true)
     }
 
     /// Match capture.pair_scans on the server, including FastFoto's enhanced copies and missing backs.
@@ -139,13 +230,13 @@ public enum ScanFolder {
             let order = stem($0).localizedStandardCompare(stem($1))
             return order == .orderedSame ? $0.pathExtension < $1.pathExtension : order == .orderedAscending
         }
-        let byName = Dictionary(grouping: sorted, by: stem)
+        let byName = Dictionary(grouping: sorted) { stem($0).lowercased() }
         let copies = Set(byName.keys.filter { name in
             (name.hasSuffix("_a") || name.hasSuffix("_b")) && byName[String(name.dropLast(2))] != nil
         })
         if !copies.isEmpty {
-            let named = sorted.filter { !copies.contains(stem($0)) }.map { front -> (URL, URL?) in
-                let backs = byName[stem(front) + "_b"] ?? []
+            let named = sorted.filter { !copies.contains(stem($0).lowercased()) }.map { front -> (URL, URL?) in
+                let backs = byName[stem(front).lowercased() + "_b"] ?? []
                 let matching = backs.first { $0.pathExtension.lowercased() == front.pathExtension.lowercased() }
                 return (front, singleSided ? nil : (matching ?? backs.first))
             }

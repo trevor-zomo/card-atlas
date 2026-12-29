@@ -216,6 +216,134 @@ struct OnDeviceCardReaderTests {
         #expect(correct.evidence?.back != "NOLAN RYAN")
     }
 
+    @Test("A club or a near match to a different player cannot confirm a numbered back")
+    func unsupportedPlayerPair() {
+        let baseball = GuideSet(year: "1971", brand: "TOPPS", cards: [
+            GuideCard(number: "652", player: "BRAVES TEAM"), GuideCard(number: "646", player: "BOBBY FLOYD"),
+            GuideCard(number: "685", player: "MOE DRABOWSKY")
+        ])
+        let football = GuideSet(year: "1976", brand: "TOPPS FOOTBALL", cards: [
+            GuideCard(number: "441", player: "MICK TINGELHOFF"), GuideCard(number: "646", player: "OTHER PLAYER")
+        ])
+        let basketball = GuideSet(year: "1975", brand: "TOPPS BASKETBALL", cards: [
+            GuideCard(number: "276", player: "GERALD GOVAN")
+        ])
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "pairs", sets: [football, baseball, basketball]))
+        for (set, number, name, labels) in [
+            (baseball, "646", "BOBBY FLOYD", ["BOBBY FLOYD", "KANSAS CITY ROYALS"]),
+            (baseball, "685", "MOE DRABOWSKY", ["MOE DRABOWSKY", "ST. LOUIS CARDINALS"]),
+            // Two separate OCR lines give a checklist surname but no independent full back name.
+            (basketball, "276", "GERALD GOVAN", ["GERALD", "GOVAN", "UTAH STARS • FORWARD"])
+        ] {
+            let back = SideOCRResult(lines: [
+                ReadLine(number, x: 0.05, y: 0.04, width: 0.12, height: 0.07)
+            ] + labels.map { ReadLine($0) } + [
+                ReadLine("© \(set.year) TOPPS", x: 0.1, y: 0.9, width: 0.6, height: 0.03)
+            ], rotationDegreesCW: 180)
+            let good = OnDeviceCardReader.interpret(
+                front: SideOCRResult(lines: [ReadLine(name)]), back: back, matcher: matcher
+            )
+            #expect(good.isIdentifiable && good.confidence == .sure && good.player == name)
+            #expect(good.evidence?.front == name && good.evidence?.number == number)
+            for label in ["BRAVES", "ROYALS", "MICK TINGELHOF"] {
+                let front = SideOCRResult(lines: [ReadLine(label)], rotationDegreesCW: 270)
+                for hints in [[:], [set.id: 1.0]] {
+                    let read = OnDeviceCardReader.interpret(front: front, back: back, likeness: hints,
+                        matcher: matcher, ownedSets: Set(hints.keys), deviceName: "Offline")
+                    #expect(!read.isIdentifiable && read.confidence == .unreadable && read.player.isEmpty)
+                    #expect(read.suggestions.first?.card.player == name && read.cardNumber == number)
+                    #expect(read.evidence?.front == "" && read.evidence?.back == (number == "276" ? "" : name))
+                    #expect(read.evidence?.number == number && read.evidence?.sure == false)
+                    #expect(read.identifyNote.contains("pair") && read.evidence?.warning == read.identifyNote)
+                    #expect(read.readBy == "Offline" && read.frontRotationCW == 270 && read.backRotationCW == 180)
+                }
+            }
+        }
+    }
+
+    @Test("Uncached OCR does not join a front to a different plain or split back heading")
+    func unlistedPairs() {
+        for matcher in [GuideMatcher(guide: Self.makeGuide()), nil] {
+            for labels in [["GERALD GOVAN"], ["GERALD", "GOVAN"]] {
+                var lines = [ReadLine("276", x: 0.06, y: 0.05, width: 0.08, height: 0.04)]
+                for (i, label) in labels.enumerated() {
+                    lines.append(ReadLine(label, x: 0.32, y: 0.10 + Double(i) * 0.06, width: 0.30, height: 0.05))
+                }
+                lines += [ReadLine("YEAR TEAM", x: 0.15, y: 0.62, width: 0.2, height: 0.03),
+                          ReadLine("© 1975 TOPPS", x: 0.1, y: 0.9, width: 0.6, height: 0.03)]
+                for label in ["BRAVES", "MICK TINGELHOF", "GERALD GOVAN"] {
+                    let read = OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine(label)]),
+                        back: SideOCRResult(lines: lines), matcher: matcher)
+                    if label == "GERALD GOVAN" {
+                        #expect(read.isIdentifiable && read.confidence == .ocrOnly && read.player == label)
+                    } else {
+                        #expect(!read.isIdentifiable && read.player.isEmpty && read.identifyNote.contains("pair"))
+                    }
+                    #expect(read.evidence?.sure == false)
+                }
+            }
+        }
+    }
+
+    @Test("A one-letter difference can name a different player, even with no cached checklist")
+    func neighboringNames() {
+        let collins = GuideSet(year: "1976", brand: "TOPPS", cards: [GuideCard(number: "363", player: "DAVE COLLINS")])
+        let hollins = GuideSet(year: "1990", brand: "BOWMAN", cards: [GuideCard(number: "161", player: "DAVE HOLLINS")])
+        let back = SideOCRResult(lines: [
+            ReadLine("363", x: 0.05, y: 0.04, width: 0.12, height: 0.07),
+            ReadLine("DAVE COLLINS", x: 0.2, y: 0.05, width: 0.46, height: 0.06),
+            ReadLine("© 1976 TOPPS", x: 0.1, y: 0.9, width: 0.6, height: 0.03)
+        ])
+        for sets in [[collins, hollins], [collins], []] {
+            let matcher = sets.isEmpty ? nil : GuideMatcher(guide: OfflineGuide(version: "neighbors", sets: sets))
+            for name in ["DAVE COLLINS", "DAVE HOLLINS"] {
+                let read = OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine(name)]),
+                    back: back, matcher: matcher)
+                #expect(read.isIdentifiable == (name == "DAVE COLLINS"))
+                #expect(read.evidence?.sure == (name == "DAVE COLLINS" && matcher != nil))
+            }
+        }
+    }
+
+    @Test("A likely player without a reliable number still needs the front name")
+    func warnedLikelyPair() {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        var back = Self.back("PETE ROSE", number: nil)
+        back.lines.append(ReadLine("320", x: 0.50, y: 0.54, width: 0.06, height: 0.02))
+        func read(_ label: String) -> DeviceCardReading {
+            OnDeviceCardReader.interpret(front: SideOCRResult(lines: [ReadLine(label)]), back: back, matcher: matcher)
+        }
+        let wrong = read("REDS")
+        #expect(!wrong.isIdentifiable && wrong.player.isEmpty && wrong.cardNumber.isEmpty)
+        #expect(wrong.evidence?.number == "" && wrong.evidence?.back == "PETE ROSE")
+        #expect(wrong.suggestions.first?.card.number == "320" && wrong.identifyNote.contains("pair"))
+        let right = read("PETE ROSE")
+        #expect(right.isIdentifiable && right.confidence == .likely && right.player == "PETE ROSE")
+        #expect(right.evidence?.sure == false && right.evidence?.number == "")
+        #expect(right.evidence?.warning.isEmpty == false)
+    }
+
+    @Test("An unreadable supplied front is different from a single-sided back")
+    @VisionActor
+    func suppliedFrontRequiresSupport() async {
+        let matcher = GuideMatcher(guide: Self.makeGuide())
+        let back = Self.makeRenderedCardPNG(lines: ["#320", "PETE ROSE", "© 1975 TOPPS"], storedRotatedCW: 0)
+        func read(_ lines: [String]?) async -> DeviceCardReading {
+            let front = lines.map { Self.makeRenderedCardPNG(lines: $0, storedRotatedCW: 0) }
+            return await OnDeviceCardReader.readCard(frontData: front, backData: back, matcher: matcher,
+                visionEngine: nil, cards: [], ownedSets: [], deviceName: "Offline")
+        }
+        let single = await read(nil)
+        #expect(single.isIdentifiable && single.player == "PETE ROSE")
+        for lines in [[], ["REDS"], ["UNLISTED PLAYER"]] {
+            let result = await read(lines)
+            #expect(!result.isIdentifiable && result.evidence?.sure == false)
+            #expect(result.suggestions.first?.card.number == "320" && result.identifyNote.contains("pair"))
+        }
+        let paired = await read(["PETE ROSE"])
+        #expect(paired.isIdentifiable && paired.player == "PETE ROSE" && paired.evidence?.warning == "")
+    }
+
     @Test("Size-twin checklist match (Topps vs Topps Mini) keeps caveat note and marks likely")
     func sizeTwinAddsCaveatNote() {
         let matcher = GuideMatcher(guide: Self.makeGuide(includeMiniTwin: true))
@@ -912,11 +1040,21 @@ struct OnDeviceCardReaderTests {
 
         // 1. Modern server: single POST to /api/card/box01-0001/device_read
         StubProtocol.recorded = Recorded()
-        let saved = try await api.submitDeviceRead("box01-0001", reading: reading)
+        let saved = try await api.submitDeviceRead("box01-0001", reading: reading, version: "first-pair")
+        #expect(StubProtocol.recorded.payloads.first?["_version"] as? String == "first-pair")
         #expect(saved.cardCode == "1975-TOPPS-320-ROSE")
         #expect(StubProtocol.recorded.paths == ["/api/card/box01-0001/device_read"])
         #expect(StubProtocol.recorded.payloads.first?["front_rotation"] as? Int == 90)
         #expect(StubProtocol.recorded.payloads.first?["read_by"] as? String == "iPhone")
+
+        // A modern server also answers 404 when a card disappeared during OCR.
+        StubProtocol.recorded = Recorded()
+        StubProtocol.recorded.return404ForDeviceRead = true
+        do {
+            _ = try await api.submitDeviceRead("box01-0001", reading: reading, version: "old-pair")
+            Issue.record("Missing card was rotated or edited")
+        } catch APIError.httpError(404, _) {}
+        #expect(StubProtocol.recorded.paths == ["/api/card/box01-0001/device_read"])
 
         // 2. Older server (404 on /device_read): falls back to /rotate + /api/card/box01-0001
         StubProtocol.recorded = Recorded()

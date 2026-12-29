@@ -602,10 +602,12 @@ class CardOpsMixin:
         already corrected by hand, and optionally turns scans upright in one atomic step.
         """
         allowed = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_by", "evidence",
-                   "front_rotation", "back_rotation")
+                   "front_rotation", "back_rotation", "_version")
         unknown = set(reading) - set(allowed)
-        if unknown or not reading:
+        if unknown or not set(reading) - {"_version"}:
             raise ApiError(f"Cannot apply device read: {', '.join(sorted(unknown)) or 'nothing given'}")
+        if "_version" in reading and (not isinstance(reading["_version"], str) or not reading["_version"]):
+            raise ApiError("Refresh the card before saving this reading.", HTTPStatus.CONFLICT)
 
         cleaned: dict[str, str] = {}
         for field in (*CODE_FIELDS, "team", "player_position"):
@@ -657,6 +659,7 @@ class CardOpsMixin:
             row = next((other for other in rows if other["card_id"] == card_id), None)
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
+            activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
                 return self._card_result(row, rows)
             if capture.pair_flagged(row):

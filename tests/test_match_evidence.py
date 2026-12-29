@@ -171,16 +171,24 @@ def test_a_device_read_without_the_number_cannot_turn_a_card_into_another_one(tw
     assert first["card_number"] == "659" and first["identify_note"]
 
 
-def test_device_read_two_sizes_verified_independent_of_original(twins):
-    # Only a replay of *both source files* can join without an explicit copy decision.
+@pytest.mark.parametrize("in_place", [True, False])
+def test_device_read_two_sizes_verified_independent_of_original(twins, in_place):
+    # A targeted rescan of a second file pair requires a physical copy decision even
+    # if both digests match. A legacy in-place replay refers to the same two files.
     columns, rows = app.read_catalogue(twins.library)
+    if in_place:
+        rows[1].update(front_file=rows[0]["front_file"], back_file=rows[0]["back_file"])
     for row in rows:
         for face in ("front", "back"):
             row[face + "_input_sha256"] = scanner_evidence.digest(twins.library / row[face + "_file"])
     app.write_catalogue(twins.library, columns, rows)
     result = twins.device_read_card("new", READING)
     assert result["brand"] == "TOPPS MINI" and result["read_size"] == "mini"
-    assert result["same_as"] == "original" and result["duplicate"] == "rescan"
+    if in_place:
+        assert result["same_as"] == "original" and result["duplicate"] == "rescan"
+    else:
+        assert not result["same_as"] and duplicates.pending(result)
+        assert "physical copy" in result["rescan_reason"]
     assert result["price_ungraded"] == "2.50"
     assert not result["identify_note"]
     assert not rescan_center.join(twins, app.Job("Again", False))

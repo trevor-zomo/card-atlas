@@ -83,11 +83,16 @@ public struct RescanSession: Codable, Sendable, Equatable {
         public let front, back, level, state, scanID, runID: String?
         public let missing: [String]?
         public let ok: Bool?
+        public let feederAllowed: Bool?
+        public let backed: Int?
+        public let jpegReview: [String]?
 
         enum CodingKeys: String, CodingKey {
             case cardID = "card_id", oldFront = "old_front", oldBack = "old_back"
             case scanID = "scan_id", runID = "run_id"
             case phase, reason, message, locations, old, new, front, back, level, state, missing, ok
+            case feederAllowed = "feeder_allowed"
+            case backed, jpegReview = "jpeg_review"
         }
     }
 

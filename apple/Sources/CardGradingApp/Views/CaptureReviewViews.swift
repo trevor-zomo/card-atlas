@@ -50,7 +50,7 @@ private struct LoadReviewSheet: View {
                 LazyVStack(alignment: .leading, spacing: 14) {
                     Text("\(review.items.count) of \(Activity.cards(review.total)) flagged").font(.heading)
                     Text("This load is paused. Check the positions below against your stack.")
-                    Text(store.jobs.scan?.kind == "scan" ? "If you stop, the pages will be saved for retry." :
+                    Text(store.jobs.scan?.kind == "scan" ? "If you stop, look for the pages in Saved scans. Process those files without reloading the feeder." :
                          "If you stop, your original files stay in place.")
                         .foregroundStyle(AppColors.muted)
                     ForEach(review.items) { item in
@@ -82,6 +82,29 @@ private struct LoadReviewSheet: View {
             defer { saving = false }
             do { try await store.decideLoad(review, keep: keep); dismiss() }
             catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+/// Present the exact destination that this tap would approve. A later library
+/// or preparation change invalidates the button as well as the original draft.
+struct CaptureConflictNotice: View {
+    @EnvironmentObject private var store: AppStore
+    @Binding var draft: CaptureDraft
+
+    var body: some View {
+        if let conflict = store.captureConflict(draft) {
+            Text(conflict).font(.note).foregroundStyle(AppColors.warn)
+                .fixedSize(horizontal: false, vertical: true)
+            if let update = store.updatedCaptureDraft(for: draft) {
+                let original = draft
+                let action = update.target.map { "Confirm rescan for \($0.cardID)" }
+                    ?? "Use \(update.destination?.label ?? "this device")"
+                Button(action) {
+                    guard draft == original, store.captureConflict(update) == nil else { return }
+                    draft = update
+                }.buttonStyle(.tonal)
+            }
         }
     }
 }

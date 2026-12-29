@@ -6,6 +6,7 @@ public enum APIError: LocalizedError, Sendable {
     case httpError(Int, String)
     case networkError(String)
     case decodeError(String)
+    case feederStatusUnknown(Int?)
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ public enum APIError: LocalizedError, Sendable {
         case .httpError(let code, let message): message.isEmpty ? "HTTP \(code)" : message
         case .networkError(let message): message
         case .decodeError(let message): "Could not read server response: \(message)"
+        case .feederStatusUnknown(let code):
+            "Scan status unknown\(code.map { " (HTTP \($0))" } ?? ""). \(FeederReview.recoveryAdvice)"
         }
     }
 }
@@ -21,12 +24,68 @@ private struct ErrorEnvelope: Decodable {
     let error: String?
 }
 
-/// A redirected POST could start a different feeder or silently switch a pilot to a standard scan.
+/// A redirect could fetch capabilities from a different server, contact a different device
+/// or silently switch a pilot POST to a standard scan.
 private final class FeederRedirectPolicy: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                     completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         completionHandler(nil)
+    }
+}
+
+/// Optional health fields from a minimal ping may be absent. An explicit failure, different
+/// application or missing scanner software must never be overridden by a capability flag.
+private struct FeederServer: Decodable {
+    let info: PingInfo
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: PingInfo.CodingKeys.self)
+        info = try PingInfo(from: decoder)
+        guard !fields.contains(.ok) || info.ok,
+              !fields.contains(.app) || info.app == "card-grading",
+              !fields.contains(.scanner) || info.scanner,
+              try ErrorEnvelope(from: decoder).error == nil else {
+            throw APIError.decodeError("Scanner service unavailable.")
+        }
+    }
+}
+
+/// Library snapshots tolerate incomplete legacy jobs. An acknowledgement that a physical
+/// request was accepted has to identify an actual scan, even if it finished immediately.
+private struct FeederReceipt: Decodable {
+    let job: JobStatus
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: JobStatus.CodingKeys.self)
+        job = try JobStatus(from: decoder)
+        guard try fields.decode(Int.self, forKey: .number) > 0,
+              try ErrorEnvelope(from: decoder).error == nil,
+              job.lane == "scan", job.kind == "scan", !job.automatic, job.uploadId.isEmpty,
+              job.isRunning || job.isDone || job.isFailed else {
+            throw APIError.feederStatusUnknown(nil)
+        }
+    }
+}
+
+/// A missing or malformed lane is different from an explicitly idle scanner. The normal jobs
+/// decoder is intentionally forgiving for old snapshots, so validate the recovery read here.
+private struct FeederJobs: Decodable {
+    let snapshot: JobsSnapshot
+    enum CodingKeys: String, CodingKey { case scan }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        snapshot = try JobsSnapshot(from: decoder)
+        guard try ErrorEnvelope(from: decoder).error == nil else {
+            throw APIError.decodeError("Scanner jobs unavailable.")
+        }
+        if try !fields.decodeNil(forKey: .scan) {
+            guard let scan = snapshot.jobs.scan, scan.number > 0, scan.lane == "scan",
+                  scan.isRunning || scan.isDone || scan.isFailed else {
+                throw APIError.decodeError("Scanner job status unavailable.")
+            }
+        }
     }
 }
 
@@ -49,11 +108,14 @@ public struct APIClient: Sendable {
     public let baseURL: URL
     public let token: String?
     let libraryKey: String?
+    let library: String?
     private let session: URLSession
 
-    public init(baseURL: URL, token: String? = nil, session: URLSession? = nil, libraryKey: String? = nil) {
+    public init(baseURL: URL, token: String? = nil, session: URLSession? = nil,
+                libraryKey: String? = nil, library: String? = nil) {
         self.baseURL = baseURL
         self.libraryKey = libraryKey
+        self.library = library
         let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.token = trimmed.isEmpty ? nil : trimmed
         if let session {
@@ -113,7 +175,10 @@ public struct APIClient: Sendable {
         let url = try makeURL(path: path, query: query)
         var req = URLRequest(url: url)
         req.httpMethod = method
-        if path == "/api/ping" { req.cachePolicy = .reloadIgnoringLocalCacheData }
+        if path == "/api/ping" || path == "/api/scanners" {
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        }
         if let timeout { req.timeoutInterval = timeout }
         // An in-flight request still belongs to the snapshot that created this client.
         // Discovery and an explicit refresh must be able to see a replacement library.
@@ -157,6 +222,9 @@ public struct APIClient: Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
         let encoded = try encoder.encode(body)
+        if encoded.count > 50_000_000 && (path == "/api/upload/scans" || path == "/api/capture/check") {
+            throw APIError.httpError(413, "These images exceed the server request limit. Keep the files and import them on the library computer.")
+        }
         if path == "/api/upload", encoded.count > 50_000_000 {
             throw APIError.httpError(413, "Upload is too large. Retake at a smaller size. The original is still queued.")
         }
@@ -173,6 +241,9 @@ public struct APIClient: Sendable {
         }
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Unexpected response from server")
+        }
+        if delegate is FeederRedirectPolicy, http.url != request.url {
+            throw APIError.networkError("The scanner server changed.")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             let msg = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error)
@@ -253,12 +324,65 @@ public struct APIClient: Sendable {
         )
     }
 
+    /// Only called for explicit scanner discovery or a freshly confirmed pass. Never reuse a
+    /// previous capability check, even for an ordinary, untargeted scan at the same address.
+    private func checkFeeder(pilot: Bool, scannerKey: String? = nil) async throws -> PingInfo {
+        let info: PingInfo
+        do {
+            let server: FeederServer = try await execute(makeRequest(path: "/api/ping", timeout: 5),
+                                                          delegate: FeederRedirectPolicy())
+            info = server.info
+        } catch {
+            throw APIError.networkError("Could not verify this library server. No scanner request was sent.")
+        }
+        guard info.feederConfirmation else {
+            throw APIError.httpError(412, "Update the library server to require a fresh confirmation for each feeder pass. No scanner request was sent.")
+        }
+        guard !pilot || info.ff680wPilot else {
+            throw APIError.httpError(412, "This server does not support the FF-680W pilot. No scanner request was sent.")
+        }
+        guard library == nil || library == info.library,
+              libraryKey == nil || libraryKey == info.libraryKey,
+              scannerKey == nil || scannerKey == info.libraryKey else {
+            throw APIError.httpError(412, "The library changed. Refresh the library and check the scanner selection. No scanner request was sent.")
+        }
+        return info
+    }
+
+    /// A lookup can probe USB and network devices. Keep it off the library refresh path.
+    func discoverScanners(pilot: Bool, validate: (@MainActor @Sendable () throws -> Void)? = nil)
+    async throws -> (devices: ScannersResponse, server: PingInfo) {
+        let info = try await checkFeeder(pilot: pilot)
+        var request = try makeRequest(path: "/api/scanners", timeout: 20)
+        request.setValue(info.libraryKey, forHTTPHeaderField: "X-Card-Library")
+        try await validate?()
+        try Task.checkCancellation()
+        let devices: ScannersResponse = try await execute(request, delegate: FeederRedirectPolicy())
+        return (devices, info)
+    }
+
     public func fetchScanners() async throws -> ScannersResponse {
-        try await sendJSON(path: "/api/scanners", timeout: 20)
+        try await discoverScanners(pilot: false).devices
     }
 
     public func fetchFailedScans() async throws -> [FailedScan] {
         try await sendJSON(path: "/api/failed_scans")
+    }
+
+    func fetchFeederStatus(scannerKey: String?) async throws -> (JobsSnapshot, [FailedScan]) {
+        func request(_ path: String) throws -> URLRequest {
+            var request = try makeRequest(path: path, timeout: 8)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            request.setValue(libraryKey ?? scannerKey, forHTTPHeaderField: "X-Card-Library")
+            return request
+        }
+        let jobs: FeederJobs = try await execute(request("/api/jobs"), delegate: FeederRedirectPolicy())
+        let saved: [FailedScan] = try await execute(request("/api/failed_scans"), delegate: FeederRedirectPolicy())
+        guard saved.allSatisfy(\.validInventory) else {
+            throw APIError.decodeError("Saved scans unavailable.")
+        }
+        return (jobs.snapshot, saved)
     }
 
     public func fetchInspectGeometry(_ cardId: String) async throws -> CardInspectGeometry {
@@ -403,7 +527,7 @@ public struct APIClient: Sendable {
 
     /// Saves an on-device (iPhone/Mac) fallback read for one card. Falls back to `rotateCard` +
     /// `updateCard` on an older server that does not have `/device_read` yet.
-    public func submitDeviceRead(_ cardId: String, reading: DeviceCardReading) async throws -> Card {
+    public func submitDeviceRead(_ cardId: String, reading: DeviceCardReading, version: String? = nil) async throws -> Card {
         var payload: [String: Any] = [
             "year": reading.year,
             "brand": reading.brand,
@@ -412,6 +536,7 @@ public struct APIClient: Sendable {
             "identify_note": reading.identifyNote,
             "read_by": reading.readBy,
         ]
+        payload["_version"] = version
         if !reading.team.isEmpty { payload["team"] = reading.team }
         if !reading.playerPosition.isEmpty { payload["player_position"] = reading.playerPosition }
         if let evidence = reading.evidence {
@@ -426,7 +551,8 @@ public struct APIClient: Sendable {
                 method: "POST",
                 bodyDict: payload
             )
-        } catch APIError.httpError(404, _) {
+        } catch APIError.httpError(404, _) where version == nil {
+            // A missing versioned card must never fall through to separate unguarded edits.
             if reading.frontRotationCW != 0 {
                 _ = try? await rotateCard(cardId, side: "front", degrees: reading.frontRotationCW)
             }
@@ -757,12 +883,11 @@ public struct APIClient: Sendable {
     /// Older servers ignore unknown fields. Verify support before sending a protected image or a prepared rescan.
     private func checkTarget(_ target: RescanTarget?, batch: String, secondLook: Bool,
                              destination: CaptureDestination? = nil, protectedCards: Bool = false,
-                             pilot: Bool = false) async throws {
-        guard target != nil || destination != nil || protectedCards || pilot else { return }
-        let info = try await ping()
-        if pilot && !info.ff680wPilot {
-            throw APIError.httpError(412, "This server does not support the FF-680W pilot. No scan was submitted.")
-        }
+                             checkedServer: PingInfo? = nil) async throws {
+        guard target != nil || destination != nil || protectedCards else { return }
+        let info: PingInfo
+        if let checkedServer { info = checkedServer }
+        else { info = try await ping() }
         if protectedCards && !info.protectedCards {
             throw APIError.httpError(412, "Update the library server before importing protected cards.")
         }
@@ -801,6 +926,7 @@ public struct APIClient: Sendable {
     /// Only the affirmative action in a feeder confirmation supplies a request ID. Missing
     /// confirmation fails locally, including on servers that predate the safety check.
     public func startScan(
+        profile: FeederProfile,
         batch: String,
         resolution: Int,
         device: String?,
@@ -811,25 +937,46 @@ public struct APIClient: Sendable {
         target: RescanTarget? = nil,
         requestID: UUID? = nil,
         pilotCards: Int? = nil,
+        scannerKey: String? = nil,
+        rescanRevision: String? = nil,
+        closerIDs: [String] = [],
         validatePass: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws -> JobStatus {
         guard let requestID else {
             throw APIError.httpError(412, "Confirm the loose paper cards loaded for this pass first.")
         }
-        let pilot = pilotCards != nil
+        // An absent or stray pilot count must never select a different physical endpoint.
+        let pilot = profile == .ff680w
+        guard pilot == (pilotCards != nil), let device, !device.isEmpty,
+              device == device.trimmingCharacters(in: .whitespacesAndNewlines),
+              device.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw APIError.httpError(412, "Check the confirmed feeder profile and scanner.")
+        }
+        if target != nil && (!secondLook || singleSided) {
+            throw APIError.httpError(412, "A prepared feeder rescan requires both sides of one card.")
+        }
+        guard secondLook == (rescanRevision != nil),
+              rescanRevision?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true,
+              closerIDs.isEmpty || (secondLook && target == nil && !singleSided &&
+                !closerIDs.contains("") && Set(closerIDs).count == closerIDs.count) else {
+            throw APIError.httpError(412, "Refresh the library and review the current rescan list before scanning.")
+        }
         if let pilotCards {
-            guard (!secondLook || pilotCards == 1), (target == nil || secondLook),
+            guard (!secondLook || pilotCards == 1),
                   FeederProfile.pilotCounts.contains(pilotCards),
-                  let device, FeederProfile.acceptsPilotDevice(device),
+                  FeederProfile.acceptsPilotDevice(device),
                   CardLogic.boxNameError(batch) == nil else {
                 throw APIError.httpError(412, "Choose a box, an Epson device and a supported pilot count.")
             }
         }
-        try await checkTarget(target, batch: batch, secondLook: secondLook, pilot: pilot)
-        try await validatePass?()
-        try Task.checkCancellation()
+        let info = try await checkFeeder(pilot: pilot, scannerKey: scannerKey)
+        guard !secondLook || info.reviewedRescans else {
+            throw APIError.httpError(412, "Update CardAtlas on the library computer before a feeder rescan.")
+        }
+        try await checkTarget(target, batch: batch, secondLook: secondLook, checkedServer: info)
         var payload: [String: Any] = [
             "batch": batch,
+            "device": device,
             "loose_confirmed": true,
             "request_id": requestID.uuidString.lowercased(),
             "resolution": pilot ? 600 : resolution,
@@ -840,16 +987,28 @@ public struct APIClient: Sendable {
             "second_look": secondLook,
         ]
         if let pilotCards { payload["pilot_cards"] = pilotCards }
-        if let device, !device.isEmpty {
-            payload["device"] = device
-        }
+        if !closerIDs.isEmpty { payload["closer_ids"] = closerIDs }
+        payload["rescan_revision"] = rescanRevision
         payload["rescan_target"] = target?.cardID
         payload["rescan_stamp"] = target?.stamp
         payload["rescan_code"] = target?.code
         payload["rescan_step"] = target?.step
-        let request = try makeRequest(path: pilot ? "/api/scan/ff680w" : "/api/scan", method: "POST",
+        var request = try makeRequest(path: pilot ? "/api/scan/ff680w" : "/api/scan", method: "POST",
                                       body: JSONSerialization.data(withJSONObject: payload))
-        return try await execute(request, delegate: FeederRedirectPolicy())
+        request.setValue(info.libraryKey, forHTTPHeaderField: "X-Card-Library")
+        try Task.checkCancellation()
+        try await validatePass?()
+        // Once sent, even a missing or unreadable response may mean that cards moved. Never
+        // retry the POST or display server advice to repeat it. Poll only for evidence.
+        do {
+            try Task.checkCancellation()
+            let receipt: FeederReceipt = try await execute(request, delegate: FeederRedirectPolicy())
+            return receipt.job
+        } catch APIError.httpError(let code, _) {
+            throw APIError.feederStatusUnknown(code)
+        } catch {
+            throw APIError.feederStatusUnknown(nil)
+        }
     }
 
     public func startImportFolder(
@@ -858,9 +1017,12 @@ public struct APIClient: Sendable {
         singleSided: Bool,
         secondLook: Bool,
         target: RescanTarget? = nil,
-        protectedCards: Bool = false
+        protectedCards: Bool = false,
+        destination: CaptureDestination? = nil,
+        validate: (@MainActor @Sendable () throws -> Void)? = nil
     ) async throws -> JobStatus {
-        try await checkTarget(target, batch: batch, secondLook: secondLook, protectedCards: protectedCards)
+        try await checkTarget(target, batch: batch, secondLook: secondLook,
+                              destination: destination, protectedCards: protectedCards)
         var payload: [String: Any] = ["batch": batch, "folder": folder, "check_before_add": true,
                                       "single_sided": singleSided, "second_look": secondLook]
         payload["rescan_target"] = target?.cardID
@@ -868,6 +1030,8 @@ public struct APIClient: Sendable {
         payload["rescan_code"] = target?.code
         payload["rescan_step"] = target?.step
         if protectedCards { payload["protected"] = true }
+        try await validate?()
+        try Task.checkCancellation()
         return try await sendJSON(path: "/api/import", method: "POST", bodyDict: payload)
     }
 
@@ -921,6 +1085,9 @@ public struct APIClient: Sendable {
                 message = (try? c.decodeIfPresent(String.self, forKey: .message)) ?? ""
                 job = alreadyAdded ? nil : try? JobStatus(from: decoder)
             }
+        }
+        if scanPairing != nil && cards.count > UploadQueue.mostCards {
+            throw APIError.httpError(413, "Split this folder into uploads of up to 40 cards. Keep both sides together.")
         }
         if target != nil && cards.count != 1 {
             throw APIError.httpError(412, "Send just one card for a prepared rescan.")
@@ -984,12 +1151,30 @@ public struct APIClient: Sendable {
         return data
     }
 
-    public func retryFailedScan(name: String, batch: String) async throws -> JobStatus {
-        try await sendJSON(
-            path: "/api/failed_scans/retry",
-            method: "POST",
-            bodyDict: ["name": name, "batch": batch, "check_before_add": true]
-        )
+    public func retryFailedScan(name: String, batch: String, protectedCards: Bool = false,
+                                validate: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> JobStatus {
+        var payload: [String: Any] = ["name": name, "batch": batch, "check_before_add": true]
+        var key = libraryKey
+        if protectedCards {
+            // Servers that support protected uploads may still ignore protection on retries.
+            let info: PingInfo = try await execute(makeRequest(path: "/api/ping", timeout: 5),
+                                                   delegate: FeederRedirectPolicy())
+            guard info.ok, info.app == "card-grading", info.protectedRetries else {
+                throw APIError.httpError(412, "Update the library server before processing protected saved scans.")
+            }
+            guard library == nil || library == info.library,
+                  libraryKey == nil || libraryKey == info.libraryKey else {
+                throw APIError.httpError(412, "The library changed. Check the saved scans again.")
+            }
+            key = info.libraryKey
+            payload["protected"] = true
+        }
+        var request = try makeRequest(path: "/api/failed_scans/retry", method: "POST",
+                                      body: JSONSerialization.data(withJSONObject: payload))
+        request.setValue(key, forHTTPHeaderField: "X-Card-Library")
+        try await validate?()
+        try Task.checkCancellation()
+        return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
     public func deleteFailedScan(name: String) async throws -> DeletedResponse {

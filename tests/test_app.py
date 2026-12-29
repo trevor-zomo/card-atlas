@@ -3115,6 +3115,26 @@ def test_a_reader_that_takes_questions_and_answers_none_is_found_out(server, lib
     assert status == 200 and reader["reachable"] is True
 
 
+def test_device_read_cannot_rotate_a_pair_that_changed_during_recognition(server, library):
+    card = call(server + "/api/state")[1]["cards"][0]
+    url = server + "/api/card/" + card["card_id"]
+    saved = call(url, {"value": "4.21", "_version": card["edit_version"]})[1]
+    assert saved["edit_version"] != card["edit_version"]
+    paths = [library / saved[side + "_file"] for side in ("front", "back")]
+    before = [p.read_bytes() for p in paths], app.read_catalogue(library)
+    read = dict(year="1975", brand="Topps", card_number="320", player="Pete Rose",
+                read_by="iPhone", front_rotation=90, back_rotation=180)
+    endpoint = url + "/device_read"
+    for token in (None, 0, "", card["edit_version"]):
+        assert call(endpoint, read | {"_version": token})[0] == 409
+    assert call(endpoint, {"_version": saved["edit_version"]})[0] == 400
+    assert ([p.read_bytes() for p in paths], app.read_catalogue(library)) == before
+    status, current = call(endpoint, read | {"_version": saved["edit_version"]})
+    assert status == 200 and current["card_code"] == "1975-TOPPS-320-ROSE"
+    assert current["value"] == "4.21" and current["edit_version"] != saved["edit_version"]
+    assert all(p.read_bytes() != old for p, old in zip(paths, before[0], strict=True))
+
+
 def test_device_read_card_saves_identity_rotates_and_respects_hand_edits(server, library):
     """On-device fallback reads save under the device name (never 'hand'), rotate, and keep hand edits."""
     from PIL import Image

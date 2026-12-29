@@ -107,7 +107,7 @@ public struct QueuedCapture: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
-/// A photographed card as it is handed to the queue: its front and, when it has one, its back, as JPEG.
+/// Camera JPEGs or the original JPEG, PNG or TIFF pages of a scan folder.
 public struct CapturedCard: Sendable {
     public var front: Data { didSet { if scanPairing != nil { replacement = true } } }
     public var back: Data? { didSet { if scanPairing != nil { replacement = true } } }
@@ -126,6 +126,7 @@ public enum UploadQueueError: LocalizedError, Sendable {
     case nothingToKeep
     case invalidTarget
     case missingBack
+    case scanTooLarge
     case couldNotKeep(String)
 
     public var errorDescription: String? {
@@ -133,6 +134,7 @@ public enum UploadQueueError: LocalizedError, Sendable {
         case .nothingToKeep: "There is no photo to keep."
         case .invalidTarget: "Keep just the selected card in its original box, with Second look on."
         case .missingBack: "Include both sides of the card for this session."
+        case .scanTooLarge: "A card exceeds the upload size limit. Keep both sides together and import the original files on the library computer."
         case .couldNotKeep(let reason): "The capture could not be saved on this device: \(reason)"
         }
     }
@@ -164,8 +166,19 @@ public actor UploadQueue {
 
     /// How much room a photo takes in an upload: as text, with its place in the request.
     static func requestBytes(of photo: Data?) -> Int {
-        guard let photo else { return 0 }
-        return (photo.count + 2) / 3 * 4 + 16
+        requestBytes(count: photo?.count)
+    }
+
+    private static func requestBytes(count: Int?) -> Int {
+        guard let count else { return 0 }
+        guard (0...mostRequestBytes).contains(count) else { return mostRequestBytes + 1 }
+        return (count + 2) / 3 * 4 + 16
+    }
+
+    static func checkScanSize(front: Int, back: Int?) throws {
+        guard requestBytes(count: front) + requestBytes(count: back) + 32 <= mostRequestBytes else {
+            throw UploadQueueError.scanTooLarge
+        }
     }
 
     /// The cards of one capture in as many parts as the server needs them in: each no larger than one upload.
@@ -177,7 +190,9 @@ public actor UploadQueue {
                 ready.append(card)
                 continue
             }
-            // Build a smaller transport copy only. A failure leaves the originals on disk.
+            // Never substitute a reduced JPEG for scanner evidence, including a restored queue.
+            guard card.scanPairing == nil else { return [] }
+            // Build a smaller camera copy only. A failure leaves the originals on disk.
             guard let front = reducedJPEG(card.front) else { return [] }
             let reducedBack = back.flatMap(reducedJPEG)
             guard back == nil || reducedBack != nil,
@@ -210,7 +225,7 @@ public actor UploadQueue {
         return nil
     }
 
-    // Never discard a large original. Keep it in its own capture and resize when preparing the request.
+    // Split only between cards. Oversized camera originals can use their own capture.
     private static func storageParts(of cards: [CapturedCard], singleSided: Bool) -> [[CapturedCard]] {
         var parts: [[CapturedCard]] = []
         var part: [CapturedCard] = []
@@ -263,6 +278,13 @@ public actor UploadQueue {
         }
     }
 
+    private static func fileExtension(_ bytes: Data, scan: Bool) -> String {
+        guard scan, let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let type = CGImageSourceGetType(source) as String? else { return "jpg" }
+        if type == UTType.tiff.identifier { return "tif" }
+        return type == UTType.png.identifier ? "png" : "jpg"
+    }
+
     /// Keeps a capture: its photos, the box that it goes into and how it was taken. A capture
     /// that is larger than one upload is kept as several, each with a name of its own.
     @discardableResult
@@ -290,6 +312,11 @@ public actor UploadQueue {
         if rescanTarget?.step != nil, singleSided || cards.first?.back?.isEmpty != false {
             throw UploadQueueError.missingBack
         }
+        if pairing != nil {
+            for card in cards {
+                try Self.checkScanSize(front: card.front.count, back: singleSided ? nil : card.back?.count)
+            }
+        }
         var kept: [QueuedCapture] = []
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -300,12 +327,14 @@ public actor UploadQueue {
                 var files: [QueuedCard] = []
                 var bytes = 0
                 for (index, card) in part.enumerated() {
-                    let front = String(format: "card-%03d-front.jpg", index + 1)
+                    let front = String(format: "card-%03d-front.", index + 1)
+                        + Self.fileExtension(card.front, scan: pairing != nil)
                     try card.front.write(to: saving.appendingPathComponent(front), options: .atomic)
                     bytes += card.front.count
                     var back: String?
                     if !singleSided, let photo = card.back {
-                        let name = String(format: "card-%03d-back.jpg", index + 1)
+                        let name = String(format: "card-%03d-back.", index + 1)
+                            + Self.fileExtension(photo, scan: pairing != nil)
                         try photo.write(to: saving.appendingPathComponent(name), options: .atomic)
                         bytes += photo.count
                         back = name
@@ -474,9 +503,14 @@ public enum UploadQueueRunner {
             }
 
             guard let items = await queue.uploadItems(for: capture) else {
-                let reason = capture.bytes * 4 / 3 > UploadQueue.mostRequestBytes
-                    ? "Retake the card at a smaller size. The original is still queued."
-                    : "Its photos are no longer on this device."
+                let reason: String
+                if capture.scanPairing != nil {
+                    reason = "Scan files are unavailable or too large to send unchanged. Keep the originals and import them on the library computer."
+                } else {
+                    reason = capture.bytes * 4 / 3 > UploadQueue.mostRequestBytes
+                        ? "Retake the card at a smaller size. The original is still queued."
+                        : "Its photos are no longer on this device."
+                }
                 await queue.setFailure(capture.id, reason)
                 await report(.failed(capture, reason))
                 continue

@@ -3,6 +3,21 @@ import Foundation
 import UIKit
 #endif
 
+/// A draft belongs to the window that started picking or photographing the front.
+/// A nil target explicitly means no physical copy was selected.
+public struct CaptureDraft: Identifiable, Equatable, Sendable {
+    public let id = UUID()
+    public let target: RescanTarget?
+    public let destination: CaptureDestination?
+    fileprivate let source: String
+    let guided: Bool
+    let preparationID: UUID?
+    fileprivate let originalBatch: String
+    public var batch: String
+    public var secondLook: Bool
+    public var protectedCards = false
+}
+
 extension AppStore {
     // MARK: - Set Lists Kept on the Device
 
@@ -138,41 +153,95 @@ extension AppStore {
             : "\(failed) captures could not be uploaded. They are kept here."
     }
 
-    /// Card Show Mode can also be opened from a prepared physical copy in Add cards.
-    public func keepCardShowPhoto(front: Data, back: Data?, protectedCards: Bool = false) async -> Bool {
-        let batch = scanBatch.trimmingCharacters(in: .whitespacesAndNewlines)
-        return await keepCapture(batch: batch.isEmpty ? "card-show" : batch,
-                                 cards: [CapturedCard(front: front, back: back)],
-                                 singleSided: back == nil, secondLook: preparedTarget != nil,
-                                 protectedCards: protectedCards)
+    public func captureDraft(sessionTarget: RescanTarget? = nil, secondLook: Bool = false) -> CaptureDraft {
+        let target = sessionTarget ?? preparedTarget
+        return CaptureDraft(target: target, destination: captureDestination, source: collectionSource,
+                            guided: sessionTarget != nil, preparationID: sessionTarget == nil ? preparedRescan?.id : nil,
+                            originalBatch: scanBatch,
+                            batch: target?.batch ?? (scanBatch.isEmpty ? batches.last ?? "box01" : scanBatch),
+                            secondLook: target != nil || secondLook)
     }
 
-    /// Keeps a capture on the device and uploads it as soon as the server can take it: at once
-    /// when it is in reach and no other cards are coming in. Returns whether the capture was kept.
+    /// A guided sheet follows its session step independently of the next pass in Add cards.
+    /// Even if a prepared target hasn't changed, a refresh can replace the card under its ID.
+    public func captureConflict(_ draft: CaptureDraft) -> String? {
+        if draft.protectedCards && (draft.secondLook || draft.target != nil || preparedTarget != nil) {
+            return "Protected photos can’t be used for a second look. Cancel the rescan to keep these photos separately."
+        }
+        guard draft.source == collectionSource, draft.destination == captureDestination else {
+            return "The library changed. Return to the original library to save these photos."
+        }
+        if !draft.guided && draft.target != preparedTarget {
+            if let target = draft.target {
+                return "The selected copy changed. Prepare the rescan for \(target.cardID) again to save these photos."
+            }
+            return "A rescan was prepared after you started. Cancel it in Add cards to save these photos separately."
+        }
+        guard let target = draft.target else { return nil }
+        if !draft.guided && draft.preparationID != preparedRescan?.id {
+            return "A new rescan was prepared for \(target.cardID). Confirm this copy before saving these photos."
+        }
+        if !draft.guided && (preparedRescan?.job != nil || isSubmittingFeeder) {
+            return "A pass for this copy is already in progress. Check the result before saving these photos."
+        }
+        guard draft.secondLook, draft.batch == target.batch, draft.destination != nil,
+              let card = card(withId: target.cardID), !card.isProtected, !CardLogic.isRescan(card),
+              target == RescanTarget(card, library: state.library, step: target.step) else {
+            return "The original copy is no longer available for this rescan. Check \(target.cardID) in the library."
+        }
+        if draft.guided || target.step != nil {
+            guard let step = target.step, step == state.rescanSession?.step,
+                  state.rescanSession?.current?.cardID == target.cardID, state.rescanSession?.current?.phase == .ready else {
+                return "The guided rescan changed. Check the current card before saving these photos."
+            }
+        }
+        return nil
+    }
+
+    /// Offer a specific choice to the user. A rescan can be reconfirmed only for
+    /// the same physical copy in the same library. Preserve every local option.
+    public func updatedCaptureDraft(for draft: CaptureDraft) -> CaptureDraft? {
+        guard !draft.guided, draft.target == preparedTarget, captureConflict(draft) != nil,
+              draft.target == nil || (draft.source == collectionSource && draft.destination == captureDestination)
+        else { return nil }
+        var updated = captureDraft(secondLook: draft.secondLook)
+        updated.batch = draft.batch
+        updated.protectedCards = draft.protectedCards
+        return captureConflict(updated) == nil ? updated : nil
+    }
+
+    /// Check before sharing anything for review, and again after the user dismisses it.
+    /// Cancellation leaves the draft alone. Only a successful queue write consumes a rescan.
+    @discardableResult
     public func keepCapture(
-        batch: String,
+        _ draft: CaptureDraft,
         cards: [CapturedCard],
         singleSided: Bool,
-        secondLook: Bool,
-        preserveSides: Bool = true,
-        protectedCards: Bool = false,
-        sessionTarget: RescanTarget? = nil
-    ) async -> Bool {
-        let trimmed = batch.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let error = CardLogic.boxNameError(trimmed) { showToast(error); return false }
-        let target = sessionTarget ?? (secondLook ? preparedTarget : nil)
-        let destination = captureDestination
-        do {
-            try await uploadQueue.add(batch: trimmed, cards: cards, singleSided: singleSided,
-                                      secondLook: secondLook, rescanTarget: target, destination: destination,
-                                      preserveSides: preserveSides ? true : nil, protectedCards: protectedCards)
-        } catch {
-            showToast(error.localizedDescription)
-            return false
+        review: PhotoReviewer? = nil
+    ) async throws -> Bool {
+        let trimmed = draft.batch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fromFolder = cards.first?.scanPairing != nil
+        func validate() throws {
+            try Task.checkCancellation()
+            if fromFolder { return try validateFolder(draft, singleSided: singleSided) }
+            if let message = captureConflict(draft) ?? CardLogic.boxNameError(trimmed) {
+                throw APIError.httpError(412, message)
+            }
         }
-        if sessionTarget == nil && destination == captureDestination {
-            if secondLook && target == preparedTarget { scanSecondLook = false }
-            if preparedTarget == nil { scanBatch = trimmed }
+        try validate()
+        var approved = cards
+        if let review {
+            guard let checked = await review(cards, draft.secondLook, draft.target) else { return false }
+            try validate()
+            approved = checked
+        }
+        let destination = draft.destination
+        try await uploadQueue.add(batch: trimmed, cards: approved, singleSided: singleSided,
+                                  secondLook: draft.secondLook, rescanTarget: draft.target, destination: destination,
+                                  preserveSides: fromFolder ? nil : true, protectedCards: draft.protectedCards)
+        if !draft.guided && captureConflict(draft) == nil {
+            if draft.secondLook { scanSecondLook = false }
+            if scanBatch == draft.originalBatch { scanBatch = trimmed }
         }
         waitingCaptures = await uploadQueue.captures()
         if destination == nil || destination != captureDestination {
@@ -518,9 +587,14 @@ extension AppStore {
 
             for card in targets {
                 if Task.isCancelled || !self.isCurrent(client) { break }
-                let frontData = await self.fetchScanBytesForReading(card.frontFile, client: client)
-                let backData = await self.fetchScanBytesForReading(card.backFile, client: client)
-                if Task.isCancelled || !self.isCurrent(client) { break }
+                guard let (frontData, backData) = await self.deviceReadImages(card, client: client) else {
+                    if Task.isCancelled || !self.isCurrent(client) { break }
+                    skipped += 1
+                    done += 1
+                    self.deviceReadProgress = (done, targets.count, identified, skipped)
+                    lastError = "One or more scans changed or could not be loaded."
+                    continue
+                }
 
                 let reading = await Task.detached(priority: .userInitiated) {
                     await OnDeviceCardReader.readCard(
@@ -536,9 +610,11 @@ extension AppStore {
 
                 if Task.isCancelled || !self.isCurrent(client) { break }
 
-                if let item = drafts?[card.cardId] {
+                if self.card(withId: card.cardId) != card {
+                    skipped += 1
+                    lastError = "A card changed during reading. Refresh before saving."
+                } else if let item = drafts?[card.cardId] {
                     do {
-                        if frontData == nil && backData == nil { throw URLError(.resourceUnavailable) }
                         _ = try await client.decideIdentity(item, decision: .stage(reading))
                         identified += 1
                     } catch {
@@ -547,7 +623,7 @@ extension AppStore {
                     }
                 } else if reading.isIdentifiable {
                     do {
-                        let updated = try await client.submitDeviceRead(card.cardId, reading: reading)
+                        let updated = try await client.submitDeviceRead(card.cardId, reading: reading, version: card.editVersion)
                         guard await self.invalidateRotatedImages(updated, reading, client) else { return }
                         self.replaceCard(updated)
                         identified += 1
@@ -619,9 +695,10 @@ extension AppStore {
         let cardsSnapshot = keptCards
         let ownedSets = Self.ownedSetIds(from: cardsSnapshot)
 
-        let frontData = await fetchScanBytesForReading(card.frontFile, client: client)
-        let backData = await fetchScanBytesForReading(card.backFile, client: client)
-        guard isCurrent(client) else { return false }
+        guard let (frontData, backData) = await deviceReadImages(card, client: client) else {
+            if isCurrent(client) { showToast("A scan changed or could not be loaded. Check both sides before reading.") }
+            return false
+        }
 
         let reading = await Task.detached(priority: .userInitiated) {
             await OnDeviceCardReader.readCard(
@@ -637,6 +714,9 @@ extension AppStore {
 
         guard isCurrent(client), !Task.isCancelled else { return false }
         do {
+            guard self.card(withId: cardId) == card else {
+                throw APIError.httpError(409, "The card changed during reading. Refresh before saving.")
+            }
             guard reading.isIdentifiable else {
                 if let protectedDraft, !reading.suggestions.isEmpty {
                     // Preserve alternatives such as different printings with
@@ -650,7 +730,7 @@ extension AppStore {
                 }
                 return false
             }
-            let updated = try await client.submitDeviceRead(cardId, reading: reading)
+            let updated = try await client.submitDeviceRead(cardId, reading: reading, version: card.editVersion)
             guard await invalidateRotatedImages(updated, reading, client) else { return false }
             replaceCard(updated)
             await refresh()
@@ -666,12 +746,28 @@ extension AppStore {
         }
     }
 
+    /// One-sided cards are legitimate. A missing response for one side of a known pair is not.
+    func deviceReadImages(_ card: Card, client: APIClient) async -> (Data?, Data?)? {
+        guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled else { return nil }
+        let front = await fetchScanBytesForReading(card.frontFile, client: client)
+        let back = await fetchScanBytesForReading(card.backFile, client: client)
+        guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled,
+              card.frontFile.isEmpty || front != nil, card.backFile.isEmpty || back != nil,
+              front != nil || back != nil else { return nil }
+        return (front, back)
+    }
+
     private func fetchScanBytesForReading(_ relativePath: String, client: APIClient) async -> Data? {
         guard isCurrent(client), !relativePath.isEmpty else { return nil }
         let key = imageCacheKey(relativePath)
-        if let fetched = try? await client.fetchImageData(relativePath: relativePath, width: 1600).data,
-           !fetched.isEmpty {
-            return key == imageCacheKey(relativePath) ? fetched : nil
+        do {
+            guard let fetched = try await client.fetchImageData(relativePath: relativePath, width: 1600).data,
+                  !fetched.isEmpty, key == imageCacheKey(relativePath) else { return nil }
+            return fetched
+        } catch is URLError {
+            // A connection failure can use this scan's cached copy. An explicit HTTP refusal cannot.
+        } catch {
+            return nil
         }
         for width: Int? in [1600, 900, nil, 360] {
             if let hit = await cache.cachedImage(relativePath: key, width: width),

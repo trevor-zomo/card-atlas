@@ -167,7 +167,7 @@ public enum Activity {
         return names.isEmpty ? "a model server" : names.joined(separator: " and ")
     }
 
-    private static let lostConnection = "Lost connection to the server \u{2014} trying again"
+    private static let lostConnection = "Lost connection to the server. Checking job status only."
 
     // MARK: - Scanner
 
@@ -179,7 +179,7 @@ public enum Activity {
         let signature = "job \(job.number) \(job.state)"
 
         if job.isRunning {
-            let line = plain(job.latestLogLine)
+            let line = plain(job.isFeederJob ? FeederReview.displayAdvice(job.latestLogLine) : job.latestLogLine)
             var title = runningName(job)
             var detail = line
             if let review = job.qualityReview {
@@ -195,26 +195,28 @@ public enum Activity {
             if detail == title { detail = "" }
             return ActivityRow(
                 lane: .scan, tone: .working, systemImage: "scanner", title: title,
-                detail: disconnected ? lostConnection : detail,
+                detail: disconnected ? lostConnection + (job.isFeederJob ? " " + FeederReview.recoveryAdvice : "") : detail,
                 fraction: job.progressFraction,
                 actions: job.cancellable && job.qualityReview == nil ? [.stop] : [], signature: signature
             )
         }
         if dismissed.contains(signature) { return nil }
 
-        let said = parts(job.message)
+        let said = parts(job.isFeederJob ? FeederReview.displayAdvice(job.message) : job.message)
+        let log = job.isFeederJob ? job.log.map(FeederReview.displayAdvice) : job.log
         if job.isFailed {
             return ActivityRow(
                 lane: .scan, tone: .failed, systemImage: "exclamationmark.octagon.fill",
-                title: "\(job.name) failed", detail: sentence(job.message),
-                actions: [.dismiss], log: job.log, signature: signature
+                title: "\(job.name) failed", detail: sentence(job.isFeederJob ? FeederReview.failureAdvice(job.message) : job.message),
+                actions: [.dismiss], log: log, signature: signature
             )
         }
-        if job.finishedWithProblem {
+        if job.finishedWithProblem || (job.isFeederJob && job.step == "stopped") {
             return ActivityRow(
                 lane: .scan, tone: .warn, systemImage: "exclamationmark.triangle.fill",
                 title: sentence(said.first ?? "\(job.name) finished with a problem"),
-                detail: sentence(job.problem), actions: [.dismiss], log: job.log, signature: signature
+                detail: sentence(job.isFeederJob ? FeederReview.failureAdvice(job.problem) : job.problem),
+                actions: [.dismiss], log: log, signature: signature
             )
         }
         return ActivityRow(
