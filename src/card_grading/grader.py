@@ -169,6 +169,11 @@ def measurement_seal(source: str, row: dict, readings: dict) -> str:
     if not source:
         return ""
     key = scan_backing.assessment_key(row, readings | {scan_backing.MEASURE_MEDIA: ""})
+    # Earlier loose uploads could pass despite a gap through a scanner shadow.
+    # Preserve the saved reading for comparison and request a fresh assessment
+    # on these images before using its grade. Other acquisition paths keep their checks.
+    if row.get("scan_pairing") == "direct":
+        key = "direct-perimeter-v2:" + key
     return hashlib.sha256((source + key).encode()).hexdigest()
 
 

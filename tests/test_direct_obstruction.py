@@ -1,6 +1,7 @@
 """A local warning can veto a direct pair without establishing scanner clearance."""
 
 import csv
+import hashlib
 import io
 from contextlib import closing
 
@@ -72,3 +73,32 @@ def test_unmarked_contact_cannot_confirm_all_eight(tmp_path):
     assert not evidence_checks._editable_margin(tmp_path, row | {"back_corners_seen": "2"})
     assert not evidence_checks._editable_margin(tmp_path, row | {"capture_source": "photo"})
     assert not evidence_checks._editable_margin(tmp_path, row | {"source_digest": "a" * 64})
+
+
+def test_previous_direct_perimeter_check_requires_new_measurements_before_grading(tmp_path, monkeypatch):
+    monkeypatch.setattr(app.CardApp, "_go_on", lambda self: None)
+    front, back = tmp_path / "front.jpg", tmp_path / "back.jpg"
+    card(300).save(front, quality=95, dpi=(300, 300))
+    page(3017, (762, 1062)).save(back, quality=95, dpi=(300, 300))
+    library = tmp_path / "library"
+    row, = capture.import_cards([capture.CardScan(front, back)], library, "Box", preserve_sides=True)
+    cid = row["card_id"]
+    with closing(app.CardApp(library, "", "")) as api:
+        assert api.measure_card(cid)["scan_grade"]
+    columns, rows = app.read_catalogue(library)
+    saved, = rows
+    source = grader.measurement_source(library, saved)
+    key = scan_backing.assessment_key(saved, saved | {scan_backing.MEASURE_MEDIA: ""})
+    old = hashlib.sha256((source + key).encode()).hexdigest()
+    assert old != saved[scan_backing.MEASURE_MEDIA]
+    saved[scan_backing.MEASURE_MEDIA] = old
+    app.write_catalogue(library, columns, rows)
+    with closing(app.CardApp(library, "", "")) as api:
+        assert evidence_checks.problem(library, rows, cid, grading=True) == scan_backing.RECHECK
+        assert not api._card_result(saved, rows)["scan_grade"]
+        assert app.read_catalogue(library)[1][0][scan_backing.MEASURE_MEDIA] == old
+        assert api.measure_card(cid)["scan_grade"]
+    with closing(app.CardApp(library, "", "")) as api:
+        _, current = app.read_catalogue(library)
+        assert current[0][scan_backing.MEASURE_MEDIA] != old
+        assert api._card_result(current[0], current)["scan_grade"]

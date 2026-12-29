@@ -17,14 +17,37 @@ def _runs(mask: np.ndarray):
     return zip(np.flatnonzero(changes == 1), np.flatnonzero(changes == -1), strict=True)
 
 
-def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: float) -> dict:
+def _neutral(sample):
+    return ((rgb.minimum(sample) >= 65) & (rgb.maximum(sample) <= 230)
+            & (np.ptp(sample, axis=-1) <= 28) & (sample[..., 0] - sample[..., 2] <= 8))
+
+
+def _crossing_mask(strip, fitted, guard, out, px):
+    """A uniform opaque stripe extending from well outside the cut into the card."""
+    from card_grading import capture, centering, condition
+
+    start = np.floor(fitted - capture.EXTRACT_SURROUND_MM * px).astype(int)
+    ref = strip[np.arange(len(strip)), start.clip(0, strip.shape[1] - 1)]
+    rows = out & (start >= guard) & (rgb.maximum(ref) < centering.DARK_BORDER_MAX)
+    if not rows.any():
+        return None
+    sample = strip[rows]
+    flat = rgb.maximum(np.abs(sample - ref[rows, None])) <= condition.DARK_BORDER_SPREAD
+    dark = (rgb.maximum(sample) < centering.DARK_BORDER_MAX) & (np.ptp(sample, axis=2) <= condition.DARK_BORDER_SPREAD)
+    before = np.arange(strip.shape[1]) < start[rows, None]
+    extent = np.zeros(len(strip), dtype=int)
+    extent[rows] = np.logical_and.accumulate(before | (dark & flat), axis=1).sum(axis=1)
+    return extent
+
+
+def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: float, *, bridge_shadow=True) -> dict:
     # The independently fitted strips run outside to inside on all four edges.
     px = dpi / 25.4
     guard = min(round(.17 * px), int(min(edge.start, edge.end)))
     if guard < 2:
         return {"unseen": "narrow_backing"}
     mat = np.median(strip[:, :guard], axis=(0, 1))
-    if mat.min() < 65 or mat.max() > 230 or np.ptp(mat) > 28 or mat[0] - mat[2] > 8:
+    if not _neutral(mat):
         return {"unseen": "unknown_backing"}
 
     n = len(strip)
@@ -58,8 +81,8 @@ def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: floa
     hidden = np.logical_and.accumulate(close | shadow, axis=1).sum(axis=1)
     hidden = np.where(hidden > end, hidden, 0)
     findings = []
-    for extent, kind, check_colour in ((end, "backing_intrusion", True),
-                                       (hidden, "obscured", True), (masked, "obscured", False)):
+
+    def check(extent, kind, *, backing=False, local=None, intact=shoulder):
         depth = (extent - fitted) / px
         for a, b in _runs(depth >= .35):
             core = depth[a:b] >= .75
@@ -68,9 +91,16 @@ def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: floa
             if not any((stop - start) * spacing >= .8 for start, stop in _runs(core)):
                 continue
             near = round(3 / spacing)
-            if min(shoulder[max(0, a - near):a].sum(), shoulder[b:b + near].sum()) * spacing < 1:
+            if min(intact[max(0, a - near):a].sum(), intact[b:b + near].sum()) * spacing < 1:
                 continue
-            if check_colour:
+            if local is not None:
+                # Match every column through the interior band, including the
+                # exterior. A different ink or shadow cannot bridge the gap.
+                stop = int(fitted[a:b][core].min() + .56 * px) + 1
+                profile = np.median(local[a:b][core, :stop], axis=0)
+                if np.abs(profile).max() > 4.5 or np.ptp(profile, axis=1).max() > 4.5:
+                    continue
+            elif backing:
                 # Neutral shadows on cream stock can resemble a grey platen.
                 # Check the interior of the gap against the exterior hue.
                 band = (inside[a:b] >= .18 * px) & (inside[a:b] <= .56 * px)
@@ -79,16 +109,51 @@ def _inspect_side(edge: boundary.Edge, strip: np.ndarray, length: int, dpi: floa
                     continue
             findings.append({"kind": kind, "at_pct": round(50 * float(along[a] + along[b - 1])),
                              "span_mm": round(float((b - a - 1) * spacing), 2)})
+
+    check(end, "backing_intrusion", backing=True)
+    if bridge_shadow:
+        check(hidden, "obscured", backing=True)
+    check(masked, "obscured")
+    # A gap may match its own exterior instead of the side median. Require
+    # every pixel in that path to be neutral, starting at the outermost row.
+    at = np.minimum((fitted + .56 * px).astype(int), strip.shape[1] - 1)
+    if not findings and _neutral(strip[np.arange(n), at]).any():
+        local = strip - np.median(strip[:, :guard], axis=1, keepdims=True)
+        same = _neutral(strip) & (rgb.maximum(np.abs(local)) <= 17) & (np.ptp(local, axis=2) <= 12)
+        nearby = np.logical_and.accumulate(same, axis=1).sum(axis=1)
+        check(nearby, "backing_intrusion", local=local)
+    if not findings and (stripe := _crossing_mask(strip, fitted, guard, out, px)) is not None:
+        from card_grading import centering
+
+        # A dark printed border can continue straight into its own shadow.
+        # Demand lighter stock on both shoulders and across the side.
+        light = stock & (brightness >= centering.DARK_BORDER_MAX)
+        intact = out & (light.sum(axis=1) >= .25 * px)
+        if intact.mean() >= .60:
+            check(stripe, "obscured", intact=intact)
     return {"samples": n, "shoulders": int(shoulder.sum()), "findings": findings}
 
 
-def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...]) -> tuple[dict, str]:
+def _grid(pixels: np.ndarray, dpi: float, excluded: tuple[str, ...], *, brown=False) -> tuple[dict, str]:
     """Locate independent backed edges in the existing aligned grid. Never refit a measured corner."""
     if (dpi not in (300, 600) or pixels.ndim != 3 or pixels.shape[2] != 3 or pixels.dtype != np.uint8
             or scans.card_size(*sorted(pixels.shape[:2]), dpi, tolerance=.08) != scans.STANDARD):
         return {}, "scale_or_format"
-    fits = {k: v for k, v in boundary._backed_edges(pixels, extra=round(1.1 * dpi / 25.4)).items()
-            if k not in excluded}
+    extra = round(1.1 * dpi / 25.4)
+    if brown:
+        # A gradual transition into unbleached stock can lack a sharp
+        # crossing. Require substantial backing and sustained brown paper
+        # on all four sides before using this fit for an edge warning.
+        short = min(pixels.shape[:2])
+        depth = round(short * boundary.MAX_INSET) + 2
+        strips = boundary._strips(pixels, depth + extra)
+        fits = {name: (edge, strip)
+                for name, strip in zip(("left", "top", "right", "bottom"), strips, strict=True)
+                if (edge := boundary._brown_stock_edge(strip[:, :depth], short)) and edge.at(.5) > .008 * short}
+        if excluded or len(fits) != 4:
+            return {}, "no_fit"
+    else:
+        fits = {k: v for k, v in boundary._backed_edges(pixels, extra=extra).items() if k not in excluded}
     if len(fits) < 3:
         return {}, "no_fit"
     # A padded miniature can pass a bounding-box check. An absent edge adds
@@ -109,17 +174,22 @@ def _readings(pixels, dpi, excluded, sites, *, outline=None, obscured=()):
     from card_grading import condition, corner_review
 
     fits, reason = _grid(pixels, dpi, excluded)
+    middle = fits
+    if reason == "no_fit" and not excluded and any(s in sites for s in EDGES):
+        middle, _ = _grid(pixels, dpi, excluded, brown=True)
     edges, tips, flanks = {}, {}, {}
     for name in EDGES:
         if name in excluded:
             edges[name] = {"unseen": "excluded"}
         elif name not in sites:
             edges[name] = {"unseen": "unsupported"}
-        elif name not in fits:
+        elif name not in middle:
             edges[name] = {"unseen": reason or "no_fit"}
         else:
             length = pixels.shape[0 if name in ("left", "right") else 1]
-            edges[name] = _inspect_side(*fits[name], length, dpi)
+            # A brown transition can lie just inside the cut. Never use it
+            # to bridge a dark line, assess a tip or measure a flank.
+            edges[name] = _inspect_side(*middle[name], length, dpi, bridge_shadow=name in fits)
 
     if not reason:
         if outline is None:
