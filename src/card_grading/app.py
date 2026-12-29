@@ -411,7 +411,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         revision = self.library_revision()
         guide_version = self.guide_version()
         _, rows = read_catalogue(self.library)
-        settings, places = self.settings(), load_places(rows)
+        groups = load_history._groups(self.library, rows)
+        settings, places = self.settings(), load_places(rows, groups=groups)
         kept = [row for row in rows if duplicates.original(row)]
         try:
             held = sets.inventory(rows, sets.load_checklist(self.library))
@@ -430,7 +431,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         requests = measurement_review.requests(self.library, rows)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places)
         waiting = self.waiting(rows, holds=holds)
-        home["loads"] = load_history.history(self.library, cards, identities, waiting)
+        home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
         home["inbox"] = inbox.view(self.library, rows, cards, identities, checks, requests, home["loads"])
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)

@@ -19,7 +19,7 @@ Private card acquisition extensions for the pinned sane-backends 1.4.0 archive.
 +	SANE_Int adf_overscan_x, adf_overscan_y;
 +	char card_serial[64];
 @@ -182,0 +196,6 @@
-+	SANE_Bool card_mode;
++	SANE_Bool card_mode, card_pilot;
 +	SANE_Int card_flags, card_speed, card_check;
 +	SANE_Int card_dfd;
 +	SANE_Bool card_detail;

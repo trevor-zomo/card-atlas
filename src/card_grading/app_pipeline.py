@@ -759,7 +759,7 @@ class PipelineMixin:
             return summary
         return self.start(f"Import into {batch}", work, writes_catalogue=False, lane=SCAN_LANE, kind="import")
 
-    def _failed_scan_folder(self, name: str) -> Path:
+    def _failed_scan_folder(self, name: str, revision: str = "") -> tuple[Path, dict, str]:
         cleaned = str(name or "").strip()
         if not cleaned or "/" in cleaned or "\\" in cleaned or cleaned in (".", ".."):
             raise ApiError("Invalid saved scan folder name")
@@ -771,7 +771,18 @@ class PipelineMixin:
             raise ApiError(f"Saved scan folder not found: {cleaned}", HTTPStatus.NOT_FOUND)
         if not capture.is_saved_scan(folder):
             raise ApiError(f"{cleaned} is still being scanned", HTTPStatus.CONFLICT)
-        return folder
+        try:
+            meta = capture._load_failed_meta(self.library, folder)
+            inventory = capture.scanner_evidence.saved_inventory(self.library, folder, meta)
+            pages, incomplete, unassigned, missing = inventory
+            if not pages or incomplete or unassigned or missing:
+                raise capture.CaptureError("Transfer interrupted. Keep all saved pages and fragments for review.")
+            current = capture.scanner_evidence.saved_revision(self.library, folder, meta)
+        except (capture.CaptureError, OSError, ValueError) as exc:
+            raise ApiError(f"Check the saved pages and receipt. {exc}", HTTPStatus.CONFLICT) from exc
+        if revision != "" and revision != current:
+            raise ApiError("The saved scan changed. Review the current pages before continuing.", HTTPStatus.CONFLICT)
+        return folder, meta, current
 
     def retry_failed_scan(self, options: dict) -> dict:
         protected = capture_quality.protected_import(options)
@@ -781,7 +792,7 @@ class PipelineMixin:
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
             rows = capture.import_folder(
                 folder, self.library, batch, bool(options.get("single_sided")), protected=protected,
-                receipt=receipt,
+                receipt=receipt, selection=revision,
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             # (no rows: the app was ended after it had added these cards, and before it had removed their pages)
@@ -791,9 +802,8 @@ class PipelineMixin:
         # Resolve the folder and reserve the lane under the same lock as discard. The worker
         # can then wait for a quality decision without holding the catalogue lock.
         with self.lock:
-            folder = self._failed_scan_folder(options.get("name") or "")
+            folder, meta, revision = self._failed_scan_folder(options.get("name") or "", options.get("revision", ""))
             receipt = capture.ImportSession(self.library, "saved", folder, activity=True)
-            meta = capture._load_failed_meta(self.library, folder)
             batch = str(meta.get("batch") or options.get("batch") or capture.failed_batch(folder.name)).strip()
             _check_batch(batch)
             rescan = rescan_center.prepare(self.library, options | {"batch": batch})
@@ -804,8 +814,10 @@ class PipelineMixin:
             if self.running(SCAN_LANE):
                 raise ApiError("Wait for the current scan or import to finish before discarding pages.",
                                HTTPStatus.CONFLICT)
-            folder = self._failed_scan_folder(options.get("name") or "")
-            capture.discard_saved_scan(self.library, folder)
+            with capture.catalogue_lock(self.library):
+                folder, meta, revision = self._failed_scan_folder(
+                    options.get("name") or "", options.get("revision", ""))
+                capture.set_aside_saved_scan(self.library, folder, meta, revision)
             return {"deleted": folder.name}
 
     @staticmethod
@@ -884,7 +896,7 @@ class PipelineMixin:
 
         settings = self.settings()
         _, rows = read_catalogue(self.library)
-        places = load_places(rows)
+        places = load_places(rows, self.library)
         holds = evidence_checks.holds(self.library, rows, grading=True)
         photos = photo_groups(rows)
         aside = [row for row in rows

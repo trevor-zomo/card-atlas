@@ -61,6 +61,17 @@ sane_epsonds_card_prepare_v2(SANE_Handle handle, SANE_Int flags)
 	return caps;
 }
 
+/* Arm the pilot before sane_start. No I/O and no change to ordinary calibration. */
+SANE_Status
+sane_epsonds_card_pilot_v1(SANE_Handle handle)
+{
+	epsonds_scanner *s = handle;
+	if (!s || !s->card_mode || s->scanning || s->card_pilot)
+		return SANE_STATUS_INVAL;
+	s->card_pilot = SANE_TRUE;
+	return SANE_STATUS_GOOD;
+}
+
 /* Preserve the original boolean ABI for an existing client. */
 SANE_Int
 sane_epsonds_card_prepare_v1(SANE_Handle handle, SANE_Bool overscan)
@@ -70,7 +81,7 @@ sane_epsonds_card_prepare_v1(SANE_Handle handle, SANE_Bool overscan)
 }
 
 /* No I/O. Expose the verified ACQ in pixels, or the pre-feed step that
- * failed (-1 PARA, -2 RESA). Zero means no readback was performed. */
+ * failed (-1 PARA, -2 RESA, -3 pilot profile). Zero means no readback. */
 SANE_Int
 sane_epsonds_card_window_v1(SANE_Handle handle, SANE_Int window[4])
 {

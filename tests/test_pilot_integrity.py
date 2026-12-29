@@ -1,0 +1,120 @@
+"""Offline pilot regression checks. These tests never load SANE or use a listening socket."""
+import ctypes
+import io
+import random
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from PIL import Image
+
+from card_grading import card_driver, sane_client, scanner_evidence, strict_jpeg
+
+
+def _jpeg(size=(256, 256)):
+    pixels = random.Random(71).randbytes(size[0] * size[1] * 3)
+    out = io.BytesIO()
+    Image.frombytes("RGB", size, pixels).save(out, format="JPEG", quality=100, subsampling=1)
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("loss", ["block", "short"])
+def test_entropy_loss_keeps_every_supplied_byte_but_cannot_publish_a_pilot_face(tmp_path, loss):
+    frame = _jpeg()
+    damaged = frame[:65536] + frame[131072:] if loss == "block" else frame[:-4098] + frame[-2:]
+    card_driver.check_jpeg_stream(damaged)  # Both markers and all tables survived.
+    with Image.open(io.BytesIO(damaged)) as tolerant:
+        tolerant.load()
+    payload = ctypes.create_string_buffer(damaged)
+
+    def stub(handle, out):
+        block = out._obj
+        block.data, block.size = ctypes.addressof(payload), len(damaged)
+        block.width, block.height, block.jpeg = 256, 256, 1
+        return sane_client.SANE_STATUS_EOF
+
+    source = SimpleNamespace(sane_epsonds_card_read_v2=Mock(side_effect=stub))
+    report = {"pages": [], "img_reader": "v2", "pilot_cards": 1}
+    with pytest.raises(RuntimeError, match="corrupt FF-680W JPEG"):
+        card_driver.receive_pair(source, None, tmp_path, 600, report, 0, 0)
+    source.sane_epsonds_card_read_v2.assert_called_once()
+    part, = tmp_path.iterdir()
+    assert part.name == "page_0001.part" and part.read_bytes() == damaged
+    assert report["pages"] == [None, None]
+
+
+def test_strict_check_keeps_progressive_images_and_allowed_padding():
+    stream = io.BytesIO()
+    Image.new("RGB", (32, 32)).save(stream, "JPEG", quality=100, progressive=True)
+    frame = stream.getvalue() + bytes(24)
+    assert card_driver._decode(bytearray(frame), 32, 32, True, 0, pilot=True).size == (32, 32)
+
+
+def test_preflight_rejects_an_old_extension_and_an_unavailable_or_tolerant_decoder(monkeypatch):
+    with pytest.raises(RuntimeError, match="exact pilot window.*No feed"):
+        card_driver.arm_pilot(object(), None)
+    lib = SimpleNamespace(sane_epsonds_card_pilot_v1=Mock(return_value=0))
+    monkeypatch.setattr(strict_jpeg, "_native", lambda _: lambda *args: True)
+    monkeypatch.setattr(strict_jpeg, "_command", lambda _: lambda *args: True)
+    monkeypatch.setattr(strict_jpeg, "decoder", strict_jpeg.decoder.__wrapped__)
+    with pytest.raises(RuntimeError, match="Strict JPEG validation is unavailable.*No feed"):
+        card_driver.arm_pilot(lib, None)
+    lib.sane_epsonds_card_pilot_v1.assert_not_called()
+    # Calibration remains available without the optional pilot dependency.
+    assert card_driver._decode(bytearray(_jpeg()), 256, 256, True, 0).size == (256, 256)
+
+
+def test_pilot_requires_the_guard_even_if_the_plugin_exports_it():
+    lib = SimpleNamespace(sane_epsonds_card_pilot_v1=Mock(return_value=1))
+    with pytest.raises(RuntimeError, match="window check.*No feed"):
+        card_driver.arm_pilot(lib, None)
+    lib.sane_epsonds_card_pilot_v1.assert_called_once()
+
+
+def test_archived_pilot_requires_exact_origin_and_strict_data_even_if_hashes_agree(tmp_path, monkeypatch):
+    folder = tmp_path / "source"
+    folder.mkdir()
+    receipt = {
+        "backend": "epsonds-card-v1", "mode": "overscan-end", "speed": "default", "pilot_cards": 1,
+        "verified_window_px": [1251, 0, 2592, 2362], "verified_dpi": 600, "verified_color_bits": 24,
+        "settings": {"adf-crp": 0, "adf-skew": 0, "resolution": 600, "tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100},
+        "img_reader": "v2", "overscan_requested": True, "advertised_modes": ["overscan-end"],
+        **card_driver.Options(detail=True).fields(), "pages": [],
+    }
+
+    def page(index, data):
+        jpeg = folder / f"page_{index:04d}.jpg"
+        tif = jpeg.with_suffix(".tif")
+        jpeg.write_bytes(data)
+        with Image.open(jpeg) as raw:
+            raw.save(tif, dpi=(600, 600), compression="tiff_lzw")
+        return {"page": index, "side": "front" if index == 1 else "back", "transfer": "JPEG",
+                "bytes": len(data), "width": 2592, "expected_lines": 1600, "received_lines": 1600,
+                "jpeg_table_match": 100, "sha256": scanner_evidence.digest(jpeg),
+                "tiff_sha256": scanner_evidence.digest(tif)}
+
+    for i, color in enumerate(("navy", "orange"), 1):
+        stream = io.BytesIO()
+        Image.new("RGB", (2592, 1600), color).save(stream, "JPEG", quality=100, subsampling=1)
+        receipt["pages"].append(page(i, stream.getvalue()))
+
+    def archive(name):
+        scanner_evidence.atomic_json(folder / "sane.json", receipt)
+        return scanner_evidence.archive(folder, tmp_path / name, {"dpi": 600, "pilot_cards": 1})
+
+    assert archive("valid").verified_transfer
+    with monkeypatch.context() as patch:
+        patch.setattr(strict_jpeg, "decoder", Mock(side_effect=strict_jpeg.Unavailable("Install jpeg-turbo")))
+        with pytest.raises(scanner_evidence.CaptureError, match="Install jpeg-turbo"):
+            archive("unavailable")
+    receipt["verified_window_px"][0] = 1250
+    with pytest.raises(scanner_evidence.CaptureError, match="exact centered"):
+        archive("shift")
+    receipt["verified_window_px"][0] = 1251
+    frame = (folder / "page_0001.jpg").read_bytes()
+    damaged = frame[:-2048] + frame[-2:]
+    receipt["pages"][0] = page(1, damaged)
+    with pytest.raises(scanner_evidence.CaptureError, match="corrupt FF-680W JPEG"):
+        archive("lost")
+    assert (folder / "page_0001.jpg").read_bytes() == damaged
+    assert not list((tmp_path / "lost").rglob("manifest.json"))

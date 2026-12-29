@@ -78,6 +78,7 @@ class ImportSession:
         self.channel = channel
         self.uploaded: dict[Path, str] = {}
         self.inventory: tuple[Path, ...] = ()
+        self.folder_inputs: dict = {}
         latest = catalogue.review_data(library, "SELECT COALESCE(MAX(seq), 0) FROM import_acks")
         self.started = latest[0][0] if latest else 0
         self.scope = self.choice = self.load_id = ""
@@ -108,13 +109,44 @@ class ImportSession:
         # folder or a photo upload cannot consume a folder's unacknowledged load.
         self.scope = "retry:" + _digest([self.channel, source, inventory])
         self.choice = _digest([settings, inputs])
+        if self.folder and self.channel == "folder":
+            self.folder_inputs = {"directory": _digest(self.source), "hashes": sorted({sha for _, sha in inventory})}
+
+    def bind_numbered(self, load: scanner_evidence.Load) -> None:
+        """An unconfirmed folder can gain more scanner pages while the previous result is in flight."""
+        if self.channel != "folder" or not self.folder or load.source_manifest:
+            return
+        pages = [(name, load.record["files"][name]) for name in load.record["pages"]]
+        self.bind(pages, [load.key])
+        self._check_overlap()  # Before adding an archive. Check again under the publication lock.
+
+    def _check_overlap(self) -> None:
+        if not self.folder_inputs:
+            return
+        pending = catalogue.review_data(self.library, "SELECT slot,record FROM import_publications "
+                                       "WHERE slot LIKE 'retry:%' OR slot='committed'")
+        current = set(self.folder_inputs["hashes"])
+        try:
+            for slot, raw in pending:
+                saved = json.loads(raw)
+                earlier = saved.get("folder_inputs") or {}
+                if (saved.get("scope", slot) != self.scope
+                        and earlier.get("directory") == self.folder_inputs["directory"]
+                        and not current.isdisjoint(earlier["hashes"])):
+                    raise CaptureError("This folder changed after an interrupted import. Some of these pages were "
+                                       "already added. Check import history and import only the new files separately.")
+        except (TypeError, ValueError, KeyError, AttributeError) as error:
+            raise CaptureError(_CONFLICT) from error
 
     def replay(self, rows: list[dict]) -> bool:
         if not self.scope:
             return False
+        self._check_overlap()
         saved = catalogue.review_data(self.library, "SELECT record FROM import_publications WHERE slot=?",
                                       (self.scope,))
         if not saved:
+            if self.inventory and self.folder_inputs:
+                scanner_evidence.check_saved_pages(self.library, set(self.folder_inputs["hashes"]))
             # Another window may have acknowledged the very same operation while
             # this one was cropping or waiting at review. Never add both.
             if catalogue.review_data(self.library, "SELECT 1 FROM import_acks WHERE scope=? AND seq>?",
@@ -181,6 +213,8 @@ def _finish(library: Path, record: dict, committed: bool) -> None:
         db.execute("DELETE FROM import_publications WHERE slot=?", (slot,))
         if committed and record.get("scope"):
             replay = {name: record[name] for name in ("load_id", "choice", "bindings", "files")}
+            if record.get("folder_inputs"):
+                replay["folder_inputs"] = record["folder_inputs"]
             db.execute("INSERT INTO import_publications VALUES (?, ?)", (record["scope"], json.dumps(replay)))
 
     catalogue.commit_review(library, clear)
@@ -319,7 +353,7 @@ def publishing(library: Path, transfer: scanner_evidence.Load | None, session: I
         key = uuid.uuid4().hex
         load_id = rows[0]["load_id"]
         record.update(key=key, files=files, load_id=load_id, choice=session.choice, scope=session.scope,
-                      activity=session.activity,
+                      activity=session.activity, folder_inputs=session.folder_inputs,
                       source_digest=transfer.record["source_digest"] if transfer else "", bindings=_bindings(rows),
                       stamps={rel: _identity(src) for rel, src in moves.items()},
                       cards={row["card_id"]: _bindings([row]) for row in rows},

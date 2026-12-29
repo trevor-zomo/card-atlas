@@ -517,6 +517,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 diagnostics = card_driver.prepare(
                     lib, handle, args.card_driver, settings, args.card_speed, card_options)
                 if args.pilot_cards:
+                    card_driver.arm_pilot(lib, handle)
                     diagnostics["pilot_cards"] = args.pilot_cards
         _verify_profile(lib, handle, options, args.source, args.mode, args.resolution)
         chunk_size = 65536

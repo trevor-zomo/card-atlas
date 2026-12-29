@@ -15,6 +15,8 @@ from pathlib import Path
 
 from PIL import Image, ImageStat, JpegImagePlugin
 
+from card_grading import strict_jpeg
+
 PLUGIN = Path(__file__).with_name("_epsonds_card_v1.so")
 # Low three bits of sane_epsonds_card_flags_v1. OVTN is its own option,
 # independent of OVSN. PEDT is only tested together with ordinary overscan.
@@ -28,6 +30,7 @@ DOUBLE_FEED = {"default": 0, "low": 128, "high": 256, "very-low": 512}
 FORMATS = {"JPEG": 1024, "RAW": 2048}
 CALIBRATION_COUNTS = (1, 10)
 PILOT_COUNTS = (1, 3, 4, 5, 10)
+PILOT_WINDOW = (1251, 0, 2592, 2362)
 # A 110 × 100 mm scan at 600 dpi is about 2600 × 2362 pixels. Leave room for overscan.
 MAX_EDGE = 4096
 MAX_BYTES = 64 * 1024 * 1024
@@ -73,7 +76,7 @@ def _pilot_exports(path: Path, stamp: tuple) -> bool:
         return False
     exports = set(re.findall(rb"\bT\s+_?(sane_epsonds_\w+)", output))
     required = {b"sane_epsonds_card_" + suffix for suffix in (
-        b"read_v2", b"prepare_v2", b"window_v1", b"options_v1", b"formats_v1", b"flags_v1")}
+        b"read_v2", b"pilot_v1", b"prepare_v2", b"window_v1", b"options_v1", b"formats_v1", b"flags_v1")}
     return required <= exports and not any(name.startswith(b"sane_epsonds_trial_") for name in exports)
 
 
@@ -113,6 +116,8 @@ def confirmed(report: dict, mode: str, speed: str, dpi: int, count: int, *, requ
             or report.get("mode") != mode or report.get("speed", "default") != speed
             or report.get("overscan_requested") is not (mode != "native")
             or report.get("capture_options") != options.fields().get("capture_options")):
+        return False
+    if report.get("pilot_cards") and (dpi != 600 or report.get("verified_window_px") != list(PILOT_WINDOW)):
         return False
     if options and (report.get("verified_dpi") != dpi or report.get("verified_color_bits") != 24):
         return False
@@ -305,6 +310,21 @@ def prepare(lib, handle, mode: str, settings: dict, speed: str = "default", opti
             "overscan_requested": bool(requested), "speed": speed, "settings": settings, "pages": []}
 
 
+def arm_pilot(lib, handle) -> None:
+    """Verify local JPEG support and arm the exact wire window before sane_start."""
+    guard = getattr(lib, "sane_epsonds_card_pilot_v1", None)
+    if guard is None:
+        raise RuntimeError("Rebuild the FF-680W driver for the exact pilot window. No feed started.")
+    try:
+        strict_jpeg.decoder()
+    except strict_jpeg.Unavailable as error:
+        raise RuntimeError(f"{error} No feed started.") from error
+    guard.argtypes = [ctypes.c_void_p]
+    guard.restype = ctypes.c_int
+    if guard(handle):
+        raise RuntimeError("Could not enable the FF-680W pilot window check. No feed started.")
+
+
 def record_window(lib, handle, report: dict, started: bool) -> None:
     """Read the result cached by the backend before TRDT. Never issue another scanner command."""
     window = getattr(lib, "sane_epsonds_card_window_v1", None)
@@ -314,6 +334,8 @@ def record_window(lib, handle, report: dict, started: bool) -> None:
     window.restype = ctypes.c_int
     area = (ctypes.c_int * 4)()
     result = window(handle, area)
+    if result == -3:
+        raise RuntimeError("The FF-680W did not prepare the exact centered 600 dpi pilot window. No feed started.")
     if result == -1:
         raise RuntimeError("sane_start: The Epson did not accept the scan settings. No feed started.")
     if result == -2:
@@ -325,6 +347,8 @@ def record_window(lib, handle, report: dict, started: bool) -> None:
     if started and (report["overscan_requested"] or report.get("capture_options")):
         if result != 1:
             raise RuntimeError("The FF-680W did not return a verified scan area")
+        if report.get("pilot_cards") and tuple(area) != PILOT_WINDOW:
+            raise RuntimeError("Unexpected FF-680W pilot window. Stop and reconcile the load.")
         report["verified_window_px"] = list(area)
         if report.get("capture_options"):
             report.update(verified_dpi=report["settings"]["resolution"], verified_color_bits=24)
@@ -469,7 +493,8 @@ def check_jpeg_stream(data: bytes | bytearray) -> None:
 
 
 def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
-            *, measurements: dict | None = None, paper_window: tuple[int, int] | None = None) -> Image.Image:
+            *, measurements: dict | None = None, paper_window: tuple[int, int] | None = None,
+            pilot: bool = False) -> Image.Image:
     """Use page end unless a verified paper-end scan also returned backing within the requested window."""
     if not (0 < width <= MAX_EDGE and 0 < height <= MAX_EDGE):
         raise RuntimeError(f"Invalid FF-680W page size {width} × {height}")
@@ -485,6 +510,7 @@ def _decode(data: bytearray, width: int, height: int, jpeg: bool, dummy: int,
             if (image.mode != "RGB" or not width <= image.width <= min(MAX_EDGE, width + JPEG_BLOCK_SLACK)
                     or not height <= image.height <= MAX_EDGE):
                 raise RuntimeError("FF-680W JPEG and page-end dimensions disagree")
+            strict_jpeg.verify(data, image.size, required=pilot)
             if measurements is not None:
                 measurements["jpeg_lines"] = image.height
                 # JPEG has no quality field. Record exact table matches only, never
@@ -590,7 +616,7 @@ def receive_pair(lib, handle, folder: Path, dpi: int, report: dict, requested: f
             continue
         measurements = {}
         image = _decode(data, block.width, block.height, bool(block.jpeg), padding[side] or 0,
-                        measurements=measurements, paper_window=paper_window)
+                        measurements=measurements, paper_window=paper_window, pilot=bool(report.get("pilot_cards")))
         if not data:
             raise RuntimeError("The FF-680W returned an empty page")
         original = folder / (name + (".jpg" if block.jpeg else ".raw"))

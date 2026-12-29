@@ -1012,23 +1012,53 @@ async function verifyFeeder(html) {
   const history = () => words(run('(() => { const body = h("div"); savedLoads(body); return body; })()'));
   assert.match(history(), /3 saved loads · 8 pages\. Retry saved pages/);
   const staleRetry = row(0).children[1].onclick;
+  const staleDiscard = row(0).children[2];
+  staleDiscard.onclick({currentTarget:staleDiscard});
+  assert.equal(staleDiscard.dataset.confirm, "1");
   const beforeFragments = imports.length;
   run(`state.failed_scans = [{name:"fragment", pages:0, unassigned:1}]; renderFailedScans()`);
   assert.ok(!$("failedscans").hidden && $("failed-import-help").hidden);
   assert.match(words(row(0)), /0 pages · 1 unassigned fragment/);
   assert.match(history(), /1 saved load · 0 pages · 1 unassigned fragment\. Transfer interrupted/);
-  assert.doesNotMatch(words(row(0)) + history(), /Retry import|Retry saved pages/);
+  assert.doesNotMatch(words(row(0)) + history(), /Retry import|Retry saved pages|Discard|Set aside/);
   run(`state.failed_scans.push({name:"saved", batch:"oldbox", pages:2, incomplete:1, unassigned:2},
     {name:"complete", pages:2, incomplete:0, unassigned:0}); renderFailedScans()`);
   assert.match(words(row(1)), /2 pages \(1 incomplete\) · 2 unassigned fragments/);
   assert.match(words(row(1)), /Keep the files together/);
-  assert.doesNotMatch(words(row(1)), /Retry import/);
+  assert.doesNotMatch(words(row(1)), /Retry import|Discard|Set aside/);
   assert.match(words(row(2)), /Retry import/);
   assert.ok(!$("failed-import-help").hidden);
   assert.match(history(), /3 saved loads · 4 pages \(1 incomplete\) · 3 unassigned fragments/);
   assert.match(history(), /Don’t feed these cards again/);
   await expectNoPass(staleRetry);
+  await expectNoPass(() => staleDiscard.onclick({currentTarget:staleDiscard}));
+  assert.equal(staleDiscard.dataset.confirm, "1");
   assert.equal(imports.length, beforeFragments, "A stale retry cannot import an incomplete load");
+  run(`state.failed_scans = [{name:"saved", batch:"oldbox", pages:2, missing:1},
+    {name:"stopped", pages:3}]; renderFailedScans()`);
+  assert.match(words(row(0)), /2 pages · 1 missing page/);
+  assert.doesNotMatch(words(row(0)), /Retry import/);
+  assert.match(words(row(1)), /Retry import/);
+  assert.match(history(), /2 saved loads · 5 pages · 1 missing page\. Transfer interrupted/);
+  await expectNoPass(staleRetry);
+  assert.equal(imports.length, beforeFragments, "Missing ordinals never count as received pages");
+  run(`state.failed_scans = [{name:"same", pages:2, revision:"a".repeat(64)},
+    {name:"uncertain", pages:2, review_required:true}]; renderFailedScans()`);
+  assert.match(words(row(0)), /Set aside/);
+  assert.match(words(row(1)), /Check the pages and receipt/);
+  assert.doesNotMatch(words(row(1)), /Retry import|Discard|Set aside/);
+  const beforeReplaced = row(0).children[1].onclick;
+  const aside = row(0).children[2];
+  aside.onclick({currentTarget:aside});
+  assert.match(aside.textContent, /Confirm move to originals/);
+  run('state.failed_scans[0].revision = "b".repeat(64); renderFailedScans()');
+  await expectNoPass(beforeReplaced);
+  await expectNoPass(() => aside.onclick({currentTarget:aside}));
+  assert.equal(aside.dataset.confirm, "1");
+  assert.equal(imports.length, beforeFragments);
+  await expectNoPass(() => retry(0));
+  assert.equal(imports.at(-1).body.revision, "b".repeat(64));
+  finish();
   run('chooseSource("photos"); addFronts([{type:"image/jpeg", size:100, name:"protected"}])');
   change("protected-input", true);
   const captureFetch = page.fetch;
@@ -1642,6 +1672,18 @@ async function verifyPaperGuides() {
       openRepairs = id => { window.repaired = id; };`);
     summary();
     result.counts = counts();
+    for (const filter of ["backing","inspect","copies","incomplete"]) {
+      summary();
+      click(filter);
+      result[filter] = cardIds();
+      if (filter === "backing") result.backingText = words(body);
+    }
+    click("load-card-card-2");
+    result.partialInspection = page.opened;
+    run("resumeCenter()");
+    await settled();
+    result.backingReturn = run("[reviewFlow.page,reviewFlow.scope,reviewFlow.filter]");
+    summary();
     click("back-missing");
     result.back = cardIds();
     result.coverage = words(body);

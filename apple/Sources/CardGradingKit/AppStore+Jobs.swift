@@ -732,16 +732,26 @@ extension AppStore {
         return true
     }
 
+    /// Both file actions address a load by name. Reject a stale row even if the remaining page count is unchanged.
+    public func canUseSavedScan(_ failed: FailedScan) -> Bool {
+        canTakeCardsIn && !isCheckingFeeder && !pollDisconnected && failed.canProcessFiles
+            && state.failedScans.filter { $0.name == failed.name } == [failed]
+    }
+
     public func retryFailedScan(_ failed: FailedScan, protectedCards: Bool = false) async {
-        guard failed.canProcessFiles else { showToast(failed.transferWarning ?? "No saved pages to process."); return }
+        guard canUseSavedScan(failed) else {
+            showToast(failed.transferWarning ?? "Check the current list of saved scans before processing.")
+            return
+        }
         guard let client else { return }
+        let source = collectionSource
         let batch = failed.batch.isEmpty ? scanBatch : failed.batch
         do {
             let started = try await client.retryFailedScan(
-                name: failed.name, batch: batch, protectedCards: protectedCards
+                name: failed.name, batch: batch, protectedCards: protectedCards, revision: failed.revision
             ) {
-                guard self.isCurrent(client), self.canTakeCardsIn,
-                      !protectedCards || self.state.failedScans.contains(failed) else {
+                guard self.isCurrent(client), self.collectionSource == source, self.canUseSavedScan(failed),
+                      !failed.batch.isEmpty || batch == self.scanBatch else {
                     throw APIError.httpError(409, "The saved scans changed. Check the list again.")
                 }
             }
@@ -753,11 +763,15 @@ extension AppStore {
     }
 
     public func deleteFailedScan(_ failed: FailedScan) async {
+        guard canUseSavedScan(failed), !needsFeederCheck else {
+            showToast(failed.transferWarning ?? "Check jobs and saved scans before discarding any files.")
+            return
+        }
         guard let client else { return }
         do {
-            _ = try await client.deleteFailedScan(name: failed.name)
+            _ = try await client.deleteFailedScan(name: failed.name, revision: failed.revision)
             guard isCurrent(client) else { return }
-            showToast("Saved scan discarded")
+            showToast(failed.revision == nil ? "Saved scan discarded" : "Saved pages moved to originals")
             await refresh()
         } catch {
             showError(error, from: client)

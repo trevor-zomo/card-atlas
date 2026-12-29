@@ -64,6 +64,11 @@ struct InboxCardView: View {
             }.padding(.horizontal, 16).padding(.top, 12)
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if let load {
+                        Text([load.title, CardLogic.placeText(card), card.copyLabel, card.id]
+                            .filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.note).foregroundStyle(AppColors.muted)
+                    }
                     if comparing { comparison }
                     else { evidence }
                 }.frame(maxWidth: 690).frame(maxWidth: .infinity).padding(16)

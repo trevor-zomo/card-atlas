@@ -3,7 +3,7 @@ import SwiftUI
 
 extension ImportReceipt {
     var title: String {
-        [batch.isEmpty ? "Import" : batch, CardLogic.shortScannedAt(scannedAt)]
+        [batch.isEmpty ? "Import" : batch, CardLogic.shortScannedAt(scannedAt), firstCardID ?? cardIDs.first ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " · ")
     }
 }
@@ -90,7 +90,7 @@ struct OrganizerHomeView: View {
                         Text(next.title).font(.reading.weight(.medium))
                         Text(card?.location?.title ?? next.id).font(.note).foregroundStyle(AppColors.muted)
                     } else {
-                        Text("Your scans and copy decisions are up to date.").font(.reading).foregroundStyle(AppColors.muted)
+                        Text("No open inbox checks. Import summaries show corner coverage and backing separately.").font(.reading).foregroundStyle(AppColors.muted)
                     }
                 }.fixedSize(horizontal: false, vertical: true)
             }

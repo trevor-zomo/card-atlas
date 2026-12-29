@@ -270,17 +270,85 @@ def _goes_on_from(library: Path, copy: Path) -> bool:
     return bool(newest and catalogue_store.review_data(library, "SELECT 1 FROM activity WHERE id = ?", newest[0]))
 
 
-def _require_same_library(library: Path, target: Path, rows: list[dict]) -> None:
-    """Refuse to write over the backup of another library, whose folder has the same name, and over cards that
-    were changed in the backup itself: the app opens it like any other library."""
-    if not catalogue_store.catalogue_exists(target):
+def _saved_receipts(library: Path, *, destination: bool) -> dict[Path, Path]:
+    """Find immutable receipts by acquisition ID, including a spool renamed by the collector."""
+    known, unknown = {}, {}
+    for load in _saved_loads(library, destination=destination):
+        folder = library / load
+        if not folder.is_dir():
+            continue
+        try:
+            key = scanner_evidence.read_object(folder / scanner_evidence.ACQUISITION).get("load_id")
+            known[scanner_evidence.intent_path(library, key)] = folder
+        except scanner_evidence.CaptureError:
+            unknown[load.name] = folder
+    # A crash or missing portable marker need not destroy the independent
+    # receipt. Search history only when a saved spool has no readable ID.
+    if unknown:
+        receipts = library / ".scan_requests/loads"
+        if receipts.resolve() != receipts:
+            raise BackupError("Cannot check saved scans through a link.")
+        for old in receipts.glob("*.json"):
+            with contextlib.suppress(scanner_evidence.CaptureError):
+                record = scanner_evidence.read_object(old)
+                name = record.get("spool")
+                if isinstance(name, str) and name in unknown and record.get("load_id") == old.stem:
+                    known[scanner_evidence.intent_path(library, old.stem)] = unknown[name]
+    return known
+
+
+def _require_saved_evidence(library: Path, target: Path) -> None:
+    """Check a previous transfer before replacing any of its pages or independent receipts."""
+    previous = _saved_receipts(target, destination=True)
+    if not previous:
         return
+    current = _saved_receipts(library, destination=False)
+    for old, backup in previous.items():
+        intent = scanner_evidence.intent_path(library, old.stem)
+        if not intent.is_file() or (old.is_file() and not _same(old, intent)):
+            raise BackupError(f"{target} holds a saved scan from another library or a changed acquisition. "
+                              "Choose a different folder.")
+        record = scanner_evidence.read_object(intent)
+        if request := record.get("request_id"):
+            confirmation = scanner_evidence._request_path(target, request)
+            if confirmation.is_file() and not _same(confirmation, scanner_evidence._request_path(library, request)):
+                raise BackupError("The original scan confirmation changed. Keep both copies.")
+        folder = current.get(intent)
+        if folder is None:
+            continue  # Removed loads move into the backup history.
+        meta = scanner_evidence.acquisition_settings(library, folder)
+        if meta.get("load_id") != old.stem:
+            raise BackupError("The saved scan lost its acquisition receipt. Keep both copies.")
+        received = record.get("received")
+        if isinstance(received, dict) and isinstance(received.get("files"), dict):
+            for name, checksum in received["files"].items():
+                if (Path(name).name != name or not isinstance(checksum, str)
+                        or not scanner_evidence.matches(folder / name, checksum)):
+                    raise BackupError("The saved pages changed after acquisition. Keep both copies.")
+        elif received is None:
+            # A process can die before it records any hashes.
+            if any(not _same(path, folder / path.name) for path in backup.iterdir()
+                   if scanner_evidence.PAGE.fullmatch(path.name)):
+                raise BackupError("The interrupted scan changed. Keep both copies.")
+
+
+def _same_acquisition(first: dict, second: dict) -> bool:
+    # Old catalogues predate load IDs. Modern loads can share a position and second of capture.
+    return not first.get("load_id") or not second.get("load_id") or first["load_id"] == second["load_id"]
+
+
+def _require_same_library(library: Path, target: Path, rows: list[dict]) -> None:
+    """Refuse to overwrite another library, a changed backup or a recoverable saved load."""
     try:
+        _require_saved_evidence(library, target)
+        if not catalogue_store.catalogue_exists(target):
+            return
+        catalogue_store.refresh_mirror(target)
         cards = catalogue_store.read_catalogue(target / CATALOGUE_FILE)[1]
-    except (OSError, sqlite3.Error):
-        return   # a backup that cannot be read is replaced by one that can
-    there = _scans(cards)
-    if there and not there.keys() & _scans(rows).keys():
+    except (OSError, sqlite3.Error, scanner_evidence.CaptureError) as error:
+        raise BackupError(f"Cannot verify the previous backup. Keep both copies. {error}") from error
+    there, current = _scans(cards), _scans(rows)
+    if there and not any(_same_acquisition(there[key], current[key]) for key in there.keys() & current.keys()):
         raise BackupError(f"{target} is the backup of another library: none of its {len(there)} card(s) is in this "
                           "one. Choose another folder")
     here, last = _told(cards), None
@@ -324,7 +392,7 @@ def _require_closed(target: Path) -> None:
 def back_up(library: Path, destination: Path) -> tuple[int, int]:
     """Bring the backup of a library in ``destination`` up to date. Returns the files copied and the files in all."""
     library, destination = library.resolve(), destination.expanduser().resolve()
-    if not catalogue_store.catalogue_exists(library):
+    if not catalogue_store.catalogue_exists(library) and not (library / FAILED_SCANS_DIR).is_dir():
         raise BackupError(f"{library} has no catalogue: there is nothing to back up")
     if not destination.is_dir():
         raise BackupError(f"Not a folder: {destination}")
@@ -343,7 +411,14 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
         except scanner_evidence.CaptureError as error:
             raise BackupError(str(error)) from error
         expected = catalogue_store.read_catalogue(csv)
-        if not csv.exists():
+        has_catalogue = catalogue_store.catalogue_exists(library)
+        if not has_catalogue:
+            # A jam on the first pass can leave the only copy of the pages in the
+            # recovery queue. Never manufacture a catalogue in the source library.
+            if not any((library / load).is_dir() and any(scanner_evidence.page_inventory(library / load))
+                       for load in _saved_loads(library)):
+                raise BackupError(f"{library} has no catalogue or saved pages: there is nothing to back up")
+        elif not csv.exists():
             catalogue_store.export_csv(library)
         _require_closed(target)
         _require_same_library(library, target, expected[1])
@@ -380,7 +455,10 @@ def back_up(library: Path, destination: Path) -> tuple[int, int]:
 
         # The CSV is generated from the frozen database, even when a stale mirror exists.
         db = stage / catalogue_store.CATALOGUE_DB_FILE
-        catalogue_store.backup_database(library / db.name, db)
+        if has_catalogue:
+            catalogue_store.backup_database(library / db.name, db)
+        else:
+            catalogue_store.write_catalogue(stage / CATALOGUE_FILE, [], [], sync_csv=False)
         _verify(db)
         snapshot = catalogue_store.export_csv(stage)
         if (catalogue_store.read_catalogue(snapshot) != expected

@@ -1238,8 +1238,10 @@ public struct APIClient: Sendable {
     }
 
     public func retryFailedScan(name: String, batch: String, protectedCards: Bool = false,
+                                revision: String? = nil,
                                 validate: (@MainActor @Sendable () throws -> Void)? = nil) async throws -> JobStatus {
         var payload: [String: Any] = ["name": name, "batch": batch, "check_before_add": true]
+        if let revision { payload["revision"] = revision }
         var key = libraryKey
         if protectedCards {
             // Servers that support protected uploads may still ignore protection on retries.
@@ -1262,8 +1264,14 @@ public struct APIClient: Sendable {
         return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
-    public func deleteFailedScan(name: String) async throws -> DeletedResponse {
-        try await sendJSON(path: "/api/failed_scans/delete", method: "POST", bodyDict: ["name": name])
+    public func deleteFailedScan(name: String, revision: String? = nil) async throws -> DeletedResponse {
+        var payload = ["name": name]
+        payload["revision"] = revision
+        let reply: DeletedResponse = try await sendEncodable(path: "/api/failed_scans/delete", body: payload)
+        guard reply.deleted == name else {
+            throw APIError.decodeError("The server did not confirm this load. Check Saved scans.")
+        }
+        return reply
     }
 
     // Which card reader is asked is the server's setting (reader_url, reader_model): no request names one.

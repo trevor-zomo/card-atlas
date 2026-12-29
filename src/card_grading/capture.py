@@ -1499,6 +1499,27 @@ def _load_id_of(folder: Path) -> str:
     return uuid.uuid5(uuid.NAMESPACE_URL, folder.name).hex
 
 
+def set_aside_saved_scan(library: Path, folder: Path, meta: dict, revision: str) -> None:
+    """Remove an operator-selected load from the queue without deleting its only copy."""
+    with catalogue_lock(library):
+        if (folder.is_symlink() or folder.resolve().parent != library.resolve() / FAILED_SCANS_DIR
+                or not is_saved_scan(folder)
+                or not scanner_evidence.same_settings(meta, _load_failed_meta(library, folder))
+                or scanner_evidence.saved_revision(library, folder, meta) != revision):
+            raise CaptureError("The saved scan changed. Check the pages before setting them aside.")
+        root = library / ORIGINALS_DIR / "set-aside"
+        if root.resolve() != library.resolve() / ORIGINALS_DIR / root.name:
+            raise CaptureError("Keep the set-aside pages in this library.")
+        target = root / uuid.uuid4().hex
+        target.mkdir(parents=True)
+        scanner_evidence.atomic_json(target / "recovery.json", {
+            "version": 1, "name": folder.name, "revision": revision, "settings": meta,
+        })
+        # Any failure before this one rename leaves every page in the queue.
+        folder.rename(target / "pages")
+        _save_failed_meta(library, folder.name, None)
+
+
 def discard_saved_scan(library: Path, folder: Path) -> None:
     """Remove the pages of a scan in ``failed_scans``, and what was noted of it."""
     # out of sight first: what is left of a folder that is half removed would pass for a scan with other pages
@@ -1962,6 +1983,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                                        and not protection.held(r) for r in rows):
             raise CaptureError("These pages are already in the catalogue. Mark their cards as protected "
                                "before closing the saved load.")
+        if added:
+            receipt.load_id = transfer.key  # Acknowledge an interrupted numbered folder delivery too.
         return added
 
     # Plain pages have no numbered receipt to look up. Keep review and crop
@@ -2046,6 +2069,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             raise CaptureError("Import was stopped")
         catalogue_path = library / CATALOGUE_FILE
         columns, existing = read_catalogue(catalogue_path)
+        if load_id and replay(existing):
+            return []
         if receipt.replay(existing):
             return []
         if upload_id:
@@ -2055,8 +2080,6 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             if uploaded := catalogue_store.upload_receipt(library, upload_id):
                 check_upload(library, uploaded, existing)
                 return []
-        if load_id and replay(existing):
-            return []
         if transfer:
             scanner_evidence.recover_publication(library, transfer, existing)
         expired_request = False
@@ -2239,7 +2262,8 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
                   on_progress: Callable[[int, int, str], None] | None = None, *, upload_id: str = "",
                   preserve_sides: bool = False, rescan: dict | None = None, photo: bool = False,
                   on_check: Callable | None = None, protected: bool = False,
-                  upload_sha256: str | None = None, receipt: ImportSession | None = None) -> list[dict]:
+                  upload_sha256: str | None = None, receipt: ImportSession | None = None,
+                  selection: str = "") -> list[dict]:
     """Import the scans that scanner software saved to a folder (or a saved ``failed_scans`` load)."""
     check_batch_name(batch)
     if not receipt and not library.is_dir():
@@ -2285,7 +2309,9 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
         # An interrupted physical acquisition has its own durable key. Equal input bytes
         # from a different confirmed load must not consume this load or its rescan target.
         transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=saved and not confirmed,
-                                            catalogue_rows=lambda: read_catalogue(library / CATALOGUE_FILE)[1])
+                                            selection=selection,
+                                            catalogue_rows=lambda: read_catalogue(library / CATALOGUE_FILE)[1],
+                                            on_snapshot=None if saved or confirmed else delivery.bind_numbered)
         paths, load_id, dpi = list(transfer.pages), transfer.key, transfer.dpi
         settings = transfer.record["settings"]
         protected = transfer.protected_import(library, protected or settings.get("protected", False))
@@ -2428,7 +2454,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                                 stop_event=stop_event, on_progress=on_progress, rescan=rescan, on_check=on_check,
                                 load_id=load_id, transfer=transfer, receipt=receipt)
         except Exception as error:
-            count, incomplete, unassigned = scanner_evidence.page_inventory(folder)
+            count, incomplete, unassigned, missing = scanner_evidence.saved_inventory(library, folder, meta)
             if not count and not unassigned:
                 raise
             if pages is None:
@@ -2436,9 +2462,9 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                     scanner_evidence.record_transfer(library, folder, meta, None)
             if on_saved:
                 on_saved(folder.name)
-            if unassigned or incomplete:
+            if unassigned or incomplete or missing:
                 raise CaptureError(f"{str(error).rstrip('.')}. The scanner returned {count} assigned page(s), "
-                                   f"{incomplete} incomplete, "
+                                   f"{incomplete} incomplete, {missing} missing, "
                                    f"and {unassigned} unassigned fragment(s). Files were kept in {folder}. "
                                    "Stop and reconcile the load. Keep the files for inspection.") from error
             if pages is None:

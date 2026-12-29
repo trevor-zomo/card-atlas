@@ -220,23 +220,35 @@ class LibraryLock:
 
 
 def list_failed_scans(library: Path) -> list[dict]:
-    """Saved scan folders under ``<library>/failed_scans`` that can be re-imported."""
+    """Show interrupted transfers too, even when their settings are unreadable."""
     found = []
+    if (library / capture.FAILED_SCANS_DIR).is_symlink():
+        return []
     for path in library.glob(f"{capture.FAILED_SCANS_DIR}/*"):
         try:
-            if not capture.is_saved_scan(path):
+            if path.is_symlink() or not path.is_dir() or not capture.is_saved_scan(path):
                 continue
-            pages, incomplete, unassigned = capture.scanner_evidence.page_inventory(path)
+            review = False
+            revision = ""
+            try:
+                meta = capture._load_failed_meta(library, path)
+            except (capture.CaptureError, OSError, ValueError):
+                meta, review = {}, True
+            pages, incomplete, unassigned, missing = capture.scanner_evidence.saved_inventory(library, path, meta)
+            if pages and not (incomplete or unassigned or missing or review):
+                try:
+                    revision = capture.scanner_evidence.saved_revision(library, path, meta)
+                except (capture.CaptureError, OSError, ValueError):
+                    review = True
             changed = path.stat().st_mtime
         except (FileNotFoundError, NotADirectoryError):   # removed just now, or a page by itself
             continue
-        if pages or unassigned:
-            try:
-                meta = capture._load_failed_meta(library, path)
-            except capture.CaptureError:
-                meta = {}  # Still list an interrupted scan. A retry will explain the damaged receipt.
+        if pages or unassigned or missing or review:
             default_batch = meta.get("batch") or capture.failed_batch(path.name)
             found.append((changed, {"name": path.name, "pages": pages, "batch": default_batch,
+                                    **({"review_required": True} if review else {}),
+                                    **({"revision": revision} if revision else {}),
+                                    **({"missing": missing} if missing else {}),
                                     **({"unassigned": unassigned, "incomplete": incomplete}
                                        if unassigned or incomplete else {}),
                                     "dpi": meta.get("dpi")}))

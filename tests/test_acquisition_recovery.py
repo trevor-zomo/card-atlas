@@ -577,6 +577,8 @@ def test_declared_count_cannot_override_actual_page_count(tmp_path, monkeypatch,
         capture.scan_into_library(tmp_path, "Box", operator_confirmed=True, request_id="declared-123",
                                   single_sided=single, reservation=receipt)
     saved, = (tmp_path / capture.FAILED_SCANS_DIR).iterdir()
+    meta = capture._load_failed_meta(tmp_path, saved)
+    assert evidence.saved_inventory(tmp_path, saved, meta) == (2, 0, 0, 0 if single else 2)
     with pytest.raises(capture.CaptureError, match="confirmed count"):
         capture.import_folder(saved, tmp_path, "Other", single_sided=not single)
     assert not rows(tmp_path) and not list(tmp_path.rglob("manifest.json"))
@@ -730,3 +732,228 @@ def test_casefolded_fastfoto_pairs_use_each_original_once(tmp_path, single):
     assert {r[k] for r in added for k in ("front_input_sha256", "back_input_sha256") if r.get(k)} == {
         before[p.name] for pair in pairs for p in (pair.front, pair.back) if p}
     assert before == hashes(folder) and not list(lib.rglob("acquisition.json"))
+
+
+@pytest.mark.parametrize("fragment", [False, True])
+def test_backup_before_the_first_catalogue_preserves_a_stopped_load(tmp_path, monkeypatch, fragment):
+    lib, disk = tmp_path / "library", tmp_path / "disk"
+    disk.mkdir()
+
+    def jam(folder, *args, **kwargs):
+        pages(folder)
+        if fragment:
+            (folder / "page_0003.raw.part").write_bytes(b"unfinished")
+        raise capture.CaptureError("Paper jam")
+
+    monkeypatch.setattr(capture, "scan_pages", jam)
+    with pytest.raises(capture.CaptureError, match="Paper jam"):
+        capture.scan_into_library(lib, "Box", operator_confirmed=True, request_id="first-jam")
+    monkeypatch.setattr(capture, "scan_pages", forbidden)
+    saved, = (lib / capture.FAILED_SCANS_DIR).iterdir()
+    before = hashes(saved)
+    restored = disk / lib.name
+    copy = restored / saved.relative_to(lib)
+    for _ in range(2):
+        backup.back_up(lib, disk)
+        assert not capture.catalogue_exists(lib) and not rows(restored)
+        assert hashes(copy) == hashes(saved) == before
+    if fragment:
+        with pytest.raises(capture.CaptureError, match="Incomplete"):
+            capture.import_folder(copy, restored, "Other")
+        assert hashes(copy) == before and not rows(restored)
+    else:
+        row, = capture.import_folder(copy, restored, "Other")
+        assert row["card_id"] == "Box-0001"
+        assert row["load_id"] == evidence.read_object(copy / "acquisition.json")["load_id"]
+        assert not capture.import_folder(copy, restored, "Other")
+        capture.retire_saved_scan(restored, copy)
+        assert not copy.exists() and hashes(saved) == before
+
+
+def test_no_catalogue_backup_excludes_a_live_spool(tmp_path):
+    lib, disk = tmp_path / "library", tmp_path / "disk"
+    disk.mkdir()
+    active = lib / capture.FAILED_SCANS_DIR / "Box-20261228-010101"
+    pages(active)
+    with capture._running_scan(active), pytest.raises(backup.BackupError, match="no catalogue"):
+        backup.back_up(lib, disk)
+    assert not capture.catalogue_exists(lib) and not list(disk.rglob("page_*"))
+
+
+@pytest.mark.parametrize("fragment", [False, True])
+def test_tiff_copy_cannot_steal_an_unpublished_pass(tmp_path, monkeypatch, fragment):
+    lib, external = tmp_path / "library", tmp_path / "tiffs"
+
+    def jam(folder, *args, **kwargs):
+        pages(folder)
+        if fragment:
+            (folder / "page_0003.raw.part").write_bytes(b"partial")
+        raise capture.CaptureError("Paper jam")
+
+    monkeypatch.setattr(capture, "scan_pages", jam)
+    with pytest.raises(capture.CaptureError, match="Paper jam"):
+        capture.scan_into_library(lib, "Box", request_id="save-first", operator_confirmed=True, flip=True)
+    saved, = (lib / capture.FAILED_SCANS_DIR).iterdir()
+    before = hashes(saved)
+    external.mkdir()
+    for path in saved.glob("*.tif"):
+        shutil.copyfile(path, external / path.name)
+    for _ in range(2):
+        with pytest.raises(capture.CaptureError, match="saved feeder pass"):
+            capture.import_folder(external, lib, "Other", single_sided=True)
+        assert not rows(lib) and not list((lib / evidence.ARCHIVES).iterdir())
+        assert hashes(saved) == before
+    if not fragment:
+        first, = capture.import_folder(saved, lib, "Other")
+        assert first["card_id"] == "Box-0001"
+        assert first["load_id"] == evidence.read_object(saved / "acquisition.json")["load_id"]
+        capture.retire_saved_scan(lib, saved)
+        assert not capture.import_folder(external, lib, "Other")
+        monkeypatch.setattr(capture, "scan_pages", pages)
+        second, = capture.scan_into_library(lib, "Box", operator_confirmed=True, request_id="fresh-pass")
+        assert first["load_id"] != second["load_id"] and second["card_id"] == "Box-0002"
+        assert len(rows(lib)) == 2
+
+
+@pytest.mark.parametrize("numbered", [False, True])
+def test_appended_folder_cannot_duplicate_an_unacknowledged_load(tmp_path, numbered):
+    lib, source = tmp_path / "library", tmp_path / "incoming"
+    source.mkdir()
+
+    def more(start):
+        for index in (start, start + 1):
+            path = source / (f"page_{index:04d}.tif" if numbered else f"scan_{index:04d}.png")
+            Image.new("RGB", (190, 266), (index * 30, 80, 120)).save(path, dpi=(300, 300))
+
+    more(1)
+    more(3)
+    receipt = capture.ImportSession(lib, "folder", source, activity=True)
+    first = capture.import_folder(source, lib, "Box", receipt=receipt)
+    assert len(first) == 2
+    archives = set(lib.rglob("manifest.json"))
+    more(5)
+    for _ in range(2):
+        with pytest.raises(capture.CaptureError, match="changed after an interrupted import"):
+            capture.import_folder(source, lib, "Box")
+        assert len(rows(lib)) == 2 and set(lib.rglob("manifest.json")) == archives
+
+    # The operator separates the new pair and acknowledges the original delivery.
+    later = tmp_path / "later"
+    later.mkdir()
+    for index, path in enumerate(sorted(source.iterdir())[4:], 1):
+        path.rename(later / (f"page_{index:04d}.tif" if numbered else f"scan_{index:04d}.png"))
+    assert not capture.import_folder(source, lib, "Box")
+    third, = capture.import_folder(later, lib, "Box")
+    assert third["card_id"] == "Box-0003" and len(rows(lib)) == 3
+    if not numbered:
+        assert len(capture.import_folder(source, lib, "Box")) == 2  # an intentional new import
+    assert not capture.catalogue_store.review_data(lib, "SELECT slot FROM import_publications")
+
+
+@pytest.mark.parametrize("fault,counts", [
+    ("stopped", (3, 0, 0)), ("truncated", (3, 1, 0)), ("gap", (3, 0, 1)), ("lost_last", (2, 0, 1)),
+    ("lost_tiff", (3, 1, 0)),
+])
+def test_saved_counts_distinguish_missing_and_incomplete_pages(tmp_path, monkeypatch, fault, counts):
+    from card_grading.app_settings import list_failed_scans
+
+    lib = tmp_path / "library"
+
+    def jam(folder, *args, **kwargs):
+        pages(folder)
+        number = 4 if fault == "gap" else 3
+        Image.new("RGB", (190, 266), "#723120").save(folder / f"page_{number:04d}.tif", dpi=(300, 300))
+        raise capture.CaptureError("Paper jam")
+
+    monkeypatch.setattr(capture, "scan_pages", jam)
+    with pytest.raises(capture.CaptureError, match="Paper jam"):
+        capture.scan_into_library(lib, "Box", request_id="stopped-first", operator_confirmed=True)
+    monkeypatch.setattr(capture, "scan_pages", forbidden)
+    item, = list_failed_scans(lib)
+    assert item["pages"] == 3 and not item.get("incomplete")
+    folder = lib / capture.FAILED_SCANS_DIR / item["name"]
+    last = folder / "page_0003.tif"
+    if fault == "truncated":
+        last.write_bytes(last.read_bytes()[:-3000])
+    elif fault == "lost_last":
+        last.unlink()
+    elif fault == "lost_tiff":
+        last.rename(last.with_suffix(".jpg"))
+    before = hashes(folder)
+    for _ in range(2):
+        item, = list_failed_scans(lib)
+        assert (item["pages"], item.get("incomplete", 0), item.get("missing", 0)) == counts
+    if fault == "stopped":
+        first, last = capture.import_folder(folder, lib, "Other")
+        assert first["back_file"] and not last["back_file"] and last["status"] == "needs_review"
+        assert not capture.import_folder(folder, lib, "Other")
+        capture.retire_saved_scan(lib, folder)
+        assert not list_failed_scans(lib) and len(rows(lib)) == 2
+    else:
+        with pytest.raises(capture.CaptureError):
+            capture.import_folder(folder, lib, "Other")
+        assert hashes(folder) == before and not rows(lib)
+
+
+def test_empty_catalogue_backup_stays_with_the_original_library(tmp_path, monkeypatch):
+    one, two, disk = tmp_path / "first/library", tmp_path / "second/library", tmp_path / "disk"
+    disk.mkdir()
+    first = interrupted(one, monkeypatch, request="first-jam")
+    interrupted(two, monkeypatch, request="second-jam")
+    backup.back_up(one, disk)
+    copy = disk / one.name / first.relative_to(one)
+    before = hashes(copy)
+    with pytest.raises(backup.BackupError, match="another library"):
+        backup.back_up(two, disk)
+    assert hashes(copy) == before and not rows(disk / one.name)
+    assert len(capture.import_folder(first, one, "Box")) == 1
+    capture.retire_saved_scan(one, first)
+    backup.back_up(one, disk)
+    assert not copy.exists() and len(rows(disk / one.name)) == 1
+
+
+def test_renamed_tiff_copy_cannot_bypass_a_stopped_load(tmp_path, monkeypatch):
+    lib, source = tmp_path / "library", tmp_path / "incoming"
+    saved = interrupted(lib, monkeypatch)
+    before = hashes(saved)
+    source.mkdir()
+    for i, path in enumerate(sorted(saved.glob("*.tif")), 1):
+        shutil.copyfile(path, source / f"scan_{i:04d}.tif")
+    with pytest.raises(capture.CaptureError, match="saved feeder pass"):
+        capture.import_folder(source, lib, "Other")
+    assert hashes(saved) == before and not rows(lib)
+    assert len(capture.import_folder(saved, lib, "Box")) == 1
+
+
+@pytest.mark.parametrize("move", ["plain", "numbered", "renamed", "lost_index", "same_bytes"])
+def test_lost_marker_does_not_turn_a_saved_acquisition_into_another_load(tmp_path, monkeypatch, move):
+    lib = tmp_path / "library"
+    if move == "same_bytes":
+        earlier = tmp_path / "earlier"
+        pages(earlier)
+        assert len(capture.import_folder(earlier, lib, "Earlier")) == 1
+    saved = interrupted(lib, monkeypatch, flip=True)
+    key = evidence.read_object(saved / "acquisition.json")["load_id"]
+    marker = (saved / "acquisition.json").read_bytes()
+    (saved / "acquisition.json").unlink()
+    if move in ("plain", "numbered"):
+        source = tmp_path / "incoming"
+        source.mkdir()
+        for i, path in enumerate(sorted(saved.glob("*.tif")), 1):
+            shutil.copyfile(path, source / (path.name if move == "numbered" else f"file_{i:04d}.tif"))
+    elif move == "lost_index":
+        (lib / capture.FAILED_META_FILE).unlink()
+        source = saved
+    else:
+        source = saved = saved.rename(saved.with_name("renamed"))
+    before = hashes(saved)
+    archives = set(lib.rglob("manifest.json"))
+    for _ in range(2):
+        with pytest.raises(capture.CaptureError, match="saved feeder pass"):
+            capture.import_folder(source, lib, "Other")
+    assert len(rows(lib)) == int(move == "same_bytes")
+    assert hashes(saved) == before and set(lib.rglob("manifest.json")) == archives
+    (saved / "acquisition.json").write_bytes(marker)
+    row, = capture.import_folder(saved, lib, "Box")
+    assert row["load_id"] == key and row["batch"] == "Box"
+    assert not capture.import_folder(saved, lib, "Box")

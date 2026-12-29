@@ -123,7 +123,7 @@ def _view(app, rows, plan):
     settings = app.settings()
     fee = grading_plan.cents(settings["fee"])
     target = grading_plan.cents(settings["min_gain"])
-    views, records, identities, _, repairs = app.review_cards(rows, settings, load_places(rows))
+    views, records, identities, _, repairs = app.review_cards(rows, settings, load_places(rows, app.library))
     cards = {v["card_id"]: v for v in views if duplicates.original(v)}
     tasks = inbox.view(app.library, rows, views, identities, repairs, records, [])
     issues = {i["card_id"]: i for i in tasks["items"]}

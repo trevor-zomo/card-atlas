@@ -76,7 +76,7 @@ def _progress(app, rows, session, plan, places=None):
         row = next(r for r in rows if r["card_id"] == step["card_id"])
         # Reuse the same version, labels and orientation as the repair comparison.
         records = identity_drafts.records(library)
-        scan = repairs.describe(app, row, records, places or load_places(rows))
+        scan = repairs.describe(app, row, records, places or load_places(rows, library))
         current = step | {"scan": scan}
         if step["kind"] in ("pair", "identity"):
             if clue := identity_review.cleanup_clue(app, rows, row, records):

@@ -112,7 +112,7 @@ def test_pilot_needs_the_current_normal_exports_before_discovery(tmp_path, monke
 
     monkeypatch.setattr(card_driver.subprocess, "run", inspect)
     normal = b"".join(b"0000 T _sane_epsonds_card_" + suffix + b"\n" for suffix in (
-        b"prepare_v2", b"window_v1", b"formats_v1", b"options_v1", b"flags_v1", b"read_v2"))
+        b"prepare_v2", b"window_v1", b"formats_v1", b"options_v1", b"flags_v1", b"read_v2", b"pilot_v1"))
     binary.write_bytes(normal.replace(b"read_v2", b"read_v1"))
     api = app.CardApp(tmp_path / "library", "", "")
     try:
@@ -122,6 +122,8 @@ def test_pilot_needs_the_current_normal_exports_before_discovery(tmp_path, monke
                           single_sided=False, full_area=False, loose_confirmed=True,
                           request_id="no-feed-check", pilot_cards=1), pilot=True)
         assert len(calls) == 1
+        binary.write_bytes(normal.replace(b"pilot_v1", b"legacy_v1"))
+        assert not api.ping()["ff680w_pilot"]
         binary.write_bytes(normal + b"0000 T _sane_epsonds_trial_move_v2\n")
         assert not api.ping()["ff680w_pilot"]
         binary.write_bytes(normal)

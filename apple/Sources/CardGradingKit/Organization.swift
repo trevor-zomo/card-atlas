@@ -55,14 +55,54 @@ public struct ReviewItem: Codable, Sendable, Equatable, Identifiable {
     }
 }
 
+public enum ImportGroup: String, CaseIterable, Sendable {
+    case incomplete = "Incomplete coverage"
+    case unknown = "Unknown coverage"
+    case backing = "Incomplete backing"
+    case unverified = "Backing unknown"
+    case inspect = "Check originals"
+    case rescan = "Rescan needed"
+    case copies = "Possible duplicates"
+    case protected = "Protected"
+    case artifacts = "Scan artifacts"
+}
+
+public struct ImportCoverage: Codable, Sendable, Equatable {
+    public let incomplete, unknown, unverified, inspect, rescan, copies, protected, artifacts: [String]
+    public let backing: [String: Int]
+    public let reviewed: Int
+}
+
 public struct ImportReceipt: Codable, Sendable, Equatable, Identifiable {
     public let id, batch, scannedAt, value: String
     public let cardIDs: [String]
+    public let firstCardID: String?
+    public let coverage: ImportCoverage?
     public let captured, added, removed, linked, matches, identified, measured, graded, priced, aside: Int
     public let waiting: [String: Int]
     enum CodingKeys: String, CodingKey {
         case id, batch, scannedAt = "scanned_at", cardIDs = "card_ids", value, captured, added, removed
-        case linked, matches, identified, measured, graded, priced, aside, waiting
+        case linked, matches, identified, measured, graded, priced, aside, waiting, coverage, firstCardID = "first_card_id"
+    }
+
+    /// Even a stale selection cannot widen to a different import or reorder the feeder positions.
+    public func evidenceIDs(_ group: ImportGroup) -> [String] {
+        guard let coverage else { return [] }
+        let ids: [String]
+        switch group {
+        case .incomplete: ids = coverage.incomplete
+        case .unknown: ids = coverage.unknown
+        case .backing:
+            return cardIDs.filter { id in coverage.backing[id].map { (0..<8).contains($0) } == true }
+        case .unverified: ids = coverage.unverified
+        case .inspect: ids = coverage.inspect
+        case .rescan: ids = coverage.rescan
+        case .copies: ids = coverage.copies
+        case .protected: ids = coverage.protected
+        case .artifacts: ids = coverage.artifacts
+        }
+        let selected = Set(ids)
+        return cardIDs.filter(selected.contains)
     }
 
     public var valueLabel: String {
@@ -75,7 +115,17 @@ public struct ImportReceipt: Codable, Sendable, Equatable, Identifiable {
         if linked > 0 { parts.append("\(linked) linked") }
         if matches > 0 { parts.append("\(matches) to match") }
         if removed > 0 { parts.append("\(removed) removed") }
-        if added > 0 || remaining > 0 { parts.append(remaining > 0 ? "\(remaining) to review" : "Reviewed") }
+        if added > 0 || remaining > 0 { parts.append(remaining > 0 ? "\(remaining) to review" : "No open checks") }
+        if coverage != nil {
+            parts += ["\(identified) identified", "\(priced) priced"]
+            let notes: [(ImportGroup, String)] = [
+                (.incomplete, "with incomplete coverage"), (.inspect, "to inspect"), (.rescan, "with rescan advice")
+            ]
+            for (group, text) in notes {
+                let count = evidenceIDs(group).count
+                if count > 0 { parts.append("\(count) \(text)") }
+            }
+        }
         return parts.joined(separator: " · ")
     }
 }

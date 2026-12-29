@@ -114,6 +114,28 @@ struct ScannerSelection: View {
     }
 }
 
+/// Both summaries include every saved load, even if an interrupted one falls below the preview.
+struct SavedLoadSummary: View {
+    let scans: [FailedScan]
+
+    var body: some View {
+        Text(scans.count == 1 ? "1 saved load" : "\(scans.count) saved loads").font(.item.bold())
+        if scans.count > 1 {
+            Text(FailedScan.pageSummary(for: scans)).font(.note)
+        }
+        ForEach(scans.prefix(3)) { item in
+            Text("\(item.name) · \(item.pageSummary)").font(.note)
+        }
+        if scans.count > 3 {
+            Text("See all saved files in Add cards → Saved scans.").font(.note)
+        }
+        let held = scans.first(where: { $0.reviewRequired == true }) ?? scans.first(where: { !$0.canProcessFiles })
+        if let warning = held?.transferWarning {
+            Text(warning).font(.note).foregroundStyle(AppColors.warn)
+        }
+    }
+}
+
 struct FeederCheckPanel: View {
     @EnvironmentObject private var store: AppStore
 
@@ -128,17 +150,7 @@ struct FeederCheckPanel: View {
                 } else {
                     Text("No scanner job reported.").font(.note)
                 }
-                let saved = store.state.failedScans
-                Text(saved.count == 1 ? "1 saved scan" : "\(saved.count) saved scans").font(.note.weight(.medium))
-                ForEach(saved.prefix(3)) { item in
-                    Text("\(item.name) · \(item.pageSummary)").font(.note)
-                    if let warning = item.transferWarning {
-                        Text(warning).font(.note).foregroundStyle(AppColors.warn)
-                    }
-                }
-                if saved.count > 3 {
-                    Text("See all saved files in Add cards → Saved scans.").font(.note)
-                }
+                SavedLoadSummary(scans: store.state.failedScans)
                 Text("Check the library for cards already added.").font(.note)
                 Button("I checked jobs and saved scans") { store.acknowledgeFeederCheck() }
                     .buttonStyle(.tonal)
@@ -186,9 +198,9 @@ struct ScanView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if store.needsFeederCheck { FeederCheckPanel() }
+                if !store.state.failedScans.isEmpty { failedScansCard }
                 if !store.waitingCaptures.isEmpty { waitingCapturesCard }
                 scanControlCard
-                if !store.state.failedScans.isEmpty { failedScansCard }
                 let recent = store.lastLoadCards
                 if let newest = recent.first { lastLoadCard(recent, newest: newest) }
                 if store.state.rescanCenter?.isEmpty == false || store.state.rescanSession != nil { RescanCenterLink() }
@@ -203,6 +215,8 @@ struct ScanView: View {
         }
         .background(AppColors.pageBackground)
         .photoChecks(reviewer)
+        .onChange(of: store.state.failedScans) { confirmingDiscard = nil }
+        .onChange(of: store.collectionSource) { confirmingDiscard = nil }
         .sheet(item: $collectionPage) { $0 }
         .onAppear {
             // A first-time user can save a photo even while the initial connection is pending.
@@ -933,9 +947,12 @@ struct ScanView: View {
                 Spacer()
                 PillBadge(text: "\(store.state.failedScans.count) saved", tone: .warn, compact: true)
             }
-            Text("Check which cards are already in the library. Processing saved pages never starts the feeder. For sleeves or holders, choose Protected to pause automatic grading.")
-                .font(.note)
-                .foregroundStyle(AppColors.muted)
+            Text("Check which cards are already in the library. Keep sleeves and holders out of the feeder. Use photos or existing files for protected cards.")
+                .font(.note).foregroundStyle(AppColors.muted)
+            if store.state.failedScans.contains(where: \.canProcessFiles) {
+                Text("Processing saved files never starts the feeder. Choose Protected to pause automatic grading.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
 
             ForEach(store.state.failedScans) { item in
                 let source = store.collectionSource
@@ -950,11 +967,13 @@ struct ScanView: View {
                     Text(meta).font(.note).foregroundStyle(AppColors.muted)
                     if let warning = item.transferWarning {
                         Text(warning).font(.note).foregroundStyle(AppColors.warn)
+                    } else if let hint = item.duplexHint {
+                        Text(hint).font(.note)
                     }
                 }
                 .fixedSize(horizontal: false, vertical: true)
-                FlowLayout(spacing: 10) {
-                    if item.canProcessFiles {
+                if item.canProcessFiles {
+                    FlowLayout(spacing: 10) {
                         Menu("Process files…") {
                             Button("Protected · pause grading") {
                                 Task {
@@ -969,26 +988,33 @@ struct ScanView: View {
                                 }
                             }
                         }
-                    }
-                    if confirmingDiscard?.scan == item && confirmingDiscard?.source == source {
-                        Button("Confirm", role: .destructive) {
-                            confirmingDiscard = nil
-                            Task {
-                                guard source == store.collectionSource, store.state.failedScans.contains(item) else { return }
-                                await store.deleteFailedScan(item)
-                            }
-                        }
-                        .buttonStyle(.primary(.alert))
-                        Button("Keep files") { confirmingDiscard = nil }.buttonStyle(.tonal)
-                    } else {
-                        Button("Discard", role: .destructive) {
+                        Button(item.revision == nil ? "Discard…" : "Set aside", role: item.revision == nil ? .destructive : nil) {
                             confirmingDiscard = (item, source)
                         }
                         .buttonStyle(.tonal)
+                        .disabled(store.needsFeederCheck)
                     }
+                    .controlSize(.small)
+                    .disabled(!store.canUseSavedScan(item))
                 }
-                .controlSize(.small)
-                .disabled(!store.canTakeCardsIn)
+            }
+        }
+        .confirmationDialog(confirmingDiscard?.scan.revision == nil ? "Discard saved files?" : "Set saved pages aside?", isPresented: Binding(
+            get: { confirmingDiscard != nil }, set: { if !$0 { confirmingDiscard = nil } }
+        ), titleVisibility: .visible, presenting: confirmingDiscard) { selection in
+            Button(selection.scan.revision == nil ? "Delete saved files" : "Set aside",
+                   role: selection.scan.revision == nil ? .destructive : nil) {
+                Task {
+                    guard selection.source == store.collectionSource else { return }
+                    await store.deleteFailedScan(selection.scan)
+                }
+            }
+            Button("Keep files", role: .cancel) {}
+        } message: { selection in
+            if selection.scan.revision != nil {
+                Text("Move \(selection.scan.name) · \(selection.scan.pageSummary) out of Saved scans. All files will be kept together in Originals.")
+            } else {
+                Text("This permanently deletes \(selection.scan.name) · \(selection.scan.pageSummary). Back up the originals first.")
             }
         }
     }

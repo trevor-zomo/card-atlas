@@ -3,7 +3,8 @@ const cardsFor = ids => {
   const cards = centerCards();
   return ids.map(id => cards.get(id)).filter(Boolean);
 };
-const loadName = load => [load.batch || "Import", load.scanned_at && centerTime(load.scanned_at)].filter(Boolean).join(" · ");
+const loadName = load => [load.batch || "Import", load.scanned_at && centerTime(load.scanned_at),
+  load.first_card_id || load.card_ids[0]].filter(Boolean).join(" · ");
 const itemsInLoad = load => {
   const ids = load && new Set(load.card_ids);
   return (state.home?.inbox?.items || []).filter(item => !ids || ids.has(item.card_id));
@@ -11,7 +12,10 @@ const itemsInLoad = load => {
 const receiptLine = load => {
   const left = itemsInLoad(load).length;
   return [cardsOf(load.added) + " added", load.linked && load.linked + " linked", load.removed && load.removed + " removed",
-    load.identified + " identified", load.priced + " priced", left && left + " to review"].filter(Boolean).join(" · ");
+    load.identified + " identified", load.priced + " priced", left && left + " to review",
+    load.coverage?.incomplete.length && load.coverage.incomplete.length + " with incomplete coverage",
+    load.coverage?.inspect.length && load.coverage.inspect.length + " to inspect",
+    load.coverage?.rescan.length && load.coverage.rescan.length + " with rescan advice"].filter(Boolean).join(" · ");
 };
 const reviewNames = {pair:"Check scan pair", match:"Match rescan", quality:"Check scan quality", identity:"Check identity",
   duplicate:"Compare copies", rescan:"Rescan this copy", suggested:"Confirm suggestion", waiting:"Identify card",
@@ -178,7 +182,7 @@ function refreshInbox() {
   } else {
     body.append(h("div", {className:"flow-bar"},
       centerButton(load ? "Import summary" : "See list", () => openInbox(load ? "receipt" : "groups",scope)),
-      h("span", {role:"status"}, list.length + " left" + (load ? " in " + load.batch : ""))));
+      h("span", {role:"status"}, [list.length + " left", load && loadName(load), place(first)].filter(Boolean).join(" · "))));
     reviewOne(body,actions,current,first,serial);
   }
   if (disconnected() && page === "review")
@@ -216,7 +220,8 @@ function savedLoads(body) {
     (jobMessage(stopped) || stopped.name)));
   if (saved.length) {
     const total = field => saved.reduce((sum, item) => sum + (item[field] || 0), 0);
-    const counts = savedScanCounts({pages:total("pages"), incomplete:total("incomplete"), unassigned:total("unassigned")});
+    const counts = savedScanCounts({pages:total("pages"), incomplete:total("incomplete"),
+      unassigned:total("unassigned"), missing:total("missing")});
     block.append(centerText(saved.length + (saved.length === 1 ? " saved load" : " saved loads") + " · " +
       counts + (saved.some(interruptedTransfer) ? ". Transfer interrupted. Keep the files for review. Don’t feed these cards again." :
         ". Retry saved pages without feeding the cards again.")),
@@ -259,6 +264,29 @@ function loadGroups(load,items) {
         (flagged.length ? "Showing cards with marks labeled as scan artifacts." : "No artifacts marked. Select a card to check findings.") :
         "No findings reviewed. Select a card to check its scan for artifacts."}
   };
+  const coverage = load.coverage;
+  if (coverage) {
+    // Select only surviving copies from this receipt, in feeder order.
+    const selectedCards = ids => {
+      const selected = new Set(ids);
+      return added.filter(c => selected.has(c.card_id));
+    };
+    groups.incomplete = {title:"Incomplete coverage", cards:selectedCards(coverage.incomplete),
+      note:"At least one face has 0–3 measured corners. Select a card to inspect that face."};
+    groups.unknown = {title:"Unknown coverage", cards:selectedCards(coverage.unknown),
+      note:"At least one face has no saved count. Check that both images are present."};
+    groups.copies = {title:"Possible duplicates", cards:selectedCards(coverage.copies),
+      note:"Each counts separately until linked. Resolve any scan or identity check before comparing copies."};
+    groups.backing = {title:"Incomplete backing", cards:loose.filter(c => {
+      const n = coverage.backing[c.card_id];
+      return Number.isInteger(n) && n >= 0 && n < 8;
+    }),
+      note:"Fewer than eight corners have 0.5 mm of confirmed backing and a clear crop. Check the original pages."};
+    groups.unverified = {title:"Backing unknown", cards:selectedCards(coverage.unverified),
+      note:"Check both originals and the saved scan record before relying on these measurements."};
+    groups.inspect = {title:"Check originals", cards:selectedCards(coverage.inspect),
+      note:"Inspect the original pages before deciding whether another capture would help."};
+  }
   for (const side of ["front","back"]) {
     const measured = c => savedTips(c,side);
     for (const [name,label,test] of [
@@ -289,6 +317,16 @@ function drawLoadSummary(body,load,items,later) {
       items.length + " open checks", later && later + " saved for later"].filter(Boolean).join(" · ")),
     h("div", {className:"load-metrics"}, ["captured","added","identified","priced","held","rescan","protected","artifacts"]
       .map(key => metric(key))));
+  if (load.coverage && load.added) {
+    const keys = ["incomplete","copies"];
+    if (Object.keys(load.coverage.backing).length) keys.push("backing","inspect");
+    else if (groups.inspect.cards.length) keys.push("inspect");
+    if (groups.unknown.cards.length) keys.push("unknown");
+    if (groups.unverified.cards.length) keys.push("unverified");
+    body.append(h("div", {className:"load-metrics"}, keys.map(key => metric(key))),
+      centerText("Captures include every pass. The other groups count added cards once each and can overlap. " +
+        "Possible duplicates count separately until linked."));
+  }
   if (load.added > groups.protected.cards.length) {
     body.append(h("table", {className:"load-corners",ariaLabel:"Cards by measured corners on each face"},
       h("thead", {}, h("tr", {}, ["Corners","All 4","Missing","Unknown"].map(label => h("th", {scope:"col"}, label)))),
@@ -297,8 +335,9 @@ function drawLoadSummary(body,load,items,later) {
       centerText("Missing means 0–3 measured. Unknown means no count." +
         (groups.protected.cards.length ? " Protected cards are excluded." : "")));
   }
-  const {measure,read,grade} = load.waiting;
-  const waiting = [measure && measure + " to measure", read && read + " to read", grade && grade + " for AI estimates"].filter(Boolean);
+  const {measure,read,price,grade} = load.waiting;
+  const waiting = [measure && measure + " to measure", read && read + " to read",
+    price && price + " to price", grade && grade + " for AI estimates"].filter(Boolean);
   if (waiting.length || load.graded) {
     const status = {paused:"Processing paused",waiting:"Waiting for a model"}[state.queue?.state] || "In queue";
     body.append(centerText([load.graded && load.graded + " with AI estimates",waiting.length && status,...waiting].filter(Boolean).join(" · ")));
@@ -343,22 +382,31 @@ function drawLoadCards(body,actions,load,items,filter) {
   for (const card of cards) {
     const cid = card.card_id, check = checks.get(cid), review = card.grade_review;
     const flags = load.artifact_reviews?.[cid] || {};
-    const face = side || (filter === "artifacts" && flags.back && !flags.front ? "back" : card.front_file ? "front" : "back");
+    const corners = filter === "incomplete" || filter === "unknown";
+    const affected = corners && ["front","back"].find(name => {
+      const n = savedTips(card,name);
+      return filter === "unknown" ? n === null : n !== null && n < 4;
+    });
+    const face = side || affected || (filter === "artifacts" && flags.back && !flags.front ? "back" : card.front_file ? "front" : "back");
     const missing = !card[face + "_file"];
     const repair = () => openRepairs(cid);
-    const open = () => side && missing ? repair() : inspect(card,face,
-      side ? "boundary" : filter === "artifacts" ? "findings" : filter === "priced" ? "prices" : "");
+    const open = () => (side || affected) && missing ? repair() : inspect(card,face,
+      side || affected ? "boundary" : filter === "artifacts" ? "findings" : filter === "priced" ? "prices" : "");
     const label = cardTitle(card);
     const reason = card.duplicate === "rescan" ? "Linked to " + card.same_as : awaitingMatch(card) ? "Awaiting match" :
-      filter === "rescan" ? captureAdvice(review.advice) : filter === "priced" ? money(card.worth) :
+      filter === "copies" ? "Compare with " + card.same_as :
+      ["backing","unverified","inspect","rescan"].includes(filter) && review?.advice ? captureAdvice(review.advice) :
+      filter === "priced" ? money(card.worth) :
       check ? reviewName(check.kind) : card.protection ? "Protected" : card.miscut ? "Check the cut" :
       review?.conflict ? "Conflicting estimates" : aiGradingPaused(card) ? "Review scans" : card.needs_look ? "Check the scan" : card.card_code;
+    const supported = load.coverage?.backing[cid];
     const row = h("div", {className:"load-card"},
       h("button", {type:"button",className:"load-card-title",id:"load-card-" + cid,onclick:open},
         h("span", {ariaLabel:"Position " + card.load_place}, String(card.load_place)),
         !missing && h("img", {src:imageUrl(card,face,96),alt:"",loading:"lazy"}),
         h("span", {className:"change-copy"}, h("strong", {}, label),
-          h("small", {}, [reason, label !== cid && cid].filter(Boolean).join(" · ")))));
+          h("small", {}, [copyName(card), label !== cid && cid,
+            Number.isInteger(supported) && supported + "/8 supported", reason].filter(Boolean).join(" · ")))));
     const links = h("div", {className:"load-faces"});
     for (const name of ["front","back"]) {
       const available = !!card[name + "_file"], tips = savedTips(card,name);
@@ -389,8 +437,8 @@ function drawReceipt(body,actions,load,items) {
   if (!load) {
     body.append(h("div", {className:"receipt-title"}, collectionIcon("check"),
       h("h3", {}, later ? cardsOf(later) + " saved for later" : "You’re caught up")),
-      centerText(later ? "Your other checks are complete. Return to the saved cards whenever you’re ready." :
-      "There are no scan, identity or copy checks left."), centerButton("Import history", () => openInbox("history")));
+      centerText(later ? "Return to the saved cards whenever you’re ready." :
+      "No open inbox checks. Import summaries show corner coverage and backing separately."), centerButton("Import history", () => openInbox("history")));
   } else {
     $("inbox-title").textContent = "Import summary";
     drawLoadSummary(body,load,items,later);

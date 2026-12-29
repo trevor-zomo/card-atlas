@@ -6,14 +6,28 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
-from card_grading import activity, app, capture, finding_reviews, grader, load_history, repairs
+from card_grading import (
+    activity,
+    app,
+    app_cards,
+    capture,
+    catalogue,
+    finding_reviews,
+    grader,
+    inbox,
+    load_history,
+    repairs,
+    scan_backing,
+)
 
 
 @pytest.fixture
 def library(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
-    common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok", front_file="a.jpg", back_file="b.jpg")
+    common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
+                  front_file="images/a.jpg", back_file="images/b.jpg")
     rows = [
         dict(card_id="early", position=1, card_code="old", price_ungraded="20"),
         dict(card_id="other", position=2, card_code="other"),
@@ -56,12 +70,21 @@ def test_deletion_undo_and_relaunch_recompute_without_losing_receipt(library):
     before = first()
     library.delete_card("one")
     assert first()["value"] == "0.00" and first()["removed"] == 1
+    surviving = next(c for c in library.state()["cards"] if c["card_id"] == "two")
+    assert (surviving["load_place"], surviving["load_size"], first()["first_card_id"]) == (2, 2, "one")
+    assert repairs.detail(library, "two")["card"]["place"] == 2
     library.delete_card("two")
     assert first()["card_ids"] == [] and first()["removed"] == 2 and first()["batch"] == "Box"
     for _ in range(2):
         latest = next(a for a in activity.recent(library.library)["items"] if a["can_undo"])
         activity.undo(library, {"id": latest["id"]})
     assert first() == before
+
+
+def test_edit_returns_original_position_after_removal(library):
+    library.delete_card("one")
+    edited = library.update_card("two", {"note": "Check"})
+    assert (edited["load_place"], edited["load_size"]) == (2, 2)
 
 
 def mark(library, card, side, decision):
@@ -102,6 +125,31 @@ def test_only_current_reviewed_images_can_report_artifacts(tmp_path):
     assert reviews() == {}
 
 
+PAGE = json.dumps({"dpi": 600, "paired": True})
+
+
+@pytest.fixture
+def recorded_pages(monkeypatch):
+    # The following UI examples start after source validation. Only their
+    # synthetic receipt stands in for a full FF-680W transfer on disk.
+    original = app_cards.intact_originals
+
+    def intact(library, row):
+        if row.get("front_backing") == row.get("back_backing") == PAGE:
+            return all((library / row[side + "_file"]).is_file() for side in ("front", "back"))
+        return original(library, row)
+
+    monkeypatch.setattr(app_cards, "intact_originals", intact)
+
+
+def _fixture_pages(root):
+    images = root / "images"
+    images.mkdir()
+    (images / "a.jpg").write_bytes(b"front")
+    (images / "b.jpg").write_bytes(b"back")
+
+
+@pytest.mark.usefixtures("recorded_pages")
 def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_path, monkeypatch, js_runtime):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
     images = tmp_path / "images"
@@ -122,9 +170,14 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     joint = "|".join(sorted(grader.measurement_key(tmp_path, row) for row in (rows[0], rows[20])))
     rows[0]["measurement_media_sha256"] = rows[20]["measurement_media_sha256"] = joint
     rows[21].update(second_look="review", value="800", corners_seen="0")
-    # Model fifteen eligible pairs separately from the five with review flags.
+    # Of these fifteen measured pairs, two still need a backing check.
     for row in rows[5:20]:
         row.update(centering_worst="52", scan_grade="8", measurement_media_sha256=grader.measurement_key(tmp_path, row))
+    rows[5].update(card_code="A1", same_as="card-1", backing_sites="front top-left")
+    for card in rows[5:7]:
+        card.update(front_backing=PAGE, back_backing=PAGE)
+    extra = "back bottom-left"
+    rows[6].update(backing_sites="|".join(sorted(scan_backing.SITES - {extra})), backing_review=extra)
     other = rows[0] | dict(card_id="other", load_id="separate")
     app.write_catalogue(tmp_path, [], [other, *reversed(rows)])
     activity.added(tmp_path, rows)
@@ -133,8 +186,8 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     mark(tmp_path, other, "front", "scan")
     saved = tmp_path / "failed_scans" / "Box-20261101-120000"
     saved.mkdir(parents=True)
-    for page in range(3):
-        (saved / f"page_{page}.jpg").write_bytes(b"saved")
+    for page in range(1, 4):
+        Image.new("RGB", (30, 42), (page, 20, 40)).save(saved / f"page_{page}.tif")
     api = app.CardApp(tmp_path)
     try:
         state = api.state()
@@ -143,6 +196,11 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     load = next(item for item in state["home"]["loads"] if item["id"] == "twenty")
     assert (load["captured"], load["added"], load["identified"], load["value"]) == (22, 20, 19, "7.00")
     assert load["artifact_reviews"] == {"card-1": {"front": True, "back": True}}
+    assert load["coverage"] == {
+        "incomplete": ["card-1", "card-2"], "unknown": ["card-2", "card-3"], "unverified": [],
+        "backing": {"card-6": 1, "card-7": 7}, "inspect": ["card-7"], "copies": ["card-6"],
+        "rescan": ["card-1", "card-6"], "protected": ["card-4"], "artifacts": ["card-1"], "reviewed": 1,
+    }
     snapshot = tmp_path / "state.json"
     snapshot.write_text(json.dumps(state))
     result = subprocess.run([js_runtime, Path(__file__).with_name("page_harness.js"), app.STATIC_DIR, snapshot,
@@ -151,12 +209,18 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     assert report["errors"] == []
     loads = report["loads"]
     assert loads["counts"] == {
-        "captured": "22", "added": "20", "identified": "19", "priced": "1", "held": "4",
-        "rescan": "1", "protected": "1", "artifacts": "1",
+        "captured": "22", "added": "20", "identified": "19", "priced": "1", "held": "6",
+        "incomplete": "2", "unknown": "2", "copies": "1", "backing": "2", "inspect": "1",
+        "rescan": "2", "protected": "1", "artifacts": "1",
         "front-all": "16", "front-missing": "1", "front-unknown": "2",
         "back-all": "16", "back-missing": "2", "back-unknown": "1",
     }
-    assert loads["back"] == ["card-1", "card-2"]
+    assert loads["back"] == loads["incomplete"] == ["card-1", "card-2"]
+    assert loads["backing"] == ["card-6", "card-7"] and loads["inspect"] == ["card-7"]
+    assert loads["copies"] == ["card-6"] and "7/8 supported" in loads["backingText"]
+    assert loads["partialInspection"] == ["card-2", ["card-1", "card-2"], "back", "boundary"]
+    assert loads["backingReturn"] == ["evidence", "twenty", "incomplete"]
+    assert "card-1" in loads["history"] and "other" in loads["history"]
     assert "Back 0/4" in loads["coverage"] and "Front unknown" in loads["coverage"]
     assert loads["inspection"] == ["card-2", ["card-1", "card-2"], "back", "boundary"]
     assert loads["returnTo"] == ["evidence", "twenty", "back-missing"]
@@ -168,3 +232,91 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     assert "1 saved load · 3 pages" in loads["history"] and loads["recovery"] == ["scan"]
     assert "Review stopped" in loads["stopped"] and "Open saved scans" not in loads["stopped"]
     assert "Failed or interrupted imports" not in loads["calibration"]
+
+
+def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(tmp_path, monkeypatch, recorded_pages):
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    _fixture_pages(tmp_path)
+    extra = "back bottom-left"
+    common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
+                  front_file="images/a.jpg", back_file="images/b.jpg",
+                  card_code="A", corners_seen="4", back_corners_seen="4", condition_grade="8", dpi="600", value="3")
+    rows = [dict(common, card_id="first", load_id="one", position=1),
+            dict(common, card_id="second", load_id="two", position=2, same_as="first",
+                 front_backing=PAGE, back_backing=PAGE,
+                 backing_sites="|".join(sorted(scan_backing.SITES - {extra})), backing_review=extra),
+            dict(common, card_id="pass", load_id="two", position=3, same_as="first", duplicate="rescan"),
+            dict(common, card_id="pending", load_id="two", position=4, second_look="review")]
+    app.write_catalogue(tmp_path, [], rows)
+    activity.added(tmp_path, rows[:1])
+    activity.added(tmp_path, rows[1:])
+    api = app.CardApp(tmp_path)
+    state = api.state()
+    two, one = state["home"]["loads"]
+    assert (two["captured"], two["added"], two["linked"], two["matches"], two["value"]) == (3, 1, 1, 1, "3.00")
+    before = two["coverage"]
+    assert before["copies"] == before["inspect"] == ["second"]
+    assert before["backing"] == {"second": 7} and not before["incomplete"] and not before["rescan"]
+    assert state["totals"] == {"cards": 2, "value": "6.00"}
+    home = state["home"]
+    item = next(i for i in home["inbox"]["items"] if i["card_id"] == "second")
+    pause = dict(action="pause", library_key=home["source"]["key"], group=item["kind"], card_id="second",
+                 load_id="two", version=home["inbox"]["resume_version"])
+    with pytest.raises(app.ApiError, match="review changed"):
+        inbox.update(api, pause | {"load_id": "one"})
+    inbox.update(api, pause)
+    assert app.CardApp(tmp_path).state()["home"]["inbox"]["resume_card"] == "second"
+    cards = {c["card_id"]: c for c in state["cards"]}
+    request = dict(library_key=home["source"]["key"], card_ids=["second"], duplicate="copy",
+                   _versions={"second": cards["second"]["edit_version"]},
+                   comparison={"first": cards["first"]["edit_version"]})
+    event = api.confirm_duplicates(request)
+    reopened = app.CardApp(tmp_path).state()
+    assert not any(i["card_id"] == "second" for i in reopened["home"]["inbox"]["items"])
+    after, earlier = reopened["home"]["loads"]
+    assert earlier == one and after["coverage"] == before | {"copies": []}
+    assert reopened["totals"] == state["totals"]
+    activity.undo(api, {"id": event["activity_id"]})
+    assert app.CardApp(tmp_path).state()["home"]["loads"] == [two, one]
+
+
+def test_unknown_support_and_protected_cards_never_turn_into_missing_corners():
+    grade = dict(front_corners=4, back_corners=4, action="inspect")
+    unsupported = {"card_id": "zero", "grade_review": grade, "backing_sites": "none"}
+    bad = [dict(unsupported, card_id="missing", backing_sites="missing"),
+           dict(unsupported, card_id="no-page", backing_sites="front top-left"),
+           dict(unsupported, card_id="overlap", backing_sites="front top-left", backing_review="front top-left"),
+           dict(unsupported, card_id="pair", grade_review=grade | {"action": "verify"}),
+           dict(unsupported, card_id="invalid", front_backing="bad")]
+    protected = dict(unsupported, card_id="sleeve", protection="manual")
+    groups = load_history._coverage([unsupported, *bad, protected], {})
+    assert groups["backing"] == {"zero": 0} and groups["unverified"] == [c["card_id"] for c in bad]
+    assert not groups["incomplete"] and groups["protected"] == ["sleeve"]
+
+
+def test_receipt_query_is_shared_across_500_positions(tmp_path, monkeypatch, recorded_pages):
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    _fixture_pages(tmp_path)
+    common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
+                  front_file="images/a.jpg", back_file="images/b.jpg", front_backing=PAGE, back_backing=PAGE,
+                  corners_seen="4", back_corners_seen="2", backing_sites="front top-left", dpi="600")
+    rows = [dict(common, card_id=f"card-{i}", load_id=f"load-{i // 10}", position=i, card_code=f"X{i}")
+            for i in range(500)]
+    app.write_catalogue(tmp_path, [], list(reversed(rows)))
+    catalogue.commit_review(tmp_path, lambda db: [activity.record_added(db, rows[i:i + 10]) for i in range(0, 500, 10)])
+    api = app.CardApp(tmp_path)
+    calls = []
+    execute = catalogue.review_data
+
+    def counted(library, query, args=()):
+        if "FROM activity WHERE kind='add'" in query:
+            calls.append(query)
+        return execute(library, query, args)
+
+    monkeypatch.setattr(catalogue, "review_data", counted)
+    loads = api.state()["home"]["loads"]
+    assert len(calls) == 1 and len(loads) == 50
+    for i, load in enumerate(reversed(loads)):
+        ids = [r["card_id"] for r in rows[i * 10:i * 10 + 10]]
+        assert load["card_ids"] == load["coverage"]["incomplete"] == ids
+        assert load["coverage"]["backing"] == dict.fromkeys(ids, 1)

@@ -579,15 +579,30 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
     public var pages: Int
     public var incomplete: Int?
     public var unassigned: Int?
+    /// A gap in the numbering or a confirmed shortfall. An odd page count alone is not a gap.
+    public var missing: Int?
+    /// Some receipt or page assignment errors cannot be reduced to a page count.
+    public var reviewRequired: Bool?
+    /// New servers bind both file actions to this exact snapshot and retain set-aside originals.
+    public var revision: String?
     public var batch: String
     public var dpi: Int?
 
+    enum CodingKeys: String, CodingKey {
+        case name, pages, incomplete, unassigned, missing, batch, dpi, revision
+        case reviewRequired = "review_required"
+    }
+
     public init(name: String, pages: Int, batch: String = "", dpi: Int? = nil,
-                incomplete: Int? = nil, unassigned: Int? = nil) {
+                incomplete: Int? = nil, unassigned: Int? = nil, missing: Int? = nil, reviewRequired: Bool? = nil,
+                revision: String? = nil) {
         self.name = name
         self.pages = pages
         self.incomplete = incomplete
         self.unassigned = unassigned
+        self.missing = missing
+        self.reviewRequired = reviewRequired
+        self.revision = revision
         self.batch = batch
         self.dpi = dpi
     }
@@ -602,33 +617,71 @@ public struct FailedScan: Codable, Sendable, Equatable, Identifiable {
         }
         incomplete = try c.decodeIfPresent(Int.self, forKey: .incomplete)
         unassigned = try c.decodeIfPresent(Int.self, forKey: .unassigned)
+        missing = try c.decodeIfPresent(Int.self, forKey: .missing)
+        reviewRequired = try c.decodeIfPresent(Bool.self, forKey: .reviewRequired)
+        revision = c.contains(.revision) ? try c.decode(String.self, forKey: .revision) : nil
         batch = c.decodeFlexibleString(.batch)
         dpi = c.decodeFlexibleInt(.dpi)
     }
 
     var validInventory: Bool {
-        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if let missing, missing <= 0 { return false }
+        if let revision, revision.utf8.count != 64 || !revision.allSatisfy({ $0.isASCII && $0.isHexDigit }) {
+            return false
+        }
+        return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && pages >= 0 && (0...pages).contains(incomplete ?? 0)
-            && (unassigned ?? 0) >= 0 && (pages > 0 || (unassigned ?? 0) > 0)
+            && (unassigned ?? 0) >= 0
+            && (pages > 0 || (unassigned ?? 0) > 0 || missing != nil || reviewRequired == true)
     }
 
-    public var canProcessFiles: Bool { validInventory && pages > (incomplete ?? 0) }
+    public var canProcessFiles: Bool {
+        validInventory && pages > 0 && (incomplete ?? 0) == 0 && (unassigned ?? 0) == 0
+            && missing == nil && reviewRequired != true
+    }
 
-    public var pageSummary: String {
-        guard validInventory else { return "Page counts unavailable" }
+    public var pageSummary: String { Self.pageSummary(for: [self]) }
+
+    public static func pageSummary(for loads: [Self]) -> String {
+        func total(_ count: (Self) -> Int) -> Int? {
+            var sum = 0
+            for load in loads {
+                let (next, overflow) = sum.addingReportingOverflow(count(load))
+                guard !overflow else { return nil }
+                sum = next
+            }
+            return sum
+        }
+        guard loads.allSatisfy(\.validInventory), let pages = total(\.pages),
+              let incomplete = total({ $0.incomplete ?? 0 }), let missing = total({ $0.missing ?? 0 }),
+              let unassigned = total({ $0.unassigned ?? 0 }) else { return "Page counts unavailable" }
         var summary = "\(pages) \(pages == 1 ? "page" : "pages")"
-        if let incomplete, incomplete > 0 { summary += " (\(incomplete) incomplete)" }
-        if let unassigned, unassigned > 0 {
+        if incomplete > 0 { summary += " (\(incomplete) incomplete)" }
+        if missing > 0 { summary += " · \(missing) missing \(missing == 1 ? "page" : "pages")" }
+        if unassigned > 0 {
             summary += " · \(unassigned) unassigned \(unassigned == 1 ? "fragment" : "fragments")"
+        }
+        let review = loads.filter { $0.reviewRequired == true }.count
+        if review > 0 {
+            summary += loads.count == 1 ? " · Review needed" : " · \(review) \(review == 1 ? "load needs" : "loads need") receipt review"
         }
         return summary
     }
 
+    /// A saved load can also be fronts only. Its original settings determine the pairing.
+    public var duplexHint: String? {
+        guard canProcessFiles, !pages.isMultiple(of: 2) else { return nil }
+        let pairs = pages / 2
+        let paired = pairs == 0 ? "" : "\(pairs) \(pairs == 1 ? "pair" : "pairs") and "
+        return "For a two-sided load, check \(paired)1 front without a back."
+    }
+
     public var transferWarning: String? {
-        guard validInventory else { return "Check the saved files before continuing." }
-        guard (incomplete ?? 0) > 0 || (unassigned ?? 0) > 0 else { return nil }
-        return canProcessFiles
-            ? "Transfer interrupted. Check the saved pages and their order before processing."
-            : "Transfer interrupted. No complete pages are confirmed. Keep the files for diagnosis."
+        guard !canProcessFiles else { return nil }
+        if reviewRequired == true {
+            return "Check the saved pages and receipt. Keep the original files together. Don’t feed these cards again."
+        }
+        let reason = validInventory ? "Transfer interrupted." : "The saved load couldn’t be verified."
+        return "\(reason) Keep the original files and receipt together. Check the card order against Import history. Don’t feed these cards again."
     }
 }

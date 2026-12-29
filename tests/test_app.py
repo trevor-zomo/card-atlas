@@ -1252,6 +1252,82 @@ def test_the_cards_that_wait_are_not_looked_for_while_another_job_runs(library, 
         api.close()
 
 
+@pytest.mark.parametrize("fault", ["broken", "missing", "zero", "duplicate", "fragment", "metadata", "mixed jpeg"])
+def test_interrupted_load_cannot_be_retried_or_discarded(server, library, fault):
+    folder = library / capture.FAILED_SCANS_DIR / "Box-20261119-120000"
+    folder.mkdir(parents=True)
+    first = folder / "page_0001.tif"
+    second = folder / "page_0002.tif"
+    make_card((120, 40, 160)).save(first, dpi=(300, 300))
+    make_card((100, 60, 40)).save(second, dpi=(300, 300))
+    if fault == "broken":
+        second.write_bytes(second.read_bytes()[:-30])
+    elif fault == "missing":
+        first.unlink()
+    elif fault == "zero":
+        first.rename(folder / "page_0.tif")
+    elif fault == "duplicate":
+        shutil.copyfile(first, folder / "page_1.tiff")
+    elif fault == "fragment":
+        (folder / "unidentified.part").write_bytes(b"fragment")
+    elif fault == "metadata":
+        (library / capture.FAILED_META_FILE).write_bytes(b"{")
+    else:
+        make_card((120, 40, 160)).save(folder / "page_0001.jpg")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    saved, = call(server + "/api/failed_scans")[1]
+    assert "revision" not in saved
+    assert any(saved.get(key) for key in ("incomplete", "missing", "unassigned", "review_required"))
+    for action in ("retry", "delete"):
+        assert call(server + "/api/failed_scans/" + action, {"name": folder.name})[0] == 409
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    assert not (library / "originals/set-aside").exists()
+
+
+def test_saved_scan_decisions_track_bytes_and_set_aside_keeps_an_original(server, library):
+    folder = library / capture.FAILED_SCANS_DIR / "Box-20261119-120000"
+    folder.mkdir(parents=True)
+    first = folder / "page_0001.tif"
+    make_card((120, 40, 160)).save(first, dpi=(300, 300))
+    capture._save_failed_meta(library, folder.name, {"dpi": 300})
+    initial, = call(server + "/api/failed_scans")[1]
+    assert re.fullmatch("[a-f0-9]{64}", initial["revision"])
+    make_card((100, 40, 160)).save(first, dpi=(300, 300))
+    original = first.read_bytes()
+    for action in ("retry", "delete"):
+        assert call(server + "/api/failed_scans/" + action, initial)[0] == 409
+        assert first.read_bytes() == original
+    current, = call(server + "/api/failed_scans")[1]
+    assert current["revision"] != initial["revision"]
+    assert call(server + "/api/failed_scans/delete", current)[0] == 200
+    assert call(server + "/api/failed_scans")[1] == [] and not folder.exists()
+    aside, = (library / "originals/set-aside").iterdir()
+    assert (aside / "pages" / first.name).read_bytes() == original
+    assert json.loads((aside / "recovery.json").read_text()) == {
+        "version": 1, "settings": {"dpi": 300}, "name": folder.name, "revision": current["revision"]}
+
+
+def test_saved_retry_detects_replaced_page_after_reservation(server, library, monkeypatch):
+    folder = library / capture.FAILED_SCANS_DIR / "Box-20261119-120000"
+    folder.mkdir(parents=True)
+    page = folder / "page_0001.tif"
+    make_card((120, 40, 160)).save(page, dpi=(300, 300))
+    initial, = call(server + "/api/failed_scans")[1]
+    archive = capture.scanner_evidence.archive
+
+    def substitute(*args, **kwargs):
+        make_card((60, 80, 170)).save(page, dpi=(300, 300))
+        return archive(*args, **kwargs)
+
+    monkeypatch.setattr(capture.scanner_evidence, "archive", substitute)
+    before = app.read_catalogue(library)
+    assert call(server + "/api/failed_scans/retry", initial)[0] == 200
+    job = wait_for_job(server, "scan")
+    assert job["state"] == "failed" and "selected pages changed" in job["message"]
+    assert page.exists() and app.read_catalogue(library) == before
+    assert not list((library / "originals/loads").glob("*/manifest.json"))
+
+
 def test_failed_scans_list_retry_and_delete(server, library):
     kept = library / capture.FAILED_SCANS_DIR / "box02-20261119-120000"
     kept.mkdir(parents=True)

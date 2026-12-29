@@ -21,7 +21,7 @@ from pathlib import Path
 
 from PIL import Image, ImageChops
 
-from card_grading import card_driver, scans
+from card_grading import card_driver, scans, strict_jpeg
 from card_grading.scanner_guard import CaptureError
 
 ARCHIVES = Path("originals/loads")
@@ -375,8 +375,21 @@ def _check_interrupted_spools(library: Path, folder: Path, meta: dict, manifest:
         _check_contents(saved, allowed)
 
 
-def page_inventory(folder: Path) -> tuple[int, int, int]:
-    """Return assigned pages, incomplete assigned pages and fragments of unknown origin.
+@lru_cache(maxsize=2048)
+def _readable_tiff(path: Path, stamp: tuple) -> bool:
+    """A jam can leave a valid header and a truncated last strip under the final name."""
+    try:
+        with Image.open(path) as image:
+            if image.format != "TIFF" or image.n_frames != 1:
+                return False
+            image.load()
+        return file_stamp(path) == stamp
+    except (OSError, ValueError, TypeError, SyntaxError, Image.DecompressionBombError):
+        return False
+
+
+def _inventory(folder: Path, *, expected: int = 0, stopped: bool = False) -> tuple[int, int, int, int]:
+    """Count assigned pages, incomplete assigned pages, unidentified fragments and known gaps.
 
     A JPEG, TIFF and partial stream can be one side. A fragment with no reliable
     channel label is diagnostic evidence and cannot establish another page.
@@ -392,7 +405,10 @@ def page_inventory(folder: Path) -> tuple[int, int, int]:
             pages.add(page)
             numbered.add(page)
             if name.endswith((".tif", ".tiff")):
-                complete.add(page)
+                if stopped and (not (stamp := file_stamp(path)) or not _readable_tiff(path, stamp)):
+                    partial.add(page)
+                else:
+                    complete.add(page)
             if name.endswith((".part", ".tmp")):
                 partial.add(page)
         elif name.endswith((".part", ".tmp", ".raw")):
@@ -400,7 +416,69 @@ def page_inventory(folder: Path) -> tuple[int, int, int]:
         elif name.startswith("page_") or (path.suffix.lower() in scans.SCAN_SUFFIXES
                                         and not DIAGNOSTIC.fullmatch(path.name)):
             pages.add(path.name)
-    return len(pages), len((numbered - complete) | partial), unassigned
+    # Missing page numbers have no assigned bytes. A last front by itself
+    # is recoverable unless a receipt establishes that more pages were due.
+    positive = numbered - {0}
+    missing = max(expected, max(positive, default=0)) - len(positive)
+    return len(pages), len((numbered - complete) | partial), unassigned, missing
+
+
+def page_inventory(folder: Path) -> tuple[int, int, int]:
+    """Keep active transfer polling independent of image decoding."""
+    return _inventory(folder)[:3]
+
+
+def saved_inventory(library: Path, folder: Path, meta: dict) -> tuple[int, int, int, int]:
+    """Only a known count or a gap in numbering can establish an entirely absent page."""
+    expected = 2 * meta.get("pilot_cards", 0)
+    if key := meta.get("request_id"):
+        try:
+            count = read_object(_request_path(library, key)).get("card_count")
+        except CaptureError:
+            count = None
+        if type(count) is int:
+            expected = max(expected, count * (1 if meta.get("single_sided") else 2))
+    if key := meta.get("load_id"):
+        try:
+            received = read_object(intent_path(library, key)).get("received")
+        except CaptureError:
+            received = None
+        if isinstance(received, dict):
+            if type(count := received.get("page_count")) is int:
+                expected = max(expected, count)
+            if isinstance(pages := received.get("pages"), list):
+                expected = max(expected, len(pages))
+    return _inventory(folder, expected=expected, stopped=True)
+
+
+def saved_revision(library: Path, folder: Path, meta: dict) -> str:
+    """Bind a saved-load decision to the listed files and the original capture settings.
+
+    The count alone cannot detect a second page_01, an ordinal zero, a missing
+    JPEG or the replacement of a complete pair by another pair of the same size.
+    Hashes are cached only for unchanged regular files. Import still verifies
+    the bytes that made it into the archive and checks them again on retirement.
+    """
+    tifs, jpgs = _pages(folder)
+    names = set(tifs + jpgs + _receipts(folder))
+    _check_contents(folder, names | {".scanning"})
+    hashes = {}
+    for name in sorted(names):
+        path = folder / name
+        stamp = file_stamp(path)
+        if not stamp or not (value := _digest_at(path, stamp)) or stamp != file_stamp(path):
+            raise CaptureError("The saved pages changed. Check the load again.")
+        hashes[name] = value
+    if ACQUISITION in names:
+        receipt = acquisition_settings(library, folder, manifest={"files": hashes, "pages": tifs})
+        if not same_settings(meta, receipt):
+            raise CaptureError("The saved settings changed. Check the original receipt.")
+    _check_contents(folder, names | {".scanning"})
+    return saved_selection(folder.name, meta, hashes)
+
+
+def saved_selection(name: str, meta: dict, hashes: dict) -> str:
+    return _settings_digest({"folder": name, "settings": meta, "files": hashes})
 
 
 def page_count(folder: Path) -> int:
@@ -461,7 +539,12 @@ class Load:
         if any(r.get("source_digest") and r["source_digest"] != self.record["source_digest"] for r in existing):
             raise CaptureError("An earlier load has this ID but different pages. Keep both transfers for review.")
         if not existing and self.replay:
+            hashes = {self.record["files"][name] for name in self.record["pages"]}
+            if not self.external:
+                _check_unmarked_spool(self.library, self.source, hashes, rows)
             existing = _replayed_rows(rows, self.record["source_digest"])
+            if not existing and self.external and not self.source_manifest:
+                check_saved_pages(self.library, hashes)
         return existing
 
     def already_added(self, library: Path, rows: list[dict]) -> bool:
@@ -472,6 +555,55 @@ class Load:
             raise CaptureError("Part of this transfer is in the library. Reconcile the saved load first.")
         _check_published_media(library, self.record, existing, decode=True)
         return True
+
+
+def _check_unmarked_spool(library: Path, folder: Path, hashes: set[str], rows: list[dict]) -> None:
+    """A missing marker cannot convert an unfinished acquisition into an unrelated legacy retry."""
+    receipts = library / ".scan_requests/loads"
+    if receipts.resolve() != library.resolve() / ".scan_requests/loads":
+        raise CaptureError("Check the original acquisition receipts in this library.")
+    published = {row.get("load_id") for row in rows}
+    for path in receipts.glob("*.json"):
+        if len(path.stem) != 32 or path.stem in published:
+            continue
+        try:
+            meta = read_object(path)
+        except CaptureError:
+            continue
+        if meta.get("load_id") != path.stem or not isinstance(meta.get("spool"), str):
+            continue
+        received = meta.get("received")
+        files = received.get("files") if isinstance(received, dict) else None
+        if (meta["spool"] == folder.name or isinstance(files, dict)
+                and any(isinstance(sha, str) and sha in hashes for sha in files.values())):
+            raise CaptureError("The saved feeder pass lost its acquisition receipt. Keep the original files together.")
+
+
+def check_saved_pages(library: Path, checksums: set[str]) -> None:
+    """Separate pages cannot replace the acquisition settings or bypass an interrupted transfer."""
+    base = library / "failed_scans"
+    if base.is_symlink():
+        raise CaptureError("Check the saved scan folder before importing separate pages.")
+    if not base.is_dir():
+        return
+    for spool in base.iterdir():
+        if spool.name.startswith(".") or spool.is_symlink() or not spool.is_dir():
+            continue
+        try:
+            key = read_object(spool / ACQUISITION).get("load_id")
+            received = read_object(intent_path(library, key)).get("received")
+        except CaptureError:
+            received = None
+        files = received.get("files") if isinstance(received, dict) else None
+        if isinstance(files, dict) and files and all(isinstance(sha, str) for sha in files.values()):
+            shared = not checksums.isdisjoint(files.values())
+        else:
+            # The inventory can be missing after a crash or damage to the acquisition marker.
+            shared = any(PAGE.fullmatch(path.name) and (stamp := file_stamp(path))
+                         and _digest_at(path, stamp) in checksums for path in spool.iterdir())
+        if shared:
+            raise CaptureError("These pages match a saved feeder pass. Keep its receipt and retry the "
+                               "original saved scan before importing separate pages.")
 
 
 def _replayed_rows(rows: list[dict], fingerprint: str) -> list[dict]:
@@ -580,6 +712,7 @@ def verify_before_removal(folder: Path, library: Path, key: str) -> dict:
         if journal.exists() or journal.is_symlink() or any(row.get("load_id") == key for row in rows):
             confirm_publication(library, record, rows)
         else:
+            _check_unmarked_spool(library, folder, {record["files"][name] for name in record["pages"]}, rows)
             _check_published_media(library, record, _replayed_rows(rows, record["source_digest"]))
     return record
 
@@ -657,7 +790,8 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
     """Epson may supply extra trailing rows beyond paper end. Match the actual retained prefix."""
     try:
         with jpeg.open("rb") as stream:
-            card_driver.check_jpeg_stream(stream.read(card_driver.MAX_BYTES + 1))
+            data = stream.read(card_driver.MAX_BYTES + 1)
+        card_driver.check_jpeg_stream(data)
         with Image.open(page) as saved, Image.open(jpeg) as raw:
             paper_end = info.get("expected_lines")
             if (raw.format != "JPEG" or saved.format != "TIFF" or saved.n_frames != 1
@@ -675,6 +809,8 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                     or ((detail or pilot) and (info.get("jpeg_table_match") != 100
                                                 or raw.quantization != card_driver._jpeg_tables(100)))):
                 raise CaptureError(f"{page.name} disagrees with the Epson image, DPI or transfer receipt.")
+            if pilot or (window and detail):
+                strict_jpeg.verify(data, raw.size, required=pilot)
             if ImageChops.difference(raw.crop((0, 0, *saved.size)), saved).getbbox() is not None:
                 raise CaptureError(f"{page.name} is not the original JPEG's decoded first rows. Check the pairing.")
             if (paper_end and paper_end < saved.height
@@ -682,8 +818,10 @@ def _check_pair(page: Path, jpeg: Path, info: dict, dpi: int | None, *, pilot: b
                          or not _checked_tail(raw, paper_end, info, trial=trial))):
                 raise CaptureError(f"{page.name} includes rows beyond paper end without confirmed backing. "
                                    "Keep both originals for inspection.")
+    except strict_jpeg.Unavailable as error:
+        raise CaptureError(f"Cannot verify {page.name}. {error} Keep both originals for review.") from error
     except RuntimeError as error:
-        raise CaptureError(f"Invalid Epson JPEG for {page.name}. {error}. Keep both originals for review.") from error
+        raise CaptureError(f"Invalid Epson JPEG for {page.name}. {error}") from error
     except (OSError, ValueError, Image.DecompressionBombError) as error:
         raise CaptureError(f"Unreadable scanner data for {page.name}. Keep both originals for review.") from error
 
@@ -700,6 +838,8 @@ def _private_readback(driver: dict, request: dict, report: dict, dpi: int, count
     for name, expected in area.items():
         if name in settings and (type(settings[name]) not in (int, float) or settings[name] != expected):
             raise CaptureError("Scanner crop, deskew or scan area disagrees with the original card window.")
+    if pilot and driver.get("verified_window_px") != list(card_driver.PILOT_WINDOW):
+        raise CaptureError("The FF-680W pilot requires the exact centered 600 dpi window. Keep both originals.")
     if ((mode is not None and mode not in card_driver.MODES) or speed not in ("default", *card_driver.SPEEDS)
             or ("verified_window_px" in driver and not card_driver._valid_window(driver["verified_window_px"], dpi))
             or ("verified_color_bits" in driver and driver["verified_color_bits"] != 24)):
@@ -847,7 +987,9 @@ def _validate(folder: Path, tifs: list[str], jpgs: list[str], hashes: dict,
 
 
 def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bool = False,
-            catalogue_rows: Callable[[], list[dict]] | None = None) -> Load:
+            catalogue_rows: Callable[[], list[dict]] | None = None,
+            selection: str = "",
+            on_snapshot: Callable[[Load], None] | None = None) -> Load:
     """Freeze originals before cropping or preview. A retry reuses only a byte-identical snapshot."""
     tifs, jpgs = _pages(folder)
     receipts = _receipts(folder)
@@ -926,6 +1068,8 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
         except (TypeError, ValueError, KeyError, OverflowError) as error:
             raise CaptureError("Unreadable scanner receipt. Check the saved transfer.") from error
         # Reimporting the same numbered transfer from another folder is a replay.
+        if selection and saved_selection(folder.name, meta, hashes) != selection:
+            raise CaptureError("The selected pages changed before import. Check the saved load.")
         # Ordinary feeder loads get their own durable key, including identical test inputs.
         fingerprint = hashlib.sha256("".join(hashes[n] for n in tifs).encode()).hexdigest()
         if manifest and (original.get("source_digest") != fingerprint or original.get("files") != hashes
@@ -948,6 +1092,8 @@ def archive(folder: Path, library: Path, meta: dict, key: str = "", *, retry: bo
             # Avoid committing a redundant archive of an ambiguous external copy. The catalogue
             # can still change during review, so publication repeats this check under the lock.
             load.matching_rows(catalogue_rows())
+            if on_snapshot:
+                on_snapshot(load)
         atomic_json(temp / "manifest.json", record)
         if target.is_symlink():
             raise CaptureError("Cannot overwrite a linked scanner archive.")

@@ -494,7 +494,7 @@ class CardOpsMixin:
     def _card_result(self, row: dict, rows: list[dict]) -> dict:
         """Keep the copy label and any protected findings when the UI replaces a single row."""
         settings = self.settings()
-        view = card_view(row, settings, load_places(rows), finest_scans(rows),
+        view = card_view(row, settings, load_places(rows, self.library), finest_scans(rows),
                          has_photo=row["card_id"] in photo_groups(rows),
                          hold=evidence_checks.problem(self.library, rows, row["card_id"], grading=True))
         specimens.enrich(self.library, rows, [view], settings)

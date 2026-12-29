@@ -169,7 +169,7 @@ function reviewHome(inbox, resume, recent) {
   const title = current ? "Rescan in progress" : !inbox.items.length ? "You’re caught up" :
     available.length ? cardsOf(inbox.items.length) + " to review" : cardsOf(inbox.items.length) + " saved for later";
   const text = current ? current.message : next ? reviewName(next.kind) + " · " + (card?.location?.title || first.card_id)
-    : "Your scans and copy decisions are up to date.";
+    : "No open inbox checks. Import summaries show corner coverage and backing separately.";
   const primary = current ? () => openCenter("session") : first ?
     () => openInbox("review", resume?.id, group, inbox.resume_card || "") : () => showTab("scan");
   const stack = [];

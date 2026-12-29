@@ -61,8 +61,8 @@ def _frames(raw, pairs, quality=90):
 def _simulate(listener, commands, model=b"FF-680W", overscan=True, raw=False, reject=False, speed=b"",
               maintenance=True, limits=b"", current=b"", pairs=1, ack=b"#parOK  ", readback=None,
               readback_header=b"", frames=None, idle=b"", quality=90, status=b"", transfer=b"",
-              positions=None, serial=b"TESTONLY"):
-    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREAd850i0001550#ADFPREF"
+              positions=None, serial=b"TESTONLY", area_width=b"d850"):
+    info = (b"#ADFTYPEFEED#ADFDPLX1SCN#ADFALGNCNTR#ADFAREA" + area_width + b"i0001550#ADFPREF"
             b"#ADFOVSNd010d020#S/Nh008" + serial + b"#PRDh007" + model + b"#---")
     capa = (b"#ADFDPLX#ADFCRP #ADFSKEW" + speed + (b"#ADFOVSN" if overscan else b"")
             + b"#COLLISTC024#FMTLIST" + (b"RAW " if raw else b"JPG ") + b"#RSMLISTd300d600#---")
@@ -932,7 +932,8 @@ def test_pilot_uses_one_fixed_transfer_and_never_requests_an_extra_page(loopback
     assert b"#RSMd600" in parameters and b"#RSSd600" in parameters
     assert not any(token in parameters for token in (b"FAST", b"SLOW", b"DFL", b"SKEW", b"CRP "))
     report = json.loads((tmp_path / "sane.json").read_text())
-    assert report["verified_window_px"][1:] == [0, 2592, 2362]
+    assert report["verified_window_px"] == [1251, 0, 2592, 2362]
+    assert b"#ACQi0001251i0000000i0002592i0002362" in parameters
     assert len(pages) == 2 * count and scanner_evidence.page_count(tmp_path) == 2 * count
     for i, (page, receipt) in enumerate(zip(pages, report["pages"], strict=True)):
         assert receipt["page"] == i + 1
@@ -943,6 +944,22 @@ def test_pilot_uses_one_fixed_transfer_and_never_requests_an_extra_page(loopback
     # cannot certify that these files contain the requested frame.
     with pytest.raises(capture.CaptureError, match="disagrees"):
         scanner_evidence.archive(tmp_path, tmp_path / "library", {"dpi": 600, "pilot_cards": count})
+
+
+@pytest.mark.parametrize("where", ["request", "readback"])
+def test_pilot_rejects_an_off_center_origin_before_transfer(loopback, tmp_path, where):
+    run, commands = loopback
+    if where == "request":
+        # A different bed width can move left even with the same 110 mm request.
+        options = {"area_width": b"d840"}
+    else:
+        options = {"readback": (b"#ADFDPLXOVSNPEDT#ACQi0001250d000i0002592i0002362"
+                                b"#COLC024#RSMd600#RSSd600#FMTJPG #JPGd100")}
+    with pytest.raises(capture.CaptureError, match="No feed started"):
+        run(tmp_path, pilot_cards=1, speed=CAPTURE_FLAGS, quality=100, idle=IDLE, **options)
+    assert commands.count(RESULT) == (1 if where == "request" else 2)
+    assert not any(c.startswith((b"TRDT", b"IMG ")) for c in commands)
+    assert not list(tmp_path.iterdir())
 
 
 def test_pilot_full_resolution_prefix_and_archive(loopback, tmp_path):

@@ -1403,7 +1403,11 @@ struct LanesTests {
                 #"{"name":"empty","pages":0}"#, #"{"name":"empty","pages":0,"unassigned":0}"#,
                 #"{"name":"missing","unassigned":1}"#, #"{"name":"extra","pages":1,"incomplete":2}"#,
                 #"{"name":"negative","pages":-1,"unassigned":1}"#, #"{"name":"bad","pages":2,"unassigned":-1}"#,
-                #"{"name":"bad","pages":0,"unassigned":true}"#, #"{"name":"bad","pages":2,"incomplete":1.5}"#
+                #"{"name":"bad","pages":0,"unassigned":true}"#, #"{"name":"bad","pages":2,"incomplete":1.5}"#,
+                #"{"name":"bad","pages":2,"missing":0}"#, #"{"name":"bad","pages":2,"missing":-1}"#,
+                #"{"name":"bad","pages":2,"missing":true}"#, #"{"name":"bad","pages":2,"missing":0.5}"#,
+                #"{"name":"bad","pages":2,"review_required":"false"}"#, #"{"name":"bad","pages":2,"review_required":1}"#,
+                #"{"name":"bad","pages":2,"revision":"short"}"#, #"{"name":"bad","pages":2,"revision":false}"#
             ] {
                 serve("[\(invalid)]")
                 await store.checkFeederStatus()
@@ -1414,33 +1418,159 @@ struct LanesTests {
             [{"name":"only-fragments","pages":0,"unassigned":2,"incomplete":0},
              {"name":"mixed","pages":3,"incomplete":1,"unassigned":1,"batch":"Box","dpi":600},
              {"name":"partial","pages":1,"incomplete":1},
+             {"name":"gap","pages":2,"missing":1},
+             {"name":"short","pages":0,"missing":2},
+             {"name":"truncated","pages":3,"incomplete":1},
+             {"name":"extra","pages":2,"unassigned":1},
              {"name":"old-server","pages":"2"}]
             """
             serve(saved)
             await store.checkFeederStatus()
             #expect(store.needsFeederCheck && store.feederCheckComplete)
             let scans = store.state.failedScans
-            try #require(scans.count == 4)
+            try #require(scans.count == 8)
             #expect(scans[0].pageSummary == "0 pages · 2 unassigned fragments")
             #expect(scans[1].pageSummary == "3 pages (1 incomplete) · 1 unassigned fragment")
             #expect(scans[2].pageSummary == "1 page (1 incomplete)")
-            #expect(scans[3].pageSummary == "2 pages" && scans[3].transferWarning == nil)
-            #expect(scans[3].incomplete == nil && scans[3].unassigned == nil)
-            #expect(scans.map(\.canProcessFiles) == [false, true, false, true])
-            for item in scans.prefix(3) {
+            #expect(scans[3].pageSummary == "2 pages · 1 missing page")
+            #expect(scans[4].pageSummary == "0 pages · 2 missing pages")
+            #expect(scans[7].pageSummary == "2 pages" && scans[7].transferWarning == nil)
+            #expect(scans[7].incomplete == nil && scans[7].unassigned == nil && scans[7].missing == nil)
+            #expect(scans[7].reviewRequired == nil && scans[7].revision == nil)
+            #expect(scans[7].canProcessFiles)
+            #expect(FailedScan.pageSummary(for: scans) == "13 pages (3 incomplete) · 3 missing pages · 4 unassigned fragments")
+            let huge = FailedScan(name: "overflow", pages: Int.max)
+            #expect(FailedScan.pageSummary(for: [huge, scans[7]]) == "Page counts unavailable")
+            for item in scans.dropLast() {
+                #expect(!item.canProcessFiles && !store.canUseSavedScan(item))
+                #expect(item.duplexHint == nil)
                 #expect(item.transferWarning?.contains("Transfer interrupted") == true)
+                #expect(item.transferWarning?.contains("Keep the original files") == true)
                 #expect(item.transferWarning?.contains("feeder") == false)
+                await store.retryFailedScan(item)
+                await store.retryFailedScan(item, protectedCards: true)
+                await store.deleteFailedScan(item)
             }
             let snapshot = try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(store.state))
             #expect(snapshot.failedScans == scans)
-            await store.retryFailedScan(scans[0])
-            await store.retryFailedScan(scans[2])
+            #expect(LaneServer.requests(to: "/api/ping").isEmpty)
+            #expect(LaneServer.requests(to: "/api/failed_scans/delete").isEmpty)
             #expect(LaneServer.requests(to: "/api/failed_scans/retry").isEmpty)
             #expect(LaneServer.requests(to: "/api/scanners").isEmpty && LaneServer.requests(to: "/api/scan").isEmpty)
             #expect(LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
-            store.state.failedScans[0].unassigned = 3
+            store.state.failedScans[3].missing = 2
             store.acknowledgeFeederCheck()
             #expect(!store.feederCheckComplete && store.needsFeederCheck)
+        }
+    }
+
+    @Test("A receipt that needs review blocks both actions while an intact single page remains usable")
+    @MainActor func savedScanReceiptReview() async throws {
+        try await withStore { store in
+            store.connectionStatus = .online
+            let payload = """
+            {"library":"/cards","failed_scans":[{"name":"one","pages":1,"review_required":false},
+              {"name":"receipt","pages":2,"review_required":true},
+              {"name":"mixed","pages":3,"incomplete":1,"unassigned":2,"missing":1,"review_required":true}]}
+            """
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(payload.utf8))
+            let scans = store.state.failedScans
+            try #require(scans.count == 3)
+            #expect(store.canUseSavedScan(scans[0]) && scans[0].pageSummary == "1 page")
+            #expect(scans[1].pageSummary == "2 pages · Review needed")
+            #expect(scans[2].pageSummary == "3 pages (1 incomplete) · 1 missing page · 2 unassigned fragments · Review needed")
+            #expect(FailedScan.pageSummary(for: scans).contains("2 loads need receipt review"))
+            for item in scans.dropFirst() {
+                #expect(!item.canProcessFiles && !store.canUseSavedScan(item))
+                #expect(item.transferWarning?.contains("Check the saved pages and receipt") == true)
+                await store.retryFailedScan(item)
+                await store.retryFailedScan(item, protectedCards: true)
+                await store.deleteFailedScan(item)
+            }
+            let encoded = try JSONEncoder().encode(store.state)
+            #expect(try JSONDecoder().decode(AppState.self, from: encoded).failedScans == scans)
+            #expect(LaneServer.tokensSeen.isEmpty)
+        }
+    }
+
+    @Test("A new gap expires a feeder confirmation and stale file actions without sacrificing a complete odd load")
+    @MainActor func savedScanGaps() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            let complete = FailedScan(name: "saved", pages: 3, batch: "box03", revision: String(repeating: "a", count: 64))
+            store.state.failedScans = [complete]
+            let review = try #require(store.reviewFeeder())
+            #expect(complete.pageSummary == "3 pages" && complete.transferWarning == nil)
+            #expect(complete.duplexHint?.contains("1 pair and 1 front without a back") == true)
+            #expect(store.canUseSavedScan(complete))
+            store.state.failedScans[0].missing = 1
+            #expect(!store.canUseSavedScan(complete))
+            await store.startScan(confirmed: review)
+            await store.retryFailedScan(complete)
+            await store.retryFailedScan(complete, protectedCards: true)
+            await store.deleteFailedScan(complete)
+            #expect(LaneServer.requests(to: "/api/failed_scans/retry").isEmpty)
+            #expect(LaneServer.requests(to: "/api/failed_scans/delete").isEmpty)
+            store.state.failedScans = [complete]
+            await store.startScan(confirmed: review)
+            #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
+            await store.retryFailedScan(complete)
+            let requests = LaneServer.requests(to: "/api/failed_scans/retry")
+            let request = try #require(requests.first)
+            #expect(requests.count == 1 && request["name"] as? String == "saved")
+            #expect(request["batch"] as? String == "box03" && request["check_before_add"] as? Bool == true)
+            #expect(request["revision"] as? String == complete.revision)
+            #expect(request["protected"] == nil && request["loose_confirmed"] == nil && request["request_id"] == nil)
+        }
+    }
+
+    @Test("File actions require the same saved pages and distinguish retained originals from legacy deletion")
+    @MainActor func savedScanRevisions() async throws {
+        try await withStore { store in
+            let revision = String(repeating: "ab12", count: 16)
+            let payload = #"{"library":"/cards","failed_scans":[{"name":"saved","pages":1,"revision":"\#(revision)"}]}"#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(payload.utf8))
+            store.connectionStatus = .online
+            let selected = try #require(store.state.failedScans.first)
+            #expect(selected.revision == revision && store.canUseSavedScan(selected))
+            let encoded = try JSONEncoder().encode(selected)
+            #expect(try JSONDecoder().decode(FailedScan.self, from: encoded) == selected)
+            store.state.failedScans[0].revision = String(repeating: "d", count: 64)
+            await store.retryFailedScan(selected)
+            await store.retryFailedScan(selected, protectedCards: true)
+            await store.deleteFailedScan(selected)
+            for blocked in [
+                FailedScan(name: "saved", pages: 1, revision: String(repeating: "g", count: 64)),
+                FailedScan(name: "saved", pages: 1, missing: 1, revision: revision),
+                FailedScan(name: "saved", pages: 1, reviewRequired: true, revision: revision),
+                FailedScan(name: "saved", pages: 1, unassigned: 1, revision: revision),
+                FailedScan(name: "saved", pages: 2, incomplete: 1, revision: revision)
+            ] {
+                store.state.failedScans = [blocked]
+                #expect(!store.canUseSavedScan(blocked))
+                await store.retryFailedScan(blocked)
+                await store.deleteFailedScan(blocked)
+            }
+            #expect(LaneServer.tokensSeen.isEmpty)
+            let path = "/api/failed_scans/delete"
+            LaneServer.handler = { method, route, _ in
+                switch (method, route) {
+                case ("POST", path): return (200, #"{"deleted":"saved"}"#)
+                case ("GET", "/api/state"): return (200, #"{"library":"/cards","failed_scans":[]}"#)
+                default: return (404, "{}")
+                }
+            }
+            store.state.failedScans = [selected]
+            await store.deleteFailedScan(selected)
+            #expect(store.toastMessage == "Saved pages moved to originals")
+            let legacy = FailedScan(name: "saved", pages: 1)
+            store.state.failedScans = [legacy]
+            await store.deleteFailedScan(legacy)
+            #expect(store.toastMessage == "Saved scan discarded")
+            let requests = LaneServer.requests(to: path)
+            try #require(requests.count == 2)
+            #expect(requests[0]["revision"] as? String == revision && requests[1]["revision"] == nil)
+            #expect(requests.allSatisfy { $0["name"] as? String == "saved" })
         }
     }
 
@@ -1910,7 +2040,7 @@ struct LanesTests {
     @MainActor func protectedSavedScan() async throws {
         try await withStore { store in
             try await prepareFeeder(store)
-            let saved = FailedScan(name: "saved", pages: 2, batch: "box03")
+            let saved = FailedScan(name: "saved", pages: 2, batch: "box03", revision: String(repeating: "a", count: 64))
             let path = "/api/failed_scans/retry"
             store.state.failedScans = [saved]
             for value in ["false", "1", "null", #""true""#, "[]", "{}"] {
@@ -1922,13 +2052,20 @@ struct LanesTests {
             await store.retryFailedScan(saved, protectedCards: true)
             #expect(LaneServer.requests(to: path).isEmpty)
             let ready = guardedPing.replacingOccurrences(of: "{", with: #"{"protected_retries":true,"library_key":"A","#)
-            var ping = LaneServer.delayNext("/api/ping").makeAsyncIterator()
-            let pending = Task { await store.retryFailedScan(saved, protectedCards: true) }
-            let answer = try #require(await ping.next())
-            store.state.failedScans = []
-            answer(200, ready)
-            await pending.value
-            #expect(LaneServer.requests(to: path).isEmpty)
+            var gap = saved, held = saved, replaced = saved
+            gap.missing = 1
+            held.reviewRequired = true
+            replaced.revision = String(repeating: "b", count: 64)
+            for changed in [[], [gap], [held], [replaced]] {
+                store.state.failedScans = [saved]
+                var ping = LaneServer.delayNext("/api/ping").makeAsyncIterator()
+                let pending = Task { await store.retryFailedScan(saved, protectedCards: true) }
+                let answer = try #require(await ping.next())
+                store.state.failedScans = changed
+                answer(200, ready)
+                await pending.value
+                #expect(LaneServer.requests(to: path).isEmpty)
+            }
             store.state.failedScans = [saved]
             LaneServer.handler = { _, route, _ in
                 route == "/api/ping" ? (200, ready) : (200, job(6, "Retry", lane: "scan", kind: "import", state: "done"))
@@ -1936,6 +2073,7 @@ struct LanesTests {
             await store.retryFailedScan(saved, protectedCards: true)
             let request = try #require(LaneServer.requests(to: path).first)
             #expect(LaneServer.requests(to: path).count == 1 && request["protected"] as? Bool == true)
+            #expect(request["revision"] as? String == saved.revision)
             #expect(LaneServer.destinations(for: path) == ["A"] && request["check_before_add"] as? Bool == true)
             #expect(request["loose_confirmed"] == nil && request["request_id"] == nil)
             #expect(LaneServer.requests(to: "/api/scan").isEmpty && LaneServer.requests(to: "/api/scan/ff680w").isEmpty)
@@ -1974,7 +2112,10 @@ struct LanesTests {
             #expect(imports.allSatisfy { $0["protected"] as? Bool == true && $0["second_look"] as? Bool == false })
             let api = try #require(store.client)
             _ = try await api.uploadCards(batch: "box03", cards: [CardUploadItem(frontJPEG: Data([1]))], uploadId: "photo")
-            await store.retryFailedScan(FailedScan(name: "saved", pages: 2, batch: "box03"))
+            let saved = FailedScan(name: "saved", pages: 2, batch: "box03")
+            store.state.failedScans = [saved]
+            await store.retryFailedScan(saved)
+            #expect(LaneServer.requests(to: "/api/failed_scans/retry").last?["revision"] == nil)
             _ = try await api.changeSession(.retry, version: "v1")
             for path in ["/api/import", "/api/upload", "/api/failed_scans/retry", "/api/rescans/session"] {
                 let request = try #require(LaneServer.requests(to: path).last)

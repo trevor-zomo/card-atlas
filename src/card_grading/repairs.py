@@ -149,7 +149,7 @@ def detail(app, card_id, around="") -> dict:
     with app.lock:
         _, rows = read_catalogue(app.library)
         row = _original(rows, _safe_card_id(card_id))
-        places = load_places(rows)
+        places = load_places(rows, app.library)
         records = identity_drafts.records(app.library)
         focus = describe(app, row, records, places)
         hold = evidence_checks.problem(app.library, rows, row["card_id"])
@@ -235,7 +235,7 @@ def _selection(app, options, rows, records):
                 or options.get("other_id") or options.get("version") != _version(app.library, selected[0], records)):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         load = [r for r in rows if duplicates.original(r) and load_key(r) == load_key(selected[0])]
-        suggestion = _suggest(app, rows, load, cid, records, load_places(rows))
+        suggestion = _suggest(app, rows, load, cid, records, load_places(rows, app.library))
         if not suggestion or not suggestion["moves"] or suggestion["key"] != options["plan"]:
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         if bool(suggestion["missing_id"]) != bool(options.get("photo")):

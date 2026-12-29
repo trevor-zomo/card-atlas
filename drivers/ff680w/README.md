@@ -33,6 +33,12 @@ Epson maps [DFL1, DFL2 and DFL3](https://github.com/mfeldheim/epsonscan2/blob/30
 
 With either option selected, even in Card native, the backend verifies the feeder, window, 24-bit color, both resolution axes, transfer format and JPEG quality in one active `RESA` before issuing `TRDT`. Missing fields, repeated flags, conflicting sensitivity settings or unexpected scanner edits stop the pass before feeding. There is no automatic fallback or retry. The capture options are stored with the pass and never written to the scanner's maintenance settings.
 
+### Pilot capture checks
+
+The supervised 600 dpi pilot requires a rebuilt normal module with `sane_epsonds_card_pilot_v1`. Its centered window must be `[1251, 0, 2592, 2362]` in left, top, width, height order. The backend checks the calculated area before sending scan parameters and verifies the active area before starting a transfer. Older pilot receipts with this same window remain readable.
+
+Install Homebrew `jpeg-turbo` on macOS or `libjpeg-turbo-progs` on Debian or Ubuntu for pilot capture and offline validation. CardAtlas tests TurboJPEG 3 with warnings treated as errors, then tries `djpeg -strict` if the library is unavailable. A missing strict decoder stops the pilot before feeding. A damaged transfer stays in its `.part` file. Archive validation repeats the check against the complete JPEG, including rows beyond paper end. A valid stream and matching hashes cannot detect every transmission error that occurred before the first checksum.
+
 ### Duplex image evidence
 
 New verified passes, including the 600 dpi pilot, require `sane_epsonds_card_read_v2` before the feed can start. Rebuild the normal module even if the existing `_epsonds_card_v1.so` already supports JPEG 100. The file name and chunk layout stay the same. New receipts identify the reader in `img_reader`. The legacy reader is available only for a Card native control without capture options. Existing receipts without this field remain readable and cannot establish which IMG headers arrived.

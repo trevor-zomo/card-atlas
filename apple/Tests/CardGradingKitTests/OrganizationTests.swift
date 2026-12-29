@@ -52,6 +52,30 @@ struct OrganizationTests {
         #expect(home.reviewItems(loadID: "removed").isEmpty)
     }
 
+    @Test("A receipt keeps backing and corner checks independent of inbox decisions and copy labels")
+    func receiptEvidence() throws {
+        let snapshot = """
+        {"id":"load","batch":"Box","scanned_at":"today","card_ids":["b","a","c","d"],
+         "first_card_id":"removed","captured":5,"added":4,"linked":0,"matches":0,"removed":1,"priced":4,
+         "value":"5.75","measured":4,"graded":0,"identified":4,"aside":0,"waiting":{},
+         "coverage":{"incomplete":["a","b","a","outside"],"unknown":[],"unverified":["d"],
+         "inspect":["c"],"rescan":["b"],"copies":[],"protected":[],"artifacts":["a"],"reviewed":2,
+         "backing":{"a":8,"b":0,"c":6,"outside":3}}}
+        """
+        let receipt = try JSONDecoder().decode(ImportReceipt.self, from: Data(snapshot.utf8))
+        let load = try JSONDecoder().decode(ImportReceipt.self, from: JSONEncoder().encode(receipt))
+        #expect(load.firstCardID == "removed")
+        #expect(load.evidenceIDs(.incomplete) == ["b", "a"])
+        #expect(load.evidenceIDs(.backing) == ["b", "c"])
+        #expect(load.evidenceIDs(.unverified) == ["d"])
+        #expect(load.evidenceIDs(.inspect) == ["c"])
+        #expect(load.evidenceIDs(.rescan) == ["b"])
+        #expect(load.evidenceIDs(.artifacts) == ["a"])
+        #expect(load.summary(remaining: 0).contains("2 with incomplete coverage"))
+        #expect(load.summary(remaining: 0).contains("1 to inspect"))
+        #expect(!load.summary(remaining: 0).contains("Reviewed"))
+    }
+
     @Test("A saved snapshot preserves physical neighbors and pulls independently of scan order")
     func storage() throws {
         let state = try library()
