@@ -548,6 +548,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "app": "card-grading",
             "version": 1,
             "protected_cards": True,
+            "protected_retries": True,
             "feeder_confirmation": True,
             "ff680w_pilot": card_driver.pilot_available(),
             "targeted_rescans": True,

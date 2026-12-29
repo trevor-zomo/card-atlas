@@ -676,6 +676,7 @@ def scan_pass(library: Path, session: str, profile: str, edge: str, device: str,
         raise ValueError("This calibration setting is unavailable on this computer")
     if not valid_setup(card_count, feed, flipped):
         raise ValueError("Choose one or ten cards and a long or short edge first")
+    capture.check_recovery(library)
     dpi, area = PROFILES[profile]
     mode = CARD_MODES.get(profile)
     if card_options and not mode:

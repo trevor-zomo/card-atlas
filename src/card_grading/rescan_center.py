@@ -58,7 +58,7 @@ def alignment(app, card_id: str, target_id: str) -> dict:
     return {"half_turn": turned}
 
 
-def prepare(library: Path, options: dict) -> dict | None:
+def prepare(library: Path, options: dict, *, feeder_settings: dict | None = None) -> dict | None:
     target = options.get("rescan_target")
     if options.get("rescan_step") and not target:
         raise ApiError("Select the current card in the session before scanning.")
@@ -81,6 +81,15 @@ def prepare(library: Path, options: dict) -> dict | None:
     if protection.held(row):
         raise ApiError("This card has protected images. Use loose-card images for a grading rescan.",
                        HTTPStatus.PRECONDITION_FAILED)
+    if feeder_settings is not None:
+        from card_grading import app_cards
+
+        if options.get("single_sided"):
+            raise ApiError("A targeted feeder rescan needs both sides of one loose card.")
+        if (row.get("triage") == "submit" or row.get("kept_apart") == "yes" or miscut.held(row)
+                or app_cards.set_aside(row, feeder_settings)):
+            raise ApiError("Keep this selected card out of the rollers. Review its value, condition or submission "
+                           "status and use Photos or Import instead.", HTTPStatus.PRECONDITION_FAILED)
     if capture.pair_flagged(row):
         raise ApiError(capture_quality.PAIR, HTTPStatus.PRECONDITION_FAILED)
     if evidence_checks.problem(library, rows, cid):

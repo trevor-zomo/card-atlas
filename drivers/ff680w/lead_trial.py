@@ -176,7 +176,7 @@ def _journal(path: Path, data: dict):
         os.close(directory)
 
 
-def restore(pending: Path):
+def restore(pending: Path, *, confirmed: bool = False):
     """Read again before restoring. A lost reply is not evidence that a change failed."""
     data = json.loads(pending.read_text())
     if (data.get("original") != list(ZERO) or data.get("trial") not in (list(SHIFT), list(LEGACY_SHIFT))
@@ -186,6 +186,8 @@ def restore(pending: Path):
     folder = pending.parent / data["id"]
     if folder.is_symlink() or not folder.is_dir():
         raise RuntimeError("Unexpected recovery folder")
+    if confirmed is not True:
+        raise RuntimeError("Confirm this restoration separately before contacting the scanner.")
     # A second Ctrl+C must not interrupt a restore already in progress. Recovery
     # uses only fresh readings and never replays a failed write to a channel.
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, INTERRUPTS)
@@ -249,7 +251,7 @@ def _run(root: Path, pending: Path, baseline: dict, scanner_id: str) -> dict:
             report["scan_seconds"] = _capture(lib, handle, folder)
     finally:
         if armed:
-            restore(pending)
+            restore(pending, confirmed=True)
     return report
 
 
@@ -360,7 +362,9 @@ def _saved_trial(library: Path, folder: Path, *, review: bool = False) -> dict:
     return _analyse(folder, report, baseline, scanner_id, review=review)
 
 
-def execute(library: Path, action: str, session: str = "", *, run: str = "") -> dict:
+def execute(library: Path, action: str, session: str = "", *, run: str = "",
+            confirm_device_adjustment: int | None = None, confirm_loose: bool = False,
+            confirm_restore: bool = False) -> dict:
     root = calibration._root(library) / "lead-trials"
     pending = root / "pending.json"
     if root.is_symlink() or pending.is_symlink() or (root / "trial.lock").is_symlink():
@@ -378,7 +382,7 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "") -> 
         if action == "restore":
             if not pending.is_file():
                 raise RuntimeError("No pending recovery. Scanner left untouched.")
-            restore(pending)
+            restore(pending, confirmed=confirm_restore)
             return {"verified_top_codes": list(ZERO)}
         if pending.exists():
             raise RuntimeError("Restore the pending trial before another feed or analysis")
@@ -386,13 +390,16 @@ def execute(library: Path, action: str, session: str = "", *, run: str = "") -> 
             if not calibration.ID.fullmatch(run):
                 raise ValueError("Choose a restored trial by its run ID")
             return _saved_trial(library, root / run, review=action == "review")
+        if (type(confirm_device_adjustment) is not int or confirm_device_adjustment != SHIFT[0]
+                or confirm_loose is not True):
+            raise RuntimeError("Confirm this adjustment and the new loose-card load separately. No feed started.")
         baseline, scanner_id = reference(library, session)
         report = _run(root, pending, baseline, scanner_id)
         return _analyse(root / report["id"], report, baseline, scanner_id)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--library", type=Path, required=True, help="Folder containing the calibration directory")
     parser.add_argument("--session", default="", help="Saved calibration session, defaults to the most recent")
     parser.add_argument("action", nargs="?", default="plan",
@@ -400,11 +407,18 @@ def main(argv=None):
     parser.add_argument("--run", default="", help="ID of a restored trial to analyse or review offline")
     parser.add_argument("--confirm-device-adjustment", type=int, choices=[SHIFT[0]],
                         help="Confirm the temporary top code for both channels and restore after one card")
+    parser.add_argument("--confirm-loose", action="store_true",
+                        help="Confirm one inexpensive, undamaged, flat, loose uncoated paper card is ready")
+    parser.add_argument("--confirm-restore", action="store_true", help="Approve only the pending restoration")
     args = parser.parse_args(argv)
     if bool(args.run) != (args.action in ("analyse", "review")):
         parser.error("Only analyse and review require --run")
     if (args.confirm_device_adjustment is not None) != (args.action == "one-card-trial"):
         parser.error("Only one-card-trial requires --confirm-device-adjustment")
+    if args.confirm_loose != (args.action == "one-card-trial"):
+        parser.error("Only one-card-trial requires fresh --confirm-loose confirmation")
+    if args.confirm_restore != (args.action == "restore"):
+        parser.error("Only restore requires separate --confirm-restore approval")
 
     def interrupt(*_):
         raise KeyboardInterrupt
@@ -413,7 +427,9 @@ def main(argv=None):
         signal.signal(sig, interrupt)
     os.umask(0o077)
     try:
-        print(json.dumps(execute(args.library, args.action, args.session, run=args.run), indent=2))
+        print(json.dumps(execute(args.library, args.action, args.session, run=args.run,
+                                 confirm_device_adjustment=args.confirm_device_adjustment,
+                                 confirm_loose=args.confirm_loose, confirm_restore=args.confirm_restore), indent=2))
     except (KeyboardInterrupt, OSError, ValueError, KeyError, TypeError, RuntimeError,
             AttributeError, capture.CaptureError) as error:
         message = str(error) or "Trial interrupted"

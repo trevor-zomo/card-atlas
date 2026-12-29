@@ -395,7 +395,8 @@ def test_fronts_of_fed_cards_are_turned_the_right_way_up(tmp_path, monkeypatch):
         assert tuple(tops) == expected_tops
 
 
-def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of documents", devices=(),
+def fake_scanimage(pages, stderr="scanimage: sane_start: Document feeder out of documents",
+                   devices=("epsonds:libusb:001:004",),
                    page_dpi=300):
     """Stands in for scanimage: writes the given pages to the --batch pattern and records the scan command.
 
@@ -518,11 +519,13 @@ def test_the_card_scanner_is_preferred_over_other_scanners(tmp_path, monkeypatch
     capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
     assert calls[0][:3] == ["scanimage", "--device-name", "epsonds:libusb:000:014"]
 
-    # without an Epson document scanner the choice is left to scanimage
+    # Without a card scanner the feeder must never default to an unrelated printer.
     run, calls = fake_scanimage([card, card], devices=["pixma:MF741C_192.168.4.32"])
     monkeypatch.setattr(capture.subprocess, "run", run)
-    capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
-    assert "--device-name" not in calls[0]
+    with pytest.raises(SystemExit, match="scanner was not found"):
+        capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box04"])
+    assert calls == []
+    assert len(read_catalogue(tmp_path)) == 1
 
 
 def test_pages_that_state_no_resolution_get_the_scan_resolution(tmp_path, monkeypatch):
@@ -1217,14 +1220,22 @@ def test_list_scanners_handles_spaces_and_scan_pages_detects_jams_and_cancel(tmp
         def communicate(self):
             return "", ""
 
-    monkeypatch.setattr(capture.subprocess, "Popen", lambda *a, **kw: FakeProc())
     stop = threading.Event()
-    stop.set()
     seen_procs = []
+
+    def started(*args, **kwargs):
+        stop.set()  # Cancel an active process. A previously set stop must never reach Popen.
+        return FakeProc()
+
+    monkeypatch.setattr(capture.subprocess, "Popen", started)
     with pytest.raises(capture.CaptureError, match="stopped"):
         capture.scan_pages(tmp_path, operator_confirmed=True,
                            device="epsonds:libusb:001:004", on_process=seen_procs.append, stop_event=stop)
     assert terminated == [True] and seen_procs[-1] is None
+    with pytest.raises(capture.CaptureError, match="before starting"):
+        capture.scan_pages(tmp_path, operator_confirmed=True, device="epsonds:libusb:001:004",
+                           on_process=seen_procs.append, stop_event=stop)
+    assert terminated == [True] and len(seen_procs) == 2
 
 
 def test_failed_scan_metadata_restored_on_reimport_and_blank_speck_rejected(tmp_path, monkeypatch):

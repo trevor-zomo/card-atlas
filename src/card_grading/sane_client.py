@@ -384,6 +384,13 @@ def _cmd_inspect(device: str) -> int:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     device = args.device
+    if (not getattr(args, "confirm_loose", False) or not device.strip()
+            or any(raw != "--depth=8" for raw in args.extra_option)):
+        print("Confirm the loose load and selected scanner. Only --depth=8 is accepted as an extra.", file=sys.stderr)
+        return 1
+    if args.one_card and (args.calibration or args.source != "ADF Duplex" or args.extra_option):
+        print("A targeted rescan requires one duplex card.", file=sys.stderr)
+        return 1
     if getattr(args, "pilot_cards", 0):
         if (not args.calibration or args.calibration_cards != 1 or args.card_driver != "overscan-end"
                 or not args.card_detail or args.double_feed != "default" or args.card_speed != "default"
@@ -571,6 +578,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 (output_dir / "sane.json").write_text(json.dumps(diagnostics, indent=2))
                 if page_num == 2 * args.calibration_cards:
                     return 0
+            if args.one_card and page_num == 2:
+                return 0
             if feeder_done:
                 return 0
 
@@ -589,12 +598,13 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Direct libsane helper for card_grading.")
+    parser = argparse.ArgumentParser(description="Direct libsane helper for card_grading.", allow_abbrev=False)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
     inspect_p = sub.add_parser("inspect", help="Read FF-680W capabilities without starting the feeder")
     inspect_p.add_argument("--device", required=True)
-    scan_p = sub.add_parser("scan")
+    scan_p = sub.add_parser("scan", allow_abbrev=False)
+    scan_p.add_argument("--one-card", action="store_true", help="Stop after one duplex pair.")
     scan_p.add_argument("--confirm-loose", action="store_true", required=True,
                         help="Confirm this pass contains only eligible loose paper, never plastic or valuable cards.")
     scan_p.add_argument("--device", required=True)

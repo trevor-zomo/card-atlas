@@ -6,7 +6,7 @@ This directory builds a private, local SANE `epsonds` driver module (`src/card_g
 
 **Check scanner** reads the advertised capabilities and the front, back and origin adjustments. It sends no scan parameters or feed command. Adjustment values are read-only. The scanner can decline maintenance queries while still reporting its normal capabilities, including transfer formats, JPEG quality limits and double-feed detection levels.
 
-Each calibration pass reads two or twenty page images in one duplex transfer. Load exactly one or ten cards and check the pairs for double feeds. Regular stack scanning, system drivers, firmware and NAS deployments are unaffected.
+Each calibration pass requests two or twenty pages in one duplex transfer. The supervised pilot has a separate exact count of one, three, four, five or ten cards. Confirm each load separately. Keep all sleeves, holders, protected, valuable, damaged, thick, glossy or coated cards out of the rollers. Use non-feeding photos or import for those cards. Count the cards and verify both faces after each authorized pass.
 
 ## Per-pass settings
 
@@ -72,17 +72,17 @@ library="$HOME/Pictures/Card Grading Tests"
 **The following command changes scanner settings and feeds a card.** Run only with explicit approval for this test and confirmation that exactly the original card is loaded with the same face up and short edge A first. Keep the scanner on and other scanning clients idle. Loss of power, connectivity or the process can leave a change active.
 
 ```bash
-.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" one-card-trial --confirm-device-adjustment -50
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" one-card-trial --confirm-device-adjustment -50 --confirm-loose
 ```
 
 The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. Maintenance capability lists and the five-entry error record are separate from live feeder status. The driver checks live status before making an adjustment and again before scanning. A fresh reservation must confirm both temporary values before one duplex transfer. Restoration runs even on a failed transfer or interruption. An independent read must confirm both original zeros before analysis.
 
 The first Wi-Fi connection after ejection can fail or take about a minute to close. Keep the scanner powered on until restoration finishes. During recovery, the tool can retry a failed reservation twice, after 2 and 5 seconds. This never repeats a feed or resends a settings command. Identity mismatches, unknown adjustments and rejected writes stop the operation. Inspect the recorded request, images and result before considering another run.
 
-**Recovery** works without a feed. If `calibration/lead-trials/pending.json` exists, stop other scanning, restore power and connectivity to the same scanner and run the command below. Leave the record in place until recovery succeeds. The command reads the identity and actual positions first and restores only channels still at the trial value. It refuses a different device, unknown values or unrelated adjustments.
+**Recovery** works without a feed. If `calibration/lead-trials/pending.json` exists, stop scanning. Obtain fresh approval for a manual restoration before running the command below. Leave the record in place until recovery succeeds. The command reads the identity and actual positions first and restores only channels still at the trial value. It refuses a different device, unknown values or unrelated adjustments.
 
 ```bash
-.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" restore
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" restore --confirm-restore
 ```
 
 Completed runs are under `calibration/lead-trials/<run>/`, separate from normal calibration rankings and the catalogue. Check `restored.json` and `comparison.json`. A positive result requires the same card and orientation, verified capture settings, at least 12 rows of genuine leading backing, clear margins around both incoming images and saved crops, and eight visible corners. Flat or repeated leading rows cannot establish an improvement. A single successful card does not establish a safe stack default.

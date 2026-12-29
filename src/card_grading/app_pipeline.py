@@ -479,14 +479,18 @@ class PipelineMixin:
             raise ApiError("Confirm a fresh load of suitable loose paper cards in the updated app. No feed started.")
         return key
 
-    def _reserve_feed(self, options: dict, kind: str) -> bool:
+    def _reserve_feed(self, options: dict, kind: str) -> Path:
         """Reserve before discovery. Once the result is uncertain only saved files can be retried."""
         key = self._confirmed_request(options)
         receipt = {k: options[k] for k in ("batch", "device", "resolution", "pilot_cards", "card_count",
                                            "profile", "edge", "rescan_target", "rescan_step", "single_sided",
                                            "full_area", "flip", "flipped", "feed", "loose_confirmed") if k in options}
-        scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
-        return True
+        return scanner_evidence.reserve_request(self.library, key, {"kind": kind, **receipt})
+
+    def _check_feed(self, job: Job) -> None:
+        if job.stop.is_set() or self._closed.is_set():
+            raise ApiError("Stopped before starting the feeder.")
+        capture.check_recovery(self.library)
 
     def scan(self, options: dict, *, pilot: bool = False) -> dict:
         if options.get("protected"):
@@ -509,7 +513,10 @@ class PipelineMixin:
             raise ApiError("Use the dedicated FF-680W pilot action. No feed started.")
         batch = str(options.get("batch") or "").strip()
         _check_batch(batch)
-        rescan = rescan_center.prepare(self.library, options | {"batch": batch})
+        def selection():
+            return rescan_center.prepare(self.library, options | {"batch": batch}, feeder_settings=self.settings())
+
+        rescan = selection()
         resolution = int(options.get("resolution") or capture.DEFAULT_RESOLUTION)
         if not 1 <= resolution <= capture.MAX_FEEDER_RESOLUTION:
             raise ApiError(f"resolution: from 1 to {capture.MAX_FEEDER_RESOLUTION} dpi")
@@ -520,10 +527,13 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
-            confirmed = self._reserve_feed(options, "ff680w" if pilot else "scan")
+            self._check_feed(job)
+            reservation = self._reserve_feed(options, "ff680w" if pilot else "scan")
             if pilot:
                 device = self._calibration_device(chosen_device)
             elif chosen_device:
+                if not any(s["device"] == chosen_device for s in capture.list_scanners()):
+                    raise ApiError("The selected scanner is unavailable. Check the reviewed load and refresh devices.")
                 device = chosen_device
             else:
                 # Without the card scanner, scanimage would take whatever scanner it finds first (a printer
@@ -534,9 +544,8 @@ class PipelineMixin:
                     raise ApiError("The card scanner was not found. Switch it on, check that it is connected by Wi-Fi "
                                    "or USB, and press Scan feeder again.")
             def check_selection():
-                if job.stop.is_set() or self._closed.is_set():
-                    raise ApiError("Stopped before starting the feeder.")
-                if rescan and rescan_center.prepare(self.library, options | {"batch": batch}) != rescan:
+                self._check_feed(job)
+                if rescan and selection() != rescan:
                     raise ApiError("The selected copy changed. Check it before confirming a new pass.")
 
             check_selection()
@@ -545,7 +554,7 @@ class PipelineMixin:
                     + (" (full area)" if scan_area is None else "") + " ...")
             rows = capture.scan_into_library(
                 self.library, batch, resolution, device, flip=bool(options.get("flip")),
-                operator_confirmed=confirmed, pilot_cards=count, request_id=options.get("request_id") or "",
+                operator_confirmed=True, pilot_cards=count, request_id=options["request_id"], reservation=reservation,
                 before_feed=check_selection,
                 single_sided=bool(options.get("single_sided")), scan_area_mm=scan_area,
                 on_process=lambda proc: setattr(job, "process", proc),
@@ -609,15 +618,15 @@ class PipelineMixin:
 
         def work(job: Job) -> str:
             job.stoppable = True
-            confirmed = self._reserve_feed(options, "calibration")
+            self._check_feed(job)
+            self._reserve_feed(options, "calibration")
             job.say("Looking for the scanner…")
             device = self._calibration_device(selected)
-            if job.stop.is_set():
-                raise ApiError("Calibration stopped")
+            self._check_feed(job)
             job.at("scan", 0, count)
             report = calibration.scan_pass(
                 self.library, session, profile, edge, device, card_count=count, feed=feed, flipped=flipped,
-                card_options=card_options, operator_confirmed=confirmed,
+                card_options=card_options, operator_confirmed=True,
                 on_process=lambda proc: setattr(job, "process", proc), stop_event=job.stop,
                 on_progress=job.at)
             if report["issues"]:
@@ -662,11 +671,13 @@ class PipelineMixin:
         return folder
 
     def retry_failed_scan(self, options: dict) -> dict:
+        protected = capture_quality.protected_import(options)
+
         def work(job: Job) -> str:
             job.stoppable = True
             job.say(f"Retrying saved scan {folder.name} into {batch} ...")
             rows = capture.import_folder(
-                folder, self.library, batch, bool(options.get("single_sided")),
+                folder, self.library, batch, bool(options.get("single_sided")), protected=protected,
                 stop_event=job.stop, rescan=rescan, on_check=capture_quality.load_review(self, job, options),
                 on_progress=lambda done, total, _: self._cropping(job, done, total))
             # (no rows: the app was ended after it had added these cards, and before it had removed their pages)

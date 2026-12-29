@@ -773,15 +773,14 @@ def list_scanners(timeout: float = SCANNER_LIST_TIMEOUT, wifi_ips: list[str] | N
 
 
 def find_scanner(preferred_only: bool = True) -> str | None:
-    """The SANE name of the card scanner, or None to leave the choice to ``scanimage``.
-
-    ``scanimage`` uses the first scanner it finds, which may be a network printer.
-    """
+    """Resolve one unambiguous scanner. Never let scanimage pick an unrelated device."""
     scanners = list_scanners()
-    preferred = next((item["device"] for item in scanners if item["preferred"]), None)
-    if preferred or preferred_only:
-        return preferred
-    return scanners[0]["device"] if scanners else None
+    choices = {item["device"] for item in scanners if item["preferred"]}
+    if not choices and not preferred_only:
+        choices = {item["device"] for item in scanners}
+    if len(choices) > 1:
+        raise CaptureError("Select one scanner before confirming the load. No feed started.")
+    return next(iter(choices), None)
 
 
 def inspect_scanner(device: str) -> dict:
@@ -837,6 +836,13 @@ def confirm_pass(operator_confirmed: bool | None) -> None:
         raise CaptureError("Confirm a fresh load of loose paper cards in the updated app. No feed started.")
 
 
+def check_recovery(library: Path) -> None:
+    pending = library / "calibration" / "lead-trials" / "pending.json"
+    if pending.exists() or pending.is_symlink():
+        raise CaptureError("A scanner adjustment is still marked pending. Stop feeding cards until the "
+                           "operator verifies recovery.")
+
+
 def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str | None = None,
                duplex: bool = True, driver_crop: bool = False, extra_options: tuple[str, ...] = (),
                scan_area_mm: tuple[float, float] | None = DEFAULT_SCAN_AREA_MM,
@@ -845,7 +851,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
                on_pages: Callable[[int], None] | None = None, *, calibration: bool = False,
                calibration_cards: int = 1, pilot_cards: int = 0, operator_confirmed: bool | None = None,
                card_mode: str | None = None, card_speed: str = "default",
-               card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS) -> list[Path]:
+               card_options: card_driver.Options = card_driver.DEFAULT_OPTIONS, one_card: bool = False,
+               before_start: Callable[[], None] | None = None) -> list[Path]:
     """Scan everything in the scanner's feeder into ``folder`` with SANE's ``scanimage``. Returns the pages.
 
     With ``duplex`` the pages alternate between fronts and backs. ``scan_area_mm`` is the width and
@@ -853,6 +860,13 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     enable cooperative cancellation (used by the web app), and ``on_pages`` is told how many
     pages the feeder has given so far, as they come. Calibration is bounded to one or ten duplex pairs.
     """
+    def check_stop():
+        if stop_event is not None and stop_event.is_set():
+            raise CaptureError("Stopped before starting the feeder.")
+
+    check_stop()
+    if one_card and (calibration or pilot_cards or not duplex or extra_options):
+        raise CaptureError("A targeted rescan requires one duplex card without additional scanner commands.")
     if type(pilot_cards) is not int or pilot_cards not in (0, *card_driver.PILOT_COUNTS):
         raise CaptureError("Choose 1, 3, 4, 5 or 10 loose cards for the pilot.")
     if pilot_cards:
@@ -879,7 +893,12 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
     if not 1 <= resolution <= MAX_FEEDER_RESOLUTION:
         raise CaptureError(f"The document feeder scans at 1 to {MAX_FEEDER_RESOLUTION} dpi")
     confirm_pass(operator_confirmed)
+    if any(option != "--depth=8" for option in extra_options):
+        raise CaptureError("Only --depth=8 is supported as an extra scanner option. No feed started.")
     device = device or find_scanner()
+    if not device or not device.strip():
+        raise CaptureError("The card scanner was not found. Select the intended device or use --from_folder.")
+    check_stop()
     use_direct_libsane = (
         bool(device and device.startswith("epsonds:" if calibration else "epsonds:net:"))
         and subprocess.run is _REAL_SUBPROCESS_RUN
@@ -899,6 +918,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
             command += ["--width-mm", f"{scan_area_mm[0]:g}", "--height-mm", f"{scan_area_mm[1]:g}"]
         if driver_crop:
             command.append("--driver-crop")
+        if one_card:
+            command.append("--one-card")
         if calibration:
             command.append("--calibration")
             if pilot_cards:
@@ -919,9 +940,8 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
         # uncompressed TIFF: compressing PNGs takes scanimage longer than the scanner needs for a card
         command = ["scanimage", "--source", "ADF Duplex" if duplex else "ADF Front", "--mode", "Color",
                    "--resolution", str(resolution), "--format=tiff", f"--batch={folder / 'page_%04d.tif'}"]
-        if device:
-            command[1:1] = ["--device-name", device]
-        if calibration:
+        command[1:1] = ["--device-name", device]
+        if calibration or one_card:
             command.append(f"--batch-count={2 * calibration_cards}")
         if scan_area_mm:
             command += ["-x", f"{scan_area_mm[0]:g}", "-y", f"{scan_area_mm[1]:g}"]
@@ -938,10 +958,16 @@ def scan_pages(folder: Path, resolution: int = DEFAULT_RESOLUTION, device: str |
 
     global _ACTIVE_SCAN_COUNT
     with _SCAN_STATE_LOCK:
+        if _ACTIVE_SCAN_COUNT:
+            raise CaptureError("The scanner is busy. Check the active job before confirming another load.")
         _ACTIVE_SCAN_COUNT += 1
     try:
         with env_ctx as run_env:
             env_kwargs = {"env": run_env} if run_env is not None else {}
+            check_stop()
+            if before_start:
+                before_start()
+            check_stop()
             if on_process is None and stop_event is None and on_pages is None:
                 result = subprocess.run(command, capture_output=True, text=True, check=False, **env_kwargs)
                 returncode, stderr = result.returncode, result.stderr or ""
@@ -1760,7 +1786,16 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                   protected: bool = False, transfer: scanner_evidence.Load | None = None) -> list[dict]:
     """What ``import_cards`` does, with the folder that the cropped cards are kept in meanwhile."""
     def replay(rows):
-        return transfer.already_added(library, rows) if transfer else any(row.get("load_id") == load_id for row in rows)
+        if transfer is None:
+            return any(row.get("load_id") == load_id for row in rows)
+        if not protected and transfer.protected_import(library, False):
+            raise CaptureError("These pages were marked protected during import. Retry the saved images.")
+        added = transfer.already_added(library, rows)
+        if added and protected and any(r.get("source_digest") == transfer.record["source_digest"]
+                                       and not protection.held(r) for r in rows):
+            raise CaptureError("These pages are already in the catalogue. Mark their cards as protected "
+                               "before closing the saved load.")
+        return added
 
     if load_id and replay(read_catalogue(library / CATALOGUE_FILE)[1]):
         return []   # Check again after review under the catalogue lock.
@@ -2018,7 +2053,7 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
         transfer = scanner_evidence.archive(folder, library, meta, load_id, retry=not (saved and intent.exists()))
         paths, load_id, dpi = list(transfer.pages), transfer.key, transfer.dpi
         settings = transfer.record["settings"]
-        protected |= settings.get("protected", False)
+        protected = transfer.protected_import(library, protected or settings.get("protected", False))
         if protected and rescan:
             raise CaptureError("Import protected scans separately from grading rescans.")
         single_sided = settings.get("single_sided", single_sided)
@@ -2058,7 +2093,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                       on_pages: Callable[[int], None] | None = None, rescan: dict | None = None,
                       on_check: Callable | None = None, on_saved: Callable[[str], None] | None = None, *,
                       pilot_cards: int = 0, operator_confirmed: bool | None = None, request_id: str = "",
-                      before_feed: Callable[[], None] | None = None) -> list[dict]:
+                      before_feed: Callable[[], None] | None = None, reservation: Path | None = None) -> list[dict]:
     """Scan the cards in the feeder and add them to a library.
 
     A card that is fed sideways has its top at one side of the scan of its front and at the other
@@ -2071,6 +2106,14 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
     """
     check_batch_name(batch)   # before the scan, so that a typo does not cost a feeder load
     confirm_pass(operator_confirmed)
+    if stop_event is not None and stop_event.is_set():
+        raise CaptureError("Stopped before starting the feeder.")
+    check_recovery(library)
+    targeted = bool(rescan and rescan.get("rescan_target"))
+    if targeted and (single_sided or pilot_cards not in (0, 1)):
+        raise CaptureError("Scan exactly one loose card in duplex for a targeted second look.")
+    if request_id or reservation is not None:
+        scanner_evidence.claim_feed(library, request_id, batch, device, reservation)
     scanner_evidence.storage_ready(library, batch, pilot_cards)
     turned_sides = ("back",) if flip else ("front",)
     folder = library / FAILED_SCANS_DIR / f"{batch}-{datetime.datetime.now():%Y%m%d-%H%M%S-%f}"
@@ -2098,6 +2141,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
                                driver_crop=driver_crop, extra_options=extra_options, scan_area_mm=scan_area_mm,
                                on_process=on_process, stop_event=stop_event,
                                pilot_cards=pilot_cards, operator_confirmed=operator_confirmed,
+                               before_start=before_feed, one_card=targeted and not pilot_cards,
                                **({"on_pages": on_pages} if on_pages is not None else {}))
             transfer = scanner_evidence.archive(folder, library, meta, _load_id_of(folder))
             if [p.name for p in pages] != [p.name for p in transfer.pages]:
@@ -2138,7 +2182,7 @@ def scan_into_library(library: Path, batch: str, resolution: int = DEFAULT_RESOL
 
 
 def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description="Scan cards, or import scans, into a card library")
+    parser = argparse.ArgumentParser(description="Scan cards, or import scans, into a card library", allow_abbrev=False)
     parser.add_argument("-l", "--library", type=Path, required=True, help="Folder of the card library")
     parser.add_argument("-b", "--batch", required=True,
                         help="Name for this group of cards, e.g. the box they are in; an existing batch is added to")
@@ -2151,8 +2195,7 @@ def main(argv: list[str] | None = None) -> None:
                         help=f"Scan resolution in dpi when driving the scanner (default: {DEFAULT_RESOLUTION}, the "
                              "highest at which the FF-680W feeds at its fast speed)")
     parser.add_argument("--device", default=None,
-                        help="SANE device name of the scanner (see: scanimage -L); default: the first Epson "
-                             "document scanner, else the first scanner found")
+                        help="SANE device name for this load. Automatic selection needs exactly one Epson.")
     parser.add_argument("--scan_area", type=float, nargs=2, metavar=("WIDTH", "HEIGHT"),
                         default=DEFAULT_SCAN_AREA_MM,
                         help="Width and height in mm of the area that is scanned, centred on the feeder "
@@ -2168,7 +2211,7 @@ def main(argv: list[str] | None = None) -> None:
                         help="Confirm this pass contains only inexpensive, flat, undamaged, loose uncoated paper. "
                              "Never feed sleeves, holders, plastic or valuable cards.")
     parser.add_argument("--scanimage_option", action="append", default=[],
-                        help="Extra option passed on to scanimage, e.g. --scanimage_option=--depth=8 (repeatable)")
+                        help="Optional color depth setting. Only --scanimage_option=--depth=8 is accepted.")
     args = parser.parse_args(argv)
     if args.protected and args.from_folder is None:
         parser.error("--protected requires --from_folder with saved images")

@@ -121,18 +121,41 @@ def read_object(path: Path) -> dict:
     raise CaptureError(f"Cannot verify {path.name}. Keep the saved files together and check the original receipt.")
 
 
-def reserve_request(library: Path, key: str, settings: dict) -> None:
-    """Consume a human confirmation exactly once, even if the server dies during device discovery."""
+def _request_path(library: Path, key: str) -> Path:
     if not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{8,128}", key):
         raise CaptureError("Confirm this load again with a new request ID. Nothing was started.")
     directory = library / ".scan_requests"
     if directory.resolve() != library.resolve() / directory.name:
         raise CaptureError("Cannot write request receipts outside this library.")
     directory.mkdir(parents=True, exist_ok=True)
-    receipt = directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+    return directory / (hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+
+def reserve_request(library: Path, key: str, settings: dict) -> Path:
+    """Consume a human confirmation exactly once, even if the server dies during device discovery."""
+    receipt = _request_path(library, key)
     try:
         with receipt.open("x") as stream:
             json.dump(settings, stream, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError as error:
+        raise CaptureError("This scan was already requested. Check Jobs and saved pages first.") from error
+    return receipt
+
+
+def claim_feed(library: Path, key: str, batch: str, device: str | None, reservation: Path | None) -> None:
+    """Direct and server callers share the same one-use receipt. A retry imports saved pages only."""
+    if reservation is None:
+        reservation = reserve_request(library, key, {"kind": "scan", "batch": batch, "device": device})
+    if reservation != _request_path(library, key):
+        raise CaptureError("This confirmation belongs to a different load. No feed started.")
+    details = read_object(reservation)
+    if (details.get("kind") not in ("scan", "ff680w") or details.get("batch", "").strip() != batch
+            or (details.get("device") and details["device"] != device)):
+        raise CaptureError("This scanner or box changed after confirmation. No feed started.")
+    try:
+        with reservation.with_suffix(".started").open("x") as stream:
             stream.flush()
             os.fsync(stream.fileno())
     except FileExistsError as error:
@@ -169,6 +192,27 @@ class Load:
     def supports_margins(self) -> bool:
         """Require original JPEGs, matching decoded pages, sensor geometry and density readback."""
         return self.verified_transfer and self.dpi in (300, 600)
+
+    def protected_import(self, library: Path, requested: bool) -> bool:
+        """A review can be interrupted after an operator declares a holder.
+
+        Store the declaration outside the immutable scanner manifest. Bind it to the page
+        bytes, so an unmarked retry or a moved copy cannot silently resume grading.
+        """
+        fingerprint = self.record["source_digest"]
+        parent = library / ".scan_requests/protected"
+        if parent.resolve() != library.resolve() / ".scan_requests/protected":
+            raise CaptureError("Cannot verify protection records outside the library.")
+        path = parent / f"{fingerprint}.json"
+        expected = {"source_digest": fingerprint, "protected": True}
+        if path.exists() or path.is_symlink():
+            if read_object(path) != expected:
+                raise CaptureError("Check the protection record for these pages before importing them.")
+            return True
+        if requested:
+            parent.mkdir(parents=True, exist_ok=True)
+            atomic_json(path, expected)
+        return requested
 
     def verify(self) -> None:
         """A review may have paused for minutes. Verify both copies again before publication."""

@@ -68,7 +68,10 @@ def test_offline_plan_and_confirmation_are_inert(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as error:
         trial.main(["--library", str(tmp_path), "one-card-trial"])
     assert error.value.code == 2 and not root.exists()
-    for args in (["analyse"], ["review"], ["plan", "--run", "d" * 32],
+    for args in (["analyse"], ["review"], ["plan", "--run", "d" * 32], ["restore"],
+                 ["one-card-trial", "--confirm-device-adjustment", "-50"],
+                 ["one-card-trial", "--confirm-device-adjustment", "-50", "--confirm-loo"],
+                 ["one-card-trial", "--confirm-loose"],
                  ["analyse", "--run", "d" * 32, "--confirm-device-adjustment", "-50"],
                  ["review", "--run", "d" * 32, "--confirm-device-adjustment", "-50"]):
         with pytest.raises(SystemExit) as error:
@@ -80,6 +83,8 @@ def test_offline_plan_and_confirmation_are_inert(tmp_path, monkeypatch):
         assert error.value.code == 2 and not root.exists()
     with pytest.raises(RuntimeError, match="No pending"):
         trial.execute(tmp_path, "restore")
+    with pytest.raises(RuntimeError, match="separately"):
+        trial.execute(tmp_path, "one-card-trial", confirm_device_adjustment=-50)
     (root / "pending.json").write_text("{}")
     with pytest.raises(RuntimeError, match="pending trial"):
         trial.execute(tmp_path, "one-card-trial")
@@ -124,7 +129,7 @@ def test_interruption_runs_restore_before_analysis(tmp_path, monkeypatch):
     monkeypatch.setattr(trial, "_connection", connection)
     monkeypatch.setattr(trial, "_capture", cancel)
     with pytest.raises(KeyboardInterrupt):
-        trial.execute(tmp_path, "one-card-trial")
+        trial.execute(tmp_path, "one-card-trial", confirm_device_adjustment=-50, confirm_loose=True)
     assert moves == [False, True] and not pending.exists() and len(list(root.glob("*/restored.json"))) == 1
 
 
@@ -223,7 +228,9 @@ class Epson:
         assert trial.reference(self.library)[0]["device"] == DEVICE
         args = [sys.executable, str(SCRIPT), "--library", str(self.library), action]
         if action == "one-card-trial":
-            args.extend(["--confirm-device-adjustment", "-50"])
+            args.extend(["--confirm-device-adjustment", "-50", "--confirm-loose"])
+        elif action == "restore":
+            args.append("--confirm-restore")
         with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
