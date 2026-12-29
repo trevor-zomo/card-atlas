@@ -6,6 +6,39 @@ private func quote(_ value: String) -> String {
     return CardLogic.formatMoney(amount)
 }
 
+struct BackingInspectionNotice: View {
+    @EnvironmentObject private var store: AppStore
+    let inspection: BackingInspection
+    @State private var original: BackingInspection.Original?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text("Saved across \(inspection.passes) linked scans · 8 corners measured · \(inspection.supported) backed")
+                .fontWeight(.semibold)
+            Text("Check in hand · \(inspection.held.joined(separator: ", "))")
+                .foregroundStyle(AppColors.warn)
+            Text("Positions follow the first scan (\(inspection.primary)). Match the artwork before checking the extra JPEG rows.")
+                .foregroundStyle(AppColors.muted)
+            if inspection.originals.isEmpty {
+                Text("No matching original with extra rows is available.").foregroundStyle(AppColors.muted)
+            } else {
+                ForEach(inspection.originals) { page in
+                    Button("Original \(page.side) · \(page.scanID) · \(page.extra) unverified \(page.extra == 1 ? "row" : "rows")") {
+                        original = page
+                    }
+                    .buttonStyle(.tonal).controlSize(.small)
+                }
+            }
+        }
+        .font(.note).fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .sheet(item: $original) { page in
+            ZoomableImageSheet(relativePath: page.id, title: "Original \(page.side) · \(page.scanID)",
+                               version: store.imageVersions[page.scanID] ?? 0, geometry: nil, initialShowOverlay: false)
+        }
+    }
+}
+
 struct RimReviewNotice: View {
     @EnvironmentObject private var store: AppStore
     let card: Card
@@ -18,6 +51,9 @@ struct RimReviewNotice: View {
     }
 
     var body: some View {
+        if let inspection = BackingInspection(card, in: store.state.cards) {
+            BackingInspectionNotice(inspection: inspection)
+        }
         let review = RimReview(card: card, report: report)
         if !review.isEmpty && !card.isProtected && card.gradeReview?.action != "verify" {
             VStack(alignment: .leading, spacing: 7) {
@@ -255,7 +291,7 @@ struct ConditionOverview: View {
             VStack(spacing: 0) {
                 area("Centering", card.hasCutFlag ? "Paused" : ratios, action: centering)
                     .disabled(card.frontFile.isEmpty || card.hasCutFlag)
-                rimArea("Corners", tips, .corners)
+                rimArea(card.hasLinkedScans(in: store.state.cards) ? "Saved corners" : "Corners", tips, .corners)
                 rimArea("Edges", card.borderShare.map { "\($0) max border marks" } ?? "Check edges", .edges)
                 area("Surface", "Check under light") { inspect(.surface) }
             }

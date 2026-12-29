@@ -30,9 +30,9 @@ function copyIssue(scan, earlier, candidates) {
     return "Check both identities before linking these scans. You can keep them separate.";
   return "";
 }
-async function copyAlignment(scan,earlier) {
+async function copyAlignment(scan, earlier, sources = false) {
   const url = "/api/rescans/alignment?card_id=" + encodeURIComponent(scan.card_id) +
-    "&target_id=" + encodeURIComponent(earlier.card_id);
+    "&target_id=" + encodeURIComponent(earlier.card_id) + (sources ? "&corner_sources=1" : "");
   const data = await requestJSON(url,{cache:"no-store",redirect:"error"});
   const valid = faces => Array.isArray(faces) && faces.length === new Set(faces).size &&
     faces.every(s => s === "front" || s === "back");

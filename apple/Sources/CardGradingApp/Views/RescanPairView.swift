@@ -85,6 +85,31 @@ struct RescanPairView: View {
                 face(original, label: compareCopies ? original?.copyLabel ?? "Copy" : "Original")
                 face(scan, label: compareCopies ? scan.copyLabel : "New scan")
             }
+            if linked && !compareCopies {
+                SectionCard(padding: 14, spacing: 8) {
+                    if let inspection = BackingInspection(scan, in: store.state.cards) {
+                        BackingInspectionNotice(inspection: inspection)
+                        let others = inspection.scanIDs.filter { $0 != scan.id && $0 != inspection.primary }
+                        if !others.isEmpty {
+                            Menu("Compare another linked scan") {
+                                ForEach(others, id: \.self) { id in
+                                    Button("\(id) with \(inspection.primary)") { navigate(.pair(id)) }
+                                }
+                            }
+                        }
+                    } else {
+                        Text("Saved measurements can include other linked scans.").font(.note)
+                    }
+                    if let checked, checked.canCompareCorners, manuallyTurned.isEmpty,
+                       alignment?.printPlacement(for: checked, current: pair, turnedFaces: turnedFaces) != nil {
+                        LinkedCornerComparison(pair: checked, turnedFaces: turnedFaces, manuallyTurned: manuallyTurned,
+                                               side: side).id(checked)
+                    } else {
+                        Text("Compare the two scans by hand. Their corner coverage hasn’t been verified in this view.")
+                            .font(.note).foregroundStyle(AppColors.muted)
+                    }
+                }
+            }
             if linked || compareCopies || eligible, let checked,
                let placement = alignment?.printPlacement(for: checked, current: pair, turnedFaces: turnedFaces) {
                 printPanel(placement)
@@ -187,7 +212,7 @@ struct RescanPairView: View {
                 Text(setName.isEmpty ? "Set unknown" : setName).font(.note.weight(.medium))
                 Text(card.cardId).font(.fine).textSelection(.enabled)
                 if !compareCopies && !card.copyLabel.isEmpty { Text(card.copyLabel).font(.note).foregroundStyle(AppColors.accent) }
-                Text(card.scanSummary).font(.note).foregroundStyle(AppColors.muted)
+                Text(card.scanSummary(in: store.state.cards)).font(.note).foregroundStyle(AppColors.muted)
                 if !back { metrics(card, turned: rotated) }
                 Button("Open card") { open(card) }.buttonStyle(.tonal)
             } else {
@@ -201,8 +226,7 @@ struct RescanPairView: View {
     @ViewBuilder private func comparisonImage(_ card: Card, turned: Bool) -> some View {
         let version = store.imageVersions[card.cardId] ?? 0
         if let corner = CornerPosition(rawValue: region) {
-            let opposite: [CornerPosition: CornerPosition] = [.tl: .br, .tr: .bl, .bl: .tr, .br: .tl]
-            CachedCornerImage(cardId: card.cardId, side: side, corner: turned ? opposite[corner] ?? corner : corner,
+            CachedCornerImage(cardId: card.cardId, side: side, corner: turned ? corner.opposite : corner,
                               version: version, contentMode: .fit)
                 .id("\(card.cardId)-\(side)-\(region)-\(turned)")
         } else {
@@ -255,5 +279,54 @@ struct RescanPairView: View {
         } catch {
             if store.isCurrent(client) { errorMessage = error.localizedDescription }
         }
+    }
+}
+
+private struct LinkedCornerComparison: View {
+    @EnvironmentObject private var store: AppStore
+    let pair: CopyReview
+    let turnedFaces, manuallyTurned: Set<String>
+    let side: String
+    @State private var requested = false
+    @State private var finished = false
+    @State private var comparison: APIClient.ScanComparison?
+
+    var body: some View {
+        if !requested {
+            Button("Compare measured corners") { requested = true }.buttonStyle(.tonal)
+        } else if !finished {
+            ProgressView("Checking both faces…")
+                .task {
+                    guard let client = store.client else { finished = true; return }
+                    let result = try? await client.compareLinkedCorners(pair)
+                    guard !Task.isCancelled, store.isCurrent(client) else { return }
+                    comparison = result
+                    finished = true
+                }
+        } else if let corners = comparison?.pairCorners(for: pair, current: store.copyReview(pair.scan, earlier: pair.earlier),
+                                                        turnedFaces: turnedFaces, manuallyTurned: manuallyTurned) {
+            Divider()
+            Text("These two scans · \(corners.measured) of 8 corners measured · \(corners.backed) backed")
+                .font(.item.weight(.semibold))
+            let face = side == "front" ? corners.front : corners.back
+            Text("Original \(side) · \(positions(face.target))").font(.note)
+            Text("New scan \(side) · \(positions(face.scan))").font(.note)
+            if corners.review > 0 {
+                let sites = [
+                    corners.front.review.isEmpty ? nil : "front \(positions(corners.front.review).lowercased())",
+                    corners.back.review.isEmpty ? nil : "back \(positions(corners.back.review).lowercased())"
+                ].compactMap { $0 }.joined(separator: " · ")
+                Text("Check extra JPEG rows · \(sites)")
+                    .font(.note).foregroundStyle(AppColors.warn)
+            }
+        } else {
+            Text("Measurements for these two scans are unavailable. Compare the images by hand.")
+                .font(.note).foregroundStyle(AppColors.muted)
+        }
+    }
+
+    private func positions(_ sites: Set<CornerPosition>) -> String {
+        guard !sites.isEmpty else { return "No corners measured" }
+        return CornerPosition.allCases.filter(sites.contains).map(\.label).joined(separator: ", ")
     }
 }

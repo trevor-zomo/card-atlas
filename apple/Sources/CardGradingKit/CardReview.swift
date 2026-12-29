@@ -92,7 +92,134 @@ public struct RimReview: Sendable, Equatable {
     }
 }
 
+/// Two displayed scans, in the first scan's axes. Keep their sites separate from
+/// the saved assessment, which can draw on additional linked scans.
+public struct PairCorners: Sendable, Equatable {
+    public struct Face: Sendable, Equatable {
+        public let target, scan, backed, review: Set<CornerPosition>
+        public var measured: Set<CornerPosition> { target.union(scan) }
+    }
+    public let front, back: Face
+    public var measured: Int { front.measured.count + back.measured.count }
+    public var backed: Int { front.backed.count + back.backed.count }
+    public var review: Int { front.review.count + back.review.count }
+}
+
+extension CopyReview {
+    public var canCompareCorners: Bool {
+        !libraryKey.isEmpty && scan.duplicate == "rescan" && scan.sameAs == earlier.id &&
+            scan.specimenID == earlier.specimenID && !CardLogic.isRescan(earlier) &&
+            earlier.canCompareBacking && scan.canCompareBacking
+    }
+}
+
+struct CornerSources: Decodable, Sendable {
+    struct Page: Decodable, Sendable {
+        let measured, backed, review: [String]
+        let extraRows: Int
+        let digest: String
+        enum CodingKeys: String, CodingKey {
+            case measured, backed, review, extraRows = "extra_rows", digest = "image_sha256"
+        }
+
+        func sites(turned: Bool) -> (measured: Set<CornerPosition>, backed: Set<CornerPosition>, review: Set<CornerPosition>)? {
+            func aligned(_ codes: [String]) -> Set<CornerPosition> {
+                Set(codes.compactMap(CornerPosition.init(rawValue:)).map { turned ? $0.opposite : $0 })
+            }
+            let seen = aligned(measured), supported = aligned(backed), held = aligned(review)
+            guard digest.utf8.count == 64, digest.allSatisfy({ $0.isASCII && $0.isHexDigit && !$0.isUppercase }),
+                  seen.count == measured.count, supported.count == backed.count, held.count == review.count,
+                  supported.isDisjoint(with: held), supported.union(held).isSubset(of: seen),
+                  extraRows >= 0, held.isEmpty || extraRows > 0 else { return nil }
+            return (seen, supported, held)
+        }
+    }
+    let version: Int
+    let target, scan: [String: Page]
+
+    func aligned(halfTurn: Set<String>) -> PairCorners? {
+        func face(_ side: String) -> PairCorners.Face? {
+            guard let a = target[side]?.sites(turned: false),
+                  let b = scan[side]?.sites(turned: halfTurn.contains(side)) else { return nil }
+            let backed = a.backed.union(b.backed)
+            return .init(target: a.measured, scan: b.measured, backed: backed,
+                         review: a.review.union(b.review).subtracting(backed))
+        }
+        guard version == 1, target.count == 2, scan.count == 2,
+              Set(target.values.map(\.digest) + scan.values.map(\.digest)).count == 4,
+              let front = face("front"), let back = face("back") else { return nil }
+        return PairCorners(front: front, back: back)
+    }
+}
+
+/// Saved measurements belong to the physical copy. A paired JPEG belongs to just one pass.
+public struct BackingInspection: Equatable, Sendable {
+    public struct Original: Equatable, Sendable, Identifiable {
+        public let scanID, side: String
+        public let extra: Int
+        public var id: String { "original/\(scanID)/\(side)" }
+    }
+
+    private struct Page: Decodable {
+        let paired: Bool
+        let dpi, extra: Int
+        let issue: String?
+    }
+
+    public let primary: String
+    public let scanIDs: [String]
+    public var passes: Int { scanIDs.count }
+    public let supported: Int
+    public let held: [String]
+    public let originals: [Original]
+
+    public init?(_ card: Card, in cards: [Card]) {
+        guard let supported = card.measuredBackingCount, let raw = card.backingReview,
+              !raw.isEmpty, raw != "none", card.canInspectBacking else { return nil }
+        let held = raw.components(separatedBy: "|")
+        guard supported + held.count == 8 else { return nil }
+        let scans = cards.filter { $0.firstScanID == card.firstScanID }
+        guard scans.count > 1, scans.contains(card),
+              scans.contains(where: { $0.id == card.firstScanID && $0.duplicate != "rescan" }),
+              scans.allSatisfy({ $0.canInspectBacking && $0.backingReview == raw &&
+                  $0.backingSites == card.backingSites && $0.cardCode == card.cardCode &&
+                  $0.specimenID == card.specimenID }) else { return nil }
+        primary = card.firstScanID
+        scanIDs = scans.map(\.id)
+        self.supported = supported
+        self.held = held
+        var pages = [Original]()
+        for side in ["front", "back"] where held.contains(where: { $0.hasPrefix(side + " ") }) {
+            for scan in scans {
+                let original = side == "front" ? scan.frontOriginal : scan.backOriginal
+                guard !original.isEmpty, let json = side == "front" ? scan.frontBacking : scan.backBacking,
+                      let page = try? JSONDecoder().decode(Page.self, from: Data(json.utf8)),
+                      page.paired, page.issue?.isEmpty != false, page.extra > 0,
+                      [300, 600].contains(page.dpi), String(page.dpi) == scan.dpi else { continue }
+                pages.append(Original(scanID: scan.id, side: side, extra: page.extra))
+            }
+        }
+        originals = pages
+    }
+}
+
 public extension Card {
+    internal var canCompareBacking: Bool {
+        !automaticGradingPaused && !hasGradingConflict && !pendingMatch && !incompleteScanPair &&
+            status == "ok" && sides == "checked" && rescanBlocked?.isEmpty != false && !disputedEvidence &&
+            measuredBackingCount != nil && gradeReview?.action != "verify"
+    }
+
+    internal var canInspectBacking: Bool {
+        canCompareBacking && gradeReview?.action == "inspect" && gradeReview?.aiPaused == true &&
+            gradeReview?.frontCorners == 4 && gradeReview?.backCorners == 4 &&
+            cornersSeen == "4" && backCornersSeen == "4"
+    }
+
+    func hasLinkedScans(in cards: [Card]) -> Bool {
+        duplicate == "rescan" || cards.contains { $0.duplicate == "rescan" && $0.sameAs == id }
+    }
+
     /// A possible duplicate can have a sameAs value but still be a different physical card.
     var firstScanID: String { duplicate == "rescan" && !sameAs.isEmpty ? sameAs : cardId }
 

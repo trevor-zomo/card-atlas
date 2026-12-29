@@ -330,7 +330,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                 elif url.path == "/api/rescans/alignment":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(rescan_center.alignment(app, args.get("card_id", [""])[0],
-                                                       args.get("target_id", [""])[0]))
+                                                       args.get("target_id", [""])[0],
+                                                       corner_sources=args.get("corner_sources") == ["1"]))
                 elif url.path == "/api/identities":
                     args = urllib.parse.parse_qs(url.query)
                     self._json(identity_review.detail(app, args.get("card_id", [""])[0], args.get("q", [""])[0]))

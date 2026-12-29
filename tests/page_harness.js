@@ -1930,6 +1930,118 @@ async function verifyPaperGuides() {
   await openOriginal(card, "front", front);
   assert.match(words(panel), /Paper end · 2151 rows.*TIFF end · 2362 rows/);
   assert.ok(guide().children.every(n => n.className !== "paper-tail"));
+  // Saved coverage combines three linked scans. One repeats the clipped
+  // edge, and only the first two back JPEGs have extra rows to inspect.
+  {
+    const current = run("state"), previous = current.cards, net = page.fetch;
+    const first = changed({card_id:"one", duplicate:"", same_as:"", edit_version:"a"});
+    const repeat = changed({card_id:"two", same_as:"one", edit_version:"b",
+      back_backing:JSON.stringify({...back, retained:2148, paper_end:2148, extra:214})});
+    const opposite = changed({card_id:"three", same_as:"one", edit_version:"c", back_backing:JSON.stringify(front)});
+    const other = {...repeat,card_id:"four",duplicate:""};
+    const protectedScan = {...repeat,card_id:"five",protection:"manual"};
+    const uncertain = {...repeat,card_id:"six",back_backing:JSON.stringify({...back,paired:false})};
+    const pending = {...repeat,card_id:"seven",grade_review:{action:"verify"}};
+    current.cards = [first, repeat, opposite, other, protectedScan, uncertain, pending];
+    const center = $("scan-center"), host = $("center-content");
+    center.showModal = () => { center.open = true; };
+    center.close = () => { center.open = false; };
+    let turn = false, trusted = true, supply = true, change = () => {};
+    const hash = (id, face) => ({one:"1",two:"2",three:"3"})[id].repeat(63) + (face === "back" ? "b" : "f");
+    function source(owner, face) {
+      const flipped = turn && face === "back" && owner !== first;
+      const measured = (owner === opposite) !== flipped ? ["tl","tr"] : ["bl","br"];
+      const extra_rows = JSON.parse(owner[face + "_backing"]).extra;
+      return {measured, backed:extra_rows ? [] : measured, review:extra_rows ? measured : [],
+        image_sha256:hash(owner.card_id,face), extra_rows};
+    }
+    const sources = owner => ({front:source(owner,"front"), back:source(owner,"back")});
+    page.fetch = async url => {
+      const scan = url.includes("two") ? repeat : opposite;
+      if (url.startsWith("/api/rescans/alignment?")) {
+        assert.ok(url.endsWith("&corner_sources=1"));
+        const reading = {offset_mm:0,range_mm:[0,0]};
+        const corner_sources = {version:1, target:sources(first), scan:sources(scan)};
+        change(corner_sources);
+        return {ok:true, json:async () => ({half_turn:turn ? ["back"] : [], ...(supply ? {corner_sources} : {}),
+          lateral_versions:{scan:trusted ? scan.edit_version : "old",target:"a"},
+          lateral_print:{front:reading,back:reading}})};
+      }
+      assert.ok(url.endsWith("/boundary?side=back"));
+      const cut = url.includes("/three/") !== turn && !url.includes("/one/") ? "bottom" : "top";
+      const clipped = {point:null, reason:"leading_edge"}, seen = {point:[20,10], wear_mm:.12};
+      return {ok:true, json:async () => ({side:"back",corners_seen:2,cut_edge:cut,cut_edge_candidates:[cut],
+        image_sha256:hash(url.split("/")[3],"back"),
+        corners:cut === "top" ? {tl:clipped,tr:clipped,bl:seen,br:seen} : {tl:seen,tr:seen,bl:clipped,br:clipped}})};
+    };
+    const show = async index => {
+      await run('showPair(state.cards[' + index + '],null,"back")');
+      await settled();
+      return words(host);
+    };
+    const pageButtons = node => find(node,"BUTTON").filter(b => /unverified rows/.test(words(b)));
+    const cells = () => find(host,"TD").map(cell => find(cell,"SMALL").map(words).join(""));
+    const empty = () => assert.ok(cells().every(text => text === ""));
+    try {
+      const repeated = await show(1);
+      assert.deepEqual(cells(), ["","","","","JPEG review","JPEG review","JPEG review","JPEG review"]);
+      assert.match(repeated, /Saved result across linked scans.*6\/8 supported/);
+      assert.match(repeated, /Selected pair · 2\/4 back corners measured · 0 backed/);
+      assert.match(repeated, /same feed edge.*back top-left, top-right/i);
+      assert.match(repeated, /Back bottom-left, bottom-right.*0\.5 mm.*JPEG/);
+      assert.equal(pageButtons(host).length, 2);
+      assert.match(words(pageButtons(host)[0]), /one.*211 unverified rows/);
+      assert.match(words(pageButtons(host)[1]), /two.*214 unverified rows/);
+      const rotated = await show(2);
+      assert.match(rotated, /Selected pair · 4\/4 back corners measured · 2 backed/);
+      const complementary = ["","Backed","","Backed","JPEG review","","JPEG review",""];
+      assert.deepEqual(cells(), complementary);
+      assert.match(rotated, /one measured back bottom-left, bottom-right.*three measured back top-left, top-right/);
+      find(host,"BUTTON").find(b => words(b).includes("Turn right image")).onclick();
+      await settled();
+      assert.doesNotMatch(words(host), /same feed edge|three measured back top-left, top-right/);
+      assert.doesNotMatch(words(host), /Selected pair/);
+      empty();
+      turn = true;
+      assert.match(await show(1), /same feed edge.*back top-left, top-right/i);
+      assert.match(words(host), /Selected pair · 2\/4 back corners measured · 0 backed/);
+      await show(2);
+      assert.deepEqual(cells(), complementary);
+      trusted = false;
+      assert.doesNotMatch(await show(1), /same feed edge/);
+      empty();
+      trusted = true;
+      supply = false;
+      assert.match(await show(1), /Per-scan backing unavailable/);
+      assert.doesNotMatch(words(host), /Selected pair/);
+      empty();
+      supply = true;
+      for (change of [d => d.version = 2, d => d.scan.back.image_sha256 = "1".repeat(64),
+        d => d.target.back.extra_rows = 0, d => d.scan.back.review = d.scan.back.backed,
+        d => d.scan.front.backed = ["unknown"], d => d.target.back.measured = ["tl","tr"],
+        d => d.scan.back.measured.push(d.scan.back.measured[0])]) {
+        assert.match(await show(2), /Per-scan backing unavailable/);
+        assert.doesNotMatch(words(host), /Selected pair/);
+        empty();
+      }
+      assert.equal(pageButtons(scanBacking({...opposite,backing_review:"back top-left"})).length, 0);
+      const links = pageButtons(scanBacking(opposite));
+      assert.equal(links.length, 2);
+      await links[0].onclick();
+      assert.equal(image.src, "/image/original/one/back");
+      repeat.protection = "manual";
+      await links[1].onclick();
+      assert.equal(image.src, "/image/original/one/back");
+      repeat.protection = "";
+      repeat.edit_version = "changed";
+      await links[1].onclick();
+      assert.equal(image.src, "/image/original/one/back");
+    } finally {
+      center.close();
+      current.cards = previous;
+      page.fetch = net;
+    }
+  }
   await openOriginal(card, "back", {...back, extra:1});
   assert.ok(!guide() && $("lb-guides").hidden && words(panel).includes("disagree"));
   await openOriginal(card, "back", {...back, paired:false});

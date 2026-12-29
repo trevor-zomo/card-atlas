@@ -596,6 +596,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var gradingNote: String
     public var cornersSeen: String
     public var backCornersSeen = ""
+    var frontBacking, backBacking: String?
     public var backingSites: String?
     public var backingReview: String?
     public var backingConflicts: String?
@@ -697,6 +698,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case longShot = "long_shot"
         case gradingNote = "grading_note"
         case cornersSeen = "corners_seen", backCornersSeen = "back_corners_seen"
+        case frontBacking = "front_backing", backBacking = "back_backing"
         case backingSites = "backing_sites"
         case backingReview = "backing_review"
         case backingConflicts = "backing_conflicts"
@@ -1087,6 +1089,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         gradingNote = c.decodeFlexibleString(.gradingNote)
         cornersSeen = c.decodeFlexibleString(.cornersSeen)
         backCornersSeen = c.decodeFlexibleString(.backCornersSeen)
+        frontBacking = try? c.decode(String.self, forKey: .frontBacking)
+        backBacking = try? c.decode(String.self, forKey: .backBacking)
         backingSites = try? c.decode(String.self, forKey: .backingSites)
         backingReview = try? c.decode(String.self, forKey: .backingReview)
         backingConflicts = try? c.decode(String.self, forKey: .backingConflicts)

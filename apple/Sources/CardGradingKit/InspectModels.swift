@@ -163,6 +163,15 @@ public enum CornerPosition: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    public var opposite: CornerPosition {
+        switch self {
+        case .tl: .br
+        case .tr: .bl
+        case .bl: .tr
+        case .br: .tl
+        }
+    }
+
     public var label: String {
         switch self {
         case .tl: "Top Left"

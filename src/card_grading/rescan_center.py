@@ -16,6 +16,7 @@ from card_grading import (
     activity,
     capture,
     capture_quality,
+    condition,
     copy_positions,
     defect_evidence,
     duplicates,
@@ -43,7 +44,46 @@ TARGET_MISMATCH = "The identity does not match the selected original. Check the 
 NO_ORIGINAL = "No original found. Check the identity or keep separately."
 
 
-def alignment(app, card_id: str, target_id: str) -> dict:
+def _corner_capture(library: Path, row: dict) -> dict:
+    """Fresh sites in this JPEG pair's own axes. The client applies each face's half turn once."""
+    paths = [library / row[side + "_file"] for side in ("front", "back")]
+    with Image.open(paths[0]) as front, Image.open(paths[1]) as back:
+        dpi = int(row["dpi"])
+        seen = condition.assess_scans([(front, back, capture.is_cut_off(row), None, dpi)], dpi).pass_corners
+        support = scan_backing.coverage([row], [(front, back)], seen)
+    backed = set(support[scan_backing.COLUMN].split("|"))
+    review = set(support[scan_backing.EXTRA].split("|"))
+    result = {}
+    for side in ("front", "back"):
+        sites = {f"{side} {name}": "".join(p[0] for p in name.split("-")) for name in condition.CORNERS}
+        result[side] = {
+            "measured": [code for site, code in sites.items() if site in seen[0]],
+            "backed": [code for site, code in sites.items() if site in backed],
+            "review": [code for site, code in sites.items() if site in review],
+            "extra_rows": scan_backing.read(row, side)["extra"],
+            "image_sha256": row[side + "_crop_sha256"],
+        }
+    return result
+
+
+def _corner_sources(library: Path, rows: list[dict], target: dict, scan: dict) -> dict:
+    """Only positively linked, currently verified captures may attribute backing to a measured corner."""
+    try:
+        if (not duplicates.original(target) or scan.get("duplicate") != duplicates.RESCAN
+                or scan.get("same_as") != target["card_id"]):
+            return {}
+        group = same_card(rows)[target["card_id"]]
+        if (any(not row.get(scan_backing.ASSESSMENT) or not row.get(scan_backing.MEASURE_MEDIA)
+                or row.get("feed_cut_before_edit") for row in group)
+                or not evidence_checks.joint_measurement(library, group)
+                or evidence_checks.holds(library, rows, {target["card_id"], scan["card_id"]}, grading=True)):
+            return {}
+        return {"version": 1, "target": _corner_capture(library, target), "scan": _corner_capture(library, scan)}
+    except lateral_print._UNAVAILABLE:
+        return {}
+
+
+def alignment(app, card_id: str, target_id: str, *, corner_sources: bool = False) -> dict:
     """Display hint for the opposite-edge feeder pass. Each face can arrive a different way up."""
     ids = [_safe_card_id(value) for value in (target_id, card_id)]
     with app.lock:
@@ -58,8 +98,11 @@ def alignment(app, card_id: str, target_id: str) -> dict:
     # Keep this optional inspection out of group checks, pairing and measurement.
     if before and not result.get("unaligned") and not result.get("print_conflict"):
         if hint := lateral_print.opened(library, rows, target, scan, result["half_turn"]):
+            sites = _corner_sources(library, rows, target, scan) if corner_sources else None
             with app.lock:
                 if library == app.library and before == lateral_print.snapshot(library, rows, target, scan):
+                    if sites:
+                        result["corner_sources"] = sites
                     result["lateral_print"] = hint
                     result["lateral_versions"] = {"target": activity.version(target), "scan": activity.version(scan)}
     return result

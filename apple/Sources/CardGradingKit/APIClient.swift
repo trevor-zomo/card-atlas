@@ -994,9 +994,11 @@ public struct APIClient: Sendable {
 
         private let readings: [String: Reading]?
         private let versions: [String: String]?
+        private let sources: CornerSources?
         enum CodingKeys: String, CodingKey {
             case halfTurn = "half_turn", printConflict = "print_conflict", unaligned
             case readings = "lateral_print", versions = "lateral_versions"
+            case sources = "corner_sources"
         }
 
         public init(from decoder: Decoder) throws {
@@ -1010,10 +1012,12 @@ public struct APIClient: Sendable {
                   !c.contains(.unaligned) || unaligned?.isEmpty == true else {
                 readings = nil
                 versions = nil
+                sources = nil
                 return
             }
             readings = try? c.decode([String: Reading].self, forKey: .readings)
             versions = try? c.decode([String: String].self, forKey: .versions)
+            sources = try? c.decode(CornerSources.self, forKey: .sources)
         }
 
         public struct PrintPlacement: Equatable, Sendable {
@@ -1050,6 +1054,13 @@ public struct APIClient: Sendable {
             return PrintPlacement(target: a.id, scan: b.id, front: front, back: back)
         }
 
+        public func pairCorners(for checked: CopyReview, current: CopyReview?, turnedFaces: Set<String>,
+                                manuallyTurned: Set<String>) -> PairCorners? {
+            guard manuallyTurned.isEmpty, checked.canCompareCorners,
+                  printPlacement(for: checked, current: current, turnedFaces: turnedFaces) != nil else { return nil }
+            return sources?.aligned(halfTurn: halfTurn)
+        }
+
         public var warning: String? {
             let order = ["front", "back"]
             let conflicts = order.filter { printConflict?.contains($0) == true }
@@ -1065,6 +1076,17 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/rescans/alignment", query: [
             URLQueryItem(name: "card_id", value: scan), URLQueryItem(name: "target_id", value: original)
         ])
+    }
+
+    /// Only ask for per-pass measurements on an explicit comparison of a confirmed rescan.
+    public func compareLinkedCorners(_ pair: CopyReview) async throws -> ScanComparison {
+        guard pair.clientID == instanceID, pair.canCompareCorners else {
+            throw APIError.decodeError("Refresh the linked scans before comparing corners.")
+        }
+        return try await sendJSON(path: "/api/rescans/alignment", query: [
+            URLQueryItem(name: "card_id", value: pair.scan.id), URLQueryItem(name: "target_id", value: pair.earlier.id),
+            URLQueryItem(name: "corner_sources", value: "1")
+        ], rejectRedirects: true)
     }
 
     public func comparisonHalfTurns(scan: String, original: String) async throws -> Set<String> {

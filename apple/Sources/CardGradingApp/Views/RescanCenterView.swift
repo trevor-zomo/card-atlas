@@ -537,7 +537,7 @@ struct RescanCenterView: View {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(card.copyLabel.isEmpty ? card.cardId : card.copyLabel).font(.heading)
                             Text(card.boxLocation).font(.fine).foregroundStyle(AppColors.muted)
-                            Text(card.scanSummary).font(.item.weight(.medium))
+                            Text(card.scanSummary(in: store.state.cards)).font(.item.weight(.medium))
                             Text(card.scanLimitReason).font(.note)
                         }
                     }
@@ -572,7 +572,7 @@ extension Card {
         [storageTitle, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
-    var scanSummary: String {
+    func scanSummary(in cards: [Card]) -> String {
         if hasPositionConflict { return "Review feeder positions · grading paused" }
         if hasGradingConflict { return "Check PSA history" }
         var facts = [String]()
@@ -583,8 +583,10 @@ extension Card {
             if hasAIGrade { facts.append("AI estimate \(aiGrade)") }
             facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
         }
-        if !cornersSeen.isEmpty { facts.append("\(cornersSeen)/4 front corners") }
-        if let back = gradeReview?.backCorners { facts.append("\(back)/4 back corners") }
+        if !hasLinkedScans(in: cards) && !isProtected && gradeReview?.action != "verify" {
+            if !cornersSeen.isEmpty { facts.append("\(cornersSeen)/4 front corners") }
+            if let back = gradeReview?.backCorners { facts.append("\(back)/4 back corners") }
+        }
         return facts.joined(separator: " · ")
     }
 }

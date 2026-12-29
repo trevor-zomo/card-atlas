@@ -105,6 +105,9 @@ struct CardGradeReviewSection: View {
                 Spacer()
                 if !card.aiGradingPaused { PillBadge(text: review.level.capitalized, tone: tone) }
             }
+            if card.hasLinkedScans(in: store.state.cards) {
+                Text("Saved measurements can include other linked scans.").font(.note).foregroundStyle(AppColors.muted)
+            }
             HStack(alignment: .top, spacing: 6) {
                 if !card.aiGradingPaused {
                     metric("AI estimate", review.prediction)

@@ -265,6 +265,135 @@ struct CardGradingKitTests {
         """
     }
 
+    private func linkedPass(_ id: String, extra: Int) throws -> Card {
+        var card = copyCard(id)
+        card.sides = "checked"
+        card.dpi = "600"
+        card.duplicate = id == "A" ? "" : "rescan"
+        card.sameAs = id == "A" ? "other" : "A"
+        card.cornersSeen = "4"
+        card.backCornersSeen = "4"
+        card.backingSites = "back top-left|back top-right|front bottom-left|front bottom-right|front top-left|front top-right"
+        card.backingReview = "back bottom-left|back bottom-right"
+        card.frontOriginal = "\(id)-front.tif"
+        card.backOriginal = "\(id)-back.tif"
+        card.frontBacking = #"{"paired":true,"dpi":600,"extra":90}"#
+        card.backBacking = #"{"paired":true,"dpi":600,"extra":\#(extra)}"#
+        let review = #"{"action":"inspect","ai_paused":true,"front_corners":4,"back_corners":4}"#
+        card.gradeReview = try JSONDecoder().decode(GradeReview.self, from: Data(review.utf8))
+        return card
+    }
+
+    @Test("Held corners link only to paired JPEGs with extra rows on the affected face of this copy")
+    func linkedBackingOriginals() throws {
+        let a = try linkedPass("A", extra: 11), b = try linkedPass("B", extra: 14), c = try linkedPass("C", extra: 0)
+        var other = try linkedPass("other", extra: 23)
+        other.duplicate = ""
+        other.sameAs = "A"
+        let data = try JSONEncoder().encode([a, b, c, other])
+        let cards = try JSONDecoder().decode([Card].self, from: data)
+        let inspection = try #require(BackingInspection(cards[2], in: cards))
+        #expect(inspection.primary == "A" && inspection.passes == 3)
+        #expect(inspection.scanIDs == ["A", "B", "C"])
+        #expect(inspection.supported == 6 && inspection.held == ["back bottom-left", "back bottom-right"])
+        #expect(inspection.originals.map(\.id) == ["original/A/back", "original/B/back"])
+        #expect(inspection.originals.map(\.extra) == [11, 14])
+        #expect(cards[2].aiGradingPaused && !cards[2].canRequestAIGrade)
+        #expect(a.hasLinkedScans(in: cards) && !other.hasLinkedScans(in: cards))
+        for invalid in [#"{"paired":false,"dpi":600,"extra":4}"#, #"{"paired":true,"dpi":300,"extra":4}"#,
+                        #"{"paired":true,"dpi":600,"extra":4,"issue":"orientation"}"#, "broken"] {
+            var stale = b
+            stale.backBacking = invalid
+            #expect(BackingInspection(c, in: [a, stale, c])?.originals.map(\.scanID) == ["A"])
+        }
+        var blocked = b
+        blocked.protection = "manual"
+        #expect(BackingInspection(c, in: [a, blocked, c]) == nil)
+        blocked = b
+        blocked.specimenID = "different-copy"
+        #expect(BackingInspection(c, in: [a, blocked, c]) == nil)
+        #expect(BackingInspection(c, in: [b, c]) == nil)
+    }
+
+    private func cornerFixture(opposite: Bool = false) -> String {
+        func page(_ digest: String, _ measured: String, _ held: Bool = false) -> String {
+            """
+            {"measured":\(measured),"backed":\(held ? "[]" : measured),"review":\(held ? measured : "[]"),
+             "extra_rows":\(held ? 11 : 0),"image_sha256":"\(String(repeating: digest, count: 64))"}
+            """
+        }
+        let bottom = #"["bl","br"]"#, top = #"["tl","tr"]"#
+        let records = """
+        "corner_sources":{"version":1,"target":{"front":\(page("a", bottom)),"back":\(page("b", bottom, true))},
+          "scan":{"front":\(page("c", opposite ? top : bottom)),"back":\(page("d", opposite ? bottom : top, !opposite))}},
+        """
+        return "{" + records + lateralFixture.dropFirst()
+    }
+
+    @Test("The selected scans can cover the same four tips after aligning just the back")
+    func linkedCornerRequest() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        let api = APIClient(baseURL: URL(string: "http://library.test")!,
+                            session: URLSession(configuration: config), libraryKey: "abc")
+        let fixture = cornerFixture()
+        MockURLProtocol.handler = { request in
+            let url = request.url!
+            #expect(request.httpMethod == "GET" && url.path == "/api/rescans/alignment")
+            #expect(url.query == "card_id=B&target_id=A&corner_sources=1")
+            #expect(request.value(forHTTPHeaderField: "X-Card-Library") == "abc")
+            #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(fixture.utf8))
+        }
+        defer { MockURLProtocol.handler = nil }
+        let a = try linkedPass("A", extra: 11), b = try linkedPass("B", extra: 11)
+        let pair = CopyReview(b, earlier: a, client: api, scanVersion: 1, earlierVersion: 1, candidates: [])
+        let result = try await api.compareLinkedCorners(pair)
+        let corners = try #require(result.pairCorners(for: pair, current: pair, turnedFaces: ["back"], manuallyTurned: []))
+        #expect(corners.measured == 4 && corners.backed == 2 && corners.review == 2)
+        #expect(corners.back.scan == [.bl, .br] && corners.back.review == [.bl, .br])
+        #expect(corners.front.scan == [.bl, .br] && corners.front.backed == [.bl, .br])
+        #expect(result.pairCorners(for: pair, current: pair, turnedFaces: [], manuallyTurned: []) == nil)
+        #expect(result.pairCorners(for: pair, current: pair, turnedFaces: ["back"], manuallyTurned: ["back"]) == nil)
+        #expect(result.pairCorners(for: pair, current: nil, turnedFaces: ["back"], manuallyTurned: []) == nil)
+
+        let opposite = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(cornerFixture(opposite: true).utf8))
+        let other = CopyReview(try linkedPass("B", extra: 0), earlier: a, client: api, scanVersion: 2,
+                               earlierVersion: 1, candidates: [])
+        let turned = try #require(opposite.pairCorners(for: other, current: other, turnedFaces: ["back"], manuallyTurned: []))
+        #expect(turned.measured == 8 && turned.backed == 6 && turned.review == 2)
+        #expect(turned.back.scan == [.tl, .tr] && turned.back.review == [.bl, .br])
+    }
+
+    @Test("Stale, unlinked, protected and unsupported comparisons never supply per-pass claims")
+    func linkedCornerGuards() throws {
+        let api = APIClient(baseURL: URL(string: "http://library.test")!, libraryKey: "abc")
+        let a = try linkedPass("A", extra: 11), b = try linkedPass("B", extra: 11)
+        func coverage(_ json: String, scan: Card, target: Card) throws -> PairCorners? {
+            let pair = CopyReview(scan, earlier: target, client: api, scanVersion: 1, earlierVersion: 1, candidates: [])
+            let result = try JSONDecoder().decode(APIClient.ScanComparison.self, from: Data(json.utf8))
+            return result.pairCorners(for: pair, current: pair, turnedFaces: result.halfTurn, manuallyTurned: [])
+        }
+        let fixture = cornerFixture()
+        #expect(try coverage(lateralFixture, scan: b, target: a) == nil)
+        #expect(try coverage(fixture, scan: a, target: b) == nil)
+        for (text, bad) in [(#""version":1"#, #""version":2"#), ("version-A", "stale"),
+                            (#""br""#, #""bl""#), (#""tr""#, #""bad""#), ("extra_rows\":11", "extra_rows\":0"),
+                            ("image_sha256", "missing"), ("lateral_print", "missing"),
+                            (#""review":[]"#, #""review":["tl"]"#), (#""half_turn":"#, #""unaligned":["front"],"half_turn":"#)] {
+            #expect(try coverage(fixture.replacingOccurrences(of: text, with: bad), scan: b, target: a) == nil)
+        }
+        for change: (inout Card) -> Void in [
+            { $0.protection = "manual" }, { $0.duplicate = "" }, { $0.sameAs = "C" }, { $0.sides = "" },
+            { $0.positionConflict = true }, { $0.backingSites = "pair" }, { $0.frontFile = $0.backFile },
+            { $0.specimenID = "different-copy" }
+        ] {
+            var invalid = b
+            change(&invalid)
+            #expect(try coverage(fixture, scan: invalid, target: a) == nil)
+        }
+    }
+
     @Test("A fresh read shows signed shifts in the displayed reference frame, without approving a link")
     func lateralPrintRead() async throws {
         let config = URLSessionConfiguration.ephemeral

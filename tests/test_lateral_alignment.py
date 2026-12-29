@@ -21,7 +21,7 @@ from card_grading.app_settings import read_catalogue, write_catalogue
 from test_lateral_print import original
 
 
-def _capture(root, number, shifts):
+def _capture(root, number, shifts, *, back_extra=None):
     source = root / f"source{number}"
     source.mkdir()
     row = dict(card_id=f"Box-{number:04d}", batch="Box", scanned_at=str(number), capture_source="scanner",
@@ -33,12 +33,16 @@ def _capture(root, number, shifts):
         jpeg = source / f"page_{i:04d}.jpg"
         tiff = jpeg.with_suffix(".tif")
         raw.save(jpeg, quality=100, subsampling=1)
+        short = side == "back" and back_extra is not None
+        extra = back_extra if short else 0
+        trailing = 4 if short else 7
+        retained = raw.height - extra
         with Image.open(jpeg) as decoded:
-            decoded.save(tiff, dpi=(300, 300))
+            decoded.crop((0, 0, raw.width, retained)).save(tiff, dpi=(300, 300))
             x = 273 + 4 * number
-            crop = decoded.crop((x - 7, 6, x + 757, 1070))
-        pages.append(dict(page=i, side=side, transfer="JPEG", width=raw.width, expected_lines=raw.height,
-                          received_lines=raw.height, jpeg_lines=raw.height, bytes=jpeg.stat().st_size,
+            crop = decoded.crop((x - 7, 6, x + 757, 1063 + trailing))
+        pages.append(dict(page=i, side=side, transfer="JPEG", width=raw.width, expected_lines=retained,
+                          received_lines=retained, jpeg_lines=raw.height, bytes=jpeg.stat().st_size,
                           sha256=scanner_evidence.digest(jpeg), tiff_sha256=scanner_evidence.digest(tiff)))
         scans.mark_edge(crop, "top")
         path = root / "images/Box" / (row["card_id"] + "_" + side + ".jpg")
@@ -47,9 +51,10 @@ def _capture(root, number, shifts):
         row[side + "_file"] = str(path.relative_to(root))
         row[side + "_crop_sha256"] = scanner_evidence.digest(path)
         row[side + "_backing"] = json.dumps(dict(
-            dpi=300, cut=False, raw=dict(leading=13, trailing=118, left=x, right=raw.width - x - 750),
-            saved=dict.fromkeys(scan_backing.EDGES, 7), shadows=[], overhang=dict(leading=0, trailing=0),
-            ends={}, paired=True, paper_end=raw.height, retained=raw.height, extra=0))
+            dpi=300, cut=False, raw=dict(leading=13, trailing=118 - extra, left=x, right=raw.width - x - 750),
+            saved=dict.fromkeys(scan_backing.EDGES, 7) | {"trailing": trailing},
+            shadows=[], overhang=dict(leading=0, trailing=0),
+            ends={}, paired=True, paper_end=retained, retained=retained, extra=extra))
     scanner_evidence.atomic_json(source / "sane.json", dict(
         backend="epsonds-card-v1", mode="native", advertised_modes=["native"], overscan_requested=False,
         verified_window_px=[625, 0, 1296, 1181], verified_dpi=300, verified_color_bits=24,

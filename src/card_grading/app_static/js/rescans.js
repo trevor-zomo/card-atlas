@@ -381,9 +381,73 @@ function pairSummary(card, side, includeCopy = true) {
   const limit = aiGradingPaused(card) ? "AI grading paused" : card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
   return [includeCopy && copyName(card), limit, count != null && count + "/4 " + side + " corners"].filter(Boolean).join(" · ");
 }
+// State only the measurements visible on these two aligned scans. The
+// combined backing record cannot establish which scan supplied a corner.
+function observedPair(data, side, turned) {
+  const edge = data.cut_edge;
+  if (data.side !== side || data.scale_warning || data.corners_seen !== 2 ||
+      !["top","bottom","left","right"].includes(edge) || !Array.isArray(data.cut_edge_candidates) ||
+      data.cut_edge_candidates.length !== 1 ||
+      data.cut_edge_candidates[0] !== edge) return null;
+  const seen = [], missing = [];
+  for (const [code,,label] of CORNERS) {
+    const key = comparisonCorner(code, turned), tip = data.corners[key];
+    const site = side + " " + label.toLowerCase().replace(" ", "-");
+    if (key.includes(edge[0])) {
+      if (tip?.point !== null || tip.reason !== "leading_edge") return null;
+      missing.push(site);
+    } else {
+      if (!Array.isArray(tip?.point) || tip.point.length !== 2 || !tip.point.every(Number.isFinite)) return null;
+      seen.push(site);
+    }
+  }
+  return {seen:siteNames(seen).toLowerCase(), missing:siteNames(missing).toLowerCase()};
+}
+
+// Pass evidence uses native image coordinates. Check both columns before
+// adding any labels. Never distribute the saved group totals between scans.
+function labelCornerSources(sources, cards, face, turned, columns) {
+  if (sources?.version !== 1) return false;
+  const valid = list => Array.isArray(list) && new Set(list).size === list.length &&
+    list.every(code => ["tl","tr","bl","br"].includes(code));
+  const labels = [], seen = new Set(), supported = new Set();
+  for (const [index, owner] of ["target","scan"].entries()) {
+    for (const side of ["front","back"]) {
+      const facts = sources[owner]?.[side], page = incomingPage(cards[index], side);
+      if (!facts || !valid(facts.measured) || !valid(facts.backed) || !valid(facts.review) ||
+          !pixelCount(facts.extra_rows) || facts.extra_rows !== page?.extra ||
+          facts.review.length && !facts.extra_rows ||
+          facts.review.some(code => facts.backed.includes(code)) ||
+          [...facts.review,...facts.backed].some(code => !facts.measured.includes(code)) ||
+          typeof facts.image_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(facts.image_sha256)) return false;
+      if (side !== face) continue;
+      const {cells, data} = columns[index];
+      if (data.side !== face || data.scale_warning || facts.image_sha256 !== data.image_sha256 ||
+          facts.measured.length !== data.corners_seen) return false;
+      for (const [i, [code]] of CORNERS.entries()) {
+        const key = comparisonCorner(code, index === 1 && turned);
+        const point = data.corners[key]?.point;
+        if (!facts.measured.includes(key)) {
+          if (point !== null) return false;
+          continue;
+        }
+        if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isFinite)) return false;
+        // Count each physical corner once, in the orientation of the original.
+        seen.add(code);
+        if (facts.backed.includes(key)) supported.add(code);
+        labels.push([cells[i], facts.backed.includes(key) ? "Backed" :
+          facts.review.includes(key) ? "JPEG review" : "Backing unverified"]);
+      }
+    }
+  }
+  for (const [cell, label] of labels) cell.append(h("br"), h("small", {}, label));
+  return "Selected pair · " + seen.size + "/4 " + face + " corners measured · " + supported.size + " backed";
+}
+
 // Each table belongs to one rendering of the pair. A late response only
 // writes to its own cells, even when the collector changes face or region.
-function scanReadings(original, scan, face, turned, region, requests) {
+function scanReadings(original, scan, face, turned, region, requests, note, alignment) {
+  const columns = [];
   const headings = h("tr", {}, h("th", {scope:"col"}, "Corner"));
   const rows = CORNERS.map(([code, , label]) => {
     const button = h("button", {type:"button", ariaPressed:String(region.value === code),
@@ -416,6 +480,22 @@ function scanReadings(original, scan, face, turned, region, requests) {
           cell.classList.toggle("muted", !tip?.point);
           if (tip?.reason) cell.title = BOUNDARY_REASONS[tip.reason]?.[1] || "";
         });
+        columns[index] = {cells,data};
+        const aligned = alignment();
+        if (!aligned || !columns[0] || !columns[1]) return;
+        const supplied = Object.hasOwn(aligned, "corner_sources");
+        const summary = supplied && labelCornerSources(aligned.corner_sources, [original,scan], face, turned, columns);
+        if (supplied && !summary) {
+          note.replaceChildren("Per-scan backing unavailable. Reopen the comparison to check both scans.");
+          return;
+        }
+        const first = observedPair(columns[0].data, face, false), second = observedPair(columns[1].data, face, turned);
+        if (first && second) note.replaceChildren(first.seen === second.seen ?
+          "Both scans measured only " + first.seen + ". Both exclude the same feed edge · " + first.missing + "." :
+          "In the original orientation · " + original.card_id + " measured " + first.seen +
+            " · " + scan.card_id + " measured " + second.seen);
+        if (!supplied) note.append(" Per-scan backing unavailable.");
+        if (summary) note.prepend(h("strong", {}, summary), h("br"));
       } catch {
         requests.delete(key);
         for (const cell of cells) cell.textContent = "—";
@@ -522,9 +602,21 @@ function showPair(scan, otherCopies, initialFace = "") {
     placement.hidden = !hint;
     placement.replaceChildren(...(hint ? [hint] : []));
     if (linked) {
+      const evidence = linkedBacking(scan, original) && linkedBacking(original, original);
+      const count = evidence ? " · " + evidence.supported.length + "/8 supported" : "";
       saved.replaceChildren(h("strong", {}, cardTitle(original || scan)),
-        original ? "Saved result · " + pairSummary(original, side, false) : "Original unavailable");
-      measurements.replaceChildren(scanReadings(original, scan, side, flipped.has(side), region, readings));
+        original ? "Saved result across linked scans · " + pairSummary(original, side, false) + count : "Original unavailable");
+      const alignedPair = hint && evidence && !manual.has(side);
+      const note = centerText(alignedPair ? "This table shows only the two selected scans." :
+        "Rows follow the displayed images. Match the artwork before comparing physical corners.");
+      const alignment = () => alignedPair && live() && plan.current() && aligned;
+      measurements.replaceChildren(scanReadings(original, scan, side, flipped.has(side), region, readings, note, alignment), note);
+      if (evidence?.review.length) {
+        const pages = linkedReviewPages(scan, evidence, true);
+        measurements.append(centerText(siteNames(evidence.review) + " in " + original.card_id +
+          " orientation · 0.5 mm backing unconfirmed. Inspect the original JPEG rows before another pass."));
+        if (pages.length) measurements.append(h("div", {className:"original-actions"}, pages));
+      }
     }
     foot.replaceChildren();
     if (state.rescan_session?.current?.scan_id === scan.card_id)
@@ -582,7 +674,8 @@ function showPair(scan, otherCopies, initialFace = "") {
     display(face);
     if (!original || !ids.includes(target)) return;
     try {
-      const result = await copyAlignment(scan,original);
+      const sources = linked && linkedBacking(scan, original) && linkedBacking(original, original);
+      const result = await copyAlignment(scan, original, !!sources);
       if (!live()) return;
       aligned = result;
       ready = true;

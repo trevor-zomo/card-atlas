@@ -212,6 +212,47 @@ function originalButtons(card, evidence = null) {
 // Only confirmed rescans share axes. A possible duplicate can also have a
 // same_as value and must keep its own measurements and original pages.
 const primaryScanId = card => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id;
+function linkedBacking(card, first) {
+  if (!card || !first || isRescan(first) || primaryScanId(card) !== first.card_id ||
+      card.protection || awaitingMatch(card) || cardEdits.has(card.card_id) || card.capture_source === "photo" ||
+      card.rescan_blocked || positionConflict(card) || !card.grade_review?.action ||
+      card.backing_sites !== first.backing_sites || card.backing_review !== first.backing_review) return null;
+  const evidence = backingCoverage(card);
+  if (!evidence?.supported || evidence.inconsistent || evidence.conflicts?.length ||
+      [evidence.front,evidence.back].some(page => page?.paired !== true || page.issue)) return null;
+  return evidence;
+}
+
+// Extra rows belong to individual JPEGs. A combined result can ask for
+// inspection even when the selected scan has no extra rows on either face.
+function linkedReviewPages(card, evidence, includeCurrent = false) {
+  if (!evidence?.review?.length) return [];
+  const primary = primaryScanId(card), first = centerCards().get(primary);
+  if (!linkedBacking(first, first) || !linkedBacking(card, first)) return [];
+  const links = [];
+  for (const scan of state.cards) {
+    if (primaryScanId(scan) !== primary || !includeCurrent && scan.card_id === card.card_id) continue;
+    const saved = linkedBacking(scan, first);
+    if (!saved) continue;
+    const ids = [...new Set([primary, card.card_id, scan.card_id])], selection = freezeCards(ids);
+    if (!sameSelection(selection, ids)) continue;
+    for (const face of ["front","back"]) {
+      if (!scan[face + "_original"] || !evidence.review.some(site => site.startsWith(face + " "))) continue;
+      const page = saved[face], extra = extraRows(page);
+      if (!extra || !paperGuides(page, page.retained + extra)) continue;
+      const button = reviewButton(scan.card_id + " · " + nice(face), () => {
+        const current = centerCards();
+        if (!sameSelection(selection, ids) || ids.some(id => !linkedBacking(current.get(id), first)))
+          return toast(copyChanged);
+        return openOriginal(scan, face, page);
+      });
+      button.append(h("small", {}, extra + (extra === 1 ? " unverified row" : " unverified rows")));
+      links.push(button);
+    }
+  }
+  return links;
+}
+
 function rimNotice(card, report, backingShown = false) {
   if (card.protection || card.grade_review?.action === "verify" || !hasRimChecks(card) && !hasRimChecks(report)) return null;
   const primary = primaryScanId(card), {saved, current, sides} = rimLocations(card, report);
@@ -291,6 +332,7 @@ function scanBacking(card, includeRescan = false) {
     counts.map((n, i) => n !== null ? n + "/4 " + (i ? "back" : "front") + " measured" : "").filter(Boolean).join("") ||
     "Measurement unknown";
   const originals = originalButtons(card, evidence);
+  if (linked) originals.push(...linkedReviewPages(card, evidence));
   const advice = backingAdvice(card, evidence, linked);
   return h("div", {className:"paper-summary"},
     h("div", {className:"paper-counts"}, h("strong", {}, measured),
