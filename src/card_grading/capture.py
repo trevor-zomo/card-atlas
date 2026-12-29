@@ -247,6 +247,30 @@ def pair_scans(paths: list[Path], single_sided: bool = False) -> list[CardScan]:
     return _pair_files(paths, single_sided)[0]
 
 
+def _check_folder_sequence(paths: list[Path]) -> None:
+    """Before publishing an alternating folder, verify explicit page ordinals in every format.
+
+    A standalone sort can display an arbitrary subset. An import cannot infer which
+    sides were removed, even when the remaining count is even.
+    """
+    labels = [_said_side(path) for path in paths]
+    if any(labels) and not all(labels):
+        raise CaptureError("Mixed named and unnamed sides. Separate the page sequences before pairing.")
+    numbered = []
+    for path in sorted(paths, key=_natural_key):
+        stem = path.stem.casefold()
+        label = _said_side(path)
+        if label:
+            stem = label[1].strip(" _-")
+        match = re.fullmatch(r"((?:page|scan|capture|sheet)[ _-]?)?(\d+)", stem)
+        if match:
+            numbered.append(match)
+    if numbered and (len({m[1] for m in numbered}) != 1
+                     or [int(m[2]) for m in numbered] != list(range(1, len(paths) + 1))
+                     or all(labels) and len({label[0] for label in labels}) == 1):
+        raise CaptureError("Mixed or missing page numbers. Check the complete sequence before pairing.")
+
+
 def _pair_files(paths: list[Path], single_sided: bool) -> tuple[list[CardScan], bool]:
     """Return the pairs and whether names, rather than page order, established the grouping."""
     ordered = sorted(paths, key=_natural_key)
@@ -829,14 +853,27 @@ def inspect_scanner(device: str) -> dict:
 
 def pair_flagged(row: dict) -> bool:
     """A repair hold follows the capture through edits, jobs and catalogue reopens."""
-    if MISSING_PAGE in (row.get("note") or ""):
+    if MISSING_PAGE in (row.get("note") or "") or unreadable_side(row):
         return True
     try:
         checks = json.loads(row.get("capture_checks") or "[]")
     except (TypeError, ValueError):
         return True
     return not isinstance(checks, list) or any(
-        not isinstance(item, dict) or item.get("code") == "pair" for item in checks)
+        not isinstance(item, dict) or item.get("code") in ("pair", "reuse") for item in checks)
+
+
+def unreadable_side(row: dict) -> bool:
+    return any(row.get(s + "_fragment") and not row.get(s + "_file") for s in ("front", "back"))
+
+
+def reused_source(row: dict) -> bool:
+    """Named sides can be grouped correctly while the same image is assigned to different cards."""
+    try:
+        checks = json.loads(row.get("capture_checks") or "[]")
+    except (TypeError, ValueError):
+        return False  # A malformed record is already blocked by pair_flagged.
+    return isinstance(checks, list) and any(isinstance(i, dict) and i.get("code") == "reuse" for i in checks)
 
 
 def _is_normal_feeder_end(returncode: int, stderr: str) -> bool:
@@ -1380,13 +1417,20 @@ def _mispaired_from(scores: list[tuple[float | None, float | None]], *, odd: boo
     return None
 
 
-def _keep_page(library: Path, page: Path, name: str) -> None:
-    """Keep a scanned page that could not be read in the library, for what can still be made of it."""
-    try:
-        (library / FAILED_SCANS_DIR).mkdir(parents=True, exist_ok=True)
-        shutil.copy2(page, library / FAILED_SCANS_DIR / (name + page.suffix.lower()))
-    except OSError:
-        pass   # the note of the card says that the page could not be read
+def _keep_page(library: Path, page: CroppedPage, row: dict, side: str, publish) -> None:
+    """An unreadable page still belongs to this card. Keep exactly the bytes seen before review."""
+    directory = library / FAILED_SCANS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    source = page.source
+    if not source or not scanner_evidence.matches(source, page.input_sha256):
+        raise CaptureError("A damaged page changed during review. Keep the original files and retry.")
+    name = f"{row['card_id']}_{side}"
+    target = directory / (name + source.suffix.lower())
+    if target.exists() or target.is_symlink():
+        target = directory / f"{name}_{uuid.uuid4().hex}{source.suffix.lower()}"
+    publish(source, target)
+    row[side + "_fragment"] = target.relative_to(library).as_posix()
+    row[side + "_fragment_sha256"] = page.input_sha256
 
 
 FAILED_META_FILE = scanner_evidence.FAILED_META_FILE
@@ -1607,14 +1651,15 @@ class CroppedPage(NamedTuple):
     thumbnail: bytes = b""
     warnings: tuple[str, ...] = ()
     surround: dict | None = None
+    pairing: str = ""
 
 
-def known_pairs(rows: list[dict]) -> dict[str, set[str]]:
+def known_pairs(rows: list[dict], *, include_disputed: bool = False) -> dict[str, set[str]]:
     """Exact source bytes can refute a proposed pair across old loads, never establish a physical copy."""
     result: dict[str, set[str]] = {}
     for row in rows:
         a, b = (row.get(side + "_input_sha256") for side in ("front", "back"))
-        if a and b and not pair_flagged(row):
+        if a and b and (include_disputed or not pair_flagged(row)):
             result.setdefault(a, set()).add(b)
             result.setdefault(b, set()).add(a)
     return result
@@ -1626,16 +1671,22 @@ def conflicting_pairs(loaded: list[list[CroppedPage | None]], rows: list[dict]) 
     The order of the sides is irrelevant. Repeated *complete* pairs still represent
     separate acquisitions until an operator identifies the physical copies.
     """
-    partners = known_pairs([row for row in rows if row.get("source_digest")])
-    candidates = {}
-    for index, (first, second) in enumerate(loaded):
-        if not first or not second or not first.input_sha256 or not second.input_sha256:
-            continue
-        a, b = first.input_sha256, second.input_sha256
+    return conflicting_hashes([(a.input_sha256 if a else "", b.input_sha256 if b else "") for a, b in loaded], rows)
+
+
+def conflicting_hashes(pairs: list[tuple[str, str]], rows: list[dict]) -> set[int]:
+    """Use the same pairing veto at preview, review and final publication."""
+    partners = known_pairs(rows, include_disputed=True)
+    candidates = {i: (a, b) for i, (a, b) in enumerate(pairs) if a and b}
+    for a, b in candidates.values():
         partners.setdefault(a, set()).add(b)
         partners.setdefault(b, set()).add(a)
-        candidates[index] = a, b
     return {index for index, pair in candidates.items() if any(len(partners[face]) > 1 for face in pair)}
+
+
+def folder_conflicts(loaded, rows, mispaired):
+    """A run held for a missing page cannot establish contradictory partners for earlier, intact pairs."""
+    return conflicting_pairs(loaded[:mispaired], rows)
 
 
 REUSED_PAGE = "A scanner page has different partners. Check both faces against the physical cards."
@@ -1685,10 +1736,25 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
     try:
         stamp = _source_stamp(source)
         original_digest = original_digest or scanner_evidence.digest(source)
+    except OSError as error:
+        raise CaptureError("Cannot preserve a source file. Keep the folder and check the original images.") from error
+    try:
         with Image.open(source) as image:
+            if getattr(image, "n_frames", 1) != 1:
+                raise CaptureError("A file contains multiple images. Keep the original and export one file "
+                                   "per side in page order before pairing. Nothing was added.")
             dpi = stated = scans.stated_dpi(image)
             # Save a contradiction before fallback or JPEG export can erase the original axes.
             invalid_scale = not photo and scans.conflicting_dpi(image)
+            frame = scan_backing.window(image.size) or scan_backing.window(image.size[::-1])
+            oriented = False
+            if frame:
+                # Some decoders apply the TIFF orientation during load. Neither display
+                # orientation nor re-exporting a sideways page can establish feeder axes.
+                try:
+                    oriented = image.getexif().get(274, 1) != 1
+                except (OSError, ValueError, TypeError, SyntaxError, struct.error):
+                    oriented = True
             image.load()
             # Match rotations on incoming pixels, before independent edge fitting
             # and JPEG encoding can make identical sides appear different.
@@ -1706,12 +1772,23 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
             surround = None
             if invalid_scale and not protected:
                 surround = {"issue": "dpi"}
-            elif (not photo and not protected and scanner_evidence.PAGE.fullmatch(source.name)
-                    and (expected := scan_backing.window(image.size))):
-                surround = scan_backing.incoming(analysis, expected, stated, note == NOTE_CUT_OFF)
+            elif not photo and not protected and frame:
+                # A renamed page must not evade the DPI, padding and backing checks.
+                # Only a verified companion can positively establish supported sites.
+                if not stated or abs(stated - frame) > 1:
+                    surround = {"issue": "dpi"}
+                elif oriented or not scan_backing.window(image.size):
+                    surround = {"issue": "orientation", "dpi": frame}
+                else:
+                    surround = scan_backing.incoming(analysis, frame, stated, note == NOTE_CUT_OFF)
             del analysis
     except (OSError, ValueError, Image.DecompressionBombError) as error:
-        return CroppedPage(None, f"the scan could not be read ({error})", source, None, "", "", "")
+        frozen = kept.with_suffix(".unreadable" + source.suffix.lower())
+        shutil.copy2(source, frozen)
+        if _source_stamp(source) != stamp or not scanner_evidence.matches(frozen, original_digest):
+            raise CaptureError("The damaged scan changed or could not be saved. Keep the source folder.") from error
+        return CroppedPage(None, f"the scan could not be read ({error})", source, None, "", "", "",
+                           source=frozen, source_stamp=stamp, input_sha256=original_digest)
     if _source_stamp(source) != stamp:
         raise CaptureError("The source image changed during import. Check the original pages.")
     warnings = []
@@ -1760,7 +1837,8 @@ def _stage_sources(pages: list[CroppedPage | None]) -> None:
             raise CaptureError("Cannot archive this image format. Save the pages as JPEG, PNG or TIFF.")
         staged = page.path.with_suffix(f".source.{suffix}")
         shutil.copyfile(page.source, staged)
-        if _source_stamp(page.source) != page.source_stamp:
+        if (_source_stamp(page.source) != page.source_stamp
+                or not scanner_evidence.matches(staged, page.input_sha256)):
             raise CaptureError("An original image changed during import. Check the folder and try again.")
         pages[i] = page._replace(source=staged)
 
@@ -1773,8 +1851,10 @@ def _keep_sources(library: Path, row: dict, pages: list[CroppedPage | None], swa
     directory.mkdir(parents=True, exist_ok=True)
     sides = ("back", "front") if swapped else ("front", "back")
     for number, (side, page) in enumerate(zip(sides, pages, strict=True), 1):
-        if page is None or not page.source:
+        if page is None or not page.path or not page.source:
             continue
+        if not scanner_evidence.matches(page.source, page.input_sha256):
+            raise CaptureError("The staged original changed during review. Keep all source files and try again.")
         target = directory / f"{row['card_id']}_source_{number}{page.source.suffix}"
         if target.exists() or target.is_symlink():
             raise CaptureError("This original page is already saved. Check the library.")
@@ -1854,7 +1934,8 @@ def _publishing(library: Path, transfer: scanner_evidence.Load | None):
             except Exception:
                 pass
             else:
-                live = {r.get(k) for r in rows for k in ("front_file", "back_file", "front_original", "back_original")}
+                live = {r.get(k) for r in rows for k in ("front_file", "back_file", "front_original", "back_original",
+                                                          "front_fragment", "back_fragment")}
                 for path, stamp in created.items():
                     with contextlib.suppress(OSError):
                         if path.relative_to(library).as_posix() not in live and _source_stamp(path) == stamp:
@@ -1892,11 +1973,11 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     try:
         cropped = pool.map(lambda page: None if page[2] is None else _crop_page(
             page[2], fallback_dpi, crops / f"card_{page[0]:05d}_{page[1]}.tif", stop_event,
-            portrait=not preserve_sides, photo=photo, protected=protected,
+            portrait=not preserve_sides, photo=photo or card_scans[page[0]].replacement, protected=protected,
             original_digest=transfer.record["files"][page[2].name] if transfer else "",
             check_page=bool(transfer and not on_check)), pages)
         for (index, side, _), result in zip(pages, cropped, strict=True):
-            loaded[index][side] = result
+            loaded[index][side] = result._replace(pairing=card_scans[index].pairing) if result else None
             if side == 1 and on_progress is not None:
                 on_progress(index + 1, total, "")
     finally:
@@ -1916,8 +1997,9 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     swaps = [False] * len(loaded) if preserve_sides else backs_first(margins)
     archived = bool(load_id and card_scans and all(
         page.parent == library / scanner_evidence.ARCHIVES / load_id for _, _, page in pages if page))
+    folder_upload = any(card.pairing for card in card_scans)
     for sides in loaded:
-        if not archived and (protected or any(page and page.protected for page in sides)):
+        if not archived and (folder_upload or protected or any(p and p.protected for p in sides)):
             _stage_sources(sides)
     if on_check:
         stamps = {p.path: _source_stamp(p.path) for pair in loaded for p in pair if p and p.path}
@@ -1974,15 +2056,18 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
         rows, fingerprints = [], {}
         previous_pairs = known_pairs(existing)
-        contested = conflicting_pairs(ordered, existing) if transfer else set()
+        contested = conflicting_pairs(ordered, existing) if transfer else (
+            folder_conflicts(ordered, existing, mispaired) if folder_upload else set())
         for index, sides in enumerate(ordered):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
                    "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             if protected or any(p and p.protected for p in sides):
                 row["protection"] = protection.MANUAL if protected else protection.DETECTED
-                if not archived:
-                    _keep_sources(library, row, loaded[index], swaps[index], publish)
+            if not archived and (folder_upload or row.get("protection")):
+                _keep_sources(library, row, loaded[index], swaps[index], publish)
+                if folder_upload:
+                    row["folder_originals"] = "yes"
             if transfer:
                 row["source_digest"] = transfer.record["source_digest"]
                 row["manifest_sha256"] = manifest_digest
@@ -1999,10 +2084,10 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                 if scanned is None:
                     notes.append(f"no {side} image")
                     continue
-                kept, note, dpi, size = scanned.path, scanned.note, scanned.dpi_or_source, scanned.size
-                if kept is None:   # ``dpi`` is the page here
+                kept, note, size = scanned.path, scanned.note, scanned.size
+                if kept is None:
                     notes.append(f"{side}: {note}")
-                    _keep_page(library, dpi, f"{card_id}_{side}")
+                    _keep_page(library, scanned, row, side, publish)
                     continue
                 file_name = f"{card_id}_{side}.jpg"
                 jpeg, fingerprint = staged[kept]
@@ -2011,7 +2096,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
-                if transfer:
+                if transfer or folder_upload:
                     row[f"{side}_crop_sha256"] = scanner_evidence.digest(jpeg)
                 if scanned.surround:
                     recorded = scanned.surround | {"paired": paired}
@@ -2039,10 +2124,13 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             row[SIDES_COLUMN] = SIDES_CHECKED
             issues = list(checks.get(index + 1) or [])
             for side, page in zip(("front", "back"), sides, strict=True):
-                warnings = page.warnings if page and page.path else ("missing",) if transfer else ()
+                warnings = page.warnings if page and page.path else ("missing",) if transfer or page else ()
                 issues.extend({"code": code, "side": side} for code in warnings)
-            warning = pair_warning(sides, previous_pairs) or (REUSED_PAGE if index in contested else "")
-            if warning and transfer:
+            reused = index in contested and card_scans[index].pairing == "named"
+            if reused and not any(w["code"] == "reuse" for w in issues):
+                issues.append({"code": "reuse", "side": ""})
+            warning = pair_warning(sides, previous_pairs) or (REUSED_PAGE if index in contested and not reused else "")
+            if warning and (transfer or folder_upload):
                 # A persistent pair hold blocks identification and grading until repair.
                 row["note"] = "; ".join(filter(None, (row["note"], warning)))
             if ((warning or (mispaired is not None and index >= mispaired))
@@ -2053,11 +2141,12 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             issues = [w for w in issues if w["code"] != "miscut"]
             if issues:
                 row["capture_checks"] = json.dumps([{"code": w["code"], "side": w["side"]} for w in issues])
-                if any(w["code"] == "pair" for w in issues):
+                if any(w["code"] in ("pair", "reuse") for w in issues):
                     row["identify_note"] = "Check that both scans belong to the same card before identifying it."
+                    row["status"] = STATUS_REVIEW
             # A feeder-start warning alone says nothing about how the sheet was cut.
             if (not notes and not photo and not card_scans[index].replacement
-                    and not any(w["code"] == "pair" for w in issues)
+                    and not any(w["code"] in ("pair", "reuse") for w in issues)
                     and possible_miscut(sides)):
                 row["miscut"] = miscut.REVIEW
             if pairing := card_scans[index].pairing:
@@ -2164,6 +2253,12 @@ def import_folder(folder: Path, library: Path, batch: str, single_sided: bool = 
             photo, preserve_sides = False, False
     # FastFoto's names say which images belong together; pages that only alternate must come in twos
     pairs, named = _pair_files(paths, single_sided)
+    if not photo and not named and not single_sided:
+        _check_folder_sequence(paths)
+    # Folder imports and uploads have identical evidence requirements, regardless of extension.
+    if not photo and not transfer:
+        pairing = "fronts" if single_sided else "named" if named else "alternating"
+        pairs = [CardScan(pair.front, pair.back, pairing) for pair in pairs]
     rows = import_cards(pairs, library, batch, dpi=dpi, turned_sides=turned_sides,
                         odd_pages=not single_sided and not named and len(paths) % 2 == 1,
                         by_order=not single_sided and not named and not (transfer and transfer.verified_transfer),

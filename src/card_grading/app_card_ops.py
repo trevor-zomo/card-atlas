@@ -110,7 +110,7 @@ class CardOpsMixin:
         row = next((r for r in rows if r["card_id"] == cid), None)
         if row and side in ("front", "back"):
             paired = scan_backing.read(row, side).get("paired") is True
-            if paired and not intact_originals(self.library, row):
+            if (paired or row.get("folder_originals")) and not intact_originals(self.library, row):
                 raise ApiError("The original transfer changed. Check the saved files.", HTTPStatus.CONFLICT)
             if path := capture.archived_source(self.library, row, side):
                 if paired:
@@ -661,6 +661,8 @@ class CardOpsMixin:
                 return self._card_result(row, rows)
             if capture.pair_flagged(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
+            if not intact_sources(self.library, row):
+                raise ApiError("Restore both original images before saving this reading.", HTTPStatus.CONFLICT)
             if card_id in identity_drafts.held_ids(self.library, [row]):
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
                                HTTPStatus.CONFLICT)
@@ -748,7 +750,7 @@ class CardOpsMixin:
             activity.check_version(row, version)
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
-            if not scanner_evidence.intact_crop(self.library, row, side):
+            if not intact_sources(self.library, row):
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
                 capture.keep_original(self.library, row[f"{side}_file"])
@@ -772,6 +774,8 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
+            if not intact_sources(self.library, row):
+                raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             with activity.media(self.library, activity.image_paths([row], ("front", "back"))) as saved:
                 try:
                     capture.swap_sides(self.library, row)

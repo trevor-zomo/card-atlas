@@ -109,7 +109,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
         row = json.loads(data)
-        if not row.get("source_digest") and row.get("capture_source") == "photo":
+        if not row.get("source_digest") and not row.get("folder_originals") and row.get("capture_source") == "photo":
             continue
         for side in ("front", "back"):
             crop = Path(row.get(side + "_file") or "")
@@ -118,6 +118,8 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
             page = Path(row.get(side + "_original") or "")
             if scanner_evidence.archived_page(page, row.get("load_id") or ""):
                 archives.add(library / page.parent)
+                names.add(library / page)
+            elif row.get("folder_originals") and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts:
                 names.add(library / page)
     return tuple(sorted(names)), tuple(sorted(a / "manifest.json" for a in archives))
 

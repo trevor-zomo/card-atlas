@@ -788,7 +788,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     if not catalogue_exists(library):
         raise IdentifyError(f"{library} has no catalogue: scan or import cards first")
     rules = load_watchlist(library)
-    _, rows = read_catalogue(catalogue_path)
+    from card_grading import activity, app_cards, catalogue, grader, sets  # these modules build on this one
+    with catalogue_lock(library):
+        activity.recover(library)
+        _, rows = read_catalogue(catalogue_path)
     held = identity_drafts.held_ids(library, rows)
     todo = [row for row in rows
             if row["card_id"] not in held and (batch is None or row["batch"] == batch)
@@ -801,9 +804,6 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
 
     # What was read holds when it gives a code, also once the list of its set has had its say
     # (which puts a letter right, and knows a number that belongs to another player)
-    from card_grading import activity, app_cards, catalogue, grader, sets  # here: those modules build on this one
-    with catalogue_lock(library):
-        activity.recover(library)   # (photos that a run turned which was ended before it could save that)
     try:
         checklist = sets.load_checklist(library)
     except sets.SetError:
@@ -825,6 +825,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         sampled[load_key(row)] = sampled.get(load_key(row), 0) + 1
         (first if sampled[load_key(row)] <= LOAD_SAMPLE else later).append(row)
     ways: dict[str, tuple[int, int | None]] = {}   # how the sides of the cards that were read had to be turned
+    restore = "The saved scan could not be opened unchanged. Restore the original images before identifying."
+    changed_media: set[str] = set()
 
     def likely(row: dict) -> tuple[int, int] | None:
         """How the fronts and the backs of a card's load mostly lie, from its first cards."""
@@ -844,6 +846,13 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 turns, images = {}, set()
                 for row in current:
                     result, to_turn = results.get(row["card_id"], (None, {}))
+                    if result is not None and (pair_flagged(row) or not app_cards.intact_sources(library, row)):
+                        results.pop(row["card_id"], None)
+                        if row["card_id"] in read:
+                            read.discard(row["card_id"])
+                            changed_media.add(row["card_id"])
+                            unread.append(restore)
+                        continue
                     if result and keeps(row, result):   # (it may have been read on the phone meanwhile)
                         to_turn = {}
                         results[row["card_id"]] = {}, to_turn
@@ -868,6 +877,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         of_loads = sets.load_sets(current, checklist)
         to_measure = set()
         for row in current:
+            if (row["card_id"] in changed_media and not row.get("identify_note")
+                    and not any(row.get(k) for k in (*CODE_FIELDS, READ_BY_COLUMN))
+                    and not app_cards.intact_sources(library, row)):
+                row["identify_note"] = restore
             result = results.get(row["card_id"], (None, {}))[0]
             if result is not None and row.get(READ_BY_COLUMN) != BY_HAND and row["card_id"] not in held_now:
                 if row.get("card_code"):
@@ -928,6 +941,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, dict, str] | None:
         if ending.is_set():
             return None
+        if not app_cards.intact_sources(library, row):
+            return None, {}, restore
         return _identify_row(row, library, url, model, back_rotation, turn_images, likely=guess, verified=verified,
                              found=ways)
 
@@ -955,7 +970,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     result, to_turn, problem = {} if anything else None, {}, result["identify_note"]
                 if result is None:
                     unread.append(problem)
-                    in_a_row += 1
+                    if problem == restore:
+                        changed_media.add(card_id)
+                    else:
+                        in_a_row += 1
                 else:
                     read.add(card_id)
                     in_a_row = 0
@@ -978,6 +996,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     alerts = [row for row in current if row.get(ALERT_COLUMN) and (batch is None or row["batch"] == batch)]
     if unread:
         problem = f"{len(unread)} card(s) could not be read: {unread[-1]}"
+        if not read and len(changed_media) == len(unread):
+            raise IdentifyError(problem)
         if in_a_row >= MAX_UNREAD_IN_A_ROW or not read:
             raise IdentifyError(
                 f"{problem}. " + (f"{len(read)} card(s) were read before that and are saved. " if read else "")

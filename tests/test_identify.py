@@ -70,7 +70,7 @@ def test_what_cannot_be_read_leaves_the_card_without_a_code():
     assert row["identify_note"] == "no team could be read; no player position could be read"
 
 
-def make_library(tmp_path, cards=2):
+def make_library(tmp_path, cards=2, *, legacy=False):
     library = tmp_path / "library"
     folder = tmp_path / "scans"
     folder.mkdir()
@@ -80,7 +80,10 @@ def make_library(tmp_path, cards=2):
             image = Image.new("RGB", (750, 1050), (145, 60, 40) if suffix else (200, 40, 40))
             image.paste((255, 255, 255), (0, 0, 60, 60))   # the top left corner of the card
             image.save(folder / f"box_{number:04d}{suffix}.jpg", dpi=(300, 300))
-    capture.import_folder(folder, library, "box01")
+    if legacy:  # Exercise pre-archive libraries whose JPEGs are deliberately changed after ingestion.
+        capture.import_cards(capture.pair_scans(list(folder.iterdir())), library, "box01")
+    else:
+        capture.import_folder(folder, library, "box01")
     return library, folder
 
 
@@ -156,7 +159,7 @@ def test_library_is_identified_and_stays_usable_for_scanning(tmp_path, monkeypat
 
 
 def test_it_does_not_matter_which_way_round_a_card_was_scanned(tmp_path, monkeypatch):
-    library, _ = make_library(tmp_path, cards=3)
+    library, _ = make_library(tmp_path, cards=3, legacy=True)
     rows = read_catalogue(library)
     # the first card is upside down, the second lies on its side, the third is the right way up
     for row, turns in zip(rows, [(180, 180), (90, 270), (0, 0)], strict=True):
@@ -556,7 +559,7 @@ def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_betw
 def test_a_photo_that_the_owner_turned_while_it_was_read_is_left_as_it_is(tmp_path, monkeypatch):
     from card_grading import app
 
-    library, _ = make_library(tmp_path, cards=1)
+    library, _ = make_library(tmp_path, cards=1, legacy=True)
     (row,) = read_catalogue(library)
     with Image.open(library / row["front_file"]) as image:
         image.rotate(180).save(library / row["front_file"], dpi=(300, 300))   # it was scanned upside down
@@ -605,7 +608,7 @@ def test_reading_again_takes_nothing_away_when_nothing_can_be_read(tmp_path, mon
 @pytest.mark.parametrize("unread", [
     ("player", "team", "card_number", "year", "brand"), ("card_number",), ("brand",), ("year", "card_number")])
 def test_reading_less_the_second_time_takes_nothing_away(tmp_path, monkeypatch, unread):
-    library, _ = make_library(tmp_path)
+    library, _ = make_library(tmp_path, legacy=True)
     fake_model(monkeypatch)
     identify.identify_library(library)
     before = read_catalogue(library)
@@ -743,7 +746,7 @@ def test_a_run_can_be_stopped_and_an_image_that_cannot_be_opened_is_the_cards_pr
 
 
 def test_later_cards_of_a_load_are_only_asked_whether_they_lie_as_the_first(tmp_path, monkeypatch):
-    library, _ = make_library(tmp_path, cards=8)
+    library, _ = make_library(tmp_path, cards=8, legacy=True)
     rows = read_catalogue(library)
     # the sixth card lies the other way round than the rest of the load, the seventh on its side
     for row, turn in ((rows[5], 180), (rows[6], 90)):

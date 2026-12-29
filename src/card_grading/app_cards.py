@@ -493,7 +493,34 @@ def intact_sources(library: Path, row: dict) -> bool:
 
 def intact_originals(library: Path, row: dict) -> bool:
     """Check the two page files for this card and the receipt they depend on, not other cards in the load."""
+    if capture.unreadable_side(row):
+        return False
+    if row.get("folder_originals") and row.get("source_digest"):
+        return False
     if not row.get("source_digest"):
+        if row.get("folder_originals") == "yes":
+            # These are the bytes the client supplied. They do not establish a private Epson transfer.
+            if (row.get("scan_pairing") not in ("named", "alternating", "split_odd", "fronts")
+                    or (row.get("scan_pairing") == "fronts" and row.get("back_file")
+                        and row.get("capture_source") != "photo")
+                    or row.get("manifest_sha256")):
+                return False
+            for side in ("front", "back"):
+                if scan_backing.read(row, side).get("paired"):
+                    return False
+                if not row.get(side + "_file"):
+                    if row.get(side + "_original"):
+                        return False
+                    continue
+                relative = Path(row.get(side + "_original") or "")
+                if (relative.parent != Path(capture.ORIGINALS_DIR) / (row.get("batch") or "")
+                        or scanner_evidence.archived_page(relative, row.get("load_id") or "")):
+                    return False
+                source = capture.archived_source(library, row, side)
+                if (not source or not row.get(side + "_crop_sha256")
+                        or not scanner_evidence.matches(source, row.get(side + "_input_sha256"))):
+                    return False
+            return True
         return not (row.get("manifest_sha256") or any(
             scan_backing.read(row, side).get("paired") or row.get(side + "_crop_sha256")
             or scanner_evidence.archived_page(Path(row.get(side + "_original") or ""), row.get("load_id") or "")

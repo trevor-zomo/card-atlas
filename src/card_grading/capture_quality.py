@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import io
 import json
 import secrets
@@ -26,6 +27,7 @@ GUIDANCE = {
     "edge": ("Check the edges", "Step back until there is space around all four edges."),
     "corner": ("A corner may be missing", "Keep all four corners visible against a plain background."),
     "pair": ("Check both sides", PAIR),
+    "reuse": ("A file appears on different cards", capture.REUSED_PAGE),
     "miscut": ("Possible miscut", "Check both faces for adjacent artwork. Keep the full border for review."),
     "duplicate": ("Possible duplicate", "Compare the copies before adding another scan."),
     "missing": ("Missing image", "Retake this side or add it later in Scan repair."),
@@ -61,9 +63,13 @@ def decode_image(encoded: object, label: str, *, source: bool = False) -> bytes:
         raise ApiError(f"{label}: invalid base64 image data") from error
     try:
         with Image.open(io.BytesIO(raw)) as img:
+            if getattr(img, "n_frames", 1) != 1:
+                raise ApiError(f"The {label} contains multiple images. Export one file per side in page order.")
             dpi = scans.stated_dpi(img)
             img.load()
-            if source and img.format in capture.SOURCE_EXTENSIONS:
+            if source:
+                if img.format not in capture.SOURCE_EXTENSIONS:
+                    raise ApiError(f"Choose an original JPEG, TIFF, PNG, BMP or WebP file for the {label}.")
                 return raw
             capture.turn_as_held(img)
             return jpeg(img.convert("RGB"), dpi=(dpi, dpi) if dpi else None)
@@ -308,17 +314,24 @@ def check(app, options: dict) -> dict:
     cards = options.get("cards")
     if not isinstance(cards, list) or not 1 <= len(cards) <= MAX_UPLOAD_CARDS:
         raise ApiError(f"Choose between 1 and {MAX_UPLOAD_CARDS} cards.")
-    known = index(app.library, read_catalogue(app.library)[1])
+    rows = read_catalogue(app.library)[1]
+    known = index(app.library, rows)
     pairing = scan_pairing(options, cards) if "scan_pairing" in options else ""
+    pairs = []
     scores = []
     results = []
     for number, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             raise ApiError("Choose a front image for each card.")
-        images, notes = {}, {}
+        images, notes, digests = {}, {}, {}
         for side in SIDES:
             if side == "front" or card.get(side):
-                images[side], notes[side] = photo(card.get(side), f"card {number} {side}", declared=declared)
+                raw = decode_image(card.get(side), f"card {number} {side}", source=True)
+                images[side], notes[side], _ = cropped_photo(raw, declared=declared)
+                if pairing:
+                    digests[side] = hashlib.sha256(raw).hexdigest()
+        if pairing:
+            pairs.append((digests["front"], digests.get("back", "")))
         if pairing == "alternating":
             scores.append(tuple(capture.picture_score(images[s]) if s in images else None for s in SIDES))
         flags = inspect_pair(app.library, images, notes, known, second=bool(options.get("second_look")),
@@ -327,6 +340,11 @@ def check(app, options: dict) -> dict:
     start = 0 if pairing == "split_odd" else None
     if scores:
         start = capture._mispaired_from(scores, odd=not cards[-1].get("back"))
+    if pairs:
+        code = "reuse" if pairing == "named" else "pair"
+        for i in capture.conflicting_hashes(pairs[:start], rows):
+            if not any(w["code"] == code for w in results[i]["issues"]):
+                results[i]["issues"].append(issue(code, advice=capture.REUSED_PAGE))
     if start is not None:
         for result in results[start:]:
             if not any(w["code"] == "pair" for w in result["issues"]):
@@ -343,9 +361,11 @@ def load_review(app, job, options):
         rows = read_catalogue(app.library)[1]
         known = index(app.library, rows)
         previous = capture.known_pairs(rows)
+        pairing = next((p.pairing for pages in loaded for p in pages if p and p.pairing), "")
         numbered = any(page and page.source and scanner_evidence.PAGE.fullmatch(page.source.name)
                        for pages in loaded for page in pages)
-        contested = capture.conflicting_pairs(loaded, rows) if numbered else set()
+        contested = capture.conflicting_pairs(loaded, rows) if numbered else (
+            capture.folder_conflicts(loaded, rows, mispaired) if pairing else set())
         flagged = {}
         for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
             if job.stop.is_set() or app._closed.is_set():
@@ -364,7 +384,11 @@ def load_review(app, job, options):
                     notes[side] = page.note
             issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
-            warning = capture.pair_warning(pages, previous) or (capture.REUSED_PAGE if i - 1 in contested else "")
+            reused = i - 1 in contested and pairing == "named"
+            if reused:
+                issues.append(issue("reuse"))
+            warning = capture.pair_warning(pages, previous) or (
+                capture.REUSED_PAGE if i - 1 in contested and not reused else "")
             if warning:
                 if not any(w["code"] == "pair" for w in issues):
                     issues.append(issue("pair", advice=warning))

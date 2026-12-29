@@ -87,7 +87,7 @@ def intact_crop(library: Path, row: dict, side: str) -> bool:
     """Bind the displayed and graded JPEG to the transfer or its last deliberate edit."""
     expected = row.get(side + "_crop_sha256")
     relative = row.get(side + "_file")
-    if not expected and not row.get("source_digest"):
+    if not expected and not row.get("source_digest") and not row.get("folder_originals"):
         return True  # Older, ordinary library photos predate the scanner archive.
     if not relative:
         return not (expected or row.get(side + "_original") or row.get(side + "_backing"))
@@ -107,7 +107,7 @@ def require_crop(library: Path, row: dict, side: str) -> None:
 
 def record_crop(library: Path, row: dict, side: str) -> None:
     """Only called after an intentional write, never as a repair for failed validation."""
-    if row.get("source_digest") or row.get(side + "_crop_sha256"):
+    if row.get("source_digest") or row.get("folder_originals") or row.get(side + "_crop_sha256"):
         row[side + "_crop_sha256"] = digest(library / row[side + "_file"])
 
 

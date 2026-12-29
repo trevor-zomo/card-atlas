@@ -244,9 +244,26 @@ def _replayed_bytes(root: Path, relative: str) -> bytes:
 
 def _exact_replay(library: Path, first: dict, again: dict) -> bool:
     """Only reuse identical files. Even two perfectly aligned prints can be different copies."""
+    from card_grading.app_cards import intact_sources
+
     root = library.resolve()
-    if any(r.get("front_original") or r.get("back_original") for r in (first, again)):
-        return False  # A new physical acquisition always requires a copy decision, even for matching crops.
+    if (first.get("folder_originals") or "") != (again.get("folder_originals") or ""):
+        return False
+    if again.get("rescan_target") or again.get("rescan_step"):
+        # Only old in-place reviews may point to the same two library paths. A
+        # separately submitted directed pass always needs a physical copy check.
+        if again.get("folder_originals") or any(first.get(k) != again.get(k) for k in ("front_file", "back_file")):
+            return False
+    for row in (first, again):
+        if row.get("source_digest") or row.get("front_backing") or row.get("back_backing"):
+            return False  # A physical acquisition always requires its own copy decision.
+        if row.get("front_original") or row.get("back_original") or row.get("folder_originals"):
+            # A deliberate replay of a pair of digital files can also have local archive
+            # copies. Require both input digests and both actual files, never just the crops.
+            if row.get("folder_originals") != "yes":
+                return False
+        if capture.pair_flagged(row) or not intact_sources(library, row):
+            return False
     if first.get("front_input_sha256") == first.get("back_input_sha256"):
         return False  # Repeated versions of one face cannot prove an exact duplex replay.
     try:

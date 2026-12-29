@@ -126,7 +126,10 @@ def test_a_side_that_is_missing_by_its_name_is_not_a_page_that_the_feeder_lost(t
     folder, library = tmp_path / "scans", tmp_path / "library"
     # (the third lay the other way up, as every card does from a lost page on)
     for number, name in enumerate(("front1", "front2", "back3", "front3", "back1")):
-        save(photo_card(number) if name in ("front1", "front2", "back3") else print_card(), folder / f"{name}.png")
+        image = photo_card(number) if name in ("front1", "front2", "back3") else print_card()
+        if name == "front3":
+            image.paste((64, 64, 64), (80, 80, 210, 85))  # Distinct backs, as in separate captures.
+        save(image, folder / f"{name}.png")
     rows = capture.import_folder(folder, library, "named")
     assert [(bool(row["back_file"]), row["status"], row["note"]) for row in rows] == [
         (True, "ok", ""), (False, "needs_review", "no back image"), (True, "ok", "")]
@@ -211,6 +214,8 @@ def test_what_a_photo_says_of_its_print_does_not_say_how_large_the_card_is(tmp_p
     folder, library = tmp_path / "photos", tmp_path / "library"
     folder.mkdir()
     for number in (1, 2):
+        if number == 2:
+            photo.paste((40, 160, 60), (800, 1100, 1900, 3060))  # A different face on the same table.
         photo.save(folder / f"DSC_{number}.jpg", dpi=(300, 300), exif=exif)
     (row,) = capture.import_folder(folder, library, "photos")
     assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
@@ -227,7 +232,11 @@ def test_photos_that_are_sent_from_a_phone_are_cropped_to_their_cards(tmp_path, 
     data = io.BytesIO()                                     # (no note of a camera: only that it is 14 inches wide)
     on_table(make_card((200, 40, 40), size=(1700, 2380)), (2800, 4200), (500, 900)).save(data, "JPEG", dpi=(200, 200))
     side = base64.b64encode(data.getvalue()).decode()
-    api.upload_cards({"cards": [{"front": side, "back": side}], "batch": "phone"})
+    reverse = io.BytesIO()
+    back_image = on_table(make_card((40, 160, 60), size=(1700, 2380)), (2800, 4200), (500, 900))
+    back_image.save(reverse, "JPEG", dpi=(200, 200))
+    back = base64.b64encode(reverse.getvalue()).decode()
+    api.upload_cards({"cards": [{"front": side, "back": back}], "batch": "phone"})
     (row,) = app.read_catalogue(tmp_path)[1]
     assert (row["status"], row["note"], row["dpi"]) == ("ok", "", "")
     for file in (row["front_file"], row["back_file"]):
@@ -300,7 +309,7 @@ def test_a_card_has_a_resolution_in_the_catalogue_when_both_of_its_sides_state_i
 def test_a_folder_with_pictures_that_cannot_be_read_adds_nothing(tmp_path):
     folder, library = tmp_path / "photos", tmp_path / "library"
     for number in range(4):
-        save(photo_card(number) if number % 2 == 0 else print_card(), folder / f"IMG_{number + 1}.jpg")
+        save(photo_card(number) if number % 2 == 0 else print_card(number), folder / f"IMG_{number + 1}.jpg")
     # what a Mac leaves beside every file on a disk of another system is no picture
     (folder / "._IMG_1.jpg").write_bytes(b"\0\5\x16\7")
     (folder / "IMG_2.jpg").rename(folder / "IMG_2.HEIC")
@@ -530,7 +539,7 @@ def test_the_card_scanner_is_preferred_over_other_scanners(tmp_path, monkeypatch
 
 def test_pages_that_state_no_resolution_get_the_scan_resolution(tmp_path, monkeypatch):
     card = make_card((200, 40, 40), size=(750, 1050))
-    run, _ = fake_scanimage([card, card], page_dpi=None)
+    run, _ = fake_scanimage([card, print_card()], page_dpi=None)
     monkeypatch.setattr(capture.subprocess, "run", run)
     capture.main(["--confirm-loose", "--library", str(tmp_path), "--batch", "box05"])
     assert [(row["status"], row["dpi"]) for row in read_catalogue(tmp_path)] == [("ok", "300")]
@@ -584,11 +593,13 @@ def photo_card(seed):
     return card
 
 
-def print_card():
+def print_card(index=0):
     """A card whose inside is lines of small print in one ink, as a back is."""
     card = make_card((215, 190, 60))
     for top in range(60, 990, 12):
         card.paste((30, 30, 30), (70, top, 680, top + 5))
+    if index:
+        card.paste((30, 30, 30), (80, 80, 120 + index * 30, 84))
     return card
 
 
@@ -596,7 +607,7 @@ def test_cards_that_were_loaded_face_down_get_their_sides_the_right_way(tmp_path
     folder, library = tmp_path / "pages", tmp_path / "library"
     one_ink = make_card((215, 190, 60))
     for number in range(3):                                                     # back first, then front
-        save(print_card(), folder / f"page_{2 * number + 1:03d}.png")
+        save(print_card(number), folder / f"page_{2 * number + 1:03d}.png")
         save(photo_card(number), folder / f"page_{2 * number + 2:03d}.png")
     # a card with as little to see on one side as on the other is taken to lie as the others of the load do
     save(one_ink, folder / "page_007.png")
@@ -633,7 +644,8 @@ def test_cards_from_before_the_sides_were_told_apart_are_put_right(tmp_path):
     for number in range(2):
         save(photo_card(number), folder / f"page_{2 * number + 1:03d}.png")
         save(print_card(), folder / f"page_{2 * number + 2:03d}.png")
-    capture.import_folder(folder, library, "old01")
+    # The older library had neither side markers nor a digest of its current crop.
+    capture.import_cards(capture.pair_scans(list(folder.iterdir())), library, "old01")
     rows = read_catalogue(library)
     # as the first card was saved before: its back as its front, and no word about its sides
     for row in rows:
@@ -758,7 +770,7 @@ def feeder(monkeypatch, pages, error=""):
 
 
 def test_a_page_that_the_feeder_lost_is_noticed_in_the_scan_itself(tmp_path, monkeypatch):
-    pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card())]
+    pages = [side for number in range(4) for side in (photo_card(number).rotate(180), print_card(number))]
     del pages[3]                                                                # the back of the second card
     feeder(monkeypatch, pages)
     rows = capture.scan_into_library(tmp_path, "gap01", operator_confirmed=True)
@@ -811,7 +823,7 @@ def test_two_cards_for_one_rescan_are_held(tmp_path, monkeypatch):
 
 def test_a_page_that_is_missing_in_the_middle_of_a_load_is_noticed(tmp_path):
     folder, library = tmp_path / "pages", tmp_path / "library"
-    pages = [side for number in range(4) for side in (photo_card(number), print_card())]
+    pages = [side for number in range(4) for side in (photo_card(number), print_card(number))]
     del pages[3]                                                                # the back of the second card
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
@@ -895,7 +907,7 @@ def test_remote_folder_checks_odd_sequences_before_and_after_queuing(tmp_path, m
     monkeypatch.setattr(api, "_go_on", lambda: None)
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("unexpected scanner call"))
     pages = [base64.b64encode(capture_quality.jpeg(side, dpi=(300, 300))).decode()
-             for number in range(4) for side in (photo_card(number), print_card())]
+             for number in range(4) for side in (photo_card(number), print_card(number))]
     del pages[3]
     cards = [{"front": p[0], "back": p[1] if len(p) > 1 else None}
              for p in (pages[i:i + 2] for i in range(0, len(pages), 2))]
@@ -963,7 +975,9 @@ def test_swapped_sides_take_their_originals_with_them(tmp_path):
 
 def test_a_copy_that_was_cut_short_is_not_kept_as_the_original(tmp_path, monkeypatch):
     library = tmp_path / "library"
-    (row,) = add_cards(tmp_path, library, "box01")
+    source = tmp_path / "legacy.png"
+    save(photo_card(0), source)
+    (row,) = capture.import_cards([capture.CardScan(source, None)], library, "box01")
 
     def cut_short(source, target):
         Path(target).write_bytes(b"half")
@@ -1071,7 +1085,7 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
     # ... its size is in its row, and so is that of a mini that went in short edge first, of which a part is seen
     folder, library = tmp_path / "pages", tmp_path / "library"
     pages = [as_fed(mini(photo_card(1))), as_fed(mini(print_card())), as_fed(photo_card(2)), as_fed(print_card()),
-             as_fed(mini(photo_card(3))), as_fed(mini(print_card())),
+             as_fed(mini(photo_card(3))), as_fed(mini(print_card(3))),
              fed_short_edge_first(mini(photo_card(4)), lost=20), fed_short_edge_first(mini(print_card()), lost=20)]
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
@@ -1110,7 +1124,7 @@ def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(
     # among whole cards such a card is added like them, with its note
     folder = tmp_path / "pages"
     pages = [fed_short_edge_first(photo_card(3)), fed_short_edge_first(print_card()),
-             as_fed(photo_card(5)), as_fed(print_card()), as_fed(photo_card(6)), as_fed(print_card())]
+             as_fed(photo_card(5)), as_fed(print_card(5)), as_fed(photo_card(6)), as_fed(print_card(6))]
     for number, page in enumerate(pages, start=1):
         save(page, folder / f"page_{number:03d}.png")
     rows = capture.import_folder(folder, library, "box01")

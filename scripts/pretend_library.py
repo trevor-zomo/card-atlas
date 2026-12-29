@@ -56,8 +56,8 @@ def seed(library: Path) -> None:
     with tempfile.TemporaryDirectory() as source:
         for n in range(1, 7):
             for suffix in ("", "_b"):
-                # Card 6 intentionally has a mismatched back for Scan repair.
-                shown = 2 if n == 6 and suffix else n
+                # A mismatched back for Scan repair, without reusing a good pair's exact image.
+                shown = 7 if n == 6 and suffix else n
                 _sample(shown, bool(suffix)).save(Path(source) / f"card{n}{suffix}.jpg", quality=95)
         capture.import_folder(Path(source), library, "demo")
     api = app.CardApp(library, ENDPOINT, grader_url=ENDPOINT)
@@ -68,7 +68,7 @@ def seed(library: Path) -> None:
             if n <= 3:
                 api.update_card(cid, fields | {"team": TEAMS[(n - 1) % 3]})
                 continue
-            back = 2 if n == 6 else n
+            back = 7 if n == 6 else n
             proof = dict(front=player, back=PLAYERS[back - 1], number=str(back),
                          warning="Check the printed number." if n == 5 else "")
             identity_review.decide(api, dict(card_id=cid, action="stage", reading=fields | {"evidence": proof},

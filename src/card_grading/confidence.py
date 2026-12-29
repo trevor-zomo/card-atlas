@@ -99,7 +99,7 @@ def capture_issue(row: dict) -> CaptureIssue | None:
 
         if identity_review._pair_problem(row):
             return PAIR_ISSUE
-    if row.get("capture_checks") or row.get("note"):
+    if row.get("capture_checks") or row.get("note") or capture.unreadable_side(row):
         from card_grading import capture_quality
 
         if capture_quality.pair_flagged(row):

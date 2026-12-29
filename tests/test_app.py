@@ -33,15 +33,20 @@ def make_card(color, size=(750, 1050), left=30, right=50):
 
 
 @pytest.fixture
-def library(tmp_path):
+def library(tmp_path, request):
     """A library with three scanned cards, and the folder their scans were imported from."""
     scans = tmp_path / "scans"
     scans.mkdir()
     for number, color in enumerate([(180, 40, 40), (40, 90, 170), (60, 140, 70)], start=1):
         make_card(color).save(scans / f"card{number}.jpg", dpi=(300, 300))
-        make_card((90, 90, 90)).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
+        # Give each pair its own back. Reusing a single digital file now puts all three on hold.
+        make_card((90 + (number - 1) * 3,) * 3).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
     library = tmp_path / "library"
-    capture.import_folder(scans, library, "box01")
+    if getattr(request, "param", "") == "legacy":
+        # These tests replace working JPEGs directly to simulate an older, editable library.
+        capture.import_cards(capture.pair_scans(list(scans.iterdir())), library, "box01")
+    else:
+        capture.import_folder(scans, library, "box01")
     # the tests say themselves when cards are to be read after a scan, and nothing is to pop up on the Mac
     app.save_settings(library, {"auto": False, "notify": False})
     return library
@@ -284,7 +289,7 @@ def test_assess_puts_cards_right_that_were_saved_back_first(server, library, tmp
     for number in range(2):
         photo_card(number).save(scans / f"card{number}.jpg", dpi=(300, 300))
         print_card().save(scans / f"card{number}_b.jpg", dpi=(300, 300))
-    capture.import_folder(scans, library, "box02")
+    capture.import_cards(capture.pair_scans(list(scans.iterdir())), library, "box02")
     # as a version before this one saved them: back first, read by the model, and no word about the sides
     columns, rows = app.read_catalogue(library)
     for row in rows[3:]:
@@ -451,6 +456,7 @@ def test_assess_on_a_library_from_before_the_sides_column_keeps_its_shape(server
     assert {row["sides"] for row in rows} == {"checked"}
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_a_request_that_is_too_large_or_meets_a_missing_file_is_answered(server, library, monkeypatch, capsys):
     (library / "images/box01/box01-0001_front.jpg").unlink()
     status, answer = call(server + "/api/card/box01-0001/rotate", {"side": "front", "degrees": 180})
@@ -507,7 +513,7 @@ def test_new_cards_are_read_priced_and_named_for_setting_aside(server, library, 
     scans.mkdir()
     for number in range(3):
         make_card((30 + 60 * number, 90, 170)).save(scans / f"card{number}.jpg", dpi=(300, 300))
-        make_card((90, 90, 90)).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
+        make_card((110 + number * 5,) * 3).save(scans / f"card{number}_b.jpg", dpi=(300, 300))
     # (an address or a model in the request is no longer looked at: the reader is the library's setting)
     assert call(server + "/api/import", {"batch": "box02", "folder": str(scans), "url": "http://localhost:1"})[0] == 200
     job = wait_for_job(server, "work")
@@ -1856,6 +1862,7 @@ def test_calibration_uses_the_selected_scanner_and_shows_the_measured_gap(
     assert result["posts"] == [["/api/calibration", request]]
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_boundary_drawer_aligns_the_loupe_and_ignores_a_late_front(js_runtime, server, library, tmp_path):
     scan = ImageOps.expand(make_card((180, 40, 40)), 14, fill=(198, 207, 215))
     scan.crop((14, 0, scan.width, scan.height)).save(library / "images/box01/box01-0001_back.jpg", quality=95)
@@ -2109,6 +2116,7 @@ def test_triage_bulk_endpoint(server, library, monkeypatch):
     assert wait_for_job(server)["state"] == "done"
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, library):
     url = server + "/api/card/box01-0001/evidence"
     columns, rows = app.read_catalogue(library)
@@ -2143,6 +2151,7 @@ def test_card_evidence_follows_the_pixels_and_preserves_machine_grades(server, l
     assert call(url)[1]["revision"] == ""
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
@@ -2221,6 +2230,7 @@ def test_boundary_inspection_is_per_scan_and_read_only(server, library):
     assert view["defects"]["corner_analysis"]["bl"]["flags"] == ["leading_edge"]
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_sides_that_were_set_by_hand_are_inspected_like_checked_ones(server, library):
     columns, rows = app.read_catalogue(library)
     for side, colour in (("front", (180, 40, 40)), ("back", (60, 90, 160))):
@@ -2238,6 +2248,7 @@ def test_sides_that_were_set_by_hand_are_inspected_like_checked_ones(server, lib
         assert call(server + "/api/card/box01-0001/measure", {})[1]["scan_grade"] == "9"
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_inspector_only_consults_confirmed_and_independent_rescans(server, library):
     columns, rows = app.read_catalogue(library)
     for index, row in enumerate(rows):
@@ -2275,6 +2286,7 @@ def test_inspector_only_consults_confirmed_and_independent_rescans(server, libra
     assert inspect()["evidence"]["aligned"] == 0
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_tilted_centering_guides_match_the_print_frame_on_the_scan(server, library):
     columns, rows = app.read_catalogue(library)
     front = library / rows[0]["front_file"]
@@ -2296,6 +2308,7 @@ def test_tilted_centering_guides_match_the_print_frame_on_the_scan(server, libra
     assert view["deskewed"] and view["print_path"][0] == pytest.approx(projected, abs=0.8)
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_boundary_reviews_follow_the_image_and_preserve_the_library(server, library):
     url = server + "/api/card/box01-0001/boundary"
     columns, rows = app.read_catalogue(library)
@@ -2352,6 +2365,7 @@ def test_boundary_reviews_reject_invalid_marks_and_count_missed_tips(server, lib
     assert call(url)[1]["comparison"] == {"distance_px": {}, "missed": ["tl"], "unexpected": []}
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
     # Corner loupe crop: 22% square of 750x1050 => 165x165 JPEG with ETag + 304 support
     for side in ("front", "back"):
@@ -2978,6 +2992,7 @@ def test_empty_and_held_batches_skip_the_grader_health_check(server, library, mo
     assert calls == []
 
 
+@pytest.mark.parametrize("library", ["legacy"], indirect=True)
 def test_new_cards_are_graded_by_the_ai_grader_behind_the_scenes(server, library, monkeypatch):
     sent = []
 

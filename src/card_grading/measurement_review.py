@@ -52,7 +52,7 @@ def _signature(library: Path, scans: list[dict]) -> str:
     digest = hashlib.sha256()
     for row in scans:
         info = [row.get(k) or "" for k in ("card_id", "scanned_at", "front_file", "back_file", "dpi", "card_code")]
-        if row.get("source_digest") or row.get("front_backing") or row.get("back_backing"):
+        if any(row.get(k) for k in ("source_digest", "folder_originals", "front_backing", "back_backing")):
             info.extend(row.get(k) or "" for k in ("source_digest", "front_original", "back_original",
                                                     "front_backing", "back_backing", "manifest_sha256",
                                                     "front_crop_sha256", "back_crop_sha256"))

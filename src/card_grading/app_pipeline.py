@@ -143,7 +143,7 @@ class PipelineMixin:
         self._go_on()
         summary = [f"{cards_of(len(rows))} added to {batch}"]
         if count := sum(map(protection.held, rows)):
-            summary.append(f"{count} protected · originals saved, automatic grading paused")
+            summary.append(f"{count} protected · received images saved, automatic grading paused")
         if fronts_only:
             summary.append(f"{fronts_only} front only")
         if to_review > fronts_only:

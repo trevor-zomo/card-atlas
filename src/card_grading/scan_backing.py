@@ -48,7 +48,9 @@ def intact_reading(row: dict, side: str) -> bool:
     stored = row.get(side + "_backing_sha256")
     if not row.get(side + "_backing"):
         return not stored
-    return stored == page_checksum(row, side) if stored or row.get("source_digest") else True
+    if stored or row.get("source_digest") or row.get("folder_originals"):
+        return stored == page_checksum(row, side)
+    return True
 
 
 def assessment_key(row: dict, columns: dict) -> str:
@@ -61,12 +63,12 @@ def assessment_key(row: dict, columns: dict) -> str:
 
 
 def bind_assessment(sources: list[dict], columns: dict) -> None:
-    if columns.get(COLUMN) and any(row.get("source_digest") for row in sources):
+    if columns.get(COLUMN) and any(row.get("source_digest") or row.get("folder_originals") for row in sources):
         columns[ASSESSMENT] = "|".join(sorted(assessment_key(row, columns) for row in sources))
 
 
 def _assessment_present(row: dict) -> bool:
-    return bool(row.get(ASSESSMENT) or row.get("source_digest") and
+    return bool(row.get(ASSESSMENT) or (row.get("source_digest") or row.get("folder_originals")) and
                 (row.get("front_backing") or row.get("back_backing")) and any(row.get(k) for k in _READINGS))
 
 
@@ -293,6 +295,8 @@ def advice(row: dict) -> tuple[str, str] | None:
         return "inspect", "The page may contain padding or repeated rows. Check the original before grading."
     if any(read(row, side).get("issue") == "outline" for side in ("front", "back")):
         return "inspect", "The scanner did not establish a single paper outline. Check both original pages."
+    if any(read(row, side).get("issue") == "orientation" for side in ("front", "back")):
+        return "inspect", "The full page was turned. Check the original scan before measuring feeder margins."
     if sites == "unverified" or unverified(row):
         return "inspect", "No matching original Epson transfer. Check the page and its source before grading."
     if not sites:

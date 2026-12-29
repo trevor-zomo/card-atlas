@@ -256,6 +256,21 @@ def _selection(app, options, rows, records):
     return selected, sources, {}
 
 
+def _check_partners(rows, selected, sources, side, replacement):
+    """Confirm that the complete move will not give one exact page two different partners."""
+    moved = set(sources)
+    proposed = []
+    for row in selected:
+        donor = sources[row["card_id"]]
+        incoming = (donor.get(side + "_input_sha256") or "") if donor else hashlib.sha256(replacement).hexdigest()
+        retained = row.get(("back" if side == "front" else "front") + "_input_sha256") or ""
+        proposed.append((retained, incoming))
+    others = [r for r in rows if r["card_id"] not in moved]
+    if any(a and a == b for a, b in proposed) or capture.conflicting_hashes(proposed, others):
+        raise ApiError("This repair reuses a page on different sides or cards. Compare the physical cards and "
+                       "choose an independent image of the correct side.", HTTPStatus.CONFLICT)
+
+
 def _prepare(app, options) -> Proposal:
     side = options.get("side")
     if side not in SIDES or ("plan" not in options and bool(options.get("photo")) == bool(options.get("other_id"))):
@@ -278,6 +293,7 @@ def _prepare(app, options) -> Proposal:
         replacement = capture_quality.decode_image(options["photo"], side, source=True)
         photo, note, protected = capture_quality.cropped_photo(replacement, declared=declared)
         data = capture_quality.jpeg(photo)
+    _check_partners(rows, selected, sources, side, replacement)
     incoming = {key: photos[source["card_id"]][side] if source else data for key, source in sources.items()}
     for key, payload in incoming.items():
         if not payload:
@@ -421,15 +437,16 @@ def _repair_sources(library, selected, proposal):
             if row.get(backing) or (donor and donor.get(backing)):
                 row[backing] = donor.get(backing, "") if donor else ""
         digest = proposal.side + "_input_sha256"
-        if row.get(digest) or (donor and donor.get(digest)):
+        if row.get(digest) or row.get("folder_originals") or (donor and donor.get(digest)):
             row[digest] = donor.get(digest, "") if donor else hashlib.sha256(proposal.replacement).hexdigest()
         if donor:
             if row.get(key) or donor.get(key):
                 row[key] = donor.get(key) or ""
             if protection.held(donor) and not protection.held(row):
                 row["protection"] = donor["protection"]
-        elif proposal.protected or protection.held(row):
-            row["protection"] = row.get("protection") or protection.DETECTED
+        elif proposal.protected or protection.held(row) or row.get("folder_originals"):
+            if proposal.protected or protection.held(row):
+                row["protection"] = row.get("protection") or protection.DETECTED
             with Image.open(io.BytesIO(proposal.replacement)) as image:
                 suffix = capture.SOURCE_EXTENSIONS[image.format]
             name = f"{row['card_id']}_source_{uuid.uuid4().hex}.{suffix}"
@@ -502,7 +519,8 @@ def apply(app, options) -> dict:
     with app.lock:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
-        selected, _, _ = _selection(app, options, rows, identity_drafts.records(app.library))
+        selected, current, _ = _selection(app, options, rows, identity_drafts.records(app.library))
+        _check_partners(rows, selected, current, side, proposal.replacement)
         destinations = _destinations(app.library, rows, selected, side)
         for row in selected:
             row[side + "_file"] = destinations[row["card_id"]]
