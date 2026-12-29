@@ -1,7 +1,7 @@
 // Loading and searching never change a card. Local reading explicitly opts into saving clear matches.
 const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
-  choices:[], timer:null, readJob:null, localJob:null, readAfter:-1, actions:null, library:null, checkedPair:false, only:""};
+  choices:[], timer:null, readJob:null, localJob:null, stopping:null, readAfter:-1, actions:null, library:null, checkedPair:false, only:""};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + (state.home?.source?.key || state.library);
 function lastIdentity() {
@@ -111,30 +111,87 @@ async function readLocalIdentities(plan, data) {
   }
 }
 
+function identitySummary() {
+  const {items, confirmed, local_reader} = identityQueue();
+  if (local_reader !== true) return {text:confirmed + " confirmed · " + items.length + " left",
+    value:confirmed, total:items.length + confirmed, label:"Identities confirmed"};
+  // Queue confirmations count explicit review decisions. A Mac match saves a
+  // card directly. Count current identities in this box, excluding disputed ones.
+  const pending = identityItems(true), left = new Set(pending.map(i => i.card_id)), cards = centerCards();
+  let mac = 0, hand = 0, other = 0, protectedCards = 0, pairs = 0, drafts = 0;
+  for (const c of cards.values()) {
+    if (!c.card_code || isRescan(c) || left.has(c.card_id) || (idReview.box && c.batch !== idReview.box)) continue;
+    if (c.read_by === "Mac" && c.read_source === "device") mac++;
+    else if (c.read_by === "hand") hand++;
+    else other++;
+  }
+  for (const item of pending) {
+    if (cards.get(item.card_id)?.protection) protectedCards++;
+    else if (item.check_pair) pairs++;
+    else if (item.read) drafts++;
+  }
+  const value = mac + hand + other;
+  const text = [mac && mac + " identified on Mac", hand && hand + " identified by hand",
+    other && other + (mac || hand ? " other saved" : " identified"), pending.length + " left",
+    drafts && drafts + (drafts === 1 ? " draft" : " drafts"), pairs && pairs + (pairs === 1 ? " conflict" : " conflicts"),
+    protectedCards && protectedCards + " protected"].filter(Boolean).join(" · ");
+  return {text, value, total:value + pending.length, label:"Cards identified"};
+}
+
+async function stopIdentityRead(number, library) {
+  const current = () => identityKey() === library && busy("work") && lanes.work.number === number &&
+    lanes.work.kind === "identities" && lanes.work.cancellable;
+  if (!identityDialog.open || !current() || idReview.stopping === number) return;
+  idReview.stopping = number;
+  identityProgress();
+  try {
+    // A jobs poll can finish this read or show a newer job while Stop is
+    // in flight. Never replace live progress with a cancellation receipt.
+    const receipt = await requestJSON("/api/cancel", {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify({lane:"work", number}),
+      signal:window.AbortSignal?.timeout?.(30000)});
+    if (receipt?.number !== number || receipt.lane !== "work") throw new Error();
+  } catch (error) {
+    if (!current() || idReview.stopping !== number) return;
+    idReview.stopping = null;
+    identityMessage(error?.status === 409 && error.message ? error.message : "Couldn’t confirm Stop. Check Jobs.");
+    if (identityDialog.open) identityProgress();
+  }
+}
+
 function identityProgress() {
-  const {items, confirmed} = identityQueue(), total = items.length + confirmed;
   const job = lanes.work, running = busy("work") && job.kind === "identities";
-  const reading = running && job.total ? "Reading " + job.done + " of " + job.total : "Reading cards…";
+  const progress = running ? {text:job.total ? "Reading " + job.done + " of " + job.total : "Reading cards…",
+    value:job.done || 0, total:job.total, label:"Cards read"} : identitySummary();
   // (made once and then changed in place: Stop is still there when the press on it ends, and keeps the keyboard)
   const box = $("identity-progress");
   if (!box.children.length)
     box.append(h("span"), h("progress"), centerButton("Stop", null));
   box.hidden = !!idReview.only && !running;
   const [words, bar, stop] = box.children;
-  words.textContent = running ? reading : confirmed + " confirmed · " + items.length + " left";
-  Object.assign(bar, {max:running ? job.total || 1 : total || 1, value:running ? job.done || 0 : confirmed,
-    ariaLabel:running ? "Cards read" : "Identities confirmed"});
+  words.textContent = progress.text;
+  Object.assign(bar, {max:progress.total || 1, value:progress.value, ariaLabel:progress.label});
+  const library = identityKey();
+  if (!running || idReview.stopping !== job.number) idReview.stopping = null;
   stop.hidden = !running || !job.cancellable;
-  stop.onclick = stop.hidden ? null : () => run("/api/cancel", {lane:"work", number:job.number});
+  stop.disabled = !!idReview.stopping;
+  stop.textContent = stop.disabled ? "Stopping…" : "Stop";
+  stop.onclick = stop.hidden ? null : () => stopIdentityRead(job.number, library);
   if (stop.hidden) stop.blur();
-  if (idReview.readJob && !running && job?.number === idReview.readJob) {
+  if (idReview.localJob && (job?.number !== idReview.localJob || job.kind !== "identities")) {
+    idReview.readJob = idReview.localJob = null;
+    waitForLocalCards();
+    identityMessage("The Mac read is no longer the current job. Check Jobs and the refreshed list.");
+  } else if (idReview.readJob && !running && job?.number === idReview.readJob) {
     idReview.readJob = null;
     if (idReview.localJob === job.number) {
       // The final jobs poll may precede the updated cards, or that state read may fail.
       if (state.jobs?.work?.number !== job.number || state.jobs.work.state !== job.state) waitForLocalCards();
       idReview.localJob = null;
     }
-    identityMessage(job.problem || job.message || (job.state === "failed" ? "The read failed. Check Jobs." : "Reading finished."));
+    const summary = job.state === "done" && job.message && job.problem ?
+      [...new Set((job.message + " " + job.problem).split(/(?<=[.!?])\s+/))].join(" ") : job.problem || job.message;
+    identityMessage(summary || (job.state === "failed" ? "The read failed. Check Jobs." : "Reading finished."));
   }
   for (const select of $("identity-filters").querySelectorAll("select")) select.disabled = idReview.writing;
   for (const button of identityDialog.querySelectorAll("[data-read]"))
@@ -203,7 +260,8 @@ function openIdentities(filter = "", preferred = "") {
   for (const id of ["identity-filters","identity-progress","identity-nav"]) $(id).hidden = !!idReview.only;
   $("identity-close").textContent = idReview.only ? (inHand ? "Back to card" : inboxDialog.open ? "Back to review" : "Back to cleanup") : "Done";
   if (idReview.library !== identityKey())
-    Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity()});
+    Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity(),
+      readJob:null, localJob:null, stopping:null, readAfter:-1});
   if (filter) Object.assign(idReview, {box:"", filter, card:preferred});
   if (!identityItems().length && identityQueue().items.length && !(identityQueue().local_reader === true && idReview.box)) {
     idReview.box = "";

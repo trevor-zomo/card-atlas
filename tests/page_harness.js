@@ -3457,7 +3457,7 @@ async function verifyScanPolling() {
     const reply = (data, status = 200) => ({ok:status === 200, status, json:async () => JSON.parse(JSON.stringify(data))});
     const job = {number:31, kind:"identities", name:"Local read", lane:"work", state:"running",
       message:"Reading", cancellable:true, done:1, total:2, log:[]};
-    let onPost, release, oldState, holdState = false, failState = false, holdJobs = false, oldJobs;
+    let onPost, release, oldState, holdState = false, failState = false, holdJobs = false, oldJobs, onStop;
     page.fetch = async (url, options = {}) => {
       if (url === "/api/state") {
         if (holdState) {
@@ -3480,7 +3480,9 @@ async function verifyScanPolling() {
       }
       if (url === "/api/cancel") {
         stops.push(JSON.parse(options.body));
-        return reply({...live.jobs.work, cancellable:false});
+        assert.equal(options.redirect, "error");
+        assert.equal(options.headers["X-Card-Library"], state.home.source.key);
+        return onStop();
       }
       if (!options.method) return ordinary(url, options);
       posts.push({url, options, body:JSON.parse(options.body)});
@@ -3543,14 +3545,23 @@ async function verifyScanPolling() {
     assert.equal(progress.textContent, "Reading 1 of 2");
     assert.equal(bar.value, 1);
     assert.ok(!stop.hidden && button().disabled);
-    await stop.onclick();
+    let acknowledge;
+    onStop = () => new Promise(resolve => { acknowledge = resolve; });
+    const previousStop = stop.onclick, stopping = previousStop();
+    assert.ok(stop.disabled);
+    await previousStop();
     assert.deepEqual(stops, [{lane:"work", number:31}]);
     live.jobs.work = {...job, state:"done", message:"Saved exact matches."};
     queue.items = [item(2)];
     queue.external_reader = false;
+    const accepted = {read_by:"Mac", read_source:"device", card_code:"saved", duplicate:"", second_look:""};
+    live.cards = live.cards.slice(0,3).map(c => c.batch === "A" ? {...c, ...accepted} : c);
     failState = true;
     await run("tick()");
     assert.equal(message(), "Saved exact matches.");
+    acknowledge(reply(job));
+    await stopping;
+    assert.equal(run("lanes.work.state"), "done");
     assert.ok(stop.hidden && button().disabled);
     await button().onclick();
     await run("tick()");
@@ -3560,6 +3571,8 @@ async function verifyScanPolling() {
     modal.close();
     await run('openIdentities()');
     assert.equal(filters.children[0].value, "A");
+    assert.equal(progress.textContent, "2 identified on Mac · 0 left");
+    assert.deepEqual([bar.value,bar.max], [2,2]);
     assert.equal(button(), undefined);
     modal.close();
     await run('inboxDialog.open=true; openIdentities("waiting","local-2")');
@@ -3598,6 +3611,12 @@ async function verifyScanPolling() {
     onPost = () => reply(live.jobs.work = {...job, number:32, total:1, done:0});
     await button(body).onclick();
     assert.ok(!$("identity-progress").hidden && !stop.hidden);
+    await previousStop();
+    assert.equal(stops.length, 1);
+    onStop = () => reply({error:"This job changed."},409);
+    await stop.onclick();
+    assert.match(message(), /job changed/);
+    assert.ok(!stop.disabled && !stop.hidden);
     live.jobs.work = {...live.jobs.work, state:"failed", problem:"Vision unavailable."};
     await run("tick()");
     assert.match(message(), /Vision unavailable/);
@@ -3608,6 +3627,15 @@ async function verifyScanPolling() {
     assert.ok(button(body).disabled);
     await run("tick()");
     assert.ok(!button(body).disabled);
+    onPost = () => reply(live.jobs.work = {...job, number:332});
+    await button(body).onclick();
+    live.jobs.work = {...job, number:333, kind:"prices"};
+    await run("tick()");
+    assert.match(message(), /no longer the current job/);
+    assert.ok(stop.hidden);
+    live.jobs.work = null;
+    await run("tick()");
+    assert.ok(!run("refreshPending") && !button(body).disabled);
     modal.close();
     queue.items = Array.from({length:501}, (_,i) => item(i+1));
     live.cards = queue.items.map(({card_id}) => ({...state.cards[0], card_id, batch:"A"}));
@@ -3617,13 +3645,28 @@ async function verifyScanPolling() {
     onPost = () => new Promise(resolve => { release = resolve; });
     const late = button().onclick();
     assert.deepEqual(posts.at(-1).body, {batch:"", targets:Array.from({length:500}, (_,i) => target(i+1))});
-    live.jobs.work = {...job, number:33, state:"done", message:"500 reviewed."};
+    live.jobs.work = {...job, number:33, state:"done", message:"499 identified. 1 skipped.", problem:"1 skipped. Check images."};
     await run("tick()");
     release(reply({...job, number:33}));
     await late;
     await settled();
     assert.equal(run("lanes.work.state"), "done");
-    assert.equal(message(), "500 reviewed.");
+    assert.equal(message(), "499 identified. 1 skipped. Check images.");
+    modal.close();
+    // A coded but disputed pair and a second look must never inflate the accepted count.
+    queue.items = [item(1,{read:true,status:"review"}), item(2,{check_pair:true,read:true}),
+      item(3,{can_read_local:false})];
+    live.cards = live.cards.slice(0,6).map((c,i) => ({...c, ...accepted, card_code:i===0 || i===2 ? "" : "saved",
+      ...(i===2 ? {protection:"manual",batch:"Protected"} : i===4 ? {read_by:"hand"} : i===5 ? {duplicate:"rescan"} : {})}));
+    await run("refresh()");
+    await run('openIdentities("active")');
+    assert.equal(progress.textContent, "1 identified on Mac · 1 identified by hand · 3 left · 1 draft · 1 conflict · 1 protected");
+    assert.deepEqual([bar.value,bar.max], [2,5]);
+    filters.children[0].value = "Protected";
+    filters.children[0].onchange();
+    await settled();
+    assert.equal(progress.textContent, "1 left · 1 protected");
+    assert.ok(!button() && !button(body) && !button(filters,"batch") && !button(body,"single"));
     for (const {url, options} of posts) {
       assert.equal(url, "/api/identities/local/v1");
       assert.equal(options.method, "POST");
