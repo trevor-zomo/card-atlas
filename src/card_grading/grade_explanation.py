@@ -20,6 +20,12 @@ def _centering(row, cap):
     if cap is None:
         return "The printed border on the front hasn’t been measured."
     split = _split(row)
+    if inferred := row.get("centering_inferred"):
+        return (f"The widest split is approximately {split}. The scan did not show the full {inferred} border. "
+                "Its width was inferred from the design.")
+    if cropped := row.get("centering_cropped"):
+        return (f"The visible border gives a {split} split. The scan may have clipped the {cropped} border, "
+                "so the true split is uncertain.")
     if cap == 10:
         threshold = prices.CENTRING_LIMITS[10]
         return f"The widest split is {split}, within the app’s {threshold}/{100 - threshold} threshold for 10."

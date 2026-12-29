@@ -22,6 +22,9 @@ COLUMN = "backing_sites"
 EXTRA = "backing_review"
 CONFLICT = "backing_conflicts"
 ASSESSMENT = "backing_assessment_sha256"
+HOLDS = ("missing", "alignment", "pair", "scale")
+SCALE_ADVICE = "Check the scan resolution, both DPI axes and the card size before measuring."
+OPTIONAL_READINGS = ("centering_inferred", "centering_cropped")
 _READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", "centering_top_bottom",
              "centering_worst", "feed_edge_ceilings", *condition.CONDITION_COLUMNS)
 
@@ -52,7 +55,9 @@ def assessment_key(row: dict, columns: dict) -> str:
     """Associate one participant in a linked result with the exact measurements it shares."""
     source = _fields(row, ("card_id", "load_id", "dpi", "front_input_sha256", "back_input_sha256",
                            "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256"))
-    return _checksum(source + _fields(columns, _READINGS))
+    # Preserve existing seals when newer, optional findings are absent.
+    details = tuple(part for key in OPTIONAL_READINGS if columns.get(key) for part in (key, str(columns[key])))
+    return _checksum(source + _fields(columns, _READINGS) + details)
 
 
 def bind_assessment(sources: list[dict], columns: dict) -> None:
@@ -175,7 +180,7 @@ def issue(row: dict) -> str:
         if (data.get("issue") == "dpi" or type(data.get("dpi")) is not int
                 or str(data["dpi"]) != str(row.get("dpi"))):
             return "dpi"
-    if _assessment_present(row) and row.get(COLUMN) not in ("missing", "alignment", "pair"):
+    if _assessment_present(row) and row.get(COLUMN) not in HOLDS:
         keys = str(row.get(ASSESSMENT) or "").split("|")
         if assessment_key(row, row) not in keys:
             return "record"
@@ -184,7 +189,7 @@ def issue(row: dict) -> str:
 
 def unverified(row: dict) -> bool:
     """Withhold numeric scan limits for missing or inconsistent scanner originals."""
-    if row.get(COLUMN) in ("missing", "unverified", "pair", "alignment"):
+    if row.get(COLUMN) in (*HOLDS, "unverified"):
         return True
     if not row.get("front_backing") and not row.get("back_backing"):
         return bool(row.get(ASSESSMENT) or row.get("front_backing_sha256") or row.get("back_backing_sha256"))
@@ -277,6 +282,8 @@ def advice(row: dict) -> tuple[str, str] | None:
         return "verify", "Check both faces of the original and all linked captures before grading."
     if sites == "alignment":
         return "verify", "The artwork did not align. Check the front and back of each linked scan."
+    if sites == "scale":
+        return "inspect", SCALE_ADVICE
     problem = issue(row)
     if problem == "dpi":
         return "inspect", "The scanner frame and DPI disagree. Check the original transfer before measuring."

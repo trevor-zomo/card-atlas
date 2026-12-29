@@ -119,6 +119,8 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
     lost = [site for site in _limit_sites(old) if site not in coverage]
+    if new.get(scan_backing.COLUMN) == "scale":
+        return scan_backing.SCALE_ADVICE, lost
     if not new.get("corners_seen"):
         return "The saved images could not be measured. Check the files or capture both faces again.", lost
     if before and not after:
@@ -253,7 +255,8 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "") ->
         expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
     # Reviews saved before per-corner backing was recorded have these
     # columns implicitly empty. A new nonempty observation still invalidates them.
-    defaults = {scan_backing.COLUMN: "", scan_backing.EXTRA: "", scan_backing.CONFLICT: "", scan_backing.ASSESSMENT: ""}
+    defaults = dict.fromkeys((scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT,
+                              scan_backing.ASSESSMENT, *scan_backing.OPTIONAL_READINGS), "")
     expected = {cid: defaults | values for cid, values in expected.items()}
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
             or _signature(library, group) != change["signature"]):

@@ -17,6 +17,7 @@ from card_grading import (
     prices,
     protection,
     scan_backing,
+    scans,
 )
 
 # A single duplex scan has at most four plausible feed edges per face. Avoid exponential
@@ -82,11 +83,7 @@ def _count(raw: str | None) -> int | None:
 
 def _dpi(value) -> float:
     """Use the same plausible density range as scans.stated_dpi, including for old CSVs."""
-    try:
-        dpi = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    return dpi if 150 <= dpi <= 2400 else 0.0
+    return scans.valid_dpi(value)
 
 
 def _suspect_scale(row: dict) -> bool:
@@ -195,7 +192,8 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     """
     # Phone images can contain a nominal export DPI unrelated to the physical card.
     photo = has_photo or row.get("capture_source") == "photo"
-    invalid_scale = not photo and (_suspect_scale(row) or (dpi not in (0, None, "") and not _dpi(dpi)))
+    invalid_scale = not photo and (row.get(scan_backing.COLUMN) == "scale" or _suspect_scale(row)
+                                   or (dpi not in (0, None, "") and not _dpi(dpi)))
     dpi = 0 if photo or invalid_scale else _dpi(dpi)
     predicted = prices.ai_grade(row)
     ceiling = prices.scan_grade(row)
@@ -232,7 +230,9 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
     repeated = repeated_image(row)
     coarse = coarse_corners(row)
     partial = front != 4 or back != 4
-    complete = not partial and not coarse and not repeated and dpi >= condition.FINE_DPI and edge == "clear"
+    complete = (not partial and not coarse and not repeated and not row.get("centering_inferred")
+                and not row.get("centering_cropped")
+                and dpi >= condition.FINE_DPI and edge == "clear")
     warnings = []
     if issue:
         warnings.append(issue.advice)
@@ -246,6 +246,10 @@ def review(row: dict, dpi: float, probabilities: dict[int, float], *, has_photo:
                             f"No {side} corners could be measured.")
     if coarse:
         warnings.append("Some corners were measured only on a lower-resolution scan.")
+    if inferred := row.get("centering_inferred"):
+        warnings.append(f"Front centering is provisional. The {inferred} border width was inferred from the design.")
+    elif cropped := row.get("centering_cropped"):
+        warnings.append(f"Front centering is provisional. The {cropped} border may continue past the scan.")
     if edge == "sensitive":
         values = [str(g) if g is not None else "no estimate" for g in options]
         choices = " or ".join(values) if len(values) == 2 else ", ".join(values[:-1]) + ", or " + values[-1]

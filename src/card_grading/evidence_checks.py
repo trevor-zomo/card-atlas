@@ -7,13 +7,54 @@ import json
 from functools import lru_cache
 from pathlib import Path
 
-from card_grading import capture, catalogue, duplicates, identity_drafts, protection, scan_backing, scanner_evidence
+from PIL import Image
+
+from card_grading import (
+    capture,
+    catalogue,
+    duplicates,
+    identity_drafts,
+    protection,
+    scan_backing,
+    scanner_evidence,
+    scans,
+)
 
 
 def _root(row):
     if row.get("duplicate") == duplicates.RESCAN and row.get("same_as"):
         return row["same_as"]
     return row["card_id"]
+
+
+@lru_cache(maxsize=16384)
+def _scale_conflict(path: Path, stamp: tuple, dpi: str, card_size: str) -> bool:
+    """Read original header information only when this file or the recorded calibration changes."""
+    if not stamp:
+        return False
+    try:
+        if path.resolve() != path:
+            return False
+        with Image.open(path) as face:
+            return scans.scale_conflict({"dpi": dpi, "card_size": card_size}, face)
+    except (OSError, RuntimeError, ValueError, Image.DecompressionBombError):
+        # File integrity and missing media have separate holds. They are not scale conflicts.
+        return False
+
+
+def inconsistent_scale(library: Path, row: dict) -> bool:
+    """A changed working image can invalidate older measurements even without a scanner receipt."""
+    if row.get("capture_source") == "photo":
+        return False
+    if scans.scale_conflict(row):
+        return True
+    for side in ("front", "back"):
+        relative = Path(row.get(side + "_file") or "")
+        if relative.is_relative_to("images") and ".." not in relative.parts:
+            path = library / relative
+            if _scale_conflict(path, scanner_evidence.file_stamp(path), row.get("dpi"), row.get("card_size")):
+                return True
+    return False
 
 
 def holds(library: Path, rows: list[dict], only: set[str] | None = None) -> dict[str, str]:
@@ -49,6 +90,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None) -> dict
             blocked.setdefault(root, "missing")
         elif scan_backing.issue(row):
             blocked.setdefault(root, "missing")
+        elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
+            blocked.setdefault(root, "scale")
     for root, checksums in expected.items():
         if checksums != present[root]:
             blocked.setdefault(root, "missing")
@@ -63,10 +106,10 @@ def problem(library: Path, rows: list[dict], cid: str) -> str:
 def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     """Only rebuild the list on a catalogue change. Polling never hashes entire scans."""
     names, archives = set(), set()
-    query = "SELECT data_json FROM cards WHERE instr(data_json, 'source_digest')"
+    query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
         row = json.loads(data)
-        if not row.get("source_digest"):
+        if not row.get("source_digest") and row.get("capture_source") == "photo":
             continue
         for side in ("front", "back"):
             crop = Path(row.get(side + "_file") or "")

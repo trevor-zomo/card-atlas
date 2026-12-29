@@ -121,10 +121,7 @@ def _ladder(outlook: prices.GradingOutlook) -> list[dict]:
 
 def _dpi(row: dict) -> float:
     """The resolution that a card was scanned at; 0 when the catalogue does not say."""
-    try:
-        return float(row.get("dpi") or 0)
-    except ValueError:
-        return 0.0
+    return scans.valid_dpi(row.get("dpi"))
 
 
 def card_dpi(row: dict, image: Image.Image, other: Image.Image | None = None) -> tuple[float, bool]:
@@ -190,9 +187,14 @@ def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: fl
         reasons.append(f"{seen} of {len(condition.CORNERS)} front corners seen")
     if finest_dpi < condition.FINE_DPI:
         reasons.append(f"scanned at {finest_dpi:.0f} dpi only" if finest_dpi else "resolution of its scan not known")
-    elif seen.isdigit() and (coarse := (row.get("measured_sites") or "").count(SEEN_COARSELY)):
-        reasons.append(f"{int(seen) - coarse} of {len(condition.CORNERS)} front corners seen at "
-                       f"{condition.FINE_DPI} dpi or more")
+    else:
+        sites = (row.get("measured_sites") or "").split("|")
+        for side, count in (("front", seen), ("back", row.get("back_corners_seen") or "")):
+            coarse = sum(site.startswith(side + " ") and site.endswith(SEEN_COARSELY) for site in sites)
+            if coarse and str(count).isdigit():
+                reasons.append(f"{int(count) - coarse} of {len(condition.CORNERS)} {side} corners seen at "
+                               f"{condition.FINE_DPI} dpi or more")
+                break
     return "; ".join(reasons)
 
 
@@ -202,7 +204,7 @@ def for_review(row: dict, hold: str = "") -> dict:
         hold = "pair"
     if not hold and scan_backing.issue(row):
         hold = "missing"
-    if not hold and row.get(scan_backing.COLUMN) in ("missing", "alignment", "pair"):
+    if not hold and row.get(scan_backing.COLUMN) in scan_backing.HOLDS:
         hold = row[scan_backing.COLUMN]
     if not hold:
         return row
@@ -365,7 +367,7 @@ def clean_field(field: str, value: object) -> str:
 # (what the page shows as "looks 8": see ``prices.scan_grade``)
 MEASURE_COLUMNS = [*assess.CENTERING_COLUMNS, *condition.CONDITION_COLUMNS, confidence.EDGE_COLUMN, "measured_sites",
                    scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT, scan_backing.ASSESSMENT,
-                   prices.SCAN_GRADE_COLUMN]
+                   *scan_backing.OPTIONAL_READINGS, prices.SCAN_GRADE_COLUMN]
 
 
 def is_stale(row: dict) -> bool:
@@ -377,16 +379,17 @@ def is_stale(row: dict) -> bool:
 
 
 def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, float]], dpi: float,
-                   *, sources: list[dict] | None = None) -> dict:
+                   *, sources: list[dict] | None = None, fine_faces: list[set[str]] | None = None) -> dict:
     """Shared measurement path for open duplex scans, including in-memory consistency trials."""
     support = scan_backing.support(sources, images)
     scans = [(front, back, cut, None, resolution) for front, back, cut, resolution in images]
     assessed = (condition.assess_scans(scans, dpi, support=support) if support else condition.assess_scans(scans, dpi))
-    card_scans, centrings, edges = [], [], []
+    card_scans, centrings, edges, starts = [], [], [], []
     for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):
         front, back, cut_off, resolution = pair
         if centring:
             centrings.append(centring.scaled(dpi / resolution))
+            starts.append(scan_start(front) if cut_off and min(front.size) >= 50 else "")
             if support:
                 edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))
@@ -394,6 +397,12 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
+    if centring and centring.made_up:
+        columns["centering_inferred"] = centring.made_up
+    elif starts and starts[0] and len(set(starts)) == 1:
+        # The visible plain border can end at the scanner boundary. Its true
+        # width is unknown until an aligned scan shows that edge from the other end.
+        columns["centering_cropped"] = starts[0]
     columns.update(assessed.columns())
     columns["measured_sites"] = "|".join(assessed.observed)
     if sources:
@@ -407,30 +416,36 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
         columns[scan_backing.CONFLICT] = "|".join(conflicts)
     columns[confidence.EDGE_COLUMN] = confidence.check_edges(
         card_scans, dpi, prices.scan_grade(columns), support=support)
+    if fine_faces is not None:
+        _without_coarse_ten(columns, assessed.pass_corners, fine_faces, support)
     return columns
 
 
-# Follows a corner of the front in ``measured_sites`` that only the coarser of a card's scans showed
+# Follows a corner in ``measured_sites`` that only the coarser of a card's scans showed.
 SEEN_COARSELY = " (coarse)"
 
 
-def _without_coarse_ten(columns: dict, images: list[tuple], stated: list[bool]) -> dict:
-    """Allow a 10 only on the four corners of the front as scans of ``condition.FINE_DPI`` or more showed them.
+def _without_coarse_ten(columns: dict, observations: tuple, fine_faces: list[set[str]], support) -> None:
+    """Tie resolution to the same face and pass that supplied a corner, including the reverse.
 
-    ``condition.assess_looks`` goes by the finest scan of a card, which need not be the one that
-    showed a corner, and takes a resolution that was worked out from the card for a stated one.
+    Upsampling, a different corner at 600 dpi, or a finer scan rejected for inadequate
+    backing at this site cannot establish additional detail in the retained measurement.
     """
-    fine = [image for image, known in zip(images, stated, strict=True) if known and image[3] >= condition.FINE_DPI]
-    if len(fine) == len(images):
-        return columns
-    coarse = set(columns["measured_sites"].split("|"))
-    if fine:
-        coarse -= set(measure_images(fine, fine[0][3])["measured_sites"].split("|"))
-    coarse = [site for site in (f"front {name} corner" for name in condition.CORNERS) if site in coarse]
-    if fine:
+    covered = set((columns.get(scan_backing.COLUMN) or "").split("|"))
+    fine = set()
+    for i, (seen, faces) in enumerate(zip(observations, fine_faces, strict=True)):
+        for location in seen:
+            side, corner = location.split()
+            if side in faces and (location not in covered or corner in support[i][side]):
+                fine.add(location + " corner")
+    recorded = set(columns["measured_sites"].split("|")) - fine
+    coarse = [site for side in ("front", "back") for name in condition.CORNERS
+              if (site := f"{side} {name} corner") in recorded]
+    if coarse and any(fine_faces):
         columns["measured_sites"] = "|".join([columns["measured_sites"], *(site + SEEN_COARSELY for site in coarse)])
     if coarse and prices.condition_grade(columns) == 10:
-        what = (f"nothing found at the {' and the '.join(coarse)}, seen too coarsely to tell a 10 from a 9" if fine
+        what = (f"nothing found at the {' and the '.join(coarse)}, seen too coarsely to tell a 10 from a 9"
+                if any(fine_faces)
                 else "nothing found at a resolution that is not known, which cannot tell a 10 from a 9")
         columns["condition_grade"] = "9"
         columns["condition_note"] = "; ".join(filter(None, (
@@ -438,7 +453,6 @@ def _without_coarse_ten(columns: dict, images: list[tuple], stated: list[bool]) 
         if edges := json.loads(columns[confidence.EDGE_COLUMN]):
             columns[confidence.EDGE_COLUMN] = json.dumps(
                 list(dict.fromkeys(grade and min(grade, 9) for grade in edges)), separators=(",", ":"))
-    return columns
 
 
 class _Unaligned(Exception):
@@ -515,7 +529,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         return {}
     opened: list[Image.Image] = []
     try:
-        images, stated, first, sources = [], [], {}, []
+        images, fine_faces, first, sources = [], [], {}, []
         direction = None
         for scan in (row, *rescans):
             if protection.held(scan) or capture.pair_flagged(scan) or confidence.repeated_image(scan):
@@ -532,9 +546,15 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             if scan.get("back_file") and (library / scan["back_file"]).is_file():
                 back = Image.open(library / scan["back_file"])
                 opened.append(back)
+            if scans.scale_conflict(scan, front, back):
+                return {scan_backing.COLUMN: "scale"}
             resolution, known = card_dpi(scan, front, back)
+            fine = {"front"} if known and resolution >= condition.FINE_DPI else set()
             if back is not None:
-                scale = resolution / card_dpi(scan, back, front)[0]
+                back_dpi, stated = card_dpi(scan, back, front)
+                if stated and min(resolution, back_dpi) >= condition.FINE_DPI:
+                    fine.add("back")
+                scale = resolution / back_dpi
                 if abs(scale - 1) > .03:   # two photos, one taken from closer by, or a photo beside a scan
                     back = back.resize([round(side * scale) for side in back.size])
                 back = _same_way_up(first.setdefault("back", back), back)
@@ -546,8 +566,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                 direction = orientation
             images.append((front, back, cut_off, resolution))
             sources.append(scan)
-            stated.append(known)
-        columns = _without_coarse_ten(measure_images(images, images[0][3], sources=sources), images, stated)
+            fine_faces.append(fine)
+        columns = measure_images(images, images[0][3], sources=sources, fine_faces=fine_faces)
         scan_backing.bind_assessment(sources, columns)
         return columns
     except _Unaligned:
@@ -628,6 +648,8 @@ def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
         try:
             with (Image.open(library / row[f"{side}_file"]) as image,
                   Image.open(library / earlier[f"{side}_file"]) as other):
+                if scans.scale_conflict(row, image) or scans.scale_conflict(earlier, other):
+                    return None
                 for scan, dpi, face in ((row, card_dpi(row, image)[0], image),
                                         (earlier, card_dpi(earlier, other)[0], _same_way_up(image, other))):
                     start = scan_start(face) if capture.is_cut_off(scan) else ""

@@ -111,6 +111,21 @@ def test_only_the_rotated_feed_edge_can_be_reconstructed(style, cut, clockwise, 
         assert view["corners_seen"] == 2 and view["print_path"] is None
 
 
+@pytest.mark.parametrize("style", MARGINS)
+def test_design_inference_is_disclosed_until_a_real_border_is_visible(style):
+    whole = scan(style)
+    clipped = whole.crop((22, 0, *whole.size))
+    scans.mark_edge(clipped, "left")
+    first = (clipped, None, True, 300)
+    alone = app_cards.measure_images([first], 300)
+    assert alone["centering_inferred"] == "left" and not alone.get("centering_cropped")
+    review = app_cards.card_view({"card_id": "one", "front_file": "a.jpg", "dpi": "300"} | alone)["grade_review"]
+    assert "inferred" in review["explanation"]["factors"][0]["detail"]
+    assert any("provisional" in text for text in review["warnings"])
+    combined = app_cards.measure_images([first, (whole, None, False, 300)], 300)
+    assert not combined.get("centering_inferred") and not combined.get("centering_cropped")
+
+
 def test_tied_feed_edges_remain_distinct_after_turning_a_clipped_frame():
     # Both black sides touch the image, and no marker says which went into the feeder first.
     turned = scans.rotated_card(scan("black").crop((22, 0, 760, 1070)), 90)

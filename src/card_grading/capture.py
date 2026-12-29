@@ -1687,6 +1687,8 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
         original_digest = original_digest or scanner_evidence.digest(source)
         with Image.open(source) as image:
             dpi = stated = scans.stated_dpi(image)
+            # Save a contradiction before fallback or JPEG export can erase the original axes.
+            invalid_scale = not photo and scans.conflicting_dpi(image)
             image.load()
             # Match rotations on incoming pixels, before independent edge fitting
             # and JPEG encoding can make identical sides appear different.
@@ -1702,7 +1704,9 @@ def _crop_page(source: Path, fallback_dpi: float | None, kept: Path,
                 card, note = analysis.isolate(portrait=portrait)
             protected = analysis.protected
             surround = None
-            if (not photo and not protected and scanner_evidence.PAGE.fullmatch(source.name)
+            if invalid_scale and not protected:
+                surround = {"issue": "dpi"}
+            elif (not photo and not protected and scanner_evidence.PAGE.fullmatch(source.name)
                     and (expected := scan_backing.window(image.size))):
                 surround = scan_backing.incoming(analysis, expected, stated, note == NOTE_CUT_OFF)
             del analysis

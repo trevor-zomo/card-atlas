@@ -43,6 +43,7 @@ from card_grading import (
     scan_backing,
     scanner_bands,
     scanner_evidence,
+    scans,
     severity,
     specimens,
     storage,
@@ -85,6 +86,18 @@ def _corner_size(image: Image.Image) -> int:
     """Native pixel extent shared by the corner JPEG and its inspection overlay."""
     short = min(image.size)
     return max(1, min(short, round(short * CORNER_CROP_FRACTION)))
+
+
+def _overlay_conflict(row: dict, *faces: Image.Image | None) -> bool:
+    """A legacy size inferred from a previous crop need not describe a replacement.
+
+    Keep a read-only, flagged boundary overlay for these files. Actual assessment
+    and evidence publication always require the complete scale check. Scanner
+    records, unequal axes and explicit DPI conflicts have no such exception.
+    """
+    if not row.get("capture_source") and not row.get("source_digest"):
+        row = row | {capture.SIZE_COLUMN: ""}
+    return scans.scale_conflict(row, *faces)
 
 
 class CardOpsMixin:
@@ -219,7 +232,7 @@ class CardOpsMixin:
                     _, path = self._resolve_card_image(group, peer["card_id"], side)
                     with Image.open(path) as photo:
                         dpi, known = card_dpi(peer, photo)
-                        if known and photo.getexif().get(274, 1) == 1:
+                        if known and not _overlay_conflict(peer, photo) and photo.getexif().get(274, 1) == 1:
                             item = photo.convert("RGB"), dpi, capture.is_cut_off(peer)
             yield item
 
@@ -269,6 +282,9 @@ class CardOpsMixin:
             beside = None   # (not read: its size and its resolution say how large the card is on this face)
             with suppress(ApiError, OSError):
                 beside = faces.enter_context(Image.open(self._resolve_card_image(rows, card_id, opposite)[1]))
+            if _overlay_conflict(row, image, beside if with_defects else None):
+                raise ApiError(scan_backing.SCALE_ADVICE, HTTPStatus.CONFLICT)
+            provisional = scans.scale_conflict(row, image, beside)
             dpi, known = card_dpi(row, image, beside)
             if with_defects:
                 paired = bool(row.get(f"{opposite}_file"))
@@ -334,6 +350,8 @@ class CardOpsMixin:
                             report["severity"]["sites"] = severity.review_sites(report["lines"], report["texture"], dpi)
             else:
                 result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
+            if provisional:
+                result["scale_warning"] = scan_backing.SCALE_ADVICE
             review = boundary_reviews.load(self.library, card_id, side, digest, image.size)
             return result | {"corner_size": _corner_size(image), "image_sha256": digest,
                              "review": review,
@@ -341,7 +359,10 @@ class CardOpsMixin:
 
     def card_evidence(self, card_id: str, side: str) -> dict:
         """Only build the extended evidence when a collector asks to inspect a face."""
-        report = card_evidence.project(self.inspect_boundary(card_id, side, with_defects=True))
+        view = self.inspect_boundary(card_id, side, with_defects=True)
+        if warning := view.get("scale_warning"):
+            raise ApiError(warning, HTTPStatus.CONFLICT)
+        report = card_evidence.project(view)
         return report | finding_reviews.load(self.library, card_id, side, report["image_sha256"])
 
     def review_finding(self, card_id: str, body: dict) -> dict:
@@ -378,6 +399,8 @@ class CardOpsMixin:
                 return {"measured": False, "width": width, "height": height, "miscut": row["miscut"]}
             if scan_backing.issue(row) or not intact_sources(self.library, row):
                 raise ApiError("Check the original pages and scanner resolution before measuring.", HTTPStatus.CONFLICT)
+            if scans.scale_conflict(row, front) or evidence_checks.inconsistent_scale(self.library, row):
+                raise ApiError(scan_backing.SCALE_ADVICE, HTTPStatus.CONFLICT)
             candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start)

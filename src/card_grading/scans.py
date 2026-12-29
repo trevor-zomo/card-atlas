@@ -246,6 +246,47 @@ def _from_camera(image: Image.Image) -> bool:
         return False
 
 
+def valid_dpi(value) -> float:
+    """An implausible, nonfinite or malformed density must never set a physical scale."""
+    try:
+        dpi = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    return dpi if 150 <= dpi <= 2400 else 0.0
+
+
+def conflicting_dpi(image: Image.Image, declared: float = 0) -> bool:
+    """Distinguish contradictory density tags from an uncalibrated camera or ordinary 72 dpi export."""
+    raw = image.info.get("dpi")
+    if not isinstance(raw, (tuple, list)) or len(raw) != 2 or _from_camera(image):
+        return False
+    x, y = map(valid_dpi, raw)
+    if not x and not y:
+        return False
+    return bool(not x or not y or abs(y / x - 1) > .01
+                or declared and any(abs(d / declared - 1) > .01 for d in (x, y)))
+
+
+def scale_conflict(row: dict, *images: Image.Image | None) -> bool:
+    """Check an unresized crop against both axes of its recorded physical size, in either orientation."""
+    if row.get("capture_source") == "photo":
+        return False
+    declared = valid_dpi(row.get("dpi"))
+    if not declared and row.get("dpi") not in (None, ""):
+        return True
+    inches = CARD_SIZES_INCHES.get(row.get("card_size"))
+    for image in images:
+        if image is None:
+            continue
+        if conflicting_dpi(image, declared):
+            return True
+        if inches and (dpi := declared or stated_dpi(image)):
+            if any(abs(px / (length * dpi) - 1) > SIZE_TOLERANCE
+                   for px, length in zip(sorted(image.size), inches, strict=True)):
+                return True
+    return False
+
+
 def stated_dpi(image: Image.Image) -> float | None:
     """The resolution an image file states, or ``None`` when it states none that can be trusted.
 

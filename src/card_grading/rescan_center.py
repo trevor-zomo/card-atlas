@@ -438,7 +438,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         if record.get("stamp") == row.get("scanned_at"):
             item["pulled"] = bool(record.get("pulled"))
         if (miscut.held(row) or protection.held(row) or capture.pair_flagged(row)
-                or view.get("backing_sites") in ("pair", "alignment", "missing")):
+                or view.get("backing_sites") in ("pair", "alignment", "missing", "scale")):
             continue
         if measurement_review.active(row, record):
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),

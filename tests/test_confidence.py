@@ -212,6 +212,45 @@ def test_a_ten_takes_every_front_corner_from_a_fine_scan(tmp_path):
     assert prices.scan_grade(row) == 10 and app_cards.closer_look(row, settings, 600) == ""
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_a_fine_front_does_not_claim_coarse_back_corners(tmp_path, reverse):
+    sharp = measured(**drawn(tmp_path, "sharp.png", 2, dpi=600))
+    coarse = measured(**drawn(tmp_path, "coarse.png", dpi=300), dpi="300", card_id="two")
+    path = tmp_path / sharp["back_file"]
+    with Image.open(path) as image:
+        clipped = image.crop((0, 28, *image.size))
+    clipped.save(path, dpi=(600, 600))
+    a, b = (coarse, sharp) if reverse else (sharp, coarse)
+    row = sharp | app_cards.measured_row(tmp_path, a, (b,))
+    assert row["corners_seen"] == row["back_corners_seen"] == "4"
+    assert prices.scan_grade(row) == 9
+    assert [site for site in row["measured_sites"].split("|") if "(coarse)" in site] == [
+        "back top-left corner (coarse)", "back top-right corner (coarse)"]
+    review = confidence.review(row, 600, {})
+    assert review["level"] == "moderate" and "coarser scan" in review["explanation"]["support"]
+    row.update(price_ungraded="5", price_psa9="400")
+    assert app_cards.closer_look(row, {"fee": 25, "min_gain": 20}, 600) == "2 of 4 back corners seen at 500 dpi or more"
+
+
+def test_upsampled_back_is_not_high_resolution(tmp_path):
+    row = measured(**drawn(tmp_path, "sharp.png", 2, dpi=600), dpi="")
+    row["back_file"] = drawn(tmp_path, "coarse.png", dpi=300)["back_file"]
+    measured_pair = app_cards.measured_row(tmp_path, row)
+    assert measured_pair["back_corners_seen"] == "4" and prices.scan_grade(measured_pair) == 9
+    assert measured_pair["measured_sites"].count("corner (coarse)") == 4
+
+
+def test_possibly_clipped_plain_width_is_disclosed_until_the_opposite_pass(tmp_path):
+    first = measured(**drawn(tmp_path, "first.png", 2, (14, 0, 778, 1078)), note=capture.NOTE_CUT_OFF)
+    other = measured(**drawn(tmp_path, "other.png", 2, (0, 0, 764, 1078)), note=capture.NOTE_CUT_OFF, card_id="two")
+    alone = app_cards.measured_row(tmp_path, first)
+    assert alone["centering_cropped"] == "left" and not alone.get("centering_inferred")
+    r = confidence.review(first | alone, 600, {})
+    assert "left border" in r["explanation"]["factors"][0]["detail"]
+    assert any("provisional" in w for w in r["warnings"])
+    assert not app_cards.measured_row(tmp_path, first, (other,)).get("centering_cropped")
+
+
 def test_a_picture_that_states_no_resolution_is_measured_by_the_card_it_shows(tmp_path):
     """At a made-up 300 dpi the wear on a phone picture came out two to four times too large."""
     known = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "scan.png", 2, worn=True), dpi="600"))

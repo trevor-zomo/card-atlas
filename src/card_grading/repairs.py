@@ -44,6 +44,8 @@ CHANGED = "A scan or its review changed. Reopen Scan repair and check both sides
 def _hold_reason(row, hold):
     if hold == "pair":
         return "Check the paired faces and linked copies before grading."
+    if hold == "scale" or row.get(scan_backing.COLUMN) == "scale":
+        return scan_backing.SCALE_ADVICE
     if hold == "missing":
         return "Restore the original files or check the scanner receipt and image scale."
     if row.get(scan_backing.COLUMN) == "alignment":
