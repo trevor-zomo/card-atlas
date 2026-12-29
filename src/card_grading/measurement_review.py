@@ -23,6 +23,7 @@ from card_grading import (
     prices,
     protection,
     scan_backing,
+    scanner_evidence,
     specimens,
 )
 from card_grading.app_cards import (
@@ -48,7 +49,7 @@ def _snapshot(row: dict) -> dict:
     return {k: row.get(k) or "" for k in FIELDS}
 
 
-def _signature(library: Path, scans: list[dict]) -> str:
+def _signature(library: Path, scans: list[dict], *, cached: bool = False) -> str:
     """Ignore prices, triage and personal grades. A different scan, even at the same path, invalidates review."""
     digest = hashlib.sha256()
     for row in scans:
@@ -65,7 +66,12 @@ def _signature(library: Path, scans: list[dict]) -> str:
             try:
                 path = (library / (row.get(key) or "")).resolve()
                 if path.is_relative_to(library.resolve()) and path.is_file():
-                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+                    # Reuse stamped evidence when listing past decisions. Verify fresh bytes before any write.
+                    stamp = scanner_evidence.file_stamp(path) if cached else ()
+                    if stamp and (value := scanner_evidence._digest_at(path, stamp)):
+                        digest.update(bytes.fromhex(value))
+                    else:
+                        digest.update(hashlib.sha256(path.read_bytes()).digest())
                     continue
             except OSError:
                 pass
@@ -300,7 +306,7 @@ def _record_protected(db, run: dict, groups: dict) -> None:
         save_record(db, cid, record)
 
 
-def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *, records=None) -> None:
+def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *, records=None, listing=False) -> None:
     expected = change["before"]
     if undo_id:
         expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
@@ -316,9 +322,15 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *,
         if current != ("" if undo_id else change.get("hold_run", "")):
             raise ApiError("A newer measurement check changed this review. Preview it again.", HTTPStatus.CONFLICT)
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
-            or _signature(library, group) != change["signature"]):
+            or _signature(library, group, cached=listing) != change["signature"]):
         raise ApiError(f"{change['card_id']} changed since this review. No changes applied. Preview it again.",
                        HTTPStatus.CONFLICT)
+
+
+def _mark_first_undo(row: dict, run_id: str) -> None:
+    """Undoing a first measurement prevents automatic remeasurement on the next idle tick."""
+    if not any(row.get(k) for k in MEASURE_COLUMNS):
+        row[REVISION] = "undone-" + run_id
 
 
 def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) -> None:
@@ -326,8 +338,7 @@ def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) ->
         grader.bind_legacy_estimate(row)
         if undo:
             row.update(change["before"][row["card_id"]])
-            if not any(row.get(k) for k in MEASURE_COLUMNS):
-                row[REVISION] = "undone-" + run_id  # Do not auto-measure this card again on the next idle tick.
+            _mark_first_undo(row, run_id)
         else:
             row.update(change["after"], measurement_revision=run_id)
     change["state"] = "undone" if undo else "saved"
@@ -465,6 +476,70 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         return centred, reply
 
 
+def _decision_data(raw, kind):
+    # An unreadable decision cannot suppress a new suggestion or break the
+    # collection view. Leave the original run intact for investigation.
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return kind()
+    return value if isinstance(value, kind) else kind()
+
+
+def _kept_decisions(library: Path, wanted: set[str]):
+    """Consult existing history without requiring a separate Activity record."""
+    ids = []
+    for run_id, data in catalogue.review_data(library, "SELECT id, summary FROM measurement_runs ORDER BY rowid DESC"):
+        run = _decision_data(data, dict)
+        if run_id and run.get("id") == run_id and (run.get("dismissed") or run.get("undone")):
+            ids.append(run_id)
+    # Read only runs with decisions, in small batches since a single run can cover the whole collection.
+    for offset in range(0, len(ids), 16):
+        batch = tuple(ids[offset:offset + 16])
+        query = "SELECT id, changes FROM measurement_runs WHERE id IN (" + ",".join("?" for _ in batch) + ")"
+        for run_id, data in catalogue.review_data(library, query, batch):
+            for change in _decision_data(data, list):
+                if (not isinstance(change, dict) or not isinstance(change.get("card_id"), str)
+                        or change["card_id"] not in wanted or change.get("state") not in ("dismissed", "undone")
+                        or not change.get("signature") or not isinstance(change.get("before"), dict)
+                        or not change["before"] or not all(isinstance(v, dict) for v in change["before"].values())):
+                    continue
+                if change["state"] == "undone":
+                    for before in change["before"].values():
+                        _mark_first_undo(before, run_id)
+                yield change
+
+
+def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
+               waiting: bool = False, batch: str = "") -> set[str]:
+    """Collector-requested checks include older unbound readings. Never add them to the automatic queue."""
+    wanted = set()
+    for row in rows:
+        cid = row["card_id"]
+        if ((batch and row.get("batch") != batch) or not duplicates.original(row) or protection.held(row)
+                or capture.pair_flagged(row) or holds.get(cid) in ("pair", "protected")
+                or active(row, records.get(cid, {}))):
+            continue
+        if (is_stale(row) or (waiting and not row.get("corners_seen"))
+                or (holds.get(cid) == scan_backing.RECHECK and any(row.get(k) for k in MEASURE_COLUMNS))):
+            wanted.add(cid)
+    if not wanted:
+        return wanted
+    groups = None
+    for change in _kept_decisions(library, wanted):
+        if groups is None:
+            groups = _groups(rows)
+        cid = change["card_id"]
+        try:
+            _check(library, change, groups[cid], records=records, listing=True)
+        except ApiError:
+            continue  # The scans or readings changed since the decision.
+        wanted.remove(cid)
+        if not wanted:
+            break
+    return wanted
+
+
 def preview(app, options: dict) -> dict:
     scope = options.get("scope")
     batch = str(options.get("batch") or "").strip()
@@ -476,7 +551,6 @@ def preview(app, options: dict) -> dict:
     def work(job: Job) -> str:
         job.stoppable = True
         _, rows = read_catalogue(app.library)
-        records = queue_records(app.library)
 
         def eligible(row):
             if capture.pair_flagged(row):
@@ -489,15 +563,14 @@ def preview(app, options: dict) -> dict:
                 return False
             if scope == "card":
                 return row["card_id"] == cid
-            if not duplicates.original(row):
-                return False
-            if scope == "all":
-                return True
-            if active(row, records.get(row["card_id"], {})):
-                return False
-            return is_stale(row) or (scope == "waiting" and not row.get("corners_seen"))
+            return duplicates.original(row)
 
-        wanted = {r["card_id"] for r in rows if (not batch or r["batch"] == batch) and eligible(r)}
+        if scope in ("stale", "waiting"):
+            holds = evidence_checks.holds(app.library, rows, grading=True)
+            wanted = review_ids(app.library, rows, queue_records(app.library), holds,
+                                waiting=scope == "waiting", batch=batch)
+        else:
+            wanted = {r["card_id"] for r in rows if (not batch or r["batch"] == batch) and eligible(r)}
         if scope == "card" and not wanted:
             raise ApiError("This card is no longer in the library.")
         _, result = measure(app, rows, wanted, label, job)

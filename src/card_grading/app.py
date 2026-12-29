@@ -448,8 +448,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)
-        stale = Counter(row.get("batch", "") for row in kept
-                        if is_stale(row) and not measurement_review.active(row, records.get(row["card_id"], {})))
+        stale_ids = measurement_review.review_ids(self.library, rows, records, holds)
+        stale = Counter(row.get("batch", "") for row in kept if row["card_id"] in stale_ids)
         return {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
