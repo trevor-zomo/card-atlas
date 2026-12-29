@@ -2,11 +2,11 @@
 
 [← Project README](../../README.md) · [Full Scanning & Calibration Guide](../../docs/scanning-and-hardware.md#experimental-ff-680w-card-driver)
 
-This directory builds a private, local SANE `epsonds` driver module (`src/card_grading/_epsonds_card_v1.so`) for **Scanner calibration** on an Epson FastFoto FF-680W.
+This directory builds a private local SANE `epsonds` module (`src/card_grading/_epsonds_card_v1.so`) for **Scanner calibration** and the [supervised FF-680W pilot](../../docs/controlled-intake.md). Standard intake uses the regular SANE path.
 
-**Check scanner** reads the advertised capabilities and the front, back and origin adjustments. It sends no scan parameters or feed command. Adjustment values are read-only. The scanner can decline maintenance queries while still reporting its normal capabilities, including transfer formats, JPEG quality limits and double-feed detection levels.
+**Check scanner** contacts hardware and can issue read-only maintenance queries. It requires separate approval and an empty feeder. The scanner can decline front, back and origin readings while still reporting transfer formats, JPEG quality limits and double-feed options. Review saved readings first.
 
-Each calibration pass requests two or twenty pages in one duplex transfer. The supervised pilot has a separate exact count of one, three, four, five or ten cards. Confirm each load separately. Keep all sleeves, holders, protected, valuable, damaged, thick, glossy or coated cards out of the rollers. Use non-feeding photos or import for those cards. Count the cards and verify both faces after each authorized pass.
+Calibration requests one or ten duplex pairs. Pilot loads are restricted to one, three, four, five or ten cards. Pilot second looks take one. Use only inexpensive, flat, undamaged, loose cards of plain, uncoated paper. Keep all plastic, sleeves, holders, thick or coated stock and unsuitable cards out of the rollers. Use [photos or saved files](../../docs/scanning-and-hardware.md#before-any-feeder-pass) instead. Require fresh confirmation for each exact load, supervise throughout and stop at any sign of resistance, bending, jamming, double feeding, damage or missing cards. Check the count and both faces after each pass.
 
 ## Per-pass settings
 
@@ -29,7 +29,7 @@ With **Overscan + paper end**, the FF-680W can return the full requested JPEG wi
 
 The two controls are independent. Existing passes retain the original JPEG 90 or native RGB path. A detail pass requires JPEG 100 in the current device's advertised range. The idle `RESA` can say RAW on a unit whose `CAPA` lists only JPEG. CardAtlas uses the advertised formats, keeps the original transfer and records the actual JPEG chroma sampling and exact matches to reference quality 90 or 100 quantization tables. A missing match means unknown. Quality 100 still uses JPEG.
 
-Epson maps [DFL1, DFL2 and DFL3](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L5036-L5131) to low, high and very low sensitivity respectively. The Wi-Fi unit checked here advertised DFL1 and DFL3 together. Device default sends no detection option. For a stack of separate paper cards you can test low sensitivity. Always verify the pairs. A jam, `errADF DFED` or `dfiDFED` stops acquisition even when it accompanies the last pixels of a face.
+Epson maps [DFL1, DFL2 and DFL3](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L5036-L5131) to low, high and very low sensitivity respectively. The Wi-Fi unit checked here advertised DFL1 and DFL3 together. Device default sends no detection option. The [supervised pilot](../../docs/controlled-intake.md) leaves detection at the device default. Never lower sensitivity to force a pass. Follow the [media limits](../../docs/scanning-and-hardware.md#before-any-feeder-pass), confirm each load separately and verify the physical count and both faces of every card. A jam, `errADF DFED` or `dfiDFED` stops acquisition even when it accompanies the last pixels of a face.
 
 With either option selected, even in Card native, the backend verifies the feeder, window, 24-bit color, both resolution axes, transfer format and JPEG quality in one active `RESA` before issuing `TRDT`. Missing fields, repeated flags, conflicting sensitivity settings or unexpected scanner edits stop the pass before feeding. There is no automatic fallback or retry. The capture options are stored with the pass and never written to the scanner's maintenance settings.
 
@@ -64,40 +64,31 @@ Install Xcode Command Line Tools and Homebrew dependencies (`pkgconf`, `jpeg-tur
 
 ## Standalone 600 dpi start-position experiment
 
-The 600 dpi one-card reference starts at row zero in a 2,592 × 2,362 pixel window. [Epson's scan-area code](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L2555-L2618) bounds the start at zero. Making the window taller extends the far end. To test whether the sensor can start earlier, the **separate** local module can temporarily change the two device-wide top corrections. CardAtlas never loads this module.
+The 600 dpi one-card reference starts at row zero in a 2,592 × 2,362 pixel window. [Epson's scan-area code](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L2555-L2618) bounds the start at zero. Making the window taller extends the far end. Earlier experiments used a separate module that can change both device-wide top corrections. The approval for those tests has expired. This procedure is outside normal intake and calibration. CardAtlas never loads this module.
 
 The test uses `TOPF` and `TOPB` on a Wi-Fi FF-680W reporting the observed ±118 range. [Epson's top-correction implementation](https://github.com/mfeldheim/epsonscan2/blob/301c366f73a4bd648c07cce9c8730ee92f2bef92/src/ES2Command/Src/Command/ESCI2/ESCI2Accessor.cpp#L7225-L7339) uses a coefficient of −1,000 and a maintenance command. On the same physical card at 600 dpi, +40 moved the print about 25 rows toward the first row. **−50 moved the print about 29 rows farther into the image** on both faces. The driver now allows only the 0 to −50 trial. It can also restore a pending +40 trial. The lateral origin stays at zero. No unlock, firmware change or arbitrary parameter command is available.
 
-Use a library with a **Check scanner** report linked to a usable, short-edge A, one-card 600 dpi **Overscan + paper end** pass at JPEG 100. Run the plan with the folder containing `calibration/`. Planning reads saved files only. Building the trial leaves the regular driver in place. Native tests use a simulated Epson listening on localhost.
+For offline review, use a private copy of the folder containing `calibration/`. On APFS, clone that folder tree into a new scratch location before analysis. The saved reference requires a linked hardware report and a usable one-card, short-edge A, 600 dpi **Overscan + paper end** pass at JPEG 100. The `plan` action reads only saved files. The test suite uses a local simulator.
 
 ```bash
-library="$HOME/Pictures/Card Grading Tests"
-.venv/bin/python drivers/ff680w/lead_trial.py --library "$library"
-.venv/bin/python drivers/ff680w/build.py --lead-trial
+library="/path/to/isolated-copy"
+.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" plan
 .venv/bin/python -m pytest -q tests/test_lead_trial.py
 ```
 
-**The following command changes scanner settings and feeds a card.** Run only with explicit approval for this test and confirmation that exactly the original card is loaded with the same face up and short edge A first. Keep the scanner on and other scanning clients idle. Loss of power, connectivity or the process can leave a change active.
+**No device operation is authorized here.** The `--lead-trial` build is separate from the normal driver. The tool’s `one-card-trial` action can change device-wide settings and operate the feeder. It requires new, separate approvals for the exact temporary adjustment and the exact eligible card physically loaded and ready. Its `--confirm-device-adjustment` and `--confirm-loose` flags can start that operation without further prompting. Never automate them or reuse earlier consent. Power loss, a lost connection or an interrupted process can leave a change active.
 
-```bash
-.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" one-card-trial --confirm-device-adjustment -50 --confirm-loose
-```
-
-The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. Maintenance capability lists and the five-entry error record are separate from live feeder status. The driver checks live status before making an adjustment and again before scanning. A fresh reservation must confirm both temporary values before one duplex transfer. Restoration runs even on a failed transfer or interruption. An independent read must confirm both original zeros before analysis.
+The trial checks the serial digest and original adjustments, writes a recovery record to disk and verifies both channels after each change. Maintenance capability lists and the five-entry error record are separate from live feeder status. The driver checks live status before making an adjustment and again before scanning. A fresh reservation must confirm both temporary values before one duplex transfer. The tool attempts restoration after a failed transfer or handled interruption. An independent read must confirm both original zeros before analysis.
 
 The first Wi-Fi connection after ejection can fail or take about a minute to close. Keep the scanner powered on until restoration finishes. During recovery, the tool can retry a failed reservation twice, after 2 and 5 seconds. This never repeats a feed or resends a settings command. Identity mismatches, unknown adjustments and rejected writes stop the operation. Inspect the recorded request, images and result before considering another run.
 
-**Recovery** works without a feed. If `calibration/lead-trials/pending.json` exists, stop scanning. Obtain fresh approval for a manual restoration before running the command below. Leave the record in place until recovery succeeds. The command reads the identity and actual positions first and restores only channels still at the trial value. It refuses a different device, unknown values or unrelated adjustments.
-
-```bash
-.venv/bin/python drivers/ff680w/lead_trial.py --library "$library" restore --confirm-restore
-```
+**Pending restoration** requires a separate decision. If `calibration/lead-trials/pending.json` exists, stop scanning. Keep the original library, record and scanner together. Do not delete the record, run a trial from a copy or bypass the scanner block. Manual restoration contacts the scanner and can change settings without feeding. It requires fresh explicit permission for the `restore` action and its separate `--confirm-restore` flag. The tool checks the device and actual positions and restores only channels still at the expected trial value. A different scanner, unknown values or unrelated adjustments block restoration. Keep scanning stopped until restoration is verified.
 
 Completed runs are under `calibration/lead-trials/<run>/`, separate from normal calibration rankings and the catalogue. Check `restored.json` and `comparison.json`. A positive result requires the same card and orientation, verified capture settings, at least 12 rows of genuine leading backing, clear margins around both incoming images and saved crops, and eight visible corners. Flat or repeated leading rows cannot establish an improvement. A single successful card does not establish a safe stack default.
 
 ### Recheck a saved pair offline
 
-After a separate recovery, use the run ID from the restored folder to finish an interrupted analysis. This also rechecks existing results. It opens no scanner connection. The trial, recovery record, reference pass, capture window and both saved transfers must agree. A pending recovery blocks analysis.
+After verified restoration, review a private copy of the run offline. Set `run_id` to the restored folder’s name under the copy’s `calibration/lead-trials/`. The `analyse` action can regenerate reports or derivatives, so keep the original library untouched. It opens no scanner connection. The trial, recovery record, reference pass, capture window and both saved transfers must agree. A pending recovery blocks analysis.
 
 ```bash
 .venv/bin/python drivers/ff680w/lead_trial.py --library "$library" analyse --run "$run_id"
@@ -135,7 +126,7 @@ Flat or repeated rows, a wider patch, mixed faces, insufficient leading clearanc
 | [`lead_trial.py`](lead_trial.py) | Offline plan and analysis, supervised single-card pass and recovery |
 | [`epson_trial.py`](../../src/card_grading/epson_trial.py) | Validate a saved duplex pair, check the paper-end crossing and stage new derivatives |
 
-Rebuild after updating the driver. Older binaries can still run Card native. Verified overscan and capture options require the corresponding entry points. Run **Check scanner** with an empty feeder to discover the additional modes. To uninstall, close the app and remove `src/card_grading/_epsonds_card_v1.so`.
+Rebuild the normal module after updating the driver. The same filename can hide an older binary lacking the verified pilot entry points. If the requested capability is unavailable, stop and verify the library server’s build. Avoid switching to **Card native** to bypass a failed check. **Check scanner** is a separate live inspection requiring approval and an empty feeder. To uninstall the private module, close the application after all jobs finish and remove `src/card_grading/_epsonds_card_v1.so` from that installation.
 
 ## License
 

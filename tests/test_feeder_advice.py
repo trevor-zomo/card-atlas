@@ -1,5 +1,6 @@
 """Operator messages must preserve evidence without directing a second pass. No scanner or network."""
 
+from importlib.resources import files
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,6 +12,14 @@ from card_grading import capture, capture_quality, card_driver, sane_client, sca
 from card_grading.app_settings import Job
 from test_confidence import review
 from test_scan_backing import measured, pair, record
+
+
+def test_feeder_intro_checks_stock_before_suggesting_any_feed_direction():
+    html = files("card_grading").joinpath("app_static", "index.html").read_text(encoding="utf-8")
+    intro = html.split('id="from-feeder"', 1)[1].split('id="feed-modes"', 1)[0]
+    assert "Short edge first" not in intro and "Long edge first" not in intro
+    for label in ("uncoated paper", "thick", "glossy", "protected", "Photos or Folder", "plastic"):
+        assert label in intro
 
 
 def assert_stop(text):
