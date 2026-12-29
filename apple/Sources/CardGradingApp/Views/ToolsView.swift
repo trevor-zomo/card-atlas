@@ -1540,7 +1540,7 @@ struct ToolsView: View {
             Text(store.serverURLString)
                 .font(.note.monospaced())
                 .foregroundStyle(AppColors.muted)
-            Text(store.connectionStatus.isOnline
+            Text(store.offlineCopyUnavailable ? store.offlineCopyAdvice : store.connectionStatus.isOnline
                  ? "The library is read from this server. What was fetched last is kept on this device for when it is out of reach."
                  : "The server is out of reach: this is the library as it was fetched last\(store.lastSyncedAt.map { ", \($0.formatted(date: .abbreviated, time: .shortened))" } ?? "").")
                 .font(.note)

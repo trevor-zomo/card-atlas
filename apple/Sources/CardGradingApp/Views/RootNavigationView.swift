@@ -223,7 +223,7 @@ struct RootNavigationView: View {
             .navigationSplitViewColumnWidth(min: 215, ideal: 240, max: 290)
         } detail: {
             VStack(spacing: 0) {
-                if !store.connectionStatus.isOnline {
+                if !store.connectionStatus.isOnline || store.offlineCopyUnavailable {
                     offlineBanner
                 }
                 ActivityStripView(horizontalPadding: 16, openCard: openAddedCard)
@@ -361,7 +361,7 @@ struct RootNavigationView: View {
     private func iosTabWrap<Content: View>(_ tab: AppTab, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if !store.connectionStatus.isOnline {
+                if !store.connectionStatus.isOnline || store.offlineCopyUnavailable {
                     offlineBanner
                 }
                 ActivityStripView(horizontalPadding: 12, openCard: openAddedCard)
@@ -442,13 +442,19 @@ struct RootNavigationView: View {
 
     private var offlineBanner: some View {
         HStack(spacing: 8) {
-            Image(systemName: "wifi.slash")
+            Image(systemName: store.offlineCopyUnavailable ? "exclamationmark.triangle" : "wifi.slash")
                 .foregroundStyle(AppColors.warn)
             VStack(alignment: .leading, spacing: 1) {
-                Text(store.connectionStatus == .connecting ? "Connecting to your library…"
-                    : (store.lastSyncedAt == nil ? "Connect to load your library" : "Offline · Showing your saved library"))
-                    .font(.note.weight(.semibold))
-                if let synced = store.lastSyncedAt {
+                if store.offlineCopyUnavailable {
+                    Text(store.connectionStatus.isOnline ? "Offline copy unavailable" : "Offline · Saved copy unavailable")
+                        .font(.note.weight(.semibold))
+                    Text(store.offlineCopyAdvice).font(.fine).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(store.connectionStatus == .connecting ? "Connecting to your library…"
+                        : (store.lastSyncedAt == nil ? "Connect to load your library" : "Offline · Showing your saved library"))
+                        .font(.note.weight(.semibold))
+                }
+                if let synced = store.lastSyncedAt, !store.offlineCopyUnavailable {
                     Text("Fetched \(synced.formatted(date: .abbreviated, time: .shortened))")
                         .font(.fine)
                         .foregroundStyle(AppColors.muted)

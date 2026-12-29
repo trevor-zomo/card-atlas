@@ -19,6 +19,7 @@ public struct CachedSnapshot: Codable, Sendable {
     public var state: AppState
     // On upgrade only the previously saved library may reuse unscoped image and Vision keys.
     var legacyImageOwner: String?
+    var receipt: String?
 }
 
 public struct CacheStats: Sendable, Equatable {
@@ -39,6 +40,7 @@ public actor OfflineCache {
     nonisolated var featurePrintsURL: URL { rootURL.appendingPathComponent("featureprints.bin") }
     private let imagesURL: URL
     private let snapshotURL: URL
+    nonisolated let receiptKey: String
     private var memoryImages: [String: Data] = [:]
     private let maxMemoryImages = 400
 
@@ -55,17 +57,32 @@ public actor OfflineCache {
         self.imagesURL = base.appendingPathComponent("images", isDirectory: true)
         self.snapshotURL = base.appendingPathComponent("snapshot.json")
         try? FileManager.default.createDirectory(at: imagesURL, withIntermediateDirectories: true)
+        // The system can relocate the app container. Only custom caches need a directory-specific key.
+        // Resolve aliases after creation so first use and subsequent opens agree.
+        let scope = directory.map { url in
+            let path = url.resolvingSymlinksInPath().path
+            return SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        self.receiptKey = "cardgrading.snapshotReceipt." + (scope ?? "default")
     }
 
     // MARK: - State Snapshot
 
-    public func saveSnapshot(_ state: AppState, serverURL: String, legacyImageOwner: String = "") {
-        let snap = CachedSnapshot(savedAt: Date(), serverURL: serverURL, state: state, legacyImageOwner: legacyImageOwner)
+    @discardableResult
+    public func saveSnapshot(_ state: AppState, serverURL: String, legacyImageOwner: String = "",
+                             receipt: String? = nil) -> Bool {
+        let snap = CachedSnapshot(savedAt: Date(), serverURL: serverURL, state: state,
+                                  legacyImageOwner: legacyImageOwner, receipt: receipt)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        guard let data = try? encoder.encode(snap) else { return }
-        try? FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
-        try? data.write(to: snapshotURL, options: .atomic)
+        do {
+            let data = try encoder.encode(snap)
+            try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+            try data.write(to: snapshotURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
     public func loadSnapshot() -> CachedSnapshot? {
@@ -155,10 +172,17 @@ public actor OfflineCache {
         return CacheStats(snapshotDate: snapshotDate, cachedImages: count, totalBytes: bytes)
     }
 
-    public func clearAll() {
+    @discardableResult
+    public func clearAll() -> Bool {
         memoryImages.removeAll()
-        try? FileManager.default.removeItem(at: imagesURL)
-        try? FileManager.default.removeItem(at: snapshotURL)
-        try? FileManager.default.createDirectory(at: imagesURL, withIntermediateDirectories: true)
+        let files = FileManager.default
+        do {
+            if files.fileExists(atPath: imagesURL.path) { try files.removeItem(at: imagesURL) }
+            if files.fileExists(atPath: snapshotURL.path) { try files.removeItem(at: snapshotURL) }
+            try files.createDirectory(at: imagesURL, withIntermediateDirectories: true)
+            return true
+        } catch {
+            return false
+        }
     }
 }

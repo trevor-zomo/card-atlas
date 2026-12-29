@@ -3022,6 +3022,95 @@ struct LanesTests {
         return (save, try #require(await edits.next()))
     }
 
+    @Test("The same private cache has one receipt before and after first use")
+    func cacheLocation() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let child = root.appendingPathComponent("device")
+        let first = OfflineCache(directory: child)
+        let alias = root.appendingPathComponent("alias")
+        try files.createSymbolicLink(at: alias, withDestinationURL: child)
+        #expect(first.receiptKey == OfflineCache(directory: child).receiptKey)
+        #expect(first.receiptKey == OfflineCache(directory: alias).receiptKey)
+        #expect(first.receiptKey != OfflineCache(directory: root).receiptKey)
+    }
+
+    @MainActor @Test("An unsaved price reversal cannot reopen offline with the old gain")
+    func failedSnapshotWrite() async throws {
+        try await withStore { store in
+            let initial = editState(priced(), graded: 150)
+            let corrected = editState(priced(sale: 11))
+            LaneServer.handler = { _, _, _ in (200, initial) }
+            await store.refresh()
+            #expect(store.submissionNet == 115)
+            let directory = store.cache.featurePrintsURL.deletingLastPathComponent()
+            let file = directory.appendingPathComponent("snapshot.json")
+            let bytes = try Data(contentsOf: file)
+            let manager = FileManager.default
+            let mode = try #require(try manager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int)
+            defer { try? manager.setAttributes([.posixPermissions: mode], ofItemAtPath: directory.path) }
+            try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+            LaneServer.handler = { _, _, _ in (200, corrected) }
+            await store.refresh()
+            #expect(store.submissionNet == -24)
+            #expect(try Data(contentsOf: file) == bytes)
+            #expect(store.offlineCopyUnavailable)
+            try manager.setAttributes([.posixPermissions: mode], ofItemAtPath: directory.path)
+            LaneServer.handler = { _, _, _ in (503, "{}") }
+            let offline = AppStore(defaultServerURL: store.serverURLString, cache: OfflineCache(directory: directory),
+                                   guideStore: store.guideStore, uploadQueue: store.uploadQueue,
+                                   userDefaults: store.defaults, session: LaneServer.session())
+            defer { offline.pollTask?.cancel() }
+            await offline.refresh()
+            #expect(offline.state.cards.isEmpty && offline.submissionNet == nil)
+            #expect(offline.lastSyncedAt == nil && offline.worthGradingCount == 0)
+            #expect(offline.offlineCopyUnavailable)
+            LaneServer.handler = { _, _, _ in (200, corrected) }
+            await offline.refresh()
+            #expect(offline.submissionNet == -24)
+            #expect(await offline.cache.loadSnapshot()?.state == offline.state)
+            #expect(!offline.offlineCopyUnavailable)
+            LaneServer.handler = { _, _, _ in (503, "{}") }
+            let restored = AppStore(defaultServerURL: store.serverURLString, cache: OfflineCache(directory: directory),
+                                    guideStore: store.guideStore, uploadQueue: store.uploadQueue,
+                                    userDefaults: store.defaults, session: LaneServer.session())
+            defer { restored.pollTask?.cancel() }
+            await restored.refresh()
+            #expect(restored.submissionNet == -24 && restored.lastSyncedAt != nil)
+            #expect(!restored.offlineCopyUnavailable)
+        }
+    }
+
+    @MainActor @Test("Restoring an earlier cache file cannot undo a confirmed single-card correction")
+    func rolledBackSnapshot() async throws {
+        try await withStore { store in
+            let initial = editState(priced(), graded: 150)
+            LaneServer.handler = { _, _, _ in (200, initial) }
+            await store.refresh()
+            let cache = store.cache
+            let file = cache.featurePrintsURL.deletingLastPathComponent().appendingPathComponent("snapshot.json")
+            let old = try Data(contentsOf: file)
+            let reply = priced(sale: 11, receipt: true)
+            LaneServer.handler = { _, path, _ in path == "/api/card/A" ? (200, reply) : (503, "{}") }
+            #expect(await store.updateCard("A", changes: ["price_psa8": "11"]))
+            #expect(!store.offlineCopyUnavailable && store.worthGradingCount == 0)
+            #expect(try Data(contentsOf: file) != old)
+            try old.write(to: file, options: .atomic)
+            let reopened = AppStore(defaultServerURL: store.serverURLString, cache: cache,
+                                    guideStore: store.guideStore, uploadQueue: store.uploadQueue,
+                                    userDefaults: store.defaults, session: LaneServer.session())
+            defer { reopened.pollTask?.cancel() }
+            await reopened.refresh()
+            #expect(reopened.state.cards.isEmpty && reopened.offlineCopyUnavailable)
+            #expect(reopened.submissionNet == nil && reopened.worthGradingCount == 0)
+            #expect(try Data(contentsOf: file) == old)
+            await reopened.clearOfflineCache()
+            #expect(!reopened.offlineCopyUnavailable && !FileManager.default.fileExists(atPath: file.path))
+            #expect(store.defaults.string(forKey: cache.receiptKey) == nil)
+        }
+    }
+
     @MainActor @Test("A late edit cannot replace a saved price reversal or an evidence hold with the same version")
     func lateEditAfterRefresh() async throws {
         for held in [false, true] {

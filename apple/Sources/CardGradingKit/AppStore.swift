@@ -96,6 +96,11 @@ public final class AppStore: ObservableObject {
         didSet { if !connectionStatus.isOnline { pilotSelection = nil } }
     }
     @Published public private(set) var lastSyncedAt: Date?
+    @Published public internal(set) var offlineCopyUnavailable = false
+
+    public var offlineCopyAdvice: String {
+        "Check device storage and refresh while connected before relying on the offline copy."
+    }
     @Published public internal(set) var cacheStats: CacheStats = .empty
     @Published public internal(set) var prefetchProgress: (done: Int, total: Int)?
 
@@ -573,6 +578,7 @@ public final class AppStore: ObservableObject {
         if state.library.isEmpty && state.home == nil { resetLibraryWork() }
         scanSecondLook = false
         lastSyncedAt = nil
+        offlineCopyUnavailable = false
         connectionStatus = .connecting
         state = .empty
         jobs = LaneJobs()
@@ -605,11 +611,19 @@ public final class AppStore: ObservableObject {
         guard lastSyncedAt == nil else { return }
         let generation = refreshGeneration
         let cached = await cache.loadSnapshot()
+        guard generation == refreshGeneration, lastSyncedAt == nil else { return }
+        // A failed atomic write can leave yesterday's valid but withdrawn grades
+        // and prices on disk. Legacy snapshots had neither part of this receipt.
+        guard cached?.receipt == defaults.string(forKey: cache.receiptKey) else {
+            offlineCopyUnavailable = true
+            if legacyImageOwner == nil { legacyImageOwner = "" }
+            return
+        }
         if legacyImageOwner == nil {
             legacyImageOwner = cached?.legacyImageOwner ?? cached?.state.home?.source.key ?? ""
         }
-        guard generation == refreshGeneration, lastSyncedAt == nil, let cached,
-              isCurrentServer(cached.serverURL) else { return }
+        guard let cached, isCurrentServer(cached.serverURL) else { return }
+        offlineCopyUnavailable = false
         snapshotGeneration += 1
         state = cached.state
         lastSyncedAt = cached.savedAt
@@ -715,8 +729,7 @@ public final class AppStore: ObservableObject {
                 toolsBatch = ""
             }
 
-            await cache.saveSnapshot(fetched, serverURL: CaptureDestination.endpoint(serverURLString) ?? "",
-                                     legacyImageOwner: legacyImageOwner ?? "")
+            await saveCurrentSnapshot()
             let stats = await cache.stats()
             guard generation == refreshGeneration else { return }
             cacheStats = stats
@@ -754,11 +767,21 @@ public final class AppStore: ObservableObject {
         state = updated
     }
 
+    private func saveCurrentSnapshot() async {
+        // Record the intended state outside the snapshot before replacing it.
+        // A later save owns the warning even if completions arrive out of order.
+        let receipt = UUID().uuidString
+        defaults.set(receipt, forKey: cache.receiptKey)
+        let saved = await cache.saveSnapshot(state, serverURL: CaptureDestination.endpoint(serverURLString) ?? "",
+                                             legacyImageOwner: legacyImageOwner ?? "", receipt: receipt)
+        guard defaults.string(forKey: cache.receiptKey) == receipt else { return }
+        offlineCopyUnavailable = !saved
+    }
+
     /// An unqueued card can also lose a quote without changing the collection value.
     func saveEditedSnapshot(from client: APIClient, refresh: Bool) async {
         let generation = refreshGeneration
-        await cache.saveSnapshot(state, serverURL: CaptureDestination.endpoint(serverURLString) ?? "",
-                                 legacyImageOwner: legacyImageOwner ?? "")
+        await saveCurrentSnapshot()
         guard refresh, generation == refreshGeneration, isCurrent(client) else { return }
         await self.refresh()
     }

@@ -496,10 +496,15 @@ extension AppStore {
     }
 
     public func clearOfflineCache() async {
-        await cache.clearAll()
+        let receipt = defaults.string(forKey: cache.receiptKey)
+        let cleared = await cache.clearAll()
         cacheStats = await cache.stats()
+        if cleared, cacheStats.snapshotDate == nil, receipt == defaults.string(forKey: cache.receiptKey) {
+            defaults.removeObject(forKey: cache.receiptKey)
+            offlineCopyUnavailable = false
+        }
         await refreshVisionIndexStats()
-        showToast("Offline cache cleared")
+        showToast(cleared ? "Offline cache cleared" : "Couldn’t clear the offline copy. Check device storage.")
     }
 
     // MARK: - On-Device Fallback Card Reader (Apple Vision + GuideMatcher)
