@@ -49,7 +49,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from card_grading import duplicates, identity_drafts
+from card_grading import duplicates, identity_drafts, scanner_evidence
 from card_grading.capture import (
     CATALOGUE_FILE,
     catalogue_exists,
@@ -881,8 +881,11 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             if row["card_id"] in turns:
                 try:
                     for column, rotation in turns[row["card_id"]].items():
+                        side = column.removesuffix("_file")
+                        scanner_evidence.require_crop(library, row, side)
                         _turn_file(library, row[column], rotation)
-                except OSError as error:
+                        scanner_evidence.record_crop(library, row, side)
+                except (OSError, scanner_evidence.CaptureError) as error:
                     raise IdentifyError(f"An image of {row['card_id']} could not be turned ({error})") from error
                 # The old prediction referred to different image bytes. Remeasure with
                 # the same feed-edge check and linked scans as a manual rotation.

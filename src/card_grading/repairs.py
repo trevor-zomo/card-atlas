@@ -28,6 +28,7 @@ from card_grading import (
     pairing,
     prices,
     protection,
+    scanner_evidence,
     specimens,
 )
 from card_grading.app_cards import load_places, remeasure_groups
@@ -245,6 +246,9 @@ def _prepare(app, options) -> Proposal:
         _, rows = read_catalogue(app.library)
         records = identity_drafts.records(app.library)
         selected, sources, suggestions = _selection(app, options, rows, records)
+        if any(source and not scanner_evidence.intact_crop(app.library, source, side)
+               for source in sources.values()):
+            raise ApiError("A saved crop changed. Restore it before exchanging scans.", HTTPStatus.CONFLICT)
         photos = {r["card_id"]: {s: _bytes(app.library, r, s) for s in SIDES} for r in selected}
     if options.get("photo"):
         # A multi-card repair may replace just one missing face. Use that
@@ -492,6 +496,7 @@ def apply(app, options) -> dict:
                 if saved[rel]:
                     capture.keep_original(app.library, rel)
                 activity.write_image(activity._path(app.library, rel), proposal.pictures[cid][side])
+                scanner_evidence.record_crop(app.library, row, side)
                 _refresh(row, proposal, checked["issues"])
                 if row.get("read_by") == identify.BY_HAND:
                     retained.append(cid)

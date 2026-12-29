@@ -463,8 +463,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         held = identity_drafts.held_ids(self.library, rows)
         pending = {}
         if self._price_retry.is_file():
-            pending[STEP_PRICE] = [r for r in rows if r["card_id"] not in held and r.get("card_code")
-                                   and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
+            pricable = [r for r in rows if r["card_id"] not in held and r.get("card_code")
+                        and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
+            if pricable:
+                pending[STEP_PRICE] = pricable
         return {
             **pending,
             STEP_MEASURE: [row for row in rows if row.get("front_file") and not row.get("corners_seen")

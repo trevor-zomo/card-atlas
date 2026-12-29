@@ -18,6 +18,7 @@ from card_grading import (
     match_evidence,
     prices,
     rescan_center,
+    scanner_evidence,
     sets,
 )
 from card_grading.app_cards import CODE_FIELDS, clean_field, measure_centering, remeasure_groups
@@ -397,7 +398,10 @@ def read_missing(app, options: dict) -> dict:
                               if angle and now.get(side + "_file")}
                     with activity.media(app.library, activity.image_paths([now], angles), keep=False):
                         for side, angle in angles.items():
+                            if not scanner_evidence.intact_crop(app.library, now, side):
+                                raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
                             identify._turn_file(app.library, now[side + "_file"], angle)
+                            scanner_evidence.record_crop(app.library, now, side)
                         if angles:
                             grader.clear_grade_from_row(now)
                             measure_centering(app.library, [now], latest)

@@ -11,8 +11,10 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image, ImageChops
@@ -35,6 +37,61 @@ def digest(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             value.update(chunk)
         return value.hexdigest()
+
+
+def file_stamp(path: Path) -> tuple:
+    """Identity of the current regular file. Never follow a link at the file name."""
+    try:
+        info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    except (OSError, ValueError):
+        pass
+    return ()
+
+
+@lru_cache(maxsize=8192)
+def _digest_at(path: Path, stamp: tuple) -> str:
+    # Reading every full-resolution TIFF on every UI poll would swamp the feeder.
+    # Never retain file contents or bless a file which changed while being read.
+    value = digest(path)
+    return value if stamp == file_stamp(path) else ""
+
+
+def matches(path: Path, expected: str) -> bool:
+    try:
+        stamp = file_stamp(path)
+        return bool(expected and stamp and _digest_at(path, stamp) == expected and stamp == file_stamp(path))
+    except (OSError, ValueError):
+        return False
+
+
+def intact_crop(library: Path, row: dict, side: str) -> bool:
+    """Bind the displayed and graded JPEG to the transfer or its last deliberate edit."""
+    expected = row.get(side + "_crop_sha256")
+    relative = row.get(side + "_file")
+    if not expected and not row.get("source_digest"):
+        return True  # Older, ordinary library photos predate the scanner archive.
+    if not relative:
+        return not (expected or row.get(side + "_original") or row.get(side + "_backing"))
+    try:
+        root = library.resolve()
+        path = root / relative
+        return (not Path(relative).is_absolute() and path.is_relative_to(root / "images")
+                and path.resolve() == path and matches(path, expected))
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def require_crop(library: Path, row: dict, side: str) -> None:
+    if not intact_crop(library, row, side):
+        raise CaptureError(f"The saved {side} crop changed or is missing. Restore it before editing the scan.")
+
+
+def record_crop(library: Path, row: dict, side: str) -> None:
+    """Only called after an intentional write, never as a repair for failed validation."""
+    if row.get("source_digest") or row.get(side + "_crop_sha256"):
+        row[side + "_crop_sha256"] = digest(library / row[side + "_file"])
 
 
 def atomic_json(path: Path, data: dict) -> None:
@@ -148,6 +205,7 @@ class Load:
                         image.load()
                 except (OSError, ValueError, Image.DecompressionBombError) as error:
                     raise CaptureError("A saved crop is unreadable. Keep the original transfer for repair.") from error
+                require_crop(library, row, side)
         return True
 
 
@@ -524,7 +582,7 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
         return False
     root = library.resolve() / ARCHIVES / key
     try:
-        if root.resolve() != root:
+        if root.resolve() != root or not matches(root / "manifest.json", row.get("manifest_sha256")):
             return False
         record = read_object(root / "manifest.json")
         files = record.get("files")
@@ -534,7 +592,7 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
         for face in ("front", "back"):
             name = Path(row.get(face + "_original") or "").name
             expected = row.get(face + "_input_sha256")
-            if name in names and expected and files.get(name) != expected:
+            if name in names and (not expected or files.get(name) != expected):
                 return False
         numbers = {int(PAGE.fullmatch(name)[1]) for name in names}
         related = {n for n in files if n in RECEIPTS or
@@ -552,7 +610,6 @@ def intact_pages(library: Path, key: str, row: dict, names: set[str]) -> bool:
                     if not any((m := PAGE.fullmatch(n)) and int(m[1]) == number and m[2].lower().startswith("j")
                                for n in related):
                         return False
-        return all(not (root / n).is_symlink() and (root / n).is_file() and digest(root / n) == files[n]
-                   for n in related)
-    except (CaptureError, OSError, ValueError):
+        return all(matches(root / n, files[n]) for n in related)
+    except (CaptureError, OSError, RuntimeError, TypeError, ValueError):
         return False

@@ -1091,8 +1091,9 @@ def test_a_card_of_the_mini_size_is_a_card(tmp_path):
 def test_cards_whose_leading_edge_the_scan_does_not_show_are_added_all_the_same(tmp_path, monkeypatch):
     # a whole load of them: they are cropped to what there is, their sides are told apart, and they are no
     # cards to look at (they are read and priced like any other)
+    # Distinct passes of similarly printed backs must not reuse an exact scanner page.
     run, _ = fake_scanimage([fed_short_edge_first(photo_card(1)), fed_short_edge_first(print_card()),
-                             fed_short_edge_first(print_card()), fed_short_edge_first(photo_card(2))])
+                             fed_short_edge_first(print_card(), angle=1.4), fed_short_edge_first(photo_card(2))])
     monkeypatch.setattr(capture.subprocess, "run", run)
     library = tmp_path / "library"
     rows = capture.scan_into_library(library, "box01", operator_confirmed=True)

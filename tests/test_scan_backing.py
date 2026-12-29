@@ -177,19 +177,24 @@ def test_original_preview_and_measurement_refuse_a_changed_archive(tmp_path, dam
     archive = tmp_path / scanner_evidence.ARCHIVES / key
     archive.mkdir(parents=True)
     row = record(measured()) | {"card_id": "Test-0001", "load_id": key, "source_digest": "b" * 64}
+    (tmp_path / "images").mkdir()
     for n, side in enumerate(("front", "back"), 1):
         path = archive / f"page_{n:04d}.jpg"
         Image.new("RGB", (100, 155), (20 * n, 255, 80)).save(path, quality=100)
         with Image.open(path) as im:
             im.crop((0, 0, 100, 137)).save(path.with_suffix(".tif"), dpi=(600, 600))
         source = path.with_suffix(".tif")
-        row[side + "_file"] = str(path.relative_to(tmp_path))
+        crop = tmp_path / "images" / f"{side}.jpg"
+        crop.write_bytes(path.read_bytes())
+        row[side + "_file"] = str(crop.relative_to(tmp_path))
+        row[side + "_crop_sha256"] = scanner_evidence.digest(crop)
         row[side + "_original"] = str(source.relative_to(tmp_path))
         row[side + "_input_sha256"] = scanner_evidence.digest(source)
     scanner_evidence.atomic_json(archive / "sane.json", {"pages": []})
     manifest = {"load_id": key, "source_digest": row["source_digest"],
                 "files": {p.name: scanner_evidence.digest(p) for p in archive.iterdir()}}
     scanner_evidence.atomic_json(archive / "manifest.json", manifest)
+    row["manifest_sha256"] = scanner_evidence.digest(archive / "manifest.json")
     app_settings.write_catalogue(tmp_path, list(row), [row])
     dummy = SimpleNamespace(library=tmp_path)
     assert app_cards.intact_sources(tmp_path, row)

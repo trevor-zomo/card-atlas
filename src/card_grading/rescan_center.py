@@ -222,6 +222,8 @@ def _exact_replay(library: Path, first: dict, again: dict) -> bool:
     root = library.resolve()
     if any(r.get("front_original") or r.get("back_original") for r in (first, again)):
         return False  # A new physical acquisition always requires a copy decision, even for matching crops.
+    if first.get("front_input_sha256") == first.get("back_input_sha256"):
+        return False  # Repeated versions of one face cannot prove an exact duplex replay.
     try:
         for key in ("front_file", "back_file"):
             # Lossy recoding can collapse two different inputs to the same crop.

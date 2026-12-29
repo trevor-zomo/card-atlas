@@ -3,7 +3,7 @@
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, duplicates, match_evidence, miscut, prices, rescan_center, sets
+from card_grading import app, capture, duplicates, match_evidence, miscut, prices, rescan_center, scanner_evidence, sets
 
 EVIDENCE = dict(front="PETE ROSE", back="PETE ROSE", number="320", sure=True, twin=True, warning="")
 READING = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE", evidence=EVIDENCE,
@@ -109,7 +109,8 @@ def twins(tmp_path, monkeypatch):
     for brand in ("TOPPS", "TOPPS MINI"):
         sets.add_set(tmp_path, "1975", brand, ["Pete Rose #320|2.50|4|5"], "test")
     for file in ("a", "b", "c", "d"):
-        Image.new("RGB", (680, 950), (220, 80, 20)).save(tmp_path / (file + ".jpg"), dpi=(300, 300))
+        color = (220, 80, 20) if file in ("a", "c") else (130, 45, 100)
+        Image.new("RGB", (680, 950), color).save(tmp_path / (file + ".jpg"), dpi=(300, 300))
     original = dict(card_id="original", scanned_at="old", batch="box", front_file="a.jpg", back_file="b.jpg",
                     player="PETE ROSE", card_number="320", year="1975", brand="TOPPS MINI",
                     card_code="1975-TOPPSMINI-320-ROSE", dpi="300", card_size="mini", status="ok")
@@ -171,12 +172,26 @@ def test_a_device_read_without_the_number_cannot_turn_a_card_into_another_one(tw
 
 
 def test_device_read_two_sizes_verified_independent_of_original(twins):
+    # Only a replay of *both source files* can join without an explicit copy decision.
+    columns, rows = app.read_catalogue(twins.library)
+    for row in rows:
+        for face in ("front", "back"):
+            row[face + "_input_sha256"] = scanner_evidence.digest(twins.library / row[face + "_file"])
+    app.write_catalogue(twins.library, columns, rows)
     result = twins.device_read_card("new", READING)
     assert result["brand"] == "TOPPS MINI" and result["read_size"] == "mini"
     assert result["same_as"] == "original" and result["duplicate"] == "rescan"
     assert result["price_ungraded"] == "2.50"
     assert not result["identify_note"]
     assert not rescan_center.join(twins, app.Job("Again", False))
+
+
+def test_independent_size_and_identity_match_does_not_prove_the_copy(twins):
+    result = twins.device_read_card("new", READING)
+    assert result["brand"] == "TOPPS MINI" and result["read_size"] == "mini"
+    assert result["price_ungraded"] == "2.50" and not result["identify_note"]
+    assert not result["same_as"] and duplicates.pending(result)
+    assert "physical copy" in result["rescan_reason"]
 
 
 @pytest.mark.parametrize("issue", ["front", "back", "number", "rival", "weak", "dpi", "camera", "changed", "two"])

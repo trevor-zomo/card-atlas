@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, duplicates, identity_drafts, match_evidence, scans
+from card_grading import capture, duplicates, identity_drafts, match_evidence, scanner_evidence, scans
 from card_grading.app_settings import MAX_UPLOAD_CARDS, SCAN_LANE, ApiError, read_catalogue
 from card_grading.loads import load_key
 
@@ -343,6 +343,9 @@ def load_review(app, job, options):
         rows = read_catalogue(app.library)[1]
         known = index(app.library, rows)
         previous = capture.known_pairs(rows)
+        numbered = any(page and page.source and scanner_evidence.PAGE.fullmatch(page.source.name)
+                       for pages in loaded for page in pages)
+        contested = capture.conflicting_pairs(loaded, rows) if numbered else set()
         flagged = {}
         for i, (pages, swapped) in enumerate(zip(loaded, swaps, strict=True), 1):
             if job.stop.is_set() or app._closed.is_set():
@@ -361,7 +364,8 @@ def load_review(app, job, options):
                     notes[side] = page.note
             issues = inspect_pair(app.library, images, notes, known, number=i, feeder=job.kind == "scan",
                                   second=bool(options.get("second_look")), expected=options.get("rescan_target") or "")
-            if warning := capture.pair_warning(pages, previous):
+            warning = capture.pair_warning(pages, previous) or (capture.REUSED_PAGE if i - 1 in contested else "")
+            if warning:
                 if not any(w["code"] == "pair" for w in issues):
                     issues.append(issue("pair", advice=warning))
             if mispaired is not None and i - 1 >= mispaired:

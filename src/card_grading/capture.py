@@ -1215,6 +1215,9 @@ def swap_sides(library: Path, row: dict) -> None:
     # A spare file is left of a swap that was interrupted (the app was closed, the disk was full).
     # That swap is finished and not begun again: the pairs before it have been swapped already
     interrupted = next((i for i, spare in enumerate(spares) if spare.is_file()), None)
+    if interrupted is None:
+        for side in ("front", "back"):
+            scanner_evidence.require_crop(library, row, side)
     for i, ((front, back), spare) in enumerate(zip(pairs, spares, strict=True)):
         if interrupted is not None and i < interrupted:
             continue
@@ -1234,7 +1237,7 @@ def swap_sides(library: Path, row: dict) -> None:
                 os.utime(path)   # so that what shows the images sees that they changed
     # Source pages are immutable and numbered in import order. Only the
     # references change when a reader or collector corrects the sides.
-    for field in ("original", "input_sha256", "backing"):
+    for field in ("original", "input_sha256", "crop_sha256", "backing"):
         front, back = "front_" + field, "back_" + field
         if row.get(front) or row.get(back):
             row[front], row[back] = row.get(back, ""), row.get(front, "")
@@ -1273,7 +1276,9 @@ def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None
                 swap_sides(library, row)
                 swapped.append(row)
                 row[SIDES_COLUMN] = SIDES_CHECKED
+                scanner_evidence.require_crop(library, row, "front")
                 _turn_upside_down(library, row["front_file"])
+                scanner_evidence.record_crop(library, row, "front")
             row[SIDES_COLUMN] = SIDES_CHECKED
     return swapped
 
@@ -1507,6 +1512,27 @@ def known_pairs(rows: list[dict]) -> dict[str, set[str]]:
             result.setdefault(a, set()).add(b)
             result.setdefault(b, set()).add(a)
     return result
+
+
+def conflicting_pairs(loaded: list[list[CroppedPage | None]], rows: list[dict]) -> set[int]:
+    """One exact scanner page with different partners needs review, even within the same load.
+
+    The order of the sides is irrelevant. Repeated *complete* pairs still represent
+    separate acquisitions until an operator identifies the physical copies.
+    """
+    partners = known_pairs([row for row in rows if row.get("source_digest")])
+    candidates = {}
+    for index, (first, second) in enumerate(loaded):
+        if not first or not second or not first.input_sha256 or not second.input_sha256:
+            continue
+        a, b = first.input_sha256, second.input_sha256
+        partners.setdefault(a, set()).add(b)
+        partners.setdefault(b, set()).add(a)
+        candidates[index] = a, b
+    return {index for index, pair in candidates.items() if any(len(partners[face]) > 1 for face in pair)}
+
+
+REUSED_PAGE = "A scanner page has different partners. Check both faces against the physical cards."
 
 
 def pair_warning(pages: list[CroppedPage | None], known: dict[str, set[str]]) -> str:
@@ -1785,6 +1811,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
     staged = _stage_images(ordered, turned_sides, stop_event)
     if transfer:
         transfer.verify()
+        manifest_digest = scanner_evidence.digest(transfer.pages[0].parent / "manifest.json")
     paired = bool(transfer and transfer.supports_margins())
     if paired:
         receipt = scanner_evidence.read_object(transfer.pages[0].parent / "sane.json")
@@ -1820,6 +1847,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
 
         rows, fingerprints = [], {}
         previous_pairs = known_pairs(existing)
+        contested = conflicting_pairs(ordered, existing) if transfer else set()
         for index, sides in enumerate(ordered):
             card_id = f"{batch}-{position + index:04d}"
             row = {"card_id": card_id, "batch": batch, "position": position + index, "front_file": "",
@@ -1830,6 +1858,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     _keep_sources(library, row, loaded[index], swaps[index], publish)
             if transfer:
                 row["source_digest"] = transfer.record["source_digest"]
+                row["manifest_sha256"] = manifest_digest
             if archived:
                 row["capture_source"] = "scanner"
                 sources = (card_scans[index].front, card_scans[index].back)
@@ -1855,6 +1884,8 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     fingerprints[card_id] = fingerprint
                 row[f"{side}_file"] = f"images/{batch}/{file_name}"
                 row[f"{side}_input_sha256"] = scanned.input_sha256
+                if transfer:
+                    row[f"{side}_crop_sha256"] = scanner_evidence.digest(jpeg)
                 if scanned.surround:
                     recorded = scanned.surround | {"paired": paired}
                     if paired:
@@ -1882,7 +1913,7 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             for side, page in zip(("front", "back"), sides, strict=True):
                 warnings = page.warnings if page and page.path else ("missing",) if transfer else ()
                 issues.extend({"code": code, "side": side} for code in warnings)
-            warning = pair_warning(sides, previous_pairs)
+            warning = pair_warning(sides, previous_pairs) or (REUSED_PAGE if index in contested else "")
             if warning and transfer:
                 # A persistent pair hold blocks identification and grading until repair.
                 row["note"] = "; ".join(filter(None, (row["note"], warning)))

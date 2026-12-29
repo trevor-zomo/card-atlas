@@ -59,6 +59,7 @@ from card_grading.app_cards import (
     card_view,
     clean_field,
     finest_scans,
+    intact_originals,
     intact_sources,
     load_places,
     measure_centering,
@@ -94,7 +95,7 @@ class CardOpsMixin:
         row = next((r for r in rows if r["card_id"] == cid), None)
         if row and side in ("front", "back"):
             paired = scan_backing.read(row, side).get("paired") is True
-            if paired and not intact_sources(self.library, row):
+            if paired and not intact_originals(self.library, row):
                 raise ApiError("The original transfer changed. Check the saved files.", HTTPStatus.CONFLICT)
             if path := capture.archived_source(self.library, row, side):
                 if paired:
@@ -645,8 +646,11 @@ class CardOpsMixin:
                     path = self.library / rel
                     if not path.is_file():
                         continue
+                    if not scanner_evidence.intact_crop(self.library, row, side):
+                        raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
                     capture.keep_original(self.library, rel)
                     capture.rotate_saved(path, deg)
+                    scanner_evidence.record_crop(self.library, row, side)
                     rotated = True
 
                 before = same_card(rows)
@@ -707,10 +711,13 @@ class CardOpsMixin:
             activity.check_version(row, version)
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
+            if not scanner_evidence.intact_crop(self.library, row, side):
+                raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
             with activity.media(self.library, activity.image_paths([row], [side])) as saved:
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
                 capture.rotate_saved(path, degrees)
+                scanner_evidence.record_crop(self.library, row, side)
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)

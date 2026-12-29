@@ -53,7 +53,8 @@ def _signature(library: Path, scans: list[dict]) -> str:
         info = [row.get(k) or "" for k in ("card_id", "scanned_at", "front_file", "back_file", "dpi", "card_code")]
         if row.get("source_digest") or row.get("front_backing") or row.get("back_backing"):
             info.extend(row.get(k) or "" for k in ("source_digest", "front_original", "back_original",
-                                                    "front_backing", "back_backing"))
+                                                    "front_backing", "back_backing", "manifest_sha256",
+                                                    "front_crop_sha256", "back_crop_sha256"))
             info.append(intact_sources(library, row))
         digest.update(json.dumps([*info, capture.is_cut_off(row)]).encode())
         for key in ("front_file", "back_file"):

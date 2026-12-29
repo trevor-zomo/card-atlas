@@ -211,7 +211,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     view = {column: value for column, value in row.items()
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
-                              "front_input_sha256", "back_input_sha256", "source_digest", duplicates.MOVED_COLUMN)}
+                              "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
+                              "front_crop_sha256", "back_crop_sha256", duplicates.MOVED_COLUMN)}
     view["location"] = storage.describe(row)
     view["edit_version"] = activity.version(row)
     if protection.held(row) or capture.pair_flagged(row):
@@ -430,20 +431,31 @@ def _same_way_up(first: Image.Image, image: Image.Image) -> Image.Image:
 
 
 def intact_sources(library: Path, row: dict) -> bool:
+    """Verify the working images as well as the original pages backing those images."""
+    return (intact_originals(library, row)
+            and all(scanner_evidence.intact_crop(library, row, side) for side in ("front", "back")))
+
+
+def intact_originals(library: Path, row: dict) -> bool:
     """Check the two page files for this card and the receipt they depend on, not other cards in the load."""
     if not row.get("source_digest"):
-        return not any(scan_backing.read(row, side).get("paired") for side in ("front", "back"))
+        return not (row.get("manifest_sha256") or any(
+            scan_backing.read(row, side).get("paired") or row.get(side + "_crop_sha256")
+            or scanner_evidence.archived_page(Path(row.get(side + "_original") or ""), row.get("load_id") or "")
+            for side in ("front", "back")))
     key = row.get("load_id") or ""
     names = set()
     for side in ("front", "back"):
         rel = row.get(side + "_original")
         if not rel:
-            if scan_backing.read(row, side):
+            if scan_backing.read(row, side) or (row.get(side + "_file") and row.get("capture_source") != "photo"):
                 return False
             continue
         if not scanner_evidence.archived_page(Path(rel), key):
             if row.get("capture_source") == "photo":
                 continue
+            return False
+        if Path(rel).name in names:
             return False
         names.add(Path(rel).name)
     return scanner_evidence.intact_pages(library, key, row, names)

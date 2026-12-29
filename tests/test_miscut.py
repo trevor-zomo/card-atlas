@@ -42,13 +42,18 @@ def test_adjacent_print_requires_two_backed_edges_and_a_paper_gap(scale, turn):
 
 
 def test_feed_review_preserves_art_and_does_not_block_identification(tmp_path, monkeypatch):
-    faces = iter([printed(), printed(stock=True), printed(), printed(stripe=False)])
+    faces = [printed(), printed(stock=True), printed(), printed(stock=True, stripe=False)]
     # A missing first row is common to both pairs. Only one has adjacent ink on both sides.
     monkeypatch.setattr(capture, "CROP_WORKERS", 1)
-    monkeypatch.setattr(capture.PageAnalysis, "isolate", lambda *args, **kwargs: (next(faces), capture.NOTE_CUT_OFF))
-    page = tmp_path / "page.tif"
-    Image.new("RGB", (8, 8)).save(page)
-    rows = capture.import_cards(capture.pair_scans([page] * 4), tmp_path, "box", dpi=300)
+    isolated = iter(faces)
+    monkeypatch.setattr(capture.PageAnalysis, "isolate", lambda *args, **kwargs: (next(isolated), capture.NOTE_CUT_OFF))
+    # An identical source on both sides correctly triggers the independent duplex hold.
+    pages = [tmp_path / f"page_{i:04d}.tif" for i in range(1, 5)]
+    for number, (face, path) in enumerate(zip(faces, pages, strict=True)):
+        for y in range(110, 850, 15 + number):
+            face.paste((232, 205, 88), (80, y, 640, y + 6))
+        face.save(path, dpi=(300, 300))
+    rows = capture.import_cards(capture.pair_scans(pages), tmp_path, "box", dpi=300)
     assert [r.get("miscut") for r in rows] == ["review", None]
     assert all(capture.is_cut_off(r) and r["status"] == "ok" for r in rows)
     with Image.open(tmp_path / rows[0]["front_file"]) as image:

@@ -8,6 +8,7 @@ from PIL import Image
 pytest.importorskip("cv2")
 
 from card_grading import (  # noqa: E402
+    activity,
     app,
     app_cards,
     app_settings,
@@ -624,8 +625,8 @@ def test_lossy_working_crops_do_not_identify_an_exact_source_replay(tmp_path):
     assert not rescan_center._exact_replay(tmp_path, a, b)
 
 
-@pytest.mark.parametrize("missing", [False, True])
-def test_retry_after_publication_never_discards_a_load_with_damaged_crops(tmp_path, monkeypatch, missing):
+@pytest.mark.parametrize("fault", ["corrupt", "missing", "other side"])
+def test_retry_after_publication_never_discards_a_load_with_damaged_crops(tmp_path, monkeypatch, fault):
     monkeypatch.setattr(capture, "scan_pages", pages)
 
     def leave_spool(*args):
@@ -637,8 +638,10 @@ def test_retry_after_publication_never_discards_a_load_with_damaged_crops(tmp_pa
             capture.scan_into_library(tmp_path, "Box", device=DEVICE, operator_confirmed=True)
     row, = app.read_catalogue(tmp_path)[1]
     path = tmp_path / row["front_file"]
-    if missing:
+    if fault == "missing":
         path.unlink()
+    elif fault == "other side":
+        path.write_bytes((tmp_path / row["back_file"]).read_bytes())
     else:
         path.write_bytes(b"corrupted")
     folder, = app.list_failed_scans(tmp_path)
@@ -648,6 +651,109 @@ def test_retry_after_publication_never_discards_a_load_with_damaged_crops(tmp_pa
     assert app.list_failed_scans(tmp_path) and len(app.read_catalogue(tmp_path)[1]) == 1
     assert capture.archived_source(tmp_path, row, "front") is not None
     api.close()
+
+
+def test_working_hashes_follow_only_legitimate_rotations_and_swap_then_undo(tmp_path):
+    folder, lib = tmp_path / "source", tmp_path / "library"
+    companion_pages(folder)
+    row, = capture.import_folder(folder, lib, "Stack")
+    cid = row["card_id"]
+    api = sync_api(lib)
+    try:
+        def current():
+            saved, = app.read_catalogue(lib)[1]
+            assert app_cards.intact_sources(lib, saved)
+            for side in ("front", "back"):
+                assert saved[side + "_crop_sha256"] == scanner_evidence.digest(lib / saved[side + "_file"])
+            return saved
+
+        before = current()
+        first = api.rotate_card(cid, "back", 90)
+        rotated = current()
+        assert rotated["back_crop_sha256"] != before["back_crop_sha256"]
+        assert rotated["front_crop_sha256"] == before["front_crop_sha256"]
+        second = api.swap_card(cid)
+        swapped = current()
+        assert swapped["front_crop_sha256"] == rotated["back_crop_sha256"]
+        assert swapped["front_original"] == before["back_original"]
+        assert capture.import_folder(folder, lib, "Copy") == []
+        activity.undo(api, {"id": second["activity_id"]})
+        assert current()["back_crop_sha256"] == rotated["back_crop_sha256"]
+        activity.undo(api, {"id": first["activity_id"]})
+        assert current()["back_crop_sha256"] == before["back_crop_sha256"]
+        assert not app_cards.intact_sources(lib, before | {"back_crop_sha256": ""})
+        assert not app_cards.intact_sources(lib, before | {"back_file": before["front_file"]})
+        assert not app_cards.intact_sources(lib, before | {"back_original": before["front_original"]})
+        front = lib / before["front_file"]
+        back = lib / before["back_file"]
+        saved = back.read_bytes()
+        back.write_bytes(front.read_bytes())
+        assert not app_cards.intact_sources(lib, before)
+        assert app_cards.measured_row(lib, before) == {"backing_sites": "missing"}
+        with pytest.raises(ApiError):
+            api.rotate_card(cid, "back", 180)
+        with pytest.raises(ApiError):
+            api.swap_card(cid)
+        assert back.read_bytes() == front.read_bytes()
+        back.write_bytes(saved)
+        current()
+        assert not any(k.endswith("_sha256") for k in app_cards.card_view(before))
+    finally:
+        api.close()
+
+
+def test_original_media_cache_rejects_same_length_edits_and_replaced_manifest(tmp_path):
+    import os
+
+    folder, lib = tmp_path / "source", tmp_path / "library"
+    companion_pages(folder)
+    row, = capture.import_folder(folder, lib, "Stack")
+    assert app_cards.intact_sources(lib, row)
+    source = lib / row["back_original"]
+    for path in (source, source.with_suffix(".jpg"), lib / row["front_file"], source.parent / "manifest.json"):
+        stamp = path.stat()
+        expected = path.read_bytes()
+        path.write_bytes(expected[:-1] + bytes([expected[-1] ^ 1]))
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert not app_cards.intact_sources(lib, row)
+        path.write_bytes(expected)
+        assert app_cards.intact_sources(lib, row)
+    manifest = source.parent / "manifest.json"
+    data = scanner_evidence.read_object(manifest)
+    source.write_bytes(b"other")
+    data["files"][source.name] = scanner_evidence.digest(source)
+    scanner_evidence.atomic_json(manifest, data)
+    assert not app_cards.intact_sources(lib, row | {"back_input_sha256": data["files"][source.name]})
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_shared_numbered_face_with_another_partner_holds_only_the_affected_pairs(tmp_path, earlier, conflict):
+    source, lib = tmp_path / "source", tmp_path / "library"
+    a, b = pages(source)
+    if earlier:
+        prior, = capture.import_folder(source, lib, "Prior")
+        assert not capture.pair_flagged(prior)
+        source = tmp_path / "more"
+        source.mkdir()
+    offset = 0 if earlier else 2
+    for n, data in enumerate([a, b, a, b], 1 + offset):
+        target = source / f"page_{n:04d}.tif"
+        if (n == offset + 2 and conflict) or n > offset + 2:
+            with Image.open(data) as image:
+                image.paste((60, 90, 220), (20 * n, 130, 340, 226))
+                image.save(target, dpi=(300, 300))
+        else:
+            shutil.copyfile(data, target)
+    added = capture.import_folder(source, lib, "Stack")
+    assert len(added) == (2 if earlier else 3)
+    assert [capture.pair_flagged(r) for r in added] == [conflict] * (len(added) - 1) + [False]
+    assert all(app_cards.intact_sources(lib, row) for row in added)
+    if conflict:
+        for row in added[:-1]:
+            assert capture.REUSED_PAGE in row["note"]
+            assert not identify.needs_read(row, redo=True)
+            assert not app_cards.measured_row(lib, row)
 
 
 @pytest.mark.parametrize("options", [

@@ -76,7 +76,8 @@ def make_library(tmp_path, cards=2):
     folder.mkdir()
     for number in range(1, cards + 1):
         for suffix in ("", "_b"):
-            image = Image.new("RGB", (750, 1050), (200, 40, 40))
+            # Give the two faces different artwork. An exact repeated face needs duplex repair.
+            image = Image.new("RGB", (750, 1050), (145, 60, 40) if suffix else (200, 40, 40))
             image.paste((255, 255, 255), (0, 0, 60, 60))   # the top left corner of the card
             image.save(folder / f"box_{number:04d}{suffix}.jpg", dpi=(300, 300))
     capture.import_folder(folder, library, "box01")
