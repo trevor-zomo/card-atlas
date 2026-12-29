@@ -416,7 +416,8 @@ public enum OnDeviceCardReader {
                                  excludingYear: year).isEmpty,
            !first.contains(where: rivals.contains),
            let number = corroboratedNumber(proof.number, label: labelLines, corner: read(corner),
-                                           right: corner.minX > 0, native: native) {
+                                           right: corner.minX > 0, player: reading.player, brand: reading.brand,
+                                           native: native) {
             confirm(number)
         }
         guard first.count == 1, let number = first.first, rivals.contains(number),
@@ -436,12 +437,11 @@ public enum OnDeviceCardReader {
     /// difference or a silent crop may trigger one independent native-scale
     /// pair. Never resolve competing digits by taking a majority vote.
     static func corroboratedNumber(_ expected: String, label: [String], corner: [String], right: Bool,
-                                   native: (CGRect) -> [String]) -> String? {
+                                   player: String = "", brand: String = "", native: (CGRect) -> [String]) -> String? {
         guard (1...3).contains(expected.count), expected.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
         func number(_ lines: [String]) -> String? {
-            if lines.contains(where: { line in
-                guard let marked = GuideMatcher.markedLabel(line) else { return false }
-                return GuideSet.numberKey(marked) != GuideSet.numberKey(expected)
+            if lines.contains(where: {
+                GuideMatcher.conflictingLabel($0, number: expected, player: player, brand: brand)
             }) { return nil }
             let candidates = lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter {
                 GuideMatcher.loneNumber($0) != nil || (!$0.isEmpty && $0.allSatisfy(\.isNumber))
@@ -683,10 +683,9 @@ public enum OnDeviceCardReader {
         }
         // A corroborated label cannot resolve another explicit label on either face.
         if reading.isIdentifiable, !reading.disputesPair,
-           (front.lines + back.lines).contains(where: { line in
-               guard let marked = GuideMatcher.markedLabel(line.text, player: reading.player,
-                                                           heading: line.y <= 0.25) else { return false }
-               return GuideSet.numberKey(marked) != GuideSet.numberKey(reading.cardNumber)
+           (front.lines + back.lines).contains(where: {
+               GuideMatcher.conflictingLabel($0.text, number: reading.cardNumber, player: reading.player,
+                                            brand: reading.brand, heading: $0.y <= 0.25)
            }) {
             reading.confidence = .unreadable
             reading.identifyNote = "Different card numbers appear on this card. Check both faces."

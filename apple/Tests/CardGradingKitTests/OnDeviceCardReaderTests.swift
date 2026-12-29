@@ -311,6 +311,58 @@ struct OnDeviceCardReaderTests {
         }
     }
 
+    @Test("A card number joined to publisher or player text still challenges the corner")
+    func mergedCardLabelConflicts() throws {
+        let matcher = GuideMatcher(guide: OfflineGuide(version: "labels", sets: [
+            GuideSet(year: "1993", brand: "FLEER", cards: [GuideCard(number: "37", player: "MARCUS RIVERS")]),
+            GuideSet(year: "1992", brand: "FLEER", cards: [GuideCard(number: "87", player: "MARCUS RIVERS")]),
+        ]))
+        func read(_ legend: String, onFront: Bool) -> DeviceCardReading {
+            var front = [ReadLine("MARCUS RIVERS", x: 0.20, y: 0.12, width: 0.53, height: 0.04),
+                         ReadLine("DODGERS", x: 0.20, y: 0.18, width: 0.33, height: 0.04),
+                         ReadLine("CATCHER", x: 0.20, y: 0.25, width: 0.33, height: 0.04)]
+            var back = [ReadLine("37", x: 0.05, y: 0.03, width: 0.06, height: 0.05),
+                        ReadLine("MARCUS RIVERS", x: 0.34, y: 0.11, width: 0.5, height: 0.04),
+                        ReadLine("BATS: R  THROWS: L", x: 0.2, y: 0.39, width: 0.5, height: 0.04),
+                        ReadLine("© 1993 FLEER CORP.", x: 0.2, y: 0.92, width: 0.65, height: 0.04)]
+            let line = ReadLine(legend, x: 0.15, y: 0.72, width: 0.68, height: 0.04)
+            if onFront { front.append(line) } else { back.append(line) }
+            let b = SideOCRResult(lines: back)
+            let read = OnDeviceCardReader.interpret(front: .init(lines: front), back: b, matcher: matcher)
+            return OnDeviceCardReader.checkRivalNumber(read, back: b, matcher: matcher,
+                                                      confirm: { _ in }, native: { _ in ["37"] }) { _ in ["37"] }
+        }
+        for side in [true, false] {
+            for tag in ["CARD NO. 87 OF 600 • FLEER", "CARD #87 MARCUS RIVERS • CATCHER", "CARD #87 • FLEER",
+                        "FLEER · CARD NO. 87 OF 600", "MARCUS RIVERS | CARD NUMBER: 87", "CARD #87/600",
+                        "CARD NO. 87 OF 600 © 1993 FLEER", "CARD #37 • CARD #87", "CARD #87 • CARD #37"] {
+                let result = read(tag, onFront: side)
+                #expect(!result.isIdentifiable && result.evidence?.sure == false, "front \(side), \(tag)")
+                #expect(result.cardNumber.isEmpty && result.evidence?.number == "" && result.identifyNote.contains("numbers"))
+                #expect(result.suggestions.first?.card.number == "37")
+                #if os(macOS)
+                #expect(try APIClient.localPairReading(result, identicalFaces: false).decision == "review")
+                #endif
+            }
+            for tag in ["CARD #37 • FLEER", "CARD NO. 37 OF 600 • FLEER", "WORE #87 IN HIS ROOKIE SEASON",
+                        "ALSO SEE CARD NO. 87 FOR CAREER STATS", "UNIFORM NO. 87", "87 OF 600",
+                        "ALSO SEE • CARD #87", "WEARS • NO. 87", "CARD #37/600", "87/600",
+                        "CAREER • #87", "CARD #.287 • FLEER", "CARD #87 WAS HIS FIRST CARD",
+                        "FLEER • CARD #37", "MARCUS RIVERS • CARD #37", "CARD #37 • CARD #37"] {
+                let result = read(tag, onFront: side)
+                #expect(result.confidence == .sure && result.cardNumber == "37", "front \(side), \(tag)")
+                #if os(macOS)
+                #expect(try APIClient.localPairReading(result, identicalFaces: false).decision == "identify")
+                #endif
+            }
+        }
+        for tag in ["CARD NO. 87 OF 600 • FLEER", "CARD #87/600", "CARD #37 • CARD #87"] {
+            let number = OnDeviceCardReader.corroboratedNumber("37", label: ["37", tag], corner: ["37"],
+                                                              right: false) { _ in ["37"] }
+            #expect(number == nil, "\(tag)")
+        }
+    }
+
     @Test("Competing dated publishers on either face are independent of the order or year")
     func competingIssuers() {
         let matcher = GuideMatcher(guide: Self.makeGuide())

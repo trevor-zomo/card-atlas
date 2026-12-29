@@ -501,7 +501,8 @@ public struct GuideMatcher: Sendable {
         var label = String(upper[mark.upperBound...])
         // Don't turn a batting average or a signed statistic into an integer.
         guard let start = label.first, start.isASCII && (start.isNumber || start.isLetter) else { return nil }
-        if let size = label.range(of: #"\s+OF\s+[0-9]{1,5}$"#, options: .regularExpression) {
+        let run = upper.hasPrefix("CARD") ? #"(?:\s+OF\s+|\s*/\s*)[0-9]{1,5}$"# : #"\s+OF\s+[0-9]{1,5}$"#
+        if let size = label.range(of: run, options: .regularExpression) {
             label.removeSubrange(size)
         }
         if let number = loneNumber("#" + label) { return number }
@@ -509,6 +510,27 @@ public struct GuideMatcher: Sendable {
         guard parts.count == 2, !player.isEmpty, !parts[1].contains(where: \.isNumber),
               words(String(parts[1])) == words(player) else { return nil }
         return loneNumber("#" + parts[0])
+    }
+
+    /// OCR may join a printed CARD label to a separate caption or imprint.
+    /// Only veto an answer. A story mentioning another card is not a label.
+    static func conflictingLabel(_ text: String, number: String, player: String = "", brand: String = "",
+                                 heading: Bool = true) -> Bool {
+        if let marked = markedLabel(text, player: player, heading: heading) {
+            return GuideSet.numberKey(marked) != GuideSet.numberKey(number)
+        }
+        guard text.range(of: "CARD", options: .caseInsensitive) != nil else { return false }
+        let fields = text.components(separatedBy: CharacterSet(charactersIn: "•·|©"))
+        guard fields.count > 1 else { return false }
+        for part in fields {
+            let field = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let marked = markedLabel(field, player: player, heading: false) {
+                if GuideSet.numberKey(marked) != GuideSet.numberKey(number) { return true }
+            } else if !field.isEmpty && ![player, brand].contains(where: { field.caseInsensitiveCompare($0) == .orderedSame }) {
+                break
+            }
+        }
+        return false
     }
 
     /// The card number that a line begins with, when more follows it: "409 ROBERT EUGENE ROBERTSON".
