@@ -495,12 +495,17 @@ module.exports = {
       (inside.children || []).reduce((found, child) => found || button(child, text), null);
     return async () => {
       const {wrong, check} = wrongs(), sent = [];
-      serve(page, {"/api/": body => body && (sent.push(body), {refused: 409, error: "This card changed."})});
-      for (const name of ["cleanup", "grading", "identity", "inbox", "quick", "center"]) $(name + "-dialog").open = true;
+      serve(page, {
+        "/api/identities?": () => ({...run('identityQueue().items.find(i => i.card_id === "demo-0005")'), facts:[], candidates:[]}),
+        "/api/": body => body && (sent.push(body), {refused: 409, error: "This card changed."}),
+      });
+      $("identity-review").open = true;
+      await run('openIdentities("active", "demo-0005")');
+      for (const name of ["cleanup", "grading", "inbox", "quick", "center"]) $(name + "-dialog").open = true;
       const steps = {
         "Skip for now": () => run('changeCleanup({version: "1"}, "skip")'),
         "a change of the grading plan": () => run('gradingRequest("plan")'),
-        "Review later": () => run('idReview.data = {card_id: "demo-0005", version: "1"}; identityDecision("later")'),
+        "Review later": () => button($("identity-nav"), "Review later").onclick(),
         "a step of the inbox": () => run('saveFlow(reviewFlow, () => api("/api/review", {}), () => "")'),
         "Mark match": () => run(`Object.assign(quick, {page: "card", ready: true, index: 0,
           data: {items: [{card_id: "demo-0004"}]}}); quickChoose("confirm")`),

@@ -185,6 +185,55 @@ async function checkLibraryChanges(expectedLibrary, repeatedSample) {
   await step("Finish cleanup", () => !cleanupDialog.open && !cleanup().active);
   check(versions() === original && cleanup().total === 2, "Cleanup changed skipped cards");
 
+  // Hold decoding even with a warm cache. Neither a shortcut nor the editor may
+  // approve a disputed pair until both current photos have actually decoded.
+  const decode = HTMLImageElement.prototype.decode, request = window.fetch;
+  const approvals = [];
+  let release;
+  const pendingFaces = new Promise(resolve => { release = resolve; });
+  try {
+    HTMLImageElement.prototype.decode = async function() {
+      await decode.call(this);
+      if (this.closest(".identity-photos")) await pendingFaces;
+    };
+    window.fetch = (url, options) => {
+      if (url !== "/api/identities/decide") return request(url, options);
+      approvals.push(JSON.parse(options.body));
+      return Promise.resolve(new Response(JSON.stringify({error:"Test only"}), {status:409}));
+    };
+    await openIdentities("active", pair);
+    const agreed = identityDialog.querySelector(".identity-pair input");
+    const faces = [...identityDialog.querySelectorAll(".identity-face img")];
+    check(idReview.data?.card_id === pair && agreed && faces.length === 2, "Missing disputed identity");
+    await Promise.all(faces.map(image => decode.call(image)));
+    const press = () => identityDialog.dispatchEvent(new KeyboardEvent("keydown",{key:"1",bubbles:true}));
+    agreed.click();
+    press();
+    await identityDecision("confirm",card(pair));
+    check(agreed.disabled && !agreed.checked && !approvals.length, "Approved undecoded faces");
+    release();
+    await until(() => !agreed.disabled, "Decoded identity never became reviewable");
+    agreed.click();
+    check(agreed.checked, "Physical pair check stayed unavailable");
+    const replacement = faces[1].cloneNode();
+    faces[1].replaceWith(replacement);
+    press();
+    await identityDecision("confirm",card(pair));
+    check(!approvals.length && agreed.disabled && !agreed.checked, "Approved a replacement image");
+    await showIdentity(pair);
+    const current = identityDialog.querySelector(".identity-pair input");
+    await until(() => current && !current.disabled, "Could not recheck the current pair");
+    current.click();
+    await identityDecision("confirm",card(pair));
+    check(approvals.length === 1 && approvals[0].checked_pair === true && approvals[0].card_id === pair &&
+      current.disabled && !current.checked, "Missing identity approval or stale approval after a conflict");
+  } finally {
+    release();
+    HTMLImageElement.prototype.decode = decode;
+    window.fetch = request;
+    if (identityDialog.open) $("identity-close").click();
+  }
+
   showTab("cards");
   openDetail("demo-0001", ["demo-0001"]);
   click("#review-summary", "Why?");

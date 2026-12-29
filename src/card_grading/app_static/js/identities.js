@@ -1,7 +1,7 @@
 // Loading and searching never change a card. Local reading explicitly opts into saving clear matches.
 const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
-  choices:[], timer:null, readJob:null, localJob:null, stopping:null, readAfter:-1, actions:null, library:null, checkedPair:false, only:""};
+  choices:[], timer:null, readJob:null, localJob:null, stopping:null, readAfter:-1, actions:null, library:null, pair:null, source:null, only:""};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + (state.home?.source?.key || state.library);
 function lastIdentity() {
@@ -197,6 +197,7 @@ function identityProgress() {
   for (const button of identityDialog.querySelectorAll("[data-read]"))
     button.disabled = busy("work") || idReview.writing || disconnected() ||
       (button.dataset.read === "local" && idReview.readAfter >= appliedRequest);
+  idReview.pair?.sync();
   if (!idReview.writing) holdFocus(identityDialog);
 }
 function identityFilters() {
@@ -241,16 +242,30 @@ function identityFilters() {
   identityProgress();
 }
 
+// A queue refresh can replace either face independently of the open draft.
+const identitySource = card => card && JSON.stringify([identityKey(), state.library, card.card_id,
+  card.front_file, card.back_file, scanVersion(card), card.protection]);
+function currentIdentity(data, item = identityItems().find(i => i.card_id === idReview.card)) {
+  return identityDialog.open && data.card_id === idReview.card && typeof data.version === "string" &&
+    data.version.trim() && item?.version === data.version &&
+    (data.check_pair === undefined || typeof data.check_pair === "boolean") &&
+    (item.check_pair === undefined || typeof item.check_pair === "boolean") &&
+    !!item.check_pair === !!data.check_pair &&
+    idReview.source && identitySource(centerCards().get(data.card_id)) === idReview.source;
+}
+
 function refreshIdentities() {
   $("tool-identities").hidden = !state.identity_queue;
   if (!identityDialog.open || idReview.writing) return;
   const current = identityItems().find(i => i.card_id === idReview.card);
-  if (idReview.editing && (!current || (idReview.data && current.version !== idReview.data.version))) {
+  const changed = !current || (idReview.data && !currentIdentity(idReview.data, current));
+  if (idReview.editing && changed) {
+    idReview.pair?.sync();
     identityMessage("This card changed. Reload before confirming.");
     return;
   }
   if (idReview.only && !current) return identityDialog.close();
-  if (!current || (idReview.data && current.version !== idReview.data.version)) showIdentity(current?.card_id);
+  if (changed) showIdentity(current?.card_id);
   else identityFilters();
 }
 
@@ -283,7 +298,7 @@ function moveIdentity(delta) {
 async function showIdentity(preferred = "") {
   const serial = ++idReview.serial;
   clearTimeout(idReview.timer);
-  Object.assign(idReview, {data:null, actions:null, choices:[], editing:false, checkedPair:false});
+  Object.assign(idReview, {data:null, actions:null, choices:[], editing:false, pair:null, source:null});
   identityFilters();
   const items = identityItems(), item = items.find(i => i.card_id === preferred) || items[0];
   const host = $("identity-body"), nav = $("identity-nav");
@@ -304,6 +319,7 @@ async function showIdentity(preferred = "") {
     return;
   }
   const card = centerCards().get(item.card_id);
+  idReview.source = identitySource(card);
   if (!idReview.only) store(identityKey(), item.card_id);
   const index = items.indexOf(item);
   const prev = centerButton("Previous", () => moveIdentity(-1)), next = centerButton("Next", () => moveIdentity(1));
@@ -314,7 +330,8 @@ async function showIdentity(preferred = "") {
   try {
     const data = await api("/api/identities?card_id=" + encodeURIComponent(item.card_id));
     if (serial !== idReview.serial || !identityDialog.open) return;
-    if (data.version !== item.version) throw new Error("The card changed. Reload to see both current scans.");
+    if (data.version !== item.version || !currentIdentity(data))
+      throw new Error("The card changed. Reload to see both current scans.");
     idReview.data = data;
     renderIdentity(card, data);
   } catch (error) {
@@ -356,6 +373,47 @@ function identityActions(actions, data) {
   if (mac && idReview.only) actions.append(localReadNote());
 }
 
+// Each checkbox belongs to the displayed images, not the last card or search request.
+function identityPair(photos, data) {
+  const images = [...photos.querySelectorAll("img")], sources = images.map(image => image.src);
+  const checked = h("input", {type:"checkbox", checked:false, disabled:true});
+  const note = h("small", {role:"status"});
+  let decoded = false, failed = false;
+  const pair = idReview.pair = {verified:false, sync};
+  function sync(change = false) {
+    if (idReview.pair !== pair || idReview.data !== data || !identityDialog.open) return false;
+    const current = currentIdentity(data) && !disconnected();
+    const displayed = photos.querySelectorAll("img");
+    const missing = images.length !== 2 || !sources.every(Boolean) || sources[0] === sources[1];
+    const broken = failed || displayed.length !== images.length || images.some((image, i) =>
+      displayed[i] !== image || image.isConnected === false || image.src !== sources[i] ||
+      (image.currentSrc && image.currentSrc !== sources[i]) ||
+      (image.complete && !(image.naturalWidth > 0 && image.naturalHeight > 0)));
+    const ready = current && !missing && !broken && decoded && images.every(image => image.complete === true);
+    checked.disabled = !ready || idReview.writing;
+    if (!ready || !checked.checked) pair.verified = false;
+    else if (change && !checked.disabled) pair.verified = true;
+    checked.checked = pair.verified;
+    for (const button of identityDialog.querySelectorAll('[data-decision="confirm"]'))
+      button.disabled = !pair.verified || idReview.writing;
+    const message = !current ? "Reload to check the current scans." :
+      missing ? "Two different scans are required. Add or replace a photo in Scan repair." :
+      broken ? "A scan couldn’t load. Reopen this card or use Scan repair." :
+      !ready ? "Waiting for both scans to load…" : "";
+    if (note.textContent !== message) note.textContent = message;
+    note.hidden = !message;
+    return pair.verified;
+  }
+  checked.onchange = () => sync(true);
+  for (const image of images) {
+    image.onload = () => sync();
+    image.onerror = () => { failed = true; sync(); };
+  }
+  Promise.all(images.map(async image => image.decode())).then(
+    () => { decoded = true; sync(); }, () => { failed = true; sync(); });
+  return [h("label", {className:"identity-pair"}, checked, "I verified these scans belong to one card."), note];
+}
+
 function renderIdentity(card, data) {
   const hint = data.box_hint;
   const note = hint && hint.count + " of " + hint.total + " identified in " + card.batch +
@@ -374,25 +432,19 @@ function renderIdentity(card, data) {
   const choices = h("div", {id:"identity-choices"});
   const search = h("input", {type:"search", id:"id-search", ariaLabel:"Search the checklist",
     placeholder:"Search player or #number", autocomplete:"off"});
-  search.oninput = () => searchIdentities(search.value.trim(), choices);
-  const edit = centerButton("Edit details", () => editIdentity(data.candidates[0] || data.fields));
+  search.oninput = () => searchIdentities(search.value.trim(), choices, data);
+  const edit = centerButton("Edit details", () => editIdentity(data.candidates[0] || data.fields, data));
   const actions = idReview.actions = h("div", {className:"center-actions"});
   identityActions(actions, data);
   const later = data.status === "later";
-  const defer = centerButton(later ? "Return to list" : "Review later", () => identityDecision(later ? "resume" : "later"));
+  const defer = centerButton(later ? "Return to list" : "Review later", () => identityDecision(later ? "resume" : "later", null, data));
   defer.dataset.decision = "defer";
   $("identity-nav").append(defer);
-  const checked = h("input", {type:"checkbox", checked:false});
-  checked.onchange = () => {
-    idReview.checkedPair = checked.checked;
-    for (const button of identityDialog.querySelectorAll('[data-decision="confirm"]'))
-      button.disabled = !checked.checked;
-  };
   const controls = h("section", {className:"identity-controls"},
     h("div", {className:"identity-label"}, h("h3", {}, "Checklist matches"), edit),
-    data.warning && h("div", {className:"identity-warning"}, data.warning,
+    (data.warning || data.check_pair) && h("div", {className:"identity-warning"}, data.warning,
       data.check_pair && state.scan_repairs && centerButton("Compare and repair scans", () => openRepairs(card.card_id)),
-      data.check_pair && h("label", {className:"identity-pair"}, checked, "I verified these scans belong to one card.")),
+      data.check_pair && identityPair(photos, data)),
     search, choices, h("div", {id:"id-editor"}), actions,
     h("small", {className:"id-shortcuts"}, "1–4 confirm · ← → move · E edit · L review later · / search"));
   $("identity-body").replaceChildren(h("div", {className:"identity-layout"}, metadata, controls));
@@ -401,23 +453,25 @@ function renderIdentity(card, data) {
 }
 
 function renderCandidates(host, candidates) {
+  const data = idReview.data;
   idReview.choices = candidates;
   const rows = candidates.map((c,i) => {
     const name = nice(c.player), set = identitySet(c);
-    const pick = centerButton("Confirm", () => identityDecision("confirm", c), i === 0 ? "primary" : "");
+    const pick = centerButton("Confirm", () => identityDecision("confirm", c, data), i === 0 ? "primary" : "");
     pick.dataset.decision = "confirm";
-    pick.disabled = !!idReview.data.check_pair && !idReview.checkedPair;
+    pick.disabled = !!data.check_pair && !idReview.pair?.verified;
     pick.setAttribute("aria-label", "Confirm " + name + ", " + set);
     const key = i < 4 ? h("kbd", {}, String(i + 1)) : null;
     return h("article", {className:"identity-choice"}, h("div", {},
       h("strong", {}, key, name), h("span", {}, set + (c.ungraded ? " · " + money(c.ungraded) : "")),
       h("small", {}, c.reasons.filter(s => s !== "Reader suggestion" || c.reasons.length === 1).join(" · "))),
-      h("div", {className:"id-pick"}, pick, centerButton("Edit", () => editIdentity(c), "ghost")));
+      h("div", {className:"id-pick"}, pick, centerButton("Edit", () => editIdentity(c, data), "ghost")));
   });
   host.replaceChildren(...(rows.length ? rows : [centerText("No matches. Try a surname or #number, or enter the card details.")]));
 }
-async function searchIdentities(query, host) {
-  const serial = ++idReview.serial, data = idReview.data;
+async function searchIdentities(query, host, data = idReview.data) {
+  if (data !== idReview.data || !identityDialog.open) return;
+  const serial = ++idReview.serial;
   clearTimeout(idReview.timer);
   if (!query) return renderCandidates(host, data.candidates);
   idReview.choices = [];
@@ -426,15 +480,24 @@ async function searchIdentities(query, host) {
     try {
       const result = await api("/api/identities?card_id=" + encodeURIComponent(data.card_id) + "&q=" + encodeURIComponent(query));
       if (serial !== idReview.serial || !identityDialog.open) return;
-      if (result.version !== data.version) throw new Error("This card changed. Reload before confirming.");
+      if (result.version !== data.version || !currentIdentity(result) || !currentIdentity(data)) {
+        idReview.source = null;
+        idReview.pair?.sync();
+        throw new Error("This card changed. Reload before confirming.");
+      }
       renderCandidates(host, result.candidates);
     } catch (error) {
-      if (serial === idReview.serial) host.replaceChildren(centerText(error.message), centerButton("Reload", reloadIdentity));
+      if (serial !== idReview.serial || !identityDialog.open) return;
+      if (error.status === 409) {
+        idReview.source = null;
+        idReview.pair?.sync();
+      }
+      host.replaceChildren(centerText(error.message), centerButton("Reload", reloadIdentity));
     }
   }, 180);
 }
-function editIdentity(fields) {
-  if (idReview.writing) return;
+function editIdentity(fields, data = idReview.data) {
+  if (idReview.writing || data !== idReview.data || !identityDialog.open) return;
   idReview.editing = true;
   const inputs = {};
   const form = h("form", {className:"identity-editor"}, h("h3", {}, "Card details"));
@@ -447,10 +510,10 @@ function editIdentity(fields) {
   }
   form.onsubmit = e => {
     e.preventDefault();
-    identityDecision("confirm", Object.fromEntries(identityFields.map(k => [k, inputs[k].value.trim()])));
+    identityDecision("confirm", Object.fromEntries(identityFields.map(k => [k, inputs[k].value.trim()])), data);
   };
   const save = h("button", {type:"submit", className:"small primary",
-    disabled:!!idReview.data.check_pair && !idReview.checkedPair}, "Save & continue");
+    disabled:!!data.check_pair && !idReview.pair?.verified}, "Save & continue");
   save.dataset.decision = "confirm";
   form.append(h("div", {className:"center-actions"}, save,
     centerButton("Cancel", () => {
@@ -464,10 +527,14 @@ function editIdentity(fields) {
   form.scrollIntoView({block:"nearest"});
 }
 
-async function identityDecision(action, fields) {
-  const data = idReview.data;
-  if (!data || idReview.writing || secondClick) return;
-  if (action === "confirm" && data.check_pair && !idReview.checkedPair) {
+async function identityDecision(action, fields, data = idReview.data) {
+  if (!data || data !== idReview.data || !identityDialog.open || idReview.writing || secondClick) return;
+  if (!currentIdentity(data) || disconnected()) {
+    idReview.pair?.sync();
+    identityMessage("Reload to check the current scans before saving.");
+    return;
+  }
+  if (action === "confirm" && data.check_pair && !idReview.pair?.sync()) {
     identityMessage("Check both sides of the physical card, or choose Review later.");
     return;
   }
@@ -481,9 +548,13 @@ async function identityDecision(action, fields) {
   identityMessage("Saving…");
   let saved = false;
   try {
-    const result = await api("/api/identities/decide", {card_id:data.card_id, version:data.version, action,
-      checked_pair:action === "confirm" && data.check_pair && idReview.checkedPair || undefined,
-      fields:fields && Object.fromEntries(identityFields.map(k => [k,fields[k]]))});
+    const decision = {card_id:data.card_id, version:data.version, action,
+      checked_pair:action === "confirm" && data.check_pair && idReview.pair.verified || undefined,
+      fields:fields && Object.fromEntries(identityFields.map(k => [k,fields[k]]))};
+    // Reauthenticating must not resubmit a physical pair approval without its photos.
+    const path = "/api/identities/decide";
+    const result = decision.checked_pair ? await requestJSON(path, {method:"POST", redirect:"error",
+      headers:{"Content-Type":"application/json"}, body:JSON.stringify(decision)}) : await api(path, decision);
     saved = true;
     if (action === "confirm") clearIdentityDraft(data.card_id);
     refreshPending = true;
@@ -519,6 +590,8 @@ async function identityDecision(action, fields) {
     }
     await showIdentity(next?.card_id);
   } catch (error) {
+    if (turn !== idReview.serial || !identityDialog.open) return;
+    if (saved || error.status === 409 || error.status === 401) idReview.source = null;
     identityMessage((saved ? "Saved. Reload the library to continue. " : "") + error.message);
     $("identity-message").append(centerButton("Reload", reloadIdentity));
   } finally {
@@ -558,7 +631,7 @@ identityDialog.onclose = () => {
   idReview.only = "";
   ++idReview.serial;
   clearTimeout(idReview.timer);
-  idReview.data = idReview.actions = null;
+  idReview.data = idReview.actions = idReview.pair = idReview.source = null;
 };
 $("tool-identities").onclick = () => openIdentities();
 $("identity-close").onclick = () => identityDialog.close();

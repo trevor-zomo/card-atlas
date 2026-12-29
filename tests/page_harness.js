@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--local-reader] [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--local-reader] [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--identity-faces] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -3316,7 +3316,17 @@ function checkGuideTitles(run) {
     result.draft = run('idReview.editing && $("id-editor").children[0].children[4].children[1].value === "DRAFT PLAYER"');
     run('idReview.editing = false; identityDialog.onkeydown({target:{tagName:"BODY"}, key:"1",preventDefault(){}})');
     result.conflictSafe = !result.decision;
-    run('idReview.checkedPair = true');
+    await settled();
+    const faces = getElementById("identity-body").querySelectorAll("img");
+    for (const image of faces) {
+      Object.assign(image, {complete:true, naturalWidth:750, naturalHeight:1050});
+      image.onload();
+    }
+    const all = node => node && typeof node === "object" ? [node, ...node.children.flatMap(all)] : [];
+    const box = all(getElementById("identity-body")).find(node => node.type === "checkbox");
+    assert.ok(box && !box.disabled);
+    box.checked = true;
+    box.onchange();
     await run('identityDecision("confirm", idReview.choices[0])');
     result.confirmed = run("identityQueue().confirmed");
     result.draftCleared = run("!cardEdits.has(selected)");
@@ -4752,6 +4762,10 @@ function checkGuideTitles(run) {
     }
     report.localReader = {box:posts[0].body, stop:stops[0], localOnly:true, failedReceipts:6, limit:posts.at(-1).body.targets.length};
     page.fetch = ordinary;
+  }
+  if ((flags.includes("--identity-faces") || flags.includes("--workspace")) && !errors.length) {
+    await require("./identity_faces.js")({page, getElementById, words, timers, settled,
+      run:script => vm.runInContext(script, page)});
   }
   if (flags.length && feedRequests.length) report.feedRequests = feedRequests;
   report.errors = errors;
