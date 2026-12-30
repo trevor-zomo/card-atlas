@@ -104,7 +104,7 @@ def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
                 if support:
                     edges.append(support[i]["front"])
             trial.append((front, back, cut, centre, resolution))
-        combined = centering.combined(borders, support=edges)
+        combined = centering.combined(borders, support=edges, for_assessment=True)
         evidence = {"support": support} if support else {}
         assessed = condition.assess_scans(trial, dpi, feed_edges=pairs, **evidence)
         measured = assessed.columns()

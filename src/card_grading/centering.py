@@ -241,7 +241,8 @@ def _worst_pair(pairs: list[tuple[float, float]]) -> tuple[float, float]:
     ))
 
 
-def combined(centrings: list[Centering], *, support: list[set[str]] | None = None) -> Centering | None:
+def combined(centrings: list[Centering], *, support: list[set[str]] | None = None,
+             for_assessment: bool = False) -> Centering | None:
     """The borders of a card from several scans of it, the same way up and at one resolution (see ``Centering.scaled``).
 
     Require all passes to agree on the border design and header orientation
@@ -249,7 +250,9 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
     preferring those with recorded backing at both ends. Retain an incomplete
     width for inspection only when no scan supplies that edge, keeping its
     uncertainty attached and retaining any wider aligned clipped strip as a
-    lower bound on the missing plain width.
+    lower bound on the missing plain width. Inspection follows the first scan.
+    Assessment retains the strictest visible split when every pass is clipped
+    on the same side. Neither can establish the missing physical width.
     """
     if not centrings:
         return None
@@ -293,6 +296,11 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
     if len(clipped_by_side) == 1 and not tied_remaining:
         side, clipped = next(iter(clipped_by_side.items()))
         cropped = side
+        if for_assessment and not first.framed:
+            # The narrowest observed strip and widest established minimum
+            # bound the possible observed splits. _cropped_axis compares both
+            # without relying on the order of the exposures.
+            borders[side] = min(getattr(c, side) for c in clipped)
         observed = borders[side]
         bound = max(_side_bound(c, side) for c in clipped)
         cropped_min = float(bound) if bound > observed and not first.framed else 0.0

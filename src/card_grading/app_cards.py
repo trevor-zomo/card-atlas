@@ -568,7 +568,7 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
                 if support:
                     edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))
-    centring = combined(centrings, support=edges)
+    centring = combined(centrings, support=edges, for_assessment=True)
     columns = {} if centring is None else {
         "centering_left_right": centring.left_right, "centering_top_bottom": centring.top_bottom,
         "centering_worst": f"{centring.worst:.0f}"}
@@ -591,7 +591,7 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
         columns.update(scan_backing.coverage(sources, images, assessed.pass_corners))
     if support:
         conflicts = list(assessed.conflicts)
-        previous = combined(centrings)
+        previous = combined(centrings, for_assessment=True)
         prior_limit = prices.centring_grade({"centering_worst": f"{previous.worst:.0f}"}) if previous else None
         if prior_limit and prior_limit < (prices.centring_grade(columns) or 0):
             conflicts.append("front centering")

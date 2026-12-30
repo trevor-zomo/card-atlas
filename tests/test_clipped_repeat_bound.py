@@ -307,3 +307,39 @@ def test_support_prefers_backed_opposite_edge_while_applying_clipped_bound():
     assert unsupported.bottom == 52 and unsupported.top_bottom == "71/29"
     assert prices.centring_grade({"centering_worst": f"{unsupported.worst:.0f}"}) == 7
     assert prices.centring_grade({"centering_worst": f"{supported.worst:.0f}"}) == 8
+
+
+@pytest.mark.parametrize("turn", (0, 90, 180, 270))
+def test_shorter_exposed_border_is_still_a_provisional_limit_when_it_arrives_second(turn):
+    first = scans.rotated_card(paper(100, 100, clip="top", amount=70), turn)
+    other = scans.rotated_card(paper(100, 100, clip="top", amount=10), turn)
+    back = scans.rotated_card(paper(100, 100, clip="top", amount=10, reverse=True), turn)
+    deep, shallow = (first, back, True, 600), (other, back, True, 600)
+    original = app_cards.measure_images([deep], 600)
+    assert prices.scan_grade(original) == 6
+    assert prices.scan_grade(app_cards.measure_images([shallow], 600)) == 9
+    for order in ([deep, shallow], [shallow, deep], [shallow, deep, shallow]):
+        result = app_cards.measure_images(order, 600)
+        for key in ("centering_top_bottom", "centering_left_right", "centering_cropped",
+                    "centering_worst", "corners_seen", "back_corners_seen", "measured_sites"):
+            assert result[key] == original[key]
+        assert result["centering_worst"] == "77" and prices.scan_grade(result) == 6
+        assert result["corners_seen"] == result["back_corners_seen"] == "2"
+        assert not result.get("centering_inferred")
+        view = confidence.review(dict(result, card_id="one", front_file="a", back_file="b", dpi="600"), 600, {})
+        assert view["ai_paused"] and "uncertain" in view["explanation"]["factors"][0]["detail"]
+    complete = tuple(scans.rotated_card(paper(100, 100, reverse=reverse), turn) for reverse in (False, True))
+    for order in permutations([deep, shallow, (*complete, False, 600)]):
+        result = app_cards.measure_images(list(order), 600)
+        assert result["centering_worst"] == "50" and not result.get("centering_cropped")
+        assert result["corners_seen"] == result["back_corners_seen"] == "4"
+
+
+def test_shorter_back_border_can_limit_a_repeat_even_with_mixed_input_density():
+    front = paper(100, 100, clip="top", amount=10)
+    heavy = paper(200, 350, clip="top", amount=170, reverse=True)
+    light = paper(200, 350, clip="top", amount=10, reverse=True)
+    a, b = (front, heavy, True, 600), (_resized(front, 0.5), _resized(light, 0.5), True, 300)
+    for sources in ([a, b], [b, a]):
+        result = app_cards.measure_images(sources, 600)
+        assert prices.scan_grade(result) == 8 and "back off centre" in result["condition_note"]

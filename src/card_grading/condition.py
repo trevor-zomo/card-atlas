@@ -1159,7 +1159,7 @@ def _together(looks: list[Look], support: list[set[str]] | None = None) -> Look:
     edges = [s for look, s in zip(looks, support, strict=True) if look.centring is not None] if support else None
     wear = mean([look.wear for look in looks])
     provisional = frozenset(wear).difference(*(look.confirmed_corners for look in looks))
-    merged = combined(centrings, support=edges)
+    merged = combined(centrings, support=edges, for_assessment=True)
     if any(c.header_options for c in centrings):
         # Averaging two different guesses can lose both limits. Only a
         # complete observation of a matching header resolves that uncertainty.
