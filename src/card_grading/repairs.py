@@ -42,6 +42,7 @@ from card_grading.app_cards import (
     intact_originals,
     intact_sources,
     load_places,
+    media_guard_state,
     reconcile_measurement_groups,
     remeasure_groups,
     same_card,
@@ -103,14 +104,13 @@ def _original(rows, cid) -> dict:
     return row
 
 
-def _version(library, row, records) -> str:
-    # Include the review stamp even when the previous reading was invalidated by an image edit.
-    key = [activity.version(row), identity_drafts.signature(library, row),
-           records.get(row["card_id"], {}).get("revision", "")]
-    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+def _version(library, row, records, rows=None) -> str:
+    if rows is None:
+        rows = read_catalogue(library)[1]
+    return identity_review.comparison_version(library, rows, row["card_id"], records=records)
 
 
-def describe(app, row, records, places):
+def describe(app, row, records, places, *, rows=None):
     draft = identity_drafts.current(app.library, row, records)
     reading = identity_review._reading(row, draft)
     place, total = places[row["card_id"]]
@@ -126,7 +126,7 @@ def describe(app, row, records, places):
             "protected": protection.held(row),
             "front_file": row.get("front_file") or "", "back_file": row.get("back_file") or "",
             "image_revision": row.get("image_revision") or "",
-            "version": _version(app.library, row, records), "manual": row.get("read_by") == identify.BY_HAND,
+            "version": _version(app.library, row, records, rows), "manual": row.get("read_by") == identify.BY_HAND,
             "front_name": reading.get("read_front") or "", "back_name": reading.get("read_back") or "",
             "number": reading.get("read_number") or row.get("card_number") or "",
             "front_rotation": draft.get("front_rotation", 0), "back_rotation": draft.get("back_rotation", 0),
@@ -197,7 +197,7 @@ def _suggest(app, rows, load, cid, records, places):
     if result and result["moves"]:
         lookup = {r["card_id"]: r for r in load}
         for move in result["moves"]:
-            move["target"] = describe(app, lookup[move["target_id"]], records, places)
+            move["target"] = describe(app, lookup[move["target_id"]], records, places, rows=rows)
         result["key"] = hashlib.sha256(json.dumps(result, sort_keys=True).encode()).hexdigest()
     return result
 
@@ -208,7 +208,7 @@ def detail(app, card_id, around="") -> dict:
         row = _original(rows, _safe_card_id(card_id))
         places = load_places(rows, app.library)
         records = identity_drafts.records(app.library)
-        focus = describe(app, row, records, places)
+        focus = describe(app, row, records, places, rows=rows)
         hold = evidence_checks.problem(app.library, rows, row["card_id"])
         conflicts = activity.image_conflicts(app.library, rows)
         notices = identity_review.review_notices(app.library, rows)
@@ -226,7 +226,7 @@ def detail(app, card_id, around="") -> dict:
         if center is None:
             raise ApiError("Choose a card in this feeder load.")
         start, end = max(0, center - 2), min(len(load), center + 3)
-        neighbors = [describe(app, r, records, places) for r in load[start:end] if r is not row]
+        neighbors = [describe(app, r, records, places, rows=rows) for r in load[start:end] if r is not row]
         for neighbor in neighbors:
             if problem := notices.get(neighbor["card_id"]):
                 neighbor.update(problem.detail())
@@ -253,13 +253,15 @@ def detail(app, card_id, around="") -> dict:
             issues.insert(0, capture_quality.issue("pair" if hold == "pair" else "missing", advice=reason))
         elif scan_backing.moved_pair(row):
             issues.insert(0, capture_quality.issue("pair", advice=scan_backing.POSITION_ADVICE))
+        can_dismiss = (not shared and any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved)
+                       and _can_review_photos(app.library, rows, row["card_id"]))
         suggestion = None
     if not shared and hold != "missing" and (focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues)
                                              or not focus["back_file"]):
         # (without the lock: this may wait until the lists are made)
         suggestion = _suggest(app, rows, load, row["card_id"], records, places)
     return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,
-            "can_dismiss": any(i["code"] in capture_quality.PHOTO_CHECKS for i in saved),
+            "can_dismiss": can_dismiss,
             "previous": load[max(0, start - 3)]["card_id"] if start else "",
             "next": load[min(len(load) - 1, end + 2)]["card_id"] if end < len(load) else ""}
 
@@ -273,6 +275,21 @@ def _merge_warnings(issues, saved):
             seen.add(key)
 
 
+def _can_review_photos(library, rows, cid):
+    """A local photo check never confirms which images belong to a disputed linked copy."""
+    owners = duplicates.linked_owners(rows, {cid})
+    if owners & activity.shared_images(library, rows) or identity_review.broken_reader_groups(
+            library, rows, owners, allow_repeat=set()):
+        return False
+    if len(owners) == 1:
+        # Acknowledging glare on a single pair must leave its separate pair warning intact.
+        return True
+    if copy_positions.Inventory(library, rows, owners).blocked:
+        return False
+    return not any(h in ("pair", "missing", scan_backing.POSITIONS) for h in
+                   evidence_checks.holds(library, rows, owners).values())
+
+
 def dismiss_quality(app, options: dict) -> dict:
     """Clear a reviewed photo reminder. Never resolve identity, missing sides or measurement evidence."""
     with app.lock:
@@ -280,7 +297,10 @@ def dismiss_quality(app, options: dict) -> dict:
         columns, rows = read_catalogue(app.library)
         cid = _safe_card_id(options.get("card_id"))
         row = _original(rows, cid)
-        if options.get("version") != _version(app.library, row, identity_drafts.records(app.library)):
+        owners = duplicates.linked_owners(rows, {cid})
+        files, intact = media_guard_state(app.library, rows, owners)
+        if (options.get("version") != _version(app.library, row, identity_drafts.records(app.library), rows)
+                or not _can_review_photos(app.library, rows, cid)):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         checks = capture_quality.recorded(row)
         remaining = [{"code": i["code"], "side": i["side"]} for i in checks
@@ -288,7 +308,9 @@ def dismiss_quality(app, options: dict) -> dict:
         if len(remaining) == len(checks):
             raise ApiError("There are no photo reminders left on this card.", HTTPStatus.CONFLICT)
         row["capture_checks"] = json.dumps(remaining) if remaining else ""
-        event = activity.commit(app.library, "Checked photo quality", (columns, rows), kind="repair", focus=cid)
+        verify = identity_review.commit_guard(app.library, rows, owners, files=files, intact=intact, review_pages=True)
+        event = activity.commit(app.library, "Checked photo quality", (columns, rows), kind="repair",
+                                focus=cid, before_commit=verify)
         return {"activity_id": event, "card_ids": [cid], "manual": [], "needs_read": [], "reviewed": True}
 
 
@@ -321,7 +343,8 @@ def _choices(app, options, rows, records):
     selected = [_original(rows, cid)]
     if "plan" in options:
         if (options.get("library_key") != dashboard.source(app.library)["key"] or options.get("side") != "back"
-                or options.get("other_id") or options.get("version") != _version(app.library, selected[0], records)):
+                or options.get("other_id")
+                or options.get("version") != _version(app.library, selected[0], records, rows)):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         load = [r for r in rows if duplicates.original(r) and load_key(r) == load_key(selected[0])]
         suggestion = _suggest(app, rows, load, cid, records, load_places(rows, app.library))
@@ -339,7 +362,7 @@ def _choices(app, options, rows, records):
             raise ApiError("Choose a different card from this same feeder load.")
         selected.append(other)
     for row, field in zip(selected, ("version", "other_version"), strict=False):
-        if options.get(field) != _version(app.library, row, records):
+        if options.get(field) != _version(app.library, row, records, rows):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
     sources = {cid: None}
     if len(selected) == 2:
@@ -464,7 +487,7 @@ def _prepare(app, options) -> Proposal:
     for row in selected:
         cid = row["card_id"]
         digest.update(cid.encode())
-        digest.update(_version(app.library, row, records).encode())
+        digest.update(_version(app.library, row, records, rows).encode())
         images = {s: _image(raw) for s, raw in photos[cid].items()}
         if images[side] is None:
             raise ApiError("This scan cannot be read. Choose a replacement photo.")

@@ -85,7 +85,7 @@ def _progress(app, rows, session, plan, places=None, *, shared_keys):
         row = next(r for r in rows if r["card_id"] == step["card_id"])
         # Reuse the same version, labels and orientation as the repair comparison.
         records = identity_drafts.records(library)
-        scan = repairs.describe(app, row, records, places or load_places(rows, library))
+        scan = repairs.describe(app, row, records, places or load_places(rows, library), rows=rows)
         current = step | {"scan": scan}
         if step["card_id"] in shared_keys:
             scan.update(shared_keys[step["card_id"]].detail())
