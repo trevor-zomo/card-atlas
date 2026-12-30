@@ -102,3 +102,48 @@ def test_previous_direct_perimeter_check_requires_new_measurements_before_gradin
         _, current = app.read_catalogue(library)
         assert current[0][scan_backing.MEASURE_MEDIA] != old
         assert api._card_result(current[0], current)["scan_grade"]
+
+
+@pytest.mark.parametrize("change", ["same", "replaced", "count", "unknown", "wrong-role"])
+def test_only_the_exact_pre_perimeter_receipt_can_refresh_without_review(tmp_path, monkeypatch, change):
+    monkeypatch.setattr(app.CardApp, "_go_on", lambda self: None)
+    front, back = tmp_path / "front.jpg", tmp_path / "back.jpg"
+    card(300).save(front, quality=95, dpi=(300, 300))
+    page(3017, (762, 1062)).save(back, quality=95, dpi=(300, 300))
+    library = tmp_path / "library"
+    row, = capture.import_cards([capture.CardScan(front, back)], library, "Box", preserve_sides=True)
+    cid = row["card_id"]
+    with closing(app.CardApp(library, "", "")) as api:
+        first = api.measure_card(cid)
+        columns, rows = app.read_catalogue(library)
+        saved, = rows
+        stamp = scan_backing.MEASURE_MEDIA
+        current = saved[stamp]
+        if change == "count":
+            saved["corners_seen"] = "0"
+        source = grader.measurement_source(library, saved)
+        key = scan_backing.assessment_key(saved, saved | {stamp: ""})
+        digest = hashlib.sha256((source + key).encode()).hexdigest()
+        saved[stamp] = digest if change != "unknown" else "b" * 64
+        if change == "replaced":
+            # Even a file change that decodes to the same pixels needs a fresh review.
+            path = library / saved["front_file"]
+            path.write_bytes(path.read_bytes() + b"changed")
+        elif change == "wrong-role":
+            saved[stamp] = "|".join(sorted([digest, "b" * 64]))
+        app.write_catalogue(library, columns, rows)
+        if change == "replaced":
+            assert evidence_checks.problem(library, rows, cid, grading=True) == "missing"
+            assert not api._card_result(saved, rows)["scan_grade"]
+            assert app.read_catalogue(library)[1][0][stamp] == digest
+            return
+        assert evidence_checks.problem(library, rows, cid, grading=True) == scan_backing.RECHECK
+        result = api.measure_card(cid)
+        run = result["measurement_run"]
+        restored, = app.read_catalogue(library)[1]
+        if change == "same":
+            assert run["saved"] == 1 and result["scan_grade"] == first["scan_grade"]
+            assert restored[stamp] == current
+        else:
+            assert not run["saved"] and run["pending"] + run["protected"] == 1
+            assert not result["scan_grade"] and restored == saved

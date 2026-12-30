@@ -282,6 +282,23 @@ def _protected_hold(change: dict) -> bool:
     return all(not value for key, value in after.items() if key != scan_backing.COLUMN)
 
 
+def _unchanged_direct_replay(library: Path, row: dict, after: dict) -> bool:
+    """Recognize the original direct-import receipt only after an exact, current replay.
+
+    The receipt predates perimeter checks. It must never validate a saved grade or a
+    linked proposal. Here it can avoid a redundant decision if no reading changed.
+    """
+    stamp = scan_backing.MEASURE_MEDIA
+    if row.get("scan_pairing") != "direct" or any(
+            (row.get(k) or "") != value for k, value in after.items() if k != stamp):
+        return False
+    source = grader.measurement_source(library, row)
+    if not source:
+        return False
+    key = scan_backing.assessment_key(row, row | {stamp: ""})
+    return row.get(stamp) == hashlib.sha256((source + key).encode()).hexdigest()
+
+
 def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
             reconfirm: bool = False, rows: list[dict] | None = None, records: dict | None = None) -> dict | None:
     row = scans[0]
@@ -328,6 +345,7 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         len(scans) == 1 and not guided and prior and updated
         and grader.measurement_key(library, row) not in scan_backing.receipt_parts(prior)
         and grader.measurement_binding(library, new) == (updated, False)
+        and not _unchanged_direct_replay(library, row, after)
     )
     blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior)
     sites = lost or missing_sites(new)
