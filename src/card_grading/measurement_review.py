@@ -235,10 +235,10 @@ def _withdrawn_signals(library: Path, group: list[dict], after: dict, rows: list
             "Those readings stay in history. Only the loose scan contributes to this correction.")
 
 
-def _weaker_condition(old: dict, new: dict) -> bool:
+def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bool:
     """A tighter centering limit cannot compensate for discarded condition evidence."""
     for field in ("corner_wear", "border_marks", "condition_grade"):
-        if not old.get(field):
+        if not old.get(field) or (field == "condition_grade" and not include_grade):
             continue
         try:
             earlier = float(old[field])
@@ -351,7 +351,9 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
     # damage locations above, backing checks below and the old limit still stand.
     if before and unverified_prior and after > before:
         return KEEP_EARLIER, lost
-    if unverified_prior and not withdrawn and _weaker_condition(old, new):
+    # Measured wear and marks are observations even when neither pass
+    # supports a numeric ceiling. Never infer agreement from two blanks.
+    if not withdrawn and _weaker_condition(old, new, include_grade=unverified_prior or before is None):
         return "The new reading would drop an earlier condition finding. Inspect the original scans.", lost
     if before and _lost_corners(old, new) and (not unverified_prior or _replayed_receipt(old, new)):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
@@ -413,15 +415,38 @@ def _changed_legacy_pair(library: Path, group: list[dict]) -> bool:
 
 def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) -> bool:
     """Check each contributor's previous evidence independently of the new corner count."""
-    if scan.get(scan_backing.MEASURE_MEDIA):
+    media = scan_backing.MEASURE_MEDIA
+    if receipt := scan.get(media):
         if protection.receipts_within_group(library, scan, group, check_individual=True):
-            return False
+            # Separate individual readings cannot certify that the common
+            # assessment already considered the worse of the two scans.
+            parts = scan_backing.receipt_parts(receipt)
+            if len(parts) == len(group) and all(row.get(media) == receipt for row in group):
+                return False
+            # An authenticated individual limit from an incomplete view
+            # can change when the group supplies the missing corners. The
+            # actual observations still have to survive at every old site.
+            return not (len(parts) == 1 and grader.measurement_binding(library, scan) == (receipt, False)
+                        and after.get("corners_seen") == after.get("back_corners_seen") == "4"
+                        and _lost_corners(after, scan)
+                        and not _weaker_condition(scan, after, include_grade=False))
         return len(group) != 1 or not _unchanged_direct_replay(library, scan, after)
+    # An input receipt authenticates an upload, not a prior limit. Preserve
+    # its existing site protections. Only a verified scanner archive may
+    # correct the over-count on such a record without supplying new images.
     if (scan.get(scan_backing.ASSESSMENT) or scan.get("source_digest") or scan.get("folder_originals")
             or any(scan.get(side + suffix) for side in ("front", "back") for suffix in (
                 "_input_sha256", "_crop_sha256", "_original"))):
-        # Independent archive references still protect requested sites.
-        return False
+        if _lost_corners(scan, after):
+            return bool(scan.get(scan_backing.ASSESSMENT) and _verified_archive(library, group, after)
+                        and not evidence_checks.joint_measurement(library, group))
+        # A directed return can supply a missing site. It cannot suppress
+        # the existing wear or raise a limit on the same evidence.
+        if (len(group) > 1 and any(row.get("rescan_step") for row in group)
+                and _lost_corners(after, scan) and intact_sources(library, scan)
+                and not _weaker_condition(scan, after, include_grade=False)):
+            return False
+        return _loses_prior_evidence([scan], after)
     # A first assessment on an unmeasured scan needs no corrective approval.
     return bool(scan.get("front_file") and scan.get("back_file")
                 and any(scan.get(k) for k in ("corners_seen", "back_corners_seen", "condition_grade",
@@ -554,7 +579,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     withdrawn = _withdrawn_signals(library, scans, after, rows) if unverified_prior else ""
     blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior,
                              verified_archive=verified_archive, withdrawn=withdrawn)
-    if not blocked and unverified_prior and _loses_prior_evidence(scans[1:], after):
+    if not blocked and ((unverified_prior and _loses_prior_evidence(scans[1:], after))
+                        or any(_weaker_condition(s, after, include_grade=_limit(s) is None) for s in scans[1:])):
         blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
     sites = lost or missing_sites(new)
     hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
@@ -656,10 +682,13 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
     # Older previews may predate the correction flag. Check the saved
     # evidence and all participating rows again before display and apply.
-    if (change.get("state") == "pending"
-            and (change.get("unverified_prior") or _corrective_measurement(library, group, proposed))
-            and _loses_prior_evidence(group, proposed, withdrawn=_withdrawn_signals(library, group, proposed))):
-        return True
+    if change.get("state") == "pending":
+        if change.get("unverified_prior") or _corrective_measurement(library, group, proposed):
+            withdrawn = _withdrawn_signals(library, group, proposed)
+            if _loses_prior_evidence(group, proposed, withdrawn=withdrawn):
+                return True
+        elif any(_weaker_condition(s, proposed, include_grade=_limit(s) is None) for s in group):
+            return True
     if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
         return True
     # The grade limit is derived and is not one of the sealed physical

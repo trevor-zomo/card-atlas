@@ -1537,7 +1537,10 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
 
     limits.sort(key=lambda limit: limit[0])
     corners_seen = len(seen["front"].confirmed_corners) if "front" in seen else 0
-    notes = [why for _, why in limits[:4]] + ([f"and {len(limits) - 4} more"] if len(limits) > 4 else [])
+    # A complementary pass can add several findings ahead of an earlier
+    # one in this order. Keep every site in the sealed record so review
+    # can tell a displaced note from a lost observation.
+    notes = [why for _, why in limits]
     notes += [NOTE_FRONT_UNSEEN if side == "front" else f"the {side} could not be looked at"
               for side, look in looked.items() if look is None]
     grade: int | None
