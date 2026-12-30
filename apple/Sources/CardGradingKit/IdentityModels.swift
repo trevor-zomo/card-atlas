@@ -50,6 +50,10 @@ public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
         detail.canReadLocal = canReadLocal
         return self == detail
     }
+
+    public func canEdit(_ detail: IdentityItem?) -> Bool {
+        sharedImage != true && matchesDetail(detail)
+    }
 }
 
 extension IdentityItem {

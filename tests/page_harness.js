@@ -3085,6 +3085,7 @@ function checkGuideTitles(run) {
     result.returned = run("!identityDialog.open && cleanupDialog.open && !state.home.cleanup.current && !idReview.only");
     await click("Revisit skipped");
     result.revisited = run("state.home.cleanup.current.card_id");
+    run("cleanupDialog.close()");
     page.fetch = ordinary;
   }
   if ((flags.includes("--poll-scan") || flags.includes("--loads")) && !errors.length) {

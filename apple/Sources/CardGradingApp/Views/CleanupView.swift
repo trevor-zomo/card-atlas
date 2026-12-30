@@ -131,7 +131,13 @@ struct CleanupView: View {
                 }
             }
             Text(FeederReview.displayAdvice(step.reason)).font(.reading).fixedSize(horizontal: false, vertical: true)
-            if step.kind == .pair {
+            if scan.sharedImage == true {
+                if let faces = scan.sharedFaces {
+                    Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
+                }
+                Text("Restore separate images before checking the identity or grade.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            } else if step.kind == .pair {
                 Text("Compare both sides with the physical card.")
                     .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
             }
@@ -180,7 +186,9 @@ struct CleanupView: View {
             if !pass.active {
                 primary("Start cleanup") { update(.start, pass) }
             } else if let step = pass.current {
-                switch step.kind {
+                let pending = store.state.identityQueue?.items.first { $0.id == step.cardID }
+                let shared = step.scan.sharedImage == true || pending?.sharedImage == true
+                switch shared ? .pair : step.kind {
                 case .pair:
                     primary("Compare and repair") { editor = .repair(step.cardID) }
                 case .identity:
@@ -198,7 +206,7 @@ struct CleanupView: View {
                     }
                 }
                 FlowLayout(spacing: 10) {
-                    if step.kind == .pair && store.state.identityQueue?.items.contains(where: { $0.id == step.cardID }) == true {
+                    if step.kind == .pair, !shared, pending != nil {
                         Button("Verify identity") { editor = .identity(step.cardID) }
                     }
                     Button("Skip for now") { update(.skip, pass) }

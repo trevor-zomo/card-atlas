@@ -251,7 +251,7 @@ function repairHeadline(entry) {
 }
 function repairIdentityButton(id, multiple = false) {
   const item = identityQueue().items.find(i => i.card_id === id);
-  if (!item) return null;
+  if (!item || sharedScan(item)) return null;
   return centerButton(multiple ? "Review " + id : "Review identity", () => {
     repairDialog.close();
     openIdentities(item.status === "later" ? "later" : "active", id);

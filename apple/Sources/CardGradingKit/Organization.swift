@@ -17,10 +17,26 @@ public struct ReviewInbox: Codable, Sendable, Equatable {
 public struct ReviewItem: Codable, Sendable, Equatable, Identifiable {
     public let cardID, kind, reason, targetID, version: String
     public let later: Bool
+    public let sharedImage: Bool?
+    public let sharedFaces: String?
+    public var needsSeparateImages: Bool { sharedImage == true || sharedFaces?.isEmpty == false }
     public var id: String { cardID }
     public var group: String { later ? "later" : kind }
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", targetID = "target_id", kind, reason, later, version
+        case sharedImage = "shared_image", sharedFaces = "shared_faces"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cardID = try c.decode(String.self, forKey: .cardID)
+        targetID = try c.decode(String.self, forKey: .targetID)
+        version = try c.decode(String.self, forKey: .version)
+        kind = try c.decode(String.self, forKey: .kind)
+        reason = try c.decode(String.self, forKey: .reason)
+        later = try c.decode(Bool.self, forKey: .later)
+        sharedImage = c.contains(.sharedImage) ? (try? c.decode(Bool.self, forKey: .sharedImage)) != false : nil
+        sharedFaces = try? c.decode(String.self, forKey: .sharedFaces)
     }
 
     public var title: String {

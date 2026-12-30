@@ -417,7 +417,8 @@ struct ScanRepairView: View {
     }
 
     @ViewBuilder private func reviewIdentity(_ id: String, multiple: Bool = false) -> some View {
-        if cleanup == nil, let item = store.state.identityQueue?.items.first(where: { $0.id == id }) {
+        if cleanup == nil, let item = store.state.identityQueue?.items.first(where: { $0.id == id }),
+           item.sharedImage != true {
             Button(multiple ? "Review \(id)" : "Review identity") {
                 page = .identity(kind: item.status == .later ? "later" : nil, cardID: id)
             }.buttonStyle(.tonal(.accent))

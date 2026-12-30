@@ -6,6 +6,33 @@ import Testing
 
 @Suite("Shared review, import history and storage")
 struct OrganizationTests {
+    @Test("Shared faces stay on hold through Inbox refresh and a same-version identity lookup")
+    func sharedInboxDecision() throws {
+        let base: [String: Any] = [
+            "card_id": "Box-1", "target_id": "", "kind": "pair", "version": "v",
+            "reason": "Check", "later": false, "status": "review", "can_read": false, "read": false
+        ]
+        func read<T: Decodable>(_ type: T.Type, _ changes: [String: Any]) throws -> T {
+            let data = try JSONSerialization.data(withJSONObject: base.merging(changes) { _, new in new })
+            return try JSONDecoder().decode(type, from: data)
+        }
+        let original = try read(IdentityItem.self, [:])
+        #expect(original.canEdit(original))
+        #expect(!original.canEdit(nil))
+        let prior = try read(ReviewItem.self, [:])
+        #expect(!prior.needsSeparateImages)
+        let names = "Box-1 front · Box-2 back"
+        for claim: Any in [true, NSNull(), "false", 1] {
+            let changes: [String: Any] = ["shared_image": claim, "shared_faces": names]
+            let item = try read(ReviewItem.self, changes)
+            let queue = try read(IdentityItem.self, changes)
+            #expect(queue.version == original.version)
+            #expect(!queue.canEdit(original) && !original.canEdit(queue) && !queue.canEdit(queue))
+            let cached = try JSONDecoder().decode(ReviewItem.self, from: JSONEncoder().encode(item))
+            #expect(cached.needsSeparateImages && cached.sharedFaces == names)
+        }
+    }
+
     @Test("A disputed price cannot erase a verified pair or protected-card warning")
     func disputedPairWarnings() throws {
         let verify = "Compare both images with the physical card before relying on these measurements."

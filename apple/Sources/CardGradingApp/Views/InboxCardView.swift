@@ -30,11 +30,14 @@ struct InboxCardView: View {
     #endif
 
     private var identity: IdentityItem? { store.state.identityQueue?.items.first { $0.id == item.id } }
+    private var shared: Bool {
+        item.needsSeparateImages || identity?.sharedImage == true || detail?.item.sharedImage == true
+    }
     private var match: RescanItem? { store.state.rescanCenter?.first { $0.id == item.id && $0.kind == .match } }
     private var comparing: Bool { item.kind == "duplicate" || item.kind == "match" }
 
     private var quick: IdentityFields? {
-        guard item.kind == "suggested", let detail, detail.item.version == identity?.version,
+        guard !shared, item.kind == "suggested", let detail, identity?.canEdit(detail.item) == true,
               detail.item.checkPair != true, detail.warning.isEmpty, !card.frontFile.isEmpty,
               !card.backFile.isEmpty else { return nil }
         return detail.quick
@@ -85,7 +88,8 @@ struct InboxCardView: View {
                 .frame(maxWidth: .infinity).padding(14).background(AppColors.panelBackground)
             }
         }
-        .task(id: identity?.version) { await loadDetail() }
+        .task(id: [store.collectionSource, item.id, item.version, identity?.version ?? "",
+                   identity?.sharedImage == true ? "shared" : "single"]) { await loadDetail() }
     }
 
     @ViewBuilder private var evidence: some View {
@@ -101,7 +105,7 @@ struct InboxCardView: View {
                     .buttonStyle(.tonal).controlSize(.small)
             }
         }
-        if let clue = detail?.quick ?? detail?.clue {
+        if !shared, let clue = detail?.quick ?? detail?.clue {
             VStack(alignment: .leading, spacing: 4) {
                 Text(quick != nil ? "Checklist match" : "Compare with the checklist")
                     .font(.note).foregroundStyle(AppColors.muted)
@@ -112,7 +116,12 @@ struct InboxCardView: View {
         CatalogPair(card: card, detail: detail, height: Self.evidenceHeight) { side, available in
             if available { ready.insert(side) } else { ready.remove(side) }
         }
-        if let error = evidenceError {
+        if shared {
+            if let faces = item.sharedFaces ?? detail?.sharedFaces {
+                Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
+            }
+            NoticeBanner(text: "Restore separate images before checking the identity or grade.", tone: .warn)
+        } else if let error = evidenceError {
             NoticeBanner(text: error, tone: .warn)
             Button("Reload evidence") { Task { await store.refresh(); await loadDetail() } }.buttonStyle(.tonal)
         } else if let warning = detail?.warning, !warning.isEmpty {
@@ -121,7 +130,7 @@ struct InboxCardView: View {
             Text(quick != nil ? "The printed name and number match the local checklist." : FeederReview.displayAdvice(item.reason))
                 .font(.reading)
         }
-        if item.kind == "pair" {
+        if !shared, item.kind == "pair" {
             Text("Check that both sides belong to this physical card before confirming.")
                 .font(.note).foregroundStyle(AppColors.muted)
         }
@@ -151,13 +160,18 @@ struct InboxCardView: View {
 
     @ViewBuilder private var actions: some View {
         if comparing {
-            if let original, store.state.identityQueue?.items.contains(where: { $0.id == original.id }) == true {
+            if let original, store.state.identityQueue?.items.contains(where: {
+                $0.id == original.id && $0.sharedImage != true
+            }) == true {
                 Button("Verify earlier card") { editor = InboxEditor(id: original.id) }.buttonStyle(.primary)
             } else {
                 Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
             }
             Button("Separate copy") { decide(other: original, approval: nil) }.buttonStyle(.tonal(.accent))
                 .disabled(original == nil && item.kind != "match")
+        } else if shared {
+            Button("Compare and repair") { editor = InboxEditor(id: item.id, repairKind: "pair") }
+                .buttonStyle(.primary)
         } else if item.kind == "rescan" {
             let active = store.state.rescanSession?.current != nil
             Button(active ? "Resume rescan" : "Start rescan") {
@@ -198,7 +212,8 @@ struct InboxCardView: View {
         do {
             let result = try await client.identityDetail(item.id)
             guard !Task.isCancelled, store.isCurrent(client) else { return }
-            guard result.item.id == item.id, result.item.version == identity.version else {
+            guard result.item.id == item.id, identity.matchesDetail(result.item) else {
+                if result.item.id == item.id, result.item.sharedImage == true { detail = result }
                 evidenceError = "This reading changed. Reload before checking the identity."
                 return
             }

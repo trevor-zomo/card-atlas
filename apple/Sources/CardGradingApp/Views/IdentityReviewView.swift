@@ -117,10 +117,12 @@ struct IdentityReviewView: View {
                               query: search.trimmingCharacters(in: .whitespacesAndNewlines),
                               sharedImage: row?.sharedImage == true, attempt: attempt)
     }
+    private var editable: Bool {
+        current?.canEdit(detail?.item) == true
+            && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict == false
+    }
     private var canSave: Bool {
-        store.connectionStatus.isOnline && !busy && !loading && current?.matchesDetail(detail?.item) == true && problem.isEmpty
-            && current?.sharedImage != true
-            && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict != true
+        store.connectionStatus.isOnline && !busy && !loading && editable && problem.isEmpty
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
     private var canConfirm: Bool {
@@ -157,7 +159,7 @@ struct IdentityReviewView: View {
                     HStack {
                         Text(macReadIssue ?? problem).font(.note).foregroundStyle(AppColors.muted)
                         Spacer()
-                        Button("Reload") {
+                        Button(correction == nil ? "Reload" : "Discard edits and reload") {
                             Task {
                                 await store.refresh()
                                 if store.connectionStatus.isOnline { macReadIssue = nil; reset() }
@@ -272,7 +274,20 @@ struct IdentityReviewView: View {
     }
 
     @ViewBuilder private var content: some View {
-        if let item = current, let card = store.card(withId: item.cardID) {
+        if let correction, !editable {
+            ScrollView {
+                SectionCard(padding: 14) {
+                    Text("Unsaved details").font(.heading)
+                    NoticeBanner(text: current?.sharedImage == true
+                        ? "Another card now shares this scan. Restore separate images before confirming."
+                        : "The scan changed. Check both sides again before confirming.", tone: .warn)
+                    Text([correction.year, correction.brand, correction.number, correction.player]
+                        .filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.item).textSelection(.enabled)
+                    Button("Cancel edit") { reset() }.buttonStyle(.tonal).disabled(busy)
+                }.padding()
+            }
+        } else if let item = current, let card = store.card(withId: item.cardID) {
             if let issue = card.positionIssue {
                 VStack(spacing: 14) {
                     NoticeBanner(text: issue, tone: .warn)
@@ -516,8 +531,10 @@ struct IdentityReviewView: View {
 
     private func load(_ requested: IdentityLookup) async {
         guard !requested.cardID.isEmpty, let client = store.client else { return }
-        if correction != nil && detail?.item.version != requested.version {
-            problem = "The card changed. Reload it before confirming."
+        if correction != nil && !editable {
+            loading = false
+            checkedVersion = nil
+            problem = "The card changed. Check your unsaved details."
             return
         }
         loading = true

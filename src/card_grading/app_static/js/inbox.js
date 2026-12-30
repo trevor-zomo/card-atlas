@@ -474,17 +474,21 @@ function reviewOne(body,actions,item,card,serial) {
     const evidence = h("div", {className:"issue-faces"}, scanPair(card));
     const reason = h("p", {className:"cleanup-reason"},item.reason);
     body.append(evidence,reason);
-    if (["pair","identity","suggested","waiting"].includes(kind)) {
-      const pending = identityQueue().items.find(i => i.card_id === cid);
+    const pending = identityQueue().items.find(i => i.card_id === cid);
+    const shared = sharedScan(item) || !!item.shared_faces || (pending && sharedScan(pending));
+    if (shared || ["pair","identity","suggested","waiting"].includes(kind)) {
       const full = centerButton(kind === "pair" ? "Verify identity" : "Check details", () => openIdentities("active",cid),
         kind === "pair" ? "" : "primary");
-      if (kind === "pair") {
+      const note = h("div", {});
+      if (shared || kind === "pair") {
         actions.append(centerButton("Compare and repair", () => openRepairs(cid,"pair"),"primary"));
-        body.append(centerText("Check that both sides belong to this physical card before confirming."));
+        if (shared) showSharedFaces(note, item);
+        else note.append(centerText("Check that both sides belong to this physical card before confirming."));
       }
+      body.append(note);
       if (pending) {
-        actions.append(full);
-        if (!disconnected()) reviewEvidence({serial, card, pending, evidence, reason, full, kind});
+        if (!shared) actions.append(full);
+        if (!disconnected()) reviewEvidence({serial, card, pending, evidence, reason, full, kind, shared, note});
       }
     } else if (kind === "match") {
       const match = centerMatches().find(m => m.card_id === cid);
@@ -503,14 +507,28 @@ function reviewOne(body,actions,item,card,serial) {
   actions.append(defer);
 }
 
-async function reviewEvidence({serial,card,pending,evidence,reason,full,kind}) {
+function showSharedFaces(note, item) {
+  note.replaceChildren();
+  if (item.shared_faces) note.append(h("strong", {}, item.shared_faces));
+  note.append(centerText("Restore separate images before checking the identity or grade."));
+}
+
+async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,shared,note}) {
   const cid = card.card_id;
   try {
     const data = await api("/api/identities?card_id=" + encodeURIComponent(cid));
     if (reviewFlow.serial !== serial || !inboxDialog.open || reviewFlow.busy) return;
-    if (data.version !== pending.version || data.card_id !== cid) {
+    if (data.version !== pending.version || data.card_id !== cid ||
+        sharedScan(data) !== sharedScan(pending) || !!shared !== sharedScan(data)) {
       refreshPending = true;
+      full.remove();
+      note.replaceChildren();
       reason.textContent = "This card changed. Refreshing the evidence…";
+      return;
+    }
+    if (shared) {
+      if (data.shared_faces) showSharedFaces(note, data);
+      if (data.warning) reason.textContent = data.warning;
       return;
     }
     const clue = data.quick || data.clue;

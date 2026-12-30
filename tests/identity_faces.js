@@ -148,6 +148,24 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
   assert.ok(button("Compare scans"));
   assert.match(words(body), /These scans share a file/);
   assert.match(words(body), /A front · B back/);
+  // Inbox, Cleanup and the repair receipt must agree even when this card
+  // version has not changed since the last lookup.
+  const shared = {...first, kind:"pair", shared_faces:"A front · B back", reason:wrong.warning};
+  page.sharedReviewFixture = {step:{...shared, scan:{...card, ...shared}}, body:create("div"), actions:create("div")};
+  run("cleanupCard({active:true,current:sharedReviewFixture.step},sharedReviewFixture.body,sharedReviewFixture.actions)");
+  assert.match(words(page.sharedReviewFixture.body), /A front · B back/);
+  assert.match(words(page.sharedReviewFixture.actions), /Compare and repair.*Skip for now/);
+  assert.doesNotMatch(words(page.sharedReviewFixture.actions), /Verify identity|Check details|Start rescan/);
+  assert.equal(run("repairIdentityButton(sharedReviewFixture.step.card_id)"), null);
+  page.sharedReviewFixture.body = create("div");
+  page.sharedReviewFixture.actions = create("div");
+  run("reviewOne(sharedReviewFixture.body,sharedReviewFixture.actions,sharedReviewFixture.step,state.cards[0],reviewFlow.serial)");
+  await flush();
+  assert.match(words(page.sharedReviewFixture.body), /A front · B back/);
+  assert.doesNotMatch(words(page.sharedReviewFixture.body), /before confirming/);
+  assert.match(words(page.sharedReviewFixture.actions), /Compare and repair.*Review later/);
+  assert.doesNotMatch(words(page.sharedReviewFixture.actions), /Verify identity|Check details|Confirm/);
+  delete page.sharedReviewFixture;
   const face = side => run('repairFace({...idReview.data,shared_retake:"back",front_file:"front.jpg",back_file:"back.jpg"},"' + side + '")');
   assert.doesNotMatch(words(face("front")), /Replace|Retake|Choose photo/);
   assert.match(words(face("back")), /Replace back|Retake back|Choose photo/);
