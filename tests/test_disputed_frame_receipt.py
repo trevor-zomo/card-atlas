@@ -123,3 +123,41 @@ def test_only_bound_measurements_on_the_other_face_can_reach_catalogue_and_expor
         assert (view.get("back_corners_seen") or "") == ("4" if back else "")
     assert exported["centering_left_right"] == exported["centering_top_bottom"] == ("50/50" if front else "")
     assert not exported["scan_grade"] and not exported["judged_grade"] and not exported["est_net_gain"]
+
+
+@pytest.mark.parametrize("disputed", ["front", "back"])
+@pytest.mark.parametrize("conflict", ["corner_count", "centering", "damage", "intact"])
+def test_joint_legacy_receipts_require_one_consistent_reading(tmp_path, disputed, conflict):
+    owner = _capture(tmp_path, disputed)
+    other = "back" if disputed == "front" else "front"
+    if conflict == "corner_count":
+        Image.new("RGB", (750, 1050), (30, 30, 30)).save(tmp_path / owner[other + "_file"], dpi=(300, 300))
+    peer = dict(owner, card_id=PEER, position="2", same_as=OWNER, duplicate=duplicates.RESCAN,
+                scanned_at="2026-12-28T13:00:00")
+    for side in ("front_file", "back_file"):
+        peer[side] = owner[side].replace(OWNER, PEER)
+        with Image.open(tmp_path / owner[side]) as image:
+            repeat = image.convert("RGB").point(lambda x: min(255, x + 3))
+        repeat.save(tmp_path / peer[side], dpi=(300, 300), quality=95)
+    if conflict == "corner_count":
+        peer.update(corners_seen="2", back_corners_seen="2", condition_grade="7", scan_grade="7")
+    elif conflict == "centering":
+        peer.update(centering_left_right="45/55", centering_worst="55")
+    elif conflict == "damage":
+        peer.update(corner_wear="0.35", condition_note="front bottom-left corner worn back 0.35 mm")
+    media = scan_backing.MEASURE_MEDIA
+    seal = "|".join(sorted(prior_receipt(tmp_path, r, "stock-frame-v13:") for r in (owner, peer)))
+    owner[media] = peer[media] = seal
+    app.write_catalogue(tmp_path, [], [peer, owner])
+    rows = app.read_catalogue(tmp_path)[1]
+    for ordered in (rows, rows[::-1]):
+        assert all(grader.measurement_binding(tmp_path, r)[0] in seal.split("|") for r in ordered)
+        hold = evidence_checks.problem(tmp_path, ordered, OWNER, grading=True)
+        expected = scan_backing.OUTLINE_RECHECKS if conflict == "intact" else scan_backing.UNBOUND_FRAME_RECHECKS
+        assert expected.get(hold) == {disputed}, hold
+    with closing(_open_app(tmp_path)) as service:
+        state = next(card for card in service.state()["cards"] if card["card_id"] == OWNER)
+        assert not state.get("scan_grade") and not state.get("condition_grade")
+        count = "back_corners_seen" if disputed == "front" else "corners_seen"
+        assert (state.get(count) or "") == ("4" if conflict == "intact" else "")
+    assert app.read_catalogue(tmp_path)[1] == rows

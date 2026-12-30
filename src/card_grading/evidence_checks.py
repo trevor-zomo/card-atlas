@@ -131,6 +131,12 @@ def _geometry_issue(library: Path, row: dict, *, check_feed: bool, check_scale: 
     return ""
 
 
+def _one_reading(members: list[dict]) -> bool:
+    """Compare the readings on a common source, including any per-corner findings."""
+    first = members[0]
+    return len(members) == 1 or len({scan_backing.assessment_key(first, row) for row in members}) == 1
+
+
 def joint_measurement(library: Path, members: list[dict]) -> bool:
     """Linking two single-pass results does not approve a combined measurement."""
     from card_grading import grader
@@ -161,7 +167,7 @@ def joint_measurement(library: Path, members: list[dict]) -> bool:
             if not current[0] or parts != current:
                 return False
             covered = True
-    return covered and len({scan_backing.assessment_key(first, row) for row in members}) == 1
+    return covered and _one_reading(members)
 
 
 def historical_copies(library: Path, photos: tuple[tuple[str, str, str], ...], *,
@@ -434,7 +440,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                     if faces := findings & {"front", "back"}:
                         disputed.setdefault(root, set()).update(faces)
         for root, keys in measured.items():
-            if keys != actual[root]:
+            # Two older seals may each match their own image pair while
+            # contradicting one another about the readings they share.
+            if keys != actual[root] or not _one_reading(linked[root]):
                 unverified.add(root)
                 blocked.setdefault(root, scan_backing.RECHECK)
         # The receipt binds both faces. Narrow a hold to just the disputed
