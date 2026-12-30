@@ -61,7 +61,7 @@ ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss"
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
 REPAIR_LINK = ("Check both faces of every pass in Scan repair. Restore any missing originals or "
                "separate the incomplete pass before measuring again.")
-REMEASURE_CUT = ("The linked preview cannot verify that the scans used matching paper edges and printed borders. "
+REMEASURE_CUT = ("The preview cannot verify the paper edges and printed borders with the current checks. "
                  "Measure again using the saved scans before applying this change.")
 SITE = re.compile(r"((?:front|back) (?:top|bottom|left|right)(?:-left|-right)? (?:corner|border)) ")
 SCOPES = {"stale": "Older measurements", "waiting": "Waiting cards", "all": "All cards", "card": "One card"}
@@ -301,12 +301,14 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     previous = confidence.review(row | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
     linked_issue = next((issue for peer in scans[1:] if (issue := confidence.linked_capture_issue(peer))), None)
     review = confidence.review(new | {"ai_grade": ""}, dpi, {}, has_photo=has_photo, linked_issue=linked_issue)
-    # A pre-receipt archived pass may still need another scan after an exact
-    # replay. Recording that replay must leave every partial reading intact.
+    # Only an exact replay of a verified archived pass can update a
+    # retired receipt without changing a single measurement or rescan need.
     receipt_only = (
         len(scans) == 1 and not guided and not reconfirm and capture.intake_cut(row)
-        and grader.archived_pair(row) and row.get(scan_backing.ASSESSMENT)
-        and not row.get(scan_backing.MEASURE_MEDIA) and bool(after.get(scan_backing.MEASURE_MEDIA))
+        and grader.archived_pair(row) and bool(after.get(scan_backing.MEASURE_MEDIA))
+        and row.get(scan_backing.ASSESSMENT) == scan_backing.assessment_key(row, row)
+        and (not (token := row.get(scan_backing.MEASURE_MEDIA))
+             or grader.measurement_binding(library, row) == (token, True))
         and all((row.get(k) or "") == v for k, v in after.items()
                 if k not in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
     )
@@ -369,14 +371,40 @@ def _load(library: Path, run_id: str) -> dict:
 
 
 def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
-    """Old proposals could mix two border designs even when neither scan was clipped."""
-    if len(group) < 2 or _protected_hold(change):
+    """Reject stale perimeter measurements before projecting or applying a proposal."""
+    if not group or _protected_hold(change):
         return False
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
     if not isinstance(change.get("after"), dict):
         return True
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
+    if len(group) == 1:
+        # Only pending single-pass previews can introduce an obsolete
+        # estimate. A previous undo remains a decision on its own evidence.
+        row = group[0] | proposed
+        if change.get("state") != "pending" or not row.get("back_file"):
+            return False
+        if not proposed.get(scan_backing.MEASURE_MEDIA) and (
+            grader.archived_pair(row) and not capture.intake_cut(row)
+            and (row.get("front_backing") or row.get("back_backing"))
+        ):
+            from card_grading import edge_review
+            return bool(edge_review.legacy_findings(library, row))
+        token = proposed.get(scan_backing.MEASURE_MEDIA) or ""
+        if (not token and _OPTIONAL_DEFAULTS.keys().isdisjoint(change["after"])
+                and not capture.intake_cut(row)):
+            # Very old snapshots predate all optional fields. They can
+            # still be applied and undone when a full replay agrees with
+            # every reading and adds no warning. Never infer an absent
+            # field from the current catalogue or waive a lost modern seal.
+            current = group[0].copy()
+            measure_centering(library, [current], [current])
+            return (not current.get(scan_backing.MEASURE_MEDIA)
+                    or grader.measurement_binding(library, current)[1]
+                    or any((current.get(key) or "") != proposed[key] for key in MEASURE_COLUMNS
+                           if key != scan_backing.MEASURE_MEDIA))
+        return not token or "|" in token or grader.measurement_binding(library, row) != (token, False)
     return not evidence_checks.joint_measurement(library, [row | proposed for row in group])
 
 
@@ -387,7 +415,7 @@ def history(library: Path, run_id: str = "") -> dict:
     run = _load(library, run_id)
     groups = None
     for change in run["changes"]:
-        if change["state"] != "pending" or len(change.get("before") or {}) < 2:
+        if change["state"] != "pending":
             continue
         if groups is None:
             groups = _groups(read_catalogue(library)[1])

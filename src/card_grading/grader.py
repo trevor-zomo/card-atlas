@@ -176,15 +176,18 @@ def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool 
         key = "direct-perimeter-v2:" + key
     from card_grading import capture
 
-    versions = ("stock-frame-v9:", "stock-frame-v8:", "stock-frame-v7:", "stock-frame-v6:", "stock-frame-v5:", "")
+    # A v9 surround could have been scanner backing. A v2 clipped
+    # measurement could infer an edge despite an ambiguous feed direction.
+    old_stock = tuple(f"stock-frame-v{n}:" for n in range(9, 4, -1)) + ("",)
     if capture.intake_cut(row):
-        # A v1 linked result may have ignored a wider visible strip on a
-        # second clipped exposure. It can be reviewed, never auto-applied.
-        versions = ("cut-border-v2:", "cut-border-v1:", *versions)
+        versions = ("cut-border-v3:", "cut-border-v2:", "cut-border-v1:", *old_stock)
+    else:
+        versions = ("stock-frame-v10:", *old_stock)
     if linked or "|" in (readings.get(scan_backing.MEASURE_MEDIA) or ""):
-        # Previous linked readings could mix plain margins with an inferred
-        # printed header. A single scan never made that cross-pass comparison.
-        versions = ("linked-frame-v1:" + versions[0], *versions)
+        # A single scan has no proof of cross-pass agreement. Recognize
+        # the previous linked receipt for history, never as a fresh result.
+        versions = ("linked-frame-v2:" + versions[0], versions[0],
+                    "linked-frame-v1:" + versions[1], *versions[1:])
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
 
 

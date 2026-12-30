@@ -5,6 +5,7 @@ from contextlib import closing
 import pytest
 
 from card_grading import app, app_cards, capture, evidence_checks, grader, measurement_review, scan_backing
+from prior_seal import prior_seal
 from test_clipped_centering import _plain_passes
 
 
@@ -26,19 +27,20 @@ def test_fresh_clipped_intake_does_not_start_in_the_old_measurement_queue(tmp_pa
     assert not evidence_checks.holds(tmp_path, fresh, grading=True)
 
 
-@pytest.mark.parametrize("receipt", ["stock-frame-v9", "cut-border-v1", "stock-frame-v5", "unversioned"])
+@pytest.mark.parametrize("receipt", [
+    "stock-frame-v9", "cut-border-v1", "cut-border-v2", "stock-frame-v5", "unversioned",
+])
 def test_prior_single_feed_measurement_needs_review_even_without_a_second_scan(tmp_path, receipt):
     row = single(tmp_path)
     if receipt != "cut-border-v1":
         row["centering_cropped"] = ""
     source = grader.measurement_source(tmp_path, row)
-    tokens = grader._measurement_tokens(source, row, row)
-    prior = {"stock-frame-v9": 2, "cut-border-v1": 1, "stock-frame-v5": -2, "unversioned": -1}[receipt]
-    row[scan_backing.MEASURE_MEDIA] = tokens[prior]
+    old = prior_seal(source, row, row, receipt)
+    row[scan_backing.MEASURE_MEDIA] = old
     app.write_catalogue(tmp_path, [], [row])
     cid = row["card_id"]
     _, original = app.read_catalogue(tmp_path)
-    assert grader.measurement_binding(tmp_path, original[0]) == (tokens[prior], True)
+    assert grader.measurement_binding(tmp_path, original[0]) == (old, True)
     assert not evidence_checks.holds(tmp_path, original)
     with closing(app.CardApp(tmp_path, "", "")) as api:
         held = evidence_checks.holds(tmp_path, original, grading=True)

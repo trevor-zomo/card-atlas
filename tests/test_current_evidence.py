@@ -278,8 +278,15 @@ def test_changed_archived_measurement_cannot_adopt_a_legacy_grade(saved, monkeyp
     row, = app.read_catalogue(api.library)[1]
     cid = row["card_id"]
     assert not row.get(grader.AI_EVIDENCE) and grader.current_estimate(row)
-    monkeypatch.setattr(measurement_review, "measure_centering", lambda root, rows, whole:
-                        rows[0].update(centering_worst="59"))
+    def change_reading(root, rows, whole):
+        changed = rows[0]
+        changed["centering_worst"] = "59"
+        source = grader.measurement_source(root, changed)
+        assert source
+        changed[scan_backing.MEASURE_MEDIA] = grader.measurement_seal(source, changed, changed)
+        scan_backing.bind_assessment(whole, changed)
+
+    monkeypatch.setattr(measurement_review, "measure_centering", change_reading)
     view = api.measure_card(cid)
     assert view["measurement_run"]["saved"] == 1
     current, = app.read_catalogue(api.library)[1]

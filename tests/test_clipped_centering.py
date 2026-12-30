@@ -21,6 +21,7 @@ from card_grading import (
     scan_backing,
     scans,
 )
+from prior_seal import prior_seal
 
 
 def paper(top=100, bottom=100, *, clip="", amount=0, reverse=False):
@@ -193,7 +194,9 @@ def test_the_linked_measurement_receipt_follows_intake_through_note_edits():
     assert grader.measurement_seal("image", clear, {}) != grader.measurement_seal("image", clipped, {})
 
 
-@pytest.mark.parametrize("prior", [1, 2, 3], ids=["cut-border-v2", "cut-border-v1", "stock-frame-v9"])
+@pytest.mark.parametrize("prior", [
+    "linked-frame-v1:cut-border-v2", "cut-border-v2", "cut-border-v1", "stock-frame-v9",
+])
 def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior):
     lib = linked(tmp_path, True)
     columns, rows = app.read_catalogue(lib)
@@ -204,7 +207,7 @@ def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior)
     assert grader.measurement_seal(source, second, second) in second[scan_backing.MEASURE_MEDIA]
     for row in rows:
         row.update(centering_top_bottom="59/41", centering_worst="59", scan_grade="10")
-    old = grader._measurement_tokens(source, second, second)[prior]
+    old = prior_seal(source, second, second, prior)
     replacement = "|".join(sorted([grader.measurement_key(lib, first), old]))
     for row in rows:
         row[scan_backing.MEASURE_MEDIA] = replacement
@@ -249,10 +252,10 @@ def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt)
         assert after["centering_top_bottom"] == "68/32"
         after.update(centering_top_bottom="59/41", centering_worst="59", scan_grade="10")
         change["new"] = 10
-        tokens = grader._measurement_tokens(grader.measurement_source(lib, second), second, after)
         full = grader.measurement_seal(grader.measurement_source(lib, first), first, after)
         if receipt in ("v2", "old", "v9"):
-            old = tokens[{"v2": 1, "old": 2, "v9": 3}[receipt]]
+            version = {"v2": "cut-border-v2", "old": "cut-border-v1", "v9": "stock-frame-v9"}[receipt]
+            old = prior_seal(grader.measurement_source(lib, second), second, after, version)
             after[scan_backing.MEASURE_MEDIA] = "|".join(sorted([old, full]))
         elif receipt == "absent":
             after.pop(scan_backing.MEASURE_MEDIA)

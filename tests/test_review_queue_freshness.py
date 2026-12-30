@@ -26,6 +26,7 @@ from card_grading import (
     scans,
     storage,
 )
+from independent_faces import linked_reading
 
 PAPER = (245, 245, 238)
 BACKING = (198, 207, 215)
@@ -1193,7 +1194,7 @@ def test_stale_rotation_request_does_not_break_activity_undo(tmp_path, monkeypat
         stale = catalogue.review_data(tmp_path, query)
         with monkeypatch.context() as patch:
             read = app.measured_row
-            patch.setattr(app, "measured_row", lambda *a: read(*a) | {"centering_worst": "55"})
+            patch.setattr(app, "measured_row", lambda *a: linked_reading(read(*a) | {"centering_worst": "55"}, *a))
             r2 = _preview(api, scope="card", card_id="rt1")
         assert r2["pending"] == 1
         for action in ("apply", "undo"):
@@ -1223,7 +1224,7 @@ def test_new_unrated_warning_blocks_undo_without_losing_either_request(tmp_path,
         with monkeypatch.context() as patch:
             plain = dict(corners_seen="4", back_corners_seen="4", centering_worst="53",
                          feed_edge_ceilings="[]", measured_sites=ALL_SITES)
-            patch.setattr(app, "measured_row", lambda *a: plain)
+            patch.setattr(app, "measured_row", lambda *a: linked_reading(plain, *a))
             r2 = _preview(api, scope="card", card_id="rh1")
         assert r2["pending"] == 1
         measurement_review.decide(api, dict(run_id=r2["id"], action="apply", card_ids=["rh1"]))

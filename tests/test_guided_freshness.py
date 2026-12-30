@@ -23,6 +23,7 @@ from card_grading import (
     scan_backing,
     storage,
 )
+from prior_seal import prior_seal
 from test_review_queue_freshness import (
     _add_guided_rescan,
     _card_image,
@@ -366,8 +367,10 @@ def test_obsolete_cut_border_v1_blocked_and_hidden_in_pending_and_saved(
             seals = []
             for member in group:
                 src = grader.measurement_source(tmp_path, member)
-                tokens = grader._measurement_tokens(src, member, after)
-                seals.append(tokens[1] if capture.intake_cut(member) else tokens[0])
+                if capture.intake_cut(member):
+                    seals.append(prior_seal(src, member, after, "cut-border-v1"))
+                else:
+                    seals.append(grader.measurement_seal(src, member, after))
             after[scan_backing.MEASURE_MEDIA] = "|".join(sorted(seals))
         else:
             after[scan_backing.MEASURE_MEDIA] = ""

@@ -22,6 +22,7 @@ from card_grading import (
     rescan_center,
     scan_backing,
 )
+from prior_seal import prior_seal
 from test_clipped_centering import _plain_passes
 from test_guided_freshness import _tamper_jpeg_pixels
 from test_review_queue_freshness import _add_guided_rescan, _make_card_row, _open_app
@@ -454,8 +455,10 @@ def test_obsolete_measured_protected_tampered_and_unsealed_backing_stay_blocked(
             seals = []
             for member in group:
                 src = grader.measurement_source(tmp_path, member)
-                tokens = grader._measurement_tokens(src, member, after)
-                seals.append(tokens[1] if capture.intake_cut(member) else tokens[0])
+                if capture.intake_cut(member):
+                    seals.append(prior_seal(src, member, after, "cut-border-v1"))
+                else:
+                    seals.append(grader.measurement_seal(src, member, after))
             after[scan_backing.MEASURE_MEDIA] = "|".join(sorted(seals))
         elif tamper == "missing_seal_measured_protected":
             after[scan_backing.MEASURE_MEDIA] = ""

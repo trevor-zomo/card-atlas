@@ -24,10 +24,14 @@ def linked_key(library, row, readings=None):
 
 
 def linked_reading(readings, library=None, row=None, rescans=()):
-    """Make a mock of measured_row issue real file receipts for a linked result."""
-    from card_grading import scan_backing
+    """Bind mock measurements to the actual files, including single duplex passes."""
+    from card_grading import grader, scan_backing
 
     if not rescans:
+        if library and row and row.get("back_file"):
+            source = grader.measurement_source(library, row)
+            assert source
+            return readings | {scan_backing.MEASURE_MEDIA: grader.measurement_seal(source, row, readings)}
         return readings
     keys = [linked_key(library, scan, readings) for scan in (row, *rescans)]
     assert all(keys)

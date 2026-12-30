@@ -19,6 +19,7 @@ from card_grading import (
     scanner_evidence,
     scans,
 )
+from prior_seal import prior_seal
 from test_clipped_centering import paper
 from test_legacy_cut_receipt import single
 from test_scan_backing import measured as backing_measured
@@ -60,8 +61,9 @@ def clipped_archive(lib):
     return row
 
 
+@pytest.mark.parametrize("receipt", ["", "cut-border-v1", "cut-border-v2", "stock-frame-v9", "corrupt"])
 @pytest.mark.parametrize("changed", [False, True])
-def test_archived_clipped_measurement_clears_stale_review_on_reopen(tmp_path, changed):
+def test_archived_clipped_measurement_clears_stale_review_on_reopen(tmp_path, changed, receipt):
     app.save_settings(tmp_path, {"auto": False, "notify": False})
     row = clipped_archive(tmp_path)
     cid = row["card_id"]
@@ -80,16 +82,18 @@ def test_archived_clipped_measurement_clears_stale_review_on_reopen(tmp_path, ch
         for face in ("front", "back"):
             assert all(fresh[face + field] == row[face + field] for field in (
                 "_input_sha256", "_crop_sha256", "_backing_sha256", "_backing"))
-        # A legacy archived single pass may differ only by the missing geometry receipt.
-        fresh[scan_backing.MEASURE_MEDIA] = ""
         if changed:
             fresh["centering_top_bottom"] = "50/50"
+        old = receipt
+        if receipt and receipt != "corrupt":
+            old = prior_seal(grader.measurement_source(tmp_path, fresh), fresh, fresh, receipt)
+        fresh[scan_backing.MEASURE_MEDIA] = old
         scan_backing.bind_assessment(rows, fresh)
         app.write_catalogue(tmp_path, columns, rows)
         prior = app.read_catalogue(tmp_path)[1]
         assert evidence_checks.holds(tmp_path, prior, grading=True) == {cid: scan_backing.RECHECK}
         _, run = measurement_review.measure(api, prior, {cid}, "Refresh clipped receipt", preview=True)
-        if changed:
+        if changed or receipt == "corrupt":
             assert run["protected"] == 1 and not run["pending"] and not run["saved"]
             assert app.read_catalogue(tmp_path)[1] == prior
             assert api.state()["cards"][0][scan_backing.RECHECK] == "yes"
@@ -104,7 +108,7 @@ def test_archived_clipped_measurement_clears_stale_review_on_reopen(tmp_path, ch
         assert api.state()["cards"][0]["grade_review"]["action"] == "rescan"
         measurement_review.decide(api, decision | {"action": "undo"})
         undone = app.read_catalogue(tmp_path)[1]
-        assert not undone[0].get(scan_backing.MEASURE_MEDIA)
+        assert (undone[0].get(scan_backing.MEASURE_MEDIA) or "") == old
         assert evidence_checks.holds(tmp_path, undone, grading=True) == {cid: scan_backing.RECHECK}
 
 
@@ -116,7 +120,7 @@ def test_photos_cannot_exempt_the_only_loose_pass_from_a_clipped_receipt(tmp_pat
     if old:
         row["centering_cropped"] = ""
         source = grader.measurement_source(tmp_path, row)
-        row[scan_backing.MEASURE_MEDIA] = grader._measurement_tokens(source, row, row)[2]
+        row[scan_backing.MEASURE_MEDIA] = prior_seal(source, row, row, "stock-frame-v9")
     expected = {cid: scan_backing.RECHECK} if old else {}
     assert evidence_checks.holds(tmp_path, [row], grading=True) == expected
     for side, ink in (("front", "red"), ("back", "blue")):
