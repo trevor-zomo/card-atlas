@@ -498,19 +498,27 @@ class CardOpsMixin:
 
     def card_evidence(self, card_id: str, side: str) -> dict:
         """Only build the extended evidence when a collector asks to inspect a face."""
+        context = identity_review.comparison_version(self.library, read_catalogue(self.library)[1], card_id)
         view = self.inspect_boundary(card_id, side, with_defects=True)
         if warning := view.get("scale_warning"):
             raise ApiError(warning, HTTPStatus.CONFLICT)
         report = card_evidence.project(view)
-        return report | finding_reviews.load(self.library, card_id, side, report["image_sha256"])
+        saved = finding_reviews.load(self.library, card_id, side, report["image_sha256"])
+        _, current = read_catalogue(self.library)
+        if context != identity_review.comparison_version(self.library, current, card_id):
+            raise ApiError("The scans changed during inspection. Reload the findings.", HTTPStatus.CONFLICT)
+        return finding_reviews.present(report, saved, context)
 
     def review_finding(self, card_id: str, body: dict) -> dict:
         finding_reviews.validate(body)
         # Verify the location outside the lock. A subsequent rotate/swap must
         # invalidate the review before it can be written to the new image.
+        context = identity_review.comparison_version(self.library, read_catalogue(self.library)[1], card_id)
         report = self.card_evidence(card_id, body["side"])
         with self.lock:
             _, rows = read_catalogue(self.library)
+            if context != identity_review.comparison_version(self.library, rows, card_id):
+                raise ApiError("The scans changed. Reload the findings before reviewing.", HTTPStatus.CONFLICT)
             _, path = self._resolve_card_image(rows, card_id, body["side"])
             verify = _review_guard(self.library, rows, {card_id})
             digest = hashlib.sha256(path.read_bytes()).hexdigest()

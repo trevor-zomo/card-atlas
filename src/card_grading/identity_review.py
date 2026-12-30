@@ -83,6 +83,17 @@ def measured_targets(rows: list[dict], changed: set[str], shared_before: set[str
     return measured
 
 
+def comparison_version(library: Path, rows: list[dict], cid: str, *, records: dict | None = None) -> str:
+    """Bind a decision to both faces and the confirmed or suspended passes of this copy."""
+    owners = linked_owners(rows, {cid})
+    versions = []
+    for row in rows:
+        if row["card_id"] in owners:
+            draft = (records or {}).get(row["card_id"], {}).get("revision", "")
+            versions.append((activity.version(row), identity_drafts.signature(library, row), draft))
+    return hashlib.sha256(json.dumps(sorted(versions)).encode()).hexdigest()
+
+
 def reader_scope(rows: list[dict], row: dict) -> set[str]:
     """Return ``row`` and, for a pending directed rescan, its existing comparison target."""
     scope = {row["card_id"]}
