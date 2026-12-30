@@ -157,7 +157,8 @@ def _commit(app, session, options):
     activity.commit(app.library, f"Quick Review · {len(confirmed)} confirmed, {receipt['later']} later",
                     (columns, rows) if confirmed else None, kind="identity", subjects=list(choices),
                     focus=selected[0]["card_id"], review=save, after_record=finish,
-                    before_commit=identity_review.commit_guard(app.library, rows, guarded, reviewed=reviewed))
+                    before_commit=identity_review.commit_guard(app.library, rows, guarded, reviewed=reviewed,
+                                                             review_pages=True))
     return receipt
 
 

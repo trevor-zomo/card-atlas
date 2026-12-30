@@ -162,7 +162,8 @@ def update(app, options):
         focus = [r for r in rows if r["card_id"] == cid]
         shared_keys = activity.shared_issues(library, rows)
         shared = set(shared_keys)
-        identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide_at_hand, shared=shared)
+        identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide_at_hand, shared=shared,
+                                           catalogue_rows=rows)
         holds = evidence_checks.holds(library, rows, {cid}, shared_images=shared)
         checks = repairs.queue(focus, identities, holds=holds, shared=shared)
         current = next(_issues(library, focus, identities, checks, measurement_review.requests(library, rows),

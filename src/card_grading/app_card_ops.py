@@ -822,7 +822,9 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
             copy_positions.check_change(self.library, rows, {card_id})
-            activity.require_unshared(self.library, rows, identity_review.linked_owners(rows, {card_id}))
+            owners = identity_review.linked_owners(rows, {card_id})
+            activity.require_unshared(self.library, rows, owners)
+            identity_review.require_reader_pages(self.library, rows, owners)
             if observed:
                 observed.check()
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
@@ -845,7 +847,8 @@ class CardOpsMixin:
                         guarded = identity_review.linked_owners(rows, {card_id})
                         activity.commit(
                             self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id,
-                            before_commit=identity_review.commit_guard(self.library, rows, guarded, observed=observed),
+                            before_commit=identity_review.commit_guard(
+                                self.library, rows, guarded, review_pages=True, observed=observed),
                             after_record=observed.committed_images if observed else None)
 
             # Work on a copy until both faces and any local checklist agree with the proposed identity.
@@ -890,7 +893,8 @@ class CardOpsMixin:
                     guarded = identity_review.linked_owners(rows, {card_id})
                     change = activity.commit(
                         self.library, "Check the scan pair", (columns, rows), focus=card_id,
-                        before_commit=identity_review.commit_guard(self.library, rows, guarded, observed=observed),
+                        before_commit=identity_review.commit_guard(
+                            self.library, rows, guarded, review_pages=True, observed=observed),
                         after_record=observed.committed_images if observed else None)
                     return self._card_result(row, rows) | {"activity_id": change}
                 if row.get("card_code"):
@@ -981,7 +985,7 @@ class CardOpsMixin:
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
                                 subjects=[card_id], images=saved,
                                 before_commit=identity_review.commit_guard(
-                                    self.library, rows, guarded, observed=observed, edited=saved),
+                                    self.library, rows, guarded, review_pages=True, observed=observed, edited=saved),
                                 after_record=observed.committed_images if observed else None)
             if rotated:
                 with self._thumbnails_lock:

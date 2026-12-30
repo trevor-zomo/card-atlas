@@ -52,6 +52,8 @@ from card_grading.checklist_search import checklist_key, name_key
 from card_grading.duplicates import linked_owners
 
 CONFLICT = "This card changed. Refresh and check both sides before confirming."
+PAGE_DISPUTE = ("An original image may belong to more than one pair. "
+                "Compare both faces and restore the correct originals before identifying this card.")
 SIZE_WARNING = match_evidence.SIZE_WARNING
 READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_front", "read_back", "read_number",
                "read_warning")
@@ -77,12 +79,18 @@ def measured_targets(rows: list[dict], changed: set[str], shared_before: set[str
     return measured
 
 
+def require_reader_pages(library: Path, rows: list[dict], subjects: set[str]) -> None:
+    """Distinct working files can still carry the same page with conflicting partners."""
+    if subjects & identify_media.disputed_pages(library, rows):
+        raise ApiError(PAGE_DISPUTE, HTTPStatus.CONFLICT)
+
+
 def commit_guard(library: Path, rows: list[dict], subjects: set[str], *,
                  observed: reader_images.ReadPair | None = None, edited=None,
                  reviewed: tuple[tuple[dict, str], ...] = (),
                  files: dict[str, tuple[str, str]] | None = None,
                  intact: tuple[dict, ...] = (),
-                 extra=None):
+                 review_pages: bool = False, extra=None):
     """Recheck shared ownership, edited media, byte snapshots, and observed pair evidence right before SQLite commit."""
     guarded = set(subjects)
     paths = tuple(edited) if edited else ()
@@ -95,6 +103,8 @@ def commit_guard(library: Path, rows: list[dict], subjects: set[str], *,
     def verify() -> None:
         if guarded:
             activity.require_unshared(library, rows, guarded)
+            if review_pages:
+                require_reader_pages(library, rows, guarded)
         if paths:
             activity.require_editable(library, paths, rows, subjects=guarded or None)
         if observed is not None:
@@ -191,6 +201,13 @@ def _item(library, row: dict, record: dict, size: str | None = None, *, linked_k
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
+def _hold_pages(item: dict) -> None:
+    # Existing clients already disable adoption of a shared image. The page flag
+    # distinguishes conflicting originals from two references to one file.
+    item.update(status="review", check_pair=True, pair_hint=PAGE_DISPUTE, can_read=False,
+                shared_image=True, page_dispute=True)
+
+
 def _hold_shared(item: dict) -> None:
     item.update(status="review", check_pair=True, pair_hint=activity.SHARED_SCAN, can_read=False, shared_image=True)
 
@@ -282,10 +299,12 @@ def _linked_shared_detail(rows: list[dict], cid: str, conflicts: list[set[tuple[
     return result
 
 
-def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: set[str] | None = None) -> dict:
+def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: set[str] | None = None,
+          catalogue_rows: list[dict] | None = None) -> dict:
     saved = identity_drafts.records(library)
     shared_in = activity.shared_images(library, rows) if shared is None else set(shared)
-    graph_rows = _catalogue_for_links(library, rows, shared_in)
+    graph_rows = catalogue_rows if catalogue_rows is not None else _catalogue_for_links(library, rows, shared_in)
+    disputed = None
     groups = duplicates.copy_groups(graph_rows) if shared_in else {}
     linked_shared = linked_owners(graph_rows, shared_in) if shared_in else set()
     conflicts = None
@@ -306,6 +325,8 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
         cid = row["card_id"]
         record = identity_drafts.current(library, row, saved)
         item = _item(library, row, record)
+        if disputed is None:
+            disputed = identify_media.disputed_pages(library, graph_rows)
         if cid in linked_shared:
             if conflicts is None:
                 conflicts = activity.image_conflicts(library, graph_rows)
@@ -321,6 +342,8 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
                     _hold_linked_shared(item, linked_info, keep_later=_effective_later(record, linked_key))
                 else:
                     _hold_shared(item)
+        elif cid in disputed:
+            _hold_pages(item)
         else:
             if item["status"] == "suggested":
                 if checklist is None:
@@ -400,7 +423,8 @@ def cleanup_clue(app, rows: list[dict], row: dict, records: dict, *, shared: set
     """
     shared_in = activity.shared_images(app.library, rows) if shared is None else set(shared)
     graph_rows = _catalogue_for_links(app.library, rows, shared_in)
-    if row["card_id"] in linked_owners(graph_rows, shared_in):
+    if (row["card_id"] in linked_owners(graph_rows, shared_in)
+            or row["card_id"] in identify_media.disputed_pages(app.library, graph_rows)):
         return None
     draft = identity_drafts.current(app.library, row, records)
     if not draft.get("reading") or capture_quality.pair_flagged(row):
@@ -466,6 +490,7 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     groups = duplicates.copy_groups(graph_rows) if shared_in else {}
     linked_shared = linked_owners(graph_rows, shared_in) if shared_in else set()
     is_shared = cid in linked_shared
+    disputed = not is_shared and cid in identify_media.disputed_pages(app.library, graph_rows)
     direct_shared_flag = False
     linked_info = {}
     linked_key = ""
@@ -482,7 +507,7 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
             else:
                 direct_shared_flag = True
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
-    options = ([] if is_shared and not query else checklist_search.candidates(
+    options = ([] if disputed or (is_shared and not query) else checklist_search.candidates(
         checklist_search.index(app.guide()[0]), row, record, hint, size, query.strip()[:120]))
     warning = (activity.SHARED_SCAN if direct_shared_flag else
                linked_info["warning"] if linked_info else (
@@ -496,7 +521,10 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
     item = _item(app.library, row, record, size, linked_key=linked_key)
-    if direct_shared_flag:
+    if disputed:
+        _hold_pages(item)
+        warning = PAGE_DISPUTE
+    elif direct_shared_flag:
         _hold_shared(item)
         item.update(activity.shared_detail(conflicts, cid))
     elif linked_info:
@@ -530,7 +558,7 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
             for option in options:
                 option["ungraded"] = ""
     clue = None
-    if (not query and not is_shared and not warning.startswith(prices.NOTE_PRODUCT)
+    if (not query and not is_shared and not disputed and not warning.startswith(prices.NOTE_PRODUCT)
             and (item["check_pair"] or item["status"] == "review")):
         clue = cleanup_clue(app, rows, row, {cid: record}, shared=shared_in)
     return item | {"quick": quick, "clue": clue,
@@ -671,6 +699,7 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         activity.check_version(row, options.get("_version") or "")
         guarded = linked_owners(rows, {cid})
         activity.require_unshared(app.library, rows, guarded)
+        require_reader_pages(app.library, rows, guarded)
         if observed is not None:
             observed.check()
         pre_files = reader_images.snapshot_files(app.library, rows, guarded)
@@ -719,7 +748,7 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         change = activity.commit(app.library, "Check the scan pair", update, kind="identity", subjects=[cid],
                                  focus=cid, review=lambda db: identity_drafts.store(db, cid, record),
                                  before_commit=commit_guard(
-                                     app.library, rows, guarded, observed=observed,
+                                     app.library, rows, guarded, review_pages=True, observed=observed,
                                      reviewed=((pre_row, checked_sig),),
                                      files=pre_files, intact=intact_rows),
                                  after_record=observed.committed_images if observed else None)
@@ -755,7 +784,7 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
         activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                         review=lambda db: identity_drafts.store(db, cid, record),
                         before_commit=commit_guard(
-                            app.library, rows, guarded, observed=observed,
+                            app.library, rows, guarded, review_pages=True, observed=observed,
                             reviewed=((pre_row, checked_sig),),
                             files=pre_files, intact=intact_rows),
                         after_record=observed.committed_images if observed else None)
@@ -819,6 +848,7 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         if action in ("stage", "confirm"):
             guarded = pre_owners
             activity.require_unshared(app.library, rows, guarded)
+            require_reader_pages(app.library, rows, guarded)
             intact_rows = tuple(r.copy() for r in rows if r["card_id"] in guarded and intact_sources(app.library, r))
         elif action in ("later", "resume"):
             guarded = {cid}
@@ -870,8 +900,8 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                                  review=lambda db: identity_drafts.store(db, cid, record),
                                  before_commit=commit_guard(
-                                     app.library, rows, guarded, observed=observed, reviewed=reviewed,
-                                     files=pre_files, intact=intact_rows, extra=extra),
+                                     app.library, rows, guarded, review_pages=True, observed=observed,
+                                     reviewed=reviewed, files=pre_files, intact=intact_rows, extra=extra),
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "activity_id": change, "confirmed": action == "confirm",
                 "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}
@@ -887,6 +917,7 @@ def read_missing(app, options: dict) -> dict:
             _, current_rows = read_catalogue(app.library)
             if cid in linked_owners(current_rows, activity.shared_images(app.library, current_rows)):
                 raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+            require_reader_pages(app.library, current_rows, {cid})
 
     def work(job: Job) -> str:
         with app.lock:
@@ -896,8 +927,12 @@ def read_missing(app, options: dict) -> dict:
             shared = linked_owners(rows, activity.shared_images(app.library, rows))
             if cid in shared:
                 raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+            disputed = identify_media.disputed_pages(app.library, rows)
+            if cid in disputed:
+                raise ApiError(PAGE_DISPUTE, HTTPStatus.CONFLICT)
+            blocked = shared | disputed
             for row in rows:
-                if (row["card_id"] in shared or (cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
+                if (row["card_id"] in blocked or (cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
                         or row.get("read_by") == identify.BY_HAND or row.get("card_code")):
                     continue
                 if not _eligible(app.library, row) and not (
@@ -938,6 +973,7 @@ def read_missing(app, options: dict) -> dict:
                 cur_owners = linked_owners(cur_rows, {key}) if cur else set()
                 if (not cur or cur_owners != pre_owners
                         or bool(cur_owners & activity.shared_images(app.library, cur_rows))
+                        or bool(cur_owners & identify_media.disputed_pages(app.library, cur_rows))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, cur, cur_draft) != version
                         or cur.get("card_code") or cur.get("read_by") == identify.BY_HAND
@@ -971,6 +1007,7 @@ def read_missing(app, options: dict) -> dict:
                 guarded = linked_owners(latest, {key}) if now else set()
                 if (not now or guarded != pre_owners or not decoded.matches(row, pre_files)
                         or bool(guarded & activity.shared_images(app.library, latest))
+                        or bool(guarded & identify_media.disputed_pages(app.library, latest))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, now, current) != version
                         or now.get("card_code") or now.get("read_by") == identify.BY_HAND
@@ -1025,7 +1062,7 @@ def read_missing(app, options: dict) -> dict:
                         catalogue.commit_review(
                             app.library, lambda db: db.execute("DELETE FROM image_recovery"), (columns, latest),
                             before_commit=commit_guard(
-                                app.library, latest, guarded, edited=saved_media,
+                                app.library, latest, guarded, review_pages=True, edited=saved_media,
                                 reviewed=reviewed, files=expected_files, intact=intact_rows))
                     if angles:
                         with app._thumbnails_lock:
@@ -1044,7 +1081,7 @@ def read_missing(app, options: dict) -> dict:
                     activity.commit(app.library, "Read scans", update, kind="identity", subjects=[key],
                                     review=lambda db, k=key, d=draft: identity_drafts.store(db, k, d),
                                     before_commit=commit_guard(
-                                        app.library, latest, guarded,
+                                        app.library, latest, guarded, review_pages=True,
                                         reviewed=((pre_now, pre_sig),),
                                         files=pre_files, intact=intact_rows))
                     kept += 1
