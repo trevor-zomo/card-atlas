@@ -181,7 +181,7 @@ def test_direct_pairs_with_a_reused_page_need_an_independent_image(tmp_path, pag
     pairs = [old, other] if when == "same" else [other]
     capture.import_cards(pairs, library, "Box", preserve_sides=True, on_check=check)
     with closing(app.CardApp(library, "", "")) as api:
-        _, rows = app.read_catalogue(library)
+        columns, rows = app.read_catalogue(library)
         assert len(rows) == 2
         assert [capture.reused_source(r) for r in rows] == [when == "same", True]
         assert all(app_cards.intact_sources(library, r) and not r.get("duplicate") for r in rows)
@@ -192,7 +192,19 @@ def test_direct_pairs_with_a_reused_page_need_an_independent_image(tmp_path, pag
             with pytest.raises(app.ApiError) as blocked:
                 api.measure_card(cid)
             assert blocked.value.status == 409
-            api.update_card(cid, {"triage": "submit", "own_grade": "8", "price_psa8": "150"})
+            # A current dispute must reject a new decision atomically.
+            prior = app.read_catalogue(library)
+            with pytest.raises(app.ApiError) as edit:
+                api.update_card(cid, {"triage": "submit", "own_grade": "8", "price_psa8": "150"})
+            assert edit.value.status == 409
+            assert app.read_catalogue(library) == prior
+            row.update(triage="submit", own_grade="8", price_psa8="150")
+        # A library can already contain a decision from before the hold.
+        # Keep it in the export without allowing it to support a grade or a gain.
+        app.write_catalogue(library, columns, rows)
+        queued = [r for r in app.read_catalogue(library)[1] if r.get("triage") == "submit"]
+        assert len(queued) == len(pairs)
+        assert all(r["own_grade"] == "8" and r["price_psa8"] == "150" for r in queued)
         submitted = list(csv.DictReader(io.StringIO(api.submission_csv().decode())))
         assert len(submitted) == len(pairs)
         assert all(not r["scan_grade"] and not r["judged_grade"] and not r["est_net_gain"] for r in submitted)

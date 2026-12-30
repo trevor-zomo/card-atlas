@@ -349,8 +349,18 @@ def test_asymmetric_one_valid_edge_and_tied_framed_back_are_rotation_invariant()
         front = scans.rotated_card(front, turn)
         back = scans.rotated_card(back_clip, turn)
         res = app_cards.measure_images([(front, back, True, 300)], 300)
+        limits = set()
+        for edge in centering.scan_start_candidates(back):
+            known = back.copy()
+            scans.mark_edge(known, edge)
+            trial = app_cards.measure_images([(front, known, True, 300)], 300)
+            limits.add(prices.scan_grade(trial))
+        assert limits == {8, 9}
+        # The primary value comes first and must bound every plausible feed.
+        assert prices.scan_grade(res) == min(limits)
+        assert res["condition_grade"] == "8" and res["back_corners_seen"] == "1"
         back_results.add(res[confidence.EDGE_COLUMN])
-    assert back_results == {"[9,8]"}
+    assert back_results == {"[8,9]"}
 
     # Matched intact unclipped control still produces no feed-edge tie across all turns.
     intact = scan("colour", scale=1, margins=(30, 60, 165, 85), split=165 + 480)
