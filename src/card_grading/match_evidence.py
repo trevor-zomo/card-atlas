@@ -260,6 +260,15 @@ def device_conflict(row: dict, proof: dict, note: str = "") -> str:
     return ""
 
 
+def local_pair_warning(reading: dict) -> str:
+    """Retain explicit disputes from the local reader, including its separate number check."""
+    if reading["read_by"] == "Mac":
+        for note in (reading["evidence"]["warning"], reading["identify_note"]):
+            if note.strip() in PAIR_WARNINGS:
+                return note.strip()
+    return ""
+
+
 def review_conflict(reading: dict) -> str:
     """Validate a dispute independently of the client's warning or a deliberately withheld identity."""
     proof = reading["evidence"]

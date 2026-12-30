@@ -720,7 +720,10 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         reader_images.verify_files(app.library, pre_files)
         pre_row = row.copy()
         intact_rows = tuple(r.copy() for r in rows if r["card_id"] in guarded and intact_sources(app.library, r))
-        if not match_evidence.review_conflict(reading):
+        # Only the local reader supplies an observed pair bound to exact image
+        # bytes. A client that says "Mac" must still show independent evidence.
+        local_dispute = pending and observed is not None and match_evidence.local_pair_warning(reading)
+        if not local_dispute and not match_evidence.review_conflict(reading):
             raise ApiError("The reading does not show a scan pair disagreement.")
         record = _stage(app, options | {"reading": reading}, row)
         reader_images.verify_files(app.library, pre_files)

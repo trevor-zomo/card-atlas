@@ -263,14 +263,21 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         _, participants = read_catalogue(app.library)
         target = next((r for r in participants if r["card_id"] == row.get("rescan_target")), None)
         expected = version.split(".")[2:]
+        owners = duplicates.linked_owners(participants, {row["rescan_target"]})
+        files = reader_images.snapshot_files(app.library, participants, owners)
 
     def check_source():
         _check_library(app, key, revision)
         if pending:
-            if (not target or [activity.version(target), identity_drafts.signature(app.library, target)] != expected
+            if (not target or not _paths(app.library, target)
+                    or [activity.version(target), identity_drafts.signature(app.library, target)] != expected
                     or not intact_sources(app.library, target)):
                 raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
-            activity.require_unshared(app.library, participants, {target["card_id"]})
+            # The comparison can depend on a previous pass. Keep checking its
+            # owners even though this read only writes to the new pass.
+            activity.require_unshared(app.library, participants, owners)
+            identity_review.require_reader_pages(app.library, participants, owners)
+            reader_images.verify_files(app.library, files)
 
     def observed_pair():
         return reader_images.ReadPair(app.library, row, images, check_source)
@@ -308,7 +315,7 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
     if warning:
         reading = reading | {"evidence": reading["evidence"] | {"warning": warning, "sure": False}}
     payload = payload | {"reading": reading}
-    if conflict:
+    if conflict or (pending and match_evidence.local_pair_warning(reading)):
         token = {"device_review_version": version.split(".")[1]} if pending else {"version": version}
         app.device_read_card(cid, payload | {"review_only": True, "_version": stamp} | token,
                              library_key=key, observed=observed)
