@@ -292,6 +292,7 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     item = _item(app.library, row, record, size)
     if is_shared:
         _hold_shared(item)
+        item.update(activity.shared_detail(activity.image_conflicts(app.library, rows), cid))
     if warning.startswith(prices.NOTE_PRODUCT) and item["status"] == "suggested":
         item["status"] = "review"
     quick = None

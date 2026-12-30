@@ -180,6 +180,18 @@ def test_accepted_second_look_keeps_the_complete_border_on_reopen(tmp_path, meas
         assert str(row["scan_grade"]) == "8"
 
 
+def test_the_linked_measurement_receipt_follows_intake_through_note_edits():
+    clear = {"note": "undisturbed"}
+    edited = {"note": capture.NOTE_CUT_OFF, "feed_cut_before_edit": "clear"}
+    clipped = {"note": capture.NOTE_CUT_OFF}
+    restored = {"note": "replaced", "feed_cut_before_edit": "cut"}
+    assert capture.is_cut_off(edited) and not capture.intake_cut(edited)
+    assert grader.measurement_seal("image", clear, {}) == grader.measurement_seal("image", edited, {})
+    assert capture.intake_cut(restored) and capture.intake_cut(clipped)
+    assert grader.measurement_seal("image", clipped, {}) == grader.measurement_seal("image", restored, {})
+    assert grader.measurement_seal("image", clear, {}) != grader.measurement_seal("image", clipped, {})
+
+
 def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path):
     lib = linked(tmp_path, True)
     columns, rows = app.read_catalogue(lib)

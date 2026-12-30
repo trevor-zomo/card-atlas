@@ -499,6 +499,17 @@ def is_cut_off(row: dict) -> bool:
     return row.get("feed_cut_before_edit") == "cut" or reported_cut(row)
 
 
+def intake_cut(row: dict) -> bool:
+    """The feed condition observed at intake, used for linked geometry and its receipt.
+
+    A later note can pause grading. It cannot hide visible wear or change which
+    measurement method was used when the operator approved a combined result.
+    """
+    if row.get("feed_cut_before_edit") == "clear":
+        return is_cut_off(row | {"note": ""})
+    return is_cut_off(row)
+
+
 def reported_cut(row: dict) -> bool:
     """Current note and receipts, without discarding an earlier cut when the note is edited."""
     return NOTE_CUT_OFF in (row.get("note") or "") or any(

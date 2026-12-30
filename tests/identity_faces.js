@@ -141,6 +141,35 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
   assert.equal(posts.length, 0);
 
   wrong = {};
+  first.shared_image = true;
+  wrong = {warning:"These scans share a file.", shared_faces:"A front · B back", facts:["Unconfirmed reading"], can_read:true};
+  await open();
+  assert.equal(images().length, 2);
+  assert.ok(button("Compare scans"));
+  assert.match(words(body), /These scans share a file/);
+  assert.match(words(body), /A front · B back/);
+  const face = side => run('repairFace({...idReview.data,shared_retake:"back",front_file:"front.jpg",back_file:"back.jpg"},"' + side + '")');
+  assert.doesNotMatch(words(face("front")), /Replace|Retake|Choose photo/);
+  assert.match(words(face("back")), /Replace back|Retake back|Choose photo/);
+  assert.doesNotMatch(words(body), /Unconfirmed reading|Edit details|Read this card|Checklist matches/);
+  assert.doesNotMatch(words($("identity-nav")), /Review later/);
+  assert.ok(!box() && !pick() && !find(n => n.id === "id-search"));
+  for (const key of ["l", "e", "/", "1"]) press(key);
+  await run('editIdentity(idReview.data.fields); identityDecision("confirm", idReview.data.fields)');
+  await run('identityDecision("later")');
+  assert.ok(!find(n => n.tagName === "FORM"));
+  assert.equal(posts.length, 0);
+  press("ArrowRight");
+  await flush();
+  assert.equal(run("idReview.data.card_id"), other.card_id);
+  assert.ok(button("Edit details") && box());
+  for (const shared_image of [false, undefined, "true", null]) {
+    wrong = {shared_image};
+    await open();
+    assert.ok(button("Reload") && !box() && !pick());
+  }
+  delete first.shared_image;
+  wrong = {};
   card.protection = "sleeve";
   card.back_file = card.front_file;
   await open();

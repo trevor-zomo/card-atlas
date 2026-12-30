@@ -45,6 +45,7 @@ private enum ReviewList: String, CaseIterable {
 
 private struct IdentityLookup: Equatable {
     let library, cardID, version, query: String
+    let sharedImage: Bool
     let attempt: Int
 }
 
@@ -113,10 +114,12 @@ struct IdentityReviewView: View {
     private var lookup: IdentityLookup {
         let row = current
         return IdentityLookup(library: store.collectionSource, cardID: row?.cardID ?? "", version: row?.version ?? "",
-                              query: search.trimmingCharacters(in: .whitespacesAndNewlines), attempt: attempt)
+                              query: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                              sharedImage: row?.sharedImage == true, attempt: attempt)
     }
     private var canSave: Bool {
         store.connectionStatus.isOnline && !busy && !loading && current?.matchesDetail(detail?.item) == true && problem.isEmpty
+            && current?.sharedImage != true
             && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict != true
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
@@ -312,7 +315,29 @@ struct IdentityReviewView: View {
         }
     }
 
-    private func controls(_ info: IdentityDetail) -> some View {
+    @ViewBuilder private func controls(_ info: IdentityDetail) -> some View {
+        if info.item.sharedImage == true || current?.sharedImage == true {
+            SectionCard(padding: 14) {
+                Text("Shared scan").font(.heading)
+                if let faces = info.sharedFaces {
+                    Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
+                }
+                NoticeBanner(text: "These scans share a file. Check both cards and restore separate images before editing.",
+                             tone: .warn)
+                if store.state.scanRepairs != nil {
+                    Button("Compare scans", systemImage: "viewfinder") {
+                        page = .repairs(cardID: info.item.cardID)
+                    }.buttonStyle(.tonal).disabled(busy || !store.connectionStatus.isOnline)
+                }
+                Text("Identity and grade are on hold. You can set this check aside in Inbox.")
+                    .font(.note).foregroundStyle(AppColors.muted)
+            }
+        } else {
+            reviewControls(info)
+        }
+    }
+
+    private func reviewControls(_ info: IdentityDetail) -> some View {
         SectionCard(padding: 14) {
             HStack {
                 Text(correction == nil ? "Checklist matches" : "Card details").font(.heading)
@@ -456,16 +481,19 @@ struct IdentityReviewView: View {
         let list = items
         let index = list.firstIndex(of: item) ?? 0
         let later = item.status == .later
+        let moveKey = shortcut || (item.sharedImage == true && !busy && correction == nil && !searching)
         return HStack(spacing: 8) {
             Button { move(to: list[index - 1]) } label: { Image(systemName: "chevron.left") }
-                .accessibilityLabel("Previous card").reviewKey(.leftArrow, when: shortcut).disabled(index == 0)
+                .accessibilityLabel("Previous card").reviewKey(.leftArrow, when: moveKey).disabled(index == 0)
             Text("\(index + 1) of \(list.count)").font(.note).monospacedDigit()
             Button { move(to: list[index + 1]) } label: { Image(systemName: "chevron.right") }
-                .accessibilityLabel("Next card").reviewKey(.rightArrow, when: shortcut).disabled(index + 1 >= list.count)
+                .accessibilityLabel("Next card").reviewKey(.rightArrow, when: moveKey).disabled(index + 1 >= list.count)
             Spacer(minLength: 0)
             if busy { ProgressView().controlSize(.small) }
-            Button(later ? "Return to list" : "Review later") { decide(later ? .resume : .later) }
-                .reviewKey("l", when: shortcut).disabled(!canSave)
+            if item.sharedImage != true {
+                Button(later ? "Return to list" : "Review later") { decide(later ? .resume : .later) }
+                    .reviewKey("l", when: shortcut).disabled(!canSave)
+            }
         }.buttonStyle(.tonal).disabled(busy || correction != nil)
             .padding(.horizontal, 14).padding(.vertical, 11).background(AppColors.panelBackground)
     }
@@ -500,15 +528,19 @@ struct IdentityReviewView: View {
             try Task.checkCancellation()
             let result = try await client.identityDetail(requested.cardID, query: requested.query)
             guard !Task.isCancelled && lookup == requested else { return }
-            guard requested.cardID == result.item.cardID, requested.version == result.item.version else {
+            guard requested.cardID == result.item.cardID, requested.version == result.item.version,
+                  requested.sharedImage == (result.item.sharedImage == true) else {
                 problem = "The card changed. Reload it before confirming."
                 return
             }
             if cleanup == nil { store.rememberIdentity(requested.cardID) }
-            if detail == nil, let draft, draft.card.id == result.item.cardID {
+            if !requested.sharedImage, detail == nil, let draft, draft.card.id == result.item.cardID {
                 correction = draft.identity(over: result.fields)
             }
-            if requested.query.isEmpty || detail == nil { detail = result }
+            if requested.query.isEmpty || detail == nil || requested.sharedImage != (detail?.item.sharedImage == true) {
+                checkedVersion = nil
+                detail = result
+            }
             choices = result.candidates
             problem = ""
         } catch {
@@ -607,7 +639,7 @@ private struct IdentityScans: View {
                     .multilineTextAlignment(.trailing)
             }
             HStack(spacing: 10) { photo(.front); photo(.back) }
-            if detail.boxHint != nil || !detail.facts.isEmpty {
+            if detail.item.sharedImage != true && (detail.boxHint != nil || !detail.facts.isEmpty) {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(detail.facts, id: \.self) { Text($0).font(.note.weight(.medium)) }

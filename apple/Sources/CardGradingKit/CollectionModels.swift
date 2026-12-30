@@ -175,6 +175,14 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     /// Older servers omit this field. A library display warning is insufficient.
     public var protectedCards: Bool?
 
+    public var sharedImage: Bool?
+    public var sharedFaces: String?
+    public var sharedRetake: String?
+
+    public func canReplace(_ side: RepairSide) -> Bool {
+        sharedImage != true || sharedRetake == side.rawValue
+    }
+
     /// An explicit empty path means this face is missing. Only earlier servers omit the paths.
     public func path(_ side: RepairSide, fallback: Card?) -> String {
         if side == .front { return frontFile ?? fallback?.frontFile ?? "" }
@@ -187,6 +195,7 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", version, number, manual, warning, place, total
         case protectedCards = "protected"
+        case sharedImage = "shared_image", sharedFaces = "shared_faces", sharedRetake = "shared_retake"
         case frontName = "front_name", backName = "back_name"
         case frontFile = "front_file", backFile = "back_file", imageRevision = "image_revision"
         case frontRotation = "front_rotation", backRotation = "back_rotation"

@@ -195,6 +195,14 @@ def test_shared_files_never_leak_cleanup_clue_or_stale_pair_warning(workspace, m
     assert detail["pair_hint"] == activity.SHARED_SCAN and detail["warning"] == activity.SHARED_SCAN
     assert detail["quick"] is None and detail["clue"] is None and detail["candidates"] == []
     assert detail["shared_image"] is True
+    peer = "A back" if mode == "self" else "B back"
+    assert detail["shared_faces"] == f"A front · {peer}"
+    shared_view = repairs.detail(api, "A")
+    assert shared_view["card"]["shared_faces"] == detail["shared_faces"]
+    assert not shared_view["card"].get("shared_retake")
+    if mode != "self":
+        other = next(n for n in shared_view["neighbors"] if n["card_id"] == "B")
+        assert other["shared_faces"] == "B back · A front"
     # Explicit read-only search remains available without unlocking confirmation.
     searched = identity_review.detail(api, "A", "#320")
     assert searched["warning"] == activity.SHARED_SCAN and searched["quick"] is None and searched["clue"] is None

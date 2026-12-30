@@ -773,11 +773,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                 continue
             if scan_backing.issue(scan) or not intact_sources(library, scan):
                 return {scan_backing.COLUMN: "missing"}
-            cut_off = capture.is_cut_off(scan)
-            # Keep a linked finding measured at intake. An edited note pauses the
-            # projection, but cannot hide wear by excluding a newly declared edge.
-            if scan.get("feed_cut_before_edit") == "clear" and (rescans or scan.get("duplicate") == duplicates.RESCAN):
-                cut_off = capture.is_cut_off(scan | {"note": ""})
+            linked = bool(rescans) or scan.get("duplicate") == duplicates.RESCAN
+            cut_off = capture.intake_cut(scan) if linked else capture.is_cut_off(scan)
             if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
                 if scan is row:
                     return {}

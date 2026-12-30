@@ -858,6 +858,30 @@ struct LanesTests {
         }
     }
 
+    @MainActor @Test("Shared scans cannot enter Mac reads or match an earlier editable view")
+    func macIdentitySharedScan() async throws {
+        try await withStore { store in
+            let original = macLibrary(["A"])
+            let decoder = JSONDecoder()
+            let state = try decoder.decode(AppState.self, from: Data(original.utf8))
+            let editable = try #require(state.identityQueue?.items.first)
+            store.connectionStatus = .online
+            store.state = state
+            #expect(store.macIdentityRead(item: editable) != nil)
+            for flag in ["true", "null", "0", #""false""#] {
+                let text = original.replacingOccurrences(of: #""can_read":true"#,
+                    with: #""can_read":true,"shared_image":\#(flag)"#)
+                store.state = try decoder.decode(AppState.self, from: Data(text.utf8))
+                let held = try #require(store.state.identityQueue?.items.first)
+                #expect(!held.matchesDetail(editable))
+                #expect(!editable.matchesDetail(held))
+                #expect(held.matchesDetail(held))
+                #expect(store.macIdentityRead(item: held) == nil)
+                #expect(store.macIdentityRead(batch: "box") == nil)
+            }
+        }
+    }
+
     @MainActor @Test("The Mac receives only the current exact box or single saved selection, once in queue order")
     func macIdentitySelection() async throws {
         for single in [true, false] {
@@ -3777,6 +3801,23 @@ struct LanesTests {
                 #expect(store.unsavedPairReviews["A1"] != nil)
             }
         }
+    }
+
+    @Test("A shared face only offers a new photo for a resolvable original reference")
+    func sharedRepairOwnership() throws {
+        let base = """
+        {"card_id":"A1","version":"v","front_name":"","back_name":"","number":"","warning":"",
+         "place":1,"total":1,"front_rotation":0,"back_rotation":0,"manual":false}
+        """
+        let decoder = JSONDecoder()
+        var scan = try decoder.decode(RepairScan.self, from: Data(base.utf8))
+        #expect(scan.canReplace(.front) && scan.canReplace(.back))
+        let json = base.dropLast() + #","shared_image":true,"shared_faces":"A1 back · B2 front","shared_retake":"back"}"#
+        scan = try decoder.decode(RepairScan.self, from: Data(json.utf8))
+        #expect(scan.sharedFaces == "A1 back · B2 front")
+        #expect(scan.canReplace(.back) && !scan.canReplace(.front))
+        scan.sharedRetake = nil
+        #expect(!scan.canReplace(.front) && !scan.canReplace(.back))
     }
 
     @Test("A replacement back is checked as a pair even when the original had no back")

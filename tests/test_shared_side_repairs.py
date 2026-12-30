@@ -314,6 +314,8 @@ def test_safe_retake_resolving_original_ownership_succeeds_and_preserves_other_o
 
     # Repairing the unrelated opposite side does not resolve back_original ownership.
     detail = repairs.detail(api, first["card_id"])
+    assert detail["card"]["shared_retake"] == "back"
+    assert f"{first['card_id']} back" in detail["card"]["shared_faces"]
     other_side_req = dict(card_id=first["card_id"], side="front", version=detail["card"]["version"],
                           photo=encoded(card(98)))
     with pytest.raises(app.ApiError, match="share a file") as front_err:

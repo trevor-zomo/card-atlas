@@ -168,7 +168,9 @@ def detail(app, card_id, around="") -> dict:
         records = identity_drafts.records(app.library)
         focus = describe(app, row, records, places)
         hold = evidence_checks.problem(app.library, rows, row["card_id"])
-        shared = hold == "pair" and row["card_id"] in activity.shared_images(app.library, rows)
+        conflicts = activity.image_conflicts(app.library, rows)
+        focus.update(activity.shared_detail(conflicts, row["card_id"]))
+        shared = focus.get("shared_image", False)
         reason = _hold_reason(row, hold)
         load = [r for r in rows if load_key(r) == load_key(row) and duplicates.original(r)]
         load.sort(key=lambda r: places[r["card_id"]][0])
@@ -177,8 +179,14 @@ def detail(app, card_id, around="") -> dict:
             raise ApiError("Choose a card in this feeder load.")
         start, end = max(0, center - 2), min(len(load), center + 3)
         neighbors = [describe(app, r, records, places) for r in load[start:end] if r is not row]
-        images = {side: _image(_bytes(app.library, row, side)) for side in SIDES}
-        issues = capture_quality.inspect_pair(app.library, images, {}, [], second=True)
+        for neighbor in neighbors:
+            neighbor.update(activity.shared_detail(conflicts, neighbor["card_id"]))
+        # File ownership must be restored before a new pair inspection. Some
+        # older albums can be compared but cannot safely be edited in place.
+        issues = []
+        if not shared:
+            images = {side: _image(_bytes(app.library, row, side)) for side in SIDES}
+            issues = capture_quality.inspect_pair(app.library, images, {}, [], second=True)
         # The original uncropped page can reveal problems lost when looking at the saved JPEG.
         saved = capture_quality.recorded(row)
         _merge_warnings(issues, saved)

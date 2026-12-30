@@ -218,7 +218,7 @@ function repairFace(entry, side, options = {}) {
   const figure = h("figure", {className:changed ? "changed-face" : ""}, face,
     h("figcaption", {}, h("b", {}, label), name && h("span", {}, !replacement && !compact ? "Read as " + name : name),
       proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
-  if (!compact && !proposed && !options.readOnly) {
+  if (!compact && !proposed && !options.readOnly && (!sharedScan(entry) || entry.shared_retake === side)) {
     const serial = repairState.version;
     const replace = camera => chooseRepairPhoto(file => {
       if (serial !== repairState.version || !repairDialog.open) return;
@@ -281,6 +281,7 @@ async function showRepair(cardId, around = "") {
         if (originals.length) repairBody.append(h("div", {className:"original-actions"}, originals));
       }
     }
+    if (entry.shared_faces) repairBody.append(h("strong", {}, entry.shared_faces));
     if (issues.length) repairBody.append(captureIssues(issues));
     if (data.suggestion) repairBody.append(repairSuggestion(entry,data.suggestion));
     if (data.can_dismiss) {
@@ -289,7 +290,7 @@ async function showRepair(cardId, around = "") {
           applyRepair({card_id:cardId, version:entry.version}, null, true)));
     }
     if (entry.manual) repairBody.append(centerText("Your manually saved identity will be kept."));
-    if (identity) repairBody.append(h("div", {className:"repair-controls"}, identity));
+    if (identity && !sharedScan(entry)) repairBody.append(h("div", {className:"repair-controls"}, identity));
     if (data.neighbors.length) {
       const header = h("div", {className:"repair-heading"}, h("h3", {}, "Nearby scans"),
         h("div", {className:"repair-controls"},
@@ -301,7 +302,8 @@ async function showRepair(cardId, around = "") {
         const actions = h("div", {className:"repair-controls"});
         for (const side of ["front","back"]) {
           const change = centerButton("Exchange " + side + "s", () => previewRepair(entry, side, other));
-          change.disabled = !repairImages(entry)?.[side + "_file"] || !repairImages(other)?.[side + "_file"];
+          change.disabled = sharedScan(entry) || sharedScan(other) ||
+            !repairImages(entry)?.[side + "_file"] || !repairImages(other)?.[side + "_file"];
           actions.append(change);
         }
         grid.append(h("section", {className:"neighbor"}, h("strong", {}, other.card_id + " · " + (other.total ? other.place : "?")),

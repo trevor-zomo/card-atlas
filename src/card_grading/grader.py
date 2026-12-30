@@ -177,7 +177,7 @@ def _measurement_tokens(source: str, row: dict, readings: dict) -> tuple[str, ..
     from card_grading import capture
 
     versions = ("stock-frame-v9:", "stock-frame-v8:", "stock-frame-v7:", "stock-frame-v6:", "stock-frame-v5:", "")
-    if capture.is_cut_off(row):
+    if capture.intake_cut(row):
         versions = ("cut-border-v1:", *versions)
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
 

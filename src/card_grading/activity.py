@@ -148,15 +148,47 @@ def _references(library: Path, rows: list[dict]):
                 yield identities[name], (row["card_id"], side, role)
 
 
-def shared_images(library: Path, rows: list[dict]) -> set[str]:
+def image_conflicts(library: Path, rows: list[dict]) -> list[set[tuple[str, str, str]]]:
     """A working image or its pre-edit copy cannot establish two independent faces."""
     seen, repeated = {}, {}
     for key, owner in _references(library.resolve(), rows):
         first = seen.setdefault(key, owner)
         if first != owner:
             repeated.setdefault(key, {first}).add(owner)
-    return {cid for group in repeated.values() if any(role != "original" for _, _, role in group)
-            for cid, _, _ in group}
+    return [group for group in repeated.values() if any(role != "original" for _, _, role in group)]
+
+
+def shared_images(library: Path, rows: list[dict]) -> set[str]:
+    return {cid for group in image_conflicts(library, rows) for cid, _, _ in group}
+
+
+def shared_detail(conflicts, card_id: str) -> dict:
+    """Describe the affected faces without exposing file paths or proposing an exchange."""
+    affected = [group for group in conflicts if any(cid == card_id for cid, _, _ in group)]
+    if not affected:
+        return {}
+    owners = set().union(*affected)
+    # An implicit pre-edit copy can repeat the same two working names.
+    labels = sorted({(cid, side) for cid, side, _ in owners},
+                    key=lambda p: (p[0] != card_id, p[0], p[1] != "front"))
+    faces = [f"{cid} {side}" for cid, side in labels[:6]]
+    if len(labels) > len(faces):
+        faces.append(f"{len(labels) - len(faces)} more")
+    detail = {"shared_image": True, "shared_faces": " · ".join(faces)}
+    # A new upload can sever a mistaken original reference. It cannot safely
+    # overwrite a shared working face or the file reserved for its backup.
+    if len(affected) == 1:
+        for side in ("front", "back"):
+            ref = (card_id, side, "original")
+            if ref not in owners:
+                continue
+            remaining = owners - {ref}
+            own = {face for cid, face, _ in remaining if cid == card_id}
+            if side in own or (own and len(remaining) > 1):
+                continue
+            detail["shared_retake"] = side
+            break
+    return detail
 
 
 def require_unshared(library: Path, rows: list[dict], subjects: set[str]) -> None:

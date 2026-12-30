@@ -724,6 +724,7 @@ extension AppStore {
             guard batch.isEmpty || card.batch == batch else { continue }
             guard seen.insert(row.id).inserted else { return nil }
             guard row.canReadLocal == true, row.status == .waiting, row.canRead, !row.read, row.checkPair != true,
+                  row.sharedImage != true,
                   !row.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !row.id.contains(".."), row.id.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil,
                   !card.hasPositionConflict, !CardLogic.isRescan(card), !card.isProtected,

@@ -175,12 +175,17 @@ struct ScanRepairView: View {
                 ForEach(RepairSide.allCases, id: \.self) { side in
                     VStack(spacing: 9) {
                         RepairFaceView(scan: current, side: side, height: 255, showReadAs: true)
-                        ReplaceOneFace(side: side, hasPhoto: hasPhoto(current, side)) { data in
-                            stage(RepairRequest(card: current, side: side, source: .replacement(data)),
-                                  source: source, ticket: ticket)
-                        } failed: { error = $0 }
+                        if current.canReplace(side) {
+                            ReplaceOneFace(side: side, hasPhoto: hasPhoto(current, side)) { data in
+                                stage(RepairRequest(card: current, side: side, source: .replacement(data)),
+                                      source: source, ticket: ticket)
+                            } failed: { error = $0 }
+                        }
                     }
                 }
+            }
+            if let faces = current.sharedFaces {
+                Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
             }
             CaptureIssuesView(issues: detail.issues)
             if detail.canDismiss == true {
@@ -192,7 +197,7 @@ struct ScanRepairView: View {
             if current.manual {
                 Text("Your manually saved identity will be kept.").font(.note).foregroundStyle(AppColors.muted)
             }
-            reviewIdentity(current.id)
+            if current.sharedImage != true { reviewIdentity(current.id) }
         }.disabled(loading)
         if let plan = detail.suggestion {
             SectionCard(tone: .accent, padding: 14) {
@@ -242,7 +247,8 @@ struct ScanRepairView: View {
                                 } label: {
                                     Text("Exchange \(side.rawValue)s").frame(maxWidth: .infinity)
                                 }
-                                .disabled(!hasPhoto(other, side) || !hasPhoto(current, side))
+                                .disabled(current.sharedImage == true || other.sharedImage == true ||
+                                          !hasPhoto(other, side) || !hasPhoto(current, side))
                             }
                         }.buttonStyle(.tonal).controlSize(.small)
                     }

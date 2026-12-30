@@ -38,9 +38,10 @@ public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
     public let read, canRead: Bool
     public let checkPair: Bool?
     public internal(set) var canReadLocal: Bool?
+    public internal(set) var sharedImage: Bool?
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", canRead = "can_read", checkPair = "check_pair", version, status, read
-        case canReadLocal = "can_read_local"
+        case canReadLocal = "can_read_local", sharedImage = "shared_image"
     }
 
     /// The queue can advertise a Mac read even when the detail view omits that flag.
@@ -60,6 +61,8 @@ extension IdentityItem {
         read = try c.decode(Bool.self, forKey: .read)
         canRead = try c.decode(Bool.self, forKey: .canRead)
         checkPair = try c.decodeIfPresent(Bool.self, forKey: .checkPair)
+        // Earlier servers omit this flag. A malformed ownership claim must stay on hold.
+        sharedImage = c.contains(.sharedImage) ? (try? c.decode(Bool.self, forKey: .sharedImage)) != false : nil
         canReadLocal = c.contains(.canReadLocal) ? (try? c.decode(Bool.self, forKey: .canReadLocal)) == true : nil
     }
 }
@@ -128,12 +131,14 @@ public struct IdentityDetail: Decodable, Sendable {
     public let candidates: [IdentityCandidate]
     public let boxHint: BoxHint?
     public let size, source, warning: String
+    public let sharedFaces: String?
     public let facts: [String]
     public let frontRotation, backRotation: Int
 
     enum CodingKeys: String, CodingKey {
         case fields, candidates, quick, clue, size, source, warning, facts
         case boxHint = "box_hint", frontRotation = "front_rotation", backRotation = "back_rotation"
+        case sharedFaces = "shared_faces"
     }
     public init(from decoder: Decoder) throws {
         item = try IdentityItem(from: decoder)
@@ -146,6 +151,7 @@ public struct IdentityDetail: Decodable, Sendable {
         size = c.decodeFlexibleString(.size)
         source = c.decodeFlexibleString(.source)
         warning = c.decodeFlexibleString(.warning)
+        sharedFaces = try c.decodeIfPresent(String.self, forKey: .sharedFaces)
         facts = try c.decode([String].self, forKey: .facts)
         frontRotation = c.decodeFlexibleInt(.frontRotation) ?? 0
         backRotation = c.decodeFlexibleInt(.backRotation) ?? 0

@@ -120,7 +120,7 @@ def joint_measurement(library: Path, members: list[dict]) -> bool:
     # Preserve those readings, but require a current measurement of every cut
     # pass before using the combined result in a grade.
     for row in members:
-        if capture.is_cut_off(row) and (not row.get(scan_backing.MEASURE_MEDIA)
+        if capture.intake_cut(row) and (not row.get(scan_backing.MEASURE_MEDIA)
                                         or grader.measurement_binding(library, row)[1]):
             return False
     # An edit can call this before the current-evidence checks. Equal numbers of
