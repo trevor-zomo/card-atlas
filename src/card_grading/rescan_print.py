@@ -2,9 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
+import math
+
 import cv2
 import numpy as np
 from PIL import Image
+
+from card_grading import crossed_sides as _cs
+from card_grading import partial_artwork as _pa
+
+_ISO_AREA = 620.0
+_ISO_MIN_ECC = 0.90
+_ISO_MIN_CORROB = 0.86
+_ISO_MIN_MARGIN = 0.08
+_ISO_MIN_INK_CONTRAST = 35.0
 
 
 def _print_grey(image: Image.Image) -> np.ndarray:
@@ -90,6 +102,458 @@ def _print_mismatch(a: np.ndarray, b: np.ndarray) -> bool | None:
     return False if usable >= 8 else None
 
 
+def _canonical_native_pair(first: Image.Image, aligned: Image.Image) -> tuple[np.ndarray, np.ndarray] | None:
+    """Native-aspect greyscale pair with order- and quarter-turn-invariant canonicalization."""
+    raw1, raw2 = np.asarray(first.convert("L")), np.asarray(aligned.convert("L"))
+    if raw1.shape == raw2.shape and np.array_equal(raw1, raw2):
+        return None
+    k1 = (sorted(raw1.shape), np.bincount(raw1.ravel(), minlength=256).tobytes())
+    k2 = (sorted(raw2.shape), np.bincount(raw2.ravel(), minlength=256).tobytes())
+    if k1 == k2:
+        swapped = (
+            min(hashlib.sha256(np.ascontiguousarray(np.rot90(raw1, k))).digest() for k in range(4))
+            < min(hashlib.sha256(np.ascontiguousarray(np.rot90(raw2, k))).digest() for k in range(4))
+        )
+    else:
+        swapped = k1 < k2
+    a, b = (raw2, raw1) if swapped else (raw1, raw2)
+    best_k = min(
+        range(4),
+        key=lambda k: (
+            a.shape if k % 2 == 0 else a.shape[::-1],
+            hashlib.sha256(np.ascontiguousarray(np.rot90(a, k))).digest(),
+            hashlib.sha256(np.ascontiguousarray(np.rot90(b, k))).digest(),
+        ),
+    )
+    if best_k:
+        a, b = np.ascontiguousarray(np.rot90(a, best_k)), np.ascontiguousarray(np.rot90(b, best_k))
+    # Fixed-area isotropic downscale capped at <= 1.0: never upsamples or fabricates pixels.
+    area1, area2 = math.sqrt(a.shape[0] * a.shape[1]), math.sqrt(b.shape[0] * b.shape[1])
+    target = min(area1, area2, _ISO_AREA)
+    out = []
+    for g, area in ((a, area1), (b, area2)):
+        scale = target / area
+        out.append(
+            g if scale >= 0.999 else cv2.resize(
+                g, (max(1, round(g.shape[1] * scale)), max(1, round(g.shape[0] * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+        )
+    return out[0], out[1]
+
+
+def _ecc_step(src: np.ndarray, dst: np.ndarray, init: np.ndarray, iters: int, eps: float, floor: float):
+    angle = _pa._plausible(init)
+    if angle is None:
+        return None
+    mask = cv2.bitwise_and(
+        cv2.warpAffine(_pa._unclipped_mask(*src.shape, angle), init, dst.shape[::-1], flags=cv2.INTER_NEAREST),
+        _pa._unclipped_mask(*dst.shape, angle),
+    )
+    if not np.any(mask):
+        return None
+    try:
+        corr, warp = cv2.findTransformECC(
+            src, dst, init.copy(), cv2.MOTION_AFFINE,
+            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, iters, eps), inputMask=mask,
+        )
+    except cv2.error:
+        return None
+    return warp if corr >= floor else None
+
+
+def _refine_native_ecc(src: np.ndarray, dst: np.ndarray, init_warp: np.ndarray) -> np.ndarray | None:
+    hs, ws, hd, wd = src.shape[0] // 2, src.shape[1] // 2, dst.shape[0] // 2, dst.shape[1] // 2
+    if min(hs, ws, hd, wd) < 32:
+        return None
+    wh = init_warp.copy()
+    wh[:, 2] *= 0.5
+    wh = _ecc_step(
+        cv2.resize(src, (ws, hs), interpolation=cv2.INTER_AREA),
+        cv2.resize(dst, (wd, hd), interpolation=cv2.INTER_AREA),
+        wh, 25, 1e-4, _ISO_MIN_ECC - 0.05,
+    )
+    if wh is None:
+        return None
+    wh[:, 2] *= 2.0
+    return _ecc_step(src, dst, wh, 20, 1e-5, _ISO_MIN_ECC)
+
+
+def _align_native_overlap(
+    ga: np.ndarray, gb: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Align native-aspect grey images within strict similarity and overlap bounds on the coarser grid."""
+    orb = cv2.ORB_create(nfeatures=1400, edgeThreshold=15)
+    ka, da = orb.detectAndCompute(ga, None)
+    kb, db = orb.detectAndCompute(gb, None)
+    if da is None or db is None or len(ka) < _pa._MIN_INLIERS or len(kb) < _pa._MIN_INLIERS:
+        return None
+    pa_pts = np.asarray([k.pt for k in ka], dtype=np.float32)
+    pb_pts = np.asarray([k.pt for k in kb], dtype=np.float32)
+    good = [
+        (m.queryIdx, m.trainIdx, m.distance)
+        for m in cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(da, db)
+        if m.distance < _pa._MAX_HAMMING_DIST
+    ]
+    if len(good) < _pa._MIN_INLIERS:
+        return None
+    init_warp = _pa._deterministic_similarity(
+        pa_pts[[g[0] for g in good]],
+        pb_pts[[g[1] for g in good]],
+        np.asarray([g[2] for g in good], dtype=np.float32),
+    )
+    if init_warp is None:
+        return None
+    warp = _refine_native_ecc(ga, gb, init_warp)
+    if warp is None:
+        rev = _refine_native_ecc(gb, ga, cv2.invertAffineTransform(init_warp))
+        if rev is None:
+            return None
+        warp = cv2.invertAffineTransform(rev)
+    angle = _pa._plausible(warp)
+    if angle is None:
+        return None
+    inv_warp = cv2.invertAffineTransform(warp)
+    if _pa._plausible(inv_warp) is None or not _cs._overlap_satisfies_bounds(*ga.shape, *gb.shape, warp):
+        return None
+    ma, mb = _pa._unclipped_mask(*ga.shape, angle), _pa._unclipped_mask(*gb.shape, angle)
+    comb_b = cv2.bitwise_and(cv2.warpAffine(ma, warp, gb.shape[::-1], flags=cv2.INTER_NEAREST), mb)
+    comb_a = cv2.bitwise_and(cv2.warpAffine(mb, inv_warp, ga.shape[::-1], flags=cv2.INTER_NEAREST), ma)
+    if (np.count_nonzero(comb_b) < _pa._MIN_UNCLIPPED_OVERLAP * gb.size
+            or np.count_nonzero(comb_a) < _pa._MIN_UNCLIPPED_OVERLAP * ga.size):
+        return None
+    erode_k = np.ones((19, 19), np.uint8)
+    valid_a = cv2.erode(comb_a, erode_k, borderType=cv2.BORDER_CONSTANT, borderValue=0) == 255
+    valid_b = cv2.erode(comb_b, erode_k, borderType=cv2.BORDER_CONSTANT, borderValue=0) == 255
+    if (not np.any(valid_a) or not np.any(valid_b)
+            or not _pa._corroborated_keypoints(pa_pts, da, pb_pts, db, warp, inv_warp, valid_a, valid_b)):
+        return None
+    # Warp the finer image down onto the coarser frame so neither side is ever upsampled.
+    if float(np.linalg.det(warp[:, :2])) >= 1.0:
+        return (
+            ga.astype(np.float32),
+            cv2.warpAffine(gb.astype(np.float32), inv_warp, ga.shape[::-1], flags=cv2.INTER_LINEAR),
+            comb_a > 0,
+            valid_a,
+        )
+    return (
+        cv2.warpAffine(ga.astype(np.float32), warp, gb.shape[::-1], flags=cv2.INTER_LINEAR),
+        gb.astype(np.float32),
+        comb_b > 0,
+        valid_b,
+    )
+
+
+def _shift_diff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    k = np.ones((3, 3), np.uint8)
+    da = np.maximum(0.0, np.maximum(a - cv2.dilate(b, k), cv2.erode(b, k) - a))
+    db = np.maximum(0.0, np.maximum(b - cv2.dilate(a, k), cv2.erode(a, k) - b))
+    return np.maximum(da, db)
+
+
+def _ncc(u: np.ndarray, v: np.ndarray) -> float:
+    u0 = u.astype(np.float64) - float(u.mean())
+    v0 = v.astype(np.float64) - float(v.mean())
+    den = math.sqrt(float(np.sum(u0 * u0) * np.sum(v0 * v0)))
+    val = float(np.sum(u0 * v0) / den) if den > 1e-9 else 0.0
+    return val if math.isfinite(val) else 0.0
+
+
+def _extract_single_glyph(ink: np.ndarray, c_loc: np.ndarray, wx0: int, wy0: int) -> tuple[int, int, int, int] | None:
+    """Return the single complete ink glyph touching or enclosing c_loc without merging neighbors."""
+    n_i, lbl_i, st_i, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    if n_i <= 1:
+        return None
+    direct = [i for i in range(1, n_i) if np.any((lbl_i == i) & c_loc)]
+    if not direct:
+        c_tight = cv2.dilate(c_loc.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        direct = [i for i in range(1, n_i) if np.any((lbl_i == i) & c_tight)]
+    if not direct:
+        ys, xs = np.where(c_loc)
+        cy0, cy1, cx0, cx1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+        direct = [
+            i for i in range(1, n_i)
+            if st_i[i, 0] <= cx0 and st_i[i, 1] <= cy0
+            and st_i[i, 0] + st_i[i, 2] >= cx1 and st_i[i, 1] + st_i[i, 3] >= cy1
+        ]
+    if len(direct) != 1:
+        return None
+    x0, y0, gw, gh, area = (int(v) for v in st_i[direct[0]])
+    if area < 12 or x0 <= 1 or y0 <= 1 or x0 + gw >= ink.shape[1] - 1 or y0 + gh >= ink.shape[0] - 1:
+        return None
+    return wx0 + x0, wy0 + y0, wx0 + x0 + gw, wy0 + y0 + gh
+
+
+def _corroborated_glyph(
+    tpl: np.ndarray, tpl_raw: np.ndarray, fa: np.ndarray, fb: np.ndarray,
+    na: np.ndarray, nb: np.ndarray, raw_u: np.ndarray, eligible: np.ndarray,
+    c_core_t: np.ndarray, sign: float, src_ink_amp: float, amp: float,
+    res_conflict: float, res_conflict_max: float, t_pad: int,
+) -> tuple[float, int, int] | None:
+    """Confirm a complete matching glyph of the same polarity and amplitude elsewhere on both cards."""
+    th, tw = tpl.shape
+    h, w = fa.shape
+    std_src = float(tpl.std())
+    tpl_c = tpl_raw - float(tpl_raw.mean())
+    score_map = np.minimum(
+        cv2.matchTemplate(fa, tpl, cv2.TM_CCOEFF_NORMED),
+        cv2.matchTemplate(fb, tpl, cv2.TM_CCOEFF_NORMED),
+    )
+    score_map[~eligible] = -1.0
+    g_inner = np.s_[t_pad:th - t_pad, t_pad:tw - t_pad]
+    for _ in range(5):
+        _, val, _, (lx, ly) = cv2.minMaxLoc(score_map)
+        if val < _ISO_MIN_CORROB:
+            return None
+        score_map[max(0, ly - th // 2):ly + th // 2 + 1, max(0, lx - tw // 2):lx + tw // 2 + 1] = -1.0
+        pa_l, pb_l = fa[ly:ly + th, lx:lx + tw], fb[ly:ly + th, lx:lx + tw]
+        if (_ncc(pa_l, pb_l) < 0.90
+                or not (0.65 * std_src <= float(pa_l.std()) <= 1.55 * std_src
+                        and 0.65 * std_src <= float(pb_l.std()) <= 1.55 * std_src)):
+            continue
+        na_l, nb_l = na[ly:ly + th, lx:lx + tw], nb[ly:ly + th, lx:lx + tw]
+        da_l = _shift_diff(tpl_c, na_l - float(na_l.mean()))
+        db_l = _shift_diff(tpl_c, nb_l - float(nb_l.mean()))
+        if max(float(np.mean(da_l[c_core_t])), float(np.mean(db_l[c_core_t]))) > 0.35 * res_conflict:
+            continue
+        if max(float(np.percentile(da_l[g_inner], 98)), float(np.percentile(db_l[g_inner], 98))) > min(
+            0.50 * amp, 0.60 * res_conflict_max
+        ):
+            continue
+        # Matched site must hold a standalone complete glyph of the same ink polarity and contrast.
+        lpad, bg_pad = max(12, max(tw, th)), max(6, round(0.35 * max(tw, th)))
+        lx0, ly0, lx1, ly1 = max(0, lx - lpad), max(0, ly - lpad), min(w, lx + tw + lpad), min(h, ly + th + lpad)
+        lbg = float(np.median(raw_u[max(0, ly - bg_pad):min(h, ly + th + bg_pad),
+                                    max(0, lx - bg_pad):min(w, lx + tw + bg_pad)]))
+        ldev = sign * (raw_u[ly0:ly1, lx0:lx1] - lbg)
+        lmax = float(ldev[ly - ly0:ly - ly0 + th, lx - lx0:lx - lx0 + tw].max())
+        if lmax < _ISO_MIN_INK_CONTRAST or not (0.65 * src_ink_amp <= lmax <= 1.55 * src_ink_amp):
+            continue
+        n_l, lbl_l, st_l, _ = cv2.connectedComponentsWithStats((ldev >= 0.40 * lmax).astype(np.uint8), connectivity=8)
+        inner = np.zeros_like(lbl_l, dtype=bool)
+        inner[ly - ly0 + t_pad:ly - ly0 + th - t_pad, lx - lx0 + t_pad:lx - lx0 + tw - t_pad] = True
+        lhits = [i for i in range(1, n_l) if np.any((lbl_l == i) & inner)]
+        if len(lhits) != 1:
+            continue
+        bx0, by0, bw, bh_l, _ = (int(v) for v in st_l[lhits[0]])
+        if (bx0 < lx - lx0 - 2 or by0 < ly - ly0 - 2
+                or bx0 + bw > lx - lx0 + tw + 2 or by0 + bh_l > ly - ly0 + th + 2):
+            continue
+        return float(val), lx, ly
+    return None
+
+
+def _flank_clean(
+    gx0: int, gy0: int, gx1: int, gy1: int, bg_a: float, bg_b: float, amp: float,
+    ua: np.ndarray, ub: np.ndarray, na: np.ndarray, nb: np.ndarray,
+    fa: np.ndarray, fb: np.ndarray, raw_res: np.ndarray,
+    valid: np.ndarray, strong: np.ndarray, active: np.ndarray,
+) -> bool:
+    """Confirm strict flanking isolation, background continuity (no paste seam), and agreeing context."""
+    h, w = valid.shape
+    gw, gh = gx1 - gx0, gy1 - gy0
+    e_pad, f_pad = 3, max(14, round(0.9 * max(gw, gh)))
+    fx0, fy0, fx1, fy1 = gx0 - f_pad, gy0 - f_pad, gx1 + f_pad, gy1 + f_pad
+    if fx0 < 0 or fy0 < 0 or fx1 > w or fy1 > h or not valid[fy0:fy1, fx0:fx1].all():
+        return False
+    ring = np.ones((fy1 - fy0, fx1 - fx0), dtype=bool)
+    ring[max(0, gy0 - e_pad - fy0):min(fy1 - fy0, gy1 + e_pad - fy0),
+         max(0, gx0 - e_pad - fx0):min(fx1 - fx0, gx1 + e_pad - fx0)] = False
+    if strong[fy0:fy1, fx0:fx1][ring].any() or int(active[fy0:fy1, fx0:fx1][ring].sum()) > 2:
+        return False
+    c_pad = max(26, round(2.0 * max(gw, gh)))
+    qx0, qy0, qx1, qy1 = max(0, gx0 - c_pad), max(0, gy0 - c_pad), min(w, gx1 + c_pad), min(h, gy1 + c_pad)
+    q_valid = valid[qy0:qy1, qx0:qx1]
+    same_tone = (np.abs(ua[qy0:qy1, qx0:qx1] - bg_a) <= 25.0) | (np.abs(ub[qy0:qy1, qx0:qx1] - bg_b) <= 25.0)
+    bg_pix = (
+        q_valid & same_tone
+        & (np.abs(na[qy0:qy1, qx0:qx1]) < 0.35 * amp)
+        & (np.abs(nb[qy0:qy1, qx0:qx1]) < 0.35 * amp)
+    )
+    n_pad = max(5, round(0.30 * max(gw, gh)))
+    near_m = np.zeros_like(q_valid)
+    near_m[max(0, gy0 - n_pad - qy0):min(qy1 - qy0, gy1 + n_pad - qy0),
+           max(0, gx0 - n_pad - qx0):min(qx1 - qx0, gx1 + n_pad - qx0)] = True
+    near_m[max(0, gy0 - 1 - qy0):min(qy1 - qy0, gy1 + 1 - qy0),
+           max(0, gx0 - 1 - qx0):min(qx1 - qx0, gx1 + 1 - qx0)] = False
+    outer_m = np.ones_like(q_valid)
+    outer_m[max(0, fy0 - qy0):min(qy1 - qy0, fy1 - qy0), max(0, fx0 - qx0):min(qx1 - qx0, fx1 - qx0)] = False
+    bg_near, bg_outer = bg_pix & near_m, bg_pix & outer_m
+    q_res = raw_res[qy0:qy1, qx0:qx1]
+    if int(bg_near.sum()) >= 16 and int(bg_outer.sum()) >= 40:
+        res_out = q_res[bg_outer]
+        med_out = float(np.median(res_out))
+        mad_out = float(np.median(np.abs(res_out - med_out)))
+        p95_out = float(np.percentile(np.abs(res_out - med_out), 95))
+        if abs(float(np.median(q_res[bg_near])) - med_out) > max(8.0, 2.5 * mad_out):
+            return False
+        ring_bg = bg_pix[fy0 - qy0:fy1 - qy0, fx0 - qx0:fx1 - qx0] & ring
+        if int(ring_bg.sum()) >= 20:
+            p95_ring = float(np.percentile(np.abs(raw_res[fy0:fy1, fx0:fx1][ring_bg] - med_out), 95))
+            if p95_ring > max(12.0, 2.5 * p95_out):
+                return False
+    ctx = q_valid.copy()
+    ctx[max(0, gy0 - e_pad - qy0):min(qy1 - qy0, gy1 + e_pad - qy0),
+        max(0, gx0 - e_pad - qx0):min(qx1 - qx0, gx1 + e_pad - qx0)] = False
+    return (
+        int(ctx.sum()) >= 200
+        and min(float(fa[qy0:qy1, qx0:qx1][ctx].std()), float(fb[qy0:qy1, qx0:qx1][ctx].std())) >= 0.35
+        and _ncc(fa[qy0:qy1, qx0:qx1][ctx], fb[qy0:qy1, qx0:qx1][ctx]) >= 0.90
+    )
+
+
+def _isolated_glyph_conflict(first: Image.Image, aligned: Image.Image) -> bool:
+    """Negative-only check for one isolated printed glyph corroborated elsewhere on both cards."""
+    try:
+        pair = _canonical_native_pair(first, aligned)
+        if pair is None:
+            return False
+        aligned_res = _align_native_overlap(*pair)
+    except cv2.error:
+        return False
+    if aligned_res is None:
+        return False
+    ua, ub, support, valid = aligned_res
+    h, w = ua.shape
+    base = min(h, w)
+    if int(valid.sum()) < 4096:
+        return False
+
+    # Normalized-convolution local background removal strictly inside the shared overlap (no border bleed).
+    sigma_bg = max(16.0, round(0.04 * base))
+    m_sup = support.astype(np.float32)
+    den = cv2.GaussianBlur(m_sup, (0, 0), sigma_bg)
+    safe = np.maximum(den, 1e-4)
+    ha = ua - np.where(den > 1e-4, cv2.GaussianBlur(ua * m_sup, (0, 0), sigma_bg) / safe, ua)
+    hb = ub - np.where(den > 1e-4, cv2.GaussianBlur(ub * m_sup, (0, 0), sigma_bg) / safe, ub)
+    sa, sb = float(ha[valid].std()), float(hb[valid].std())
+    if min(sa, sb) < 6.0 or max(sa / sb, sb / sa) > 2.5:
+        return False
+    na, nb = ha / sa, hb / sb
+    if _ncc(na[valid], nb[valid]) < 0.85:
+        return False
+
+    d_map = _shift_diff(na, nb)
+    d_map[~valid] = 0.0
+    fa, fb = cv2.GaussianBlur(na, (3, 3), 0.5), cv2.GaussianBlur(nb, (3, 3), 0.5)
+    ua_v, ub_v = ua[valid].astype(np.float64), ub[valid].astype(np.float64)
+    std_ua, std_ub = float(ua_v.std()), float(ub_v.std())
+    if min(std_ua, std_ub) < 6.0:
+        return False
+    gain = std_ua / std_ub
+    raw_res = (ub - float(ub_v.mean())) * gain + float(ua_v.mean()) - ua
+
+    amp = min(float(np.percentile(np.abs(na[valid]), 99)), float(np.percentile(np.abs(nb[valid]), 99)))
+    if amp < 1.5:
+        return False
+    strong = valid & (d_map >= max(0.55 * amp, 1.35))
+    active = valid & (d_map >= max(0.28 * amp, 0.70))
+    if int(active.sum()) > 0.06 * int(valid.sum()) or int(strong.sum()) < 3:
+        return False
+
+    # A stroke can leave disconnected high-contrast islands. Use the
+    # lower-contrast support only to group them. All pixels counted below
+    # still have to pass the strong test within one corroborated glyph.
+    _, labels = cv2.connectedComponents(cv2.dilate(active.astype(np.uint8), np.ones((5, 5), np.uint8)))
+    counts = np.bincount(labels[strong])
+    valid_f, active_f = valid.astype(np.float32), active.astype(np.float32)
+    max_glyph, min_glyph = max(28, round(0.13 * base)), max(7, round(0.015 * base))
+
+    for cid in np.flatnonzero(counts >= 3)[:15]:
+        c_mask = (labels == cid) & strong
+        ys_c, xs_c = np.where(c_mask)
+        cx0, cy0, cx1, cy1 = int(xs_c.min()), int(ys_c.min()), int(xs_c.max()) + 1, int(ys_c.max()) + 1
+        if max(cx1 - cx0, cy1 - cy0) > max_glyph:
+            continue
+        wpad = max(24, round(0.08 * base))
+        wx0, wy0, wx1, wy1 = max(0, cx0 - wpad), max(0, cy0 - wpad), min(w, cx1 + wpad), min(h, cy1 + wpad)
+        bg_pad = max(14, round(0.03 * base))
+        bg_a = float(np.median(ua[max(wy0, cy0 - bg_pad):min(wy1, cy1 + bg_pad),
+                                  max(wx0, cx0 - bg_pad):min(wx1, cx1 + bg_pad)]))
+        bg_b = float(np.median(ub[max(wy0, cy0 - bg_pad):min(wy1, cy1 + bg_pad),
+                                  max(wx0, cx0 - bg_pad):min(wx1, cx1 + bg_pad)]))
+        c_loc = c_mask[wy0:wy1, wx0:wx1]
+        dev_a, dev_b = ua[wy0:wy1, wx0:wx1] - bg_a, ub[wy0:wy1, wx0:wx1] - bg_b
+        c_near = cv2.dilate(c_loc.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+
+        polarities = []
+        for sign in (-1.0, 1.0):
+            pa_max, pb_max = float(np.max(sign * dev_a[c_near])), float(np.max(sign * dev_b[c_near]))
+            if (min(pa_max, pb_max) >= _ISO_MIN_INK_CONTRAST
+                    and min(pa_max, pb_max * gain) / max(pa_max, pb_max * gain) >= 0.65):
+                polarities.append((min(pa_max, pb_max), sign, pa_max, pb_max))
+        extracted = None
+        for _, sign, pa_max, pb_max in sorted(polarities, reverse=True):
+            ba_box = _extract_single_glyph((sign * dev_a >= 0.40 * pa_max).astype(np.uint8), c_loc, wx0, wy0)
+            bb_box = _extract_single_glyph((sign * dev_b >= 0.40 * pb_max).astype(np.uint8), c_loc, wx0, wy0)
+            if ba_box is not None and bb_box is not None:
+                extracted = (sign, pa_max, pb_max, ba_box, bb_box)
+                break
+        if extracted is None:
+            continue
+        sign, pa_max, pb_max, ba_box, bb_box = extracted
+        wa_g, ha_g = ba_box[2] - ba_box[0], ba_box[3] - ba_box[1]
+        wb_g, hb_g = bb_box[2] - bb_box[0], bb_box[3] - bb_box[1]
+        long_a, long_b = max(wa_g, ha_g), max(wb_g, hb_g)
+        if (min(long_a, long_b) < min_glyph or min(wa_g, ha_g, wb_g, hb_g) < max(4, min_glyph // 2)
+                or min(long_a, long_b) / max(long_a, long_b) < 0.70):
+            continue
+        gx0, gy0 = min(ba_box[0], bb_box[0], cx0), min(ba_box[1], bb_box[1], cy0)
+        gx1, gy1 = max(ba_box[2], bb_box[2], cx1), max(ba_box[3], bb_box[3], cy1)
+        gw, gh = gx1 - gx0, gy1 - gy0
+        if max(gw, gh) > max_glyph or min(gw, gh) / max(gw, gh) < 0.30:
+            continue
+        if not _flank_clean(
+            gx0, gy0, gx1, gy1, bg_a, bg_b, amp, ua, ub, na, nb, fa, fb, raw_res, valid, strong, active,
+        ):
+            continue
+
+        t_pad = 2
+        tx0, ty0, tx1, ty1 = gx0 - t_pad, gy0 - t_pad, gx1 + t_pad, gy1 + t_pad
+        tw, th = tx1 - tx0, ty1 - ty0
+        ta, tb = fa[ty0:ty1, tx0:tx1], fb[ty0:ty1, tx0:tx1]
+        ta_r, tb_r = na[ty0:ty1, tx0:tx1], nb[ty0:ty1, tx0:tx1]
+        if min(float(ta.std()), float(tb.std())) < 0.35 * amp:
+            continue
+        loc = np.s_[ty0 - 2:ty1 + 2, tx0 - 2:tx1 + 2]
+        s_self = max(
+            float(cv2.matchTemplate(fb[loc], ta, cv2.TM_CCOEFF_NORMED).max()),
+            float(cv2.matchTemplate(fa[loc], tb, cv2.TM_CCOEFF_NORMED).max()),
+        )
+        box_valid = cv2.boxFilter(valid_f, -1, (tw, th), anchor=(0, 0), normalize=False)[:h - th + 1, :w - tw + 1]
+        box_act = cv2.boxFilter(active_f, -1, (tw, th), anchor=(0, 0), normalize=False)[:h - th + 1, :w - tw + 1]
+        eligible = (box_valid >= tw * th - 0.5) & (box_act < 0.5)
+        eligible[max(0, ty0 - gh):ty0 + gh + 1, max(0, tx0 - gw):tx0 + gw + 1] = False
+
+        c_core_t = cv2.dilate(c_mask[ty0:ty1, tx0:tx1].astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        diff_t = _shift_diff(ta_r, tb_r)
+        res_conflict = float(np.mean(diff_t[c_core_t]))
+        res_conflict_max = float(np.max(diff_t[t_pad:th - t_pad, t_pad:tw - t_pad]))
+
+        ca = _corroborated_glyph(
+            ta, ta_r, fa, fb, na, nb, ua, eligible, c_core_t, sign, pa_max, amp, res_conflict, res_conflict_max, t_pad,
+        )
+        if ca is None:
+            continue
+        cb = _corroborated_glyph(
+            tb, tb_r, fa, fb, na, nb, ub, eligible, c_core_t, sign, pb_max, amp, res_conflict, res_conflict_max, t_pad,
+        )
+        if cb is None:
+            continue
+        s_a, lxa, lya = ca
+        s_b, lxb, lyb = cb
+        s_cross = max(
+            s_self,
+            _ncc(ta, fa[lyb:lyb + th, lxb:lxb + tw]),
+            _ncc(ta, fb[lyb:lyb + th, lxb:lxb + tw]),
+            _ncc(tb, fa[lya:lya + th, lxa:lxa + tw]),
+            _ncc(tb, fb[lya:lya + th, lxa:lxa + tw]),
+        )
+        if min(s_a, s_b) - s_cross >= _ISO_MIN_MARGIN:
+            return True
+    return False
+
+
 def print_disagreement(first: Image.Image, aligned: Image.Image) -> bool | None:
     """True calls for print review. None is inconclusive. No result establishes physical identity."""
     if min(*first.size, *aligned.size) < 320:
@@ -98,7 +562,12 @@ def print_disagreement(first: Image.Image, aligned: Image.Image) -> bool | None:
     if any(cv2.Laplacian(g[30:-30, 30:-30], cv2.CV_32F).std() < 8 for g in (a, b)):
         return None
     ab, ba = _print_mismatch(a, b), _print_mismatch(b, a)
-    return ab if ab is ba else None
+    base = ab if ab is ba else None
+    if base is True:
+        return True
+    if _isolated_glyph_conflict(first, aligned):
+        return True
+    return base
 
 
 def conflicting_print(first: Image.Image, aligned: Image.Image) -> bool:
