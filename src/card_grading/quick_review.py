@@ -94,7 +94,7 @@ def _items(app, rows, scope, size, previous=None):
         by_id = {r["card_id"]: r for r in selected}
         selected = [by_id[cid] for cid in previous if cid in by_id]
     results = []
-    shared = activity.shared_images(app.library, rows)
+    shared = identity_review.linked_owners(rows, activity.shared_images(app.library, rows))
     for row in selected:
         if item := _candidate(app, rows, row, records, shared):
             if previous and (old := previous.get(item["card_id"])) and item == old | {"choice": ""}:
@@ -118,6 +118,8 @@ def _commit(app, session, options):
         raise ApiError(STALE, HTTPStatus.CONFLICT)
     by_id = {r["card_id"]: r for r in rows}
     saved = identity_drafts.records(app.library)
+    guarded = identity_review.linked_owners(rows, set(choices))
+    reviewed = tuple((by_id[cid].copy(), saved[cid]["signature"]) for cid in choices)
     confirmed, records = [], {}
     for item in selected:
         cid, choice = item["card_id"], item["choice"]
@@ -134,7 +136,10 @@ def _commit(app, session, options):
         from card_grading import copy_positions
 
         copy_positions.check_change(app.library, rows, set(confirmed))
-        identity_review.refresh_links(app.library, rows)
+        shared_before = activity.shared_images(app.library, rows)
+        detached = identity_review.refresh_links(app.library, rows)
+        affected = identity_review.measured_targets(rows, detached, shared_before)
+        guarded |= identity_review.linked_owners(rows, set(confirmed) | affected)
 
     def save(db):
         for cid, record in records.items():
@@ -151,7 +156,8 @@ def _commit(app, session, options):
 
     activity.commit(app.library, f"Quick Review · {len(confirmed)} confirmed, {receipt['later']} later",
                     (columns, rows) if confirmed else None, kind="identity", subjects=list(choices),
-                    focus=selected[0]["card_id"], review=save, after_record=finish)
+                    focus=selected[0]["card_id"], review=save, after_record=finish,
+                    before_commit=identity_review.commit_guard(app.library, rows, guarded, reviewed=reviewed))
     return receipt
 
 

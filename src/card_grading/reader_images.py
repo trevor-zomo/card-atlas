@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import stat
 from collections.abc import Callable
 from functools import lru_cache
 from http import HTTPStatus
@@ -164,8 +165,15 @@ class ReadPair:
         capture.render_turn(source, target, degrees)
         data = target.getvalue()
         path = self.root / name
-        if not scanner_evidence.matches(path, self.expected[name]):
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise ApiError(_CHANGED, HTTPStatus.CONFLICT) from exc
+        if (stat.S_ISLNK(info.st_mode) or path.resolve() != path
+                or not scanner_evidence.matches(path, self.expected[name])):
             raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        if info.st_nlink > 1:
+            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         activity.write_image(path, data)
         self.expected[name] = hashlib.sha256(data).hexdigest()
 

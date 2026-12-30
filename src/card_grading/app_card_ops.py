@@ -105,6 +105,14 @@ def _overlay_conflict(row: dict, *faces: Image.Image | None) -> bool:
     return scans.scale_conflict(row, *faces)
 
 
+def _guide_quote(row: dict) -> tuple[str, ...]:
+    """Fingerprint an automatic guide quote so edits that publish one recheck ownership."""
+    product = row.get("price_product") or ""
+    if not product or product == prices.BY_HAND:
+        return ()
+    return tuple(row.get(col) or "" for col in prices.PRICE_COLUMNS)
+
+
 class CardOpsMixin:
     """Mixin for image serving, card inspection, and single/bulk card edits on ``CardApp``."""
 
@@ -571,11 +579,12 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
             if identity_edit:
-                activity.require_unshared(self.library, rows, {card_id})
+                activity.require_unshared(self.library, rows, identity_review.linked_owners(rows, {card_id}))
             if not mark_protected:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
+            before_quotes = {other["card_id"]: _guide_quote(other) for other in before.get(card_id, [row])}
             was_cut = capture.is_cut_off(row)
             was_disputed = capture.pair_flagged(row)
             previous_cut = row.get("miscut", "")
@@ -618,10 +627,24 @@ class CardOpsMixin:
                               if other["card_id"] in recheck
                               or [scan["card_id"] for scan in before.get(other["card_id"], [])]
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
+            measured = set()
             if changed_groups:
-                remeasure_groups(self.library, rows, {r["card_id"] for r in changed_groups})
+                changed_ids = {r["card_id"] for r in changed_groups}
+                shared_before = activity.shared_images(self.library, rows)
+                remeasure_groups(self.library, rows, changed_ids)
+                measured = identity_review.measured_targets(rows, changed_ids, shared_before)
+            repriced = {
+                other["card_id"] for other in after.get(card_id, [row])
+                if (quote := _guide_quote(other)) and quote != before_quotes.get(other["card_id"], ())
+            }
+            guarded = set(measured)
+            if identity_edit:
+                guarded.update(identity_review.linked_owners(rows, {card_id}))
+            if repriced:
+                guarded.update(identity_review.linked_owners(rows, repriced))
             change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
-                                        review=storage.queued_again({card_id}) if queued else None)
+                                        review=storage.queued_again({card_id}) if queued else None,
+                                        before_commit=identity_review.commit_guard(self.library, rows, guarded))
             return self._card_result(row, rows) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:
@@ -777,7 +800,7 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
             copy_positions.check_change(self.library, rows, {card_id})
-            activity.require_unshared(self.library, rows, {card_id})
+            activity.require_unshared(self.library, rows, identity_review.linked_owners(rows, {card_id}))
             if observed:
                 observed.check()
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
@@ -797,7 +820,11 @@ class CardOpsMixin:
                     checked = row.copy()
                     if prices.price_row(checked, self.library) and not checked.get("price_product"):
                         row.update(checked)
-                        activity.commit(self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id)
+                        guarded = identity_review.linked_owners(rows, {card_id})
+                        activity.commit(
+                            self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id,
+                            before_commit=identity_review.commit_guard(self.library, rows, guarded, observed=observed),
+                            after_record=observed.committed_images if observed else None)
 
             # Work on a copy until both faces and any local checklist agree with the proposed identity.
             candidate = row | cleaned | {"read_by": read_by, "identify_note": note}
@@ -838,7 +865,11 @@ class CardOpsMixin:
                     row.update(candidate, card_code="", read_warning=conflict, identify_note=note or conflict)
                     duplicates.hold(row, conflict)
                     prices.forget_prices(row)
-                    change = activity.commit(self.library, "Check the scan pair", (columns, rows), focus=card_id)
+                    guarded = identity_review.linked_owners(rows, {card_id})
+                    change = activity.commit(
+                        self.library, "Check the scan pair", (columns, rows), focus=card_id,
+                        before_commit=identity_review.commit_guard(self.library, rows, guarded, observed=observed),
+                        after_record=observed.committed_images if observed else None)
                     return self._card_result(row, rows) | {"activity_id": change}
                 if row.get("card_code"):
                     retire_unsupported_quote()
@@ -892,6 +923,7 @@ class CardOpsMixin:
                     if observed:
                         observed.turn(rel, deg)
                     else:
+                        activity.require_editable(self.library, [rel], rows, subjects={card_id})
                         capture.rotate_saved(path, deg)
                     scanner_evidence.record_crop(self.library, row, side)
                     rotated = True
@@ -918,11 +950,16 @@ class CardOpsMixin:
                     row["image_revision"] = uuid.uuid4().hex
                     grader.clear_grade_from_row(row)
                     to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
+                measured = set()
                 if to_measure:
+                    shared_before = activity.shared_images(self.library, rows)
                     remeasure_groups(self.library, rows, to_measure, turned_groups=approvals)
+                    measured = identity_review.measured_targets(rows, to_measure, shared_before)
+                guarded = identity_review.linked_owners(rows, {card_id} | measured)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
                                 subjects=[card_id], images=saved,
-                                before_commit=observed.recheck if observed else None,
+                                before_commit=identity_review.commit_guard(
+                                    self.library, rows, guarded, observed=observed, edited=saved),
                                 after_record=observed.committed_images if observed else None)
             if rotated:
                 with self._thumbnails_lock:
@@ -949,7 +986,8 @@ class CardOpsMixin:
             activity.check_version(row, version)
             copy_positions.check_change(self.library, rows, {card_id})
             # A turn rebinds the reader and remeasures both faces.
-            activity.require_unshared(self.library, rows, {card_id})
+            guarded = identity_review.linked_owners(rows, {card_id})
+            activity.require_unshared(self.library, rows, guarded)
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
             if not intact_sources(self.library, row):
@@ -960,6 +998,7 @@ class CardOpsMixin:
                 page_history.remember(self.library, row)
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
+                activity.require_editable(self.library, [row[f"{side}_file"]], rows, subjects={card_id})
                 capture.rotate_saved(path, degrees)
                 scanner_evidence.record_crop(self.library, row, side)
                 if row.get(reader_images.MEDIA):
@@ -970,7 +1009,7 @@ class CardOpsMixin:
                 remeasure_groups(self.library, rows, {card_id}, turned_groups=approvals)
                 receipt = activity.commit(
                     self.library, f"Rotated {side}", (columns, rows), focus=card_id, subjects=[card_id], images=saved,
-                    before_commit=lambda: activity.require_unshared(self.library, rows, {card_id}))
+                    before_commit=identity_review.commit_guard(self.library, rows, guarded, edited=saved))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def swap_card(self, card_id: str, version=None) -> dict:
@@ -983,11 +1022,12 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
             copy_positions.check_change(self.library, rows, {card_id})
-            activity.require_unshared(self.library, rows, {card_id})
+            activity.require_unshared(self.library, rows, identity_review.linked_owners(rows, {card_id}))
             if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             with activity.media(self.library, activity.image_paths([row]), editing=rows) as saved:
+                activity.require_editable(self.library, saved, rows, subjects={card_id})
                 try:
                     capture.swap_sides(self.library, row)
                 except capture.CaptureError as error:
@@ -1004,11 +1044,14 @@ class CardOpsMixin:
                 to_measure = {row["card_id"]}
                 for group in (before.get(card_id, []), after.get(card_id, [])):
                     to_measure.update(scan["card_id"] for scan in group)
+                shared_before = activity.shared_images(self.library, rows)
                 remeasure_groups(self.library, rows, to_measure)
+                measured = identity_review.measured_targets(rows, to_measure, shared_before)
+                guarded = identity_review.linked_owners(rows, {card_id} | measured)
                 receipt = activity.commit(
                     self.library, "Swapped front and back", (columns, rows), focus=card_id,
                     subjects=[card_id], images=saved,
-                    before_commit=lambda: activity.require_unshared(self.library, rows, {card_id}))
+                    before_commit=identity_review.commit_guard(self.library, rows, guarded, edited=saved))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def measure_card(self, card_id: str) -> dict:
@@ -1088,7 +1131,9 @@ class CardOpsMixin:
             if current != revision or self.settings()[GRADER_URL] != grader_url:
                 raise ApiError("Card images or grader changed. Grade the card again.", HTTPStatus.CONFLICT)
             grader.apply_grade_to_row(row, result, media=revision[2])
-            activity.commit(self.library, "Saved AI estimate", (columns, rows), focus=card_id)
+            guarded = identity_review.linked_owners(rows, {card_id})
+            activity.commit(self.library, "Saved AI estimate", (columns, rows), focus=card_id,
+                            before_commit=identity_review.commit_guard(self.library, rows, guarded))
             return self._card_result(row, rows)
 
     def _check_selection(self, rows: list[dict], ids: list, options: dict) -> None:
@@ -1227,8 +1272,14 @@ class CardOpsMixin:
                 again = [row for row in rows
                          if [other["card_id"] for other in before.get(row["card_id"], [])]
                          != [other["card_id"] for other in after.get(row["card_id"], [])]]
-                remeasure_groups(self.library, rows, {r["card_id"] for r in again})
-                receipt = activity.commit(self.library, "Changed copy decision", (columns, rows))
+                again_ids = {r["card_id"] for r in again}
+                measured = set()
+                if again_ids:
+                    shared_before = activity.shared_images(self.library, rows)
+                    remeasure_groups(self.library, rows, again_ids)
+                    measured = identity_review.measured_targets(rows, again_ids, shared_before)
+                receipt = activity.commit(self.library, "Changed copy decision", (columns, rows),
+                                          before_commit=identity_review.commit_guard(self.library, rows, measured))
         reply = {"changed": len(changed) - waiting}
         if waiting:
             reply["to_confirm"] = waiting

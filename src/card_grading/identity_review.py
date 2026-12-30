@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from http import HTTPStatus
+from pathlib import Path
 
 from card_grading import (
     activity,
@@ -20,12 +21,22 @@ from card_grading import (
     page_history,
     pricedb,
     prices,
+    protection,
     reader_images,
     rescan_center,
     scanner_evidence,
     sets,
+    specimens,
 )
-from card_grading.app_cards import CODE_FIELDS, clean_field, intact_sources, measure_centering, remeasure_groups
+from card_grading.app_cards import (
+    CODE_FIELDS,
+    clean_field,
+    intact_sources,
+    measure_centering,
+    measurement_groups,
+    remeasure_groups,
+    same_card,
+)
 from card_grading.app_settings import (
     MAX_FIELD_LENGTH,
     READER_MODEL,
@@ -42,6 +53,60 @@ CONFLICT = "This card changed. Refresh and check both sides before confirming."
 SIZE_WARNING = match_evidence.SIZE_WARNING
 READ_FIELDS = (*CODE_FIELDS, "team", "player_position", "identify_note", "read_front", "read_back", "read_number",
                "read_warning")
+
+
+def linked_owners(rows: list[dict], card_ids: set[str]) -> set[str]:
+    """Expand ``card_ids`` to include every scan confirmed as the same physical card."""
+    if not card_ids:
+        return set()
+    originals = specimens.original_cards(rows)
+    roots = {originals[cid]["card_id"] for cid in card_ids if cid in originals}
+    return set(card_ids) | {cid for cid, root in originals.items() if root["card_id"] in roots}
+
+
+def measured_targets(rows: list[dict], changed: set[str], shared_before: set[str]) -> set[str]:
+    """Return cards whose measurements ``remeasure_groups`` actually refreshed."""
+    if not changed:
+        return set()
+    groups = same_card(rows)
+    affected = changed | {scan["card_id"] for cid in changed for scan in groups.get(cid, ())}
+    measured_groups = measurement_groups(rows)
+    measured = set()
+    for row in rows:
+        cid = row["card_id"]
+        if (cid not in affected or cid in shared_before or not row.get("front_file")
+                or protection.held(row) or capture.pair_flagged(row) or match_evidence.pair_hold(row)):
+            continue
+        measured.add(cid)
+        for peer in measured_groups.get(cid, ()):
+            if peer["card_id"] not in shared_before and not match_evidence.pair_hold(peer):
+                measured.add(peer["card_id"])
+    return measured
+
+
+def commit_guard(library: Path, rows: list[dict], subjects: set[str], *,
+                 observed: reader_images.ReadPair | None = None, edited=None,
+                 reviewed: tuple[tuple[dict, str], ...] = ()):
+    """Recheck shared ownership, edited media, and observed pair evidence right before SQLite commit."""
+    guarded = set(subjects)
+    paths = tuple(edited) if edited else ()
+    if not guarded and not paths and observed is None and not reviewed:
+        return None
+
+    def verify() -> None:
+        if guarded:
+            activity.require_unshared(library, rows, guarded)
+        if paths:
+            activity.require_editable(library, paths, rows, subjects=guarded or None)
+        # A working face can be replaced in place without acquiring a second
+        # owner. Use the pre-edit fields, since confirming changes the identity.
+        for row, expected in reviewed:
+            if identity_drafts.signature(library, row) != expected:
+                raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        if observed is not None:
+            observed.recheck()
+
+    return verify
 
 
 def _eligible(library, row: dict, *, checklist=None) -> bool:
@@ -157,14 +222,17 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
     return {"confirmed": confirmed, "items": items}
 
 
-def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tuple[dict, dict]:
+def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tuple[dict, dict, str]:
     row = next((r for r in rows if r["card_id"] == cid and _eligible(app.library, r)), None)
     if not row:
         raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
-    record = identity_drafts.current(app.library, row, identity_drafts.records(app.library))
-    if version is not None and version != identity_drafts.version(app.library, row, record):
+    record = identity_drafts.records(app.library).get(cid, {})
+    signature = identity_drafts.signature(app.library, row)
+    if record.get("signature") != signature:
+        record = {}
+    if version is not None and version != identity_drafts.version_for(signature, record):
         raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
-    return row, record
+    return row, record, signature
 
 
 def checklist_conflict(guide, reading: dict) -> str:
@@ -266,7 +334,7 @@ def cleanup_clue(app, rows: list[dict], row: dict, records: dict, *, shared: set
 def detail(app, card_id: str, query: str = "") -> dict:
     cid = _safe_card_id(card_id)
     _, rows = read_catalogue(app.library)
-    row, record = _find(app, rows, cid)
+    row, record, _ = _find(app, rows, cid)
     return describe(app, rows, row, record, query)
 
 
@@ -459,8 +527,8 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
                     app.library, row, identity_drafts.records(app.library, ids=[cid]))):
             raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
         activity.check_version(row, options.get("_version") or "")
-        if cid in activity.shared_images(app.library, rows):
-            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+        guarded = linked_owners(rows, {cid})
+        activity.require_unshared(app.library, rows, guarded)
         pending = duplicates.pending(row)
         if pending:
             fresh = "version" not in options and options.get("device_review_version") == identity_drafts.signature(
@@ -495,7 +563,7 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
             update = columns, rows
         change = activity.commit(app.library, "Check the scan pair", update, kind="identity", subjects=[cid],
                                  focus=cid, review=lambda db: identity_drafts.store(db, cid, record),
-                                 before_commit=observed.recheck if observed else None,
+                                 before_commit=commit_guard(app.library, rows, guarded, observed=observed),
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "review_only": True, "check_pair": True, "confirmed": False, "activity_id": change}
 
@@ -516,9 +584,11 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
     if pair or record["reading"]["read_warning"].startswith(prices.NOTE_PRODUCT):
         title = "Check the scan pair" if pair else "Check the set"
         update = snapshot if _retire_disputed_quote(row, record) else None
+        rows = snapshot[1]
+        guarded = linked_owners(rows, {cid})
         activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                         review=lambda db: identity_drafts.store(db, cid, record),
-                        before_commit=observed.recheck if observed else None,
+                        before_commit=commit_guard(app.library, rows, guarded, observed=observed),
                         after_record=observed.committed_images if observed else None)
 
 
@@ -558,9 +628,10 @@ def apply_identity(app, row, record, fields, *, checked_pair=False):
     return {"confirmed": code, "stamp": row.get("scanned_at")}
 
 
-def refresh_links(library, rows):
+def refresh_links(library, rows) -> set[str]:
     if detached := duplicates.mark_same_codes(rows):
         remeasure_groups(library, rows, detached)
+    return detached
 
 
 def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None, repeated=False) -> dict:
@@ -569,9 +640,14 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
     with app.lock:
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
-        row, record = _find(app, rows, cid, version=options.get("version") or "")
-        if action in ("stage", "confirm", "later", "resume") and cid in activity.shared_images(app.library, rows):
-            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+        row, record, signature = _find(app, rows, cid, version=options.get("version") or "")
+        reviewed = ((row.copy(), signature),)
+        if action in ("stage", "confirm"):
+            guarded = linked_owners(rows, {cid})
+            activity.require_unshared(app.library, rows, guarded)
+        elif action in ("later", "resume"):
+            guarded = {cid}
+            activity.require_unshared(app.library, rows, guarded)
         update = None
         if action == "stage":
             record = _stage(app, options, row, record)
@@ -586,7 +662,10 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
 
             copy_positions.check_change(app.library, rows, {cid})
             record = apply_identity(app, row, record, options.get("fields"), checked_pair=options.get("checked_pair"))
-            refresh_links(app.library, rows)
+            shared_before = activity.shared_images(app.library, rows)
+            detached = refresh_links(app.library, rows)
+            measured = measured_targets(rows, detached, shared_before)
+            guarded |= linked_owners(rows, {cid} | measured)
             update = columns, rows
         else:
             raise ApiError("Choose a suggestion, edit details or review later.")
@@ -594,7 +673,8 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
                  "stage": "Check repeated image" if repeated else "Read scans on device"}[action]
         change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                                  review=lambda db: identity_drafts.store(db, cid, record),
-                                 before_commit=observed.recheck if observed else None,
+                                 before_commit=commit_guard(app.library, rows, guarded, observed=observed,
+                                                            reviewed=reviewed),
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "activity_id": change, "confirmed": action == "confirm",
                 "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}
@@ -610,7 +690,7 @@ def read_missing(app, options: dict) -> dict:
         _, rows = read_catalogue(app.library)
         saved = identity_drafts.records(app.library)
         todo = []
-        shared = activity.shared_images(app.library, rows)
+        shared = linked_owners(rows, activity.shared_images(app.library, rows))
         if cid in shared:
             raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         for row in rows:
@@ -649,7 +729,7 @@ def read_missing(app, options: dict) -> dict:
                 now = next((r for r in latest if r["card_id"] == key), None)
                 records = identity_drafts.records(app.library)
                 current = identity_drafts.current(app.library, now, records) if now else {}
-                if (not now or key in activity.shared_images(app.library, latest)
+                if (not now or bool(linked_owners(latest, {key}) & activity.shared_images(app.library, latest))
                         or identity_drafts.version(app.library, now, current) != version
                         or now.get("card_code") or now.get("read_by") == identify.BY_HAND):
                     changed += 1
@@ -664,33 +744,40 @@ def read_missing(app, options: dict) -> dict:
                         duplicates.hold(now, conflict)
                         prices.forget_prices(now)
                         angles = {}
-                    with activity.media(app.library, activity.image_paths([now], angles), keep=False, editing=latest):
+                    with activity.media(app.library, activity.image_paths([now], angles),
+                                        keep=False, editing=latest) as saved:
                         if angles:
                             page_history.remember(app.library, now)
                         for side, angle in angles.items():
                             if not scanner_evidence.intact_crop(app.library, now, side):
                                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
+                            activity.require_editable(app.library, [now[side + "_file"]], latest, subjects={key})
                             identify._turn_file(app.library, now[side + "_file"], angle)
                             scanner_evidence.record_crop(app.library, now, side)
                         if angles:
                             grader.clear_grade_from_row(now)
                             measure_centering(app.library, [now], latest)
-                            with app._thumbnails_lock:
-                                app._thumbnails.clear()
                         prices.forget_prices(now)
                         now.update(reading)
                         if now.get("card_code"):
                             prices.price_row(now, app.library)
-                        catalogue.commit_review(app.library, lambda db: db.execute("DELETE FROM image_recovery"),
-                                                (columns, latest))
+                        guarded = linked_owners(latest, {key})
+                        catalogue.commit_review(
+                            app.library, lambda db: db.execute("DELETE FROM image_recovery"), (columns, latest),
+                            before_commit=commit_guard(app.library, latest, guarded, edited=saved))
+                    if angles:
+                        with app._thumbnails_lock:
+                            app._thumbnails.clear()
                     rescan_center.join(app, job, only=key)
                     kept += 1
                 else:
                     angles = tuple((-(angle or 0)) % 360 for angle in found.get(key, (0, 0)))
                     draft = _record(app, now, reading, "Card reader", None, angles, previous=current)
                     update = (columns, latest) if _retire_disputed_quote(now, draft) else None
+                    guarded = linked_owners(latest, {key})
                     activity.commit(app.library, "Read scans", update, kind="identity", subjects=[key],
-                                    review=lambda db, k=key, d=draft: identity_drafts.store(db, k, d))
+                                    review=lambda db, k=key, d=draft: identity_drafts.store(db, k, d),
+                                    before_commit=commit_guard(app.library, latest, guarded))
                     kept += 1
             job.at(STEP_READ, index + 1, len(todo))
         prefix = "Stopped. " if job.stop.is_set() else ""

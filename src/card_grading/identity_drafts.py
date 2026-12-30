@@ -68,7 +68,12 @@ def held_ids(library: Path, rows: list[dict]) -> set[str]:
 
 
 def version(library: Path, row: dict, record: dict) -> str:
-    return signature(library, row) + "-" + record.get("revision", "")
+    return version_for(signature(library, row), record)
+
+
+def version_for(checked_signature: str, record: dict) -> str:
+    """Use the same observed image bytes for the version check and the eventual write."""
+    return checked_signature + "-" + record.get("revision", "")
 
 
 def store(db, cid: str, record: dict) -> None:
