@@ -833,7 +833,18 @@ function boundaryGuide(data, corner = "") {
   return layer;
 }
 
+function heldFeedEdge(data) {
+  return data?.cut_edge && !data.scale_warning && data.cut_edge_candidates?.length === 1 &&
+    data.cut_edge_candidates[0] === data.cut_edge && typeof data.feed_review === "string" ? data.feed_review : "";
+}
+
+function tipExplanation(data, tip) {
+  if (tip?.reason === "leading_edge" && heldFeedEdge(data)) return heldFeedEdge(data);
+  return BOUNDARY_REASONS[tip?.reason]?.[1];
+}
+
 function feedEdgeWarning(data) {
+  if (heldFeedEdge(data)) return heldFeedEdge(data);
   if (!data.cut_edge || (data.cut_edge_candidates?.length ?? 0) < 2) return "";
   const sides = new Intl.ListFormat("en", { type: "disjunction" }).format(data.cut_edge_candidates);
   return `The feed edge is uncertain (${sides}). The grader excluded the ${data.cut_edge} edge. ` +
@@ -974,9 +985,9 @@ function renderLoupe(card) {
   $("loupe-grid").replaceChildren(...CORNERS.map(([code, shortLbl, fullLbl]) => {
     const src = cornerUrl(card, loupeSide, code);
     const tip = data?.corners[code];
-    const reason = tip?.reason && BOUNDARY_REASONS[tip.reason];
+    const reason = tipExplanation(data, tip);
     const reading = tipReading(tip, calibrated);
-    const explanation = reason ? reason[1] : tip?.point && calibrated ? `Measured wear · ${reading}` : reading;
+    const explanation = reason || (tip?.point && calibrated ? `Measured wear · ${reading}` : reading);
     const caption = [nice(card.player) || card.card_id, `${loupeSide} ${fullLbl} corner`, explanation].filter(Boolean).join(" · ");
     const cell = h("button", { type: "button", className: "loupe-cell" + (inspecting ? " inspected" : ""),
       title: explanation || `Click to zoom ${loupeSide} ${fullLbl} corner`,

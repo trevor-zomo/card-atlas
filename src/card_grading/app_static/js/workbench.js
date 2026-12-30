@@ -190,7 +190,7 @@ async function openWorkbench(card, key, snapshot, inspect = false) {
     const count = Object.keys(labels).length;
     $("wb-count").textContent = count + " of 4 reviewed";
     const tip = data.corners[active], xy = labels[active];
-    const reason = BOUNDARY_REASONS[tip.reason]?.[1];
+    const reason = tipExplanation(data, tip);
     const evidence = data.corner_support_pct[active], mark = data.corner_marks_pct[active];
     const detail = [tip.point ? tip.wear_mm.toFixed(2) + " mm wear" : reason,
       data.recovered.includes(active) && "Color transition check",

@@ -175,7 +175,7 @@ function defectInspector(data, refresh, photos = {}, card = {}) {
           trial == null ? "—" : change ? "Cap " + trial : "No change")));
     };
     if (tip && !tip.point) {
-      details.push(text(BOUNDARY_REASONS[tip.reason]?.[1] || "This tip could not be measured."));
+      details.push(text(tipExplanation(data, tip) || "This tip could not be measured."));
     } else if (!tip && !v) {
       details.push(text(active === data.cut_edge ? "The feed edge was excluded." : front ?
         "The border strip could not be measured." : "The back is checked for shape and centering only."));

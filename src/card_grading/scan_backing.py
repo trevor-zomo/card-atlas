@@ -602,6 +602,42 @@ def _supported(data: dict, marker: str) -> set[str]:
     return result
 
 
+def held_edge_note(row: dict, side: str, marker: str, view: dict) -> str:
+    """Explain a one-sided feed warning on an intact, checked duplex.
+
+    The caller checks the source files, current crop and scale. Keep the
+    pair's exclusion and all eight measurement decisions unchanged.
+    """
+    from card_grading import capture, protection
+
+    if (side not in ("front", "back") or marker not in AXES or view.get("cut_edge") != marker
+            or view.get("cut_edge_candidates") != [marker] or not capture.is_cut_off(row)
+            or row.get("capture_source") != "scanner" or row.get("status") != capture.STATUS_OK
+            or row.get("sides") not in capture.SIDES_KNOWN or row.get("card_size") != scans.STANDARD
+            or not row.get("source_digest") or not row.get("manifest_sha256") or protection.held(row)
+            or capture.pair_flagged(row) or unverified(row)):
+        return ""
+    other = "back" if side == "front" else "front"
+    page, partner = read(row, side), read(row, other)
+    tips = [view.get("corners", {}).get(code, {}) for code in ("tl", "tr", "bl", "br") if marker[0] in code]
+    if any(tip.get("reason") != "leading_edge" or tip.get("point") is not None for tip in tips):
+        return ""
+    if (partner.get("paired") is not True or partner.get("cut") is not True
+            or page.get("cut") is not False or len(_supported(page, marker)) != 4):
+        return ""
+    # Half-edge checks can support tips individually. Report a single number
+    # only when the whole leading edge also retained its backing.
+    kept = page["saved"].get("leading")
+    if type(kept) is not int or kept < condition.MIN_SURROUND_PIXELS or "leading" in page.get("ends", {}):
+        return ""
+    raw = page["raw"]["leading"]
+    if max(raw, kept) > round(100 * page["dpi"] / 25.4):
+        return ""
+    return (f"The {other} triggered the feed-edge warning. The {marker} edge of this {side} has "
+            f"{raw} px ({raw * 25.4 / page['dpi']:.2f} mm) of backing in the original and {kept} px in the crop. "
+            f"Inspect both {marker} corners. They remain unmeasured in this pass.")
+
+
 def pair_supported(row: dict) -> bool:
     """Merged coverage cannot supply a missing corner in the actual pair requested by the model."""
     if not row.get("front_backing") and not row.get("back_backing"):

@@ -301,6 +301,7 @@ class CardOpsMixin:
                 raise ApiError(scan_backing.SCALE_ADVICE, HTTPStatus.CONFLICT)
             provisional = scans.scale_conflict(row, image, beside)
             dpi, known = card_dpi(row, image, beside)
+            problem = ""
             if with_defects:
                 paired = bool(row.get(f"{opposite}_file"))
                 other = None
@@ -377,6 +378,12 @@ class CardOpsMixin:
                 result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
             if provisional:
                 result["scale_warning"] = scan_backing.SCALE_ADVICE
+            elif known and result.get("cut_edge") and digest == row.get(side + "_crop_sha256"):
+                note = scan_backing.held_edge_note(row, side, scans.feed_edge(image), result)
+                if note and not with_defects:
+                    problem = evidence_checks.problem(self.library, rows, card_id, grading=True)
+                if note and not problem:
+                    result["feed_review"] = note
             review = boundary_reviews.load(self.library, card_id, side, digest, image.size)
             return result | {"corner_size": _corner_size(image), "image_sha256": digest,
                              "review": review,

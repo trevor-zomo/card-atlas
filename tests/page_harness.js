@@ -2017,6 +2017,18 @@ async function verifyCalibrationCorners() {
 
 async function verifyPaperGuides() {
   const run = expression => vm.runInContext(expression, page), $ = getElementById;
+  const {feedEdgeWarning, tipExplanation, tipReading} = run("({feedEdgeWarning, tipExplanation, tipReading})");
+  const extra = "Original backing verified. Both tips remain unmeasured.";
+  const held = {cut_edge:"top", cut_edge_candidates:["top"], feed_review:extra};
+  const skipped = {point:null, reason:"leading_edge", wear_mm:null};
+  assert.equal(feedEdgeWarning(held), extra);
+  assert.equal(tipExplanation(held, skipped), extra);
+  assert.equal(tipReading(skipped, true), "Feed edge");
+  assert.doesNotMatch(tipExplanation(held, {reason:"no_backing"}), /verified/);
+  for (const bad of [{scale_warning:"Check DPI"}, {cut_edge:"right"}, {cut_edge_candidates:["top", "right"]}]) {
+    assert.notEqual(feedEdgeWarning({...held, ...bad}), extra);
+    assert.notEqual(tipExplanation({...held, ...bad}, skipped), extra);
+  }
   const {backingCoverage, scanBacking, paperGuides, incomingReadings, renderInspection, renderCardReview,
     renderAiPanel, aiGradeCurrentCard, openLightbox, openOriginal} = run(`({backingCoverage, scanBacking,
       paperGuides, incomingReadings, renderInspection, renderCardReview, renderAiPanel, aiGradeCurrentCard,

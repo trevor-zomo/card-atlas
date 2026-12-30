@@ -186,6 +186,61 @@ def backed_row(n):
     return row
 
 
+def one_side_held(side, dpi=600, **page):
+    row = backed_row(1)
+    row.update(capture_source="scanner", dpi=str(dpi), sides="checked", card_size=scans.STANDARD,
+               note=capture.NOTE_CUT_OFF, status="ok", manifest_sha256="a" * 64)
+    for face in ("front", "back"):
+        data = measured(dpi, **page) if face == side else measured(dpi, cut=True)
+        row[face + "_backing"] = json.dumps(data)
+        row[face + "_backing_sha256"] = scan_backing.page_checksum(row, face)
+    return row
+
+
+def skipped_edge(edge):
+    tips = {key: dict(reason="leading_edge", point=None, wear_mm=None) for key in ("tl", "tr", "bl", "br")
+            if edge[0] in key}
+    return dict(cut_edge=edge, cut_edge_candidates=[edge], corners=tips)
+
+
+@pytest.mark.parametrize("edge", scan_backing.AXES)
+@pytest.mark.parametrize("side, partner", [("front", "back"), ("back", "front")])
+@pytest.mark.parametrize("dpi", [300, 600])
+def test_backing_of_excluded_tips_is_for_inspection_only(side, partner, edge, dpi):
+    row, view = one_side_held(side, dpi), skipped_edge(edge)
+    before = json.dumps([row, view])
+    note = scan_backing.held_edge_note(row, side, edge, view)
+    assert f"The {partner} triggered" in note and f"{edge} edge of this {side}" in note
+    assert f"{dpi // 50} px (0.51 mm)" in note and "2 px in the crop" in note and "remain unmeasured" in note
+    assert not scan_backing.held_edge_note(row, partner, edge, view)
+    assert not scan_backing.held_edge_note(row, side, edge, view | {"cut_edge_candidates": [edge, "left"]})
+    assert not scan_backing.held_edge_note(row, side, edge, view | {"corners": {}})
+    assert not scan_backing.held_edge_note(row, side, "", view)
+    assert not scan_backing.pair_supported(row)
+    assert json.dumps([row, view]) == before
+
+
+@pytest.mark.parametrize("page", [
+    dict(cut=True), dict(paired=False), dict(issue="padding"), dict(shadows=["leading"]),
+    dict(overhang={"leading": 1, "trailing": 0}), dict(ends={"leading": [2, 2]}),
+    dict(saved=dict.fromkeys(scan_backing.EDGES, 1)), dict(raw=dict.fromkeys(scan_backing.EDGES, 11)),
+    dict(raw=dict.fromkeys(scan_backing.EDGES, 2363)), dict(raw=dict.fromkeys(scan_backing.EDGES, True)),
+])
+def test_backing_note_requires_whole_supported_edge_and_exact_transfer(page):
+    row = one_side_held("back", **page)
+    assert not scan_backing.held_edge_note(row, "back", "top", skipped_edge("top"))
+
+
+@pytest.mark.parametrize("change", [
+    dict(back_backing_sha256=""), dict(front_backing_sha256="old"), dict(front_backing=""),
+    dict(capture_source="photo"), dict(manifest_sha256=""), dict(source_digest=""), dict(sides=""),
+    dict(protection="protected"), dict(card_size="mini"), dict(status="needs_review"), dict(dpi="300"),
+])
+def test_one_sided_feed_warning_stays_generic_for_unsupported_evidence(change):
+    row = one_side_held("front") | change
+    assert not scan_backing.held_edge_note(row, "front", "top", skipped_edge("top"))
+
+
 def full_reading(*rows):
     columns = dict(corners_seen="4", back_corners_seen="4", centering_worst="54", condition_grade="8",
                    corner_wear="0.15", backing_sites="|".join(sorted(scan_backing.SITES)),
