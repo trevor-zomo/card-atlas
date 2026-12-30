@@ -22,6 +22,7 @@ from card_grading import (
     identity_drafts,
     match_evidence,
     page_history,
+    page_identity,
     pricedb,
     prices,
     protection,
@@ -32,6 +33,7 @@ from card_grading import (
 )
 from card_grading.app_cards import (
     CODE_FIELDS,
+    _library_file,
     clean_field,
     intact_sources,
     measure_centering,
@@ -102,8 +104,9 @@ def broken_reader_groups(library: Path, rows: list[dict], selected: set[str]) ->
             problem = bool(reader_images.working_pair_issue(library, row))
         else:
             # Older and front-only records may legitimately have no back.
-            problem = (not intact_sources(library, row)
-                       or any(reader_images.file_state(library.resolve(), path)[0] != "file"
+            # A regular file alone does not establish that any pixels survived.
+            problem = (not row.get("front_file") or not intact_sources(library, row)
+                       or any(not page_identity.pixels(_library_file(library, path))
                               for key in ("front_file", "back_file") if (path := row.get(key))))
         if problem:
             broken.update(group)
@@ -727,6 +730,9 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         guarded = linked_owners(rows, {cid})
         activity.require_unshared(app.library, rows, guarded)
         require_reader_pages(app.library, rows, guarded)
+        if broken_reader_groups(app.library, rows, {cid}):
+            raise ApiError("Check the images and originals for every linked scan before review.",
+                           HTTPStatus.CONFLICT)
         if observed is not None:
             observed.check()
         pre_files = reader_images.snapshot_files(app.library, rows, guarded)
