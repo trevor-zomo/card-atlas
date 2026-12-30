@@ -812,6 +812,102 @@ struct LanesTests {
             .replacingOccurrences(of: "{", with: #"{"request_id":"\#(rid)","card_ids":[\#(ids)],"#)
     }
 
+    @MainActor @Test("An unknown directed read cannot claim another reader's progress, controls or outcome")
+    func directedMacReadDoesNotAdoptAnotherJob() async throws {
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : (URLError.timedOut.rawValue, "") }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            for phase in ["running", "changed", "appeared", "vanished", "done"] {
+                let other = directedJob(20, marker: "a", state: phase == "running" ? phase : "done",
+                                        message: "Other card saved.", cardIds: ["other"])
+                let changed = directedJob(21, marker: "c", state: "done", cardIds: ["repeat"])
+                let polled = phase == "appeared" ? "null" : other
+                let shown = phase == "vanished" ? "null" : phase == "changed" ? changed : other
+                let snapshot = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(shown)"#)
+                LaneServer.handler = { _, path, _ in
+                    if path == "/api/state" { return (200, snapshot) }
+                    if path == "/api/jobs" { return (200, #"{"scan":null,"work":\#(polled),"queue":null}"#) }
+                    return (404, "{}")
+                }
+                let reconciled = await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first")
+                let outcome = store.directedMacReadOutcome(scanID: "repeat", originalID: "first")
+                #expect(outcome?.job == nil)
+                #expect(outcome?.message.contains("Other card") != true)
+                if phase != "done" {
+                    #expect(!reconciled && outcome?.kind == .uncertain)
+                } else {
+                    #expect(reconciled && outcome == nil)
+                }
+            }
+            #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+        }
+    }
+
+    @MainActor @Test("A superseded refresh is not a receipt for a directed read")
+    func directedMacReadNeedsAppliedRefresh() async throws {
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : (URLError.timedOut.rawValue, "") }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            LaneServer.handler = { _, path, _ in
+                if path == "/api/jobs" { return (200, #"{"scan":null,"work":null,"queue":null}"#) }
+                return (200, data)
+            }
+            let previous = store.snapshotGeneration
+            var earlier = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let reconcile = Task { await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first") }
+            let staleReply = try #require(await earlier.next())
+            var later = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let refresh = Task { await store.refresh() }
+            let freshReply = try #require(await later.next())
+            staleReply(200, data)
+            #expect(await reconcile.value == false)
+            #expect(store.snapshotGeneration == previous)
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+            freshReply(200, data)
+            await refresh.value
+            #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first"))
+            #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+        }
+    }
+
+    @MainActor @Test("Replacing a completed read with a tool cannot make stale cards current")
+    func directedMacReadWaitsAcrossReplacement() async throws {
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let running = directedJob(14, marker: "b")
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, running) : (200, data) }
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan)
+            let done = directedJob(14, marker: "b", state: "done", cardIds: ["repeat"])
+            let prices = job(15, "Prices", lane: "work", kind: "tool", state: "done")
+            for value in [done, prices] {
+                let snapshot = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(value)"#)
+                store.takeLanes(of: try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8)))
+                let outcome = store.directedMacReadOutcome(scanID: "repeat", originalID: "first")
+                #expect(outcome?.kind == .running && outcome?.message == "Refreshing saved scans…")
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+            }
+            let newest = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(prices)"#)
+            LaneServer.handler = { _, _, _ in (200, newest) }
+            await store.refresh()
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first")?.kind == .review)
+            #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+        }
+    }
+
     @MainActor @Test("Uncertain directed reads stay blocked across rebuilds until Jobs reconciles and active jobs poll promptly")
     func directedMacReadUncertainReconciliation() async throws {
         for failure in [(URLError.timedOut.rawValue, ""), (500, #"{"error":"Interrupted"}"#),

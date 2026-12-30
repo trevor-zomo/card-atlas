@@ -824,6 +824,7 @@ extension AppStore {
     }
 
     private var macReadSnapshotIsCurrent: Bool {
+        if pendingMacResult?.source == collectionSource { return false }
         // A terminal poll can arrive before the snapshot carrying the saved results.
         guard let last = jobs.work, last.kind == "identities", !last.isRunning else { return true }
         let saved = state.jobs?.work ?? state.job
@@ -881,12 +882,6 @@ extension AppStore {
         let scan = card(withId: scanID)
         if scan == nil || scan?.duplicate == "rescan" { return nil }
         if entry.uncertain {
-            if let job = entry.job, job.isRunning {
-                let text = job.latestLogLine.isEmpty
-                    ? "Reading saved images on this Mac. Check Jobs before confirming the copy."
-                    : job.latestLogLine
-                return DirectedMacReadOutcome(target: target, kind: .running, message: text, job: job)
-            }
             return DirectedMacReadOutcome(
                 target: target,
                 kind: .uncertain,
@@ -944,19 +939,10 @@ extension AppStore {
                 directedMacReads.removeValue(forKey: target)
                 continue
             }
-            guard let tracked = entry.job, tracked.isRunning else {
-                if entry.uncertain, let tracked = entry.job, !tracked.isRunning, macReadSnapshotIsCurrent {
-                    entry.uncertain = false
-                    directedMacReads[target] = entry
-                }
-                continue
-            }
+            guard let tracked = entry.job, tracked.isRunning else { continue }
             if let workJob, workJob.sameRun(as: tracked) {
                 if workJob != tracked {
                     entry.job = workJob
-                    if !workJob.isRunning && entry.uncertain && macReadSnapshotIsCurrent {
-                        entry.uncertain = false
-                    }
                     directedMacReads[target] = entry
                 }
             } else {
@@ -1033,32 +1019,26 @@ extension AppStore {
             showToast("Couldn’t check Jobs. Reconnect and refresh before trying again.")
             return false
         }
+        let previous = snapshotGeneration
+        let request = refreshGeneration + 1
         await refresh()
-        guard isCurrent(client), source == collectionSource, connectionStatus.isOnline,
-              !pollDisconnected, macReadSnapshotIsCurrent else { return false }
-        guard var updated = directedMacReads[target] else { return true }
-        if let work = jobs.work, work.isRunning {
-            if work.kind == "identities", updated.beforeWork.map({ !work.sameRun(as: $0) }) ?? true {
-                updated.job = work
-                updated.superseded = false
-                directedMacReads[target] = updated
+        guard isCurrent(client), source == collectionSource, !Task.isCancelled, connectionStatus.isOnline,
+              refreshGeneration == request, snapshotGeneration != previous, !pollDisconnected,
+              macReadSnapshotIsCurrent, polledWork?.isRunning != true, jobs.work?.isRunning != true else {
+            return false
+        }
+        // A lost receipt cannot be recovered by guessing from job kind, order or card IDs.
+        // Two consistent observations can release the retry hold, never transfer control.
+        if let polledWork {
+            guard jobs.work?.sameRun(as: polledWork) == true, jobs.work?.state == polledWork.state else {
+                return false
             }
+        } else if jobs.work != nil {
             return false
         }
-        // Guard against a mid-job restart where /api/jobs reported a running job and /api/state returned nil.
-        if let polledWork, polledWork.isRunning, jobs.work == nil {
-            return false
-        }
-        if let work = jobs.work, work.kind == "identities",
-           updated.beforeWork.map({ !work.sameRun(as: $0) }) ?? true {
-            updated.job = work
-            updated.uncertain = false
-            updated.superseded = false
-            directedMacReads[target] = updated
-            pruneDirectedMacReads()
-        } else {
-            directedMacReads.removeValue(forKey: target)
-        }
+        guard let current = directedMacReads[target] else { return true }
+        guard current == entry else { return false }
+        directedMacReads.removeValue(forKey: target)
         return true
     }
 
@@ -1183,7 +1163,7 @@ extension AppStore {
             if let rescanTarget {
                 directedMacReads[rescanTarget] = TrackedMacRescanRead(
                     target: rescanTarget, version: plan.targets[0].version,
-                    job: job, beforeWork: before, uncertain: false, superseded: false
+                    job: job, uncertain: false, superseded: false
                 )
             }
             started(job, in: .work)
@@ -1202,7 +1182,7 @@ extension AppStore {
                 // Bind an uncertain outcome to this exact target and source until Jobs reconciliation.
                 directedMacReads[rescanTarget] = TrackedMacRescanRead(
                     target: rescanTarget, version: plan.targets[0].version,
-                    job: nil, beforeWork: before, uncertain: true, superseded: false
+                    job: nil, uncertain: true, superseded: false
                 )
             }
             // A missing receipt can still mean a running job. Only refresh, never resubmit.

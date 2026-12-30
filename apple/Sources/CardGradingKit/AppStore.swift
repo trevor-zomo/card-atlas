@@ -128,6 +128,13 @@ public final class AppStore: ObservableObject {
                 if !card.backFile.isEmpty { stamps[card.backFile] = card.imageStamp }
             }
             scanStamps = stamps
+            if let pending = pendingMacResult {
+                let saved = state.jobs?.work ?? state.job
+                if pending.source != collectionSource || pending.snapshot != snapshotGeneration
+                    || (saved?.sameRun(as: pending.job) == true && saved?.state == pending.job.state) {
+                    pendingMacResult = nil
+                }
+            }
             if !unsavedPairReviews.isEmpty, !restoringSnapshot {
                 reconcileUnsavedPairReviews(fromRefresh: reconcilingFromRefresh)
             }
@@ -192,8 +199,7 @@ public final class AppStore: ObservableObject {
         let target: DirectedMacReadTarget
         let version: String
         var job: JobStatus?
-        var beforeWork: JobStatus?
-        var uncertain: Bool
+        let uncertain: Bool
         var superseded: Bool
     }
 
@@ -210,9 +216,18 @@ public final class AppStore: ObservableObject {
     @Published var startingMacRead = false
     @Published var directedMacReads: [DirectedMacReadTarget: TrackedMacRescanRead] = [:]
 
+    // A poll may finish a read before the matching card snapshot is applied.
+    // Replacing the job in the work lane does not refresh the cards.
+    private(set) var pendingMacResult: (source: String, snapshot: Int, job: JobStatus)?
+
     /// The job of each lane: the one that is running there, or the last that did.
     @Published public internal(set) var jobs: LaneJobs = LaneJobs() {
         didSet {
+            if let work = jobs.work, work.kind == "identities", !work.isRunning {
+                let saved = state.jobs?.work ?? state.job
+                pendingMacResult = (saved?.sameRun(as: work) == true && saved?.state == work.state)
+                    ? nil : (collectionSource, snapshotGeneration, work)
+            }
             // Refreshes, uploads and cancellations can all replace the last visible job.
             guard !oldValue.sameFeeder(as: jobs) || scanJobSource != collectionSource else { return }
             pilotSelection = nil
@@ -386,7 +401,7 @@ public final class AppStore: ObservableObject {
     private var didBootstrap: Bool = false
     private var bootTask: Task<Void, Never>?
     private var lastRefreshAt: Date = .distantPast
-    private var refreshGeneration = 0 {
+    private(set) var refreshGeneration = 0 {
         didSet { finishStateRequest() }
     }
     private(set) var snapshotGeneration = 0
