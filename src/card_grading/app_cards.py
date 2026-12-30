@@ -1078,19 +1078,48 @@ def approved_turns(library: Path, rows: list[dict], turning: set[str]) -> frozen
                      and evidence_checks.joint_measurement(library, group))
 
 
+def _measurement_group_map(library: Path, rows: list[dict], *,
+                           protected: set[str] | None = None) -> dict[str, list[dict]]:
+    blocked = set(protection.shared(library, rows)) if protected is None else protected
+    return measurement_groups([r for r in rows if r["card_id"] not in blocked])
+
+
+def measurement_group_ids(library: Path, rows: list[dict], *,
+                          protected: set[str] | None = None) -> dict[str, list[str]]:
+    """Map each linked non-protected scan ID to its measurement group member IDs."""
+    return {cid: [s["card_id"] for s in group]
+            for cid, group in _measurement_group_map(library, rows, protected=protected).items()}
+
+
+def measurement_group_changes(library: Path, before: list[dict], after: list[dict],
+                              candidates: set[str] | None = None) -> set[str]:
+    """Return cards whose non-protected measurement group membership actually changed."""
+    if candidates is not None and not candidates:
+        return set()
+    m_before = measurement_group_ids(library, before)
+    m_after = measurement_group_ids(library, after)
+    ids = candidates if candidates is not None else {r["card_id"] for r in before} | {r["card_id"] for r in after}
+    return {cid for cid in ids if m_before.get(cid, []) != m_after.get(cid, [])}
+
+
 def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
-                     turned_groups: frozenset[frozenset[str]] = frozenset(), preserve=()) -> None:
+                     turned_groups: frozenset[frozenset[str]] = frozenset(), preserve=(),
+                     prior: list[dict] | dict[str, dict] | None = None, altered=()) -> None:
     """Replace findings for changed scans and every scan still confirmed as the same physical card."""
     from card_grading import evidence_checks, measurement_review
 
-    groups = same_card(rows)
-    affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
-    selected = [r for r in rows if r["card_id"] in affected and r["card_id"] not in preserve]
-    # The caller may have changed only a peer. Expansion can add an original
-    # whose inspection is still awaiting review or was explicitly undone.
-    kept = measurement_review.preserved_decisions(library, selected)
-    selected = [r for r in selected if r["card_id"] not in kept]
     protected_shared = set(protection.shared(library, rows))
+    groups = _measurement_group_map(library, rows, protected=protected_shared)
+    affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
+    candidates = [r for r in rows if r["card_id"] in affected]
+    # The caller may have changed only a peer. Expansion can add an original
+    # (or loose multi-pass group) whose inspection is still awaiting review or was explicitly undone.
+    kept = measurement_review.preserved_decisions(
+        library, candidates, rows=rows, prior=prior, protected=protected_shared, altered=altered,
+    )
+    selected = [r for r in candidates if r["card_id"] not in preserve and r["card_id"] not in kept]
+    if not selected:
+        return
     # An edit may refresh an approved assessment. For a pending, dismissed or
     # undone proposal, measure each scan separately until the collector accepts
     # the combined result in Measurement history.

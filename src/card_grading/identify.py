@@ -1032,7 +1032,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 if row["card_id"] not in immutable:
                     row[ALERT_COLUMN] = alert(row)
         working = [row.copy() if row["card_id"] in immutable else row for row in current]
-        to_measure.update(duplicates.mark_same_codes(working) - immutable)
+        detached = duplicates.mark_same_codes(working) - immutable
+        to_measure.update(app_cards.measurement_group_changes(library, before, current, detached))
         # A new identity can detach a scan or change which peer measurements
         # are used. Include both groupings, even when a peer was not a read target.
         measured = identity_review.measured_targets(current, to_measure, shared_before)
@@ -1047,7 +1048,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             keep = {old["card_id"] for old, new in zip(before, current, strict=True)
                     if old["card_id"] in to_measure and old["card_id"] not in turns and duplicates.original(old)
                     and measurement_review.independent_review(library, old, new)}
-            app_cards.remeasure_groups(library, current, to_measure, turned_groups=approvals, preserve=keep)
+            app_cards.remeasure_groups(library, current, to_measure, turned_groups=approvals,
+                                       preserve=keep, prior=before, altered=turns)
 
         def filled(row: dict) -> dict:
             return {column: value for column, value in row.items() if value}

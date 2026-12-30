@@ -42,6 +42,7 @@ from card_grading.app_cards import (
     intact_originals,
     intact_sources,
     load_places,
+    measurement_group_ids,
     remeasure_groups,
     same_card,
 )
@@ -867,8 +868,11 @@ def apply(app, options) -> dict:
                     row["rescan_target"] = row["same_as"]
                     duplicates.hold(row, "The original scan was repaired. Check the copy before linking again.")
                     affected.add(row["card_id"])
+            m_before = measurement_group_ids(app.library, rows)
             duplicates.mark_look_alikes(app.library, rows)
-            affected.update(duplicates.mark_same_codes(rows))
+            if detached := duplicates.mark_same_codes(rows):
+                m_after = measurement_group_ids(app.library, rows)
+                affected.update(cid for cid in detached if m_before.get(cid, []) != m_after.get(cid, []))
             shared = activity.shared_images(app.library, rows)
             affected -= shared
             # A detached rescan can be measured independently here. Its

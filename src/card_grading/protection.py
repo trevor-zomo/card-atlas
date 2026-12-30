@@ -146,28 +146,53 @@ def _has_independent_legacy_hold(library, member: dict, blocked_ids: set[str]) -
             and measurement_review._snapshot(member) == (measurement_review._OPTIONAL_DEFAULTS | expected))
 
 
-def missing_contributor(library, row: dict, group: list[dict]) -> bool:
-    """Restoring an older joint result requires every contributing scan to remain linked."""
+def receipts_within_group(library, row: dict, group: list[dict], *, check_individual: bool) -> bool:
+    """Each recorded stamp must come from a distinct participating scan.
+
+    A scan has multiple recognized historical algorithms. Two different
+    versions of its stamp never stand in for two different scans.
+    """
     from card_grading import scan_backing
 
+    for field in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT):
+        value = row.get(field, "")
+        if not isinstance(value, str):
+            return False
+        if not value:
+            continue
+        parts = value.split("|")
+        linked = len(parts) > 1
+        if not linked and not check_individual:
+            continue
+        if not parts[0] or parts != sorted(set(parts)) or len(parts) > len(group):
+            return False
+        # A review can contain earlier per-card readings or a shared
+        # assessment. An individual reading must belong to this scan.
+        remaining = set(parts)
+        for scan in group if linked else (row,):
+            if field == scan_backing.MEASURE_MEDIA:
+                candidates = _measurement_tokens_for(library, scan, row, linked=linked)
+            else:
+                candidates = {scan_backing.assessment_key(scan, row)}
+            matches = remaining & candidates
+            if len(matches) > 1:
+                return False
+            remaining.difference_update(matches)
+            if not remaining:
+                break
+        if remaining:
+            return False
+    return True
+
+
+def missing_contributor(library, row: dict, group: list[dict]) -> bool:
+    """Restoring an older joint result requires every contributing scan to remain linked."""
     members, saved = _run_members(library, row.get("measurement_revision") or "", row)
     if saved and members and len(members) > 1:
         # The saved review names the contributors even when an older
         # image lacks a digest. Eligibility still checks the files afresh.
         return not members.issubset(scan["card_id"] for scan in group)
-    for field in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT):
-        saved = (row.get(field) or "").split("|")
-        if len(saved) < 2:
-            continue
-        if len(saved) > len(group) or len(set(saved)) != len(saved) or "" in saved:
-            return True
-        if field == scan_backing.MEASURE_MEDIA:
-            present = {t for scan in group for t in _measurement_tokens_for(library, scan, row, linked=True)}
-        else:
-            present = {scan_backing.assessment_key(scan, row) for scan in group}
-        if not set(saved) <= present:
-            return True
-    return False
+    return not receipts_within_group(library, row, group, check_individual=False)
 
 
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],

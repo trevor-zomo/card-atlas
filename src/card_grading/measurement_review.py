@@ -716,30 +716,171 @@ def _request_members(ctx: _QueueContext, cid: str, record: dict):
     return None
 
 
-def independent_review(library: Path, row: dict, current: dict | None = None, *, records=None) -> bool:
-    """A peer edit cannot approve a pending check on the untouched original."""
-    if current is not None and (
-        not duplicates.original(current) or protection.held(current) or capture.pair_flagged(current)
-        or "|" in (current.get(scan_backing.MEASURE_MEDIA) or "") or row_binding(row) != row_binding(current)
-    ):
+def _unchanged_scans(old_scans: list[dict], new_scans: list[dict]) -> bool:
+    if not old_scans or len(old_scans) != len(new_scans):
         return False
-    cid = row["card_id"]
+    if [s["card_id"] for s in old_scans] != [s["card_id"] for s in new_scans]:
+        return False
+    if not duplicates.original(old_scans[0]) or not duplicates.original(new_scans[0]):
+        return False
+    if restrictions(old_scans) != restrictions(new_scans):
+        return False
+    return all(
+        not protection.held(old_s) and not protection.held(new_s)
+        and not capture.pair_flagged(old_s) and not capture.pair_flagged(new_s)
+        and row_binding(old_s) == row_binding(new_s)
+        for old_s, new_s in zip(old_scans, new_scans, strict=True)
+    )
+
+
+def _prior_by_id(library: Path, prior: list[dict] | dict[str, dict] | None) -> dict[str, dict]:
+    if prior is None:
+        return {
+            cid: row for cid, raw in catalogue.review_data(library, "SELECT card_id, data_json FROM cards ORDER BY seq")
+            if isinstance(cid, str) and cid and (row := _decision_data(raw, dict))
+        }
+    if isinstance(prior, dict):
+        return prior
+    return {row["card_id"]: row for row in prior if row.get("card_id")}
+
+
+def _independent_review_members(library: Path, row: dict, current: dict | None = None, *, records=None,
+                                group: list[dict] | None = None, current_group: list[dict] | None = None,
+                                protected: set[str] | None = None) -> list[str]:
+    """Return all member IDs of an active, untouched independent review, or [] if none applies."""
+    cid = row.get("card_id") or ""
+    if not cid or not duplicates.original(row) or protection.held(row) or capture.pair_flagged(row):
+        return []
     record = (queue_records(library) if records is None else records).get(cid)
-    return bool(record and record.get("reason") and not record.get("manual")
-                and _request_members(record._context, cid, record) == [cid]
-                and active(row, record, library=library, group=[row], cached=False))
+    if not record or not record.get("reason") or record.get("manual"):
+        return []
+    ctx = getattr(record, "_context", None)
+    if ctx is None:
+        return []
+    members = _request_members(ctx, cid, record)
+    if not isinstance(members, list) or not members or members[0] != cid:
+        return []
+    if current is not None and current_group is None and len(members) > 1:
+        return []
+    if protected and not protected.isdisjoint(members):
+        return []
+    old_scans = _resolve_group_scans(library, row, members, group)
+    if old_scans is None:
+        return []
+    if current is not None:
+        new_scans = _resolve_group_scans(library, current, members, current_group or [current])
+        if new_scans is None or not _unchanged_scans(old_scans, new_scans):
+            return []
+    else:
+        new_scans = old_scans
+    if not all(protection.receipts_within_group(library, s, new_scans, check_individual=True) for s in new_scans):
+        return []
+    if not active(row, record, library=library, group=old_scans, cached=False):
+        return []
+    return list(members)
 
 
-def preserved_decisions(library: Path, selected: list[dict]) -> set[str]:
-    """Check the expanded group after a peer edit, before replacing any single-pass result."""
-    candidates = {r["card_id"]: [r] for r in selected if duplicates.original(r)
-                  and not protection.held(r) and not capture.pair_flagged(r)
-                  and "|" not in (r.get(scan_backing.MEASURE_MEDIA) or "")}
-    if not candidates:
+def independent_review(library: Path, row: dict, current: dict | None = None, *, records=None,
+                       group: list[dict] | None = None, current_group: list[dict] | None = None) -> bool:
+    """A peer edit cannot approve a pending check on the untouched original."""
+    return bool(_independent_review_members(
+        library, row, current, records=records, group=group, current_group=current_group,
+    ))
+
+
+def preserved_decisions(library: Path, selected: list[dict], *, rows: list[dict] | None = None,
+                        prior: list[dict] | dict[str, dict] | None = None,
+                        protected: set[str] | None = None, altered=()) -> set[str]:
+    """Check expanded measurement groups after a peer edit before replacing untouched decisions."""
+    source_rows = selected if rows is None else rows
+    blocked = set(protection.shared(library, source_rows)) if protected is None else set(protected)
+    post_groups = _groups([r for r in source_rows if r["card_id"] not in blocked])
+    by_id = {r["card_id"]: r for r in source_rows if r.get("card_id")}
+    selected_ids = {r["card_id"] for r in selected if r.get("card_id")}
+    roots = {}
+    for cid in selected_ids:
+        row = by_id.get(cid)
+        if not row or protection.held(row) or capture.pair_flagged(row) or cid in blocked:
+            continue
+        root = row.get("same_as") if row.get("duplicate") == duplicates.RESCAN else cid
+        if root and root in post_groups and duplicates.original(post_groups[root][0]):
+            roots[root] = post_groups[root]
+    if not roots:
         return set()
+
     records = queue_records(library)
-    kept = {cid for cid, (row,) in candidates.items() if independent_review(library, row, records=records)}
-    return kept | _undone_first(library, candidates, candidates.keys() - kept, records, cached=False)
+    if not records and not catalogue.review_data(library, "SELECT 1 FROM measurement_runs LIMIT 1"):
+        return set()
+    old_by_id = _prior_by_id(library, prior)
+    has_prior = prior is not None or bool(old_by_id)
+    old_blocked = set(protection.shared(library, list(old_by_id.values()))) if old_by_id else set()
+    prior_groups = _groups([r for r in old_by_id.values() if r["card_id"] not in old_blocked]) if old_by_id else {}
+    excluded = blocked | old_blocked | set(altered)
+
+    kept: set[str] = set()
+    unmeasured_roots: dict[str, list[dict]] = {}
+
+    for root, new_group in roots.items():
+        if root in excluded:
+            continue
+        if has_prior:
+            old_row = old_by_id.get(root)
+            if old_row is None:
+                continue
+            members = _independent_review_members(
+                library, old_row, new_group[0], records=records,
+                group=prior_groups.get(root), current_group=new_group,
+                protected=excluded,
+            )
+        else:
+            members = _independent_review_members(
+                library, new_group[0], records=records, group=new_group, protected=excluded,
+            )
+        if members:
+            kept.update(members)
+            continue
+        if not any(new_group[0].get(k) for k in MEASURE_COLUMNS):
+            unmeasured_roots[root] = new_group
+
+    if unmeasured_roots:
+        remaining = set(unmeasured_roots)
+        for _, _, change in _kept_decisions(library, remaining, states=("undone", "pending"), cached=False):
+            cid = change["card_id"]
+            if cid not in remaining:
+                continue
+            members = list(change["before"])
+            if not members or members[0] != cid or not excluded.isdisjoint(members):
+                continue
+            new_group = unmeasured_roots[cid]
+            new_scans = _resolve_group_scans(library, new_group[0], members, new_group)
+            if new_scans is None:
+                continue
+            if has_prior:
+                old_row = old_by_id.get(cid)
+                prior_group = prior_groups.get(cid)
+                if old_row is None:
+                    continue
+                old_scans = _resolve_group_scans(library, old_row, members, prior_group)
+                if old_scans is None or not _unchanged_scans(old_scans, new_scans):
+                    continue
+            else:
+                old_scans = new_scans
+                prior_group = None
+            if change.get("state") == "pending" and _cut_preview_outdated(library, change, old_scans):
+                continue
+            try:
+                _check(library, change, old_scans, records=records, listing=False)
+            except ApiError:
+                continue
+            if (prior_group and [s["card_id"] for s in prior_group] != members
+                    and _hold_id(prior_group[0], records, library=library,
+                                 group=prior_group, cached=False) != change.get("hold_run", "")):
+                continue
+            kept.update(members)
+            remaining.remove(cid)
+            if not remaining:
+                break
+    return kept
 
 
 def carry_undos(library: Path, db, old: dict, new: dict, changed) -> None:
@@ -762,14 +903,27 @@ def carry_undos(library: Path, db, old: dict, new: dict, changed) -> None:
     for rid, index, change in _kept_decisions(library, wanted, states=("undone",), cached=False):
         cid = change["card_id"]
         if previous is None:
-            previous, current = _groups(list(old.values())), _groups(list(new.values()))
+            old_rows, new_rows = list(old.values()), list(new.values())
+            old_blocked = set(protection.shared(library, old_rows))
+            new_blocked = set(protection.shared(library, new_rows))
+            previous = _groups([r for r in old_rows if r["card_id"] not in old_blocked])
+            current = _groups([r for r in new_rows if r["card_id"] not in new_blocked])
             records = queue_records(library)
-        before, after = previous.get(cid), current.get(cid)
-        if (not before or not after or restrictions(before) != restrictions(after)
-                or [r["card_id"] for r in before] != [r["card_id"] for r in after]
-                or [row_binding(r) for r in before] != [row_binding(r) for r in after]):
+        after = current.get(cid)
+        prior_group = previous.get(cid)
+        if not after or not prior_group:
+            continue
+        before = _resolve_group_scans(library, old[cid], [r["card_id"] for r in after], prior_group)
+        if not before or not _unchanged_scans(before, after):
+            continue
+        if all(a.get("card_code") == b.get("card_code") and _mini(a) == _mini(b)
+               for a, b in zip(before, after, strict=True)):
             continue
         if change.get("_undone_sources") and all(_mini(a) == _mini(b) for a, b in zip(before, after, strict=True)):
+            continue
+        if ([r["card_id"] for r in prior_group] != [r["card_id"] for r in before]
+                and _hold_id(prior_group[0], records, library=library,
+                             group=prior_group, cached=False) != change.get("hold_run", "")):
             continue
         signature = _scan_signature(library, after)
         try:
@@ -837,7 +991,11 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
                   if cid in relabelled and cid not in changes and rec.get("reason")}
     if not candidates:
         return changes
-    previous, current = _groups(list(old.values())), _groups(list(new.values()))
+    old_rows, new_rows = list(old.values()), list(new.values())
+    old_blocked = set(protection.shared(library, old_rows))
+    new_blocked = set(protection.shared(library, new_rows))
+    previous = _groups([r for r in old_rows if r["card_id"] not in old_blocked])
+    current = _groups([r for r in new_rows if r["card_id"] not in new_blocked])
     for cid, rec in candidates.items():
         entry = _request_run(ctx, cid, rec)
         if not entry or cid not in previous or cid not in current:
@@ -855,7 +1013,8 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
         if "binding" in rec and all(_mini(a) == _mini(b) for a, b in zip(before, after, strict=True)):
             continue
         signature = _scan_signature(library, after)
-        if active(old[cid], _QueueRecord(rec, ctx), group=previous[cid], cached=False):
+        if (active(old[cid], _QueueRecord(rec, ctx), group=previous[cid], cached=False)
+                and signature == _scan_signature(library, after)):
             changes[cid] = rec | {"binding": row_binding(new[cid]), "image": new[cid].get("image_revision") or "",
                                   "group": members, "signature": signature}
     return changes

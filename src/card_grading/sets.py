@@ -1239,12 +1239,14 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
             detached_peers = duplicates.linked_owners(probed, detached)
             for rel, stamp in _snapshot_media_stamps(resolved_root, probed, detached_peers).items():
                 observed_stamps.setdefault(rel, stamp)
-            # A correction can detach a later rescan from an original whose
-            # first pass is still awaiting review. Do not silently remeasure it.
-            keep = {old["card_id"] for old, new in zip(rows, staged, strict=True)
-                    if old.get("card_id") in detached and duplicates.original(old)
-                    and measurement_review.independent_review(resolved_root, old, new)}
-            app_cards.remeasure_groups(resolved_root, staged, detached, preserve=keep)
+            to_remeasure = app_cards.measurement_group_changes(resolved_root, rows, staged, detached)
+            if to_remeasure:
+                # A correction can detach a later rescan from an original whose
+                # first pass is still awaiting review. Do not silently remeasure it.
+                keep = {old["card_id"] for old, new in zip(rows, staged, strict=True)
+                        if old.get("card_id") in to_remeasure and duplicates.original(old)
+                        and measurement_review.independent_review(resolved_root, old, new)}
+                app_cards.remeasure_groups(resolved_root, staged, to_remeasure, preserve=keep, prior=rows)
         # A newly disputed donor, broken receipt on a mutated row, or replaced source photo
         # invalidates this pass. Recompute the entire proposal, including load inference and sizes.
         if resolved_root is not None:

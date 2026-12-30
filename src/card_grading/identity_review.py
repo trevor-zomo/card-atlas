@@ -34,6 +34,7 @@ from card_grading.app_cards import (
     clean_field,
     intact_sources,
     measure_centering,
+    measurement_group_ids,
     measurement_groups,
     remeasure_groups,
     same_card,
@@ -848,8 +849,13 @@ def apply_identity(app, row, record, fields, *, checked_pair=False):
 
 
 def refresh_links(library, rows) -> set[str]:
+    m_before = measurement_group_ids(library, rows)
     if detached := duplicates.mark_same_codes(rows):
-        remeasure_groups(library, rows, detached)
+        m_after = measurement_group_ids(library, rows)
+        changed = {cid for cid in detached if m_before.get(cid, []) != m_after.get(cid, [])}
+        if changed:
+            remeasure_groups(library, rows, changed)
+        return changed
     return detached
 
 

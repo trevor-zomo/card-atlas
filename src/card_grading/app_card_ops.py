@@ -70,6 +70,7 @@ from card_grading.app_cards import (
     intact_sources,
     load_places,
     measure_centering,
+    measurement_group_ids,
     pass_issue,
     photo_groups,
     remeasure_groups,
@@ -603,6 +604,7 @@ class CardOpsMixin:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
+            m_before = measurement_group_ids(self.library, rows) if before else {}
             prior = {s["card_id"]: dict(s) for s in before.get(card_id, ()) if duplicates.original(s)}
             before_quotes = {other["card_id"]: _guide_quote(other) for other in before.get(card_id, [row])}
             was_cut = capture.is_cut_off(row)
@@ -649,10 +651,14 @@ class CardOpsMixin:
             if (not protection.held(row) and (was_cut != capture.is_cut_off(row)
                     or (was_disputed != capture.pair_flagged(row) and card_id in after))):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
-            changed_groups = [other for other in rows
-                              if other["card_id"] in recheck
-                              or [scan["card_id"] for scan in before.get(other["card_id"], [])]
-                              != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
+            m_after = measurement_group_ids(self.library, rows) if after else {}
+            changed_groups = [
+                other for other in rows
+                if other["card_id"] in recheck
+                or ([scan["card_id"] for scan in before.get(other["card_id"], [])]
+                    != [scan["card_id"] for scan in after.get(other["card_id"], [])]
+                    and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], []))
+            ]
             measured = set()
             if changed_groups or unprotected:
                 shared_before = activity.shared_images(self.library, rows)
@@ -954,6 +960,7 @@ class CardOpsMixin:
                 if observed:
                     observed.will_turn(saved, rotations, row)
                 before = same_card(rows)
+                m_before = measurement_group_ids(self.library, rows) if before else {}
                 previous_quote = prices.quote_identity(row)
                 row.update(candidate)
                 for side, deg in rotations.items():
@@ -989,13 +996,17 @@ class CardOpsMixin:
                         prices.price_row(row, self.library)
                 duplicates.mark_same_codes(rows)
                 after = same_card(rows)
-                to_measure = {other["card_id"] for other in rows
-                              if [scan["card_id"] for scan in before.get(other["card_id"], [])]
-                              != [scan["card_id"] for scan in after.get(other["card_id"], [])]}
+                m_after = measurement_group_ids(self.library, rows) if after else {}
+                to_measure = {
+                    other["card_id"] for other in rows
+                    if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                    != [scan["card_id"] for scan in after.get(other["card_id"], [])]
+                    and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], [])
+                }
                 if rotated:
                     row["image_revision"] = uuid.uuid4().hex
                     grader.clear_grade_from_row(row)
-                    to_measure.update(scan["card_id"] for scan in after.get(card_id, [row]))
+                    to_measure.update(m_after.get(card_id, [card_id]) if not protection.held(row) else (card_id,))
                 measured = set()
                 if to_measure:
                     shared_before = activity.shared_images(self.library, rows)
@@ -1078,7 +1089,7 @@ class CardOpsMixin:
                     capture.swap_sides(self.library, row)
                 except capture.CaptureError as error:
                     raise ApiError(str(error)) from error
-                before = same_card(rows)
+                m_before = measurement_group_ids(self.library, rows)
                 sides_changed(row, read_again=False)
                 if row.get(reader_images.MEDIA):
                     reader_images.bind(self.library, row)
@@ -1086,10 +1097,8 @@ class CardOpsMixin:
                 row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
                 duplicates.mark_look_alikes(self.library, rows, again=True)
                 duplicates.mark_same_codes(rows)
-                after = same_card(rows)
-                to_measure = {row["card_id"]}
-                for group in (before.get(card_id, []), after.get(card_id, [])):
-                    to_measure.update(scan["card_id"] for scan in group)
+                m_after = measurement_group_ids(self.library, rows)
+                to_measure = {row["card_id"], *m_before.get(card_id, ()), *m_after.get(card_id, ())}
                 shared_before = activity.shared_images(self.library, rows)
                 remeasure_groups(self.library, rows, to_measure)
                 measured = identity_review.measured_targets(rows, to_measure, shared_before)
@@ -1223,6 +1232,7 @@ class CardOpsMixin:
             wanted = set(ids)
             copy_positions.check_change(self.library, rows, wanted)
             before = same_card(rows)
+            m_before = measurement_group_ids(self.library, rows) if before else {}
             removed = [r for r in rows if r["card_id"] in wanted]
             remaining = [r for r in rows if r["card_id"] not in wanted]
             for other in remaining:
@@ -1232,9 +1242,13 @@ class CardOpsMixin:
             duplicates.take_back(remaining, removed)
             duplicates.mark_same_codes(remaining)
             after = same_card(remaining)
-            affected = [other for other in remaining
-                        if [scan["card_id"] for scan in before.get(other["card_id"], [])]
-                        != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
+            m_after = measurement_group_ids(self.library, remaining) if after else {}
+            affected = [
+                other for other in remaining
+                if [scan["card_id"] for scan in before.get(other["card_id"], [])]
+                != [scan["card_id"] for scan in after.get(other["card_id"], [])]
+                and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], [])
+            ]
             if affected:
                 remeasure_groups(self.library, remaining, {r["card_id"] for r in affected})
             paths = set()
@@ -1309,15 +1323,20 @@ class CardOpsMixin:
                 waiting = sum(duplicates.pending(row) for row in changed)
             else:
                 before = same_card(rows)
+                m_before = measurement_group_ids(self.library, rows) if before else {}
                 for row in changed:
                     rescan_center.check_separate(self.library, row, rows)
                 for row in changed:
                     row[duplicates.DUPLICATE_COLUMN] = decision
                 duplicates.take_back(rows)
                 after = same_card(rows)
-                again = [row for row in rows
-                         if [other["card_id"] for other in before.get(row["card_id"], [])]
-                         != [other["card_id"] for other in after.get(row["card_id"], [])]]
+                m_after = measurement_group_ids(self.library, rows) if after else {}
+                again = [
+                    row for row in rows
+                    if [other["card_id"] for other in before.get(row["card_id"], [])]
+                    != [other["card_id"] for other in after.get(row["card_id"], [])]
+                    and m_before.get(row["card_id"], []) != m_after.get(row["card_id"], [])
+                ]
                 again_ids = {r["card_id"] for r in again}
                 measured = set()
                 if again_ids:
