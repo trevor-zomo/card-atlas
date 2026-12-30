@@ -1226,3 +1226,72 @@ def test_measurement_undo_keeps_new_pulls_and_hides_undo_record_from_history(tmp
         restored = measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])["place1"]
         assert restored == request | {"pulled": True, "pulled_revision": run["id"]}
         assert not any(key.startswith("_") for key in measurement_review.history(tmp_path, run["id"])["changes"][0])
+
+
+@pytest.mark.parametrize("kind", ["manual", "legacy", "early", "detached"])
+def test_an_excluded_protected_peer_cannot_clear_the_independent_request(tmp_path, monkeypatch, kind):
+    root = _make_card_row(tmp_path, "src1")
+    app_cards.measure_centering(tmp_path, [root])
+    peer = _make_card_row(tmp_path, "src2", duplicate="rescan", same_as="src1", protection="manual", shade=3)
+    app.write_catalogue(tmp_path, [], [root, peer])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        if kind == "manual":
+            request = {"stamp": root["scanned_at"], "manual": True, "priority": 0,
+                       "reason": "Check this corner.", "locations": ["front top-left corner"]}
+        else:
+            _force_warning(api, monkeypatch, "src1")
+            request = _strip_new_queue_fields(tmp_path, "src1")
+            if kind != "legacy":
+                request.pop("hold_run", None)
+                request.pop("grading_hold", None)
+                request["priority"] = 0
+        catalogue.commit_review(tmp_path, lambda db: measurement_review.save_record(db, "src1", request))
+        assert measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])["src1"] == request
+        if kind == "detached":
+            result = api.update_card("src1", {"player": "CORRECTED PLAYER"})
+        else:
+            result = api.update_card("src2", {"protection": ""})
+        rows = app.read_catalogue(tmp_path)[1]
+        current = measurement_review.queue_records(tmp_path)["src1"]
+        assert measurement_review.active(rows[0], current, library=tmp_path)
+        assert current["reason"] == request["reason"]
+        if kind != "manual":
+            assert evidence_checks.holds(tmp_path, rows, grading=True)["src1"] == "measurement_hold"
+        if kind == "detached":
+            # The detached pass still awaits a decision. Do not ask the owner for a third pass.
+            assert "src1" in capture.saved_targets(tmp_path, rows)
+            assert "src1" not in measurement_review.requests(tmp_path, rows)
+        else:
+            assert measurement_review.requests(tmp_path, rows)["src1"] == current
+        activity.undo(api, {"id": result["activity_id"]})
+        assert measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])["src1"] == request
+
+
+def test_reused_protected_face_withdraws_its_contribution_to_an_approved_pair(tmp_path, monkeypatch):
+    first = _make_card_row(tmp_path, "mr1", front_clip="top", back_clip="", upside_down=False)
+    app_cards.measure_centering(tmp_path, [first])
+    peer = _make_card_row(tmp_path, "mr2", front_clip="bottom", back_clip="", upside_down=False, shade=2,
+                          scanned_at="2026-02-02T10:00:02", duplicate="rescan", same_as="mr1")
+    third = _make_card_row(tmp_path, "mr3", front_clip="bottom", back_clip="", upside_down=False, shade=2,
+                           scanned_at="2026-02-03T10:00:03", player="OTHER PLAYER", card_number="99",
+                           card_code="1981-TOPPS-99-OTHER")
+    (tmp_path / third["front_file"]).write_bytes((tmp_path / peer["front_file"]).read_bytes())
+    third["front_input_sha256"] = peer["front_input_sha256"]
+    app.write_catalogue(tmp_path, [], [first, peer, third])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        run = _preview(api, scope="card", card_id="mr1")
+        measurement_review.decide(api, dict(run_id=run["id"], action="apply", card_ids=["mr1"]))
+        _force_warning(api, monkeypatch, "mr1")
+        before = app.read_catalogue(tmp_path)[1]
+        warning = measurement_review.queue_records(tmp_path)["mr1"]
+        assert before[0]["corners_seen"] == "4"
+        result = api.update_card("mr3", {"protection": "manual"})
+        original, reused, donor = app.read_catalogue(tmp_path)[1]
+        assert reused["protection"] == "reused" and donor["protection"] == "manual"
+        assert not reused["corners_seen"] and not reused["scan_grade"]
+        assert original["corners_seen"] == "2"
+        assert not measurement_review.queue_records(tmp_path).get("mr1", {}).get("reason")
+        activity.undo(api, {"id": result["activity_id"]})
+        restored = app.read_catalogue(tmp_path)[1]
+        assert restored[0]["corners_seen"] == "4" and not restored[1].get("protection")
+        assert measurement_review.queue_records(tmp_path)["mr1"] == warning

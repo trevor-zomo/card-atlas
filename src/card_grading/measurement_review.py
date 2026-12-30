@@ -613,7 +613,7 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
         if cid not in old:
             continue
         parent = original(old[cid])
-        if parent and parent != original(new.get(cid, {})):
+        if parent and parent != original(new.get(cid, {})) and not protection.held(old[cid]):
             detached.add(parent)
         if cid not in new:
             continue
@@ -635,10 +635,15 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
         if not rec.get("reason"):
             continue
         members = rec.get("group")
-        if cid in protected and (not isinstance(members, list) or cid in protected[cid]
-                                 or any(isinstance(key, str) and key in protected[cid] for key in members)):
-            changes[cid] = None
-        elif cid in detached and not members and not rec.get("hold_run"):
+        # Older requests have no member list. An already-protected peer
+        # could not have supplied the parent's earlier physical measurements.
+        if cid in protected:
+            touched = protected[cid]
+            contributors = ({key for key in members if isinstance(key, str)} if isinstance(members, list)
+                            else {key for key in touched if not protection.held(old[key])})
+            if cid in touched or not touched.isdisjoint(contributors):
+                changes[cid] = None
+        if cid in detached and not members and not rec.get("hold_run"):
             changes[cid] = None
     candidates = {cid: rec for cid, rec in records.items()
                   if cid in relabelled and cid not in changes and rec.get("reason")}

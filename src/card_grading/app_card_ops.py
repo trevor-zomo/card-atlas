@@ -58,7 +58,6 @@ from card_grading.app_cards import (
     CORNER_CROP_FRACTION,
     EDITABLE_FIELDS,
     KEPT_APART_COLUMN,
-    MEASURE_COLUMNS,
     SUBMISSION_COLUMNS,
     TRIAGE_COLUMN,
     approved_turns,
@@ -594,17 +593,16 @@ class CardOpsMixin:
                 rescan_center.check_separate(self.library, row, rows)
             change(row)
             protection_changed = was_protected != protection.held(row)
+            repeated = set()
             if protection.held(row) and row["protection"] != previous_protection:
-                protection.mark_repeats(self.library, rows, {card_id})
+                repeated = protection.mark_repeats(self.library, rows, {card_id})
             elif previous_protection == protection.REUSED and not protection.held(row):
                 if owner := protection.shared(self.library, rows).get(card_id):
                     raise ApiError(f"Check the protected image on {owner} before marking this copy loose.",
                                    HTTPStatus.CONFLICT)
-            if protection_changed:
-                if row.get("protected_input_sha256"):
-                    row["protected_input_sha256"] = ""
-                grader.clear_grade_from_row(row)
-                row.update(dict.fromkeys((*MEASURE_COLUMNS, "measurement_revision"), ""))
+            if protection_changed and row.get("protected_input_sha256"):
+                row["protected_input_sha256"] = ""
+            protection.withdraw_measurements(rows, repeated | ({card_id} if protection_changed else set()))
             queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
             duplicates.take_back(rows)
             if new_code:
@@ -619,7 +617,7 @@ class CardOpsMixin:
                 if joined:
                     run = rescan_center.commit_links(self, columns, rows, joined)
                     return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
-            recheck = set()
+            recheck = set(repeated)
             if (protection_changed or was_cut != capture.is_cut_off(row)
                     or (was_disputed != capture.pair_flagged(row) and card_id in after)):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))

@@ -34,13 +34,14 @@ def shared(library, rows: list[dict], *, index=None) -> dict[str, str]:
     return {cid: next(iter(matches.values())) for cid, matches in copies.items()}
 
 
-def mark_repeats(library, rows: list[dict], changed: set[str]) -> None:
-    """Persist the warning with the import or edit, so losing the donor cannot unlock the copy."""
+def mark_repeats(library, rows: list[dict], changed: set[str]) -> set[str]:
+    """Mark all affected copies and report which scans just stopped supplying evidence."""
     if len(rows) < 2 or not any(held(r) for r in rows):
         from card_grading.page_history import deleted_owners
         if not rows or not deleted_owners(library):
-            return
+            return set()
     from card_grading.page_identity import protected_copies
+    marked = set()
     copies = protected_copies(library, rows, include_repeats=True)
     for row in rows:
         cid = row["card_id"]
@@ -48,9 +49,24 @@ def mark_repeats(library, rows: list[dict], changed: set[str]) -> None:
         if not matches or held(row) or (cid not in changed and changed.isdisjoint(matches.values())):
             continue
         row["protection"] = REUSED
+        marked.add(cid)
         # A shared front does not turn a different back into a protected source.
         if len(matches) == 1:
             row["protected_input_sha256"] = next(iter(matches))
+    return marked
+
+
+def withdraw_measurements(rows: list[dict], changed: set[str]) -> None:
+    """Clear derived grades in a reversible edit, keeping the protected face's source digest."""
+    if not changed:
+        return
+    from card_grading import grader
+    from card_grading.app_cards import MEASURE_COLUMNS
+
+    for row in rows:
+        if row["card_id"] in changed:
+            grader.clear_grade_from_row(row)
+            row.update(dict.fromkeys((*MEASURE_COLUMNS, "measurement_revision"), ""))
 
 
 def check_image(library, rows: list[dict], row: dict) -> bool:
