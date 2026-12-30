@@ -460,24 +460,70 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
     return None if borders and borders.landmark_conflict else borders
 
 
+def _backing_mask(strip: np.ndarray) -> np.ndarray:
+    """Light, neutral-to-cool scanner backing, excluding bare or printed white/cream card ink."""
+    low, high = strip.min(axis=2), strip.max(axis=2)
+    spread = high - low
+    blue = np.subtract(strip[:, :, 2], strip[:, :, 0], dtype=np.int16)
+    white = (high >= WHITE_MIN) & (spread <= WHITE_SPREAD) & (blue <= WHITE_BLUE)
+    return (low >= DARK_BACKING_MIN) & (low < 250) & (spread < CARD_COLOUR) & ~white
+
+
 def frame_backing(pixels: np.ndarray, side: str, inset: int) -> bool:
-    """Distinguish backing just outside the paper from black rotation fill.
+    """Distinguish backing just outside the paper from black rotation fill or edge lettering.
 
     This check only determines whether a clipped width needs to be marked
     inferred. It does not award a corner, a margin or a scanner receipt.
     """
     if inset <= 0:
         return False
-    # Use the central part of the same edge as the print profiles. There
-    # may be fill further out, followed by a real band of scanner backing.
+    # Inspect the strip immediately outside the detected card edge across both
+    # the centre and outer flanks. Real scanner backing continues past the
+    # header lettering zone, whereas printed lettering sits between coloured or
+    # dark border flanks and never matches a straight physical card edge.
     lines = pixels if side in ("top", "bottom") else pixels.transpose(1, 0, 2)
     if side in ("right", "bottom"):
         lines = lines[::-1]
     width = lines.shape[1]
-    strip = lines[max(0, inset - 3):inset, 3 * width // 10:7 * width // 10]
-    low, high = strip.min(axis=2), strip.max(axis=2)
-    visible = (low >= DARK_BACKING_MIN) & (low < 250) & (high - low < CARD_COLOUR)
-    return bool(visible.size and visible.mean() >= .5)
+    band = lines[max(0, inset - 3):inset]
+    if not band.size:
+        return False
+    backing = _backing_mask(band)
+    c0, c1 = 3 * width // 10, 7 * width // 10
+    center = backing[:, c0:c1]
+    if not center.size or center.mean() < 0.5:
+        return False
+    f0, f1 = int(width * 0.08), int(width * 0.92)
+    left_back, right_back = backing[:, f0:c0], backing[:, c1:f1]
+    if not left_back.size or not right_back.size or max(left_back.mean(), right_back.mean()) < 0.5:
+        return False
+    low, high = band.min(axis=2), band.max(axis=2)
+    card_ink = (((high - low) >= CARD_COLOUR) | (high < DARK_BORDER_MAX)) & (high >= FILL_DARK)
+    if min(card_ink[:, f0:c0].mean(), card_ink[:, c1:f1].mean()) >= 0.15:
+        return False
+    return True
+
+
+def _framed_edge(card: np.ndarray, side: str,
+                 card_share: np.ndarray, white_share: np.ndarray, surround: int) -> tuple[int | None, int | None]:
+    """Locate the card onset and solid-border start, stepping back across flanked edge lettering."""
+    border_start = next((at for at in range(surround) if card_share[at] >= 0.5), None)
+    if border_start is None:
+        return None, None
+    lines = card if side in ("top", "bottom") else card.T
+    if side in ("right", "bottom"):
+        lines = lines[::-1]
+    span = lines.shape[1]
+    c0, c1 = (3 * span // 10, 7 * span // 10) if side in ("top", "bottom") else (span // 4, 3 * span // 4)
+    f0, f1 = int(span * 0.08), int(span * 0.92)
+    edge = border_start
+    if c0 > f0 and f1 > c1:
+        left_flank = lines[:border_start, f0:c0].mean(axis=1)
+        right_flank = lines[:border_start, c1:f1].mean(axis=1)
+        while (edge > 0 and card_share[edge - 1] + white_share[edge - 1] >= 0.5
+               and left_flank[edge - 1] >= 0.2 and right_flank[edge - 1] >= 0.2):
+            edge -= 1
+    return edge, border_start
 
 
 def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
@@ -489,9 +535,9 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
     made_up = ""
     for side, (white_share, card_share) in _profiles(down, across, white, card):
         surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * FRAME_SEARCH_FRACTION)
-        edge = next((at for at in range(surround) if card_share[at] >= 0.5), None)
-        line = None if edge is None else next(
-            (at for at in range(edge, limit) if white_share[at] >= WHITE_LINE_FRACTION), None)
+        edge, border_start = _framed_edge(card, side, card_share, white_share, surround)
+        line = None if border_start is None else next(
+            (at for at in range(border_start, limit) if white_share[at] >= WHITE_LINE_FRACTION), None)
         # (the border at which the scan began may be all but gone, on a card that is off centre that way:
         # what the scan did not show of it is made up below)
         clipped = side == start and edge is not None and not frame_backing(frame.pixels, side, edge)
@@ -568,22 +614,33 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
     height, width = frame.brightest.shape
     white = frame.white(DARK_WHITE_BLUE)
     dark = (frame.brightest < DARK_BORDER_MAX) & (frame.spread < CARD_COLOUR)
-    zero = frame.brightest <= DARK_FILL_MAX
+    fill = frame.brightest < FILL_DARK
     backing = (frame.spread < CARD_COLOUR) & (frame.darkest >= DARK_BACKING_MIN) & ~white
     down, across = slice(int(height * 0.25), int(height * 0.80)), slice(int(width * 0.15), int(width * 0.85))
-    profiles = _profiles(down, across, white, dark, zero, backing)
+    profiles = _profiles(down, across, white, dark, fill, backing)
     borders, marks = {}, {}
     strong_frame = True
-    for side, (white_share, dark_share, zero_share, backing_share) in profiles:
+    for side, (white_share, dark_share, fill_share, backing_share) in profiles:
         white_threshold = DARK_SIDE_WHITE_FRACTION if side in ("left", "right") else DARK_END_WHITE_FRACTION
         surround, limit = int(len(dark_share) * MAX_SURROUND_FRACTION), int(len(dark_share) * FRAME_SEARCH_FRACTION)
         scan_from = 0
-        # A crooked leading edge can have pure-black warp fill outside the scanner's backing: step
-        # past both when a strip of backing separates the warp fill from the black border.
-        if zero_share[0] >= 0.3:
-            first_backing = next((at for at in range(surround) if backing_share[at] >= 0.5), None)
+        # A crooked leading edge can have dark warp fill (including JPEG-ringed
+        # black fill) outside the scanner's backing: step past both when a real
+        # strip of backing separates the warp fill from the black border before
+        # any white picture rule.
+        if fill_share[0] >= 0.3:
+            # Stop before a real printed white frame rule (>= 2 consecutive rows),
+            # without letting a single JPEG chroma-subsampled fringe row at the
+            # fill-to-backing boundary block stepping past genuine backing.
+            rule = white_share[:surround] >= white_threshold
+            pair = np.flatnonzero(rule[:-1] & rule[1:]) if len(rule) >= 2 else np.empty(0, int)
+            first_rule = int(pair[0]) if pair.size else surround
+            first_backing = next((at for at in range(first_rule) if backing_share[at] >= 0.5), None)
             if first_backing is not None:
-                scan_from = next((at for at in range(first_backing, surround) if backing_share[at] < 0.5), surround)
+                end_backing = next((at for at in range(first_backing, first_rule) if backing_share[at] < 0.5),
+                                   first_rule)
+                if frame_backing(frame.pixels, side, end_backing):
+                    scan_from = end_backing
         edge = next((at for at in range(scan_from, surround) if dark_share[at] >= 0.5), None)
         if edge is None and side == start and white_share[0] >= white_threshold:
             edge = 0

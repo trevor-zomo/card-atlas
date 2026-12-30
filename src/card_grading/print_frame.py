@@ -115,15 +115,30 @@ def _profile(rows, rgb, scale, kind):
     # Measure the outside separately. A white letter near a title must not move the cut.
     cap = round(55 * scale)
     start = paper[:, :cap].mean(axis=0) >= .5
-    # A black wedge followed by a visible neutral band is warp fill. Otherwise
-    # a black border touching the scan and fill can be indistinguishable.
-    if kind == "black" and (hi[:, 0] <= centering.DARK_FILL_MAX).mean() >= .3:
+    # A black wedge (including JPEG-ringed black fill) followed by a visible
+    # neutral band before the white rule is warp fill. Otherwise a black border
+    # touching the scan and fill can be indistinguishable.
+    if kind == "black" and (hi[:, 0] < centering.FILL_DARK).mean() >= .3:
         backing = (lo[:, :cap] >= centering.DARK_BACKING_MIN) & (chroma[:, :cap] < centering.CARD_COLOUR)
-        visible = (backing & ~target[:, :cap]).mean(axis=0) >= .5
-        visible[round(20 * scale):] = False
+        clean = backing & ~target[:, :cap]
+        visible = (clean.mean(axis=0) >= .5) & (
+            np.maximum(clean[:30].mean(axis=0), clean[-30:].mean(axis=0)) >= .5
+        )
+        rule_mask = target[:, :cap].mean(axis=0) >= centering.DARK_SIDE_WHITE_FRACTION
+        rule = np.flatnonzero(rule_mask[:-1] & rule_mask[1:]) if len(rule_mask) >= 2 else np.empty(0, int)
+        visible[min(round(20 * scale), int(rule[0])) if rule.size else round(20 * scale):] = False
         if visible.any():
             start[:visible.argmax() + 1] = False
     edge = int(start.argmax()) if start.any() else None
+    if kind == "color" and edge:
+        # Step back contiguously across white/cream header lettering flanked by coloured border.
+        flanked = (
+            ((paper | target)[:, :edge].mean(axis=0) >= .5)
+            & (paper[:30, :edge].mean(axis=0) >= .2)
+            & (paper[-30:, :edge].mean(axis=0) >= .2)
+        )
+        while edge > 0 and flanked[edge - 1]:
+            edge -= 1
     # Ignore bright scanner backing near the outer edge and look past the
     # narrow white strip of another card on a severely shifted print.
     def fit(mask, outside):

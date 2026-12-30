@@ -491,10 +491,19 @@ class CardOpsMixin:
             candidates = scan_start_candidates(front) if clipped else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start, for_review=True)
-            if len(candidates) > 1 and measured and measured.made_up:
-                return {"measured": False, "width": width, "height": height, "uncertain_edge": True}
             check = print_frame.check_front(front, plan, candidates, measured)
+            if not (check and check.get("conflict")) and measured is None and len(candidates) > 1:
+                for edge in candidates[1:]:
+                    alt, _ = measure_scan(front, edge, for_review=True)
+                    if (alt is not None
+                            and (alt_check := print_frame.check_front(front, plan, candidates, alt))
+                            and alt_check.get("conflict")):
+                        check = alt_check
+                        break
             extra = {"print_frame": check} if check and check.get("paths") else {}
+            if len(candidates) > 1 and measured and measured.made_up:
+                result = {"measured": False, "width": width, "height": height, "uncertain_edge": True}
+                return result | extra if check and check.get("conflict") else result
             if (measured is not None and measured.visible and not measured.landmark_conflict
                     and not (check and check.get("conflict"))):
                 left_ratio = round(Centering._shares(*measured._sides())[0], 1)

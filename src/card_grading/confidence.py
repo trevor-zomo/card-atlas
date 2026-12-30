@@ -65,21 +65,37 @@ def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
         return "[]"
     if count > MAX_EDGE_COMBINATIONS:
         return "null"
+    front_centres: dict[tuple[int, str], centering.Centering | None] = {}
+    primary_withheld = False
+    for i, (front, back, _, centre, _) in enumerate(scans):
+        if len(choices[2 * i]) > 1 and centre is None:
+            first = centering.measure_centering(front, choices[2 * i][0])
+            front_centres[(i, choices[2 * i][0])] = first
+            if first is not None:
+                primary_withheld = True
+        if len(choices[2 * i + 1]) > 1 and back is not None and not primary_withheld:
+            first_back = centering.measure_centering(back, choices[2 * i + 1][0])
+            if first_back is not None and first_back.made_up:
+                primary_withheld = True
     results = [ceiling]
     disputed = {}
     cases = product(*choices)
-    next(cases)  # The normal grader has already evaluated the first combination.
+    if not primary_withheld:
+        next(cases)  # The normal grader has already evaluated the first combination.
     for case in cases:
         pairs = list(zip(case[::2], case[1::2], strict=True))
         trial, borders, edges = [], [], []
         conflict = False
         for i, (front, back, cut, centre, resolution) in enumerate(scans):
-            if pairs[i][0] != choices[2 * i][0]:
-                centre = centering.measure_centering(front, pairs[i][0])
+            edge = pairs[i][0]
+            key = (i, edge)
+            if key in front_centres:
+                centre = front_centres[key]
+            elif edge != choices[2 * i][0]:
+                centre = front_centres[key] = centering.measure_centering(front, edge)
             if centre is not None:
-                key = (i, pairs[i][0])
                 if key not in disputed:
-                    disputed[key] = disputed_front(front, centre, pairs[i][0])
+                    disputed[key] = disputed_front(front, centre, edge)
                 conflict |= disputed[key]
                 borders.append(centre.scaled(dpi / resolution))
                 if support:
@@ -94,6 +110,8 @@ def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
         grade = None if conflict or assessed.landmark_conflicts else prices.scan_grade(measured)
         if grade not in results:
             results.append(grade)
+    if len(results) > 2:
+        results[1:] = sorted(results[1:], key=lambda grade: (grade is not None, grade))
     return json.dumps(results, separators=(",", ":"))
 
 

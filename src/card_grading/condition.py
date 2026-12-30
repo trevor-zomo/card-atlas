@@ -727,8 +727,9 @@ class _Face:
 
 
 def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str,
-                  *, ambiguous: bool = False) -> _Face:
+                  *, ambiguous: bool = False, candidates: tuple[str, ...] = ()) -> _Face:
     """Align once and share the same RGB pixels between centring and condition."""
+    ambiguous = ambiguous or len(candidates) > 1
     tilt, plan = boundary.measurement_plan(image, bool(start))
     face = BorderAnalysis(rgb.pixels(plan.apply(image) if plan else image))
     if plan or centring is None:
@@ -738,10 +739,28 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
         centring = replace(centring, cropped=start,
                            cropped_min=centring.cropped_min if centring.cropped == start else 0.0)
     outline = _outline(face, dpi, side, centring, start)
-    if ambiguous and centring and centring.made_up and not centring.landmark_conflict:
-        # Preserve the physical fits and wear. A design width from one
-        # hypothetical feed direction cannot support a condition estimate.
-        centring = None
+    if ambiguous and (centring is None or (centring.made_up and not centring.landmark_conflict)):
+        # Check for a front header-inversion conflict before discarding a
+        # hypothetical design width. Preserve the physical fits and wear, and
+        # never let a hypothetical border support a condition estimate.
+        conflict = None
+        if side == "front":
+            edges = candidates if len(candidates) > 1 else (start, "")
+            probes = [centring] if centring is not None else [
+                c for edge in candidates[1:] if (c := face.measure(edge)) is not None
+            ]
+            for probe in probes:
+                if probe.landmark_conflict:
+                    conflict = probe
+                    break
+                if probe.framed:
+                    from card_grading import print_frame
+
+                    checked = print_frame.check_front(image, plan, edges, probe)
+                    if checked and checked.get("conflict"):
+                        conflict = replace(probe, landmark_conflict=True)
+                        break
+        centring = conflict
         if outline:
             outline.centring = None
     return _Face(face.pixels, centring, outline, plan, tilt)
@@ -757,14 +776,14 @@ def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None,
         minimum = 50 if side == "front" else 100
         candidates = scan_start_candidates(image) if cut_off and min(image.size) >= minimum else ()
         start = candidates[0] if candidates else ""
-    face = _measure_face(image, dpi, side, centring, start, ambiguous=len(candidates) > 1)
+    face = _measure_face(image, dpi, side, centring, start, candidates=candidates)
     if review is not None:
         review.observe(image, side, dpi, face, candidates)
     outline = face.outline
     if not outline or not outline.wear:
         return face.centring, None
     corner_marks, edge_marks = _border_marks(outline, start, side, dpi)
-    return face.centring, Look(face.centring, start, outline.wear, corner_marks, edge_marks)
+    return face.centring, Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
 
 
 def _border_marks(outline: _Outline, start: str, side: str, dpi: float,
@@ -841,7 +860,7 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
     """Return the view and its underlying measurements together so diagnostic overlays never refit the edges."""
     candidates = scan_start_candidates(image) if cut_off and min(image.size) >= 100 else ()
     start = candidates[0] if candidates else ""
-    face = _measure_face(image, dpi, side, None, start, ambiguous=len(candidates) > 1)
+    face = _measure_face(image, dpi, side, None, start, candidates=candidates)
     if review is not None:
         review.observe(image, side, dpi, face, candidates)
     outline, plan, tilt = face.outline, face.plan, face.tilt
@@ -1045,8 +1064,8 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                 landmark_conflicts.add(side)
             base = bases.setdefault(side, resolution)
             if look is not None:
-                if centring is not None and resolution != base:
-                    look = replace(look, centring=centring.scaled(base / resolution))
+                if look.centring is not None and resolution != base:
+                    look = replace(look, centring=look.centring.scaled(base / resolution))
                 looks[side].append(look)
                 if support:
                     supported[side].append(support[i][side])

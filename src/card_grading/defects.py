@@ -263,11 +263,27 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             pairing = duplex.compare({side: view, opposite: other_view}, {side: outline, opposite: other_outline})
     front = looks.get("front")
     centre = front.centring if front else None
-    # A failed outline can still have a measurable print frame and a limiting back.
-    if not front and "front" in looks:
-        source = image if side == "front" else other
-        start = centering.scan_start(source) if cut_off and min(source.size) >= 100 else ""
-        centre = centering.measure_scan(source, start, for_review=True)[0]
+    # A failed outline or ambiguous tied feed edge can still carry a front print-frame conflict.
+    if centre is None and "front" in looks:
+        front_view = view if side == "front" else other_view
+        if not front or front_view.get("centering_conflict") == "front":
+            source = image if side == "front" else other
+            front_plan = plan if side == "front" else other_plan
+            candidates = front_view["cut_edge_candidates"]
+            start = candidates[0] if candidates else ""
+            centre = centering.measure_scan(source, start, for_review=True)[0]
+            if centre is None and len(candidates) > 1:
+                for edge in candidates[1:]:
+                    alt = centering.measure_scan(source, edge, for_review=True)[0]
+                    if alt is None:
+                        continue
+                    if alt.landmark_conflict or (
+                        alt.framed
+                        and (alt_check := print_frame.check_front(source, front_plan, candidates, alt))
+                        and alt_check.get("conflict")
+                    ):
+                        centre = alt
+                        break
 
     check = None
     if centre is not None and (centre.framed or centre.landmark_conflict) or recovery is not None:
