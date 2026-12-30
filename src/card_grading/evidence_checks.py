@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
@@ -295,6 +296,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         from card_grading import measurement_review, rescan_center
 
         records = measurement_review.queue_records(library)
+        # All captures count for custody. Only the loose passes below can
+        # contribute to a joint measurement, even if more photos are linked.
+        participants = Counter(groups.values())
         measured, actual, linked, disputed = {}, {}, {}, {}
         for row in rows:
             cid = row["card_id"]
@@ -327,7 +331,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             # require a fresh reading before projecting a grade or ceiling.
             # Linked passes have their own receipt check below, after checking
             # for contradictory faces. Fresh intakes have no result to withhold.
-            if (legacy and root not in joined and capture.intake_cut(row)
+            if (legacy and participants[root] == 1 and capture.intake_cut(row)
                     and (seal or any(row.get(name) for name in app_cards.MEASURE_COLUMNS)
                          or row.get("ai_grade") or row.get(grader.AI_MEDIA))):
                 blocked.setdefault(root, scan_backing.RECHECK)

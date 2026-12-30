@@ -404,11 +404,32 @@ def test_same_original_with_different_partners_preserves_findings_but_holds_both
             assert scanner_evidence.digest(tmp_path / row[face + "_file"]) == row[face + "_crop_sha256"]
 
 
-@pytest.mark.parametrize("reader", ["device", "batch"])
-def test_a_reader_turn_refreshes_only_the_previously_approved_group(tmp_path, reader, monkeypatch):
-    from card_grading import app, evidence_checks, identify
+def test_batch_reader_does_not_turn_a_linked_pair_with_a_reused_original(tmp_path, monkeypatch):
+    from card_grading import app, evidence_checks, identify, page_identity
 
     rows = _archived_group(tmp_path, "middle", "front", False)
+    for row in rows:
+        row["card_code"] = "1991-TOPPS-1-PLAYER"
+    assert app_cards.measure_centering(tmp_path, rows, rows) == 2
+    assert rows[0]["edge_review"].startswith("front ")
+    app.write_catalogue(tmp_path, list(rows[0]), rows)
+    before = app.read_catalogue(tmp_path)[1]
+    assert page_identity.disputed(tmp_path, before) == {r["card_id"] for r in rows}
+    assert set(evidence_checks.holds(tmp_path, before, grading=True).values()) == {"pair"}
+    monkeypatch.setattr(identify, "upright_rotation", lambda *a: pytest.fail("rotated disputed pages"))
+    monkeypatch.setattr(identify, "read_card", lambda *a: pytest.fail("read disputed pages"))
+    identify.identify_library(tmp_path, workers=1, redo=True)
+    assert app.read_catalogue(tmp_path)[1] == before
+    assert all(app_cards.intact_sources(tmp_path, row) for row in before)
+
+
+@pytest.mark.parametrize("reader", ["device", "batch"])
+def test_a_reader_turn_refreshes_only_the_previously_approved_group(tmp_path, reader, monkeypatch):
+    from card_grading import app, evidence_checks, identify, page_identity
+
+    # Keep the same rim defect, with independent exposure on both faces.
+    rows = _archived_group(tmp_path, "middle", "front", False, repeat_exposure=-1)
+    assert not page_identity.disputed(tmp_path, rows)
     for row in rows:
         row["card_code"] = "1991-TOPPS-1-PLAYER"
     assert app_cards.measure_centering(tmp_path, rows, rows) == 2

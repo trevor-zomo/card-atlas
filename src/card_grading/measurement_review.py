@@ -226,7 +226,7 @@ def backing_issue(before: dict, after: dict) -> str:
     return ""
 
 
-def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
+def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
     lost = [site for site in _limit_sites(old) if site not in coverage]
@@ -250,7 +250,8 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
                       for k in ("corners_seen", "back_corners_seen")):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
     # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
-    if (before or is_stale(old) or old.get("corners_seen")) and review["action"] == "rescan":
+    if (not receipt_only and review["action"] == "rescan"
+            and (before or is_stale(old) or old.get("corners_seen"))):
         return review["advice"], lost
     if before and after > before and review["level"] in ("low", "unrated"):
         return "There is too little evidence to raise this limit.", lost
@@ -300,7 +301,16 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     previous = confidence.review(row | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
     linked_issue = next((issue for peer in scans[1:] if (issue := confidence.linked_capture_issue(peer))), None)
     review = confidence.review(new | {"ai_grade": ""}, dpi, {}, has_photo=has_photo, linked_issue=linked_issue)
-    blocked, lost = _protect(row, new, review)
+    # A pre-receipt archived pass may still need another scan after an exact
+    # replay. Recording that replay must leave every partial reading intact.
+    receipt_only = (
+        len(scans) == 1 and not guided and not reconfirm and capture.intake_cut(row)
+        and grader.archived_pair(row) and row.get(scan_backing.ASSESSMENT)
+        and not row.get(scan_backing.MEASURE_MEDIA) and bool(after.get(scan_backing.MEASURE_MEDIA))
+        and all((row.get(k) or "") == v for k, v in after.items()
+                if k not in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
+    )
+    blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only))
     sites = lost or missing_sites(new)
     hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
             and all(not value for key, value in after.items() if key != scan_backing.COLUMN)

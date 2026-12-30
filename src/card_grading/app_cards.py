@@ -850,9 +850,9 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     opened: list[Image.Image] = []
     try:
         images, fine_faces, sources, keys = [], [], [], []
-        # A linked reading must cover the whole group, even for archived
-        # folder inputs without scanner backing measurements.
-        seal_media = (bool(peers) or not grader.archived_pair(row)
+        # The backing receipt authenticates the pages, but it cannot say which
+        # clipped-border method produced this reading. Seal those passes too.
+        seal_media = (bool(peers) or capture.intake_cut(row) or not grader.archived_pair(row)
                       or not (row.get("front_backing") or row.get("back_backing")))
         fronts, backs, duplex = [], [], []
         direction = None
