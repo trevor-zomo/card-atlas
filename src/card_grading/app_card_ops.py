@@ -31,6 +31,7 @@ from card_grading import (
     grade_explanation,
     grader,
     identify,
+    identify_media,
     identity_drafts,
     identity_review,
     line_evidence,
@@ -113,6 +114,36 @@ def _guide_quote(row: dict) -> tuple[str, ...]:
     if not product or product == prices.BY_HAND:
         return ()
     return tuple(row.get(col) or "" for col in prices.PRICE_COLUMNS)
+
+
+def _withdraw_disputed(rows: list[dict], owners: set[str], changed: set[str], approved) -> None:
+    """A repeat's orientation cannot clear warnings expressed in the original's unchanged axes."""
+    keep = set()
+    originals = {r["card_id"] for r in rows if duplicates.original(r)}
+    for group in approved:
+        if not group & changed & originals and group <= owners:
+            keep.update(group)
+    warnings = {r["card_id"]: {k: r[k] for k in scan_backing.REVIEW_SIGNALS if r.get(k)}
+                for r in rows if r["card_id"] in keep}
+    protection.withdraw_measurements(rows, owners)
+    for row in rows:
+        if fields := warnings.get(row["card_id"]):
+            row.update(fields)
+
+
+def _remeasure_after_turn(library: Path, rows: list[dict], changed: set[str], owners: set[str], *,
+                          turned_groups=frozenset()) -> bool:
+    """Allow orientation repairs without adopting evidence from a disputed pair.
+
+    Until the activity is committed a moved photo may still look like a
+    duplicate of its own earlier face. Keep the repair reversible and leave
+    the changed readings empty. If we did measure, check again at commit.
+    """
+    if owners & identify_media.disputed_pages(library, rows):
+        _withdraw_disputed(rows, owners, changed, turned_groups)
+        return False
+    remeasure_groups(library, rows, changed, turned_groups=turned_groups)
+    return True
 
 
 class CardOpsMixin:
@@ -612,7 +643,10 @@ class CardOpsMixin:
             previous_cut = row.get("miscut", "")
             was_protected = protection.held(row)
             previous_protection = row.get("protection")
+            distinct = set()
             if separate and row.get("same_as"):
+                distinct = (identity_review.linked_owners(rows, {card_id})
+                            - activity.shared_images(self.library, rows))
                 rescan_center.check_separate(self.library, row, rows)
             change(row)
             protection_changed = was_protected != protection.held(row)
@@ -663,6 +697,14 @@ class CardOpsMixin:
             if changed_groups or unprotected:
                 shared_before = activity.shared_images(self.library, rows)
                 changed_ids = {r["card_id"] for r in changed_groups}
+                # A collector may report a clipped edge on a repeat even
+                # when a disputed original rules out a new assessment.
+                if (not was_cut and capture.is_cut_off(row) and not protection_changed and not derived
+                        and row.get("duplicate") == duplicates.RESCAN and card_id in changed_ids
+                        and card_id in identify_media.disputed_pages(self.library, rows)):
+                    affected = identity_review.linked_owners(rows, {card_id})
+                    _withdraw_disputed(rows, affected, {card_id}, approved_turns(self.library, rows, {card_id}))
+                    changed_ids -= affected
                 if changed_ids:
                     # Preserve an independent first-pass review. Never reinstate
                     # measurements that used a newly protected face.
@@ -674,7 +716,10 @@ class CardOpsMixin:
                     measured = identity_review.measured_targets(rows, changed_ids, shared_before)
                 if unprotected and card_id not in measured and card_id not in changed_ids:
                     protected_shared = set(protection.shared(self.library, rows))
-                    if card_id not in protected_shared:
+                    # A protection correction may stand on its own. A
+                    # disputed pairing must not trigger a fresh grade.
+                    if (card_id not in protected_shared
+                            and card_id not in identify_media.disputed_pages(self.library, rows)):
                         measure_centering(self.library, [row], [], shared=shared_before, protected=protected_shared)
                         if (card_id not in shared_before and row.get("front_file")
                                 and not capture.pair_flagged(row) and not match_evidence.pair_hold(row)):
@@ -683,13 +728,17 @@ class CardOpsMixin:
                 other["card_id"] for other in after.get(card_id, [row])
                 if (quote := _guide_quote(other)) and quote != before_quotes.get(other["card_id"], ())
             }
-            guarded = set(measured) | owners
+            guarded = set(owners)
+            if measured:
+                # measure_centering excludes pre-existing shared files. A
+                # note or protection repair can refresh the independent
+                # first pass without certifying the shared rescan.
+                guarded.update(identity_review.linked_owners(rows, measured) - shared_before)
             if identity_edit:
                 guarded.update(identity_review.linked_owners(rows, {card_id}))
             if repriced:
                 guarded.update(identity_review.linked_owners(rows, repriced))
-            verify = identity_review.commit_guard(self.library, rows, guarded,
-                                                  review_pages=identity_edit or bool(repriced))
+            verify = identity_review.commit_guard(self.library, rows, guarded, review_pages=True, distinct=distinct)
             change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
                                         review=storage.queued_again({card_id}) if queued else None,
                                         before_commit=verify)
@@ -1063,10 +1112,11 @@ class CardOpsMixin:
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
-                remeasure_groups(self.library, rows, {card_id}, turned_groups=approvals)
+                measured = _remeasure_after_turn(self.library, rows, {card_id}, guarded, turned_groups=approvals)
                 receipt = activity.commit(
                     self.library, f"Rotated {side}", (columns, rows), focus=card_id, subjects=[card_id], images=saved,
-                    before_commit=identity_review.commit_guard(self.library, rows, guarded, edited=saved))
+                    before_commit=identity_review.commit_guard(
+                        self.library, rows, guarded, edited=saved, review_pages=measured))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def swap_card(self, card_id: str, version=None) -> dict:
@@ -1099,14 +1149,13 @@ class CardOpsMixin:
                 duplicates.mark_same_codes(rows)
                 m_after = measurement_group_ids(self.library, rows)
                 to_measure = {row["card_id"], *m_before.get(card_id, ()), *m_after.get(card_id, ())}
-                shared_before = activity.shared_images(self.library, rows)
-                remeasure_groups(self.library, rows, to_measure)
-                measured = identity_review.measured_targets(rows, to_measure, shared_before)
-                guarded = identity_review.linked_owners(rows, {card_id} | measured)
+                guarded = identity_review.linked_owners(rows, to_measure)
+                measured = _remeasure_after_turn(self.library, rows, to_measure, guarded)
                 receipt = activity.commit(
                     self.library, "Swapped front and back", (columns, rows), focus=card_id,
                     subjects=[card_id], images=saved,
-                    before_commit=identity_review.commit_guard(self.library, rows, guarded, edited=saved))
+                    before_commit=identity_review.commit_guard(
+                        self.library, rows, guarded, edited=saved, review_pages=measured))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def measure_card(self, card_id: str) -> dict:
@@ -1188,7 +1237,7 @@ class CardOpsMixin:
             grader.apply_grade_to_row(row, result, media=revision[2])
             guarded = identity_review.linked_owners(rows, {card_id})
             activity.commit(self.library, "Saved AI estimate", (columns, rows), focus=card_id,
-                            before_commit=identity_review.commit_guard(self.library, rows, guarded))
+                            before_commit=identity_review.commit_guard(self.library, rows, guarded, review_pages=True))
             return self._card_result(row, rows)
 
     def _check_selection(self, rows: list[dict], ids: list, options: dict) -> None:
@@ -1324,6 +1373,8 @@ class CardOpsMixin:
             else:
                 before = same_card(rows)
                 m_before = measurement_group_ids(self.library, rows) if before else {}
+                shared_before = activity.shared_images(self.library, rows)
+                distinct = identity_review.linked_owners(rows, {r["card_id"] for r in changed}) - shared_before
                 for row in changed:
                     rescan_center.check_separate(self.library, row, rows)
                 for row in changed:
@@ -1340,11 +1391,12 @@ class CardOpsMixin:
                 again_ids = {r["card_id"] for r in again}
                 measured = set()
                 if again_ids:
-                    shared_before = activity.shared_images(self.library, rows)
                     remeasure_groups(self.library, rows, again_ids)
                     measured = identity_review.measured_targets(rows, again_ids, shared_before)
+                guarded = identity_review.linked_owners(rows, measured) - shared_before
                 receipt = activity.commit(self.library, "Changed copy decision", (columns, rows),
-                                          before_commit=identity_review.commit_guard(self.library, rows, measured))
+                                          before_commit=identity_review.commit_guard(
+                                              self.library, rows, guarded, review_pages=True, distinct=distinct))
         reply = {"changed": len(changed) - waiting}
         if waiting:
             reply["to_confirm"] = waiting

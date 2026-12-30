@@ -571,6 +571,26 @@ def test_decide_duplicates_allows_separating_shared_rescan_and_guards_late_healt
     assert _snapshot(root)[:4] == before[:4]
 
 
+@pytest.mark.parametrize("bulk", [True, False])
+@pytest.mark.parametrize("member", [0, 1])
+def test_split_without_measurements_checks_both_former_owners_at_commit(env, monkeypatch, bulk, member):
+    api, rows = env
+    root = api.library
+    original, rescan, bystander = rows[:3]
+    rescan.update(duplicate=duplicates.RESCAN, same_as=original["card_id"],
+                  capture_checks='[{"code":"pair","side":""}]')
+    app.write_catalogue(root, [], rows)
+    before = _snapshot(root)
+    injected = _patch_late_alias(monkeypatch, root, rows[member]["front_file"], bystander["back_file"])
+    with pytest.raises(app.ApiError, match="share a file") as caught:
+        if bulk:
+            api.decide_duplicates({"card_ids": [rescan["card_id"]], "duplicate": duplicates.COPY})
+        else:
+            api.update_card(rescan["card_id"], {"duplicate": duplicates.COPY})
+    assert injected and caught.value.status == 409
+    assert _snapshot(root)[:4] == before[:4]
+
+
 def test_allowed_repairs_still_succeed_with_shared_rescan_or_shared_retake(env):
     api, rows = env
     root = api.library

@@ -8,14 +8,18 @@ from card_grading import (
     activity,
     app,
     app_cards,
+    capture,
     dashboard,
     duplicates,
     evidence_checks,
+    grader,
     identify_media,
     inbox,
     miscut,
     prices,
+    protection,
 )
+from test_clipped_centering import _plain_passes
 from test_identify_ownership import _forbid_hardware
 from test_identity_page_review import READING, SUBJECT, make_unread
 from test_set_page_review import _by_id, _open_app
@@ -34,6 +38,137 @@ def suspended_dispute(lib, *, delayed=False):
     next(row for row in rows if row["card_id"] == PEER)["second_look"] = duplicates.SECOND_LOOK_REVIEW
     app.write_catalogue(lib, columns, rows)
     return saved
+
+
+def _measurable_owner(root, delayed=False):
+    path, payload = suspended_dispute(root, delayed=delayed)
+    source = root / "control"
+    source.mkdir()
+    clean = _plain_passes(source, clipped=False)[0]
+    columns, rows = app.read_catalogue(root)
+    owner = next(r for r in rows if r["card_id"] == OWNER)
+    for side in ("front", "back"):
+        key = side + "_file"
+        (root / owner[key]).write_bytes((source / clean[key]).read_bytes())
+        for suffix in ("_original", "_crop_sha256", "_input_sha256"):
+            owner[side + suffix] = ""
+    owner.update(folder_originals="", scan_pairing="", capture_source="", dpi="600", status="ok")
+    owner.update(dict.fromkeys(app_cards.MEASURE_COLUMNS, ""))
+    app.write_catalogue(root, columns, rows)
+    return path, payload
+
+
+@pytest.mark.parametrize("unprotect", [False, True])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_nonidentity_edit_may_not_store_measurements_from_a_disputed_owner(tmp_path, monkeypatch, unprotect, delayed):
+    path, data = _measurable_owner(tmp_path, delayed=delayed)
+    columns, rows = app.read_catalogue(tmp_path)
+    owner = next(r for r in rows if r["card_id"] == OWNER)
+    assert (OWNER in identify_media.disputed_pages(tmp_path, rows)) != delayed
+    owner.update(note="", protection=protection.MANUAL if unprotect else "")
+    app.write_catalogue(tmp_path, columns, rows)
+    edit = {"protection": ""} if unprotect else {"note": capture.NOTE_CUT_OFF}
+    with closing(_open_app(tmp_path)) as api:
+        if unprotect and not delayed:
+            # The operator can correct the label without certifying the pair.
+            api.update_card(OWNER, edit)
+            corrected = _by_id(tmp_path)[OWNER]
+            assert not protection.held(corrected)
+            assert not any(corrected.get(k) for k in (*app_cards.MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS))
+            assert evidence_checks.holds(tmp_path, list(_by_id(tmp_path).values()), {OWNER})[OWNER] == "pair"
+            api.update_card(OWNER, {"protection": protection.MANUAL})
+            assert protection.held(_by_id(tmp_path)[OWNER])
+            path.unlink()
+            api.update_card(OWNER, edit)
+            assert _by_id(tmp_path)[OWNER]["corners_seen"]
+            return
+        commit = activity.commit
+
+        def inject_dispute(*args, **kwargs):
+            path.write_bytes(data)
+            return commit(*args, **kwargs)
+
+        if delayed:
+            monkeypatch.setattr(activity, "commit", inject_dispute)
+        before = app.read_catalogue(tmp_path)
+        history = activity.history(tmp_path)
+        with pytest.raises(app.ApiError, match="original") as err:
+            api.update_card(OWNER, edit)
+        assert err.value.status == 409
+        assert app.read_catalogue(tmp_path) == before
+        assert activity.history(tmp_path) == history
+        monkeypatch.setattr(activity, "commit", commit)
+        assert path.read_bytes() == data
+        path.unlink()
+        api.update_card(OWNER, edit)
+        assert _by_id(tmp_path)[OWNER]["corners_seen"]
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_turn_corrects_disputed_photos_without_certifying_them(tmp_path, monkeypatch, swap, delayed):
+    path, data = _measurable_owner(tmp_path, delayed=delayed)
+    columns, rows = app.read_catalogue(tmp_path)
+    owner = next(r for r in rows if r["card_id"] == OWNER)
+    owner.update(corners_seen="8", scan_grade="9")
+    app.write_catalogue(tmp_path, columns, rows)
+    with closing(_open_app(tmp_path)) as api:
+        def change():
+            return api.swap_card(OWNER) if swap else api.rotate_card(OWNER, "front", 180)
+
+        if not delayed:
+            assert change()["activity_id"]
+            edited = _by_id(tmp_path)[OWNER]
+            assert not any(edited.get(k) for k in (*app_cards.MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS))
+            return
+        commit = activity.commit
+
+        def inject_dispute(*args, **kwargs):
+            path.write_bytes(data)
+            return commit(*args, **kwargs)
+
+        before = app.read_catalogue(tmp_path)
+        media = {p: p.read_bytes() for p in (tmp_path / owner[k] for k in ("front_file", "back_file"))}
+        history = activity.history(tmp_path)
+        monkeypatch.setattr(activity, "commit", inject_dispute)
+        with pytest.raises(app.ApiError, match="original") as err:
+            change()
+        assert err.value.status == 409 and path.read_bytes() == data
+        assert app.read_catalogue(tmp_path) == before
+        assert activity.history(tmp_path) == history
+        assert all(p.read_bytes() == payload for p, payload in media.items())
+
+
+def test_ai_estimate_checks_original_partners_again_immediately_before_commit(tmp_path, monkeypatch):
+    path, payload = _measurable_owner(tmp_path, delayed=True)
+    columns, rows = app.read_catalogue(tmp_path)
+    owner = next(r for r in rows if r["card_id"] == OWNER)
+    app_cards.measure_centering(tmp_path, [owner], [owner])
+    app.write_catalogue(tmp_path, columns, rows)
+    assert OWNER not in identify_media.disputed_pages(tmp_path, rows)
+    result = dict(grade=8, expected_grade=8.0, probs={8: .9, 9: .1}, model="stub-model")
+    monkeypatch.setattr(grader, "grade_for_model", lambda *_: result)
+    commit = activity.commit
+
+    def restore_disputed_page(*args, **kwargs):
+        path.write_bytes(payload)
+        return commit(*args, **kwargs)
+
+    with closing(_open_app(tmp_path)) as api:
+        api.require_external_services = lambda: None
+        api.grader_state = lambda **kw: dict(reachable=True, url=api.settings()["grader_url"], model="stub-model")
+        before = app.read_catalogue(tmp_path)
+        history = activity.history(tmp_path)
+        monkeypatch.setattr(activity, "commit", restore_disputed_page)
+        with pytest.raises(app.ApiError, match="original") as err:
+            api.ai_grade_card(OWNER)
+        assert err.value.status == 409 and path.read_bytes() == payload
+        assert app.read_catalogue(tmp_path) == before
+        assert activity.history(tmp_path) == history
+        monkeypatch.setattr(activity, "commit", commit)
+        path.unlink()
+        api.ai_grade_card(OWNER)
+        assert _by_id(tmp_path)[OWNER]["ai_grade"] == "8"
 
 
 @pytest.mark.parametrize("linked", [False, True])

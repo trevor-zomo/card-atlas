@@ -91,21 +91,24 @@ def commit_guard(library: Path, rows: list[dict], subjects: set[str], *,
                  reviewed: tuple[tuple[dict, str], ...] = (),
                  files: dict[str, tuple[str, str]] | None = None,
                  intact: tuple[dict, ...] = (),
-                 review_pages: bool = False, extra=None):
+                 review_pages: bool = False, distinct: set[str] | None = None, extra=None):
     """Recheck shared ownership, edited media, byte snapshots, and observed pair evidence right before SQLite commit."""
     guarded = set(subjects)
+    # A split can change ownership without publishing any measurement. The
+    # healthy members of the former group must still have separate files.
+    unshared = guarded | (distinct or set())
     paths = tuple(edited) if edited else ()
     expected_files = dict(files) if files else None
     intact_rows = tuple(intact)
-    if (not guarded and not paths and observed is None and not reviewed
+    if (not unshared and not paths and observed is None and not reviewed
             and not expected_files and not intact_rows and extra is None):
         return None
 
     def verify() -> None:
-        if guarded:
-            activity.require_unshared(library, rows, guarded)
-            if review_pages:
-                require_reader_pages(library, rows, guarded)
+        if unshared:
+            activity.require_unshared(library, rows, unshared)
+        if guarded and review_pages:
+            require_reader_pages(library, rows, guarded)
         if paths:
             activity.require_editable(library, paths, rows, subjects=guarded or None)
         if observed is not None:

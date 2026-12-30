@@ -387,6 +387,9 @@ def test_same_original_with_different_partners_preserves_findings_but_holds_both
     field = "corner_tip_review" if pattern == "tip" else "edge_review"
     for row in saved:
         assert row[field].startswith(side + " ")
+        if edit in ("turn", "note"):
+            assert not row.get("scan_grade") and not row.get("condition_grade")
+            assert not row.get("corners_seen") and not row.get("backing_sites")
         assert app_cards.intact_sources(tmp_path, row)
         view = api._card_result(row, saved)
         assert view["grade_review"]["ai_paused"] and not view["scan_grade"] and not view["grading_gain"]
