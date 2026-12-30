@@ -278,6 +278,38 @@ def _clip_polygon_box(
     return poly
 
 
+def _poly_covers_sides(
+    pts: list[tuple[float, float]],
+    area: float,
+    width: int,
+    height: int,
+    cos_t: float,
+    sin_t: float,
+) -> bool:
+    """Check mean overlap thickness along both frame axes and polar-rotated axes."""
+    xs0 = [pt[0] for pt in pts]
+    ys0 = [pt[1] for pt in pts]
+    sx0 = max(xs0) - min(xs0)
+    sy0 = max(ys0) - min(ys0)
+    if (
+        sx0 > 0.0
+        and sy0 > 0.0
+        and area >= MIN_OVERLAP_SIDE * height * sx0
+        and area >= MIN_OVERLAP_SIDE * width * sy0
+    ):
+        return True
+    xs1 = [cos_t * x - sin_t * y for x, y in pts]
+    ys1 = [sin_t * x + cos_t * y for x, y in pts]
+    sx1 = max(xs1) - min(xs1)
+    sy1 = max(ys1) - min(ys1)
+    return (
+        sx1 > 0.0
+        and sy1 > 0.0
+        and area >= MIN_OVERLAP_SIDE * height * sx1
+        and area >= MIN_OVERLAP_SIDE * width * sy1
+    )
+
+
 def _overlap_satisfies_bounds(hf: int, wf: int, hm: int, wm: int, warp: np.ndarray) -> bool:
     """Check exact continuous rectangle overlap in both fixed and moving coordinate frames."""
     a00, a01, tx = float(warp[0, 0]), float(warp[0, 1]), float(warp[0, 2])
@@ -302,17 +334,20 @@ def _overlap_satisfies_bounds(hf: int, wf: int, hm: int, wm: int, warp: np.ndarr
             for i in range(len(clipped))
         )
     )
-    if area_f < MIN_OVERLAP_AREA * (hf * wf) or area_f * det < MIN_OVERLAP_AREA * (hm * wm):
+    area_m = area_f * det
+    if area_f < MIN_OVERLAP_AREA * (hf * wf) or area_m < MIN_OVERLAP_AREA * (hm * wm):
         return False
-    fxs = [pt[0] for pt in clipped]
-    fys = [pt[1] for pt in clipped]
-    if max(fxs) - min(fxs) < MIN_OVERLAP_SIDE * wf or max(fys) - min(fys) < MIN_OVERLAP_SIDE * hf:
+    # Exact 2D polar rotation of the linear part prevents AABB span inflation under rotation
+    # while remaining exact for rotated sub-rectangles and symmetric under frame inversion.
+    rx, ry = a00 + a11, a10 - a01
+    rnorm = math.hypot(rx, ry)
+    if rnorm <= 0.0:
         return False
-    mxs = [a00 * x + a01 * y + tx for x, y in clipped]
-    mys = [a10 * x + a11 * y + ty for x, y in clipped]
-    if max(mxs) - min(mxs) < MIN_OVERLAP_SIDE * wm or max(mys) - min(mys) < MIN_OVERLAP_SIDE * hm:
+    cos_t, sin_t = rx / rnorm, ry / rnorm
+    if not _poly_covers_sides(clipped, area_f, wf, hf, cos_t, sin_t):
         return False
-    return True
+    pts_m = [(a00 * x + a01 * y + tx, a10 * x + a11 * y + ty) for x, y in clipped]
+    return _poly_covers_sides(pts_m, area_m, wm, hm, cos_t, -sin_t)
 
 
 def _warp_raw_corr(fixed: np.ndarray, moving: np.ndarray, warp: np.ndarray) -> float | None:
@@ -555,6 +590,190 @@ def _refine_ecc(
     return accepted, refined
 
 
+_SKEW_SEARCH_ANGLES = (-12.0, -6.0, 6.0, 12.0)
+_OOB_SCALE_PROBES = (1.0 / 1.8, 1.0 / 1.45, 1.0 / 1.25, 1.25, 1.45, 1.8)
+
+
+def _skew_candidate_warps(
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    base_offsets: list[tuple[int, int, float]],
+    *,
+    min_rms: float | None = None,
+    min_structure: float = 0.0,
+    min_autocorr: float = 0.0,
+) -> list[tuple[int, int, float, np.ndarray | None]]:
+    """Augment unrotated candidates with coarse-angle rotated template matches for skewed straight pairs."""
+    candidates: list[tuple[float, int, int, np.ndarray | None]] = [
+        (score0, tx0, ty0, None) for tx0, ty0, score0 in base_offsets
+    ]
+    if base_offsets and base_offsets[0][2] >= 0.85:
+        return [(tx0, ty0, score0, None) for tx0, ty0, score0 in base_offsets]
+
+    hf, wf = fixed.shape[:2]
+    hm, wm = moving.shape[:2]
+    small_is_moving = hm * wm <= hf * wf
+    small, large = (moving, fixed) if small_is_moving else (fixed, moving)
+    hs, ws = small.shape[:2]
+    hl, wl = large.shape[:2]
+    sub_rms_floor = MIN_SUBTEMPLATE_RMS if min_rms is None else min(MIN_SUBTEMPLATE_RMS, min_rms * 0.5)
+
+    # Collect top rotated template peaks at half resolution before full-res _score_warp.
+    use_half = min(hs, ws, hl, wl) >= 32
+    if use_half:
+        hs_m, ws_m = hs // 2, ws // 2
+        hl_m, wl_m = hl // 2, wl // 2
+        sx_s, sy_s = ws_m / ws, hs_m / hs
+        sx_l, sy_l = wl_m / wl, hl_m / hl
+        small_m = cv2.resize(small, (ws_m, hs_m), interpolation=cv2.INTER_AREA)
+        large_m = cv2.resize(large, (wl_m, hl_m), interpolation=cv2.INTER_AREA)
+    else:
+        hs_m, ws_m, hl_m, wl_m = hs, ws, hl, wl
+        sx_s = sy_s = sx_l = sy_l = 1.0
+        small_m, large_m = small, large
+
+    tw = min(max(8, round(ws_m * 0.50)), wl_m)
+    th = min(max(8, round(hs_m * 0.50)), hl_m)
+    mid_x = (ws_m - tw) // 2
+    mid_y = (hs_m - th) // 2
+    inset_y = min(mid_y, round(0.10 * hs_m))
+    positions = list(dict.fromkeys((
+        (mid_x, mid_y),
+        (mid_x, inset_y),
+        (mid_x, max(0, hs_m - th - inset_y)),
+    )))
+    csx_m, csy_m = 0.5 * (ws_m - 1), 0.5 * (hs_m - 1)
+    csx, csy = 0.5 * (ws - 1), 0.5 * (hs - 1)
+
+    peaks: list[tuple[float, float, int, int, int, int]] = []
+    for deg in _SKEW_SEARCH_ANGLES:
+        rot_m = cv2.getRotationMatrix2D((csx_m, csy_m), deg, 1.0)
+        rot_s = cv2.warpAffine(small_m, rot_m, (ws_m, hs_m), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        best_for_angle: tuple[float, float, int, int, int, int] | None = None
+        for x0, y0 in positions:
+            tpl = np.ascontiguousarray(rot_s[y0 : y0 + th, x0 : x0 + tw])
+            if _rms_lab(tpl.reshape(-1, 3)) < sub_rms_floor:
+                continue
+            res = cv2.matchTemplate(large_m, tpl, cv2.TM_CCOEFF_NORMED)
+            _, peak, _, (lx, ly) = cv2.minMaxLoc(res)
+            if not math.isfinite(peak) or peak < 0.35:
+                continue
+            if best_for_angle is None or peak > best_for_angle[0]:
+                best_for_angle = (float(peak), deg, x0, y0, int(lx), int(ly))
+        if best_for_angle is not None:
+            peaks.append(best_for_angle)
+
+    peaks.sort(key=lambda item: item[0], reverse=True)
+    for _, deg, x0, y0, lx, ly in peaks[:2]:
+        rot_full = cv2.getRotationMatrix2D((csx, csy), deg, 1.0)
+        lin = rot_full[:, :2].astype(np.float64)
+        shift = rot_full[:, 2].astype(np.float64)
+        p_rot = np.array([(x0 + 0.5 * tw) / sx_s - 0.5, (y0 + 0.5 * th) / sy_s - 0.5], dtype=np.float64)
+        p_large = np.array([(lx + 0.5 * tw) / sx_l - 0.5, (ly + 0.5 * th) / sy_l - 0.5], dtype=np.float64)
+        p_small = lin.T @ (p_rot - shift)
+        if small_is_moving:
+            w_lin = lin.T
+            w_t = p_small - w_lin @ p_large
+            tx_est, ty_est = round(float(p_small[0] - p_large[0])), round(float(p_small[1] - p_large[1]))
+        else:
+            w_lin = lin
+            w_t = p_large - w_lin @ p_small
+            tx_est, ty_est = round(float(p_large[0] - p_small[0])), round(float(p_large[1] - p_small[1]))
+        warp_init = np.hstack([w_lin, w_t[:, None]]).astype(np.float32)
+        score_init = _score_warp(
+            fixed, moving, warp_init, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
+        )
+        if score_init is None:
+            continue
+        x_lo, x_hi = max(0, -tx_est), min(wf, wm - tx_est)
+        y_lo, y_hi = max(0, -ty_est), min(hf, hm - ty_est)
+        cx = 0.5 * (x_lo + x_hi - 1) if x_hi > x_lo else 0.5 * (wf - 1)
+        cy = 0.5 * (y_lo + y_hi - 1) if y_hi > y_lo else 0.5 * (hf - 1)
+        mapped = w_lin @ np.array([cx, cy], dtype=np.float64) + w_t
+        tx0 = round(float(mapped[0] - cx))
+        ty0 = round(float(mapped[1] - cy))
+        candidates.append((score_init, tx0, ty0, warp_init))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    chosen: list[tuple[int, int, float, np.ndarray | None]] = []
+    for score_c, tx0, ty0, warp_init in candidates:
+        if any(abs(tx0 - ox) <= OFFSET_DEDUP_PX and abs(ty0 - oy) <= OFFSET_DEDUP_PX for ox, oy, _, _ in chosen):
+            continue
+        chosen.append((tx0, ty0, score_c, warp_init))
+        if len(chosen) == MAX_OFFSETS:
+            break
+    return chosen
+
+
+def _materially_better_corr(cand: float | None, score0: float) -> bool:
+    if cand is None or cand <= score0:
+        return False
+    gap = 1.0 - score0
+    return cand - score0 >= 0.02 or (gap > 0.0 and (cand - score0) >= 0.25 * gap)
+
+
+def _out_of_bounds_beats_score0(
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    tx0: int,
+    ty0: int,
+    cx: float,
+    cy: float,
+    score0: float,
+    raw_affine: np.ndarray | None,
+) -> bool:
+    """Detect out-of-bounds scale or sliver translation mismatches when valid ECC fails."""
+    if raw_affine is not None and _materially_better_corr(_warp_raw_corr(fixed, moving, raw_affine), score0):
+        return True
+    # Direct 3-channel out-of-bounds scale probes catch scale mismatches even when ECC's
+    # single best channel is 1D/degenerate or fails to converge.
+    center = np.array([cx, cy], dtype=np.float64)
+    base = np.array([cx + tx0, cy + ty0], dtype=np.float64)
+    for scale in _OOB_SCALE_PROBES:
+        for sx, sy in ((scale, scale), (scale, 1.0), (1.0, scale)):
+            warp_s = np.array(
+                [[sx, 0.0, base[0] - sx * center[0]], [0.0, sy, base[1] - sy * center[1]]],
+                dtype=np.float32,
+            )
+            if _materially_better_corr(_warp_raw_corr(fixed, moving, warp_s), score0):
+                return True
+    # Check whether a raw subtemplate translation outside overlap bounds beats score0
+    # (e.g. a sub-50% smooth sliver whose center-aligned fallback stayed inside bounds).
+    hf, wf = fixed.shape[:2]
+    hm, wm = moving.shape[:2]
+    small_is_moving = hm * wm <= hf * wf
+    small, large = (moving, fixed) if small_is_moving else (fixed, moving)
+    hs, ws = small.shape[:2]
+    hl, wl = large.shape[:2]
+    if hs >= ws:
+        tw = min(max(8, round(ws * SUBTEMPLATE_WIDTH)), wl)
+        th = min(max(8, round(hs * SUBTEMPLATE_HEIGHT)), hl)
+        x0 = (ws - tw) // 2
+        positions = [(x0, y0) for y0 in dict.fromkeys((0, (hs - th) // 2, hs - th))]
+    else:
+        tw = min(max(8, round(ws * SUBTEMPLATE_HEIGHT)), wl)
+        th = min(max(8, round(hs * SUBTEMPLATE_WIDTH)), hl)
+        y0 = (hs - th) // 2
+        positions = [(x0, y0) for x0 in dict.fromkeys((0, (ws - tw) // 2, ws - tw))]
+    for px, py in positions:
+        tpl = np.ascontiguousarray(small[py : py + th, px : px + tw])
+        if _rms_lab(tpl.reshape(-1, 3)) < MIN_SUBTEMPLATE_RMS:
+            continue
+        res = cv2.matchTemplate(large, tpl, cv2.TM_CCOEFF_NORMED)
+        _, peak, _, (lx, ly) = cv2.minMaxLoc(res)
+        if not math.isfinite(peak):
+            continue
+        ox, oy = (px - lx, py - ly) if small_is_moving else (lx - px, ly - py)
+        if abs(ox - tx0) <= OFFSET_DEDUP_PX and abs(oy - ty0) <= OFFSET_DEDUP_PX:
+            continue
+        warp_o = np.array([[1.0, 0.0, float(ox)], [0.0, 1.0, float(oy)]], dtype=np.float32)
+        if not _overlap_satisfies_bounds(hf, wf, hm, wm, warp_o) and _materially_better_corr(
+            _warp_raw_corr(fixed, moving, warp_o), score0
+        ):
+            return True
+    return False
+
+
 def _refine_skew_warps(
     fixed_ch: np.ndarray,
     moving_ch: np.ndarray,
@@ -562,6 +781,8 @@ def _refine_skew_warps(
     ty0: int,
     cx: float,
     cy: float,
+    *,
+    init_warp: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     """Straight-side-only bounded-skew refinement (rigid Euclidean + bounded affine)."""
     coarse_ok = lambda w: _valid_skew_affine(  # noqa: E731
@@ -569,25 +790,51 @@ def _refine_skew_warps(
         max_angle_deg=_COARSE_STRAIGHT_SKEW_DEG, min_sv=_COARSE_MIN_SV,
         max_sv=_COARSE_MAX_SV, max_shift=_COARSE_CENTER_SHIFT,
     )
-    rigid = _ecc_coarse_to_fine(fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_EUCLIDEAN, coarse_valid=coarse_ok)
+    rigid = _ecc_coarse_to_fine(
+        fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_EUCLIDEAN, coarse_valid=coarse_ok, init_warp=init_warp
+    )
     if rigid is not None and _valid_skew_affine(rigid, tx0, ty0, cx, cy):
         warps = [rigid]
         angle = abs(math.degrees(math.atan2(float(rigid[1, 0]), float(rigid[0, 0]))))
-        # Below 7 deg, any sv in [0.9, 1.1] already satisfies MAX_AFFINE_DELTA=0.16 in _refine_ecc.
-        if angle > _AFFINE_SKEW_THRESHOLD_DEG:
+        # Below 7 deg without a coarse angle seed, any sv in [0.9, 1.1] fits MAX_AFFINE_DELTA=0.16
+        # unless rigid ECC was trapped at a low-score local minimum (handled by caller fallback).
+        if init_warp is not None or angle > _AFFINE_SKEW_THRESHOLD_DEG:
             seeded = _ecc_coarse_to_fine(
                 fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok, init_warp=rigid
             )
             if seeded is not None and _valid_skew_affine(seeded, tx0, ty0, cx, cy):
                 warps.append(seeded)
             affine = _ecc_coarse_to_fine(
-                fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok
+                fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok, init_warp=init_warp
             )
             if affine is not None and _valid_skew_affine(affine, tx0, ty0, cx, cy):
                 warps.append(affine)
         return warps
-    affine = _ecc_coarse_to_fine(fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok)
+    affine = _ecc_coarse_to_fine(
+        fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok, init_warp=init_warp
+    )
     return [affine] if affine is not None and _valid_skew_affine(affine, tx0, ty0, cx, cy) else []
+
+
+def _refine_skew_affine_seeded(
+    fixed_ch: np.ndarray,
+    moving_ch: np.ndarray,
+    tx0: int,
+    ty0: int,
+    cx: float,
+    cy: float,
+    seed: np.ndarray,
+) -> np.ndarray | None:
+    """Seeded affine skew refinement when rigid ECC stopped below 7 deg with a weak score."""
+    coarse_ok = lambda w: _valid_skew_affine(  # noqa: E731
+        w, tx0, ty0, cx, cy,
+        max_angle_deg=_COARSE_STRAIGHT_SKEW_DEG, min_sv=_COARSE_MIN_SV,
+        max_sv=_COARSE_MAX_SV, max_shift=_COARSE_CENTER_SHIFT,
+    )
+    aff = _ecc_coarse_to_fine(
+        fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok, init_warp=seed
+    )
+    return aff if aff is not None and _valid_skew_affine(aff, tx0, ty0, cx, cy) else None
 
 
 def _directed_turn(
@@ -607,8 +854,16 @@ def _directed_turn(
         offsets = _candidate_offsets(
             fixed, moving, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
         )
-    if not offsets:
-        return None
+    if allow_skew:
+        skew_entries = _skew_candidate_warps(
+            fixed, moving, offsets, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
+        )
+        if not skew_entries:
+            return None
+    else:
+        if not offsets:
+            return None
+        skew_entries = [(tx0, ty0, score0, None) for tx0, ty0, score0 in offsets]
 
     stds = [min(float(fixed[..., ch].std()), float(moving[..., ch].std())) for ch in range(3)]
     best_ch = int(np.argmax(stds))
@@ -621,7 +876,7 @@ def _directed_turn(
     # Any directed score below 2*MIN_CROSS_SCORE - 1 cannot reach MIN_CROSS_SCORE when averaged.
     min_candidate = 2.0 * MIN_CROSS_SCORE - 1.0
     best: float | None = None
-    for tx0, ty0, score0 in offsets:
+    for tx0, ty0, score0, init_warp in skew_entries:
         if allow_skew or not use_ecc:
             if best is None or score0 > best:
                 best = score0
@@ -633,12 +888,27 @@ def _directed_turn(
         cx = 0.5 * (x_lo + x_hi - 1) if x_hi > x_lo else 0.5 * (wf - 1)
         cy = 0.5 * (y_lo + y_hi - 1) if y_hi > y_lo else 0.5 * (hf - 1)
         if allow_skew:
-            for warp in _refine_skew_warps(fixed_ch, moving_ch, tx0, ty0, cx, cy):
+            warps = _refine_skew_warps(fixed_ch, moving_ch, tx0, ty0, cx, cy, init_warp=init_warp)
+            local_best: float | None = None
+            for warp in warps:
                 refined_score = _score_warp(
                     fixed, moving, warp, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
                 )
-                if refined_score is not None and (best is None or refined_score > best):
-                    best = refined_score
+                if refined_score is not None:
+                    if local_best is None or refined_score > local_best:
+                        local_best = refined_score
+                    if best is None or refined_score > best:
+                        best = refined_score
+            # If rigid ECC stopped below 7 deg with a weak-but-plausible score (e.g. scale+skew
+            # trapping rigid), also try affine seeded from rigid before giving up on this candidate.
+            if init_warp is None and len(warps) == 1 and local_best is not None and 0.25 <= local_best < 0.85:
+                aff = _refine_skew_affine_seeded(fixed_ch, moving_ch, tx0, ty0, cx, cy, warps[0])
+                if aff is not None:
+                    refined_score = _score_warp(
+                        fixed, moving, aff, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
+                    )
+                    if refined_score is not None and (best is None or refined_score > best):
+                        best = refined_score
             continue
 
         warp, raw_affine = _refine_ecc(fixed_ch, moving_ch, tx0, ty0, cx, cy)
@@ -662,18 +932,12 @@ def _directed_turn(
                 best = score0
             continue
 
-        # If affine ECC converged outside warp bounds and materially reduced residual error,
-        # the pre-scaled rasters do not agree within [MIN_SINGULAR_VALUE, MAX_SINGULAR_VALUE];
-        # refuse to accept the unrefined score0 whose mismatched scale can inflate overlap.
-        if raw_affine is not None and score0 >= min_candidate:
-            raw_corr = _warp_raw_corr(fixed, moving, raw_affine)
-            gap = 1.0 - score0
-            if (
-                raw_corr is not None
-                and raw_corr > score0
-                and (raw_corr - score0 >= 0.02 or (gap > 0.0 and (raw_corr - score0) >= 0.25 * gap))
-            ):
-                continue
+        # If affine/rigid ECC failed to confirm a valid warp, refuse unrefined score0 whenever
+        # an out-of-bounds warp, scale probe, or clipped-sliver offset materially improves fit.
+        if score0 >= min_candidate and _out_of_bounds_beats_score0(
+            fixed, moving, tx0, ty0, cx, cy, score0, raw_affine
+        ):
+            continue
         if best is None or score0 > best:
             best = score0
     return best
@@ -687,6 +951,7 @@ def _pair_similarity(
     min_structure: float = 0.0,
     min_autocorr: float = 0.0,
     allow_skew: bool = False,
+    min_score_floor: float | None = None,
 ) -> float | None:
     arr_a, ratio_a = a
     arr_b, ratio_b = b
@@ -699,6 +964,8 @@ def _pair_similarity(
         )
         if s_ab is None:
             continue
+        if min_score_floor is not None and 0.5 * (s_ab + 1.0) < min_score_floor:
+            continue
         s_ba = _directed_turn(
             arr_b, arr_a, (-k) % 4, min_rms=min_rms, min_structure=min_structure,
             min_autocorr=min_autocorr, allow_skew=allow_skew,
@@ -708,6 +975,8 @@ def _pair_similarity(
         score = 0.5 * (s_ab + s_ba)
         if best is None or score > best:
             best = score
+        if min_score_floor is not None and score >= min_score_floor:
+            return score
     return best
 
 
@@ -854,8 +1123,8 @@ def _hypothesis_modes(past_square: tuple[bool, ...], distinct: bool) -> tuple[tu
         elif m0 == m2 and m1 == m3:
             cross_modes.append(mode)
     # A border crop or wider field can affect an entire duplex pass while
-    # a second pass clips one or both sensors past square. Apply the relative
-    # scale to both faces together so neither pairing gets a scaling advantage.
+    # one or both passes clip sensors past square. Apply the relative scale
+    # uniformly to both faces of a pass so neither pairing gets a scaling advantage.
     for offset in (0, 2):
         for f, b in ((True, False), (False, True), (True, True)):
             if (f and not past_square[offset]) or (b and not past_square[offset + 1]):
@@ -865,18 +1134,43 @@ def _hypothesis_modes(past_square: tuple[bool, ...], distinct: bool) -> tuple[tu
                 mode = (other, other, *pair) if offset else (*pair, other, other)
                 cross_modes.append(mode)
                 straight_modes.append(mode)
+    # Both passes can clip past square (same sensor on both passes, 3-of-4 faces, or all 4)
+    # alongside a pass-level scale difference. Balanced splits enter both lists; same-side
+    # splits (m0 == m2, m1 == m3) only disfavor cross and are safe in cross_modes.
+    for p0, p1, p2, p3 in product((False, True), repeat=4):
+        if not ((p0 or p1) and (p2 or p3)):
+            continue
+        if any(p and not past_square[idx] for idx, p in enumerate((p0, p1, p2, p3))):
+            continue
+        if p0 and p1 and p2 and p3 and not distinct:
+            continue
+        balanced = p0 == p1 or p2 == p3
+        same_side = not balanced and p0 == p2 and p1 == p3
+        if not (balanced or same_side):
+            continue
+        for scale_a in (True, False):
+            pair_a = ("ps_partial" if p0 else "partial", "ps_partial" if p1 else "partial") if scale_a else (
+                "ps" if p0 else "std", "ps" if p1 else "std"
+            )
+            pair_b = ("ps" if p2 else "std", "ps" if p3 else "std") if scale_a else (
+                "ps_partial" if p2 else "partial", "ps_partial" if p3 else "partial"
+            )
+            mode = (*pair_a, *pair_b)
+            cross_modes.append(mode)
+            if balanced:
+                straight_modes.append(mode)
     # Try simpler hypotheses (1-face asymmetric, then pass-level) first so confirmed swaps exit fast.
     def complexity(mode):
-        return sum(k != "std" for k in mode), mode.count("tight")
+        return sum(k != "std" for k in mode), sum(k in ("tight", "partial", "ps_partial") for k in mode)
 
     return tuple(sorted(cross_modes, key=complexity)), tuple(sorted(straight_modes, key=complexity))
 
 
 def _redundant_pair(ma: str, mb: str, ra: float, rb: float) -> bool:
     """True when (ma, mb) has the same relative scale/orientation as ('std', 'std')."""
-    if ma == "tight" and mb == "tight":
+    if ma == mb and ma in ("std", "tight", "partial"):
         return True
-    return ma == "ps" and mb == "ps" and abs(ra - rb) <= _PAST_SQUARE_RATIO_DIFF
+    return ma == mb and ma in ("ps", "ps_partial") and abs(ra - rb) <= _PAST_SQUARE_RATIO_DIFF
 
 
 def _best_straight_pair(u: _Prepared, v: _Prepared, *, sim, skew_sim, floor: float) -> float | None:
@@ -906,7 +1200,10 @@ def crossed_sides(
     if any(item is None for item in prepared):
         return False
     fa, ba, fb, bb = (item for item in prepared if item is not None)
-    if _straight_precludes_swap(fa[0], fb[0]) or _straight_precludes_swap(ba[0], bb[0]):
+    # Only skip hypothesis modes when BOTH standard straight pairs exceed 1 - MIN_MARGIN
+    # (which mathematically refutes every hypothesis mode); a single face matching under
+    # standard 90-deg orientation must not kill past-square hypotheses on the other face.
+    if _straight_precludes_swap(fa[0], fb[0]) and _straight_precludes_swap(ba[0], bb[0]):
         return False
 
     std_quad: _Quad = (fa, ba, fb, bb)
@@ -982,6 +1279,57 @@ def crossed_sides(
             detail_cache[key] = _detail_sim(u, v, allow_skew=True)
         return detail_cache[key]
 
+    def _pair_reaches(
+        u: _Prepared,
+        v: _Prepared,
+        floor: float,
+        *,
+        is_detail: bool,
+        allow_skew: bool,
+        cache: dict[tuple[int, int, bool], float | None],
+        miss_cache: dict[tuple[int, int, bool], float],
+    ) -> float | None:
+        key = (id(u[0]), id(v[0]), allow_skew)
+        if key in cache:
+            val = cache[key]
+            return val if val is not None and val >= floor else None
+        if key in miss_cache and miss_cache[key] <= floor:
+            return None
+        if _pair_similarity is not _DEFAULT_PAIR_SIMILARITY:
+            val = (sim_detail if not allow_skew else skew_detail)(u, v) if is_detail else (
+                sim_raw if not allow_skew else skew_raw
+            )(u, v)
+            return val if val is not None and val >= floor else None
+        if is_detail:
+            val = _pair_similarity(
+                u, v,
+                min_rms=MIN_DETAIL_RMS_LAB,
+                min_structure=MIN_DETAIL_STRUCTURE,
+                min_autocorr=MIN_DETAIL_AUTOCORR,
+                allow_skew=allow_skew,
+                min_score_floor=floor,
+            )
+        else:
+            val = _pair_similarity(u, v, allow_skew=allow_skew, min_score_floor=floor)
+        if val is not None and val >= floor:
+            return val
+        miss_cache[key] = floor
+        return None
+
+    raw_miss_cache: dict[tuple[int, int, bool], float] = {}
+    detail_miss_cache: dict[tuple[int, int, bool], float] = {}
+
+    def straight_reaches(u: _Prepared, v: _Prepared, floor: float, *, is_detail: bool) -> float | None:
+        strict_floor = math.nextafter(floor, math.inf)
+        cache = detail_cache if is_detail else raw_cache
+        miss = detail_miss_cache if is_detail else raw_miss_cache
+        raw_key = (id(u[0]), id(v[0]), False)
+        if raw_key in cache:
+            val = cache[raw_key]
+            if val is not None and val >= strict_floor:
+                return val
+        return _pair_reaches(u, v, strict_floor, is_detail=is_detail, allow_skew=True, cache=cache, miss_cache=miss)
+
     def mode_ref_w(mode: _Mode) -> int:
         normal_ws = [ws[idx] for idx, kind in enumerate(mode) if kind == "std"]
         if not normal_ws:
@@ -1026,45 +1374,20 @@ def crossed_sides(
                 if _pair_exceeds_raw(fa, fb, limit, uf[1]) and _pair_exceeds_raw(ba, bb, limit, ub[1]):
                     return False
 
-    # Preserve exact threshold-injection contract on the standard quad first.
-    std_raw = _quad_cross_score(
-        std_quad, sim=sim_raw, skew_sim=skew_raw, min_cross_score=MIN_CROSS_SCORE, min_margin=MIN_MARGIN
-    )
-    if std_raw is not None:
-        return True
-    hp_std = detail_quad_if_needed(std_quad)
-    if hp_std is not None:
-        std_det = _quad_cross_score(
-            hp_std,
-            sim=sim_detail,
-            skew_sim=skew_detail,
-            min_cross_score=MIN_DETAIL_CROSS_SCORE,
-            min_margin=MIN_DETAIL_MARGIN,
-        )
-        if std_det is not None:
-            return True
-        if fast_straight_precludes(
-            hp_std, sim=sim_detail, min_score=MIN_DETAIL_CROSS_SCORE, min_margin=MIN_DETAIL_MARGIN
-        ):
-            return False
-
-    std_raw_ab = sim_raw(fa, bb)
-
-    def std_cross_ok(pair_ab: bool, *, is_detail: bool) -> bool:
-        if is_detail:
-            if hp_std is None:
-                return False
-            u, v = (hp_std[0], hp_std[3]) if pair_ab else (hp_std[1], hp_std[2])
-            score = sim_detail(u, v)
-            return score is not None and score >= MIN_DETAIL_CROSS_SCORE
-        score = std_raw_ab if pair_ab else sim_raw(ba, fb)
-        return score is not None and score >= MIN_CROSS_SCORE
-
     # Only five yes/no decisions select the mode list. Never cache images,
     # scores or verdicts between different physical copies.
     cross_modes, straight_modes = _hypothesis_modes(
         tuple(r < 1.0 for r in ratios), max(ratios) - min(ratios) > _PAST_SQUARE_RATIO_DIFF,
     )
+    hp_std: _Quad | None = None
+    hp_std_done = False
+
+    def get_hp_std() -> _Quad | None:
+        nonlocal hp_std, hp_std_done
+        if not hp_std_done:
+            hp_std = detail_quad_if_needed(std_quad)
+            hp_std_done = True
+        return hp_std
 
     def check_refuted(
         raw_hits: dict[_Mode, float],
@@ -1091,9 +1414,10 @@ def crossed_sides(
         def std_straight_ok(pair_f: bool, floor: float, *, is_detail: bool) -> bool:
             nonlocal std_sf_raw, std_sf_raw_done, std_sb_raw, std_sb_raw_done
             if is_detail:
-                if hp_std is None:
+                hp_s = get_hp_std()
+                if hp_s is None:
                     return False
-                u, v = (hp_std[0], hp_std[2]) if pair_f else (hp_std[1], hp_std[3])
+                u, v = (hp_s[0], hp_s[2]) if pair_f else (hp_s[1], hp_s[3])
                 score = _best_straight_pair(u, v, sim=sim_detail, skew_sim=skew_detail, floor=floor)
                 return score is not None and score >= floor
             if pair_f:
@@ -1113,17 +1437,26 @@ def crossed_sides(
             floor: float,
             *,
             is_detail: bool,
+            exact: bool = False,
         ) -> float | None:
-            sim, skew = (sim_detail, skew_detail) if is_detail else (sim_raw, skew_raw)
             if red_f and not std_straight_ok(True, floor, is_detail=is_detail):
-                return None
-            sf = _best_straight_pair(quad[0], quad[2], sim=sim, skew_sim=skew, floor=floor)
-            if sf is None or sf < floor:
                 return None
             if red_b and not std_straight_ok(False, floor, is_detail=is_detail):
                 return None
-            sb = _best_straight_pair(quad[1], quad[3], sim=sim, skew_sim=skew, floor=floor)
-            if sb is None or sb < floor:
+            if exact:
+                sim, skew = (sim_detail, skew_detail) if is_detail else (sim_raw, skew_raw)
+                sf = _best_straight_pair(quad[0], quad[2], sim=sim, skew_sim=skew, floor=floor)
+                if sf is None or sf < floor:
+                    return None
+                sb = _best_straight_pair(quad[1], quad[3], sim=sim, skew_sim=skew, floor=floor)
+                if sb is None or sb < floor:
+                    return None
+                return min(sf, sb)
+            sf = straight_reaches(quad[0], quad[2], floor, is_detail=is_detail)
+            if sf is None:
+                return None
+            sb = straight_reaches(quad[1], quad[3], floor, is_detail=is_detail)
+            if sb is None:
                 return None
             return min(sf, sb)
 
@@ -1131,35 +1464,47 @@ def crossed_sides(
             if mode in crossed_set:
                 continue
             is_std = mode == _STD_MODE
-            quad = std_quad if is_std else build_quad(mode)
-            if quad is None:
-                continue
             m0, m1, m2, m3 = mode
             red_f = not is_std and _redundant_pair(m0, m2, ratios[0], ratios[2])
             red_b = not is_std and _redundant_pair(m1, m3, ratios[1], ratios[3])
-
-            min_s = straight_min(quad, red_f, red_b, need_std_raw if is_std else hyp_raw_floor, is_detail=False)
-            if min_s is not None:
-                if raw_bar is not None and min_s > raw_bar:
-                    raw_refuted = True
-                if det_bar is not None and min_s > det_bar:
-                    det_refuted = True
-                if is_std and min_s >= MIN_CROSS_SCORE:
-                    cab = sim_raw(quad[0], quad[3])
-                    cba = sim_raw(quad[1], quad[2])
-                    if cab is not None and cba is not None and min_s - max(cab, cba) >= MIN_MARGIN:
-                        return True
-                if raw_refuted and det_refuted:
-                    return True
-
-            if det_bar is None and not is_std:
+            raw_floor = need_std_raw if is_std else hyp_raw_floor
+            raw_possible = not (
+                (red_f and not std_straight_ok(True, raw_floor, is_detail=False))
+                or (red_b and not std_straight_ok(False, raw_floor, is_detail=False))
+            )
+            det_possible = (det_bar is not None or is_std) and not (
+                (red_f and not std_straight_ok(True, need_std_det if is_std else det_bar, is_detail=True))  # type: ignore[arg-type]
+                or (red_b and not std_straight_ok(False, need_std_det if is_std else det_bar, is_detail=True))  # type: ignore[arg-type]
+            )
+            if not raw_possible and not det_possible:
                 continue
-            hp_quad = detail_quad_if_needed(quad)
+            quad = std_quad if is_std else build_quad(mode)
+            if quad is None:
+                continue
+
+            if raw_possible:
+                min_s = straight_min(quad, red_f, red_b, raw_floor, is_detail=False, exact=is_std)
+                if min_s is not None:
+                    if raw_bar is not None and min_s > raw_bar:
+                        raw_refuted = True
+                    if det_bar is not None and min_s > det_bar:
+                        det_refuted = True
+                    if is_std and min_s >= MIN_CROSS_SCORE:
+                        cab = sim_raw(quad[0], quad[3])
+                        cba = sim_raw(quad[1], quad[2])
+                        if cab is not None and cba is not None and min_s - max(cab, cba) >= MIN_MARGIN:
+                            return True
+                    if raw_refuted and det_refuted:
+                        return True
+
+            if not det_possible:
+                continue
+            hp_quad = get_hp_std() if is_std else detail_quad_if_needed(quad)
             if hp_quad is None:
                 continue
             det_floor = need_std_det if is_std else det_bar
             assert det_floor is not None
-            min_sd = straight_min(hp_quad, red_f, red_b, det_floor, is_detail=True)
+            min_sd = straight_min(hp_quad, red_f, red_b, det_floor, is_detail=True, exact=is_std)
             if min_sd is not None:
                 if det_bar is not None and min_sd > det_bar:
                     det_refuted = True
@@ -1172,6 +1517,46 @@ def crossed_sides(
                     return True
 
         return raw_refuted and det_refuted
+
+    # Preserve exact threshold-injection contract on the standard quad first, while still
+    # refuting standard cross hits against competing straight-side hypotheses.
+    std_raw = _quad_cross_score(
+        std_quad, sim=sim_raw, skew_sim=skew_raw, min_cross_score=MIN_CROSS_SCORE, min_margin=MIN_MARGIN
+    )
+    if std_raw is not None:
+        raw_crossed[_STD_MODE] = std_raw
+        if not check_refuted(raw_crossed, det_crossed):
+            return True
+    hp_std_quad = get_hp_std()
+    if hp_std_quad is not None:
+        std_det = _quad_cross_score(
+            hp_std_quad,
+            sim=sim_detail,
+            skew_sim=skew_detail,
+            min_cross_score=MIN_DETAIL_CROSS_SCORE,
+            min_margin=MIN_DETAIL_MARGIN,
+        )
+        if std_det is not None:
+            det_crossed[_STD_MODE] = std_det
+            if not check_refuted(raw_crossed, det_crossed):
+                return True
+        if fast_straight_precludes(
+            hp_std_quad, sim=sim_detail, min_score=MIN_DETAIL_CROSS_SCORE, min_margin=MIN_DETAIL_MARGIN
+        ):
+            return False
+
+    std_raw_ab = sim_raw(fa, bb)
+
+    def std_cross_ok(pair_ab: bool, *, is_detail: bool) -> bool:
+        if is_detail:
+            hp_s = get_hp_std()
+            if hp_s is None:
+                return False
+            u, v = (hp_s[0], hp_s[3]) if pair_ab else (hp_s[1], hp_s[2])
+            score = sim_detail(u, v)
+            return score is not None and score >= MIN_DETAIL_CROSS_SCORE
+        score = std_raw_ab if pair_ab else sim_raw(ba, fb)
+        return score is not None and score >= MIN_CROSS_SCORE
 
     for mode in cross_modes:
         m0, m1, m2, m3 = mode
