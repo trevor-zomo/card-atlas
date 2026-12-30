@@ -707,6 +707,35 @@ def _flank_clean(
     )
 
 
+def _glyph_groups(active: np.ndarray, strong: np.ndarray, base: int):
+    """Propose single regions, then adjacent runs. Never expand the measured difference pixels."""
+    seeds = active.astype(np.uint8)
+    _, labels = cv2.connectedComponents(cv2.dilate(seeds, np.ones((5, 5), np.uint8)))
+    counts = np.bincount(labels[strong])
+    groups = np.flatnonzero(counts >= 3)[:15]
+    for cid in groups:
+        yield (labels == cid) & strong, False
+    if len(groups) < 2:
+        return
+
+    # Two separate digits can contaminate each other's clean flanks. Look along
+    # either text axis, then require complete, individually corroborated slots.
+    span = 2 * max(6, round(0.018 * base)) + 1
+    seen = set()
+    for shape in ((5, span), (span, 5)):
+        _, runs = cv2.connectedComponents(cv2.dilate(seeds, np.ones(shape, np.uint8)))
+        by_run: dict[int, list[int]] = {}
+        for group in groups:
+            index = int(np.flatnonzero((labels == group) & strong)[0])
+            by_run.setdefault(int(runs.flat[index]), []).append(int(group))
+        for parts in by_run.values():
+            key = tuple(parts)
+            if not 2 <= len(key) <= _ISO_MAX_CLUSTER or key in seen:
+                continue
+            seen.add(key)
+            yield np.isin(labels, key) & strong, True
+
+
 def _isolated_glyph_conflict(first: Image.Image, aligned: Image.Image) -> bool:
     """Negative-only check for 1..4 isolated printed glyphs corroborated elsewhere on both cards."""
     try:
@@ -759,14 +788,11 @@ def _isolated_glyph_conflict(first: Image.Image, aligned: Image.Image) -> bool:
     # A stroke can leave disconnected high-contrast islands. Use the
     # lower-contrast support only to group them. All pixels counted below
     # still have to pass the strong test within corroborated glyphs.
-    _, labels = cv2.connectedComponents(cv2.dilate(active.astype(np.uint8), np.ones((5, 5), np.uint8)))
-    counts = np.bincount(labels[strong])
     valid_f, active_f = valid.astype(np.float32), active.astype(np.float32)
     max_glyph, min_glyph = max(28, round(0.13 * base)), max(7, round(0.015 * base))
     max_cluster = max(96, round(0.35 * base))
 
-    for cid in np.flatnonzero(counts >= 3)[:15]:
-        c_mask = (labels == cid) & strong
+    for c_mask, joined in _glyph_groups(active, strong, base):
         ys_c, xs_c = np.where(c_mask)
         cx0, cy0, cx1, cy1 = int(xs_c.min()), int(ys_c.min()), int(xs_c.max()) + 1, int(ys_c.max()) + 1
         if min(cx1 - cx0, cy1 - cy0) > max_glyph or max(cx1 - cx0, cy1 - cy0) > max_cluster:
@@ -795,7 +821,18 @@ def _isolated_glyph_conflict(first: Image.Image, aligned: Image.Image) -> bool:
                 (sign * dev_b >= 0.40 * pb_max).astype(np.uint8),
                 c_loc, wx0, wy0, c_mask, min_glyph, max_glyph,
             )
-            if glyph_boxes is not None:
+            if glyph_boxes is None:
+                # A faint bridge between adjacent heavy characters can merge
+                # the two ink components. Require both cores to separate at
+                # higher contrast and corroborate both on the original rasters.
+                cores = _extract_glyph_pairs(
+                    (sign * dev_a >= 0.55 * pa_max).astype(np.uint8),
+                    (sign * dev_b >= 0.55 * pb_max).astype(np.uint8),
+                    c_loc, wx0, wy0, c_mask, min_glyph, max_glyph,
+                )
+                if cores and len(cores) >= 2:
+                    glyph_boxes = cores
+            if glyph_boxes and (not joined or len(glyph_boxes) >= 2):
                 extracted = (sign, pa_max, pb_max, glyph_boxes)
                 break
         if extracted is None:
@@ -812,7 +849,7 @@ def _isolated_glyph_conflict(first: Image.Image, aligned: Image.Image) -> bool:
             continue
 
         t_pad = 2
-        slot_floor = 0.04 if len(glyph_boxes) >= 2 else _ISO_MIN_MARGIN
+        slot_floor = 0.04 if len(glyph_boxes) >= 2 and not joined else _ISO_MIN_MARGIN
         max_margin = -1.0
         all_corroborated = True
         for gx0, gy0, gx1, gy1 in glyph_boxes:
