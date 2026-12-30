@@ -39,6 +39,7 @@ from card_grading.app_cards import (
     measure_centering,
     measurement_groups,
     media_guard_state,
+    same_card,
 )
 from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogue
 
@@ -977,14 +978,17 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
         return row.get("same_as") if row.get("duplicate") == duplicates.RESCAN else None
 
     protected = {}
+    separated = False
     detached = set()
     relabelled = set()
     for cid, fields in deltas.items():
         if cid not in old:
             continue
         parent = original(old[cid])
-        if parent and parent != original(new.get(cid, {})) and not protection.held(old[cid]):
-            detached.add(parent)
+        if parent and parent != original(new.get(cid, {})):
+            separated = True
+            if not protection.held(old[cid]):
+                detached.add(parent)
         if cid not in new:
             continue
         if "protection" in fields:
@@ -993,16 +997,24 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
                     protected.setdefault(subject, set()).add(cid)
         elif "card_code" in fields or _mini(old[cid]) != _mini(new[cid]):
             relabelled.add(parent or cid)
+    changes = {}
+    # A reader can separate a repeat when its printed identity changes.
+    # Retire the old group binding in the same transaction as the edit,
+    # keeping the collector's own request and its exact undo record.
+    if separated and db.execute("SELECT 1 FROM rescan_queue LIMIT 1").fetchone():
+        before, after = list(old.values()), list(new.values())
+        groups = same_card(before)
+        derived, departed = protection.separated_derived_peers(library, before, after, groups, same_card(after))
+        changes = protection.stale_request_updates(library, groups, departed, derived, db=db, clear_protected=False)
     affected = protected.keys() | detached | relabelled
     if not affected:
-        return {}
+        return changes
     carry_undos(library, db, old, new, deltas)
     records = {cid: _decision_data(raw, dict) for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue")
                if cid in affected and cid in old and cid in new}
     ctx = _queue_context(library, records, db=db)
-    changes = {}
     for cid, rec in records.items():
-        if not rec.get("reason"):
+        if cid in changes or not rec.get("reason"):
             continue
         members = _request_members(ctx, cid, rec)
         # An unbound older request cannot show which loose peers supplied

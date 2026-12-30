@@ -429,23 +429,32 @@ def _stale_request_updates(library, queued: dict[str, dict], newly_protected: se
     return updates
 
 
-def stale_request_targets(library, groups, newly_protected: set[str], derived: set[str], *,
-                          exclude=(), clear_protected: bool = True) -> set[str]:
-    """Identify cards whose rescan_queue records will be updated by ``clear_stale_requests``."""
+def stale_request_updates(library, groups, newly_protected: set[str], derived: set[str], *,
+                          db=None, exclude=(), clear_protected: bool = True) -> dict[str, dict | None]:
+    """Plan dependent queue edits with the exact group and review records before the change."""
     from card_grading import catalogue, measurement_review
 
-    touched = (set(newly_protected) if clear_protected else set()) | set(derived)
+    touched = set(derived)
     for cid in newly_protected:
         touched.update(member["card_id"] for member in groups.get(cid, ()))
-    if not clear_protected:
+    if clear_protected:
+        touched.update(newly_protected)
+    else:
         touched.difference_update(newly_protected)
     touched.difference_update(exclude)
     if not touched:
-        return set()
-    queued = {cid: measurement_review._decision_data(raw, dict)
-              for cid, raw in catalogue.review_data(library, "SELECT card_id, record FROM rescan_queue")
-              if cid in touched}
-    return set(_stale_request_updates(library, queued, newly_protected, derived, clear_protected=clear_protected))
+        return {}
+    select = "SELECT card_id, record FROM rescan_queue"
+    rows = db.execute(select) if db is not None else catalogue.review_data(library, select)
+    queued = {cid: measurement_review._decision_data(raw, dict) for cid, raw in rows if cid in touched}
+    return _stale_request_updates(library, queued, newly_protected, derived, db=db, clear_protected=clear_protected)
+
+
+def stale_request_targets(library, groups, newly_protected: set[str], derived: set[str], *,
+                          exclude=(), clear_protected: bool = True) -> set[str]:
+    """Identify cards whose rescan_queue records will be updated by ``clear_stale_requests``."""
+    return set(stale_request_updates(library, groups, newly_protected, derived, exclude=exclude,
+                                     clear_protected=clear_protected))
 
 
 def clear_stale_requests(library, db, groups, newly_protected: set[str], derived: set[str], *,
@@ -453,18 +462,8 @@ def clear_stale_requests(library, db, groups, newly_protected: set[str], derived
     """Retire dependent reviews in the same transaction as the protected import."""
     from card_grading import measurement_review
 
-    touched = (set(newly_protected) if clear_protected else set()) | set(derived)
-    for cid in newly_protected:
-        touched.update(member["card_id"] for member in groups.get(cid, ()))
-    if not clear_protected:
-        touched.difference_update(newly_protected)
-    if not touched:
-        return
-    queued = {cid: measurement_review._decision_data(raw, dict)
-              for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue") if cid in touched}
-    for cid, updated in _stale_request_updates(
-        library, queued, newly_protected, derived, db=db, clear_protected=clear_protected
-    ).items():
+    edits = stale_request_updates(library, groups, newly_protected, derived, db=db, clear_protected=clear_protected)
+    for cid, updated in edits.items():
         if updated is None:
             measurement_review.clear_requests(db, [cid])
         else:
