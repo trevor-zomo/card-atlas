@@ -542,7 +542,8 @@ function reviewFeed(build) {
   const {body, count, title, detail, target} = pass;
   $("feed-title").textContent = title;
   $("feed-settings").replaceChildren(
-    h("strong", {}, [state.home.source.name || state.library, body.batch && "Box " + body.batch, target].filter(Boolean).join(" · ")),
+    h("strong", {}, [body.pilot_cards && cardsOf(count) + " this pass", state.home.source.name || state.library,
+      body.batch && "Box " + body.batch, target].filter(Boolean).join(" · ")),
     h("span", {}, detail), h("small", {}, "Scanner · " + body.device),
     body.second_look ? h("small", {}, "Keep the same face up. Rotate the same copy 180° so the opposite edge goes first.") : "");
   if (body.pilot_cards) {
@@ -551,6 +552,7 @@ function reviewFeed(build) {
       "For 20 cards, use 1 + 4 + 5 + 10 new cards in separate passes. Never rescan the stack.";
     $("feed-settings").append(
       h("span", {}, "Each pass needs fresh approval. Verify safe feeding for this scanner, paper and count."),
+      h("span", {}, "Leading corners may still clip. Double-feed detection uses the device default and is not confirmed."),
       h("span", {}, plan),
       h("span", {}, "Check count, order, condition and both saved faces after each pass. Stop on any mismatch."));
   }

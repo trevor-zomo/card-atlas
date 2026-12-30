@@ -3244,6 +3244,75 @@ struct LanesTests {
         }
     }
 
+    @Test("FF-680W pilot confirmation copy states the exact profile and warnings without altering standard passes or guards")
+    @MainActor func feederPilotConfirmationCopy() async throws {
+        try await withStore { store in
+            try await prepareFeeder(store)
+            #expect(FeederProfile.pilotCounts == [1, 3, 4, 5, 10])
+
+            let standard = try #require(store.reviewFeeder())
+            #expect(standard.title == "Confirm standard feeder pass")
+            #expect(standard.message.contains("300 dpi · Both sides"))
+            #expect(!standard.message.contains("JPEG quality 100"))
+            #expect(!standard.message.contains("Overscan + paper end"))
+            #expect(!standard.message.contains(FeederReview.pilotWarning))
+            #expect(!standard.message.contains(FeederReview.pilotStackSafetyNote))
+
+            store.scanFullArea = true
+            store.scanSingleSided = true
+            let standardOverrides = try #require(store.reviewFeeder())
+            #expect(standardOverrides.message.contains("300 dpi · Fronts only · Full area"))
+            #expect(!standardOverrides.message.contains("JPEG quality 100"))
+            store.scanFullArea = false
+            store.scanSingleSided = false
+
+            store.feederProfile = .ff680w
+            store.pilotDevice = "epsonds:libusb:001:002"
+            store.pilotCards = 1
+            let singlePilot = try #require(store.reviewFeeder())
+            #expect(singlePilot.title == "Confirm FF-680W pilot · 1 card")
+            #expect(singlePilot.message.contains("Exactly 1 card is loaded."))
+            #expect(singlePilot.message.contains(FeederReview.pilotProfileSummary))
+            #expect(singlePilot.message.contains(FeederReview.pilotWarning))
+            #expect(singlePilot.message.contains(FeederReview.pilotStackSafetyNote))
+            #expect(singlePilot.message.contains(FeederReview.safetyNote))
+            #expect(!singlePilot.message.localizedCaseInsensitiveContains("standard area"))
+
+            store.pilotCards = 5
+            store.scanFlip = true
+            store.scanFullArea = true
+            store.scanSingleSided = true
+            let stackPilot = try #require(store.reviewFeeder())
+            #expect(stackPilot.title == "Confirm FF-680W pilot · 5 cards")
+            #expect(stackPilot.message.contains("Exactly 5 cards are loaded."))
+            #expect(stackPilot.message.contains("\(FeederReview.pilotProfileSummary) · Flip fronts"))
+            #expect(stackPilot.message.contains(FeederReview.pilotWarning))
+            #expect(stackPilot.message.contains(FeederReview.pilotStackSafetyNote))
+            #expect(!stackPilot.message.localizedCaseInsensitiveContains("standard area"))
+            #expect(!stackPilot.message.contains("Full area"))
+            #expect(!stackPilot.message.contains("Fronts only"))
+
+            let closerPilot = try #require(store.reviewFeeder(.closerLook))
+            #expect(closerPilot.title == "Confirm FF-680W pilot · 1 card")
+            #expect(closerPilot.message.contains("Exactly 1 card is loaded."))
+            #expect(closerPilot.message.contains("\(FeederReview.pilotProfileSummary) · Flip fronts · Second look"))
+            #expect(closerPilot.message.contains(FeederReview.pilotWarning))
+            #expect(closerPilot.message.contains(FeederReview.pilotStackSafetyNote))
+
+            let card = try #require(store.state.cards.first)
+            store.prepareRescan(for: card)
+            let rescanPilot = try #require(store.reviewFeeder())
+            #expect(rescanPilot.title == "Confirm FF-680W pilot · 1 card")
+            #expect(rescanPilot.message.contains("Exactly 1 card is loaded."))
+            #expect(rescanPilot.message.contains("\(FeederReview.pilotProfileSummary) · Flip fronts · Second look"))
+            #expect(rescanPilot.message.contains(FeederReview.pilotWarning))
+            #expect(rescanPilot.message.contains(FeederReview.pilotStackSafetyNote))
+            #expect(!rescanPilot.message.localizedCaseInsensitiveContains("standard area"))
+
+            #expect(LaneServer.requests(to: "/api/scan/v1").isEmpty && LaneServer.requests(to: "/api/scan/ff680w/v1").isEmpty)
+        }
+    }
+
     @Test("Second look can only send the revision and eligible list the collector reviewed")
     @MainActor func feederReviewedSelection() async throws {
         try await withStore { store in

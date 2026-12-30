@@ -527,6 +527,9 @@ async function verifyFeeder(html) {
     assert.ok(!dialog.open);
     if (path === "/api/scan/ff680w/v1") {
       const {pilot_cards, second_look} = pass();
+      assert.ok(settings.startsWith(pilot_cards + (pilot_cards === 1 ? " card" : " cards") + " this pass · "));
+      assert.match(settings, /600 dpi · Duplex · JPEG 100 · Overscan \+ paper end/);
+      assert.match(settings, /Leading corners may still clip.*Double-feed detection uses the device default and is not confirmed/);
       assert.match(settings, /Each pass needs fresh approval.*safe feeding.*scanner, paper and count/);
       assert.match(settings, /Check count, order, condition and both saved faces after each pass.*Stop on any mismatch/);
       if (second_look) {
@@ -538,7 +541,7 @@ async function verifyFeeder(html) {
       } else {
         assert.match(settings, /20 cards.*1 \+ 4 \+ 5 \+ 10 new cards in separate passes.*Never rescan the stack/);
       }
-    } else assert.doesNotMatch(settings, /20 cards|20-card plan|fresh approval/);
+    } else assert.doesNotMatch(settings, /20 cards|20-card plan|fresh approval|Leading corners may still clip/);
     if (path !== "/api/calibration/v1") assert.equal(pass().check_before_add, true);
   };
   page.document.querySelector = selector => selector === "main" ? $("main") : null;

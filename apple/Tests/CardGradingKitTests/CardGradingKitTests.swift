@@ -74,6 +74,32 @@ struct CardGradingKitTests {
         #expect(glare.contains("photos") && !glare.contains("tilt the sleeve"))
     }
 
+    @Test("FF-680W pilot settings copy reports the fixed profile, warnings and stack safety limits")
+    func ff680wPilotCopy() throws {
+        for part in ["600 dpi", "Both sides", "JPEG quality 100", "Overscan + paper end"] {
+            #expect(FeederReview.pilotProfileSummary.contains(part))
+        }
+        #expect(!FeederReview.pilotProfileSummary.localizedCaseInsensitiveContains("standard area"))
+        for part in ["Leading corners", "clip", "Double-feed detection", "device default", "not confirmed"] {
+            #expect(FeederReview.pilotWarning.contains(part))
+        }
+        #expect(FeederReview.pilotStackSafetyNote.contains("single-card pass"))
+        #expect(FeederReview.pilotStackSafetyNote.contains("does not make a stack safe"))
+        for part in [FeederReview.pilotStackSafetyNote, "Confirm each load separately",
+                     "thick cards", "questionable stock", "protected card", "photos or files"] {
+            #expect(FeederReview.pilotStackNote.contains(part))
+        }
+        #expect(!FeederReview.pilotStackNote.localizedCaseInsensitiveContains("smaller trial"))
+        let scanViewURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/CardGradingApp/Views/ScanView.swift").standardizedFileURL
+        let scanView = try String(contentsOf: scanViewURL, encoding: .utf8)
+        #expect(scanView.contains("FeederReview.pilotProfileSummary"))
+        #expect(scanView.contains("FeederReview.pilotWarning"))
+        #expect(scanView.contains("FeederReview.pilotStackNote"))
+        #expect(!scanView.localizedCaseInsensitiveContains("standard area"))
+        #expect(!scanView.localizedCaseInsensitiveContains("smaller trial"))
+    }
+
     @Test("Feeder preflight and discovery never follow redirects or reuse a cached ping")
     func feederPreflightRedirect() async throws {
         let config = URLSessionConfiguration.ephemeral

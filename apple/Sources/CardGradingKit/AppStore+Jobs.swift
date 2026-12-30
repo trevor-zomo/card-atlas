@@ -43,6 +43,15 @@ public final class FeederReview {
     nonisolated public static let recoveryAdvice = "Stop. Check jobs and Saved scans in Add cards. "
         + "Check for missing or damaged cards and compare the order with saved originals. "
         + "Do not reload. No automatic retry. Each pass needs fresh confirmation."
+    nonisolated public static let pilotProfileSummary =
+        "600 dpi · Both sides · JPEG quality 100 · Overscan + paper end"
+    nonisolated public static let pilotWarning =
+        "Leading corners may still clip. Double-feed detection uses the device default and is not confirmed."
+    nonisolated public static let pilotStackSafetyNote =
+        "A clean single-card pass does not make a stack safe."
+    nonisolated public static let pilotStackNote =
+        "\(pilotStackSafetyNote) Confirm each load separately. "
+        + "Use photos or files for thick cards, questionable stock or any protected card."
 
     /// Older servers can give feeder instructions in results shown outside the scan screen.
     /// Keep the original evidence and change only the advice displayed to the operator.
@@ -99,18 +108,22 @@ public final class FeederReview {
     public var message: String {
         let count = pass.pilotCards ?? (pass.target == nil ? nil : 1)
         let load = count.map { "Exactly \(Activity.cards($0))" } ?? "Only the cards for this pass"
-        let details = [
-            pass.destination.label,
-            pass.device,
-            pass.batch,
-            pass.target?.cardID,
-            "\(pass.resolution) dpi",
-            pass.singleSided ? "Fronts only" : "Both sides",
-            pass.fullArea ? "Full area" : nil,
-            pass.flip ? "Flip fronts" : nil,
-            pass.secondLook ? "Second look" : nil,
-        ].compactMap { $0 }.joined(separator: " · ")
-        return "\(load) \(count == 1 ? "is" : "are") loaded. Every card is flat, inexpensive, undamaged, loose and made of plain, uncoated paper.\n\n\(Self.safetyNote)\n\n\(details)"
+        let profile = pass.profile == .ff680w
+            ? [Self.pilotProfileSummary]
+            : [
+                "\(pass.resolution) dpi",
+                pass.singleSided ? "Fronts only" : "Both sides",
+                pass.fullArea ? "Full area" : nil,
+            ].compactMap { $0 }
+        let details = (
+            [pass.destination.label, pass.device, pass.batch, pass.target?.cardID].compactMap { $0 }
+            + profile
+            + [pass.flip ? "Flip fronts" : nil, pass.secondLook ? "Second look" : nil].compactMap { $0 }
+        ).joined(separator: " · ")
+        let pilotNotice = pass.profile == .ff680w
+            ? "\n\(Self.pilotWarning) \(Self.pilotStackSafetyNote)"
+            : ""
+        return "\(load) \(count == 1 ? "is" : "are") loaded. Every card is flat, inexpensive, undamaged, loose and made of plain, uncoated paper.\n\n\(Self.safetyNote)\n\n\(details)\(pilotNotice)"
     }
 }
 

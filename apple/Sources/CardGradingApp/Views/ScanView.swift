@@ -884,7 +884,9 @@ struct ScanView: View {
     }
 
     @ViewBuilder private var pilotOptions: some View {
-        Text("600 dpi · both sides · standard area").fontWeight(.medium)
+        Text(FeederReview.pilotProfileSummary).fontWeight(.medium)
+        Text(FeederReview.pilotWarning)
+            .foregroundStyle(AppColors.warn)
         if store.ff680wPilotAvailable {
             if store.preparedTarget != nil || store.scanSecondLook {
                 Text("One card only for this rescan.")
@@ -894,7 +896,7 @@ struct ScanView: View {
                         Text(Activity.cards(count)).tag(count)
                     }
                 }.pickerStyle(.menu)
-                Text("After a successful smaller trial, confirm each group separately. Use photos or files for thick cards.")
+                Text(FeederReview.pilotStackNote)
                     .foregroundStyle(AppColors.muted)
             }
         }

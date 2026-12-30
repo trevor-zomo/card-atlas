@@ -4,6 +4,8 @@
 
 The FF-680W pilot is a controlled trial. A clean scan of one card does not establish the safety of a stack, or guarantee that any other card will be captured completely. Keep the original cards, their positions and their saved scans together until review is complete.
 
+**Plan for missing leading corners.** Four saved Slow Mode passes of two physical copies of the same Gerald Govan card each yielded two measurable corners per face. An opposite-edge pair on one copy supplied all eight sites, with two still needing a backing check. These observations cannot predict another stack. Be prepared to review every card. If the first pass leaves too many gaps, stop and use non-feeding images. Do not send the entire stack through twice.
+
 ## Before choosing a load
 
 - Use only inexpensive, loose, flat, undamaged, uncoated paper cards suitable for the feeder. Leave out curled, delicate, glossy, sticky, embossed, creased, valuable or uncertain stock. Never put a sleeve, top loader, magnetic case, rigid holder or **any plastic protection** through the rollers. Do not remove protection for the purpose of feeding a valuable card.
@@ -28,7 +30,7 @@ If the one-card test is unsafe or the scanner offers inadequate evidence, stop. 
 ## Confirm exactly one pass
 
 1. Open **Add cards → Scanner**. Use **FF-680W pilot** and the exact intended scanner. Check the box, device, number of cards, front/back orientation and destination against the physical group. If the pilot or device is unavailable, stop. Discovery contacts hardware and needs permission.
-2. Use the fixed duplex profile at **600 dpi**, JPEG quality 100 and **Overscan + paper end**. Leave device settings alone. The pilot requests the device defaults for speed and double-feed detection. A software request does not establish the position of the physical Slow Mode control. Record the setting already in use. Do not apply a scan-start adjustment.
+2. Use the fixed duplex profile at **600 dpi**, JPEG quality 100 and **Overscan + paper end**. Leave device settings alone. The pilot requests the device defaults for speed and double-feed detection. **Do not rely on double-feed detection.** A software request cannot verify that detection is active or establish the position of the physical Slow Mode control. Record the setting already in use. Do not apply a scan-start adjustment.
 3. With the inspected load ready and this pass specifically authorized, choose **Review FF-680W pilot**. Recheck the summary. On the web, tick the load confirmation and select **Confirm and scan** once. On Apple, use **I confirm, scan once**. A changed or expired summary needs a new review. Stop if the count or device differs.
 4. Supervise transport and watch the output. **Stop immediately** for bending, resistance, a jam, a double feed, an unexpected sound, a missing card or fresh damage. Do not pull against moving rollers, reload cards, run a retry, or initiate maintenance. Leave the output in order. Follow the scanner's [user guide](https://files.support.epson.com/docid/cpd5/cpd55191.pdf) for a safe stop and obtain separate approval for any maintenance.
 5. When transport has stopped, compare the physical count with the job, the saved pages and the catalogue. Check each front and back against the same physical position. A page cap cannot detect every double feed. If the app disconnects or a job ends without a receipt, use the recovery steps below before taking any new action.
