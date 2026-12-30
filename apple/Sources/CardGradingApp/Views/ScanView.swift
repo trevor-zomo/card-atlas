@@ -204,7 +204,11 @@ private struct SavedPilotReportView: View {
             .font(.item.weight(.semibold))
         Text("\(report.unassigned) unassigned \(report.unassigned == 1 ? "fragment" : "fragments")")
             .font(.note).foregroundStyle(AppColors.muted)
-        Text("This check only verifies files and receipts. Keep the cards in order and compare both sides by hand.")
+        if let reason = report.recoveryIssue {
+            NoticeBanner(text: "Addition blocked. \(FeederReview.displayAdvice(reason)) Keep the cards in order.", tone: .warn)
+        } else {
+            Text("This check only verifies files and receipts. Keep the cards in order and compare both sides by hand.")
+        }
         Text("Keep the original files and receipt together. Don’t feed these cards again.")
             .foregroundStyle(AppColors.warn)
         if comparing {

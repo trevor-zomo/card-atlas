@@ -2626,6 +2626,34 @@ struct LanesTests {
         return try #require(await store.inspectSavedPilot(shortPilot, source: store.collectionSource))
     }
 
+    @Test("A recovery conflict preserves the file inventory without offering comparison or an import")
+    @MainActor func inspectSavedPilotRecoveryIssue() async throws {
+        try await withStore { store in
+            store.state = try retainedState([])
+            store.state.failedScans = [shortPilot]
+            store.connectionStatus = .online
+            let before = store.state
+            let reason = "These pages overlap an earlier import or recovery. Check the original load and catalogue."
+            let answer = shortInspection.replacingOccurrences(of: #""unassigned":0"#,
+                with: #""unassigned":0,"recovery_issue":"\#(reason)""#)
+            LaneServer.handler = { _, _, _ in (200, answer) }
+            let report = try #require(await store.inspectSavedPilot(shortPilot, source: store.collectionSource))
+            #expect(report.issue == nil && report.recoveryIssue == reason)
+            #expect(report.verifiedPositions == [1] && report.verifiedPrefix == 1 && report.expectedPositions == 3)
+            #expect(report.positions.flatMap(\.pages).map(\.status) == [.verified, .verified, .blocked, .partial, .missing, .missing])
+            #expect(!store.canCompareSavedPilot(report))
+            #expect(await store.compareSavedPilot(report) == nil)
+            #expect(store.state == before && store.jobs.scan == nil)
+            #expect(LaneServer.routes == ["POST \(inspectPath)"])
+            for bad in ["false", "null", #""  ""#] {
+                let malformed = answer.replacingOccurrences(of: "\"\(reason)\"", with: bad)
+                #expect(throws: Error.self) {
+                    _ = try JSONDecoder().decode(SavedPilotInspection.self, from: Data(malformed.utf8))
+                }
+            }
+        }
+    }
+
     @Test("Choose a front explicitly, rotate original pages and account for every position before one import")
     @MainActor func recoverSavedPilotPairs() async throws {
         try await withStore { store in
@@ -2716,6 +2744,10 @@ struct LanesTests {
             }
             #expect(LaneServer.requests(to: comparePath).isEmpty)
             var replies = [published.replacingOccurrences(of: #""complete_positions":1"#, with: #""complete_positions":2"#)]
+            for answer in [valid, published] {
+                replies.append(answer.replacingOccurrences(of: #""review_only":true"#,
+                    with: #""review_only":true,"recovery_issue":"Already claimed.""#))
+            }
             for (from, to) in [
                 ("stopped", "wrong"), (inspectionID, retainedID), (retainedRevision, "short"),
                 (#""review_only":true"#, #""review_only":false"#), (#""expected_positions":3"#, #""expected_positions":4"#),

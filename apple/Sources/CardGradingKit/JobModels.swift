@@ -835,9 +835,12 @@ public struct SavedPilotInspection: Decodable, Sendable, Equatable, Identifiable
     public let verifiedPositions: [Int]
     public let positions: [Position]
     public let issue: String?
+    /// A verified file pair may already belong to a different import.
+    public let recoveryIssue: String?
 
     enum CodingKeys: String, CodingKey {
         case name, positions, unassigned, issue, revision, protectedCards = "protected"
+        case recoveryIssue = "recovery_issue"
         case loadID = "load_id", reviewOnly = "review_only", expectedPositions = "expected_positions"
         case verifiedPositions = "verified_positions", verifiedPrefix = "verified_prefix"
     }
@@ -856,6 +859,15 @@ public struct SavedPilotInspection: Decodable, Sendable, Equatable, Identifiable
         unassigned = try c.decode(Int.self, forKey: .unassigned)
         positions = try c.decode([Position].self, forKey: .positions)
         issue = try c.decodeIfPresent(String.self, forKey: .issue)
+        if c.contains(.recoveryIssue) {
+            let reason = try c.decode(String.self, forKey: .recoveryIssue)
+            guard !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw APIError.decodeError("Check the recovery history for this load.")
+            }
+            recoveryIssue = reason
+        } else {
+            recoveryIssue = nil
+        }
     }
 
     /// Missing or corrupt channels must not shift later positions or turn half a pair into a verified pair.
@@ -887,7 +899,7 @@ extension SavedPilotInspection {
     /// or two complete channels without usable receipts, needs separate investigation.
     var comparisonStatuses: [SavedPilotComparison.Status]? {
         guard FeederProfile.pilotCounts.contains(expectedPositions), positions.count == expectedPositions,
-              issue == nil, unassigned == 0, verifiedPrefix > 0, verifiedPrefix < expectedPositions,
+              issue == nil, recoveryIssue == nil, unassigned == 0, verifiedPrefix > 0, verifiedPrefix < expectedPositions,
               verifiedPositions == Array(1...verifiedPrefix) else { return nil }
         var result = Array(repeating: SavedPilotComparison.Status.pair, count: verifiedPrefix)
         for (index, slot) in positions.dropFirst(verifiedPrefix).enumerated() {
@@ -952,6 +964,7 @@ public struct SavedPilotComparison: Decodable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case name, positions, published, issue, revision, unassigned
+        case recoveryIssue = "recovery_issue"
         case protectedCards = "protected", reviewRequired = "review_required"
         case loadID = "load_id", reviewOnly = "review_only", expectedPositions = "expected_positions"
         case sourceRevision = "source_revision", addedIDs = "card_ids", completePositions = "complete_positions"
@@ -961,7 +974,7 @@ public struct SavedPilotComparison: Decodable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let invalid = APIError.decodeError("Check the current saved load and receipt.")
         guard try captureSucceeded(decoder), try c.decode(Bool.self, forKey: .reviewOnly),
-              !c.contains(.issue), !c.contains(.revision),
+              !c.contains(.issue), !c.contains(.recoveryIssue), !c.contains(.revision),
               try !c.contains(.unassigned) || c.decode(Int.self, forKey: .unassigned) == 0,
               try !c.contains(.reviewRequired) || !c.decode(Bool.self, forKey: .reviewRequired),
               try !c.contains(.protectedCards) || !c.decode(Bool.self, forKey: .protectedCards) else { throw invalid }
