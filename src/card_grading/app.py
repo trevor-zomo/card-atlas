@@ -836,13 +836,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def _check_sets(self, batch: str | None = None) -> int:
         """Keep cross-box matches visible without writing to cards outside the selection."""
-        with self.lock:
-            columns, rows = read_catalogue(self.library)
-            changed = sets.check_rows(rows, sets.load_checklist(self.library),
-                                      identify.load_watchlist(self.library), library=self.library, batch=batch)
-            if changed:
-                write_catalogue(self.library, columns, rows)
-            return changed
+        return sets.check_library(self.library, lock=self.lock, batch=batch, extra_columns=APP_COLUMNS)
 
 
     def change_settings(self, options: dict) -> dict:

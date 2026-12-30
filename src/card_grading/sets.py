@@ -39,19 +39,24 @@ gives to another player was misread, and a name that was read a letter off is pu
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime
 import difflib
+import json
 import operator
+import os
 import re
 import shutil
 import tempfile
+import unicodedata
+from collections import Counter
 from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 
 from card_grading import capture, duplicates, identify, identity_drafts, pricedb, prices, scans
-from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue, write_catalogue
+from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue
 from card_grading.loads import load_key
 
 CHECKLIST_FILE = pricedb.CHECKLIST_FILE
@@ -994,6 +999,149 @@ def _as_listed(row: dict, checklist: Checklist, of_load: tuple[str, str] | None)
     return match_evidence.reconciled(row, listed)
 
 
+_CHECK_ATTEMPTS = 3
+
+
+class _CheckRetry(Exception):
+    """Internal signal that ownership or the catalogue changed before committing checked rows."""
+
+
+def _row_key(row: dict, index: int) -> str:
+    return (row.get("card_id") or "").strip() or f"\0row/{index}"
+
+
+def _copy_groups(rows: list[dict]) -> dict[str, set[str]]:
+    """Connected physical-copy groups across confirmed rescans and suspended owner transfers."""
+    edges: dict[str, set[str]] = {}
+    for index, row in enumerate(rows):
+        cid = _row_key(row, index)
+        if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
+            target = (row.get(duplicates.SAME_AS_COLUMN) or "").strip()
+            if target and target != cid:
+                edges.setdefault(cid, set()).add(target)
+                edges.setdefault(target, set()).add(cid)
+        if moved := row.get(duplicates.MOVED_COLUMN):
+            try:
+                target, _ = json.loads(moved)
+            except (ValueError, TypeError):
+                target = ""
+            if isinstance(target, str):
+                target = target.strip()
+                if target and target != cid:
+                    edges.setdefault(cid, set()).add(target)
+                    edges.setdefault(target, set()).add(cid)
+    groups: dict[str, set[str]] = {}
+    for start in edges:
+        if start in groups:
+            continue
+        group, pending = set(), [start]
+        while pending:
+            current = pending.pop()
+            if current not in group:
+                group.add(current)
+                pending.extend(edges.get(current, ()))
+        for member in group:
+            groups[member] = group
+    return groups
+
+
+def _lexical_shared_images(rows: list[dict]) -> set[str]:
+    """Detect path-level image sharing when no library directory is available for inode checks."""
+    seen: dict[str, tuple[str, str, str]] = {}
+    repeated: dict[str, set[tuple[str, str, str]]] = {}
+    for index, row in enumerate(rows):
+        cid = _row_key(row, index)
+        for side in ("front", "back"):
+            for raw, role in ((row.get(side + "_file") or "", "image"),
+                              (row.get(side + "_original") or "", "original")):
+                if not raw:
+                    continue
+                name = Path(os.path.normpath(raw))
+                if not name.parts or ".." in name.parts:
+                    continue
+                names = [(name, role)]
+                if role == "image" and name.parts[0].casefold() == "images":
+                    names.append((Path("originals", *name.parts[1:]), "kept"))
+                for candidate, kind in names:
+                    key = unicodedata.normalize("NFD", str(candidate)).casefold()
+                    owner = (cid, side, kind)
+                    first = seen.setdefault(key, owner)
+                    if first != owner:
+                        repeated.setdefault(key, {first}).add(owner)
+    return {cid for group in repeated.values() if any(role != "original" for _, _, role in group)
+            for cid, _, _ in group}
+
+
+def _probe_rows(rows: list[dict]) -> list[dict]:
+    """Ensure every row has a non-empty card_id key for read-only ownership checks."""
+    if all((row.get("card_id") or "").strip() for row in rows):
+        return rows
+    return [row if (row.get("card_id") or "").strip() else row | {"card_id": _row_key(row, i)}
+            for i, row in enumerate(rows)]
+
+
+def _held_for_check(library: Path | None, rows: list[dict], batch: str | None, *,
+                    include_drafts: bool = True) -> set[str]:
+    """Do not write or infer a set from a disputed card or any of its recorded rescans."""
+    from card_grading import activity, copy_positions
+
+    probed = _probe_rows(rows)
+    groups = _copy_groups(probed)
+    counts = Counter(row["card_id"] for row in probed)
+    held = {cid for cid, count in counts.items() if count > 1}
+    if library is None:
+        held.update(_lexical_shared_images(probed))
+    else:
+        held.update(activity.shared_images(library, probed))
+        if groups:
+            held.update(copy_positions.Positions(library, probed).blocked)
+        if include_drafts:
+            held.update(identity_drafts.held_ids(library, probed))
+    if batch is not None:
+        # A change affecting a linked card across boxes needs a library-wide check.
+        held.update(r["card_id"] for r in probed if r["card_id"] in groups and r.get("batch") != batch)
+    for cid in tuple(held):
+        held.update(groups.get(cid, ()))
+    return held
+
+
+def _apply_check(row: dict, checklist: Checklist, rules: list[dict] | None,
+                 of_loads: dict[tuple[str, str], tuple[str, str]]) -> dict | None:
+    """Return an updated copy of ``row`` when the checklist, tidying or watchlist changes it; else None."""
+    candidate = row.copy()
+    result = as_listed(candidate, checklist, of_loads.get(load_key(candidate)))
+    different = any((candidate.get(column) or "") != value for column, value in result.items())
+    if different:
+        if prices.quote_identity(candidate | result) != prices.quote_identity(candidate):
+            prices.forget_prices(candidate)
+        candidate.update(result)
+    # ... and its team and position are put in the one form that they are kept in. After the check:
+    # a team's own card is known by the team's name in full, as it was read
+    tidied = identify.tidy(candidate)
+    if rules is not None:
+        # the watchlist may have changed, the card's name, or what is known of its prices
+        alert = identify.alert_for(candidate, rules) if candidate.get("player") else ""
+        if alert != (candidate.get(identify.ALERT_COLUMN) or ""):
+            tidied[identify.ALERT_COLUMN] = alert
+    candidate.update(tidied)
+    return candidate if (different or tidied) else None
+
+
+def _evaluate_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None,
+                   held: set[str], batch: str | None) -> dict[int, dict]:
+    of_loads = load_sets([row for i, row in enumerate(rows) if _row_key(row, i) not in held], checklist)
+    proposed: dict[int, dict] = {}
+    for index, row in enumerate(rows):
+        if (batch is not None and row.get("batch") != batch) or _row_key(row, index) in held:
+            continue
+        if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
+                                                                         or row.get("identify_note")):
+            continue
+        if updated := _apply_check(row, checklist, rules, of_loads):
+            proposed[index] = updated
+    return proposed
+
+
 def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None = None, *,
                library: Path | None = None, batch: str | None = None) -> int:
     """Hold the cards of a catalogue against the lists of their sets (see ``check_identity``), and put their
@@ -1003,46 +1151,94 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
     card that gets another name is held against them again. A card that the checklist cannot
     place by itself is held against the set of its feeder load (see ``_as_of_its_load``).
     """
-    changed = 0
-    of_loads = load_sets(rows, checklist)
-    held = identity_drafts.held_ids(library, rows) if library else set()
-    if batch is not None:
-        from card_grading import app_cards
+    from card_grading import app_cards, catalogue
 
-        # Duplicate checks need the whole catalogue, but may only write the selected box.
-        # Defer identity changes for a physical card spanning boxes to a library-wide check.
-        for cid, group in app_cards.same_card(rows).items():
-            if any(r.get("batch") != batch for r in group):
-                held.add(cid)
-        rows = [r if r.get("batch") == batch else r.copy() for r in rows]
-    for row in rows:
-        if (batch is not None and row.get("batch") != batch) or row.get("card_id") in held:
+    root = library if library is not None else getattr(checklist, "library", None)
+    held = _held_for_check(root, rows, batch)
+    outside = {_row_key(row, i) for i, row in enumerate(rows)
+               if batch is not None and row.get("batch") != batch}
+    for _ in range(_CHECK_ATTEMPTS):
+        proposed = _evaluate_rows(rows, checklist, rules, held, batch)
+        if not proposed:
+            return 0
+        # Recompute duplicate hints on disposable rows. Do not detach or refresh
+        # any physical group whose original or supporting scans are on hold.
+        immutable = held | outside
+        staged = [proposed.get(i, row).copy() for i, row in enumerate(rows)]
+        working = [row.copy() if _row_key(row, i) in immutable else row for i, row in enumerate(staged)]
+        detached = duplicates.mark_same_codes(working) - immutable
+        if detached and root is not None:
+            app_cards.remeasure_groups(root, staged, detached)
+        # A newly disputed donor may have determined the *other* cards' set.
+        # Recompute the entire proposal, including that feeder-load inference.
+        if root is not None and (additional := _held_for_check(root, rows, batch) - held):
+            held.update(additional)
             continue
-        if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND or not (row.get("card_code")
-                                                                         or row.get("identify_note")):
+        for i, updated in enumerate(staged):
+            if _row_key(rows[i], i) not in immutable:
+                rows[i].update(updated)
+        return len(proposed)
+    raise catalogue.CatalogueChanged("Scan ownership kept changing. Check the affected cards and try again.")
+
+
+def check_library(library: Path, *, lock=None, batch: str | None = None,
+                  extra_columns: Iterable[str] = ()) -> int:
+    """Read and publish under the library lock, with slow list matching outside it."""
+    from card_grading import catalogue, offline
+
+    path = library / CATALOGUE_FILE
+
+    def locked():
+        return lock if lock is not None else catalogue_lock(library)
+
+    def attempt():
+        with locked():
+            catalogue.refresh_mirror(library)
+            columns, snapshot = read_catalogue(path)
+            revision = catalogue.revision(library)
+            mirror = catalogue._mirror_hash(path)
+            held = _held_for_check(library, snapshot, batch)
+            rules = identify.load_watchlist(library)
+            watch = catalogue._mirror_hash(library / identify.WATCHLIST_FILE)
+        working = [row.copy() for row in snapshot]
+        checklist = load_checklist(library)
+        with checklist if hasattr(checklist, "__enter__") else contextlib.nullcontext():
+            guide = offline.signature(library)
+            count = check_rows(working, checklist, rules, library=library, batch=batch)
+        if not count:
+            return 0
+        if len(working) != len(snapshot):
+            raise _CheckRetry
+        changed = {_row_key(before, i) for i, (before, after) in enumerate(zip(snapshot, working, strict=True))
+                   if before != after}
+        if not changed:
+            return 0
+
+        def verify_snapshot(db):
+            if catalogue._get_meta(db).get("revision", "") != revision:
+                raise _CheckRetry
+
+        def verify_files():
+            if (catalogue._mirror_hash(path) != mirror or offline.signature(library) != guide
+                    or catalogue._mirror_hash(library / identify.WATCHLIST_FILE) != watch):
+                raise _CheckRetry
+            current = _held_for_check(library, snapshot, batch)
+            if current - held or changed & (held | current):
+                raise _CheckRetry
+            if changed & _held_for_check(library, working, batch, include_drafts=False):
+                raise _CheckRetry
+
+        with locked():
+            merged = list(dict.fromkeys([*columns, *extra_columns]))
+            catalogue.commit_review(library, verify_snapshot, (merged, working), before_commit=verify_files)
+            return count
+
+    for _ in range(_CHECK_ATTEMPTS):
+        try:
+            return attempt()
+        except (_CheckRetry, catalogue.CatalogueChanged):
             continue
-        result = as_listed(row, checklist, of_loads.get(load_key(row)))
-        different = any((row.get(column) or "") != value for column, value in result.items())
-        if different:
-            if prices.quote_identity(row | result) != prices.quote_identity(row):
-                prices.forget_prices(row)
-            row.update(result)
-        # ... and its team and position are put in the one form that they are kept in. After the check:
-        # a team's own card is known by the team's name in full, as it was read
-        tidied = identify.tidy(row)
-        if rules is not None:
-            # the watchlist may have changed, the card's name, or what is known of its prices
-            alert = identify.alert_for(row, rules) if row.get("player") else ""
-            if alert != (row.get(identify.ALERT_COLUMN) or ""):
-                tidied[identify.ALERT_COLUMN] = alert
-        row.update(tidied)
-        changed += bool(different or tidied)
-    if changed:
-        detached = duplicates.mark_same_codes(rows)
-        if detached and library is not None:
-            from card_grading import app_cards
-            app_cards.remeasure_groups(library, rows, detached)
-    return changed
+    raise catalogue.CatalogueChanged("The catalogue or scan ownership changed. Check the current cards and try again.")
 
 
 def inventory(rows: list[dict], checklist: Checklist) -> list[dict]:
@@ -1154,12 +1350,7 @@ def main(argv: list[str] | None = None) -> None:
             _import_lists(args)
             if args.fill_prices:
                 return
-            with catalogue_lock(args.library):
-                columns, rows = read_catalogue(args.library / CATALOGUE_FILE)
-                changed = check_rows(rows, load_checklist(args.library), identify.load_watchlist(args.library),
-                                     library=args.library)
-                if changed:
-                    write_catalogue(args.library / CATALOGUE_FILE, columns, rows)
+            changed = check_library(args.library)
             print(f"{changed} card(s) of the library were put right or marked from the set's list; look the prices "
                   "up again (card-grading-prices)")
             return
