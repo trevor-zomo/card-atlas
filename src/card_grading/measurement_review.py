@@ -10,6 +10,7 @@ import uuid
 from collections import Counter
 from http import HTTPStatus
 from pathlib import Path
+from typing import NamedTuple
 
 from card_grading import (
     activity,
@@ -26,6 +27,7 @@ from card_grading import (
     scanner_evidence,
     specimens,
 )
+from card_grading import scans as scan_images
 from card_grading.app_cards import (
     MEASURE_COLUMNS,
     cards_of,
@@ -39,6 +41,19 @@ from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogu
 
 REVISION = "measurement_revision"
 FIELDS = (*MEASURE_COLUMNS, REVISION)
+_OPTIONAL_DEFAULTS = dict.fromkeys((scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT,
+                                    scan_backing.ASSESSMENT, *scan_backing.OPTIONAL_READINGS), "")
+_BINDING_FIELDS = (
+    "scanned_at", "image_revision", "front_file", "back_file", "dpi", capture.SIZE_COLUMN,
+    "front_crop_sha256", "back_crop_sha256", "front_input_sha256", "back_input_sha256",
+    "front_original", "back_original", "front_backing", "back_backing",
+    "source_digest", "manifest_sha256", "feed_cut_before_edit", *FIELDS,
+)
+_REQUEST_FIELDS = (
+    "reason", "locations", "priority", "limit", "revision", "manual",
+    "grading_hold", "hold_run", "image", "binding", "signature", "group",
+)
+_HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request")
 ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
 REMEASURE_CUT = ("The linked preview cannot verify the printed border on a clipped pass. "
@@ -49,6 +64,31 @@ SCOPES = {"stale": "Older measurements", "waiting": "Waiting cards", "all": "All
 
 def _snapshot(row: dict) -> dict:
     return {k: row.get(k) or "" for k in FIELDS}
+
+
+def row_binding(row: dict) -> str:
+    """Digest of one row's scan sources, orientation and saved measurement state, excluding owner/price fields."""
+    values = [str(row.get(k) or "") for k in _BINDING_FIELDS]
+    values.append("1" if capture.is_cut_off(row) else "0")
+    return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+def _hash_media(digest, library: Path, row: dict, *, cached: bool) -> None:
+    root = library.resolve()
+    for key in ("front_file", "back_file"):
+        try:
+            path = (library / (row.get(key) or "")).resolve()
+            if path.is_relative_to(root) and path.is_file():
+                # Reuse stamped evidence when listing past decisions. Verify fresh bytes before any write.
+                stamp = scanner_evidence.file_stamp(path) if cached else ()
+                if stamp and (value := scanner_evidence._digest_at(path, stamp)):
+                    digest.update(bytes.fromhex(value))
+                else:
+                    digest.update(hashlib.sha256(path.read_bytes()).digest())
+                continue
+        except OSError:
+            pass
+        digest.update(b"missing")
 
 
 def _signature(library: Path, scans: list[dict], *, cached: bool = False) -> str:
@@ -64,20 +104,27 @@ def _signature(library: Path, scans: list[dict], *, cached: bool = False) -> str
         if row.get("feed_cut_before_edit"):
             info.extend(("feed_cut_before_edit", row["feed_cut_before_edit"]))
         digest.update(json.dumps([*info, capture.is_cut_off(row)]).encode())
-        for key in ("front_file", "back_file"):
-            try:
-                path = (library / (row.get(key) or "")).resolve()
-                if path.is_relative_to(library.resolve()) and path.is_file():
-                    # Reuse stamped evidence when listing past decisions. Verify fresh bytes before any write.
-                    stamp = scanner_evidence.file_stamp(path) if cached else ()
-                    if stamp and (value := scanner_evidence._digest_at(path, stamp)):
-                        digest.update(bytes.fromhex(value))
-                    else:
-                        digest.update(hashlib.sha256(path.read_bytes()).digest())
-                    continue
-            except OSError:
-                pass
-            digest.update(b"missing")
+        _hash_media(digest, library, row, cached=cached)
+    return digest.hexdigest()
+
+
+def _scan_signature(library: Path, scans: list[dict], *, cached: bool = False) -> str:
+    """Bind queue holds and guided requests to exact scan bytes, orientation and backing."""
+    digest = hashlib.sha256()
+    for row in scans:
+        mini = (row.get(capture.SIZE_COLUMN) == scan_images.MINI
+                or (row.get("brand") or "").upper().endswith(" MINI"))
+        info = [row.get(k) or "" for k in ("card_id", "scanned_at", "image_revision",
+                                           "front_file", "back_file", "dpi", capture.SIZE_COLUMN)]
+        if capture.keeps_uploads(row) or any(row.get(k) for k in ("source_digest", "front_backing", "back_backing")):
+            info.extend(row.get(k) or "" for k in ("source_digest", "front_original", "back_original",
+                                                    "front_backing", "back_backing", "manifest_sha256",
+                                                    "front_crop_sha256", "back_crop_sha256"))
+            info.append(intact_sources(library, row))
+        if row.get("feed_cut_before_edit"):
+            info.extend(("feed_cut_before_edit", row["feed_cut_before_edit"]))
+        digest.update(json.dumps([*info, capture.is_cut_off(row), mini]).encode())
+        _hash_media(digest, library, row, cached=cached)
     return digest.hexdigest()
 
 
@@ -135,6 +182,23 @@ def guided_missing(row: dict, requested: list[str]) -> list[str]:
     return list(dict.fromkeys(site for site in required if site and site not in seen))
 
 
+def guided_required(library: Path, rows: list[dict], original: dict, scan: dict | None = None,
+                    requested: list[str] | None = None, *, records: dict | None = None,
+                    cached: bool = True, has_active_request: bool | None = None) -> list[str]:
+    """Sites a guided pass must establish. Stale queue requests cannot mask currently missing corners."""
+    sites = list(requested) if requested is not None else [
+        s for s in ((scan.get("rescan_sites") if scan else "") or "").split("|") if s]
+    cid = original.get("card_id") or ""
+    if has_active_request is None:
+        base_rows = [r for r in rows if scan is None or r["card_id"] != scan.get("card_id")]
+        base_group = _groups(base_rows).get(cid, [original])
+        queue = queue_records(library) if records is None else records
+        has_active_request = active(original, queue.get(cid, {}), library=library, group=base_group, cached=cached)
+    if not has_active_request:
+        sites.extend(missing_sites(original))
+    return list(dict.fromkeys(site for site in sites if site))
+
+
 def backing_issue(before: dict, after: dict) -> str:
     """A held partial inspection can add detail or lower a limit, but cannot raise one."""
     sites = after.get(scan_backing.COLUMN)
@@ -180,7 +244,7 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
 
 
 def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
-            reconfirm: bool = False) -> dict | None:
+            reconfirm: bool = False, rows: list[dict] | None = None, records: dict | None = None) -> dict | None:
     row = scans[0]
     signature = _signature(library, scans)
     copies = [s.copy() for s in scans]
@@ -200,7 +264,9 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
     if guided:
-        missing = guided_missing(after, (guided.get("rescan_sites") or "").split("|"))
+        required = guided_required(library, scans if rows is None else rows, row, guided,
+                                   records=records, cached=False)
+        missing = guided_missing(after, required)
         if missing:
             sites = missing
             blocked = ("Check the extra rows of the original Epson JPEG before handling this card again. "
@@ -250,6 +316,8 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
         return False
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
+    if not isinstance(change.get("after"), dict):
+        return True
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
     return not evidence_checks.joint_measurement(library, [row | proposed for row in group])
 
@@ -269,62 +337,325 @@ def history(library: Path, run_id: str = "") -> dict:
             # Only project the hold. The archived proposal stays intact and
             # dismissible, and a new measurement can be taken from the files.
             change.update(remeasure=True, new=None, reason=REMEASURE_CUT, level="unrated", front="", back="")
-    return _summary(run) | {"changes": [{k: v for k, v in c.items() if k not in ("signature", "before", "after")}
+    return _summary(run) | {"changes": [{k: v for k, v in c.items() if k not in _HIDDEN_CHANGE_FIELDS}
                                         for c in run["changes"]]}
 
 
-def active(row: dict, record: dict) -> bool:
-    """Old requests follow only their original card, and disappear after better measurements."""
-    return bool(not protection.held(row) and record.get("reason") and record.get("stamp") == row.get("scanned_at") and
-                record.get("revision", "") == (row.get("measurement_revision") or ""))
+class _QueueContext(NamedTuple):
+    library: Path
+    runs_by_id: dict[tuple[str, str], tuple[int, dict]]
+    latest_saved: dict[str, int]
+    legacy_protected: dict[str, list[tuple[int, dict]]]
 
 
-def grading_hold(row: dict, record: dict) -> bool:
-    """Only a protected recheck against this measurement revision pauses a projection."""
-    return active(row, record) and bool(record.get("grading_hold") or (
+class _QueueRecord(dict):
+    """A JSON-compatible rescan_queue record carrying read-only library validation context."""
+
+    __slots__ = ("_context",)
+
+    def __init__(self, data: dict, context: _QueueContext | None = None) -> None:
+        super().__init__(data)
+        self._context = context
+
+
+def _queue_context(library: Path, parsed: dict[str, dict]) -> _QueueContext:
+    request_ids = {cid for cid, rec in parsed.items() if rec.get("reason")}
+    runs_by_id: dict[tuple[str, str], tuple[int, dict]] = {}
+    latest_saved: dict[str, int] = {}
+    legacy_protected: dict[str, list[tuple[int, dict]]] = {}
+    if not request_ids:
+        return _QueueContext(library, runs_by_id, latest_saved, legacy_protected)
+
+    hold_runs = {rec["hold_run"] for cid, rec in parsed.items()
+                 if cid in request_ids and isinstance(rec.get("hold_run"), str) and rec["hold_run"]}
+    legacy_no_hold = {cid for cid in request_ids
+                      if not parsed[cid].get("hold_run") and not parsed[cid].get("manual")}
+    needed_ids: list[str] = []
+    # Once we reach the oldest referenced run, no earlier save could have
+    # superseded a current request. Unanchored records need the full history.
+    unanchored = any(not parsed[cid].get("hold_run") for cid in request_ids)
+    remaining = hold_runs.copy()
+    for run_id, summary_raw in catalogue.review_data(
+            library, "SELECT id, summary FROM measurement_runs ORDER BY rowid DESC"):
+        if not remaining and not unanchored:
+            break
+        if not run_id:
+            continue
+        remaining.discard(run_id)
+        summary = _decision_data(summary_raw, dict)
+        if (run_id in hold_runs or summary.get("saved")
+                or (legacy_no_hold and summary.get("protected"))):
+            needed_ids.append(run_id)
+
+    for offset in range(0, len(needed_ids), 16):
+        batch = tuple(needed_ids[offset:offset + 16])
+        placeholders = ",".join("?" for _ in batch)
+        query = (f"SELECT rowid, id, changes FROM measurement_runs "
+                 f"WHERE id IN ({placeholders}) ORDER BY rowid DESC")
+        for rowid, run_id, changes_raw in catalogue.review_data(library, query, batch):
+            for change in _decision_data(changes_raw, list):
+                if not isinstance(change, dict):
+                    continue
+                cid = change.get("card_id")
+                if not isinstance(cid, str) or cid not in request_ids:
+                    continue
+                state = change.get("state")
+                if run_id in hold_runs and state == "protected":
+                    runs_by_id[(run_id, cid)] = (rowid, change)
+                if state == "saved" and rowid > latest_saved.get(cid, 0):
+                    latest_saved[cid] = rowid
+                if cid in legacy_no_hold and state == "protected":
+                    legacy_protected.setdefault(cid, []).append((rowid, change))
+
+    return _QueueContext(library, runs_by_id, latest_saved, legacy_protected)
+
+
+def _resolve_group_scans(library: Path | None, row: dict, expected_ids: list[str],
+                         group: list[dict] | None) -> list[dict] | None:
+    cid = row.get("card_id") or ""
+    if not cid or cid not in expected_ids:
+        return None
+    if len(expected_ids) == 1:
+        return [row]
+    if group is not None:
+        by_id = {s["card_id"]: s for s in group}
+        if not all(member_id in by_id for member_id in expected_ids):
+            return None
+        return [row if member_id == cid else by_id[member_id] for member_id in expected_ids]
+    if library is None:
+        return None
+    peer_ids = [member_id for member_id in expected_ids if member_id != cid]
+    placeholders = ",".join("?" for _ in peer_ids)
+    peer_rows = catalogue.review_data(
+        library, f"SELECT card_id, data_json FROM cards WHERE card_id IN ({placeholders})", tuple(peer_ids))
+    peers = {}
+    for peer_id, raw in peer_rows:
+        peer = _decision_data(raw, dict)
+        if (peer.get("duplicate") == duplicates.RESCAN and peer.get("same_as") == cid
+                and not protection.held(peer) and not capture.pair_flagged(peer)):
+            peers[peer_id] = peer
+    if not all(peer_id in peers for peer_id in peer_ids):
+        return None
+    return [row if member_id == cid else peers[member_id] for member_id in expected_ids]
+
+
+def _matches_run(library: Path | None, change: dict, row: dict, group: list[dict] | None, *,
+                 cached: bool = True) -> bool:
+    before = change.get("before")
+    signature = change.get("signature")
+    cid = row.get("card_id") or ""
+    if not isinstance(before, dict) or cid not in before or not isinstance(signature, str) or not signature:
+        return False
+    scans = _resolve_group_scans(library, row, list(before), group)
+    if scans is None:
+        return False
+    for scan in scans:
+        expected = before.get(scan["card_id"])
+        if not isinstance(expected, dict) or _snapshot(scan) != (_OPTIONAL_DEFAULTS | expected):
+            return False
+    if library is not None and _signature(library, scans, cached=cached) != signature:
+        return False
+    return True
+
+
+def active(row: dict, record: dict, *, library: Path | None = None,
+           group: list[dict] | None = None, cached: bool = True) -> bool:
+    """Old requests follow only their original card and evidence, disappearing after edits or better measurements."""
+    if not record or protection.held(row) or not record.get("reason"):
+        return False
+    if record.get("stamp") != row.get("scanned_at"):
+        return False
+    if record.get("revision", "") != (row.get(REVISION) or ""):
+        return False
+    if "image" in record and record["image"] != (row.get("image_revision") or ""):
+        return False
+    if "binding" in record and record["binding"] != row_binding(row):
+        return False
+
+    ctx = getattr(record, "_context", None)
+    cid = row.get("card_id") or ""
+    if ctx is None and library is not None and cid:
+        ctx = _queue_context(library, {cid: record})
+    elif library is None and ctx is not None:
+        library = ctx.library
+
+    resolved_scans = None
+    if "group" in record:
+        expected_ids = record["group"]
+        if not isinstance(expected_ids, list) or not expected_ids:
+            return False
+        resolved_scans = _resolve_group_scans(library, row, expected_ids, group)
+        if resolved_scans is None:
+            return False
+        if "signature" in record and library is not None:
+            if _scan_signature(library, resolved_scans, cached=cached) != record["signature"]:
+                return False
+
+    if ctx is not None and cid:
+        hold_run = record.get("hold_run")
+        if hold_run:
+            entry = ctx.runs_by_id.get((hold_run, cid))
+            if entry is None:
+                return False
+            run_rowid, change = entry
+            if ctx.latest_saved.get(cid, 0) > run_rowid:
+                return False
+            if "binding" not in record:
+                if not _matches_run(library, change, row, group, cached=cached):
+                    return False
+            elif resolved_scans and len(resolved_scans) > 1:
+                before = change.get("before")
+                if not isinstance(before, dict):
+                    return False
+                for peer in resolved_scans[1:]:
+                    expected = before.get(peer["card_id"])
+                    if not isinstance(expected, dict) or _snapshot(peer) != (_OPTIONAL_DEFAULTS | expected):
+                        return False
+        else:
+            matched_run = None
+            if not record.get("manual"):
+                for run_rowid, change in ctx.legacy_protected.get(cid, ()):
+                    if (change.get("reason") == record.get("reason")
+                            and change.get("locations", []) == record.get("locations", [])
+                            and change.get("old") == record.get("limit")):
+                        matched_run = (run_rowid, change)
+                        break
+            if matched_run is not None:
+                run_rowid, change = matched_run
+                if ctx.latest_saved.get(cid, 0) > run_rowid:
+                    return False
+                if "binding" not in record and not _matches_run(library, change, row, group, cached=cached):
+                    return False
+            else:
+                if not (row.get(REVISION) or "") and ctx.latest_saved.get(cid, 0):
+                    return False
+                if "image" not in record and (row.get("image_revision") or ""):
+                    return False
+    elif "hold_run" not in record and "image" not in record and (row.get("image_revision") or ""):
+        return False
+
+    return True
+
+
+def grading_hold(row: dict, record: dict, *, library: Path | None = None,
+                 group: list[dict] | None = None, cached: bool = True) -> bool:
+    """Only a current protected recheck against this measurement state pauses a projection."""
+    return active(row, record, library=library, group=group, cached=cached) and bool(record.get("grading_hold") or (
         not record.get("manual") and record.get("limit") and record.get("priority") == 0))
 
 
-def _hold_id(row: dict, records: dict) -> str:
+def _hold_id(row: dict, records: dict, *, library: Path | None = None,
+             group: list[dict] | None = None, cached: bool = True) -> str:
     record = records.get(row["card_id"], {})
-    if not grading_hold(row, record):
+    if not grading_hold(row, record, library=library, group=group, cached=cached):
         return ""
     return record.get("hold_run") or "legacy"
 
 
 def queue_records(library: Path) -> dict[str, dict]:
-    return {cid: json.loads(data) for cid, data in catalogue.review_data(library, "SELECT card_id, record "
-                                                                                "FROM rescan_queue")}
+    parsed = {cid: json.loads(data) for cid, data in catalogue.review_data(library, "SELECT card_id, record "
+                                                                                    "FROM rescan_queue")}
+    ctx = _queue_context(library, parsed)
+    return {cid: _QueueRecord(record, ctx) for cid, record in parsed.items()}
 
 
 def requests(library: Path, rows: list[dict]) -> dict[str, dict]:
     """The records that ask for a card to be scanned: not of one at PSA, or back in a holder that no scanner takes."""
     sent = set(specimens.sent_in(library, rows)) | capture.saved_targets(library, rows)
-    return {cid: record for cid, record in queue_records(library).items() if cid not in sent}
+    records = queue_records(library)
+    by_id = {row["card_id"]: row for row in rows}
+    groups = _groups(rows) if any(r.get("reason") for r in records.values()) else {}
+    return {
+        cid: record for cid, record in records.items()
+        if cid not in sent and cid in by_id
+        and active(by_id[cid], record, library=library, group=groups.get(cid))
+    }
 
 
 def save_record(db, cid: str, record: dict) -> None:
     db.execute("INSERT OR REPLACE INTO rescan_queue VALUES (?, ?)", (cid, json.dumps(record)))
 
 
-def _record_protected(db, run: dict, groups: dict) -> None:
+def clear_requests(db, card_ids) -> None:
+    """Remove outdated scan requests as part of the same reversible card edit."""
+    for cid in set(card_ids):
+        _clear_request(db, cid)
+
+
+def _clear_request(db, cid: str) -> dict:
+    """Retire just the measurement request, keeping the card's physical pull-list state."""
+    row = db.execute("SELECT record FROM rescan_queue WHERE card_id=?", (cid,)).fetchone()
+    if not row:
+        return {}
+    record = _decision_data(row[0], dict)
+    retired = {k: record.pop(k) for k in _REQUEST_FIELDS if k in record}
+    if not retired:
+        return {}
+    if "stamp" in record:
+        retired["stamp"] = record["stamp"]
+    if record:
+        save_record(db, cid, record)
+    else:
+        db.execute("DELETE FROM rescan_queue WHERE card_id=?", (cid,))
+    return retired
+
+
+def _retire_request(db, change: dict, was_active: bool) -> None:
+    """Only a request still in effect at apply time may be restored on undo."""
+    retired = _clear_request(db, change["card_id"])
+    if was_active and retired:
+        change["_retired_request"] = retired
+
+
+def _restore_retired_request(db, change: dict) -> None:
+    """Restore a queue request retired when this measurement review was applied."""
+    retired = change.pop("_retired_request", None)
+    if not isinstance(retired, dict) or not retired:
+        return
+    cid = change["card_id"]
+    row = db.execute("SELECT record FROM rescan_queue WHERE card_id=?", (cid,)).fetchone()
+    current = _decision_data(row[0], dict) if row else {}
+    if current.get("reason"):
+        return
+    stamp = retired.get("stamp")
+    if stamp and current.get("stamp") and current["stamp"] != stamp:
+        return
+    restored = current | retired
+    save_record(db, cid, restored)
+
+
+def _record_protected(db, run: dict, groups: dict, *, library: Path | None = None,
+                      records: dict | None = None) -> None:
     for c in run["changes"]:
         if c["state"] != "protected":
             continue
         cid = c["card_id"]
-        row = groups[cid][0]
+        group = groups[cid]
+        row = group[0]
         existing = db.execute("SELECT record FROM rescan_queue WHERE card_id=?", (cid,)).fetchone()
         record = json.loads(existing[0]) if existing else {}
         if record.get("stamp") != row.get("scanned_at"):
             record = {"stamp": row.get("scanned_at")}
-        record["grading_hold"] = bool(c["old"])
-        record["hold_run"] = run["id"]
-        if record.get("manual") and active(row, record):
+        prior = (records or {}).get(cid, record)
+        keep_manual = bool(record.get("manual")) and active(row, prior, library=library, group=group, cached=False)
+        record.update(
+            grading_hold=bool(c["old"]),
+            hold_run=run["id"],
+            revision=row.get(REVISION) or "",
+            image=row.get("image_revision") or "",
+            binding=row_binding(row),
+            group=[s["card_id"] for s in group],
+        )
+        if library is not None:
+            record["signature"] = _scan_signature(library, group, cached=False)
+        else:
+            record.pop("signature", None)
+        if keep_manual:
             save_record(db, cid, record)
             continue
         record.pop("manual", None)
         record.update(reason=c["reason"], locations=c["locations"], priority=0 if c["old"] and not c["new"] else 2,
-                      limit=c["old"], revision=row.get(REVISION) or "")
+                      limit=c["old"])
         save_record(db, cid, record)
 
 
@@ -334,13 +665,12 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *,
         expected = dict.fromkeys(expected, change["after"] | {REVISION: undo_id})
     # Reviews saved before per-corner backing was recorded have these
     # columns implicitly empty. A new nonempty observation still invalidates them.
-    defaults = dict.fromkeys((scan_backing.COLUMN, scan_backing.EXTRA, scan_backing.CONFLICT,
-                              scan_backing.ASSESSMENT, *scan_backing.OPTIONAL_READINGS), "")
-    expected = {cid: defaults | values for cid, values in expected.items()}
+    expected = {cid: _OPTIONAL_DEFAULTS | values for cid, values in expected.items()}
     # A later protected attempt can leave every saved measurement unchanged.
     # Neither an old preview nor undo can clear that newer warning.
     if group:
-        current = _hold_id(group[0], queue_records(library) if records is None else records)
+        current = _hold_id(group[0], queue_records(library) if records is None else records,
+                           library=library, group=group, cached=listing)
         if current != ("" if undo_id else change.get("hold_run", "")):
             raise ApiError("A newer measurement check changed this review. Preview it again.", HTTPStatus.CONFLICT)
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
@@ -383,6 +713,7 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             raise ApiError("The selection changed or includes a protected measurement. Refresh the review.",
                            HTTPStatus.CONFLICT)
         update = None
+        was_active: dict[str, bool] = {}
         if action == "dismiss":
             for c in chosen:
                 c["state"] = dst
@@ -405,16 +736,26 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                         raise ApiError(issue.advice, HTTPStatus.CONFLICT)
                     # The linked scan retains its original request after the guided session ends.
                     for scan in group:
-                        if scan.get("rescan_run") == run["id"] and guided_missing(
-                                c["after"], (scan.get("rescan_sites") or "").split("|")):
-                            raise ApiError("A requested area or its backing is still missing.", HTTPStatus.CONFLICT)
+                        if scan.get("rescan_run") == run["id"]:
+                            required = guided_required(app.library, rows, group[0], scan,
+                                                       records=records, cached=False)
+                            if guided_missing(c["after"], required):
+                                raise ApiError("A requested area or its backing is still missing.", HTTPStatus.CONFLICT)
                     if reason := backing_issue(group[0], c["after"]):
                         raise ApiError(reason, HTTPStatus.CONFLICT)
                     if _cut_preview_outdated(app.library, c, group):
                         raise ApiError(REMEASURE_CUT, HTTPStatus.CONFLICT)
+                    was_active[c["card_id"]] = active(group[0], records.get(c["card_id"], {}),
+                                                      library=app.library, group=group, cached=False)
                 _assign(c, group, run["id"], action == "undo")
             update = columns, rows
         def persist(db):
+            if action == "apply":
+                for c in chosen:
+                    _retire_request(db, c, was_active.get(c["card_id"], False))
+            elif action == "undo":
+                for c in chosen:
+                    _restore_retired_request(db, c)
             _store(run, db)
             if on_commit:
                 on_commit(db)
@@ -448,14 +789,16 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             return 0, {}
         cid = group[0]["card_id"]
         change = _change(app.library, group, dpi[cid], guided.get(cid),
-                         reconfirm=grading_hold(group[0], records.get(cid, {})))
+                         reconfirm=grading_hold(group[0], records.get(cid, {}),
+                                                library=app.library, group=group, cached=False),
+                         rows=rows, records=records)
         outcome = (change["after"] if change else group[0]).get(scan_backing.COLUMN)
         if linked and outcome == "print":
             raise ApiError(scan_backing.PRINT_ADVICE, HTTPStatus.CONFLICT)
         if linked and outcome == "alignment" and any(r.get("source_digest") for r in group):
             raise ApiError(scan_backing.ALIGNMENT_ADVICE, HTTPStatus.CONFLICT)
         if change:
-            change["hold_run"] = _hold_id(group[0], records)
+            change["hold_run"] = _hold_id(group[0], records, library=app.library, group=group, cached=False)
             changes.append(change)
         centred += bool((change["after"] if change else group[0]).get("centering_worst"))
         if job:
@@ -475,18 +818,24 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             raise ApiError("The scan evidence changed while measuring. Check the saved scans.", HTTPStatus.CONFLICT)
         update = linked
         current_records = queue_records(app.library)
+        was_active: dict[str, bool] = {}
         for change in changes:
             group = fresh.get(change["card_id"], [])
             _check(app.library, change, group, records=current_records)
             if not preview and change["card_id"] not in guided and change["state"] == "pending" and (
                     change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
                     or (linked and change["old"] is None)):
+                was_active[change["card_id"]] = active(group[0], current_records.get(change["card_id"], {}),
+                                                       library=app.library, group=group, cached=False)
                 _assign(change, group, run["id"])
                 update = columns, current
 
         def persist(db):
+            for change in changes:
+                if change["state"] == "saved":
+                    _retire_request(db, change, was_active.get(change["card_id"], False))
             _store(run, db)
-            _record_protected(db, run, fresh)
+            _record_protected(db, run, fresh, library=app.library, records=current_records)
 
         reply = _summary(run)
         if linked:
@@ -541,18 +890,19 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
                waiting: bool = False, batch: str = "") -> set[str]:
     """Collector-requested checks include older unbound readings. Never add them to the automatic queue."""
     wanted = set()
+    groups = _groups(rows) if any(r.get("reason") for r in records.values()) else None
     for row in rows:
         cid = row["card_id"]
         if ((batch and row.get("batch") != batch) or not duplicates.original(row) or protection.held(row)
                 or capture.pair_flagged(row) or holds.get(cid) in ("pair", "protected", scan_backing.POSITIONS)
-                or active(row, records.get(cid, {}))):
+                or active(row, records.get(cid, {}), library=library,
+                          group=groups.get(cid) if groups is not None else None)):
             continue
         if (is_stale(row) or (waiting and not row.get("corners_seen"))
                 or (holds.get(cid) in scan_backing.MEASUREMENT_RECHECKS and any(row.get(k) for k in MEASURE_COLUMNS))):
             wanted.add(cid)
     if not wanted:
         return wanted
-    groups = None
     for change in _kept_decisions(library, wanted):
         if groups is None:
             groups = _groups(rows)
@@ -561,6 +911,11 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
             _check(library, change, groups[cid], records=records, listing=True)
         except ApiError:
             continue  # The scans or readings changed since the decision.
+        # Dismissing or undoing a pre-upgrade result is not a decision on
+        # today's measured border. Preserve access to the saved-file recheck.
+        if (holds.get(cid) in scan_backing.MEASUREMENT_RECHECKS
+                and _cut_preview_outdated(library, change, groups[cid])):
+            continue
         wanted.remove(cid)
         if not wanted:
             break

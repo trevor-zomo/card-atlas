@@ -52,6 +52,33 @@ def _requests(library: Path, rows: list[dict], selected: list[dict], settings: d
     return [item for item in items if item["kind"] == "capture"]
 
 
+_INTERNAL_REQUEST_FIELDS = ("stamp", "code", "revision", "image", "requested", "binding", "group", "signature")
+
+
+def _request_matches(library: Path, rows: list[dict], original: dict, request: dict, *,
+                     settings: dict | None = None, check_signature: bool = True) -> bool:
+    if any(k in request and request[k] != (original.get(column) or "")
+           for k, column in (("revision", "measurement_revision"), ("image", "image_revision"))):
+        return False
+    if "binding" in request and request["binding"] != measurement_review.row_binding(original):
+        return False
+    if "group" in request:
+        expected_ids = request["group"]
+        if not isinstance(expected_ids, list) or not expected_ids:
+            return False
+        current_group = measurement_review._groups(rows).get(original["card_id"], [original])
+        scans = measurement_review._resolve_group_scans(library, original, expected_ids, current_group)
+        if scans is None:
+            return False
+        if check_signature and "signature" in request:
+            if measurement_review._scan_signature(library, scans, cached=True) != request["signature"]:
+                return False
+    items = _requests(library, rows, [original], settings or load_settings(library))
+    return bool(items
+                and request.get("requested", items[0]["requested"]) == items[0]["requested"]
+                and set(request["locations"]) == set(items[0]["locations"]))
+
+
 def _start(app, rows: list[dict], ids: list[str]) -> dict:
     if (not isinstance(ids, list) or not ids or not all(isinstance(cid, str) for cid in ids)
             or len(set(ids)) != len(ids)):
@@ -64,21 +91,27 @@ def _start(app, rows: list[dict], ids: list[str]) -> dict:
     if len(items) != len(ids):
         raise ApiError("The pull list changed. Refresh and select the cards again.", HTTPStatus.CONFLICT)
     by_id = {item["card_id"]: item for item in items}
+    groups = measurement_review._groups(rows)
     requests = []
     for row in selected:
-        item = by_id[row["card_id"]]
-        requests.append({"card_id": row["card_id"], "stamp": row.get("scanned_at") or "",
+        cid = row["card_id"]
+        item = by_id[cid]
+        group = groups.get(cid, [row])
+        requests.append({"card_id": cid, "stamp": row.get("scanned_at") or "",
                          "code": row.get("card_code") or "", "old": measurement_review._limit(row),
                          "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
                          "reason": item["reason"], "locations": item["locations"], "requested": item["requested"],
-                         "revision": row.get("measurement_revision") or "", "image": row.get("image_revision") or ""})
+                         "revision": row.get("measurement_revision") or "", "image": row.get("image_revision") or "",
+                         "binding": measurement_review.row_binding(row),
+                         "group": [s["card_id"] for s in group],
+                         "signature": measurement_review._scan_signature(app.library, group, cached=False)})
     return {"requests": requests, "outcomes": [], "retries": 0, "step": uuid.uuid4().hex}
 
 
 def _current(library, rows, session) -> dict:
     request = session["requests"][len(session["outcomes"])]
     cid = request["card_id"]
-    current = {k: v for k, v in request.items() if k not in ("stamp", "code", "revision", "image", "requested")}
+    current = {k: v for k, v in request.items() if k not in _INTERNAL_REQUEST_FIELDS}
     original = next((r for r in rows if r["card_id"] == cid and duplicates.original(r)), None)
     if (not original or (original.get("scanned_at") or "") != request["stamp"]
             or (request["code"] and request["code"] != original.get("card_code"))):
@@ -91,18 +124,15 @@ def _current(library, rows, session) -> dict:
                           "Keep the card out of the feeder. Check it in Photos or Import."}
     if cid in specimens.sent_in(library, rows):
         return current | {"phase": "changed", "message": "This card was submitted for grading. Skip this step."}
+    changed_request = current | {"phase": "changed", "message": "This request changed or was resolved. "
+                                 "Skip it and check the current pull list before handling the card."}
     if not captures:
         if cid in capture.saved_targets(library, rows):
             return current | {"phase": "changed", "message": "A capture is waiting. Check Matches and saved scans "
                               "before handling this card again."}
         settings = load_settings(library)
-        items = _requests(library, rows, [original], settings)
-        if (not items or any(k in request and request[k] != (original.get(column) or "")
-                             for k, column in (("revision", "measurement_revision"), ("image", "image_revision")))
-                or request.get("requested", items[0]["requested"]) != items[0]["requested"]
-                or set(request["locations"]) != set(items[0]["locations"])):
-            return current | {"phase": "changed", "message": "This request changed or was resolved. "
-                              "Skip it and check the current pull list before handling the card."}
+        if not _request_matches(library, rows, original, request, settings=settings, check_signature=True):
+            return changed_request
         reason = specimens.handling_holds(library, rows, settings=settings, selected={cid}).get(cid)
         keep = bool(reason)
         message = ("Keep this card out of the feeder. Use Photos or Import to check both faces." if keep
@@ -114,7 +144,10 @@ def _current(library, rows, session) -> dict:
     pending = [r for r in captures if duplicates.pending(r)]
     if len(paired) > 1 or (len(paired) + len(pending) > 1):
         return current | {"phase": "multiple", "message": "Several cards arrived. Check each one in Matches."}
+    base_rows = [r for r in rows if r not in captures]
     if pending:
+        if not _request_matches(library, base_rows, original, request, check_signature=True):
+            return changed_request
         scan = pending[0]
         if not scan.get("card_code"):
             return current | {"phase": "identify", "scan_id": scan["card_id"],
@@ -142,7 +175,23 @@ def _current(library, rows, session) -> dict:
     except (ApiError, KeyError, TypeError, ValueError):
         return unavailable
     state = change["state"]
-    missing = measurement_review.guided_missing(change["after"], current["locations"])
+    if state == "pending" and not _request_matches(library, base_rows, original, request, check_signature=False):
+        return changed_request
+    if state == "protected" and (
+            any(k in request and request[k] != (original.get(column) or "")
+                for k, column in (("revision", "measurement_revision"), ("image", "image_revision")))
+            or ("binding" in request and request["binding"] != measurement_review.row_binding(original))):
+        return changed_request
+    pre_original = (original | change["before"][cid]) if state == "saved" else original
+    if state == "saved":
+        if (any(k in request and request[k] != (pre_original.get(column) or "")
+                for k, column in (("revision", "measurement_revision"), ("image", "image_revision")))
+                or ("binding" in request and request["binding"] != measurement_review.row_binding(pre_original))):
+            return unavailable
+    has_active = bool(change.get("_retired_request")) if state == "saved" else None
+    required = measurement_review.guided_required(
+        library, base_rows, pre_original, scan, current["locations"], has_active_request=has_active)
+    missing = measurement_review.guided_missing(change["after"], required)
     coverage = {}
     if sites := change["after"].get(scan_backing.COLUMN):
         names = set(sites.split("|"))
@@ -225,6 +274,12 @@ def update(app, options: dict) -> dict:
                         raise ApiError("Review or keep the waiting scans separate before another pass.",
                                        HTTPStatus.CONFLICT)
                     session["retries"] += 1
+                    if current.get("state") == "protected" and current.get("run_id"):
+                        request = session["requests"][len(session["outcomes"])]
+                        record = measurement_review.queue_records(app.library).get(current["card_id"], {})
+                        if (not request.get("requested") and record.get("hold_run") == current["run_id"]
+                                and set(record.get("locations", [])) == set(request["locations"])):
+                            request["requested"] = True
                 elif action in ("skip", "aside", "accept"):
                     if action == "accept" and not current.get("ok"):
                         raise ApiError("Compare the scans and resolve the missing evidence before accepting.",

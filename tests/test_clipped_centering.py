@@ -268,9 +268,13 @@ def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt)
         assert measurement_review._load(lib, run["id"]) == saved
         measurement_review.decide(api, options | dict(action="dismiss"))
         assert app.read_catalogue(lib)[1] == before
+        assert api.state()["stale_measurements"] == 1
         _, repeat = measurement_review.measure(api, before, {first["card_id"]}, "New proposal", preview=True)
         (current,) = measurement_review.history(lib, repeat["id"])["changes"]
         assert not current.get("remeasure") and current["new"] == 8
+        measurement_review.decide(api, options | dict(action="dismiss", run_id=repeat["id"]))
+        assert api.state()["stale_measurements"] == 0
+        _, repeat = measurement_review.measure(api, before, {first["card_id"]}, "Explicit request", preview=True)
         measurement_review.decide(api, options | dict(action="apply", run_id=repeat["id"]))
         assert all(row["centering_top_bottom"] == "68/32" for row in app.read_catalogue(lib)[1])
 

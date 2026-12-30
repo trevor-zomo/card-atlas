@@ -303,7 +303,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                 continue
             root = groups[cid]
             linked.setdefault(root, []).append(row)
-            if (measurement_review.grading_hold(row, records.get(cid, {}))
+            if (measurement_review.grading_hold(row, records.get(cid, {}), library=library,
+                                                group=all_captures.get(root))
                     or (cid != root and (confidence.linked_capture_issue(row) or scan_backing.review_advice(row)
                                          or row.get(scan_backing.CONFLICT)))):
                 blocked.setdefault(root, scan_backing.RECHECK)

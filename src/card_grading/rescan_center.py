@@ -598,7 +598,9 @@ def reopen(app, options: dict) -> dict:
                 raise ApiError(changed, HTTPStatus.CONFLICT)
 
         receipt = activity.commit(app.library, "Separated cards from one feeder pass", (columns, copies.rows),
-                                  kind="positions", focus=plan["counted"][0], subjects=selected, before_commit=verify)
+                                  kind="positions", focus=plan["counted"][0], subjects=selected,
+                                  review=lambda db: measurement_review.clear_requests(db, selected),
+                                  before_commit=verify)
         return dict(counted=plan["counted"], unassigned=plan["unassigned"], activity_id=receipt)
 
 
@@ -629,8 +631,11 @@ def resolve(app, options: dict) -> dict:
                 if draft and match_evidence.pair_hold(row):
                     draft["signature"] = identity_drafts.signature(app.library, row)
                     identity_drafts.store(db, cid, draft)
+                if detached:
+                    measurement_review.clear_requests(db, detached)
 
-            receipt = activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid, review=keep_draft)
+            receipt = activity.commit(app.library, "Kept scans separate", (columns, rows), focus=cid,
+                                      subjects=({cid} | detached) if detached else (), review=keep_draft)
             response = {"card_id": cid, "linked": False, "activity_id": receipt}
             if capture.pair_flagged(row) or match_evidence.pair_hold(row):
                 response["check_pair"] = True
@@ -686,6 +691,7 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
     copies = {r["card_id"]: (i, len(group)) for group in originals.values() for i, r in enumerate(group, 1)}
     pending = [r["card_id"] for r in rows if duplicates.pending(r) and r.get("read_warning")]
     drafts = identity_drafts.records(library, ids=pending) if pending and library is not None else {}
+    groups = measurement_review._groups(all_rows) if any(r.get("reason") for r in records.values()) else {}
     items = []
     for row, view in zip(rows, views, strict=True):
         cid = row["card_id"]
@@ -744,9 +750,12 @@ def center(rows: list[dict], views: list[dict], records: dict[str, dict], *, cat
         if (miscut.held(row) or protection.held(row) or capture.pair_flagged(row)
                 or view.get(scan_backing.COLUMN) in scan_backing.HOLDS):
             continue
-        if measurement_review.active(row, record):
+        group = groups.get(cid)
+        if measurement_review.active(row, record, library=library, group=group):
             # The protected recheck can describe different sites from the saved findings.
-            if not record.get("manual") and (record.get("hold_run") or measurement_review.grading_hold(row, record)):
+            if not record.get("manual") and (
+                    record.get("hold_run")
+                    or measurement_review.grading_hold(row, record, library=library, group=group)):
                 record = record | {"reason": "Latest check (not applied) — " + record["reason"]}
             item.update(priority=record["priority"], reason=record["reason"], locations=record.get("locations", []),
                         requested=True)
