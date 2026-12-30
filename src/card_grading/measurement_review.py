@@ -771,7 +771,7 @@ def _prior_by_id(library: Path, prior: list[dict] | dict[str, dict] | None) -> d
 
 def unverified_separations(library, candidates: list[dict], rows: list[dict], prior) -> set[str]:
     """A split is not confirmation of a working image that no longer matches its receipt."""
-    if not any(r.get(scan_backing.MEASURE_MEDIA) for r in candidates):
+    if not candidates:
         return set()
     previous = _prior_by_id(library, prior)
     earlier_groups = same_card(list(previous.values()))
@@ -780,21 +780,39 @@ def unverified_separations(library, candidates: list[dict], rows: list[dict], pr
     for row in candidates:
         cid = row["card_id"]
         old = previous.get(cid)
-        if not old or cid not in earlier_groups:
+        if not old or cid not in earlier_groups or protection.held(row) or protection.held(old):
             continue
         seal = old.get(scan_backing.MEASURE_MEDIA)
-        if not seal or seal != row.get(scan_backing.MEASURE_MEDIA):
+        current = row.get(scan_backing.MEASURE_MEDIA)
+        if not seal or (current and seal != current):
             continue
         # A deliberate change of face, rotation or scale can require a new
         # measurement. Keep the normal alignment checks for intact groups.
         if any((row.get(k) or "") != (old.get(k) or "")
                for k in ("front_file", "back_file", "dpi", "image_revision")):
             continue
-        staying = {peer["card_id"] for peer in current_groups.get(cid, (row,))}
-        if all(peer["card_id"] in staying for peer in earlier_groups[cid]):
+        earlier = earlier_groups[cid]
+        staying = {peer["card_id"]: peer for peer in current_groups.get(cid, (row,))}
+        if all(peer["card_id"] in staying and (protection.held(peer) or not protection.held(staying[peer["card_id"]]))
+               for peer in earlier):
             continue
-        if grader.measurement_key(library, old) not in scan_backing.receipt_parts(seal):
-            held.add(cid)
+        parts = scan_backing.receipt_parts(seal)
+        if grader.measurement_key(library, old) in parts:
+            continue
+        # Older catalogues copied a joint result onto an extra pass. Only
+        # exclude this pass from the old result if every entry is independently
+        # accounted for by a distinct, still matching source in that group.
+        if 1 < len(parts) < len(earlier):
+            others = {grader.measurement_key(library, peer) for peer in earlier
+                      if peer["card_id"] != cid and peer.get(scan_backing.MEASURE_MEDIA) == seal
+                      and not protection.held(peer)}
+            if others.issuperset(parts):
+                continue
+        # Withdrawal clears the old grade before this check, including the
+        # seal. Keep that seal as a mismatch so reopening still requires an
+        # explicit review. Never restore the withdrawn measurements.
+        row[scan_backing.MEASURE_MEDIA] = seal
+        held.add(cid)
     return held
 
 
