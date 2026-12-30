@@ -642,11 +642,42 @@ def _excused_ring_dust(
     return dust_ring
 
 
+def _shared_rule(a: np.ndarray, b: np.ndarray, weak: np.ndarray, amp: float, glyph: int) -> bool:
+    """Check a thin printed line along a row of changed numbers, in both aligned views."""
+    yy, xx = np.where(weak)
+    if len(xx) < 6:
+        return False
+    if np.ptp(xx) > np.ptp(yy):
+        a, b, weak, yy, xx = a.T, b.T, weak.T, xx, yy
+    if np.ptp(xx) > 1 or np.ptp(yy) < 0.7 * glyph:
+        return False
+    # Reject a short streak, shifted shadow, or a mark on just one pass.
+    # On an angled line subpixel sampling can redistribute the ink across
+    # neighboring pixels. Both passes must carry it along the entire band.
+    lo, hi = int(xx.min()) - 2, int(xx.max()) + 3
+    if lo < 0 or hi > a.shape[1]:
+        return False
+    # Measure contrast against the two adjacent paper samples in the
+    # same row. Absolute brightness can change with the printing stock.
+    contrasts = []
+    for panel in (a, b):
+        stripe = panel[:, lo:hi]
+        contrasts.append(stripe - stripe[:, [0, -1]].mean(axis=1, keepdims=True))
+    threshold = max(0.28 * amp, 0.70)
+    if not any(all(np.percentile(np.max(sign * contrast, axis=1), 5) >= threshold
+                   for contrast in contrasts) for sign in (-1, 1)):
+        return False
+    smoothed = [cv2.GaussianBlur(panel, (3, 3), 0) for panel in (a, b)]
+    if _ncc(*(panel[:, lo:hi] for panel in smoothed)) < 0.95:
+        return False
+    return bool(np.all(_shift_diff(*smoothed)[weak] < threshold))
+
+
 def _flank_clean(
     gx0: int, gy0: int, gx1: int, gy1: int, g_ref: int, bg_a: float, bg_b: float, amp: float,
     ua: np.ndarray, ub: np.ndarray, na: np.ndarray, nb: np.ndarray,
     fa: np.ndarray, fb: np.ndarray, raw_res: np.ndarray,
-    valid: np.ndarray, strong: np.ndarray, active: np.ndarray,
+    valid: np.ndarray, strong: np.ndarray, active: np.ndarray, *, multiple: bool = False,
 ) -> bool:
     """Confirm flanking isolation (excusing tiny detached dust), background continuity, and agreeing context."""
     h, w = valid.shape
@@ -661,7 +692,11 @@ def _flank_clean(
     if strong[fy0:fy1, fx0:fx1][ring].any() or int(active[fy0:fy1, fx0:fx1][ring].sum()) > 2:
         dust_ring = _excused_ring_dust(ring, fx0, fy0, fx1, fy1, g_ref, ua, ub, active)
         if dust_ring is None:
-            return False
+            box = np.s_[fy0:fy1, fx0:fx1]
+            if not multiple or strong[box][ring].any() or not _shared_rule(
+                na[box], nb[box], active[box] & ring, amp, g_ref,
+            ):
+                return False
     c_pad = max(26, round(2.0 * g_ref))
     qx0, qy0, qx1, qy1 = max(0, gx0 - c_pad), max(0, gy0 - c_pad), min(w, gx1 + c_pad), min(h, gy1 + c_pad)
     q_valid = valid[qy0:qy1, qx0:qx1]
@@ -845,6 +880,7 @@ def _isolated_glyph_conflict(first: Image.Image, aligned: Image.Image) -> bool:
         g_ref = max(max(b[2] - b[0], b[3] - b[1]) for b in glyph_boxes)
         if not _flank_clean(
             ux0, uy0, ux1, uy1, g_ref, bg_a, bg_b, amp, ua, ub, na, nb, fa, fb, raw_res, valid, strong, active,
+            multiple=len(glyph_boxes) > 1,
         ):
             continue
 
