@@ -447,6 +447,8 @@ class CardOpsMixin:
                             report["severity"]["sites"] = severity.review_sites(report["lines"], report["texture"], dpi)
             else:
                 result = condition.inspect_boundary(image, dpi, side, capture.is_cut_off(row))
+            if "confirmed_corners_seen" in result:
+                result["corners_seen"] = result["confirmed_corners_seen"]
             if provisional:
                 result["scale_warning"] = scan_backing.SCALE_ADVICE
             elif known and result.get("cut_edge") and digest == row.get(side + "_crop_sha256"):
@@ -512,22 +514,23 @@ class CardOpsMixin:
             clipped = capture.is_cut_off(row) or row.get("centering_cropped") or row.get("centering_inferred")
             candidates = scan_start_candidates(front) if clipped else ()
             start = candidates[0] if candidates else ""
-            measured, plan = measure_scan(front, start, for_review=True)
-            check = print_frame.check_front(front, plan, candidates, measured)
-            if not (check and check.get("conflict")) and measured is None and len(candidates) > 1:
-                for edge in candidates[1:]:
-                    alt, _ = measure_scan(front, edge, for_review=True)
-                    if (alt is not None
-                            and (alt_check := print_frame.check_front(front, plan, candidates, alt))
-                            and alt_check.get("conflict")):
-                        check = alt_check
-                        break
+            if len(candidates) > 1:
+                measured, plan, check = condition.resolve_tied_front(front, candidates, include_review=True)
+            else:
+                measured, plan = measure_scan(front, start, for_review=True)
+                check = print_frame.check_front(front, plan, candidates, measured)
             # An unresolved landmark can invalidate a saved ratio even when
             # there is no trustworthy outline to draw over the image.
             extra = {"print_frame": check} if check and (check.get("paths") or check.get("conflict")) else {}
-            if len(candidates) > 1 and measured and measured.made_up:
+            if (check and check.get("conflict") and not check.get("paths")
+                    and "front" in (row.get(scan_backing.PRINT_CONFLICT) or "").split("|")):
+                # Keep a known hold explicit without publishing an empty guide
+                # as a frame. A newly found conflict must still reach old clients.
+                extra = {scan_backing.PRINT_CONFLICT: "front"}
+            if len(candidates) > 1 and (measured is None or measured.landmark_conflict
+                                        or (check and check.get("conflict"))):
                 result = {"measured": False, "width": width, "height": height, "uncertain_edge": True}
-                return result | extra if check and check.get("conflict") else result
+                return result | extra
             if (measured is not None and measured.visible and not measured.landmark_conflict
                     and not (check and check.get("conflict"))):
                 left_ratio = round(Centering._shares(*measured._sides())[0], 1)

@@ -339,8 +339,10 @@ def analyse_pair(folder: Path, dpi: int, position: int = 1, *, replay: bool = Fa
         data = calibration_files.measured_crop(path, p)
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as card:
             view = condition.inspect_boundary(card, dpi, side, cut)
-        p.update(side=side, corners=view["corners_seen"], excluded_edge=view["cut_edge"],
-                 reasons={key: tip["reason"] for key, tip in view["corners"].items() if tip["reason"]})
+        p.update(side=side, corners=view.get("confirmed_corners_seen", view["corners_seen"]),
+                 excluded_edge=view["cut_edge"],
+                 reasons={key: tip["reason"] or "feed_ambiguity" for key, tip in view["corners"].items()
+                          if tip["reason"] or tip.get("provisional")})
     return pages
 
 

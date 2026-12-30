@@ -263,35 +263,26 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             pairing = duplex.compare({side: view, opposite: other_view}, {side: outline, opposite: other_outline})
     front = looks.get("front")
     centre = front.centring if front else None
-    # A failed outline or ambiguous tied feed edge can still carry a front print-frame conflict.
-    if centre is None and "front" in looks:
-        front_view = view if side == "front" else other_view
-        if not front or front_view.get("centering_conflict") == "front":
-            source = image if side == "front" else other
-            front_plan = plan if side == "front" else other_plan
-            candidates = front_view["cut_edge_candidates"]
-            start = candidates[0] if candidates else ""
-            centre = centering.measure_scan(source, start, for_review=True)[0]
-            if centre is None and len(candidates) > 1:
-                for edge in candidates[1:]:
-                    alt = centering.measure_scan(source, edge, for_review=True)[0]
-                    if alt is None:
-                        continue
-                    if alt.landmark_conflict or (
-                        alt.framed
-                        and (alt_check := print_frame.check_front(source, front_plan, candidates, alt))
-                        and alt_check.get("conflict")
-                    ):
-                        centre = alt
-                        break
-
     check = None
-    if centre is not None and (centre.framed or centre.landmark_conflict) or recovery is not None:
-        # The same header disagreement applies to both sides and every hypothetical trial.
-        if side == "front":
-            check = print_frame.check_front(image, plan, view["cut_edge_candidates"], centre)
-        elif other is not None:
-            check = print_frame.check_front(other, other_plan, other_view["cut_edge_candidates"], centre)
+    # A failed outline or ambiguous tied feed edge can still carry a front print-frame conflict.
+    if "front" in looks:
+        front_view = view if side == "front" else other_view
+        source = image if side == "front" else other
+        front_plan = plan if side == "front" else other_plan
+        candidates = tuple(front_view["cut_edge_candidates"])
+        if len(candidates) > 1:
+            if centre is None and (not front or front_view.get("centering_conflict") == "front"):
+                resolved, _, check = condition.resolve_tied_front(source, candidates, plan=front_plan)
+                if resolved is not None and not resolved.landmark_conflict:
+                    centre = resolved
+            if check is None and (centre is not None and centre.framed or recovery is not None):
+                check = print_frame.check_front(source, front_plan, candidates, centre)
+        else:
+            if centre is None and (not front or front_view.get("centering_conflict") == "front"):
+                start = candidates[0] if candidates else ""
+                centre = centering.measure_scan(source, start, for_review=True)[0]
+            if centre is not None and (centre.framed or centre.landmark_conflict) or recovery is not None:
+                check = print_frame.check_front(source, front_plan, candidates, centre)
     warnings = edge_review.columns([review] if review else [], limits_of, review_source)
     disputed = view.get("centering_conflict") or (other is not None and other_view.get("centering_conflict"))
     if missing_pair or suspect_pair or projection_held or warnings or disputed or (check and check.get("conflict")):
@@ -351,7 +342,10 @@ def inspect(image: Image.Image, dpi: float, side: str, cut_off: bool = False,
             {side: view, opposite: other_view}, {side: outline, opposite: other_outline}, looks, centre, dpi, cut_off)
     if recovery is not None:
         report["recovery"] = edge_recovery.combine(recovery, report["precision"], looks, centre)
-        if check and check.get("paths"):
+        # An unresolved alternative can be the only indication of a common
+        # halt across several plausible feed edges. Otherwise the face already
+        # carries the hold and a frame needs real paths.
+        if check and (check.get("paths") or (len(candidates) > 1 and check.get("conflict"))):
             report["print_frame"] = check
     # Only the evidence assessment sees repeats. Do not fold them into the
     # capture's grade, duplex orientation, isolated trials or grade limiters.

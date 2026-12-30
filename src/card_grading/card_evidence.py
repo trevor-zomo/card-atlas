@@ -83,6 +83,8 @@ def project(data: dict) -> dict:
         evidence = report["corners"].get(code, {})
         wear, marks = corner.get("wear_mm"), data["corner_marks_pct"].get(code)
         descriptions = []
+        if corner.get("provisional"):
+            descriptions.append("Possible feed edge. This tip is shown for review and does not count toward coverage.")
         if wear and wear > 0:
             qualifier = "at least " if "range_limit" in analysis.get("flags", []) else ""
             descriptions.append(f"The tip is {qualifier}{wear:g} mm short of the fitted corner.")
@@ -144,7 +146,7 @@ def project(data: dict) -> dict:
     other = "back" if side == "front" else "front"
     return {"side": side, "width": width, "height": height, "image_sha256": data["image_sha256"],
             **{key: report[key] for key in ("edge_review", "corner_tip_review") if report.get(key)},
-            "ceiling": report["ceiling"], "corners_seen": data["corners_seen"],
+            "ceiling": report["ceiling"], "corners_seen": data.get("confirmed_corners_seen", data["corners_seen"]),
             "edges_seen": len(data["edge_marks_pct"]), "findings": findings,
             "other_limited": any(v["side"] == other for v in limits),
             "centering_limited": any(v["side"] == side and v["metric"] == "centering" for v in limits)}

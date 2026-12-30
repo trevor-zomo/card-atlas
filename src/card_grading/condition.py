@@ -32,6 +32,8 @@ else that was measured (a worn corner of its back) already limits it (see ``asse
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from itertools import product
+from math import prod
 
 import cv2
 import numpy as np
@@ -724,6 +726,111 @@ class _Face:
     outline: _Outline | None
     plan: boundary.Alignment | None
     tilt: float | None
+    start: str = ""
+    tied_looks: dict[str, Look | None] = field(default_factory=dict)
+
+
+# Same cap as confidence.MAX_EDGE_COMBINATIONS for pooling tied passes on one face.
+_MAX_TIED_COMBINATIONS = 16
+
+
+def _back_centring_key(centring: Centering) -> tuple[float, float]:
+    """Rotation-invariant severity of a back centering estimate (larger is stricter)."""
+    sides = max(Centering._shares(*centring._sides()))
+    ends = max(Centering._shares(*centring._ends()))
+    return round(max(sides, ends), 6), round(min(sides, ends), 6)
+
+
+def _look_rank(side: str, look: Look | None, cut_off: bool) -> tuple[float, float, float, int]:
+    """Rank tied hypotheses strictly (smaller tuple is stricter) using rotation-invariant scalars."""
+    caps = measurement_caps(side, look) if look and look.wear else {}
+    min_cap = min(caps.values(), default=10)
+    if min_cap <= MAX_GRADE_FRONT_UNSEEN:
+        rank_grade = float(min_cap)
+    elif not look or not look.wear:
+        rank_grade = MAX_GRADE_FRONT_UNSEEN + 0.5
+    else:
+        rank_grade = float(min(min_cap, 9 if cut_off and len(look.wear) < len(CORNERS) else 10))
+    worst_wear = max(look.wear.values(), default=0.0) if look else 0.0
+    worst_marks = max((*look.corner_marks.values(), *look.edge_marks.values()), default=0.0) if look else 0.0
+    seen = len(look.wear) if look else 0
+    return rank_grade, -round(worst_wear, 4), -round(worst_marks, 4), seen
+
+
+def _build_look(outline: _Outline | None, start: str, side: str, dpi: float,
+                samples: MarkSamples | None = None) -> Look | None:
+    if not outline or not outline.wear:
+        return None
+    corner_marks, edge_marks = _border_marks(outline, start, side, dpi, samples)
+    return Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
+
+
+def _resolve_tied_centering(
+    image: Image.Image,
+    plan: boundary.Alignment | None,
+    side: str,
+    candidates: tuple[str, ...],
+    measures: dict[str, Centering | None],
+    *,
+    include_review: bool = False,
+) -> tuple[Centering | None, dict | None]:
+    """Resolve centering and landmark/header conflicts symmetrically across all tied feed edges."""
+    for edge in candidates:
+        probe = measures[edge]
+        if probe is None:
+            continue
+        if probe.landmark_conflict:
+            check = None
+            if side == "front":
+                from card_grading import print_frame
+
+                check = print_frame.check_front(image, plan, candidates, probe)
+            return probe, check
+        if side == "front" and probe.framed:
+            from card_grading import print_frame
+
+            checked = print_frame.check_front(image, plan, candidates, probe)
+            if checked and checked.get("conflict"):
+                return replace(probe, landmark_conflict=True), checked
+    values = [measures[edge] for edge in candidates]
+    if any(m is None for m in values):
+        check = None
+        if include_review and side == "front" and all(m is None for m in values):
+            from card_grading import print_frame
+
+            check = print_frame.check_front(image, plan, candidates, None)
+        return None, check
+    first = values[0]
+    same_model = all(same_border_model(first, m) for m in values[1:])
+    if (same_model and not any(m.made_up for m in values)
+            and all((m.left, m.right, m.top, m.bottom) == (first.left, first.right, first.top, first.bottom)
+                    for m in values[1:])):
+        if not first.framed:
+            return replace(first, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates)), None
+        return first, None
+    if side == "back":
+        # Never discard a back centering limit shared across every valid tied hypothesis
+        # and upgrade primary condition_grade above every candidate.
+        strictest = max(values, key=_back_centring_key)
+        return replace(strictest, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates)), None
+    return None, None
+
+
+def resolve_tied_front(
+    image: Image.Image,
+    candidates: tuple[str, ...],
+    *,
+    plan: boundary.Alignment | None = None,
+    include_review: bool = False,
+) -> tuple[Centering | None, boundary.Alignment | None, dict | None]:
+    """Shared front tied-edge resolution for inspection views without duplicating face alignment."""
+    if plan is None:
+        _, plan = boundary.measurement_plan(image, True)
+    face = BorderAnalysis(rgb.pixels(plan.apply(image) if plan else image))
+    measures = {edge: face.measure(edge) for edge in candidates}
+    centring, check = _resolve_tied_centering(image, plan, "front", candidates, measures,
+                                              include_review=include_review)
+    return centring, plan, check
 
 
 def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str,
@@ -732,6 +839,27 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
     ambiguous = ambiguous or len(candidates) > 1
     tilt, plan = boundary.measurement_plan(image, bool(start))
     face = BorderAnalysis(rgb.pixels(plan.apply(image) if plan else image))
+    if len(candidates) > 1:
+        measures = {edge: face.measure(edge) for edge in candidates}
+        resolved, _ = _resolve_tied_centering(image, plan, side, candidates, measures)
+        outline_centring = None if (resolved is None or resolved.landmark_conflict) else resolved
+        # A tied back whose own hypotheses disagree on header side can still carry a
+        # universal centering cap without asserting a fixed border model against linked passes.
+        measured_vals = [m for m in measures.values() if m is not None]
+        face_centring = (None if side == "back" and resolved is not None and not resolved.landmark_conflict
+                         and len(measured_vals) > 1
+                         and any(not same_border_model(measured_vals[0], m) for m in measured_vals[1:])
+                         else resolved)
+        outlines: dict[str, _Outline | None] = {}
+        tied_looks: dict[str, Look | None] = {}
+        for edge in candidates:
+            out = _outline(face, dpi, side, measures[edge], edge)
+            if out is not None:
+                out.centring = outline_centring
+            outlines[edge] = out
+            tied_looks[edge] = _build_look(out, edge, side, dpi)
+        chosen = min(candidates, key=lambda edge: _look_rank(side, tied_looks[edge], True))
+        return _Face(face.pixels, face_centring, outlines[chosen], plan, tilt, chosen, tied_looks)
     if plan or centring is None:
         # An older centring supplied by a caller may have been in the source grid.
         centring = face.measure(start)
@@ -744,32 +872,26 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
         # hypothetical design width. Preserve the physical fits and wear, and
         # never let a hypothetical border support a condition estimate.
         conflict = None
-        if side == "front":
-            edges = candidates if len(candidates) > 1 else (start, "")
-            probes = [centring] if centring is not None else [
-                c for edge in candidates[1:] if (c := face.measure(edge)) is not None
-            ]
-            for probe in probes:
-                if probe.landmark_conflict:
-                    conflict = probe
-                    break
-                if probe.framed:
-                    from card_grading import print_frame
+        if side == "front" and centring is not None:
+            edges = (start, "")
+            if centring.landmark_conflict:
+                conflict = centring
+            elif centring.framed:
+                from card_grading import print_frame
 
-                    checked = print_frame.check_front(image, plan, edges, probe)
-                    if checked and checked.get("conflict"):
-                        conflict = replace(probe, landmark_conflict=True)
-                        break
+                checked = print_frame.check_front(image, plan, edges, centring)
+                if checked and checked.get("conflict"):
+                    conflict = replace(centring, landmark_conflict=True)
         centring = conflict
         if outline:
             outline.centring = None
-    return _Face(face.pixels, centring, outline, plan, tilt)
+    return _Face(face.pixels, centring, outline, plan, tilt, start)
 
 
-def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
-          *, start: str | None = None, review: edge_review.Review | None = None
-          ) -> tuple[Centering | None, Look | None]:
-    """Assess one side, excluding the edge that entered the scanner first if capture flagged it."""
+def _look_options(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
+                  *, start: str | None = None, review: edge_review.Review | None = None
+                  ) -> tuple[Centering | None, Look | None, dict[str, Look | None]]:
+    """Assess one side, returning per-edge look hypotheses when feed-edge evidence ties."""
     candidates = ()
     if start is None:
         # A front can have measurable print below the minimum size for corner wear.
@@ -779,11 +901,18 @@ def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None,
     face = _measure_face(image, dpi, side, centring, start, candidates=candidates)
     if review is not None:
         review.observe(image, side, dpi, face, candidates)
-    outline = face.outline
-    if not outline or not outline.wear:
-        return face.centring, None
-    corner_marks, edge_marks = _border_marks(outline, start, side, dpi)
-    return face.centring, Look(outline.centring, start, outline.wear, corner_marks, edge_marks)
+    if face.tied_looks:
+        return face.centring, face.tied_looks[face.start], face.tied_looks
+    look = _build_look(face.outline, face.start, side, dpi)
+    return face.centring, look, {face.start: look}
+
+
+def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
+          *, start: str | None = None, review: edge_review.Review | None = None
+          ) -> tuple[Centering | None, Look | None]:
+    """Assess one side, excluding the edge that entered the scanner first if capture flagged it."""
+    centring_out, look, _ = _look_options(image, dpi, side, centring, cut_off, start=start, review=review)
+    return centring_out, look
 
 
 def _border_marks(outline: _Outline, start: str, side: str, dpi: float,
@@ -849,6 +978,11 @@ def _edge_paths(outline: _Outline, side: str, size: tuple[int, int], dpi: float)
     return [[[round(x + 0.5, 2), round(y + 0.5, 2)] for x, y in path] for path in paths if len(path) >= 2]
 
 
+def _common_sites(options: dict[str, Look | None], metric: str) -> set[str]:
+    """A possible feed direction may rule out a site. It cannot establish coverage by itself."""
+    return set.intersection(*(set(getattr(look, metric)) if look else set() for look in options.values()))
+
+
 def inspect_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool = False) -> dict:
     """Read-only evidence for this face alone, even when no corner can be measured."""
     return measure_boundary(image, dpi, side, cut_off)[0]
@@ -861,6 +995,7 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
     candidates = scan_start_candidates(image) if cut_off and min(image.size) >= 100 else ()
     start = candidates[0] if candidates else ""
     face = _measure_face(image, dpi, side, None, start, candidates=candidates)
+    start = face.start
     if review is not None:
         review.observe(image, side, dpi, face, candidates)
     outline, plan, tilt = face.outline, face.plan, face.tilt
@@ -928,6 +1063,19 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
             "corner_marks_pct": {"".join(p[0] for p in n.split("-")): round(100 * v, 2)
                                  for n, v in corner_marks.items()},
             "edges": edges, "corners": corners, "corners_seen": len(outline.wear) if outline else 0}
+    if face.tied_looks:
+        # Keep the actual pixels available for inspecting possible wear, but
+        # exclude any point unavailable under another plausible feed edge.
+        confirmed = _common_sites(face.tied_looks, "wear")
+        view["provisional_corners"] = [
+            "".join(part[0] for part in name.split("-"))
+            for name in (look.wear if look else ()) if name not in confirmed
+        ]
+        # Raw diagnostics count extracted points, including candidate locations.
+        # Only a confirmed point can contribute to the operator's coverage.
+        view["confirmed_corners_seen"] = len(confirmed)
+        for code in view["provisional_corners"]:
+            corners[code]["provisional"] = True
     if face.centring and face.centring.landmark_conflict:
         view["centering_conflict"] = side
         if side == "back" and look:
@@ -1012,10 +1160,42 @@ def _look_pair(scan: tuple, resolution: float, edges: tuple[str, str] | None,
     def measure(side: str, image: Image.Image):
         front = side == "front"
         edge = edges[0 if front else 1] if edges is not None else None
-        return _look(image, resolution, side, scan[3] if front else None, scan[2], start=edge,
-                     review=reviews[side] if reviews else None)
+        return _look_options(image, resolution, side, scan[3] if front else None, scan[2], start=edge,
+                             review=reviews[side] if reviews else None)
 
     return rgb.process_sides(scan[0], scan[1], measure)
+
+
+def _select_side_looks(
+    side: str,
+    entries: list[tuple[int, Look | None, dict[str, Look | None], set[str] | None]],
+    *,
+    cut_off: bool,
+    mixed_model: bool,
+) -> list[tuple[int, Look | None, set[str] | None]]:
+    """Select a rotation-invariant, strictest combination of tied feed hypotheses across linked passes."""
+    if not any(len(opts) > 1 for _, _, opts, _ in entries):
+        return [(idx, chosen, sup) for idx, chosen, _, sup in entries]
+    if len(entries) == 1:
+        idx, chosen, _, sup = entries[0]
+        return [(idx, chosen, sup)]
+    if prod(len(opts) for _, _, opts, _ in entries) > _MAX_TIED_COMBINATIONS:
+        return [(idx, chosen, sup) for idx, chosen, _, sup in entries]
+    choices = [list(opts.values()) for _, _, opts, _ in entries]
+    best_rank = None
+    best_combo = None
+    for combo in product(*choices):
+        combo_looks = [look for look in combo if look is not None]
+        combo_support = ([sup for look, (_, _, _, sup) in zip(combo, entries, strict=True) if look is not None]
+                         if entries[0][3] is not None else None)
+        merged = _together(combo_looks, combo_support) if combo_looks else None
+        if merged is not None and mixed_model:
+            merged = replace(merged, centring=None)
+        rank = _look_rank(side, merged, cut_off)
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best_combo = combo
+    return [(idx, look, sup) for (idx, _, _, sup), look in zip(entries, best_combo, strict=True)]
 
 
 def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
@@ -1039,10 +1219,11 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     """
     resolutions = [scan[4] if len(scan) > 4 and scan[4] else dpi for scan in scans]
     fronts: list[Centering | None] = []
-    looks: dict[str, list[Look]] = {"front": [], "back": []}
-    supported: dict[str, list[set[str]]] = {"front": [], "back": []}
+    side_entries: dict[str, list[tuple[int, Look | None, dict[str, Look | None], set[str] | None]]] = {
+        "front": [], "back": [],
+    }
     bases: dict[str, float] = {}
-    pass_corners, reviews = [], []
+    reviews = []
     landmark_conflicts = set()
     mixed_models = set()
     models: dict[str, Centering] = {}
@@ -1051,24 +1232,48 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
         checks = None
         if review_sources and feed_edges is None:
             checks = {side: edge_review.Review(review_sources[i], support[i][side] if support else None)
-                      for side in looks}
+                      for side in side_entries}
             reviews.extend(checks.values())
         pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None, checks)
-        pass_corners.append(frozenset(f"{side} {corner}" for side, (_, look) in pair.items()
-                                      if look is not None for corner in look.wear))
         fronts.append(pair["front"][0] if "front" in pair else None)
-        for side, (centring, look) in pair.items():
+        for side, (centring, look, options) in pair.items():
             if centring and not same_border_model(models.setdefault(side, centring), centring):
                 mixed_models.add(side)
             if centring and (centring.landmark_conflict or side in mixed_models):
                 landmark_conflicts.add(side)
             base = bases.setdefault(side, resolution)
+            if resolution != base:
+                factor = base / resolution
+                if look is not None and look.centring is not None:
+                    look = replace(look, centring=look.centring.scaled(factor))
+                options = {
+                    edge: (replace(opt, centring=opt.centring.scaled(factor))
+                           if opt is not None and opt.centring is not None else opt)
+                    for edge, opt in options.items()
+                }
+            side_entries[side].append((i, look, options, support[i][side] if support else None))
+    any_cut_off = any(scan[2] for scan in scans)
+    looks: dict[str, list[Look]] = {"front": [], "back": []}
+    supported: dict[str, list[set[str]]] = {"front": [], "back": []}
+    pass_sites: list[set[str]] = [set() for _ in scans]
+    borders: set[str] = set()
+    ambiguous = False
+    for side in ("front", "back"):
+        if side not in bases:
+            continue
+        selected = _select_side_looks(side, side_entries[side], cut_off=any_cut_off, mixed_model=side in mixed_models)
+        for (idx, look, sup), (_, _, options, _) in zip(selected, side_entries[side], strict=True):
+            if len(options) > 1:
+                ambiguous = True
+            # Intersect within a pass first. Only then can a complementary
+            # observation of this physical copy fill a missing location.
+            pass_sites[idx].update(f"{side} {corner}" for corner in _common_sites(options, "wear"))
+            borders.update(f"{side} {edge} border" for edge in _common_sites(options, "edge_marks"))
             if look is not None:
-                if look.centring is not None and resolution != base:
-                    look = replace(look, centring=look.centring.scaled(base / resolution))
                 looks[side].append(look)
-                if support:
-                    supported[side].append(support[i][side])
+                if sup is not None:
+                    supported[side].append(sup)
+    pass_corners = [frozenset(sites) for sites in pass_sites]
     # Preserve the distinction between an absent face and an image with no measurable outline.
     looked = {side: _together(found, supported[side]) if found else None
               for side, found in looks.items() if side in bases}
@@ -1077,7 +1282,28 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     # An isolated landmark warning still allows a separate condition reading.
     agreed = {side: replace(look, centring=None) if look is not None and side in mixed_models else look
               for side, look in looked.items()}
-    result = assess_looks(agreed, resolutions, any(scan[2] for scan in scans))
+    result = assess_looks(agreed, resolutions, any_cut_off)
+    if ambiguous:
+        sites = set().union(*pass_sites)
+        front_count = sum(site.startswith("front ") for site in sites)
+        back_count = sum(site.startswith("back ") for site in sites) if "back" in bases else None
+        grade = result.grade
+        # A full interior frame independently observed under every hypothesis
+        # can still set a provisional ceiling. A plain clipped border cannot.
+        fixed_frame = any(c and c.framed and not (c.made_up or c.landmark_conflict or c.tied_edges)
+                          for c in fronts)
+        if not front_count and not fixed_frame and grade and grade > MAX_GRADE_FRONT_UNSEEN:
+            grade = None
+        if grade == 10 and (front_count < 4 or back_count != 4):
+            grade = 9
+        actual = borders | {f"{site} corner" for site in sites}
+        note = ("A possible feed edge crosses the measured area. Only corners visible in every plausible "
+                "orientation count. Check possible wear against the original.")
+        if not front_count and grade:
+            note += " This is a provisional limit only. No front tip is confirmed."
+        notes = tuple(n for n in result.notes if n != NOTE_CUT_OFF) + (note,)
+        result = replace(result, grade=grade, notes=notes, corners_seen=front_count, back_corners_seen=back_count,
+                         observed=tuple(site for site in result.observed if site in actual))
     conflicts = []
     if support and len(scans) > 1:
         for side, merged in looked.items():

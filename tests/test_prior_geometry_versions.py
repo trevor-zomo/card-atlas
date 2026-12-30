@@ -14,7 +14,7 @@ from test_wide_scan_surround import page
 
 
 @pytest.mark.parametrize("kind", ["backing", "nested", "cool", "actual"])
-@pytest.mark.parametrize("version", [f"stock-frame-v{n}" for n in range(9, 14)])
+@pytest.mark.parametrize("version", [f"stock-frame-v{n}" for n in range(9, 15)])
 def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, kind, version):
     app.save_settings(tmp_path, {"auto": False, "notify": False})
     (tmp_path / "images").mkdir()
@@ -53,7 +53,7 @@ def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, 
 
 @pytest.mark.parametrize("cut", [True, False])
 @pytest.mark.parametrize("version", [
-    "old", "previous", "last", "v12", "v13", "omitted", "mixed", "prehistory", "current", "malformed",
+    "old", "previous", "last", "v12", "v13", "v14", "omitted", "mixed", "prehistory", "current", "malformed",
 ])
 def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
     row = _plain_passes(tmp_path, clipped=cut)[0]
@@ -72,7 +72,10 @@ def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
         if version != "current":
             token = prior_seal(grader.measurement_source(tmp_path, row), row, after,
                                "cut-border-v2" if cut else "stock-frame-v9")
-            if version == "v13":
+            if version == "v14":
+                after[scan_backing.MEASURE_MEDIA] = prior_seal(
+                    grader.measurement_source(tmp_path, row), row, after, "cut-border-v7" if cut else "stock-frame-v14")
+            elif version == "v13":
                 after[scan_backing.MEASURE_MEDIA] = prior_seal(
                     grader.measurement_source(tmp_path, row), row, after, "cut-border-v6" if cut else "stock-frame-v13")
             elif version == "v12":
@@ -113,7 +116,7 @@ def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
         assert app.read_catalogue(tmp_path)[1] == before
 
 
-@pytest.mark.parametrize("version", [f"stock-frame-v{n}" for n in range(9, 14)])
+@pytest.mark.parametrize("version", [f"stock-frame-v{n}" for n in range(9, 15)])
 def test_wide_dark_surround_losing_the_back_outline_retires_an_older_clearance(tmp_path, version):
     front = _add_noise(ImageOps.expand(_card_face(size=(1500, 2100), margins=(100,) * 4, photo=True),
                                        28, COOL_BACKING), 1, 91)

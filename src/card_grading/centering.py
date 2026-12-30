@@ -135,6 +135,8 @@ class Centering:
     cropped_min: float = 0.0
     # Never transfer this exposure's pixel coordinates to a scaled or combined estimate.
     visible: VisibleBorders | None = field(default=None, compare=False, repr=False)
+    # Tied feed-edge candidates on an exposure so linked scans never average an uncertain edge into a complete one.
+    tied_edges: frozenset[str] = field(default=frozenset(), compare=False, repr=False)
 
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
@@ -222,27 +224,48 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
     if support and len(support) != len(centrings):
         raise ValueError("support must match centrings")
     first = centrings[0]
-    if (any(c.framed and c.cropped for c in centrings)
-            or any(not same_border_model(first, c) for c in centrings)):
+    if any(not same_border_model(first, c) for c in centrings):
+        # A hypothetical tied-edge reconstruction on a back must not invalidate
+        # an unambiguous pass whose complete borders establish the true model.
+        firm = [(c, sites) for c, sites in zip(centrings, support or [None] * len(centrings), strict=True)
+                if not (c.tied_edges and c.made_up)]
+        if not firm or any(not same_border_model(firm[0][0], c) for c, _ in firm):
+            return None
+        centrings = [c for c, _ in firm]
+        support = [sites for _, sites in firm] if support else None
+        first = centrings[0]
+    if any(c.framed and c.cropped for c in centrings):
         return None
     borders, made_up, cropped, cropped_min = {}, "", "", 0.0
+    tied_remaining: set[str] = set()
+    clipped_by_side: dict[str, list[Centering]] = {}
     for side in ("left", "right", "top", "bottom"):
-        seen = [getattr(c, side) for c in centrings if side not in (c.made_up, c.cropped)]
+        seen = [getattr(c, side) for c in centrings
+                if side not in (c.made_up, c.cropped) and side not in c.tied_edges]
         if support:
             seen = [getattr(c, side) for c, sites in zip(centrings, support, strict=True)
-                    if side not in (c.made_up, c.cropped) and side in sites] or seen
+                    if side not in (c.made_up, c.cropped) and side not in c.tied_edges and side in sites] or seen
         if seen:
             borders[side] = float(np.mean(seen))
-        elif clipped := [c for c in centrings if c.cropped == side]:
-            cropped = side
-            observed = getattr(clipped[0], side)
-            borders[side] = observed
-            bound = max(max(getattr(c, side), c.cropped_min) for c in clipped)
-            cropped_min = float(bound) if bound > observed and not first.framed else 0.0
+        elif clipped := [c for c in centrings if c.cropped == side or (not c.framed and side in c.tied_edges)]:
+            clipped_by_side[side] = clipped
+            borders[side] = getattr(clipped[0], side)
+            if any(side in c.tied_edges for c in clipped):
+                tied_remaining.add(side)
         else:
-            made_up = side
+            if any(side in c.tied_edges for c in centrings):
+                tied_remaining.add(side)
+            if any(c.made_up == side for c in centrings):
+                made_up = side
             borders[side] = float(np.mean([getattr(c, side) for c in centrings]))
+    if len(clipped_by_side) == 1:
+        side, clipped = next(iter(clipped_by_side.items()))
+        cropped = side
+        observed = borders[side]
+        bound = max(max(getattr(c, side), c.cropped_min) for c in clipped)
+        cropped_min = float(bound) if bound > observed and not first.framed else 0.0
     return replace(first, **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
+                   tied_edges=frozenset(tied_remaining),
                    landmark_conflict=any(c.landmark_conflict for c in centrings), visible=None)
 
 

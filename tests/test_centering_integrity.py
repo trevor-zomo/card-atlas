@@ -96,6 +96,7 @@ def test_remeasurement_and_inspection_cannot_publish_the_old_plain_ratio(tmp_pat
     ops.library = tmp_path
     detail = ops.inspect_card(saved["card_id"])
     assert not detail["measured"] and not {"left_ratio", "top_ratio", "print_frame"} & detail.keys()
+    assert detail[scan_backing.PRINT_CONFLICT] == "front"
 
 
 def test_dark_ink_that_also_passes_the_two_colour_model_still_uses_the_landmark_check():

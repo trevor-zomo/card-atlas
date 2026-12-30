@@ -45,7 +45,7 @@ from card_grading.app_settings import (
     ApiError,
     _app_attr,
 )
-from card_grading.centering import combined, scan_start, scan_start_candidates
+from card_grading.centering import combined, same_border_model, scan_start_candidates
 from card_grading.centering import measure_centering as measure_centering_of
 from card_grading.defect_evidence import artwork_turns
 
@@ -543,13 +543,14 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
         front, back, cut_off, resolution = pair
         if centring and "front" not in assessed.landmark_conflicts:
             candidates = scan_start_candidates(front) if cut_off and min(front.size) >= 50 else ("",)
-            if "front" not in print_conflicts and confidence.disputed_front(front, centring, candidates[0]):
+            if (len(candidates) == 1 and "front" not in print_conflicts
+                    and confidence.disputed_front(front, centring, candidates[0])):
                 print_conflicts.add("front")
             # A hypothetical border belongs to its sensitivity trial. A tie
             # cannot name the clipped edge for the saved measurement.
             if len(candidates) == 1 or not centring.made_up:
                 centrings.append(centring.scaled(dpi / resolution))
-                starts.append(candidates[0])
+                starts.append(candidates[0] if len(candidates) == 1 else "")
                 if support:
                     edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))
@@ -582,7 +583,7 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
             conflicts.append("front centering")
         columns[scan_backing.CONFLICT] = "|".join(conflicts)
     columns[confidence.EDGE_COLUMN] = confidence.check_edges(
-        card_scans, dpi, prices.scan_grade(columns), support=support)
+        card_scans, dpi, prices.scan_grade(columns), support=support, skip_first=False)
     if fine_faces is not None:
         _without_coarse_ten(columns, assessed.pass_corners, fine_faces, support)
     # Keep raw ceilings and sensitivity results intact, then hold the numeric projection.
@@ -1200,12 +1201,27 @@ def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
                 seen = []
                 for scan, dpi, face in ((row, card_dpi(row, image)[0], image),
                                         (earlier, card_dpi(earlier, other)[0], aligned)):
-                    start = scan_start(face) if capture.is_cut_off(scan) else ""
-                    seen.append((measure_centering_of(face, start), start, dpi))
-                (first, first_start, first_dpi), (second, second_start, second_dpi) = seen
+                    candidates = scan_start_candidates(face) if capture.is_cut_off(scan) else ()
+                    if len(candidates) > 1:
+                        measures = [measure_centering_of(face, edge) for edge in candidates]
+                        first_m = measures[0]
+                        measured = (first_m if first_m is not None and all(
+                            m is not None and not m.made_up and same_border_model(first_m, m)
+                            and (m.left, m.right, m.top, m.bottom) == (
+                                first_m.left, first_m.right, first_m.top, first_m.bottom)
+                            for m in measures
+                        ) else None)
+                        excluded = set(candidates)
+                    else:
+                        start = candidates[0] if candidates else ""
+                        measured = measure_centering_of(face, start)
+                        excluded = {start} if start else set()
+                    seen.append((measured, excluded, dpi))
+                (first, first_excluded, first_dpi), (second, second_excluded, second_dpi) = seen
                 if first is not None and second is not None:
                     found += [abs(getattr(first, name) / first_dpi - getattr(second, name) / second_dpi) * 25.4
-                              for name in scan_backing.AXES if name not in (first_start, second_start)]
+                              for name in scan_backing.AXES
+                              if name not in first_excluded and name not in second_excluded]
             if len(found) < 2 or duplex_conflict(pairs, changes):
                 return None
     except (ApiError, OSError, ValueError, Image.DecompressionBombError, _Unaligned):

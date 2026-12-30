@@ -167,7 +167,7 @@ def measurement_source(library: Path, row: dict) -> str:
 
 # Linked v1 used cut v2 and stock v9. A change to the physical outline
 # advances all three receipts together. Retain older readings for review.
-_LINKED_GEOMETRY_VERSION = 6
+_LINKED_GEOMETRY_VERSION = 7
 
 
 def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:

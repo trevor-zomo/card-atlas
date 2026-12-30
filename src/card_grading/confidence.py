@@ -49,7 +49,8 @@ def disputed_front(front, centre: centering.Centering, start: str) -> bool:
 
 
 def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
-                support: list[dict[str, set[str]]] | None = None) -> str:
+                support: list[dict[str, set[str]]] | None = None,
+                skip_first: bool = True) -> str:
     """Replay only tied feed edges. Keep the primary result first, including a missing grade.
 
     An empty array means no tie. A JSON null means the combinations exceeded the budget.
@@ -66,12 +67,14 @@ def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
     if count > MAX_EDGE_COMBINATIONS:
         return "null"
     front_centres: dict[tuple[int, str], centering.Centering | None] = {}
-    primary_withheld = False
+    primary_withheld = not skip_first
     for i, (front, back, _, centre, _) in enumerate(scans):
-        if len(choices[2 * i]) > 1 and centre is None:
+        if len(choices[2 * i]) > 1 and (
+            not skip_first or centre is None or centre.landmark_conflict or centre.tied_edges
+        ):
             first = centering.measure_centering(front, choices[2 * i][0])
             front_centres[(i, choices[2 * i][0])] = first
-            if first is not None:
+            if first is not None or centre is None or not skip_first:
                 primary_withheld = True
         if len(choices[2 * i + 1]) > 1 and back is not None and not primary_withheld:
             first_back = centering.measure_centering(back, choices[2 * i + 1][0])
