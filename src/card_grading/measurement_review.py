@@ -1234,6 +1234,11 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                     was_active[c["card_id"]] = active(group[0], records.get(c["card_id"], {}),
                                                       library=app.library, group=group, cached=False)
                 _assign(c, group, run["id"], action == "undo")
+                if action == "undo" and any(protection.missing_contributor(app.library, scan, group)
+                                            for scan in group):
+                    raise ApiError("The previous measurement used contributing scans that have changed or are "
+                                   "no longer eligible. Check the linked scans before restoring it.",
+                                   HTTPStatus.CONFLICT)
                 if action == "undo" and not any(group[0].get(k) for k in MEASURE_COLUMNS):
                     c["_undone_sources"] = _scan_signature(app.library, group)
             update = columns, rows

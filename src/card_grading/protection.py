@@ -154,6 +154,7 @@ def receipts_within_group(library, row: dict, group: list[dict], *, check_indivi
     """
     from card_grading import scan_backing
 
+    participants = None
     for field in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT):
         value = row.get(field, "")
         if not isinstance(value, str):
@@ -169,6 +170,7 @@ def receipts_within_group(library, row: dict, group: list[dict], *, check_indivi
         # A review can contain earlier per-card readings or a shared
         # assessment. An individual reading must belong to this scan.
         remaining = set(parts)
+        matched = set()
         for scan in group if linked else (row,):
             if field == scan_backing.MEASURE_MEDIA:
                 candidates = _measurement_tokens_for(library, scan, row, linked=linked)
@@ -177,22 +179,71 @@ def receipts_within_group(library, row: dict, group: list[dict], *, check_indivi
             matches = remaining & candidates
             if len(matches) > 1:
                 return False
+            if matches:
+                matched.add(scan.get("card_id"))
             remaining.difference_update(matches)
             if not remaining:
                 break
-        if remaining:
+        if remaining or len(matched) != len(parts) or row.get("card_id") not in matched:
             return False
+        if participants is not None and matched != participants:
+            return False
+        participants = matched
     return True
 
 
+def _legacy_raw_inputs(library, scan: dict) -> dict:
+    """Try only a byte-for-byte original retained as the working file."""
+    from card_grading import app_cards, scanner_evidence
+
+    if (scan.get("source_digest") or scan.get("folder_originals") or scan.get("scan_pairing")
+            or scan.get("capture_source") or scan.get("front_original") or scan.get("back_original")):
+        return scan
+    candidate = scan.copy()
+    for side in ("front", "back"):
+        key = side + "_input_sha256"
+        if not scan.get(key) and (path := app_cards._library_file(library, scan.get(side + "_file") or "")):
+            if not path.is_relative_to(library.resolve() / "images"):
+                continue
+            try:
+                candidate[key] = scanner_evidence.digest(path)
+            except OSError:
+                return scan
+    return candidate
+
+
 def missing_contributor(library, row: dict, group: list[dict]) -> bool:
-    """Restoring an older joint result requires every contributing scan to remain linked."""
+    """A joint result needs the same participating scans with the same images."""
+    from card_grading import capture, scan_backing
+
     members, saved = _run_members(library, row.get("measurement_revision") or "", row)
-    if saved and members and len(members) > 1:
-        # The saved review names the contributors even when an older
-        # image lacks a digest. Eligibility still checks the files afresh.
-        return not members.issubset(scan["card_id"] for scan in group)
-    return not receipts_within_group(library, row, group, check_individual=False)
+    media = row.get(scan_backing.MEASURE_MEDIA, "")
+    backing = row.get(scan_backing.ASSESSMENT, "")
+    if not isinstance(media, str) or not isinstance(backing, str):
+        return True
+    if not (members and len(members) > 1 or "|" in media or "|" in backing
+            or row.get(scan_backing.MERGED_TIPS) or row.get(scan_backing.UNVERIFIED_TIPS)):
+        return False
+
+    # A group ID survives rotations and replacements. Legacy merged-site
+    # notes and backing metadata cannot establish the working image bytes.
+    if "|" not in media or backing and backing.count("|") != media.count("|"):
+        return True
+    eligible = [scan for scan in group if not held(scan) and not capture.pair_flagged(scan)]
+    if members:
+        eligible = [scan for scan in eligible if scan["card_id"] in members]
+        if (members != {scan["card_id"] for scan in eligible}
+                or len(members) != len(media.split("|"))):
+            return True
+    if receipts_within_group(library, row, eligible, check_individual=True):
+        return False
+    # A legacy row can have lost one input digest while retaining the
+    # unchanged original as its working file. Never infer changed pixels,
+    # write a replacement receipt or waive the complete joint seal.
+    if not saved or backing:
+        return True
+    prior = [_legacy_raw_inputs(library, scan) for scan in eligible]
+    return not receipts_within_group(library, row, prior, check_individual=True)
 
 
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
