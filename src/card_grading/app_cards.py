@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import ExitStack, contextmanager
+from http import HTTPStatus
+from itertools import combinations
 from pathlib import Path
 
 from PIL import Image
@@ -17,6 +20,7 @@ from card_grading import (
     card_review,
     condition,
     confidence,
+    crossed_sides,
     duplicates,
     edge_review,
     grader,
@@ -647,6 +651,52 @@ def _feed_orientation(front: Image.Image, back: Image.Image | None) -> int | Non
     return None
 
 
+def feed_change(first: Image.Image, aligned: Image.Image) -> int | None:
+    """Quarter turns between known paper feed directions on the same face."""
+    if (a := scans.feed_edge(first)) and (b := scans.feed_edge(aligned)):
+        return (scan_backing.AXES.index(b) - scan_backing.AXES.index(a)) % 4
+    return None
+
+
+def duplex_conflict(pairs: dict, changes: list[int]) -> bool:
+    """Veto contradictory transport or a decisive swap. Agreement never establishes a shared copy."""
+    if len(changes) == 2 and sum(changes) % 4:
+        return True
+    if len(pairs) < 2:
+        return False
+    a, b = pairs["front"]
+    c, d = pairs["back"]
+    return crossed_sides.crossed_sides(a, c, b, d)
+
+
+def comparison_files(library: Path, first: dict, second: dict) -> tuple:
+    """Freeze the two face pairs together before comparing either one."""
+    root = library.resolve()
+    pairs = []
+    for side in ("front", "back"):
+        try:
+            paths = tuple((root / (row.get(side + "_file") or "")).resolve() for row in (first, second))
+            if not all(path.is_relative_to(root) for path in paths):
+                continue
+            stamps = tuple(scanner_evidence.file_stamp(path) for path in paths)
+            if all(stamps):
+                pairs.append((side, paths, stamps))
+        except (OSError, ValueError):
+            continue
+    return tuple(pairs)
+
+
+@contextmanager
+def open_comparison(files: tuple):
+    """Use one decode per image for both checks and discard all pixels before caching a verdict."""
+    with ExitStack() as stack:
+        yield {side: tuple(stack.enter_context(Image.open(path)) for path in paths)
+               for side, paths, _ in files}
+    for _, paths, stamps in files:
+        if stamps != tuple(scanner_evidence.file_stamp(path) for path in paths):
+            raise ApiError("A scan changed while comparing. Check both images again.", HTTPStatus.CONFLICT)
+
+
 def intact_sources(library: Path, row: dict) -> bool:
     """Verify the working images as well as the original pages backing those images."""
     return (reader_images.current(library, row)
@@ -766,7 +816,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         # folder inputs without scanner backing measurements.
         seal_media = (bool(rescans) or not grader.archived_pair(row)
                       or not (row.get("front_backing") or row.get("back_backing")))
-        fronts, backs = [], []
+        fronts, backs, duplex = [], [], []
         direction = None
         for scan in (row, *rescans):
             if protection.held(scan) or capture.pair_flagged(scan) or confidence.repeated_image(scan):
@@ -791,6 +841,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             resolution, known = card_dpi(scan, front, back)
             fine = {"front"} if known and resolution >= condition.FINE_DPI else set()
             if back is not None:
+                duplex.append((front, back))
                 back_dpi, stated = card_dpi(scan, back, front)
                 if stated and min(resolution, back_dpi) >= condition.FINE_DPI:
                     fine.add("back")
@@ -809,6 +860,10 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             fine_faces.append(fine)
         if rescans:
             from card_grading import copy_positions
+            # Test native, unturned pixels across the entire group. Neither matching
+            # templates nor an indistinct first exposure can excuse a swapped pair.
+            if any(crossed_sides.crossed_sides(*a, *b) for a, b in combinations(duplex, 2)):
+                raise _Unaligned
             if copy_positions.dispute(library, [row, *rescans]):
                 return {scan_backing.COLUMN: scan_backing.POSITIONS}
         columns = measure_images(images, images[0][3], sources=sources, fine_faces=fine_faces)
@@ -933,28 +988,29 @@ def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
     The borders that both scans show are compared, on the front and on the back: not the one at
     which a scan began, when it may not show that edge. None when fewer than two can be compared.
     """
-    found = []
-    for side in ("front", "back"):
-        seen = []
-        try:
-            with (Image.open(library / row[f"{side}_file"]) as image,
-                  Image.open(library / earlier[f"{side}_file"]) as other):
+    found, changes = [], []
+    try:
+        with open_comparison(comparison_files(library, row, earlier)) as pairs:
+            for image, other in pairs.values():
                 if scans.scale_conflict(row, image) or scans.scale_conflict(earlier, other):
                     return None
                 aligned = _checked_face([image], other)
+                if (change := feed_change(image, aligned)) is not None:
+                    changes.append(change)
+                seen = []
                 for scan, dpi, face in ((row, card_dpi(row, image)[0], image),
                                         (earlier, card_dpi(earlier, other)[0], aligned)):
                     start = scan_start(face) if capture.is_cut_off(scan) else ""
                     seen.append((measure_centering_of(face, start), start, dpi))
-        except _PrintConflict:
-            return None
-        except (OSError, ValueError, KeyError, _Unaligned):
-            continue
-        if all(centring is not None for centring, _, _ in seen):
-            (first, first_start, first_dpi), (second, second_start, second_dpi) = seen
-            found += [abs(getattr(first, name) / first_dpi - getattr(second, name) / second_dpi) * 25.4
-                      for name in ("left", "right", "top", "bottom") if name not in (first_start, second_start)]
-    return float(sum(found) / len(found)) if len(found) >= 2 else None
+                (first, first_start, first_dpi), (second, second_start, second_dpi) = seen
+                if first is not None and second is not None:
+                    found += [abs(getattr(first, name) / first_dpi - getattr(second, name) / second_dpi) * 25.4
+                              for name in scan_backing.AXES if name not in (first_start, second_start)]
+            if len(found) < 2 or duplex_conflict(pairs, changes):
+                return None
+    except (ApiError, OSError, ValueError, Image.DecompressionBombError, _Unaligned):
+        return None
+    return float(sum(found) / len(found))
 
 
 def sides_changed(row: dict, read_again: bool) -> None:

@@ -33,11 +33,20 @@ from card_grading import (
     protection,
     rescan_print,
     scan_backing,
-    scanner_evidence,
     scans,
     specimens,
 )
-from card_grading.app_cards import MEASURE_COLUMNS, borders_apart, cards_of, remeasure_groups, same_card
+from card_grading.app_cards import (
+    MEASURE_COLUMNS,
+    borders_apart,
+    cards_of,
+    comparison_files,
+    duplex_conflict,
+    feed_change,
+    open_comparison,
+    remeasure_groups,
+    same_card,
+)
 from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalogue, write_catalogue
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
@@ -108,43 +117,42 @@ def alignment(app, card_id: str, target_id: str, *, corner_sources: bool = False
     return result
 
 
-@lru_cache(maxsize=8192)
-def _compare_files(paths, stamps):
-    """Remember only the verdict for these two file versions. Never retain card pixels."""
-    with Image.open(paths[0]) as a, Image.open(paths[1]) as b:
-        turns, failed = defect_evidence.artwork_registration(a, b)
-        mismatch = failed and a != b
-        conflict = turns is not None and rescan_print.conflicting_print(
-            a, scans.rotated_card(b, -90 * turns) if turns else b)
-    if stamps != tuple(scanner_evidence.file_stamp(path) for path in paths):
-        raise ApiError("A scan changed while comparing. Check both images again.", HTTPStatus.CONFLICT)
-    return turns, mismatch, conflict
+@lru_cache(maxsize=4096)
+def _compare_files(files):
+    """Cache immutable verdicts for these file versions. Never retain card pixels."""
+    turned, conflicts, unaligned, changes = [], [], [], []
+    with open_comparison(files) as pairs:
+        for side, (a, b) in pairs.items():
+            turns, failed = defect_evidence.artwork_registration(a, b)
+            if failed and a != b:
+                unaligned.append(side)
+            if turns is None:
+                continue
+            aligned = scans.rotated_card(b, -90 * turns) if turns else b
+            if (change := feed_change(a, aligned)) is not None:
+                changes.append(change)
+            if turns == 2:
+                turned.append(side)
+            if rescan_print.conflicting_print(a, aligned):
+                conflicts.append(side)
+        if not conflicts and not unaligned and duplex_conflict(pairs, changes):
+            return (), (), ("front", "back")
+    return tuple(turned), tuple(conflicts), tuple(unaligned)
 
 
 def _compare_sources(library, original, scan):
-    """Check each side independently. A blank or missing face cannot excuse a conflict on the other."""
-    root = library.resolve()
-    turned, conflicts, unaligned = [], [], []
-    for side in ("front", "back"):
-        try:
-            paths = tuple((root / (row.get(side + "_file") or "")).resolve() for row in (original, scan))
-            stamps = tuple(scanner_evidence.file_stamp(path) for path in paths)
-            if not all(stamps) or not all(p.is_relative_to(root) for p in paths):
-                continue
-            turns, failed, conflict = _compare_files(paths, stamps)
-            if failed:
-                unaligned.append(side)
-            if turns == 2:
-                turned.append(side)
-            if conflict:
-                conflicts.append(side)
-        except (OSError, ValueError, Image.DecompressionBombError):
-            continue
-    result = {"half_turn": turned}
+    """A blank or missing face cannot excuse a conflict on the other."""
+    files = comparison_files(library, original, scan)
+    try:
+        turned, conflicts, unaligned = _compare_files(files)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        # A present, unreadable image cannot certify a link.
+        return {"half_turn": [], "unaligned": [side for side, _, _ in files]}
+    result = {"half_turn": list(turned)}
     if conflicts:
-        result["print_conflict"] = conflicts
+        result["print_conflict"] = list(conflicts)
     if unaligned:
-        result["unaligned"] = unaligned
+        result["unaligned"] = list(unaligned)
     return result
 
 
