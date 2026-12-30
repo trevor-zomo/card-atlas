@@ -56,7 +56,7 @@ _REQUEST_FIELDS = (
     "grading_hold", "hold_run", "image", "binding", "signature", "group",
 )
 _HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request", "_retired_record", "_restored_request",
-                         "_restrictions")
+                         "_restrictions", "_undone_sources")
 ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
 REPAIR_LINK = ("Check both faces of every pass in Scan repair. Restore any missing originals or "
@@ -814,9 +814,13 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *,
                        != change.get("hold_run", ""))
         if changed:
             raise ApiError("A newer measurement check changed this review. Preview it again.", HTTPStatus.CONFLICT)
+    # The pause follows the physical evidence, even after a spelling or set
+    # correction. A pending approval or Undo still requires its full identity.
+    paused = change.get("_undone_sources") if change.get("state") == "undone" and not undo_id else None
     if (restrictions(group) != change.get("_restrictions", {})
             or {r["card_id"]: _snapshot(r) for r in group} != expected
-            or _signature(library, group, cached=listing) != change["signature"]):
+            or (_scan_signature(library, group, cached=listing) != paused if paused
+                else _signature(library, group, cached=listing) != change["signature"])):
         raise ApiError(f"{change['card_id']} changed since this review. No changes applied. Preview it again.",
                        HTTPStatus.CONFLICT)
 
@@ -883,6 +887,8 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                     was_active[c["card_id"]] = active(group[0], records.get(c["card_id"], {}),
                                                       library=app.library, group=group, cached=False)
                 _assign(c, group, run["id"], action == "undo")
+                if action == "undo" and not any(group[0].get(k) for k in MEASURE_COLUMNS):
+                    c["_undone_sources"] = _scan_signature(app.library, group)
             update = columns, rows
         def persist(db):
             if action == "apply":
@@ -963,11 +969,10 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         for change in changes:
             group = fresh.get(change["card_id"], [])
             _check(app.library, change, group, records=current_records)
-            if not preview and change["card_id"] not in guided and change["state"] == "pending" and (
-                    change["old"] == change["new"]
-                    or (not any(change["before"][change["card_id"]].values())
-                        and change["card_id"] not in undone_first)
-                    or (linked and change["old"] is None)):
+            if (not preview and change["card_id"] not in guided and change["state"] == "pending"
+                    and change["card_id"] not in undone_first
+                    and (change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
+                         or (linked and change["old"] is None))):
                 was_active[change["card_id"]] = active(group[0], current_records.get(change["card_id"], {}),
                                                        library=app.library, group=group, cached=False)
                 _assign(change, group, run["id"])
@@ -1032,32 +1037,63 @@ def _saved_for_listing(library: Path, batch: tuple[str, ...], stamps: tuple) -> 
     return _saved_cards(library, batch)
 
 
+def _decision_order(library: Path, wanted: set[str]) -> dict[str, dict[str, int]]:
+    """Last committed decision for each card in a run, including out-of-order approvals."""
+    order: dict[str, dict[str, int]] = {}
+    cards = sorted(wanted)
+    for offset in range(0, len(cards), 400):
+        part = cards[offset:offset + 400]
+        query = ("SELECT c.card_id, a.run_id, MAX(a.seq) FROM activity_cards c JOIN activity a ON c.seq=a.seq "
+                 "WHERE a.kind IN ('measure','link') AND a.run_id<>'' AND c.card_id IN ("
+                 + ",".join("?" for _ in part) + ") GROUP BY c.card_id,a.run_id")
+        for cid, run_id, seq in catalogue.review_data(library, query, tuple(part)):
+            order.setdefault(cid, {})[run_id] = seq
+    return order
+
+
 def _kept_decisions(library: Path, wanted: set[str], *, states: tuple[str, ...] = ("dismissed", "undone"),
                     cached: bool = True):
-    """Consult existing history without requiring a separate Activity record."""
-    newer: dict[str, list[str]] = {}
+    """Use each card's decision order, falling back to run order for older records without Activity."""
+    newer: dict[str, int] = {}
     saved = []
     for run_id, data in catalogue.review_data(library, "SELECT id, summary FROM measurement_runs ORDER BY rowid DESC"):
         run = _decision_data(data, dict)
         if not run_id or run.get("id") != run_id:
             continue
         if any(run.get(state) for state in states):
-            newer[run_id], saved = saved, []
-        elif run.get("saved"):
+            newer[run_id] = len(saved)
+        if run.get("saved"):
             saved.append(run_id)
     ids = list(newer)
     db = library / catalogue.CATALOGUE_DB_FILE
     stamps = tuple(scanner_evidence.file_stamp(db.with_name(db.name + suffix))
                    for suffix in ("", "-wal", "-journal")) if cached and ids else ()
-    pending = []
-    superseded: set[str] = set()
+    positions = {rid: i for i, rid in enumerate(saved)}
+    order = _decision_order(library, wanted) if ids and saved else {}
+
+    @lru_cache(maxsize=16)
+    def affected(runs):
+        found = (_saved_for_listing(library, runs, stamps) if stamps and stamps[0] else _saved_cards(library, runs))
+        return found & wanted
+
+    def superseded(cid, decision):
+        # Do not move a whole run to the time of its last edit. The operator
+        # may approve different cards from the same preview days apart.
+        end = newer[decision]
+        events = order.get(cid, {})
+        later = saved[:end]
+        if decision in events:
+            when = events[decision]
+            later = [rid for rid in later if rid not in events or events[rid] > when]
+            later.extend(rid for rid, seq in events.items() if seq > when and positions.get(rid, -1) >= end)
+        return any(cid in affected(tuple(later[i:i + 16])) for i in range(0, len(later), 16))
+
     # Read only runs with decisions, in small batches since a single run can cover the whole collection.
     for offset in range(0, len(ids), 16):
         batch = tuple(ids[offset:offset + 16])
         query = ("SELECT id, changes FROM measurement_runs WHERE id IN ("
                  + ",".join("?" for _ in batch) + ") ORDER BY rowid DESC")
         for run_id, data in catalogue.review_data(library, query, batch):
-            pending.extend(newer[run_id])
             for change in _decision_data(data, list):
                 if not isinstance(change, dict):
                     continue
@@ -1065,22 +1101,9 @@ def _kept_decisions(library: Path, wanted: set[str], *, states: tuple[str, ...] 
                 if not isinstance(cid, str) or cid not in wanted:
                     continue
                 state = change.get("state")
-                if state == "saved":
-                    superseded.add(cid)
-                    continue
-                if (cid in superseded or state not in states
-                        or not change.get("signature") or not isinstance(change.get("before"), dict)
-                        or not change["before"] or not all(isinstance(v, dict) for v in change["before"].values())):
-                    continue
-                # A saved-only run can invalidate an older dismissal or undo.
-                # Read it only if we found a decision on a card of interest.
-                for index in range(0, len(pending), 16):
-                    runs = tuple(pending[index:index + 16])
-                    recent = (_saved_for_listing(library, runs, stamps) if stamps and stamps[0]
-                              else _saved_cards(library, runs))
-                    superseded.update(recent & wanted)
-                pending.clear()
-                if cid in superseded:
+                if (state not in states or not change.get("signature") or not isinstance(change.get("before"), dict)
+                        or not change["before"] or not all(isinstance(v, dict) for v in change["before"].values())
+                        or superseded(cid, run_id)):
                     continue
                 yield change
                 if (cid in wanted and state == "undone" and not change.get("_restored_request")
