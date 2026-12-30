@@ -1,5 +1,53 @@
 import Foundation
 
+public struct DirectedMacReadTarget: Hashable, Sendable {
+    public let source: String
+    public let scanID: String
+    public let originalID: String
+
+    public init(source: String, scanID: String, originalID: String) {
+        self.source = source
+        self.scanID = scanID
+        self.originalID = originalID
+    }
+}
+
+public struct DirectedMacReadOutcome: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case running
+        case uncertain
+        case failed
+        case problem
+        case manual
+        case review
+        case superseded
+    }
+
+    public let target: DirectedMacReadTarget
+    public let kind: Kind
+    public let message: String
+    public let detail: String
+    public let job: JobStatus?
+
+    public var needsReconciliation: Bool {
+        kind == .uncertain || kind == .superseded
+    }
+
+    public init(
+        target: DirectedMacReadTarget,
+        kind: Kind,
+        message: String,
+        detail: String = "",
+        job: JobStatus? = nil
+    ) {
+        self.target = target
+        self.kind = kind
+        self.message = message
+        self.detail = detail
+        self.job = job
+    }
+}
+
 public enum FeederPurpose: Equatable, Sendable {
     case stack, closerLook, guided(RescanTarget)
 }
@@ -202,7 +250,30 @@ extension AppStore {
     }
 
     /// Use the current library response, independent of a preference for the next launch.
-    public var macReaderOnly: Bool { requiresMacReader || state.identityQueue?.macReaderOnly == true }
+    public var macReaderOnly: Bool {
+        requiresMacReader || state.macReaderOnly == true || state.identityQueue?.macReaderOnly == true
+    }
+
+    public func hasUnsavedPairReview(for cardID: String) -> Bool {
+        unsavedPairReviews[cardID] != nil
+    }
+
+    /// When a guided step is held on a pair check, preserve the specific conflict from the session
+    /// message (or saved read warning) alongside the generic hold banner, without showing ready-phase
+    /// capture advice while blocked.
+    public static func guidedBlockedDetail(for item: RescanSession.Request, scan: Card? = nil, banner: String) -> String? {
+        guard item.phase != .ready else { return nil }
+        let message = FeederReview.displayAdvice(item.message).trimmingCharacters(in: .whitespacesAndNewlines)
+        let warning = scan?.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var parts = [String]()
+        if !message.isEmpty && message != banner {
+            parts.append(message)
+        }
+        if !warning.isEmpty && warning != banner && !parts.contains(where: { $0.contains(warning) }) {
+            parts.append(warning)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
 
     func externalServiceAllowed() -> Bool {
         if macReaderOnly {
@@ -311,7 +382,7 @@ extension AppStore {
         }
     }
 
-    private func take(_ lanes: LaneJobs, queue next: QueueStatus?, hasLanes lanesKnown: Bool) {
+    private func take(_ lanes: LaneJobs, queue next: QueueStatus?, hasLanes lanesKnown: Bool, fromPoll: Bool = false) {
         jobs = lanes
         finishRescan(lanes.scan)
         queue = next
@@ -320,14 +391,19 @@ extension AppStore {
         if !isAnyJobRunning {
             pollDisconnected = false
         }
-        watchJobs()
+        syncDirectedMacReads(with: lanes.work)
+        pruneDirectedMacReads()
+        let urgent = !fromPoll && pollPause.map { pause in
+            scheduledPollPause.map { pause < $0 } ?? false
+        } == true
+        watchJobs(now: urgent)
     }
 
     /// How long until the server is asked for its jobs again (seconds); `nil` when there is
     /// nothing to watch. A running job is followed every second; cards that wait, every few
     /// seconds; and a server with lanes is looked at now and then all the same, for what was
     /// started elsewhere (the web page, another device) or by the server itself.
-    private var pollPause: Double? {
+    var pollPause: Double? {
         if isAnyJobRunning {
             if pollErrors >= 3 { return 3 }
             // the upload queue follows its own job: there is no need to ask twice as often
@@ -350,22 +426,28 @@ extension AppStore {
         pollTask?.cancel()
         pollGeneration += 1
         let generation = pollGeneration
+        scheduledPollPause = pollPause
         pollTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let pause = self?.pollPause else { break }
+                self?.scheduledPollPause = pause
                 try? await Task.sleep(for: .seconds(pause))
+                if let self, self.pollGeneration == generation {
+                    self.scheduledPollPause = nil
+                }
                 if Task.isCancelled { return }
-                await self?.lookAtJobs()
+                await self?.lookAtJobs(fromPoll: true)
             }
             if let self, self.pollGeneration == generation {
                 self.pollTask = nil
+                self.scheduledPollPause = nil
             }
         }
     }
 
     /// One look at the jobs: a few lines from the server, not the cards. The cards are fetched
     /// when a job has ended, and every few looks while one runs, so that they fill in as they are read.
-    private func lookAtJobs() async {
+    private func lookAtJobs(fromPoll: Bool = false) async {
         guard let client else { return }
         let before = jobs
         let source = collectionSource
@@ -374,7 +456,8 @@ extension AppStore {
             let snapshot = try await client.fetchJobs()
             let legacy = snapshot == nil ? try await client.fetchJob() : nil
             guard source == collectionSource, generation == pollGeneration, !Task.isCancelled else { return }
-            take(snapshot?.jobs ?? Self.lanes(ofOlder: legacy), queue: snapshot?.queue, hasLanes: snapshot != nil)
+            take(snapshot?.jobs ?? Self.lanes(ofOlder: legacy), queue: snapshot?.queue, hasLanes: snapshot != nil,
+                 fromPoll: fromPoll)
             pollErrors = 0
             pollDisconnected = false
             pollTicks += 1
@@ -747,10 +830,243 @@ extension AppStore {
         return saved?.sameRun(as: last) == true && saved?.state == last.state
     }
 
+    public func hasUncertainMacRescanRead(scanID: String, originalID: String) -> Bool {
+        let target = DirectedMacReadTarget(source: collectionSource, scanID: scanID, originalID: originalID)
+        if let entry = directedMacReads[target], entry.uncertain || entry.superseded {
+            return true
+        }
+        return directedMacReads.values.contains {
+            $0.target.source == collectionSource && $0.target.scanID == scanID && ($0.uncertain || $0.superseded)
+        }
+    }
+
+    private static func directedReadSummary(for job: JobStatus, scanID: String) -> (message: String, detail: String) {
+        let message = job.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let problem = job.problem.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = scanID + " · "
+        let logNote = (job.isFailed || job.finishedWithProblem)
+            ? (job.log.last(where: { $0.hasPrefix(prefix) })?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+            : ""
+        let summary: String
+        if job.isFailed {
+            if message.isEmpty && problem.isEmpty {
+                summary = "The Mac read failed. Check Jobs."
+            } else if !message.isEmpty && !problem.isEmpty && !message.contains(problem) {
+                summary = "\(message) \(problem)"
+            } else {
+                summary = message.isEmpty ? problem : message
+            }
+        } else if job.finishedWithProblem {
+            if message.isEmpty {
+                summary = problem
+            } else if message.contains(problem) {
+                summary = message
+            } else if problem.contains(message) {
+                summary = problem
+            } else {
+                summary = "\(message) \(problem)"
+            }
+        } else if job.isDone && !job.cardIds.contains(scanID) {
+            summary = message.isEmpty ? "No match saved. Check the rescan manually in Matches." : message
+        } else {
+            summary = message
+        }
+        let detail = !logNote.isEmpty && !summary.contains(logNote) ? logNote : ""
+        return (summary, detail)
+    }
+
+    public func directedMacReadOutcome(scanID: String, originalID: String) -> DirectedMacReadOutcome? {
+        let target = DirectedMacReadTarget(source: collectionSource, scanID: scanID, originalID: originalID)
+        guard let entry = directedMacReads[target] else { return nil }
+        let scan = card(withId: scanID)
+        if scan == nil || scan?.duplicate == "rescan" { return nil }
+        if entry.uncertain {
+            if let job = entry.job, job.isRunning {
+                let text = job.latestLogLine.isEmpty
+                    ? "Reading saved images on this Mac. Check Jobs before confirming the copy."
+                    : job.latestLogLine
+                return DirectedMacReadOutcome(target: target, kind: .running, message: text, job: job)
+            }
+            return DirectedMacReadOutcome(
+                target: target,
+                kind: .uncertain,
+                message: "Couldn’t confirm the Mac read. Check Jobs and refresh before trying again."
+            )
+        }
+        if entry.superseded {
+            return DirectedMacReadOutcome(
+                target: target,
+                kind: .superseded,
+                message: "The Mac read is no longer the current job. Check Jobs and refresh."
+            )
+        }
+        guard let job = entry.job else { return nil }
+        if job.isRunning {
+            let text = job.latestLogLine.isEmpty
+                ? "Reading saved images on this Mac. Check Jobs before confirming the copy."
+                : job.latestLogLine
+            return DirectedMacReadOutcome(target: target, kind: .running, message: text, job: job)
+        }
+        if job.isFailed {
+            let parts = Self.directedReadSummary(for: job, scanID: scanID)
+            return DirectedMacReadOutcome(target: target, kind: .failed, message: parts.message, detail: parts.detail, job: job)
+        }
+        if job.finishedWithProblem {
+            let parts = Self.directedReadSummary(for: job, scanID: scanID)
+            return DirectedMacReadOutcome(target: target, kind: .problem, message: parts.message, detail: parts.detail, job: job)
+        }
+        if job.isDone {
+            if !job.cardIds.contains(scanID) {
+                let parts = Self.directedReadSummary(for: job, scanID: scanID)
+                return DirectedMacReadOutcome(target: target, kind: .manual, message: parts.message, detail: parts.detail, job: job)
+            }
+            if !macReadSnapshotIsCurrent {
+                return DirectedMacReadOutcome(target: target, kind: .running, message: "Refreshing saved scans…", job: job)
+            }
+            if scan?.cardCode.isEmpty == true || scan?.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                let text = job.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                return DirectedMacReadOutcome(
+                    target: target,
+                    kind: .review,
+                    message: text.isEmpty ? "Check the rescan in Matches. The reading needs review and no copy was linked." : text,
+                    job: job
+                )
+            }
+        }
+        return nil
+    }
+
+    func syncDirectedMacReads(with workJob: JobStatus?) {
+        guard !directedMacReads.isEmpty else { return }
+        let source = collectionSource
+        for (target, var entry) in directedMacReads {
+            guard target.source == source else {
+                directedMacReads.removeValue(forKey: target)
+                continue
+            }
+            guard let tracked = entry.job, tracked.isRunning else {
+                if entry.uncertain, let tracked = entry.job, !tracked.isRunning, macReadSnapshotIsCurrent {
+                    entry.uncertain = false
+                    directedMacReads[target] = entry
+                }
+                continue
+            }
+            if let workJob, workJob.sameRun(as: tracked) {
+                if workJob != tracked {
+                    entry.job = workJob
+                    if !workJob.isRunning && entry.uncertain && macReadSnapshotIsCurrent {
+                        entry.uncertain = false
+                    }
+                    directedMacReads[target] = entry
+                }
+            } else {
+                entry.job = nil
+                entry.superseded = true
+                directedMacReads[target] = entry
+            }
+        }
+    }
+
+    func pruneDirectedMacReads() {
+        guard !directedMacReads.isEmpty else { return }
+        let source = collectionSource
+        let byID = Dictionary(state.cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for (target, entry) in directedMacReads {
+            guard target.source == source,
+                  let scan = byID[target.scanID],
+                  scan.pendingMatch, scan.duplicate.isEmpty, scan.readBy != "hand" else {
+                directedMacReads.removeValue(forKey: target)
+                continue
+            }
+            if entry.uncertain {
+                // Keep uncertain held while the scan is still an unread waiting rescan.
+                // If the scan itself already advanced to review/identified on the server,
+                // macRescanRead is ineligible anyway and the card's saved state takes over.
+                if scan.secondLook != "yes" || !scan.cardCode.isEmpty || !scan.readBy.isEmpty
+                    || scan.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                    directedMacReads.removeValue(forKey: target)
+                }
+                continue
+            }
+            if entry.superseded {
+                if !scan.cardCode.isEmpty {
+                    directedMacReads.removeValue(forKey: target)
+                }
+                continue
+            }
+            guard let job = entry.job, !job.isRunning else { continue }
+            if job.isDone && !job.finishedWithProblem && job.cardIds.contains(target.scanID) {
+                if macReadSnapshotIsCurrent && !scan.cardCode.isEmpty
+                    && scan.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    directedMacReads.removeValue(forKey: target)
+                }
+            } else if !scan.cardCode.isEmpty {
+                directedMacReads.removeValue(forKey: target)
+            }
+        }
+    }
+
+    /// Reconcile an uncertain or superseded directed Mac rescan read directly against `/api/jobs`
+    /// and `/api/state`. Retry remains blocked until both succeed and no active job is running.
+    @discardableResult
+    public func reconcileMacRescanRead(scanID: String, originalID: String) async -> Bool {
+        let target = DirectedMacReadTarget(source: collectionSource, scanID: scanID, originalID: originalID)
+        guard let entry = directedMacReads[target], entry.uncertain || entry.superseded else { return true }
+        guard let client else {
+            showToast("Offline — connect to the server to check Jobs.")
+            return false
+        }
+        let source = collectionSource
+        let polledWork: JobStatus?
+        do {
+            let snapshot = try await client.fetchJobs()
+            let legacy = snapshot == nil ? try await client.fetchJob() : nil
+            guard isCurrent(client), source == collectionSource, !Task.isCancelled else { return false }
+            let lanes = snapshot?.jobs ?? Self.lanes(ofOlder: legacy)
+            polledWork = lanes.work
+            take(lanes, queue: snapshot?.queue, hasLanes: snapshot != nil)
+            pollErrors = 0
+            pollDisconnected = false
+        } catch {
+            guard isCurrent(client), source == collectionSource else { return false }
+            if case APIError.httpError(409, _) = error { await refresh() }
+            showToast("Couldn’t check Jobs. Reconnect and refresh before trying again.")
+            return false
+        }
+        await refresh()
+        guard isCurrent(client), source == collectionSource, connectionStatus.isOnline,
+              !pollDisconnected, macReadSnapshotIsCurrent else { return false }
+        guard var updated = directedMacReads[target] else { return true }
+        if let work = jobs.work, work.isRunning {
+            if work.kind == "identities", updated.beforeWork.map({ !work.sameRun(as: $0) }) ?? true {
+                updated.job = work
+                updated.superseded = false
+                directedMacReads[target] = updated
+            }
+            return false
+        }
+        // Guard against a mid-job restart where /api/jobs reported a running job and /api/state returned nil.
+        if let polledWork, polledWork.isRunning, jobs.work == nil {
+            return false
+        }
+        if let work = jobs.work, work.kind == "identities",
+           updated.beforeWork.map({ !work.sameRun(as: $0) }) ?? true {
+            updated.job = work
+            updated.uncertain = false
+            updated.superseded = false
+            directedMacReads[target] = updated
+            pruneDirectedMacReads()
+        } else {
+            directedMacReads.removeValue(forKey: target)
+        }
+        return true
+    }
+
     /// A pending rescan lives outside the unread queue. Only the offered position
     /// goes to the reader. The original remains a comparison for the operator.
     public func macRescanRead(scanID: String, originalID: String, guided: Bool = false) -> MacIdentityRead? {
         guard canRunTools, !changingServerWouldInterruptCapture, !pollDisconnected, macReadSnapshotIsCurrent,
+              !hasUncertainMacRescanRead(scanID: scanID, originalID: originalID),
               state.identityQueue?.localReader == true, let client, let key = client.libraryKey,
               !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, scanID != originalID,
               let matches = state.rescanCenter?.filter({ $0.cardID == scanID }), matches.count == 1,
@@ -833,7 +1149,17 @@ extension AppStore {
             current = macIdentityRead(batch: batch, item: item)
         }
         guard canRunTools, !pollDisconnected, let client, plan == current else {
-            throw APIError.httpError(409, "Check Jobs and reload the selected box before reading on the Mac.")
+            throw APIError.httpError(409, plan.rescan == nil
+                ? "Check Jobs and reload the selected box before reading on the Mac."
+                : "Check Jobs and refresh Matches before reading this rescan on the Mac.")
+        }
+        let source = collectionSource
+        let rescanTarget = plan.rescan.map {
+            DirectedMacReadTarget(source: source, scanID: plan.targets[0].cardID, originalID: $0.originalID)
+        }
+        if let rescanTarget, directedMacReads[rescanTarget]?.uncertain != true,
+           directedMacReads[rescanTarget]?.superseded != true {
+            directedMacReads.removeValue(forKey: rescanTarget)
         }
         let before = jobs.work
         startingMacRead = true
@@ -854,26 +1180,58 @@ extension AppStore {
                 }
                 if current.isDone || current.isFailed || job.isRunning { job = current }
             }
+            if let rescanTarget {
+                directedMacReads[rescanTarget] = TrackedMacRescanRead(
+                    target: rescanTarget, version: plan.targets[0].version,
+                    job: job, beforeWork: before, uncertain: false, superseded: false
+                )
+            }
             started(job, in: .work)
             // Supersede any state request that could still publish the old queue or hide Stop.
             if !job.isRunning || fetchingState { await refresh() }
         } catch {
             guard isCurrent(client) else { throw CancellationError() }
+            if error is CancellationError { throw error }
+            let definiteClientRejection: Bool
+            if case APIError.httpError(let code, _) = error, (400..<500).contains(code) {
+                definiteClientRejection = true
+            } else {
+                definiteClientRejection = false
+            }
+            if let rescanTarget, !definiteClientRejection {
+                // Bind an uncertain outcome to this exact target and source until Jobs reconciliation.
+                directedMacReads[rescanTarget] = TrackedMacRescanRead(
+                    target: rescanTarget, version: plan.targets[0].version,
+                    job: nil, beforeWork: before, uncertain: true, superseded: false
+                )
+            }
             // A missing receipt can still mean a running job. Only refresh, never resubmit.
-            watchJobs(now: true)
+            // If refresh finds an active job, take(...) restarts polling promptly instead of waiting 15s.
             await refresh()
             if case APIError.httpError(let code, let message) = error, (400..<500).contains(code) {
-                if code == 401 { throw APIError.httpError(code, "Sign in again and reload the list before reading.") }
-                if code == 404 { throw APIError.httpError(code, "Update the library Mac and reload Identification.") }
+                if code == 401 {
+                    throw APIError.httpError(code, plan.rescan == nil
+                        ? "Sign in again and reload the list before reading."
+                        : "Sign in again and refresh Matches before reading.")
+                }
+                if code == 404 {
+                    throw APIError.httpError(code, plan.rescan == nil
+                        ? "Update the library Mac and reload Identification."
+                        : "Update the library Mac to read rescans on Mac, then refresh Matches. You can still enter details manually.")
+                }
                 throw APIError.httpError(code, message)
             }
-            throw APIError.networkError("Couldn’t confirm the Mac read. Check Jobs and reload the list before trying again.")
+            throw APIError.networkError(plan.rescan == nil
+                ? "Couldn’t confirm the Mac read. Check Jobs and reload the list before trying again."
+                : "Couldn’t confirm the Mac read. Check Jobs and refresh before trying again.")
         }
     }
 
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
-        guard state.identityQueue?.allowsExternalReader != false else {
-            throw APIError.httpError(409, "The external reader is disabled. Reload Identification.")
+        guard !macReaderOnly, state.identityQueue?.allowsExternalReader != false else {
+            throw APIError.httpError(409, cardID == nil
+                ? "The external reader is disabled. Reload Identification."
+                : "The external reader is disabled for this session. Refresh and use a local reader or enter details manually.")
         }
         if let cardID {
             if let issue = card(withId: cardID)?.positionIssue {

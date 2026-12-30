@@ -144,6 +144,7 @@ struct GuidedSessionView: View {
         let scan = item.scanID.flatMap { store.card(withId: $0) }
         let ownershipIssue = store.sharedImageIssue(for: item.cardID) ?? item.scanID.flatMap { store.sharedImageIssue(for: $0) }
         let blocked = ownershipIssue != nil || original?.gradeReview?.action == "verify" || scan?.gradeReview?.action == "verify"
+        let macOutcome = scan.flatMap { store.directedMacReadOutcome(scanID: $0.cardId, originalID: item.cardID) }
         return VStack(alignment: .leading, spacing: 12) {
             SectionCard(padding: 16) {
                 if let original {
@@ -169,7 +170,11 @@ struct GuidedSessionView: View {
             SectionCard(padding: 16) {
                 Text(phaseTitle(item)).font(.heading)
                 if blocked {
-                    NoticeBanner(text: ownershipIssue ?? "Check the scan pair before continuing this rescan.", tone: .warn)
+                    let banner = ownershipIssue ?? "Check the scan pair before continuing this rescan."
+                    NoticeBanner(text: banner, tone: .warn)
+                    if let conflict = AppStore.guidedBlockedDetail(for: item, scan: scan, banner: banner) {
+                        Text(conflict).font(.reading)
+                    }
                 } else if item.phase == .ready && (item.feederAllowed != true || original.map(store.requiresNonFeederCapture) == true) {
                     if let reason = original?.feederHold, !reason.isEmpty {
                         Text(reason).font(.reading).foregroundStyle(AppColors.warn)
@@ -191,6 +196,45 @@ struct GuidedSessionView: View {
                 if let review = item.jpegReview, !review.isEmpty {
                     Text("Check the original Epson JPEG before another pass · " + RescanItem.locationSummary(review))
                         .font(.note).foregroundStyle(AppColors.warn)
+                }
+                if let macOutcome {
+                    if macOutcome.kind == .running {
+                        if busyJob == nil {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text(macOutcome.message).font(.note).foregroundStyle(AppColors.muted)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            NoticeBanner(text: macOutcome.message, tone: macOutcome.kind == .failed ? .alert : .warn)
+                            if !macOutcome.detail.isEmpty {
+                                Text(macOutcome.detail).font(.note).foregroundStyle(AppColors.muted)
+                            }
+                            if macOutcome.needsReconciliation {
+                                Button("Check Jobs & refresh") {
+                                    perform {
+                                        _ = await store.reconcileMacRescanRead(
+                                            scanID: macOutcome.target.scanID,
+                                            originalID: macOutcome.target.originalID
+                                        )
+                                    }
+                                }
+                                .buttonStyle(.tonal)
+                                .disabled(busy || store.isReadingOnDevice)
+                            }
+                        }
+                    }
+                }
+                if let scan, store.hasUnsavedPairReview(for: scan.cardId) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        NoticeBanner(text: "Pair review not saved for \(scan.cardId). Refresh and check both scans before continuing.", tone: .warn)
+                        Button("Refresh") {
+                            perform { await store.refresh() }
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(busy || store.isReadingOnDevice)
+                    }
                 }
                 if let waiting {
                     NoticeBanner(text: waiting.failure.isEmpty ? "Both photos are saved on this device and waiting to upload."
@@ -220,21 +264,27 @@ struct GuidedSessionView: View {
                     if !blocked, item.phase == .identify, let scan {
                         if let read = store.macRescanRead(scanID: scan.cardId, originalID: item.cardID, guided: true) {
                             Button(read.label) {
+                                startedJob = nil
                                 perform {
-                                    try await store.readOnMac(read)
-                                    startedJob = store.jobs.work
+                                    do {
+                                        try await store.readOnMac(read)
+                                    } catch {
+                                        if !store.hasUncertainMacRescanRead(scanID: scan.cardId, originalID: item.cardID) {
+                                            throw error
+                                        }
+                                    }
                                 }
                             }.buttonStyle(.tonal).disabled(!canSave)
                             .accessibilityHint("Reads this saved pair. You confirm the physical copy separately.")
                         }
                         Button("Read on \(store.deviceReaderName)") {
                             perform {
-                                if !(await store.readCardOnDevice(scan.cardId)) {
+                                if !(await store.readCardOnDevice(scan.cardId)), !store.hasUnsavedPairReview(for: scan.cardId) {
                                     error = store.toastMessage ?? "Check the saved scans or enter the card details."
                                 }
                             }
                         }.buttonStyle(.primary).disabled(!canSave)
-                        if store.state.identityQueue?.allowsExternalReader != false {
+                        if !store.macReaderOnly && store.state.identityQueue?.allowsExternalReader != false {
                             Button(store.state.identityQueue?.localReader == true ? "Use external model" : "Use library reader") {
                                 perform {
                                     try await store.readMissingIdentities(cardID: scan.cardId)
@@ -387,6 +437,7 @@ struct GuidedSessionView: View {
         Task {
             defer { busy = false }
             do { try await action() }
+            catch is CancellationError { return }
             catch { self.error = error.localizedDescription }
         }
     }

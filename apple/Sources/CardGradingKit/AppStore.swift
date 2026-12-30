@@ -128,10 +128,11 @@ public final class AppStore: ObservableObject {
                 if !card.backFile.isEmpty { stamps[card.backFile] = card.imageStamp }
             }
             scanStamps = stamps
-            if !unsavedPairReviews.isEmpty {
-                let current = Set(state.cards.filter { $0.readBy != "hand" && unsavedPairReviews[$0.id] == $0.imageStamp }.map(\.id))
-                unsavedPairReviews = unsavedPairReviews.filter { current.contains($0.key) }
-                for item in state.identityQueue?.items ?? [] where item.checkPair == true { unsavedPairReviews[item.id] = nil }
+            if !unsavedPairReviews.isEmpty, !restoringSnapshot {
+                reconcileUnsavedPairReviews(fromRefresh: reconcilingFromRefresh)
+            }
+            if !directedMacReads.isEmpty, !restoringSnapshot {
+                pruneDirectedMacReads()
             }
         }
     }
@@ -187,7 +188,27 @@ public final class AppStore: ObservableObject {
 
     // MARK: - Jobs: one lane for the scanner, one for everything else
 
+    struct TrackedMacRescanRead: Equatable, Sendable {
+        let target: DirectedMacReadTarget
+        let version: String
+        var job: JobStatus?
+        var beforeWork: JobStatus?
+        var uncertain: Bool
+        var superseded: Bool
+    }
+
+    struct UnsavedPairReview: Equatable, Sendable {
+        let imageStamp: String
+        let frontFile: String
+        let backFile: String
+        let pending: Bool
+        let editVersion: String?
+        let deviceReviewVersion: String?
+        let readBy: String
+    }
+
     @Published var startingMacRead = false
+    @Published var directedMacReads: [DirectedMacReadTarget: TrackedMacRescanRead] = [:]
 
     /// The job of each lane: the one that is running there, or the last that did.
     @Published public internal(set) var jobs: LaneJobs = LaneJobs() {
@@ -378,13 +399,17 @@ public final class AppStore: ObservableObject {
     var pollTask: Task<Void, Never>?
     /// Which watch of the jobs is the one that counts: a newer one takes the place of an older.
     var pollGeneration: Int = 0
+    /// Pause duration of the active poll task's current sleep, or `nil` while not sleeping.
+    var scheduledPollPause: Double?
+    private var restoringSnapshot = false
+    private var reconcilingFromRefresh = false
     private var toastTask: Task<Void, Never>?
     var prefetchTask: Task<Void, Never>?
     var visionIndexTask: Task<Void, Never>?
     var deviceReadTask: Task<Void, Never>?
     var deviceReader = OnDeviceCardReader.readCard
     // Only for this connection and these exact scans. No OCR or images are kept here.
-    var unsavedPairReviews: [String: String] = [:]
+    var unsavedPairReviews: [String: UnsavedPairReview] = [:]
     var pollErrors: Int = 0
     var pollTicks: Int = 0
     /// How long an app that is offline waits before it looks for the server again (seconds).
@@ -568,6 +593,7 @@ public final class AppStore: ObservableObject {
         keptClient = nil
         aiGradingCardIds = []
         startingMacRead = false
+        directedMacReads = [:]
         deviceReadingCardIds = []
         unsavedPairReviews = [:]
         imageVersions = [:]
@@ -600,6 +626,7 @@ public final class AppStore: ObservableObject {
         pollTask?.cancel()
         pollTask = nil
         pollGeneration += 1
+        scheduledPollPause = nil
         if state.library.isEmpty && state.home == nil { resetLibraryWork() }
         scanSecondLook = false
         lastSyncedAt = nil
@@ -672,7 +699,9 @@ public final class AppStore: ObservableObject {
         guard let cached, isCurrentServer(cached.serverURL), acceptsReaderState(cached.state) else { return }
         offlineCopyUnavailable = false
         snapshotGeneration += 1
+        restoringSnapshot = true
         state = cached.state
+        restoringSnapshot = false
         lastSyncedAt = cached.savedAt
         if scanBatch.isEmpty { scanBatch = batches.last ?? "box01" }
     }
@@ -765,7 +794,9 @@ public final class AppStore: ObservableObject {
                 verifiedReader = (fetched.library, key)
             }
             snapshotGeneration += 1
+            reconcilingFromRefresh = true
             state = fetched
+            reconcilingFromRefresh = false
             noteLibraryVisit()
             connectionStatus = .online
             pollErrors = 0
@@ -857,5 +888,79 @@ public final class AppStore: ObservableObject {
         if revalued { next.totals = nil }
         state = next
         return queued || revalued
+    }
+
+    private func reconcileUnsavedPairReviews(fromRefresh: Bool) {
+        let byID = Dictionary(state.cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let checkedInQueue = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
+        for (id, saved) in unsavedPairReviews {
+            guard let card = byID[id] else {
+                unsavedPairReviews[id] = nil
+                continue
+            }
+            if card.readBy == "hand" || card.imageStamp != saved.imageStamp {
+                unsavedPairReviews[id] = nil
+                continue
+            }
+            let sameMedia = card.frontFile == saved.frontFile && card.backFile == saved.backFile
+                && (!saved.frontFile.isEmpty || !saved.backFile.isEmpty)
+            if !saved.pending {
+                if checkedInQueue.contains(id) && sameMedia && card.cardCode.isEmpty {
+                    unsavedPairReviews[id] = nil
+                }
+                continue
+            }
+            // Pending second_look='review' conflicts never appear in identity_queue.
+            // Reconcile only from a live refreshed server state proving a matching saved conflict
+            // on the exact same media (or after keeping separate when it moves into identity_queue).
+            guard fromRefresh, sameMedia else { continue }
+            if !card.pendingMatch && checkedInQueue.contains(id) && card.cardCode.isEmpty {
+                unsavedPairReviews[id] = nil
+            } else if reconcilesPendingPairReview(card, saved: saved) {
+                unsavedPairReviews[id] = nil
+            }
+        }
+    }
+
+    private func reconcilesPendingPairReview(_ card: Card, saved: UnsavedPairReview) -> Bool {
+        guard saved.pending,
+              let oldEdit = saved.editVersion, !oldEdit.isEmpty,
+              let oldReview = saved.deviceReviewVersion, !oldReview.isEmpty else {
+            return false
+        }
+        guard card.imageStamp == saved.imageStamp,
+              !saved.frontFile.isEmpty, !saved.backFile.isEmpty, saved.frontFile != saved.backFile,
+              card.frontFile == saved.frontFile, card.backFile == saved.backFile else {
+            return false
+        }
+        guard card.secondLook == "review",
+              card.duplicate.isEmpty, card.sameAs.isEmpty, card.cardCode.isEmpty,
+              !card.hasPositionConflict else {
+            return false
+        }
+        guard let newEdit = card.editVersion, !newEdit.isEmpty, newEdit != oldEdit,
+              let newReview = card.deviceReviewVersion, !newReview.isEmpty, newReview != oldReview else {
+            return false
+        }
+        let warning = card.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let note = card.identifyNote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reader = card.readBy.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !warning.isEmpty, note == warning, !reader.isEmpty, reader != "hand" else {
+            return false
+        }
+        if !saved.readBy.isEmpty, reader != saved.readBy {
+            return false
+        }
+        let gradingHeld = (card.isProtected || card.hasCutFlag)
+            ? card.aiGradingPaused
+            : (card.gradeReview?.action == "verify" && card.gradeReview?.aiPaused == true)
+        guard gradingHeld else { return false }
+        guard let matches = state.rescanCenter?.filter({ $0.cardID == card.id && $0.kind == .match }),
+              matches.count == 1, let match = matches.first,
+              match.candidates.isEmpty, match.localReadVersion == nil,
+              match.reason.trimmingCharacters(in: .whitespacesAndNewlines) == warning else {
+            return false
+        }
+        return true
     }
 }

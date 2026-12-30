@@ -796,6 +796,360 @@ struct LanesTests {
             await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
             #expect(LaneServer.routes == ["POST \(macRescanRoute)", "GET /api/state"])
             #expect(!store.startingMacRead)
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first") == nil)
+        }
+    }
+
+    private func directedJob(
+        _ number: Int, marker: String, state: String = "running", message: String = "",
+        problem: String = "", cardIds: [String] = [], log: [String] = []
+    ) -> String {
+        let rid = "mac:" + String(repeating: marker, count: 32)
+        let ids = cardIds.map { "\"\($0)\"" }.joined(separator: ",")
+        return job(number, "Read on this Mac", lane: "work", kind: "identities", state: state,
+                   message: message, problem: problem, log: log)
+            .replacingOccurrences(of: "{", with: #"{"request_id":"\#(rid)","card_ids":[\#(ids)],"#)
+    }
+
+    @MainActor @Test("Uncertain directed reads stay blocked across rebuilds until Jobs reconciles and active jobs poll promptly")
+    func directedMacReadUncertainReconciliation() async throws {
+        for failure in [(URLError.timedOut.rawValue, ""), (500, #"{"error":"Interrupted"}"#),
+                        (200, job(8, "Read on this Mac", lane: "work", kind: "identities"))] {
+            try await withStore { store in
+                let data = directedLibrary(guided: true)
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+                store.connectionStatus = .online
+                store.takeLanes(of: store.state)
+                #expect(store.scheduledPollPause == 15)
+                let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : failure }
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+                #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+                #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first")?.kind == .uncertain)
+                #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first")?.needsReconciliation == true)
+                #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "another") == nil)
+                // View rebuilds and plain state refreshes cannot bypass the uncertain hold.
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "first") == nil)
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+                await store.refresh()
+                #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+                #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+
+                // A refresh that discovers an active job immediately switches polling from 15s to 1s.
+                let running = directedJob(9, marker: "b", state: "running")
+                let withRunning = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(running)"#)
+                let beforeGen = store.pollGeneration
+                LaneServer.handler = { _, path, _ in
+                    if path == "/api/state" { return (200, withRunning) }
+                    if path == "/api/jobs" { return (200, #"{"scan":null,"work":\#(running),"queue":null}"#) }
+                    return (404, "{}")
+                }
+                await store.refresh()
+                #expect(store.jobs.work?.isRunning == true)
+                #expect(store.scheduledPollPause == 1)
+                #expect(store.pollGeneration > beforeGen)
+                // Reconciliation while /api/jobs reports a running job or fails keeps retry blocked.
+                #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first") == false)
+                #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+                LaneServer.handler = { _, path, _ in
+                    path == "/api/jobs" ? (503, "{}") : (200, data)
+                }
+                #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first") == false)
+                #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+
+                // Once Jobs and state both confirm idle with no running job, explicit retry is unlocked.
+                LaneServer.handler = { _, path, _ in
+                    if path == "/api/jobs" { return (200, #"{"scan":null,"work":null,"queue":null}"#) }
+                    if path == "/api/state" { return (200, data) }
+                    return (404, "{}")
+                }
+                #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first") == true)
+                #expect(!store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+                #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first") == nil)
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) != nil)
+            }
+        }
+
+        // A lost POST whose catch-block refresh immediately sees the running job switches polling from 15s to 1s.
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            let running = directedJob(15, marker: "9", state: "running")
+            let withRunning = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(running)"#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            #expect(store.scheduledPollPause == 15)
+            let beforeGen = store.pollGeneration
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            LaneServer.handler = { _, path, _ in
+                path == "/api/state" ? (200, withRunning) : (URLError.timedOut.rawValue, "")
+            }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            #expect(store.jobs.work?.isRunning == true)
+            #expect(store.scheduledPollPause == 1)
+            #expect(store.pollGeneration > beforeGen)
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+        }
+    }
+
+    @MainActor @Test("Targeted Mac job outcomes stay visible for pair and guided views without false linking claims")
+    func directedMacReadOutcomes() async throws {
+        // Failed, skipped/problem, and manual no-match keep the rescan pending and surface exact text.
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            let failed = directedJob(8, marker: "a", state: "failed",
+                                     message: "The Mac reader is unavailable. Check the scans manually.")
+            let stateFailed = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(failed)"#)
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, stateFailed) : (200, failed) }
+            let plan1 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan1)
+            let failedOut = try #require(store.directedMacReadOutcome(scanID: "repeat", originalID: "first"))
+            #expect(failedOut.kind == .failed && failedOut.message.contains("Mac reader is unavailable"))
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "other") == nil)
+            #expect(store.card(withId: "repeat")?.pendingMatch == true && store.card(withId: "repeat")?.duplicate.isEmpty == true)
+
+            let running = directedJob(9, marker: "b", state: "running")
+            let skipped = directedJob(9, marker: "b", state: "done",
+                                      message: "No match saved. Check the rescan manually in Matches.",
+                                      problem: "1 skipped. Check the images or refresh Matches.",
+                                      log: ["repeat · Could not read both images. Check this card in Matches."])
+            let stateSkipped = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(skipped)"#)
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, running) : (200, stateSkipped) }
+            let plan2 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan2)
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first")?.kind == .running)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":\#(skipped),"queue":null}"#) : (200, stateSkipped)
+            }
+            await store.refreshJobs()
+            let skipOut = try #require(store.directedMacReadOutcome(scanID: "repeat", originalID: "first"))
+            #expect(skipOut.kind == .problem)
+            #expect(skipOut.message.contains("No match saved") && skipOut.message.contains("1 skipped"))
+            #expect(skipOut.detail.contains("Could not read both images"))
+            #expect(store.card(withId: "repeat")?.pendingMatch == true)
+
+            let manual = directedJob(10, marker: "c", state: "done",
+                                     message: "No match saved. Check the rescan manually in Matches.")
+            let stateManual = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(manual)"#)
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, manual) : (200, stateManual) }
+            let plan3 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan3)
+            let manualOut = try #require(store.directedMacReadOutcome(scanID: "repeat", originalID: "first"))
+            #expect(manualOut.kind == .manual && manualOut.message.contains("No match saved"))
+            #expect(store.card(withId: "repeat")?.pendingMatch == true)
+
+            // Superseded running job blocks retry until Jobs reconciliation.
+            let runSup = directedJob(11, marker: "d", state: "running")
+            let unrelated = job(12, "Prices", lane: "work", kind: "tool", state: "done", message: "Done")
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, runSup) : (200, data) }
+            let plan4 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan4)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":\#(unrelated),"queue":null}"#) : (200, data)
+            }
+            await store.refreshJobs()
+            let supOut = try #require(store.directedMacReadOutcome(scanID: "repeat", originalID: "first"))
+            #expect(supOut.kind == .superseded && supOut.needsReconciliation)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+        }
+
+        // Review conflict preserves warning and pending match; clean identification clears banner without linking.
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            let reviewJob = directedJob(13, marker: "e", state: "done",
+                                        message: "Check the rescan in Matches. The reading needs review and no copy was linked.",
+                                        cardIds: ["repeat"])
+            let reviewed = data
+                .replacingOccurrences(of: #""second_look":"yes""#,
+                                      with: #""second_look":"review","read_by":"Mac","read_warning":"Different names appear on the two faces.""#)
+                .replacingOccurrences(of: #""work":null"#, with: #""work":\#(reviewJob)"#)
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, reviewJob) : (200, reviewed) }
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan)
+            let revOut = try #require(store.directedMacReadOutcome(scanID: "repeat", originalID: "first"))
+            #expect(revOut.kind == .review && revOut.message.contains("no copy was linked"))
+            #expect(store.card(withId: "repeat")?.pendingMatch == true)
+            #expect(store.card(withId: "repeat")?.readWarning?.contains("Different names") == true)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+        }
+
+        // Clean identification clears the directed job banner once state catches up, keeping copy confirmation explicit.
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            let idJob = directedJob(14, marker: "f", state: "done",
+                                    message: "Rescan identified. Compare both faces in Matches and confirm the physical copy.",
+                                    cardIds: ["repeat"])
+            let identified = data
+                .replacingOccurrences(of: #""second_look":"yes""#,
+                                      with: #""second_look":"review","card_code":"1975-X-1","read_by":"Mac""#)
+                .replacingOccurrences(of: #""work":null"#, with: #""work":\#(idJob)"#)
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, idJob) : (200, identified) }
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            try await store.readOnMac(plan)
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first") == nil)
+            #expect(store.card(withId: "repeat")?.pendingMatch == true)
+            #expect(store.card(withId: "repeat")?.duplicate.isEmpty == true)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+        }
+    }
+
+    @MainActor @Test("A lost reply on a pending on-device conflict reconciles only from a matching saved conflict on the same media")
+    func pendingDeviceReviewReconciliation() async throws {
+        try await withStore { store in
+            let warning = "The reader found different names. One may be a team name or print credit."
+            let initial = """
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+            "second_look":"yes","edit_version":"card-v1","device_review_version":"pair-v1",
+            "front_file":"f.jpg","back_file":"b.jpg"}],
+            "rescan_center":[{"card_id":"A1","kind":"match","pulled":false,"requested":true,"priority":-1,
+            "locations":[],"reason":"Identify this new scan before linking it to an original.",
+            "target_id":"orig","candidates":[]}],
+            "identity_queue":{"confirmed":0,"items":[]},
+            "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                    "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """
+            let savedConflict = """
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+            "second_look":"review","edit_version":"card-v2","device_review_version":"pair-v2",
+            "front_file":"f.jpg","back_file":"b.jpg","read_by":"Mac","read_warning":"\(warning)",
+            "identify_note":"\(warning)","grade_review":{"level":"low","action":"verify","advice":"Check pair",
+            "edge_status":"pending","edge_ceilings":[],"conflict":false,"warnings":[],"limiter":"","ai_paused":true}}],
+            "rescan_center":[{"card_id":"A1","kind":"match","pulled":false,"requested":true,"priority":-1,
+            "locations":[],"reason":"\(warning)","target_id":"orig","candidates":[]}],
+            "identity_queue":{"confirmed":0,"items":[]},
+            "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                    "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(initial.utf8))
+            store.connectionStatus = .online
+            store.guideMatcher = GuideMatcher(guide: OfflineGuide(version: "test", sets: []))
+            store.deviceReader = { _, _, _, _, _, _, _ in Self.crossed() }
+            LaneServer.handler = { _, path, _ in
+                switch path {
+                case "/image/f.jpg", "/image/b.jpg": return (200, "scan")
+                case "/api/ping": return (200, Self.reviewPing)
+                case Self.readPath: return (URLError.timedOut.rawValue, "")
+                case "/api/state": return (200, initial)
+                default: return (404, "{}")
+                }
+            }
+            #expect(await store.readCardOnDevice("A1") == false)
+            #expect(store.unsavedPairReviews["A1"] != nil && store.hasUnsavedPairReview(for: "A1"))
+
+            // Direct state assignment without a live server refresh must not clear the hold.
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(savedConflict.utf8))
+            #expect(store.unsavedPairReviews["A1"] != nil)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(initial.utf8))
+
+            // Unproven refreshed states must keep unsavedPairReviews held.
+            let unproven: [String] = [
+                initial,
+                savedConflict.replacingOccurrences(of: #""read_warning":"\#(warning)","#, with: ""),
+                savedConflict.replacingOccurrences(of: #""second_look":"review""#, with: #""second_look":"review","card_code":"1975-X-1""#),
+                savedConflict.replacingOccurrences(of: #""edit_version":"card-v2""#, with: #""edit_version":"card-v1""#),
+                savedConflict.replacingOccurrences(of: #""device_review_version":"pair-v2""#, with: #""device_review_version":"pair-v1""#),
+                savedConflict.replacingOccurrences(of: #""front_file":"f.jpg""#, with: #""front_file":"other.jpg""#),
+                savedConflict.replacingOccurrences(of: #""action":"verify""#, with: #""action":"inspect""#),
+                savedConflict.replacingOccurrences(of: #""candidates":[]"#, with: #""candidates":["orig"]"#),
+                savedConflict.replacingOccurrences(of: #""candidates":[]"#, with: #""candidates":[],"local_read_version":"\#(String(repeating: "a", count: 64))""#),
+                savedConflict.replacingOccurrences(of: #""read_by":"Mac""#, with: #""read_by":"iPhone""#),
+                savedConflict.replacingOccurrences(of: #""identify_note":"\#(warning)""#, with: #""identify_note":"Other note""#),
+                savedConflict.replacingOccurrences(of: #""reason":"\#(warning)""#, with: #""reason":"Different reason""#)
+            ]
+            for snapshot in unproven {
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, snapshot) : (404, "{}") }
+                await store.refresh()
+                #expect(store.unsavedPairReviews["A1"] != nil, "Should remain held for unproven state")
+            }
+
+            // Failed refresh keeps the hold.
+            LaneServer.handler = { _, _, _ in (503, "{}") }
+            await store.refresh()
+            #expect(store.unsavedPairReviews["A1"] != nil)
+
+            // Live refresh returning the real matching saved conflict on the exact same media clears the hold.
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, savedConflict) : (404, "{}") }
+            await store.refresh()
+            #expect(store.unsavedPairReviews.isEmpty)
+            #expect(!store.hasUnsavedPairReview(for: "A1"))
+
+            // The reconciled server conflict still blocks a subsequent weaker/clean on-device read.
+            store.deviceReader = { _, _, _, _, _, _, _ in
+                DeviceCardReading(confidence: .sure, year: "1975", brand: "Topps", cardNumber: "320", player: "PETE ROSE")
+            }
+            let beforePosts = LaneServer.requests(to: Self.readPath).count
+            #expect(await store.readCardOnDevice("A1") == false)
+            #expect(LaneServer.requests(to: Self.readPath).count == beforePosts)
+        }
+    }
+
+    @MainActor @Test("Guided blocked steps preserve the specific session disagreement message without leaking ready-phase advice")
+    func guidedBlockedShowsSpecificConflict() throws {
+        let banner = "Check the scan pair before continuing this rescan."
+        let identifyJSON = """
+        {"card_id":"first","scan_id":"repeat","phase":"identify","reason":"Missing corner",
+         "message":"The reader found different names. One may be a team name or print credit.",
+         "old_front":"2","old_back":"2","locations":[]}
+        """
+        let identify = try JSONDecoder().decode(RescanSession.Request.self, from: Data(identifyJSON.utf8))
+        var scan = Card(cardId: "repeat")
+        scan.readWarning = "The reader found different names. One may be a team name or print credit."
+        let detail = try #require(AppStore.guidedBlockedDetail(for: identify, scan: scan, banner: banner))
+        #expect(detail == "The reader found different names. One may be a team name or print credit.")
+
+        let genericJSON = identifyJSON.replacingOccurrences(
+            of: "The reader found different names. One may be a team name or print credit.",
+            with: "Identify the new scan before comparing it."
+        )
+        let generic = try JSONDecoder().decode(RescanSession.Request.self, from: Data(genericJSON.utf8))
+        let combined = try #require(AppStore.guidedBlockedDetail(for: generic, scan: scan, banner: banner))
+        #expect(combined.contains("Identify the new scan") && combined.contains("The reader found different names"))
+
+        let readyJSON = identifyJSON.replacingOccurrences(of: #""phase":"identify""#, with: #""phase":"ready""#)
+        let ready = try JSONDecoder().decode(RescanSession.Request.self, from: Data(readyJSON.utf8))
+        #expect(AppStore.guidedBlockedDetail(for: ready, scan: scan, banner: banner) == nil)
+    }
+
+    @MainActor @Test("Local-only gating blocks external rescan reads and 404 on /api/rescans/local/v1 points to Matches and manual fallback")
+    func directedMacReadLocalOnlyAnd404() async throws {
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : (404, "{}") }
+            do {
+                try await store.readOnMac(plan)
+                Issue.record("Expected 404 error")
+            } catch APIError.httpError(404, let message) {
+                #expect(message.contains("Matches") && message.contains("manually"))
+                #expect(!message.contains("Identification"))
+            }
+            #expect(!store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+
+            // Local-only mode blocks external library reads even when identity_queue is absent.
+            let readerOnly = data
+                .replacingOccurrences(of: #""library":"cards""#, with: #""library":"cards","mac_reader_only":true"#)
+                .replacingOccurrences(of: #""external_reader":false"#, with: #""external_reader":false,"mac_reader_only":true"#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(readerOnly.utf8))
+            #expect(store.macReaderOnly)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) != nil)
+            await #expect(throws: APIError.self) { try await store.readMissingIdentities(cardID: "repeat") }
+            store.state.identityQueue = nil
+            #expect(store.macReaderOnly)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil)
+            await #expect(throws: APIError.self) { try await store.readMissingIdentities(cardID: "repeat") }
+            #expect(LaneServer.requests(to: "/api/identities/read").isEmpty)
         }
     }
 

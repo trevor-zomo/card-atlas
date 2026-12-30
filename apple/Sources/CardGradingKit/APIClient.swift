@@ -1258,10 +1258,12 @@ public struct APIClient: Sendable {
     }
 
     func readOnMac(_ plan: MacIdentityRead) async throws -> JobStatus {
-        guard plan.clientID == instanceID, (1...500).contains(plan.targets.count) else {
-            throw APIError.httpError(409, "Reload Identification and check the selected cards.")
-        }
         let directed = plan.rescan != nil
+        guard plan.clientID == instanceID, (1...500).contains(plan.targets.count) else {
+            throw APIError.httpError(409, directed
+                ? "Refresh Matches and check the selected rescan."
+                : "Reload Identification and check the selected cards.")
+        }
         if directed && (!plan.single || plan.targets.count != 1 || plan.more) {
             throw APIError.httpError(409, "Choose one pending rescan and check the original.")
         }

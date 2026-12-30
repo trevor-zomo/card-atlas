@@ -691,6 +691,11 @@ extension AppStore {
             showToast("This card was edited by hand \u{2014} edit details to change it")
             return false
         }
+        if card.pendingMatch && (card.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                                 || card.gradeReview?.action == "verify") {
+            showToast("Check both scans in Matches before reading this rescan again.")
+            return false
+        }
 
         guard Self.canRead(item, staging: false) else {
             showToast("Check the existing decision in Identify cards.")
@@ -774,7 +779,15 @@ extension AppStore {
             }
             // A rejected or interrupted request must not permit a subsequent
             // weaker reading to fall through to a direct identity or grade.
-            unsavedPairReviews[card.id] = card.imageStamp
+            unsavedPairReviews[card.id] = UnsavedPairReview(
+                imageStamp: card.imageStamp,
+                frontFile: card.frontFile,
+                backFile: card.backFile,
+                pending: card.pendingMatch,
+                editVersion: card.editVersion,
+                deviceReviewVersion: card.deviceReviewVersion,
+                readBy: reading.readBy.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
             try await client.submitDeviceReview(card, item: item, reading: reading, validate: checkSnapshot)
             guard isCurrent(client) else { throw CancellationError() }
             unsavedPairReviews[card.id] = nil

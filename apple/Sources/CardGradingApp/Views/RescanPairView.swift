@@ -117,6 +117,18 @@ struct RescanPairView: View {
             if let printWarning { NoticeBanner(text: printWarning, tone: .warn) }
             if let errorMessage { NoticeBanner(text: errorMessage, tone: .alert) }
             if !linked && !compareCopies {
+                let macOutcome = original.flatMap { store.directedMacReadOutcome(scanID: scan.id, originalID: $0.id) }
+                if let macOutcome {
+                    macReadStatus(macOutcome, original: original)
+                }
+                if store.hasUnsavedPairReview(for: scan.id) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        NoticeBanner(text: "Pair review not saved for \(scan.id). Refresh and check both scans before continuing.", tone: .warn)
+                        Button("Refresh") { Task { await refreshPair() } }
+                            .buttonStyle(.tonal)
+                            .disabled(saving || reading)
+                    }
+                }
                 if let block = pair?.linkIssue ?? scan.rescanBlocked, !block.isEmpty {
                     NoticeBanner(text: block, tone: .warn)
                 } else if eligible, let original, let pair, printWarning == nil, checked == pair {
@@ -129,7 +141,7 @@ struct RescanPairView: View {
                 FlowLayout(spacing: 10) {
                     if let original, store.card(withId: scan.id) == scan,
                        let read = store.macRescanRead(scanID: scan.id, originalID: original.id) {
-                        Button(read.label) { Task { await readRescan(read) } }
+                        Button(read.label) { Task { await readRescan(read, originalID: original.id) } }
                             .buttonStyle(.tonal)
                             .accessibilityHint("Reads only the saved rescan. Check all four images before linking.")
                     }
@@ -140,7 +152,7 @@ struct RescanPairView: View {
                     if saving { ProgressView().controlSize(.small) }
                 }
                 .disabled(!store.connectionStatus.isOnline || saving || reading)
-                if reading {
+                if reading && macOutcome?.kind != .running {
                     Text("Reading saved images. Check Jobs before confirming the copy.")
                         .font(.note).foregroundStyle(AppColors.muted)
                 }
@@ -265,7 +277,36 @@ struct RescanPairView: View {
         store.readingSavedIdentities
     }
 
-    private func readRescan(_ plan: MacIdentityRead) async {
+    @ViewBuilder private func macReadStatus(_ outcome: DirectedMacReadOutcome, original: Card?) -> some View {
+        if outcome.kind == .running {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(outcome.message).font(.note).foregroundStyle(AppColors.muted)
+                if let job = outcome.job, job.isRunning && job.cancellable {
+                    Spacer()
+                    Button("Stop") {
+                        Task { await store.cancelJob(in: .work, matching: job) }
+                    }.buttonStyle(.tonal)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                NoticeBanner(text: outcome.message, tone: outcome.kind == .failed ? .alert : .warn)
+                if !outcome.detail.isEmpty {
+                    Text(outcome.detail).font(.note).foregroundStyle(AppColors.muted)
+                }
+                if outcome.needsReconciliation, let original {
+                    Button("Check Jobs & refresh") {
+                        Task { await reconcileRescan(original: original) }
+                    }
+                    .buttonStyle(.tonal)
+                    .disabled(saving || store.isReadingOnDevice)
+                }
+            }
+        }
+    }
+
+    private func readRescan(_ plan: MacIdentityRead, originalID: String) async {
         guard !saving, !reading else { return }
         saving = true
         errorMessage = nil
@@ -275,8 +316,27 @@ struct RescanPairView: View {
         } catch is CancellationError {
             return
         } catch {
+            if store.hasUncertainMacRescanRead(scanID: scan.id, originalID: originalID) {
+                return
+            }
             errorMessage = error.localizedDescription
         }
+    }
+
+    private func reconcileRescan(original: Card) async {
+        guard !saving else { return }
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+        _ = await store.reconcileMacRescanRead(scanID: scan.id, originalID: original.id)
+    }
+
+    private func refreshPair() async {
+        guard !saving else { return }
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+        await store.refresh()
     }
 
     private func resolve(_ approval: CopyReview.Approval?) async {
