@@ -209,6 +209,23 @@ def same_border_model(first: Centering, other: Centering) -> bool:
             and isclose(first.left_share, other.left_share, rel_tol=0.0, abs_tol=1e-9))
 
 
+def _side_bound(centring: Centering, side: str) -> float:
+    """Proven lower bound on a plain border width carried by one observation."""
+    observed = getattr(centring, side)
+    if not centring.framed and centring.cropped == side and centring.cropped_min > observed:
+        return float(centring.cropped_min)
+    return float(observed)
+
+
+def _worst_pair(pairs: list[tuple[float, float]]) -> tuple[float, float]:
+    """Select the strictest observed plain border pair on a tied axis, order-invariantly."""
+    return max(pairs, key=lambda pair: (
+        round(max(Centering._shares(*pair)), 9),
+        max(pair),
+        pair,
+    ))
+
+
 def combined(centrings: list[Centering], *, support: list[set[str]] | None = None) -> Centering | None:
     """The borders of a card from several scans of it, the same way up and at one resolution (see ``Centering.scaled``).
 
@@ -246,7 +263,7 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
             seen = [getattr(c, side) for c, sites in zip(centrings, support, strict=True)
                     if side not in (c.made_up, c.cropped) and side not in c.tied_edges and side in sites] or seen
         if seen:
-            borders[side] = float(np.mean(seen))
+            borders[side] = float(np.mean(sorted(seen)))
         elif clipped := [c for c in centrings if c.cropped == side or (not c.framed and side in c.tied_edges)]:
             clipped_by_side[side] = clipped
             borders[side] = getattr(clipped[0], side)
@@ -257,13 +274,39 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
                 tied_remaining.add(side)
             if any(c.made_up == side for c in centrings):
                 made_up = side
-            borders[side] = float(np.mean([getattr(c, side) for c in centrings]))
-    if len(clipped_by_side) == 1:
+            borders[side] = float(np.mean(sorted(getattr(c, side) for c in centrings)))
+    if len(clipped_by_side) == 1 and not tied_remaining:
         side, clipped = next(iter(clipped_by_side.items()))
         cropped = side
         observed = borders[side]
-        bound = max(max(getattr(c, side), c.cropped_min) for c in clipped)
+        bound = max(_side_bound(c, side) for c in clipped)
         cropped_min = float(bound) if bound > observed and not first.framed else 0.0
+    elif clipped_by_side and not first.framed:
+        if len(clipped_by_side) == 1:
+            cropped = next(iter(clipped_by_side))
+        # Tied plain passes can leave multiple edges unresolved; enforce proven
+        # lower bounds without guessing a single cropped side or depending on pass order.
+        for first_side, second_side in (("left", "right"), ("top", "bottom")):
+            first_clipped = first_side in clipped_by_side
+            second_clipped = second_side in clipped_by_side
+            if first_clipped and second_clipped:
+                pairs = []
+                for c in centrings:
+                    a, b = float(getattr(c, first_side)), float(getattr(c, second_side))
+                    pairs.append((a, b))
+                    a_bound, b_bound = _side_bound(c, first_side), _side_bound(c, second_side)
+                    if a_bound > a:
+                        pairs.append((a_bound, b))
+                    if b_bound > b:
+                        pairs.append((a, b_bound))
+                borders[first_side], borders[second_side] = _worst_pair(pairs)
+            elif first_clipped or second_clipped:
+                side = first_side if first_clipped else second_side
+                opposite = float(borders[second_side if first_clipped else first_side])
+                clipped = clipped_by_side[side]
+                low = float(min(getattr(c, side) for c in clipped))
+                high = float(max(_side_bound(c, side) for c in clipped))
+                borders[side] = high if (high > opposite and high * low >= opposite * opposite) else low
     return replace(first, **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
                    tied_edges=frozenset(tied_remaining),
                    landmark_conflict=any(c.landmark_conflict for c in centrings), visible=None)
@@ -351,7 +394,11 @@ class BorderAnalysis:
 
     def __init__(self, pixels: np.ndarray):
         self.pixels = pixels
-        self._surround: bool | None = None
+        self._surround_by_start: dict[str, bool] = {}
+
+    def surround_for(self, start: str) -> bool | None:
+        """Whether plain-border measurement for this feed-edge hypothesis found a surround-as-border."""
+        return self._surround_by_start.get(start)
 
     @cached_property
     def brightest(self) -> np.ndarray:
@@ -410,6 +457,7 @@ class BorderAnalysis:
 
     def measure(self, start: str) -> Centering | None:
         """Try the black frame first so frayed black edges cannot mimic a two-colour frame."""
+        self._surround_by_start.pop(start, None)
         height, width = self.pixels.shape[:2]
         if min(height, width) < 50:
             return None
@@ -833,8 +881,9 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
     # Recovering one narrow strip says nothing about backing or print on the other sides.
     result = Centering(**{side: mark[0] for side, mark in marks.items()}, cropped=start,
                        visible=VisibleBorders(**marks))
-    face._surround = _surround_as_border(pixels, border_color, marks)
-    if face._surround or _backing_counted(pixels, border_color, marks):
+    is_surround = _surround_as_border(pixels, border_color, marks)
+    face._surround_by_start[start] = is_surround
+    if is_surround or _backing_counted(pixels, border_color, marks):
         return replace(result, landmark_conflict=True)
     # On light stock, skip the full frame check unless the picture gives
     # way to another band of paper inside the existing frame search.
