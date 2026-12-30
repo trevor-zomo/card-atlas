@@ -1611,12 +1611,14 @@ def sync_from_api(
     if not catalogue_exists(library):
         raise PriceDbError(f"{library} has no catalogue: scan or import cards first")
 
-    from card_grading import sets
+    from card_grading import prices, sets
 
     ensure_synced(library, sync_guide=True, sync_checklist=True)
     _, rows = read_catalogue(catalogue_path)
 
     by_key: dict[tuple[str, str, str], list[dict]] = {}
+    disputed_pages = prices._disputed_pairs(library, rows)
+    recheck = set()
     disputed: set[tuple[str, str, str]] = set()
     with SqliteChecklist(library) as checklist:
         checklist.require_guide(allow_new_library=True)
@@ -1627,6 +1629,9 @@ def sync_from_api(
                 continue
             key = card_key(row)
             if not all(key) or not row.get("card_code"):
+                continue
+            if prices._review_hold(library, row, disputed_pages=disputed_pages):
+                recheck.add(row["card_id"])
                 continue
             # A newly added series can invalidate even a complete automatic quote.
             if warning := sets.product_warning(row, checklist):
@@ -1642,7 +1647,7 @@ def sync_from_api(
             by_key.setdefault(key, []).append(row)
 
     todo = list(by_key.items())
-    if not todo and not disputed:
+    if not todo and not disputed and not recheck:
         return 0, 0
 
     as_of = datetime.date.today().isoformat()
@@ -1664,13 +1669,15 @@ def sync_from_api(
 
     def flush() -> None:
         nonlocal saved
-        if not updates and not disputed:
+        if not updates and not disputed and not recheck:
             return
-        from card_grading import activity, prices
+        from card_grading import activity
 
         with catalogue_lock(library), SqliteChecklist(library) as checklist:
             checklist.require_guide(allow_new_library=True)
             columns, current = read_catalogue(catalogue_path)
+            # An image owner or a confirmed link may have changed during the lookup.
+            current_disputes = prices._disputed_pairs(library, current)
             # A newly cached explicit series can also disqualify a bare maker at the same number.
             affected = {(year, number) for year, _, number in updates}
             changed = False
@@ -1679,7 +1686,12 @@ def sync_from_api(
                     continue
                 key = card_key(row)
                 rival = row.get("price_product") and (key[0], key[2]) in affected
-                if not row.get("card_code") or (not rival and key not in updates and key not in disputed):
+                if (not row.get("card_code") or not (rival or key in updates or key in disputed
+                                                     or row["card_id"] in recheck)):
+                    continue
+                previous = row.copy()
+                if prices._review_hold(library, row, disputed_pages=current_disputes):
+                    changed |= previous != row
                     continue
                 # An explicit set choice on one copy cannot resolve another copy with the same printed number.
                 if warning := sets.product_warning(row, checklist):
@@ -1700,6 +1712,7 @@ def sync_from_api(
                                         after_record=activity.continues(saved)) or saved
         updates.clear()
         disputed.clear()
+        recheck.clear()
 
     try:
         for index, (key, group) in enumerate(todo):

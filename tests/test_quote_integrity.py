@@ -132,6 +132,14 @@ def test_existing_price_adapter_cannot_mix_players_printings_or_copy_specific_qu
         "year,brand,card_number,player,price_ungraded,price_psa8,source,as_of\n"
         "1975,TOPPS,7,JON SMITH,30,45,List,2025-01-01\n")
     product = {"console-name": "Baseball Cards 1975 Topps", "product-name": "Alex Smith #7", "new-price": 15000}
+    # The template initially points all four rows at the very same images.
+    # Separate the physical copies before asking which printings match.
+    assert pricedb.sync_from_api(tmp_path, token="fixture", pause=0,
+                                 fetch=lambda *_: pytest.fail("shared pair")) == (0, 0)
+    for row in rows:
+        for side in ("front", "back"):
+            row[side + "_file"] = f"images/{row['card_id']}_{side}.jpg"
+    app.write_catalogue(tmp_path, [], rows)
     assert pricedb.sync_from_api(tmp_path, token="fixture", pause=0, fetch=lambda *_: product) == (1, 1)
     first, other, parallel, last = app.read_catalogue(tmp_path)[1]
     for matched in (first, last):

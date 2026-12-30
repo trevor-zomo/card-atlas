@@ -774,7 +774,8 @@ def undo(app, options: dict) -> dict:
             changed = {cid for cid, item in cards.items() if "index" in item or item["values"].keys() & terms}
             quotes = {row["card_id"]: row for row in rows if row["card_id"] in changed}
             replacements = {}
-            for cid, warning in prices.price_issues(library, list(quotes.values()), replacements=replacements).items():
+            issues = prices.price_issues(library, list(quotes.values()), replacements=replacements, catalogue_rows=rows)
+            for cid, warning in issues.items():
                 if warning == prices.CHECK_QUOTE:
                     raise ApiError("Check the local price guide before undoing this decision.", HTTPStatus.CONFLICT)
                 if warning == prices.STALE_QUOTE:

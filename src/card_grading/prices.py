@@ -1247,18 +1247,28 @@ def _set_multiples(library: Path, signature: tuple) -> dict:
 
 
 def _disputed_pairs(library: Path, rows: list[dict]) -> set[str]:
-    from card_grading import activity, page_identity
+    """Check ownership across the catalogue, including confirmed passes of the same physical copy."""
+    from card_grading import activity, evidence_checks, page_identity, specimens
 
-    return page_identity.disputed(library, rows) | activity.shared_images(library, rows)
+    disputed = page_identity.disputed(library, rows) | activity.shared_images(library, rows)
+    disputed.update(cid for cid, _ in evidence_checks.reused_photos(library, rows))
+    if not any(row.get("duplicate") == duplicates.RESCAN for row in rows):
+        return disputed
+    originals = specimens.original_cards(rows)
+    disputed.update(row["card_id"] for row in rows if _disputed_pair(row))
+    roots = {originals[cid]["card_id"] for cid in disputed if cid in originals}
+    return disputed | {cid for cid, root in originals.items() if root["card_id"] in roots}
 
 
 def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None,
-                 replacements: dict[str, dict] | None = None) -> dict[str, str]:
+                 replacements: dict[str, dict] | None = None,
+                 catalogue_rows: list[dict] | None = None) -> dict[str, str]:
     """Recheck saved automatic quotes against the current local lists, independent of when they were restored.
 
     This projection does not change a row's edit version. A stale catalogue, undo or interrupted price import
     can each leave a perfectly bound price for a series the current evidence no longer establishes.
     Undo can request exact replacements. Never publish one until the guide revision has been checked again.
+    For a selection, supply the full proposed catalogue or holds already checked against it.
     """
     from card_grading import offline, sets
 
@@ -1267,7 +1277,7 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
         return {}
     # Only an explicit selection settles the edition. An automatically sourced amount
     # still depends on having the correct physical front and back.
-    disputed = (_disputed_pairs(library, rows) if holds is None
+    disputed = (_disputed_pairs(library, rows if catalogue_rows is None else catalogue_rows) if holds is None
                 else {cid for cid, reason in holds.items() if reason == "pair"})
     withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
@@ -1340,11 +1350,20 @@ def disputed_reading(record: dict) -> bool:
 def _review_hold(library: Path, row: dict, drafts: dict | None = None,
                  *, disputed_pages: set[str] | None = None) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
-    if (row.get("front_input_sha256") and row.get("back_input_sha256")
-            or row.get("front_file") or row.get("back_file")):
+    if row.get("card_id"):
         if disputed_pages is None:
-            # Single-card repricing can be invoked independently of a full refresh.
-            disputed_pages = _disputed_pairs(library, read_catalogue(library / CATALOGUE_FILE)[1])
+            # A linked pass or a retained original can be disputed even without working images.
+            rows = read_catalogue(library / CATALOGUE_FILE)[1]
+            disputed_pages = _disputed_pairs(library, rows)
+            # Single-row callers can be preparing a change that has not yet been saved.
+            # Require both the committed evidence and the proposed ownership to be clear.
+            cid = row["card_id"]
+            saved = next((r for r in rows if r["card_id"] == cid), {})
+            fields = ("front_file", "back_file", "front_original", "back_original",
+                      "front_input_sha256", "back_input_sha256", "same_as", "duplicate")
+            if cid not in disputed_pages and any(k in row and row[k] != saved.get(k, "") for k in fields):
+                proposed = [r for r in rows if r["card_id"] != cid]
+                disputed_pages = _disputed_pairs(library, [*proposed, saved | row])
         if row.get("card_id") in disputed_pages:
             if row.get("price_product"):
                 forget_prices(row)

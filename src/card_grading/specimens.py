@@ -173,7 +173,7 @@ def handling_holds(library, rows, links=None, *, settings=None, selected=None, r
     wanted = {owners[cid] for cid in selected if cid in owners} if selected is not None else None
     if settings is not None and price_issues is None:
         relevant = rows if wanted is None else [row for row in rows if owners[row["card_id"]] in wanted]
-        price_issues = prices.price_issues(library, relevant)
+        price_issues = prices.price_issues(library, relevant, catalogue_rows=rows)
     reasons = {owners[cid]: protection.REUSE_ADVICE for cid in protection.shared(library, rows)
                if wanted is None or owners[cid] in wanted}
     for row in rows:
