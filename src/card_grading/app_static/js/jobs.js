@@ -298,7 +298,18 @@ function trackJob(job) {
 }
 async function run(path, options) {
   try {
-    trackJob(await api(path, options));
+    const stopping = path === "/api/cancel" && options?.lane === "work";
+    const shown = lanes.work;
+    if (stopping && (!busy("work") || shown.number !== options.number || shown.request_id !== options.request_id))
+      return false;
+    const receipt = await api(path, options);
+    if (stopping) {
+      // A poll can publish newer progress, finish this run or replace it while
+      // Stop is pending. Acknowledging Stop must never undo that update.
+      if (lanes.work !== shown || !busy("work")) return true;
+      if (!sameWorkJob(shown, receipt)) throw new Error("Couldn’t confirm Stop. Check Jobs.");
+    }
+    trackJob(receipt);
     return true;
   } catch (error) {
     toast(error.message);

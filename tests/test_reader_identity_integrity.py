@@ -8,6 +8,7 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    app,
     capture,
     dashboard,
     duplicates,
@@ -30,6 +31,9 @@ GUIDE = CARD | dict(price_ungraded="30", price_psa9="999", source="fixture", as_
 
 class LocalCards(CardOpsMixin):
     """Only the catalogue operations, with no process, server or background queue."""
+
+    mac_reader_only = False
+    require_external_services = app.CardApp.require_external_services
 
     def __init__(self, library):
         self.library = library

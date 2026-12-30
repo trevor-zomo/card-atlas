@@ -273,6 +273,31 @@ async function checkMacSession(initial, external) {
   original.reader = original.grader = {reachable:null};
   const active = {...original.jobs, queue:original.queue, mac_reader_only:true, library_key:key, library:original.library};
   const terminal = {...active, work:{...work,state:"done",message:"Different session"}};
+  // A work Stop is an acknowledgement, not a replacement for newer jobs data.
+  for (const kind of ["preview", "tool", "pipeline"]) {
+    const first = {...work, kind, request_id:"work:" + "a".repeat(32)};
+    let releaseStop, calls = 0;
+    const tab = newTab(async (path, options) => {
+      if (path === "/api/cancel") {
+        calls++;
+        assert.deepEqual(JSON.parse(options.body), {lane:"work", number:first.number, request_id:first.request_id});
+        return new Promise(resolve => { releaseStop = resolve; });
+      }
+      return reply(path === "/api/state" ? original : active);
+    });
+    await settled();
+    for (const newer of [{...first, request_id:"work:" + "b".repeat(32)}, {...first, number:8},
+                         {...first, state:"done", cancellable:false}, {...first, done:2}]) {
+      tab.run("lanes.work = " + JSON.stringify(first));
+      const stop = tab.run('run("/api/cancel", {lane:"work", number:lanes.work.number, request_id:lanes.work.request_id})');
+      await settled();
+      tab.run("lanes.work = " + JSON.stringify(newer));
+      releaseStop(reply({...first, cancellable:false}));
+      assert.ok(await stop);
+      assert.deepEqual(copy(tab.run("lanes.work")), newer);
+    }
+    assert.equal(calls,4);
+  }
   let next = original, jobs = active, hold, blocked = false;
   const calls = [];
   const {run,$} = newTab(async (path, options = {}) => {

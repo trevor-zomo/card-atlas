@@ -315,10 +315,12 @@ _INTERRUPTIONS = [
 def _linked_observations(tmp_path, pattern, side, edit, *, repeat_exposure):
     from threading import RLock
 
-    from card_grading import app_settings, capture
+    from card_grading import app, app_settings, capture
     from card_grading.app_card_ops import CardOpsMixin
 
     class Review(CardOpsMixin):
+        mac_reader_only = False
+        require_external_services = app.CardApp.require_external_services
         library, lock = tmp_path, RLock()
 
         def _require_idle_writer(self):

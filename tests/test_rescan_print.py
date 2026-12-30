@@ -11,6 +11,7 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    app,
     app_cards,
     capture,
     defect_evidence,
@@ -288,6 +289,9 @@ def test_transfer_print_veto_applies_to_back_only_rows(tmp_path, monkeypatch, mi
 
 
 class _OfflineReview(CardOpsMixin):
+    mac_reader_only = False
+    require_external_services = app.CardApp.require_external_services
+
     def __init__(self, root):
         self.library, self.lock = root, RLock()
 
