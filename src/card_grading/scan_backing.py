@@ -48,6 +48,7 @@ UNVERIFIED_TIPS = "corner_sites_unverified"
 OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS,
                      UNVERIFIED_TIPS)
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
+PROTECTED_PEER = "protected_peer_recheck"
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
 UNCLEAR_MARGIN = "backing_clearance_review"
 RETURN_REVIEW = "submission_evidence_review"
@@ -58,7 +59,7 @@ FRAME_RECHECKS = {
     "back_frame_recheck": {"back"},
     "both_frames_recheck": {"front", "back"},
 }
-MEASUREMENT_RECHECKS = (RECHECK, *FRAME_RECHECKS)
+MEASUREMENT_RECHECKS = (RECHECK, PROTECTED_PEER, *FRAME_RECHECKS)
 PROJECTION_HOLDS = (*MEASUREMENT_RECHECKS, REPEATED_MARGIN, UNCLEAR_MARGIN, RETURN_REVIEW)
 RETURN_ADVICE = "Check the physical copy and the original PSA submission in Card history before grading."
 CLEARANCE_ADVICE = ("The image shows too little clear backing at an edge. Inspect the original or use a separate "
@@ -80,6 +81,9 @@ def review_advice(row: dict) -> str:
     """Keep physical observations visible while a disputed result has no numeric projection."""
     if row.get(RETURN_REVIEW):
         return RETURN_ADVICE
+    if row.get(RECHECK) == PROTECTED_PEER:
+        return ("A linked image is protected. Measure the saved loose-card images again "
+                "to confirm which observations belong to them.")
     if row.get(RECHECK) in FRAME_RECHECKS:
         return FRAME_ADVICE + " Measure again to review any change."
     if row.get(RECHECK):
@@ -733,7 +737,7 @@ def advice(row: dict) -> tuple[str, str] | None:
         return "inspect", "This card has one photo and one scan. Automatic grading needs two calibrated scans."
     if moved_pair(row):
         return "verify", POSITION_ADVICE
-    if row.get(RECHECK) in FRAME_RECHECKS:
+    if row.get(RECHECK) == PROTECTED_PEER or row.get(RECHECK) in FRAME_RECHECKS:
         # Missing sites in this projection call for reviewing the saved
         # outline first. Do not direct the owner to feed the card again.
         return "inspect", review_advice(row)

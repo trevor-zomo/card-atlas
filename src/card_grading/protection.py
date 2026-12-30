@@ -252,7 +252,7 @@ def missing_contributor(library, row: dict, group: list[dict]) -> bool:
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
                           surviving: list[dict], blocked_ids: set[str], *,
                           preserve_tampered_own: bool = False) -> bool:
-    from card_grading import scan_backing
+    from card_grading import grader, scan_backing
 
     rev = member.get("measurement_revision") or ""
     rev_excludes_blocked = False
@@ -275,6 +275,16 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
     backing = scan_backing.receipt_parts(raw_backing)
     if (raw_media and not media) or (raw_backing and not backing):
         return True
+
+    # Older linked records sometimes copied the original's single-pass
+    # receipt. Only the owner can validate it against its own ID, files,
+    # calibration and readings. A copy on the protected peer supplies no
+    # evidence for either card and cannot invalidate a proven single pass.
+    if (len(media) == 1 and (not rev or rev_excludes_blocked)
+            and not member.get(scan_backing.MERGED_TIPS) and not member.get(scan_backing.UNVERIFIED_TIPS)
+            and grader.measurement_binding(library, member) == (raw_media, False)
+            and receipts_within_group(library, member, [member], check_individual=True)):
+        return False
 
     if media:
         linked = len(media) > 1

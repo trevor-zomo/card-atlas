@@ -253,6 +253,11 @@ def for_review(row: dict, hold: str = "") -> dict:
         # cannot supply the current inventory, price, or submission decision.
         row = row | {"card_code": "", "identify_note": reader_images.REVIEW,
                      "status": "needs_review", "price_unconfirmed": True}
+    if hold == scan_backing.PROTECTED_PEER:
+        # The loose pass can be measured again. Do not label its paper
+        # protected or reuse readings that may come from a holder.
+        return (row | dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
+                | {scan_backing.RECHECK: hold})
     if disputed := scan_backing.FRAME_RECHECKS.get(hold):
         # An outline that may be a scanner bed or a printed frame cannot
         # supply current corner counts, even if the old row recorded four.
@@ -331,6 +336,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
         view.update(dict.fromkeys(grader.AI_GRADE_COLUMNS, ""))
     if not prices.condition_grade(valuation):
         view["condition_grade"] = ""
+    if row.get(scan_backing.RECHECK) == scan_backing.PROTECTED_PEER:
+        view[scan_backing.RECHECK] = "yes"
     if faces := scan_backing.FRAME_RECHECKS.get(row.get(scan_backing.RECHECK)):
         view[scan_backing.RECHECK] = "yes"
         if "front" in faces:

@@ -407,6 +407,15 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         for root, keys in measured.items():
             if keys != actual[root]:
                 blocked.setdefault(root, scan_backing.RECHECK)
+        # A label that predates the current editor may have left a joint
+        # result on the loose scan. Require the remaining evidence to stand
+        # alone even before the operator separates or deletes the repeat.
+        protected_groups = {r["card_id"]: captures for root, captures in all_captures.items()
+                            if len(captures) > 1 and (root not in blocked or blocked[root] == scan_backing.RECHECK)
+                            for r in captures if protection.held(r)}
+        if protected_groups:
+            for member in protection.derived_peers(library, rows, set(protected_groups), groups=protected_groups):
+                blocked[groups[member]] = scan_backing.PROTECTED_PEER
         for root, members in linked.items():
             # A stale measurement should never conceal a stronger reason
             # to separate faces. Keep custody and unreadable-file vetoes.
