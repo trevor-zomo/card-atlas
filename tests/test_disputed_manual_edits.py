@@ -9,6 +9,7 @@ from card_grading import (
     app,
     app_cards,
     capture,
+    catalogue,
     dashboard,
     duplicates,
     evidence_checks,
@@ -273,3 +274,55 @@ def test_deferring_only_hides_the_current_page_dispute(tmp_path):
         assert issue()["status"] == "later" and not issue()["can_read"]
         path.unlink()
         assert not issue().get("page_dispute") and issue()["status"] != "later"
+
+
+def _owner_issue(api):
+    return next((item for item in api.state()["home"]["inbox"]["items"] if item["card_id"] == OWNER), None)
+
+
+def test_identified_owner_later_belongs_to_the_exact_partner_evidence(tmp_path):
+    path, data = suspended_dispute(tmp_path)
+    with closing(_open_app(tmp_path)) as api:
+        item = _owner_issue(api)
+        assert item["kind"] == "pair" and not item["later"]
+        req = dict(action="later", card_id=OWNER, version=item["version"],
+                   library_key=dashboard.source(tmp_path)["key"])
+        inbox.update(api, req)
+        assert _owner_issue(api)["later"]
+    with closing(_open_app(tmp_path)) as api:
+        assert _owner_issue(api)["later"]
+        path.unlink()
+        assert _owner_issue(api) is None
+        path.write_bytes(data)
+        reopened = _owner_issue(api)
+        assert reopened["kind"] == "pair" and not reopened["later"]
+        assert reopened["version"] != item["version"]
+        with pytest.raises(app.ApiError) as err:
+            inbox.update(api, req)
+        assert err.value.status == 409
+        inbox.update(api, req | {"version": reopened["version"]})
+        assert _owner_issue(api)["later"]
+
+
+def test_restoring_a_disputed_page_during_deferral_never_hides_the_new_issue(tmp_path, monkeypatch):
+    path, data = suspended_dispute(tmp_path)
+    with closing(_open_app(tmp_path)) as api:
+        item = _owner_issue(api)
+        req = dict(action="later", card_id=OWNER, version=item["version"],
+                   library_key=dashboard.source(tmp_path)["key"])
+        commit = catalogue.commit_review
+        changed = []
+
+        def restore_page(*args, **kwargs):
+            if kwargs.get("before_commit"):
+                path.unlink()
+                path.write_bytes(data)
+                changed.append(True)
+            return commit(*args, **kwargs)
+
+        monkeypatch.setattr(catalogue, "commit_review", restore_page)
+        with pytest.raises(app.ApiError) as err:
+            inbox.update(api, req)
+        assert err.value.status == 409 and changed
+        assert not catalogue.review_data(tmp_path, "SELECT * FROM inbox_later")
+        assert not _owner_issue(api)["later"]

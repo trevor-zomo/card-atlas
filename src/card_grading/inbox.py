@@ -17,6 +17,7 @@ from card_grading import (
     dashboard,
     duplicates,
     evidence_checks,
+    identify_media,
     identity_review,
     load_history,
     measurement_review,
@@ -53,7 +54,15 @@ def _task(row, identity, check, record):
     return None
 
 
-def _issues(library, rows, identities, checks, records, *, shared_keys=None):
+def _page_keys(library, rows):
+    """Keep Later specific to the disputed originals, including suspended linked copies."""
+    disputed = identify_media.disputed_pages(library, rows)
+    if not disputed:
+        return {}
+    return dict.fromkeys(disputed, identity_review._page_hold_key(library, disputed))
+
+
+def _issues(library, rows, identities, checks, records, *, shared_keys=None, page_keys=None):
     deferred = dict(catalogue.review_data(library, "SELECT card_id, issue FROM inbox_later"))
     pending = {i["card_id"]: i for i in identities["items"]}
     problems = {i["card_id"]: i for i in checks}
@@ -72,6 +81,11 @@ def _issues(library, rows, identities, checks, records, *, shared_keys=None):
             problem = [activity.SHARED_SCAN if kind == "pair" else reason, shared_keys[cid].key]
         else:
             problem = "Check both sides" if kind == "pair" else reason
+        if kind in ("pair", "match"):
+            if page_keys is None:
+                page_keys = _page_keys(library, rows)
+            if cid in page_keys:
+                problem = [problem, page_keys[cid]]
         issue = _digest([cid, row.get("scanned_at"), row.get("load_id"), kind, problem, target,
                          row.get("image_revision"), identity.get("version"), row.get("measurement_revision")])
         later = (cid not in shared_keys and identity.get("status") == "later") or deferred.get(cid) == issue
@@ -166,8 +180,9 @@ def update(app, options):
                                            catalogue_rows=rows)
         holds = evidence_checks.holds(library, rows, {cid}, shared_images=shared)
         checks = repairs.queue(focus, identities, holds=holds, shared=shared)
+        page_keys = _page_keys(library, rows)
         current = next(_issues(library, focus, identities, checks, measurement_review.requests(library, rows),
-                               shared_keys=shared_keys), None)
+                               shared_keys=shared_keys, page_keys=page_keys), None)
         if not current or current[0]["version"] != options.get("version") or current[0]["later"] == (action == "later"):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         _, key, identity = current
@@ -181,7 +196,8 @@ def update(app, options):
                 db.execute("DELETE FROM inbox_later WHERE card_id=?", (cid,))
 
         def verify():
-            if shared_keys.get(cid) != activity.shared_issues(library, rows).get(cid):
+            if (shared_keys.get(cid) != activity.shared_issues(library, rows).get(cid)
+                    or page_keys.get(cid) != _page_keys(library, rows).get(cid)):
                 raise ApiError(CHANGED, HTTPStatus.CONFLICT)
 
         catalogue.commit_review(library, write, before_commit=verify)
