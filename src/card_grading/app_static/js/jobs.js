@@ -173,8 +173,15 @@ function adopt(jobs) {
   }
   const mark = () => JSON.stringify([scanStamp(lanes.scan),
     lanes.work && [lanes.work.number, lanes.work.request_id, lanes.work.state], queue && queue.waiting]);
-  const before = mark();
+  const before = mark(), prior = lanes.work;
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
+  // A read can appear after an idle refresh or be started in another tab.
+  // Require updated cards on its terminal poll without claiming the receipt.
+  const work = lanes.work, shown = state.jobs?.work;
+  if (work?.kind === "identities" && work.state !== "running" &&
+      (!sameWorkJob(work, prior) || prior.state !== work.state) &&
+      (!sameWorkJob(work, shown) || shown.state !== work.state))
+    waitForLocalCards();
   // Never cover Stop with a stale approval if another client started a pass.
   if (feedReview && (JSON.stringify(scanStamp(lanes.scan)) !== JSON.stringify(feedReview.pass.last) ||
       jobs.revision !== feedReview.pass.revision || jobs.feeder_revision !== feedReview.pass.feederRevision))

@@ -180,7 +180,7 @@ function localRescanButton(scan, guided = false) {
     const live = directedRead(centerCards().get(ids[0]), guided);
     if (!sameSelection(selected, ids) || ids.some(id => cardEdits.has(id)) ||
         JSON.stringify(plan) !== JSON.stringify(live)) return centerMessage(copyChanged);
-    const before = lanes.work;
+    const before = lanes.work, source = state.home?.source;
     sent = button.disabled = centerState.busy = true;
     button.dataset.spent = "1";
     centerMessage("Reading the two saved faces on the library Mac. Confirm the copy separately.");
@@ -210,7 +210,7 @@ function localRescanButton(scan, guided = false) {
       }
     } catch {
       // A lost response might follow a successful read. Refresh the queue only.
-      if (selected.library_key !== state.home?.source?.key || libraryChanged) return waitForLocalCards();
+      if (!sameReadSource(selected.library_key, source)) return;
       checkMacReadAfterLoss(before, guided ? "session" : "matches", ids[0]);
       if (centerDialog.open && centerState.version === page)
         centerMessage("Read status unknown. Check Jobs and reopen Matches before trying again.");

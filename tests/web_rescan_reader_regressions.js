@@ -982,6 +982,89 @@ async function testUnconfirmedRead() {
   }
 }
 
+async function testLateMacReadResponse() {
+  for (const panel of ["session", "identity", "matches"]) for (const success of [false, true]) {
+    const env = createEnv(readingState());
+    await settle();
+    const button = await openMacRead(env, panel);
+    let finish, fail;
+    env.setPostHandler(() => new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+    const click = button().onclick();
+    await settle();
+    assert.equal(env.posts.length, 1);
+    env.$(panel === "identity" ? "identity-review" : "scan-center").close();
+    const next = readingState();
+    next.library += "-2";
+    next.home.source.key = "other-library";
+    env.setState(next);
+    await env.run("refresh()");
+    await settle();
+    assert.equal(env.run("state.home.source.key"), next.home.source.key);
+    const again = await openMacRead(env, panel);
+    const before = env.run("appliedRequest");
+    if (success) finish({number:9, lane:"work", kind:"identities", state:"running",
+      request_id:"mac:" + "9".repeat(32), log:[], done:0, total:1});
+    else fail(new Error("old connection closed"));
+    await click;
+    await settle();
+    assert.equal(env.run("appliedRequest"), before, panel + " must leave another library's refresh alone");
+    assert.equal(env.run("refreshPending"), false);
+    assert.equal(env.run("lanes.work"), null);
+    assert.equal(env.run("unknownMacRead"), null);
+    assert.equal(again().disabled, false);
+    assert.equal(env.posts.length, 1);
+  }
+}
+
+async function testReadPublishedAfterRefresh() {
+  const running = {number:7, lane:"work", kind:"identities", state:"running", step:"read",
+    done:0, total:1, log:[], request_id:"mac:" + "a".repeat(32)};
+  for (const panel of ["session", "identity", "matches"]) for (const delay of ["late", "interrupted", "elsewhere"]) {
+    const env = createEnv(readingState());
+    await settle();
+    const button = await openMacRead(env, panel);
+    if (delay !== "elsewhere") {
+      env.setPostHandler(async () => {
+        if (delay === "interrupted") env.run("holdLibrary()");
+        throw new Error("lost response");
+      });
+      await button().onclick();
+      if (delay === "late") {
+        await env.run("tick()");
+        await settle();
+      } else {
+        assert.equal(env.run("unknownMacRead?.library === identityKey()"), true);
+      }
+    }
+    const live = readingState();
+    live.jobs.work = running;
+    env.setState(live);
+    env.setJobs({...live.jobs, queue:live.queue});
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("libraryChanged"), false);
+    const ended = {...running, state:"done", done:1, card_ids:[], problem:"Review the two faces."};
+    env.setJobs({...live.jobs, work:ended, revision:"rev-2", queue:live.queue});
+    env.setStateHandler(async () => { throw new Error("still showing old cards"); });
+    await env.run("tick()");
+    await settle();
+    assert.equal(button().disabled, true, panel + " after " + delay);
+    await button().onclick();
+    assert.equal(env.posts.length, delay === "elsewhere" ? 0 : 1);
+    env.setStateHandler(null);
+    env.setState({...live, jobs:{...live.jobs, work:ended, revision:"rev-2"}});
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter < appliedRequest"), true, "A current snapshot releases the hold");
+    // A spent rescan button stays spent. Reopen to make a fresh selection.
+    if (button().dataset.spent === "1") assert.equal(button().disabled, true);
+    env.$(panel === "identity" ? "identity-review" : "scan-center").close();
+    const again = await openMacRead(env, panel);
+    assert.equal(again().disabled, false, panel + " must allow a new choice after " + delay);
+    assert.equal(env.posts.length, delay === "elsewhere" ? 0 : 1);
+  }
+}
+
 async function testSupersededRead() {
   for (const panel of ["session", "matches", "identity"]) {
     const env = createEnv(readingState());
@@ -1076,6 +1159,8 @@ async function testPreservedGuardsAndControls() {
   await testUnconfirmedRead();
   await testSupersededRead();
   await testNewLibraryPendingRead();
+  await testLateMacReadResponse();
+  await testReadPublishedAfterRefresh();
   console.log(JSON.stringify({ ok: true, suite: "web_rescan_reader_regressions" }));
 })().catch(error => {
   console.error(error);

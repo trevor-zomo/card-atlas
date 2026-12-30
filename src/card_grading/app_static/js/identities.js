@@ -65,6 +65,15 @@ function localReadButton(data) {
   return button;
 }
 
+function sameReadSource(key, source) {
+  // A transient disconnect still belongs to the displayed library. Ignore
+  // a completed switch. A key change without a replacement snapshot leaves
+  // stale cards displayed, so require a fresh list in that case.
+  if (key === state.home?.source?.key) return true;
+  if (source === state.home?.source) waitForLocalCards();
+  return false;
+}
+
 function waitForLocalCards() {
   // An older state reply cannot confirm this read or clear the pending refresh.
   idReview.readLibrary = identityKey();
@@ -132,7 +141,7 @@ async function readLocalIdentities(plan, data) {
   if (idReview.editing) return identityMessage("Finish editing before reading on the Mac.");
   if (JSON.stringify(plan) !== JSON.stringify(localReadPlan(data)))
     return identityMessage("The library, box or cards changed. Check the list before reading.");
-  const before = lanes.work;
+  const before = lanes.work, source = state.home?.source;
   idReview.writing = true;
   identityProgress();
   identityMessage("Starting the read on the library Mac…");
@@ -150,7 +159,7 @@ async function readLocalIdentities(plan, data) {
     trackJob(job);
   } catch (error) {
     // The Mac may have accepted the work. Only retry the state read.
-    if (plan.library !== state.home?.source?.key || libraryChanged) return waitForLocalCards();
+    if (!sameReadSource(plan.library, source)) return;
     checkMacReadAfterLoss(before, "identity");
     identityMessage(error?.status === 401 ? "Sign in again, then check the list before reading." :
       error?.status >= 400 && error.status < 500 && error.message ? error.message :
