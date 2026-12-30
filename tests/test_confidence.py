@@ -5,7 +5,7 @@ import json
 import pytest
 from PIL import Image, ImageDraw
 
-from card_grading import app, app_cards, capture, centering, condition, confidence, grader, prices, scans
+from card_grading import app, app_cards, capture, centering, condition, confidence, grader, prices, scan_backing, scans
 
 
 def measured(**changes):
@@ -101,27 +101,40 @@ def test_all_tied_edges_are_checked_on_both_sides_and_unavailable_counts_as_an_o
     assert len(seen) == 3
 
 
+def checked_readings(root, first, *peers):
+    """Compare all measured fields after independently verifying each source receipt."""
+    data = app_cards.measured_row(root, first, peers)
+    receipts = data.pop(scan_backing.MEASURE_MEDIA).split("|")
+    sources = [grader.measurement_source(root, row) for row in (first, *peers)]
+    assert all(sources)
+    assert receipts == sorted(grader.measurement_seal(source, row, data, linked=bool(peers))
+                              for source, row in zip(sources, (first, *peers), strict=True))
+    return data
+
+
 def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
+    (tmp_path / "images").mkdir()
     card = Image.new("RGB", (750, 1050), (245, 245, 238))
     card.paste((150, 40, 40), (40, 40, 710, 1010))
     scan = Image.new("RGB", (778, 1078), (198, 207, 215))
     scan.paste(card, (14, 14))
     scan.paste((196, 131, 89), (121, 87, 377, 431))
-    scan.save(tmp_path / "f.png")
+    scan.save(tmp_path / "images/f.png")
     back = scan.copy()
     back.paste((30, 55, 92), (222, 255, 506, 889))
-    back.save(tmp_path / "b.png")
-    row = measured()
+    back.save(tmp_path / "images/b.png")
+    row = measured(front_file="images/f.png", back_file="images/b.png")
     app_cards.measure_centering(tmp_path, [row])
     assert row["corners_seen"] == row["back_corners_seen"] == "4"
     assert row["feed_edge_ceilings"] == "[]" and prices.scan_grade(row) == 10
     assert app_cards.card_view(row)["grade_review"]["level"] == "high"
-    scan.crop((14, 0, 778, 1078)).save(tmp_path / "first.png")
-    scan.crop((0, 0, 764, 1078)).save(tmp_path / "second.png")
-    back.crop((14, 0, 778, 1078)).save(tmp_path / "first-b.png")
-    back.crop((0, 0, 764, 1078)).save(tmp_path / "second-b.png")
-    first = measured(front_file="first.png", back_file="first-b.png", note=capture.NOTE_CUT_OFF)
-    second = measured(card_id="two", front_file="second.png", back_file="second-b.png", note=capture.NOTE_CUT_OFF)
+    scan.crop((14, 0, 778, 1078)).save(tmp_path / "images/first.png")
+    scan.crop((0, 0, 764, 1078)).save(tmp_path / "images/second.png")
+    back.crop((14, 0, 778, 1078)).save(tmp_path / "images/first-b.png")
+    back.crop((0, 0, 764, 1078)).save(tmp_path / "images/second-b.png")
+    first = measured(front_file="images/first.png", back_file="images/first-b.png", note=capture.NOTE_CUT_OFF)
+    second = measured(card_id="two", front_file="images/second.png", back_file="images/second-b.png",
+                      note=capture.NOTE_CUT_OFF)
     for side in (first, second):
         solo = app_cards.measured_row(tmp_path, side)
         assert solo["back_corners_seen"] == solo["corners_seen"] == "2"
@@ -134,6 +147,9 @@ def test_duplex_measurement_and_combining_complementary_rescans(tmp_path):
 
 def drawn(folder, name, scale=1, box=(0, 0, 778, 1078), *, worn=False, turn=0, dpi=None):
     """A scan of a card with its picture a little off centre and a print that tells top from bottom."""
+    (folder / "images").mkdir(exist_ok=True)
+    if "/" not in name:
+        name = f"images/{name}"
     scan = Image.new("RGB", (778 * scale, 1078 * scale), (198, 207, 215))
     draw = ImageDraw.Draw(scan)
     for colour, *place in (((245, 245, 238), 14, 14, 764, 1064), ((150, 40, 40), 48, 58, 716, 1020),
@@ -160,10 +176,10 @@ def test_a_second_look_is_measured_the_same_way_up_as_the_first(tmp_path, turn):
     first = measured(**drawn(tmp_path, "first.png", worn=True), dpi="300")
     again = measured(**drawn(tmp_path, "again.png", worn=True, turn=turn), dpi="300", card_id="two",
                      duplicate="rescan", same_as="one")
-    alone = app_cards.measured_row(tmp_path, first)
+    alone = checked_readings(tmp_path, first)
     assert alone["centering_left_right"] == "41/59"
     assert "front top-right corner worn back 0.52 mm" in alone["condition_note"]
-    together = app_cards.measured_row(tmp_path, first, (again,))
+    together = checked_readings(tmp_path, first, again)
     assert together.pop("condition_note").endswith("seen in 2 scans") and alone.pop("condition_note")
     assert together == alone
     # ... as the card lies in its first scan, also when the catalogue holds the other one before it
@@ -181,12 +197,12 @@ def test_linked_feeder_crops_count_each_physical_corner_once(tmp_path):
                 # Each raw scan starts hard against row zero, whichever end went in first.
                 image = card.rotate(turn).crop((0, 14, *card.size))
                 scans.mark_edge(image, "top")
-                image.save(tmp_path / f"{name}-{face}.jpg", quality=100, comment=image.info["comment"])
-    first = measured(front_file="first-front_file.jpg", back_file="first-back_file.jpg", dpi="300",
+                image.save(tmp_path / f"images/{name}-{face}.jpg", quality=100, comment=image.info["comment"])
+    first = measured(front_file="images/first-front_file.jpg", back_file="images/first-back_file.jpg", dpi="300",
                      note=capture.NOTE_CUT_OFF)
     assert not app_cards.measured_row(tmp_path, first | {"back_file": first["front_file"]})
     repeat = first | {"card_id": "two", "duplicate": "rescan", "same_as": "one"}
-    opposite = repeat | {"front_file": "opposite-front_file.jpg", "back_file": "opposite-back_file.jpg"}
+    opposite = repeat | {"front_file": "images/opposite-front_file.jpg", "back_file": "images/opposite-back_file.jpg"}
     same = app_cards.measured_row(tmp_path, first, (repeat,))
     assert same["corners_seen"] == same["back_corners_seen"] == "2"
     for a, b in ((first, opposite), (opposite, first)):
@@ -258,24 +274,24 @@ def test_possibly_clipped_plain_width_is_disclosed_until_the_opposite_pass(tmp_p
 
 def test_a_picture_that_states_no_resolution_is_measured_by_the_card_it_shows(tmp_path):
     """At a made-up 300 dpi the wear on a phone picture came out two to four times too large."""
-    known = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "scan.png", 2, worn=True), dpi="600"))
+    known = checked_readings(tmp_path, measured(**drawn(tmp_path, "scan.png", 2, worn=True), dpi="600"))
     for scale in (1, 2, 4):
         row = measured(**drawn(tmp_path, f"photo{scale}.png", scale, worn=True), dpi="", capture_source="photo")
         found = app_cards.measured_row(tmp_path, row)
         assert prices.scan_grade(found) == prices.scan_grade(known)
         assert float(found["corner_wear"]) == pytest.approx(float(known["corner_wear"]), abs=.03)
-    assert app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "stated.png", 2, worn=True, dpi=600), dpi="")
-                                  ) == known
+    stated = measured(**drawn(tmp_path, "stated.png", 2, worn=True, dpi=600), dpi="")
+    assert checked_readings(tmp_path, stated) == known
     # ... each of its two pictures by itself: the back was taken from closer by
-    row = measured(front_file="photo2.png", back_file="photo4.png", dpi="", capture_source="photo")
+    row = measured(front_file="images/photo2.png", back_file="images/photo4.png", dpi="", capture_source="photo")
     found = app_cards.measured_row(tmp_path, row)
     assert found["back_corners_seen"] == "4"
     assert float(found["corner_wear"]) == pytest.approx(float(known["corner_wear"]), abs=.03)
     # how fine the picture is stays unknown, so it cannot tell a 10 from a 9
-    clean = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "clean.png", 4), dpi=""))
+    clean = app_cards.measured_row(tmp_path, measured(**drawn(tmp_path, "images/clean.png", 4), dpi=""))
     assert (clean["corners_seen"], prices.scan_grade(clean)) == ("4", 9)
     assert clean["condition_note"].startswith("nothing found at a resolution that is not known")
-    with Image.open(tmp_path / "clean.png") as image:
+    with Image.open(tmp_path / "images/clean.png") as image:
         assert app_cards.card_dpi({}, image) == (4312 / 3.5, False)
         assert app_cards.card_dpi({"brand": "Topps Mini"}, image) == (4312 / 3.125, False)
         # a scan of the other side is a better ruler: cards of other sizes are not 3.5 inches long
@@ -425,3 +441,14 @@ def test_grade_provenance_follows_a_mixed_scan_group_and_points_to_the_measured_
         assert "wear on the back top-right corner" in factor["detail"]
     assert review(condition_note="front right border marked")["explanation"]["factors"][1]["area"] == "edges"
     assert review(back_corners_seen="")["action"] == "measure"
+
+
+def test_unmanaged_pair_has_no_measurement_receipt_even_when_both_images_exist(tmp_path):
+    valid = measured(**drawn(tmp_path, "scan.png", 2, dpi=600))
+    other = measured(card_id="two", **drawn(tmp_path, "copy.png", 2, dpi=600))
+    for side in ("front_file", "back_file"):
+        (tmp_path / other[side]).rename(tmp_path / measured()[side])
+    outside = measured(card_id="two")
+    assert not grader.measurement_source(tmp_path, outside)
+    for row, peers in ((outside, ()), (valid, (outside,)), (outside, (valid,))):
+        assert app_cards.measured_row(tmp_path, row, peers) == {scan_backing.COLUMN: "missing"}

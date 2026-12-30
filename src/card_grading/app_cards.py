@@ -647,22 +647,42 @@ def feed_dimensions(image: Image.Image, edge: str) -> tuple[int, int]:
     return image.size if edge in ("top", "bottom") else image.size[::-1]
 
 
-def contradictory_pass(front: Image.Image, back: Image.Image) -> bool:
-    """Both marked sensor images must report the same leading paper span.
+FeedProfile = tuple[int, int, float | None]
 
-    Only veto a difference supported by a matching perpendicular dimension.
-    With missing DPI compare the native pixel spans without converting one face
-    in isolation. Such a comparison cannot establish scale or prove a match.
-    """
-    if not (f := scans.feed_edge(front)) or not (b := scans.feed_edge(back)):
+
+def feed_profile(image: Image.Image) -> FeedProfile | None:
+    """Record only native spans and trustworthy calibration, before resampling."""
+    if edge := scans.feed_edge(image):
+        return *feed_dimensions(image, edge), scans.stated_dpi(image)
+    return None
+
+
+def contradictory_feeds(front: FeedProfile | None, back: FeedProfile | None) -> bool:
+    """Veto conflicting leading edges without treating an isotropic resize as a turn."""
+    if not front or not back:
         return False
-    lf, ff = feed_dimensions(front, f)
-    lb, fb = feed_dimensions(back, b)
-    if (fd := scans.stated_dpi(front)) and (bd := scans.stated_dpi(back)):
+    lf, ff, fd = front
+    lb, fb, bd = back
+    if fd and bd:
         lf, ff, lb, fb = lf / fd, ff / fd, lb / bd, fb / bd
+        # Transport clipping can shorten both faces beyond the usual crop
+        # tolerance. A wider leading edge paired with a shorter transport
+        # is incompatible even if neither length matches the opposite width.
+        if ((lf - lb) * (ff - fb) < 0 and not compatible_spans(lf, lb)
+                and not compatible_spans(ff, fb)):
+            return True
+    elif ((lf - ff) * (lb - fb) < 0 and not compatible_spans(lf, ff) and not compatible_spans(lb, fb)
+          and compatible_spans(lf * lb, ff * fb)):
+        # Strong reciprocal aspect ratios survive independent scaling. Near
+        # square or ambiguous crops still need the original span comparison.
+        return True
     if compatible_spans(lf, lb):
         return False
     return compatible_spans(lf, fb) or compatible_spans(ff, lb)
+
+
+def contradictory_pass(front: Image.Image, back: Image.Image) -> bool:
+    return contradictory_feeds(feed_profile(front), feed_profile(back))
 
 
 def _feed_orientation(front: Image.Image, back: Image.Image | None) -> int | None:

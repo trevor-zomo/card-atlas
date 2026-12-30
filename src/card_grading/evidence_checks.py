@@ -34,19 +34,21 @@ def _root(row):
 
 
 @lru_cache(maxsize=16384)
-def _scale_reading(path: Path, stamp: tuple, dpi: str, card_size: str) -> tuple[bool, str]:
+def _scale_reading(path: Path, stamp: tuple, dpi: str, card_size: str):
     """Read original header information only when this file or the recorded calibration changes."""
+    from card_grading import app_cards
+
     if not stamp:
-        return False, ""
+        return False, "", None
     try:
         if path.resolve() != path:
-            return False, ""
+            return False, "", None
         with Image.open(path) as face:
             conflict = scans.scale_conflict({"dpi": dpi, "card_size": card_size}, face)
-            return conflict, scans.calibrated_size(face, scans.valid_dpi(dpi))
+            return conflict, scans.calibrated_size(face, scans.valid_dpi(dpi)), app_cards.feed_profile(face)
     except (OSError, RuntimeError, ValueError, Image.DecompressionBombError):
         # File integrity and missing media have separate holds. They are not scale conflicts.
-        return False, ""
+        return False, "", None
 
 
 @lru_cache(maxsize=8192)
@@ -95,21 +97,32 @@ def _editable_margin(library: Path, row: dict) -> str:
 
 def inconsistent_scale(library: Path, row: dict) -> bool:
     """A changed working image can invalidate older measurements even without a scanner receipt."""
-    if row.get("capture_source") == "photo":
-        return False
+    return _geometry_issue(library, row, check_feed=False) == "scale"
+
+
+def _geometry_issue(library: Path, row: dict, *, check_feed: bool) -> str:
+    from card_grading import app_cards
+
+    photo = row.get("capture_source") == "photo"
+    if photo and not check_feed:
+        return ""
     if scans.scale_conflict(row):
-        return True
+        return "scale"
     size = ""
+    profiles = []
     for side in ("front", "back"):
         relative = Path(row.get(side + "_file") or "")
         if relative.is_relative_to("images") and ".." not in relative.parts:
             path = library / relative
-            conflict, observed = _scale_reading(path, scanner_evidence.file_stamp(path), row.get("dpi"),
-                                                row.get("card_size"))
-            if conflict or (size and observed and size != observed):
-                return True
+            conflict, observed, feed = _scale_reading(path, scanner_evidence.file_stamp(path), row.get("dpi"),
+                                                      row.get("card_size"))
+            if not photo and (conflict or (size and observed and size != observed)):
+                return "scale"
             size = observed
-    return False
+            profiles.append(feed)
+    if check_feed and len(profiles) == 2 and app_cards.contradictory_feeds(*profiles):
+        return "alignment"
+    return ""
 
 
 def joint_measurement(library: Path, members: list[dict]) -> bool:
@@ -284,8 +297,12 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             blocked.setdefault(root, "missing")
         elif scan_backing.issue(row):
             blocked.setdefault(root, "missing")
-        elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
+        elif row.get(scan_backing.COLUMN) == "scale":
             blocked.setdefault(root, "scale")
+        elif issue := _geometry_issue(library, row, check_feed=grading and bool(
+                row.get(scan_backing.MEASURE_MEDIA) or row.get(grader.AI_MEDIA) or row.get("ai_grade")
+                or any(row.get(name) for name in app_cards.MEASURE_COLUMNS))):
+            blocked.setdefault(root, issue)
     joined = {root for root, group in all_captures.items() if len(group) > 1}
     conflicts = copy_positions.Positions(library, rows, joined).blocked if joined else {}
     for root, group in all_captures.items():
