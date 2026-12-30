@@ -163,6 +163,37 @@ def _assert_symmetric(quad: tuple[Image.Image, Image.Image, Image.Image, Image.I
     assert crossed_sides(ba, fa, bb, fb) is expected
 
 
+def _equal_luma_faces():
+    # Distinct coloured layouts with very little useful contrast in greyscale.
+    front = np.full((1050, 750, 3), 228, dtype=np.uint8)
+    back = front.copy()
+    warm, cool = (255, 217, 214), (206, 233, 255)
+    for face, ink in ((front, warm), (back, cool)):
+        cv2.rectangle(face, (60, 60), (690, 990), ink, 16)
+    cv2.rectangle(front, (90, 95), (660, 210), (205, 238, 234), -1)
+    cv2.rectangle(back, (90, 810), (660, 945), (242, 225, 200), -1)
+    for y in range(260, 880, 60):
+        cv2.rectangle(front, (100, y), (360 if y % 120 else 640, y + 26), warm, -1)
+    for x in range(110, 640, 75):
+        cv2.rectangle(back, (x, 140), (x + 32, 740), cool, -1)
+    cv2.circle(front, (520, 520), 110, (205, 238, 234), -1)
+    cv2.circle(back, (240, 420), 100, (242, 225, 200), -1)
+    return Image.fromarray(front), Image.fromarray(back)
+
+
+@pytest.mark.parametrize("surround", [False, True])
+def test_asymmetric_transport_and_whole_pass_scale_are_independent(tmp_path, surround):
+    front, back = _equal_luma_faces()
+    a = tuple(ImageOps.expand(f, (60, 84, 60, 84), (228,) * 3) if surround else _tight_crop(f, .08)
+              for f in (front, back))
+    swapped = (_keep_bottom(back, 640), _keep_bottom(front, 780))
+    same = (_keep_bottom(front, 640), _keep_bottom(back, 780))
+    _assert_symmetric((*a, *swapped), True)
+    _assert_symmetric((*a, *same), False)
+    _assert_full_link_refusal(tmp_path / "crossed", a, swapped)
+    _assert_link_allowed(tmp_path / "straight", a, same)
+
+
 def _write_photo_pair(
     tmp_path: Path,
     pass_a: tuple[Image.Image, Image.Image],

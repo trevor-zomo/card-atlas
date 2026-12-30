@@ -26,6 +26,10 @@ NEAR_SQUARE_RATIO = 0.88
 # Combined with [MIN_SINGULAR_VALUE, MAX_SINGULAR_VALUE] = [0.9, 1.1], 0.86 overlaps
 # 1.0 cleanly (<= 4.5% per side) and covers ~4%-12% per-side tight crops without upsampling.
 TIGHT_CROP_SCALE = 0.86
+# With one sensor clipped past square, the smaller pass can lose too
+# much common area at 0.86. Keep it larger and enforce the same overlap,
+# score and affine bounds in both matching directions.
+CLIPPED_PASS_SCALE = 0.90
 
 SUBTEMPLATE_WIDTH = 0.60
 SUBTEMPLATE_HEIGHT = 0.50
@@ -709,6 +713,21 @@ def _hypothesis_modes(past_square: tuple[bool, ...], distinct: bool) -> tuple[tu
             straight_modes.append(mode)
         elif m0 == m2 and m1 == m3:
             cross_modes.append(mode)
+    # A border crop or wider field can affect an entire duplex pass while
+    # a second pass clips one sensor past square. Apply the relative scale
+    # to both faces together so neither pairing gets a scaling advantage.
+    for offset in (0, 2):
+        # Leave the other sensor at its observed orientation. Two freely
+        # reoriented fragments cannot independently constrain this scale
+        # and can appear to increase the overlap of a very short sliver.
+        for f, b in ((True, False), (False, True)):
+            if (f and not past_square[offset]) or (b and not past_square[offset + 1]):
+                continue
+            for ordinary, turned, other in (("std", "ps", "tight"), ("partial", "ps_partial", "std")):
+                pair = (turned if f else ordinary, turned if b else ordinary)
+                mode = (other, other, *pair) if offset else (*pair, other, other)
+                cross_modes.append(mode)
+                straight_modes.append(mode)
     # Try simpler hypotheses (1-face asymmetric, then pass-level) first so confirmed swaps exit fast.
     def complexity(mode):
         return sum(k != "std" for k in mode), mode.count("tight")
@@ -769,13 +788,16 @@ def crossed_sides(
     detail_cache: dict[tuple[int, int, bool], float | None] = {}
 
     def get_rep(idx: int, kind: str, ref_w: int) -> _Prepared | None:
+        if kind == "ps_partial":
+            kind, ref_w = "ps", round(ref_w * CLIPPED_PASS_SCALE)
         key = (idx, kind, ref_w if kind == "ps" else 0)
         if key not in rep_cache:
             if kind == "ps":
                 arr = _prepare_target(images[idx], ref_w, round(ref_w * ratios[idx]), rotate_past_square=True)
                 rep_cache[key] = None if arr is None else (arr, 0.0)
             else:
-                arr = _prepare_target(images[idx], round(ws[idx] * TIGHT_CROP_SCALE), round(hs[idx] * TIGHT_CROP_SCALE))
+                scale = CLIPPED_PASS_SCALE if kind == "partial" else TIGHT_CROP_SCALE
+                arr = _prepare_target(images[idx], round(ws[idx] * scale), round(hs[idx] * scale))
                 rep_cache[key] = None if arr is None else (arr, ratios[idx])
         return rep_cache[key]
 
