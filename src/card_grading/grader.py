@@ -167,9 +167,9 @@ def measurement_source(library: Path, row: dict) -> str:
 
 # Linked v1 used cut v2 and stock v9. A change to the physical outline
 # advances all three receipts together. Retain older readings for review.
-# Zero confirmed front tips, tied back headers and repeat clips can
-# change the supported limit even if the measured tip count is unchanged.
-_LINKED_GEOMETRY_VERSION = 10
+# A tied back may require the stricter reading, or show a different
+# print, even when all eight tips were measured under the earlier rules.
+_LINKED_GEOMETRY_VERSION = 11
 
 
 def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:

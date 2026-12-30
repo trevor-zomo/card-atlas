@@ -195,8 +195,8 @@ def test_the_linked_measurement_receipt_follows_intake_through_note_edits():
 
 
 @pytest.mark.parametrize("prior", [
-    *(f"linked-frame-v{v}:cut-border-v{v+1}" for v in range(2, 10)),
-    *(f"cut-border-v{v}" for v in range(3, 11)),
+    *(f"linked-frame-v{v}:cut-border-v{v+1}" for v in range(2, 11)),
+    *(f"cut-border-v{v}" for v in range(3, 12)),
     "linked-frame-v1:cut-border-v2", "cut-border-v2", "cut-border-v1", "stock-frame-v9",
 ])
 def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior):
@@ -236,6 +236,24 @@ def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior)
         assert not any(row.get("scan_grade") for row in api.state()["cards"])
 
 
+def test_lower_inconsistent_earlier_peer_limit_cannot_be_erased(tmp_path):
+    lib = linked(tmp_path, True)
+    with closing(app.CardApp(lib, "", "")) as api:
+        columns, rows = app.read_catalogue(lib)
+        for row in rows:
+            row.update(centering_top_bottom="70/30", centering_worst="70", scan_grade="7")
+        app.write_catalogue(lib, columns, rows)
+        before = app.read_catalogue(lib)[1]
+        cid = rows[0]["card_id"]
+        _, run = measurement_review.measure(api, before, {cid}, "Disputed limit", preview=True)
+        change, = measurement_review._load(lib, run["id"])["changes"]
+        assert change["state"] == "protected" and change["unverified_prior"]
+        assert change["after"]["centering_top_bottom"] == "68/32"
+        with pytest.raises(app.ApiError) as error:
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=[cid]))
+        assert error.value.status == 409 and app.read_catalogue(lib)[1] == before
+
+
 @pytest.mark.parametrize("receipt", ["v2", "old", "v9", "absent", "swapped"])
 def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt):
     lib = linked(tmp_path, True)
@@ -243,7 +261,9 @@ def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt)
         columns, rows = app.read_catalogue(lib)
         first, second = rows
         for row in rows:
-            row.update(centering_top_bottom="70/30", centering_worst="70", scan_grade="7")
+            # The 70/30 reading limits the scan to 8. Do not introduce a
+            # second, unrelated dispute about a lower limit on the peer.
+            row.update(centering_top_bottom="70/30", centering_worst="70", scan_grade="8")
         app.write_catalogue(lib, columns, rows)
         before = app.read_catalogue(lib)[1]
         _, run = measurement_review.measure(api, before, {first["card_id"]}, "Old proposal", preview=True)

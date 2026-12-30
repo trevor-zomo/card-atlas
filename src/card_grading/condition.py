@@ -44,6 +44,7 @@ from card_grading.centering import (
     BorderAnalysis,
     Centering,
     combined,
+    compatible_darkness,
     same_border_model,
     scan_start_candidates,
 )
@@ -755,6 +756,25 @@ def _back_centring_key(centring: Centering) -> tuple[float, float]:
     return round(max(sides, ends), 6), round(min(sides, ends), 6)
 
 
+def _back_tie_key(centring: Centering) -> tuple:
+    """Order-invariant tie-breaker on equal back-centering severity, preferring firm complete evidence."""
+    return (
+        *_back_centring_key(centring),
+        not centring.header_options,
+        not centring.made_up,
+        not centring.cropped,
+        centring.border_model,
+        centring.left_right,
+        centring.top_bottom,
+    )
+
+
+def _shared_darkness(centrings: list[Centering]) -> bool | None:
+    """Common border darkness across tied hypotheses of one face, or None if mixed/unclassified."""
+    kinds = {c.dark_border for c in centrings if c.dark_border is not None}
+    return next(iter(kinds)) if len(kinds) == 1 else None
+
+
 def _look_rank(side: str, look: Look | None, cut_off: bool) -> tuple:
     """Rank tied hypotheses strictly (smaller tuple is stricter) using rotation-invariant scalars."""
     caps = measurement_caps(side, look) if look and look.wear else {}
@@ -828,7 +848,8 @@ def _resolve_tied_centering(
             # Never discard a supported back centering limit just because another
             # tied hypothesis failed to fit a border.
             strictest = max(valid, key=_back_centring_key)
-            return replace(strictest, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates)), None, conflicted
+            return replace(strictest, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates),
+                           dark_border=_shared_darkness(valid)), None, conflicted
         check = None
         if include_review and side == "front" and not valid:
             from card_grading import print_frame
@@ -841,13 +862,15 @@ def _resolve_tied_centering(
             and all((m.left, m.right, m.top, m.bottom) == (first.left, first.right, first.top, first.bottom)
                     for m in values[1:])):
         if not first.framed:
-            return replace(first, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates)), None, conflicted
-        return first, None, conflicted
+            return replace(first, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates),
+                           dark_border=_shared_darkness(values)), None, conflicted
+        return replace(first, dark_border=_shared_darkness(values)), None, conflicted
     if side == "back":
         # Never discard a back centering limit shared across every valid tied hypothesis
         # and upgrade primary condition_grade above every candidate.
         strictest = max(values, key=_back_centring_key)
-        return replace(strictest, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates)), None, conflicted
+        return replace(strictest, cropped="", cropped_min=0.0, tied_edges=frozenset(candidates),
+                       dark_border=_shared_darkness(values)), None, conflicted
     return None, None, conflicted
 
 
@@ -883,7 +906,7 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
         measured_vals = [m for m in measures.values() if m is not None]
         back_uncertain_model = (
             side == "back" and resolved is not None and not resolved.landmark_conflict
-            and ((len(measured_vals) < len(candidates) and resolved.made_up)
+            and ((len(measured_vals) < len(candidates) and (resolved.made_up or resolved.framed))
                  or (len(measured_vals) > 1
                      and any(not same_border_model(measured_vals[0], m) for m in measured_vals[1:])))
         )
@@ -1161,14 +1184,28 @@ def _together(looks: list[Look], support: list[set[str]] | None = None) -> Look:
     provisional = frozenset(wear).difference(*(look.confirmed_corners for look in looks))
     merged = combined(centrings, support=edges, for_assessment=True)
     if any(c.header_options for c in centrings):
-        # Averaging two different guesses can lose both limits. Only a
-        # complete observation of a matching header resolves that uncertainty.
-        complete = {c.border_model for c in centrings if not (c.tied_edges or c.made_up or c.cropped)}
-        unresolved = [c for c in centrings if c.header_options and c.header_options.isdisjoint(complete)]
-        if unresolved:
-            if merged:
-                unresolved.append(merged)
-            merged = max(unresolved, key=_back_centring_key)
+        # Never resurrect a centering estimate from structurally incompatible passes.
+        compatible = (
+            merged is not None
+            or (compatible_darkness(centrings)
+                and not any(c.framed and c.cropped for c in centrings)
+                and bool(set.intersection(*(c.border_families for c in centrings)))
+                and all(c.header_options for c in centrings))
+        )
+        if compatible:
+            # Averaging two different guesses can lose both limits. Only a
+            # complete observation of a single matching border family resolves
+            # header-direction uncertainty; heterogeneous family options keep
+            # every stricter supported bound.
+            complete = {c.border_model for c in centrings
+                        if not (c.header_options or c.tied_edges or c.made_up or c.cropped)}
+            unresolved = [c for c in centrings
+                          if c.header_options
+                          and (len(c.border_families) > 1 or c.header_options.isdisjoint(complete))]
+            if unresolved:
+                if merged:
+                    unresolved.append(merged)
+                merged = max(unresolved, key=_back_tie_key)
     return Look(merged, starts.pop() if len(starts) == 1 else "",
                 wear, mean([look.corner_marks for look in looks]), mean([look.edge_marks for look in looks]),
                 provisional=provisional)
@@ -1379,6 +1416,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     landmark_conflicts = set()
     mixed_models = set()
     models: dict[str, Centering] = {}
+    border_darkness: dict[str, set[bool]] = {}
     back_families: set[tuple[float, float]] | None = None
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
         # Use a separate result per face. A hypothetical feed edge is never another observation.
@@ -1390,6 +1428,11 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
         pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None, checks)
         fronts.append(pair["front"][0] if "front" in pair else None)
         for side, (centring, look, options) in pair.items():
+            if centring and centring.dark_border is not None:
+                seen_dark = border_darkness.setdefault(side, set())
+                seen_dark.add(centring.dark_border)
+                if len(seen_dark) > 1:
+                    mixed_models.add(side)
             if centring and side == "back":
                 possible = centring.border_families
                 back_families = possible if back_families is None else back_families & possible

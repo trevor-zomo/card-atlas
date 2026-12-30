@@ -142,6 +142,10 @@ class Centering:
     # image axes. They can contradict a different design without locating
     # any additional paper edge.
     header_options: frozenset[tuple[float, float]] = field(default_factory=frozenset, compare=False, repr=False)
+    # Clearly dark neutral stock (True) vs light/coloured stock (False); None
+    # when unmeasured or mid-tone so a dark-border plain fallback cannot merge
+    # with a light plain border across linked passes.
+    dark_border: bool | None = field(default=None, compare=False, repr=False)
 
     @property
     def border_model(self) -> tuple[float, float]:
@@ -218,8 +222,24 @@ class Centering:
         return max(*self._shares(*self._sides()), *self._shares(*self._ends()))
 
 
+def _border_darkness(colour: np.ndarray) -> bool | None:
+    """Classify clearly dark neutral borders vs clearly light/coloured ones; abstain in between."""
+    if colour.max() < DARK_BORDER_MAX and np.ptp(colour) < CARD_COLOUR:
+        return True
+    if colour.max() >= CARD_DARK:
+        return False
+    return None
+
+
+def compatible_darkness(centrings: list[Centering]) -> bool:
+    """Whether all passes agree on dark neutral vs light/coloured border stock when classified."""
+    return len({c.dark_border for c in centrings if c.dark_border is not None}) <= 1
+
+
 def same_border_model(first: Centering, other: Centering) -> bool:
     """Two aligned passes can combine only when they agree on the border design and header axis."""
+    if first.dark_border is not None and other.dark_border is not None and first.dark_border != other.dark_border:
+        return False
     return (isclose(first.top_share, other.top_share, rel_tol=0.0, abs_tol=1e-9)
             and isclose(first.left_share, other.left_share, rel_tol=0.0, abs_tol=1e-9))
 
@@ -258,8 +278,27 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
         return None
     if support and len(support) != len(centrings):
         raise ValueError("support must match centrings")
+    if not compatible_darkness(centrings) or any(c.framed and c.cropped for c in centrings):
+        return None
+    if not set.intersection(*(c.border_families for c in centrings)):
+        return None
+    any_conflict = any(c.landmark_conflict for c in centrings)
+    dark = next((c.dark_border for c in centrings if c.dark_border is not None), None)
     first = centrings[0]
-    if any(not same_border_model(first, c) for c in centrings):
+    if any(c.header_options for c in centrings):
+        # A tied back whose border model is uncertain must not invalidate or
+        # dilute unambiguous passes whose established model agrees.
+        firm = [(c, sites) for c, sites in zip(centrings, support or [None] * len(centrings), strict=True)
+                if not c.header_options]
+        if firm:
+            if any(not same_border_model(firm[0][0], c) for c, _ in firm):
+                return None
+            centrings = [c for c, _ in firm]
+            support = [sites for _, sites in firm] if support else None
+            first = centrings[0]
+        elif any(not same_border_model(first, c) for c in centrings):
+            return None
+    elif any(not same_border_model(first, c) for c in centrings):
         # A hypothetical tied-edge reconstruction on a back must not invalidate
         # an unambiguous pass whose complete borders establish the true model.
         firm = [(c, sites) for c, sites in zip(centrings, support or [None] * len(centrings), strict=True)
@@ -269,8 +308,6 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
         centrings = [c for c, _ in firm]
         support = [sites for _, sites in firm] if support else None
         first = centrings[0]
-    if any(c.framed and c.cropped for c in centrings):
-        return None
     borders, made_up, cropped, cropped_min = {}, "", "", 0.0
     tied_remaining: set[str] = set()
     clipped_by_side: dict[str, list[Centering]] = {}
@@ -332,7 +369,9 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
                 borders[side] = high if (high > opposite and high * low >= opposite * opposite) else low
     return replace(first, **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
                    tied_edges=frozenset(tied_remaining),
-                   landmark_conflict=any(c.landmark_conflict for c in centrings), visible=None)
+                   header_options=frozenset().union(*(c.header_options for c in centrings)),
+                   dark_border=dark,
+                   landmark_conflict=any_conflict, visible=None)
 
 
 def _plain_border(profile: np.ndarray, inset: float | None = None) -> tuple[int, int] | None:
@@ -525,7 +564,8 @@ def _measure_frame(face: BorderAnalysis, start: str,
                 return borders
             return Centering(borders.bottom, borders.top, borders.left, borders.right,
                              left_share=1 - borders.top_share, made_up=start if borders.made_up else "",
-                             visible=borders.visible.clockwise() if borders.visible else None)
+                             visible=borders.visible.clockwise() if borders.visible else None,
+                             dark_border=borders.dark_border)
     return None
 
 
@@ -682,8 +722,10 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
     if (not FRAMED_RATIO_FIT[0] <= sides / ends / FRAMED_SIDES_TO_ENDS <= FRAMED_RATIO_FIT[1]
             or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
         return None
+    dark = None if _border_darkness(frame.sample[0]) is True else False
     return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
-                     top_share=top_share, made_up=made_up, visible=VisibleBorders(**marks))
+                     top_share=top_share, made_up=made_up, visible=VisibleBorders(**marks),
+                     dark_border=dark)
 
 
 def _sloping_frame(white: np.ndarray, dark: np.ndarray, edge: int, limit: int) -> int | None:
@@ -806,7 +848,8 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
             or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
         return None
     return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
-                     top_share=top_share, made_up=made_up, visible=VisibleBorders(**marks))
+                     top_share=top_share, made_up=made_up, visible=VisibleBorders(**marks),
+                     dark_border=True)
 
 
 def measure_centering(image: Image.Image, start: str = "") -> Centering | None:
@@ -903,7 +946,7 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
 
     # Recovering one narrow strip says nothing about backing or print on the other sides.
     result = Centering(**{side: mark[0] for side, mark in marks.items()}, cropped=start,
-                       visible=VisibleBorders(**marks))
+                       visible=VisibleBorders(**marks), dark_border=_border_darkness(border_color))
     is_surround = _surround_as_border(pixels, border_color, marks)
     face._surround_by_start[start] = is_surround
     if is_surround or _backing_counted(pixels, border_color, marks):
