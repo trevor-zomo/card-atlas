@@ -687,9 +687,18 @@ class CardOpsMixin:
                 if (cid in retained and cid == view["card_id"] and cid not in flagged
                         and holds.get(cid) == scan_backing.RECHECK and not miscut.held(saved)
                         and not view.get("position_conflict") and not view.get("protection")):
-                    view["measurement_history_only"] = True
-                    for key in ("corners_seen", "back_corners_seen", "centering_worst"):
-                        view[key] = saved.get(key, "")
+                    if len(scan_backing.receipt_parts(saved.get(scan_backing.MEASURE_MEDIA))) > 1:
+                        # Only a current joint receipt can retain shared warnings.
+                        # The held grade, measurements and prices remain unchanged.
+                        for key in scan_backing.REVIEW_SIGNALS:
+                            if saved.get(key):
+                                view[key] = saved[key]
+                        if (advice := scan_backing.review_advice(saved)) and view.get("grade_review"):
+                            view["grade_review"]["limiter"] = advice
+                    else:
+                        view["measurement_history_only"] = True
+                        for key in ("corners_seen", "back_corners_seen", "centering_worst"):
+                            view[key] = saved.get(key, "")
         return cards, records, identities, rescans, checks
 
     def _card_result(self, row: dict, rows: list[dict]) -> dict:

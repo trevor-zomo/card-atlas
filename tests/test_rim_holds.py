@@ -455,3 +455,40 @@ def test_a_reader_turn_refreshes_only_the_previously_approved_group(tmp_path, re
     assert current[1]["front_crop_sha256"] != original
     assert evidence_checks.joint_measurement(tmp_path, current)
     assert all(row["edge_review"].startswith("front ") and not row["scan_grade"] for row in current)
+
+
+@pytest.mark.parametrize(("pattern", "side", "field"), [
+    ("near", "front", "edge_review"), ("tip", "back", "corner_tip_review"),
+])
+def test_only_current_joint_warnings_are_shown_before_another_review(tmp_path, pattern, side, field):
+    from card_grading import app, app_settings, evidence_checks
+    from test_protection_activity_restore import _open_app
+
+    _, first, _ = _linked_observations(tmp_path, pattern, side, "turn", repeat_exposure=-1)
+    app.save_settings(tmp_path, {"auto": False, "notify": False})
+    columns, rows = app_settings.read_catalogue(tmp_path)
+    assert evidence_checks.joint_measurement(tmp_path, rows)
+    saved = rows[0][field]
+    assert saved.startswith(side + " ")
+
+    def projected(card):
+        assert not card["scan_grade"] and not card["grading_gain"] and not card["ai_grade"]
+        assert not card["corners_seen"] and not card["back_corners_seen"]
+        assert card["grade_review"]["ai_paused"]
+        return card[field]
+
+    for valid in (True, False):
+        if not valid:
+            rows[1][scan_backing.MEASURE_MEDIA] = "b" * 64
+            app_settings.write_catalogue(tmp_path, columns, rows)
+            assert not evidence_checks.joint_measurement(tmp_path, rows)
+        service = _open_app(tmp_path)
+        try:
+            single = service._card_result(rows[0], rows)
+            state = next(card for card in service.state()["cards"] if card["card_id"] == first["card_id"])
+            assert projected(single) == projected(state) == (saved if valid else "")
+            if valid:
+                assert scan_backing.REVIEW_SIGNALS[field] in single["grade_review"]["limiter"]
+        finally:
+            service.close()
+        assert app_settings.read_catalogue(tmp_path)[1][0][field] == saved

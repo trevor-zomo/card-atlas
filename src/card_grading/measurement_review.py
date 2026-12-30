@@ -818,6 +818,16 @@ def unverified_separations(library, candidates: list[dict], rows: list[dict], pr
         parts = scan_backing.receipt_parts(seal)
         if grader.measurement_key(library, old) in parts:
             continue
+        # A damaged list can still identify exactly one input after the
+        # joint reading was withdrawn. Recompute the linked stamp from the
+        # surviving bytes and old readings. Never accept the list as proof
+        # of joint coverage or restore anything from the withdrawn result.
+        if (not current and old.get(scan_backing.MERGED_TIPS) and not row.get(scan_backing.MERGED_TIPS)
+                and isinstance(seal, str) and not any(other != cid and not protection.held(member)
+                                                      for other, member in staying.items())):
+            own = grader.measurement_seal(grader.measurement_source(library, old), old, old, linked=True)
+            if own and set(seal.split("|")) - {""} == {own}:
+                continue
         # Older catalogues copied a joint result onto an extra pass. Only
         # exclude this pass from the old result if every entry is independently
         # accounted for by a distinct, still matching source in that group.

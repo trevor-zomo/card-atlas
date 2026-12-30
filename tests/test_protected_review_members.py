@@ -31,7 +31,7 @@ def _peer(lib, cid=PEER, **fields):
                read_by="hand", **fields)
 
 
-@pytest.mark.parametrize("receipt", ["old", "repeat", "missing", "backing", "split"])
+@pytest.mark.parametrize("receipt", ["old", "repeat", "missing", "backing", "split", "trailing"])
 def test_two_stamps_of_one_scan_cannot_prove_an_independent_grade(tmp_path, receipt):
     app.write_catalogue(tmp_path, [], [row(tmp_path, OWNER, read_by="hand"), _peer(tmp_path)])
     with closing(_open_app(tmp_path)) as api:
@@ -54,6 +54,7 @@ def test_two_stamps_of_one_scan_cannot_prove_an_independent_grade(tmp_path, rece
             "repeat": f"{current}|{current}",
             "missing": current,
             "split": f"|{current}",
+            "trailing": f"{current}|",
         }[receipt]
     app.write_catalogue(tmp_path, columns, [owner, peer])
     unchanged = app.read_catalogue(tmp_path)
@@ -179,3 +180,32 @@ def test_delete_keeps_protected_reuse_out_until_the_activity_takes_ownership(tmp
         assert bool(saved[OWNER].get("corners_seen")) == remove_extra
         assert (tmp_path / saved[OTHER]["front_file"]).read_bytes() == image
         assert activity.history(tmp_path)
+
+
+@pytest.mark.parametrize("form", ["{own}", "{own}|{own}", "|{own}", "{own}|"])
+@pytest.mark.parametrize("side", ["front", "back"])
+def test_a_damaged_source_list_cannot_recertify_an_altered_pass(tmp_path, form, side):
+    from test_changed_measurement_sources import _alter
+
+    app.write_catalogue(tmp_path, [], [row(tmp_path, OWNER, read_by="hand"), _peer(tmp_path)])
+    with closing(_open_app(tmp_path)) as api:
+        assert api.measure_card(OWNER)["measurement_run"]["saved"] == 1
+    columns, (owner, peer) = app.read_catalogue(tmp_path)
+    for scan in (owner, peer):
+        scan.update(measurement_revision="")
+        scan[scan_backing.MEASURE_MEDIA] = ""
+    owner[scan_backing.MERGED_TIPS] = "front top-left"
+    owner["scan_grade"] = "10"
+    own = grader.measurement_seal(grader.measurement_source(tmp_path, owner), owner, owner, linked=True)
+    owner[scan_backing.MEASURE_MEDIA] = form.format(own=own)
+    app.write_catalogue(tmp_path, columns, [owner, peer])
+    _alter(tmp_path / owner[side + "_file"])
+    with closing(_open_app(tmp_path)) as api, patch.object(app, "measured_row", wraps=app.measured_row) as measure:
+        api.update_card(PEER, {"protection": protection.MANUAL})
+        measure.assert_not_called()
+    with closing(_open_app(tmp_path)) as api:
+        rows = app.read_catalogue(tmp_path)[1]
+        shown = api._card_result(rows[0], rows)
+        assert not shown["corners_seen"] and not shown["back_corners_seen"]
+        assert not shown["scan_grade"] and not shown["ai_grade"]
+        assert rows[0][scan_backing.MEASURE_MEDIA] == form.format(own=own)

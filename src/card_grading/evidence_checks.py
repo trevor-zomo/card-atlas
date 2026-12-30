@@ -440,8 +440,16 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             if len(members) > 1 and (root not in blocked or blocked[root] in scan_backing.MEASUREMENT_RECHECKS):
                 if issue := rescan_center.group_disagreement(library, members):
                     blocked[root] = issue
-                elif root not in blocked and not joint_measurement(library, members):
-                    blocked[root] = scan_backing.RECHECK
+                elif root not in blocked:
+                    if not joint_measurement(library, members):
+                        blocked[root] = scan_backing.RECHECK
+                elif (retained is not None and blocked[root] == scan_backing.RECHECK
+                      and root not in unverified and len(all_captures[root]) == len(members)
+                      and any(members[0].get(key) for key in scan_backing.REVIEW_SIGNALS)
+                      and joint_measurement(library, members)):
+                    # A warning shared by a verified group is itself a reason
+                    # to pause. Preserve just the warning for inspection.
+                    retained.update(row["card_id"] for row in members)
             if root not in blocked:
                 for row in members:
                     if ((row.get(scan_backing.MEASURE_MEDIA) or row.get(grader.AI_MEDIA))
