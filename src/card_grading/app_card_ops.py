@@ -764,6 +764,8 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
             copy_positions.check_change(self.library, rows, {card_id})
+            if card_id in activity.shared_images(self.library, rows):
+                raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
             if observed:
                 observed.check()
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
@@ -856,7 +858,7 @@ class CardOpsMixin:
                 return self._card_result(row, rows)
 
             approvals = approved_turns(self.library, rows, {card_id} if rotations else set())
-            with activity.media(self.library, activity.image_paths([row], rotations)) as saved:
+            with activity.media(self.library, activity.image_paths([row], rotations), editing=rows) as saved:
                 if rotations:
                     # Record the unturned pair on the candidate so row.update cannot overwrite its history.
                     page_history.remember(self.library, candidate)
@@ -940,7 +942,7 @@ class CardOpsMixin:
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             approvals = approved_turns(self.library, rows, {card_id})
-            with activity.media(self.library, activity.image_paths([row], [side])) as saved:
+            with activity.media(self.library, activity.image_paths([row], [side]), editing=rows) as saved:
                 page_history.remember(self.library, row)
                 capture.keep_original(self.library, row[f"{side}_file"])
                 path = self.library / row[f"{side}_file"]
@@ -969,7 +971,7 @@ class CardOpsMixin:
             if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
-            with activity.media(self.library, activity.image_paths([row], ("front", "back"))) as saved:
+            with activity.media(self.library, activity.image_paths([row]), editing=rows) as saved:
                 try:
                     capture.swap_sides(self.library, row)
                 except capture.CaptureError as error:

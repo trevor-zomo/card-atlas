@@ -967,7 +967,7 @@ def sides_changed(row: dict, read_again: bool) -> None:
         prices.forget_prices(row)
 
 
-def fix_sides(library: Path, rows: list[dict]) -> int:
+def fix_sides(library: Path, rows: list[dict], *, owners: list[dict] | None = None) -> int:
     """Put the cards whose images are the wrong way round right (see ``capture.fix_sides``). Returns how many.
 
     Their centring is left to be measured again. When it fails halfway, the rows of the cards whose
@@ -976,7 +976,7 @@ def fix_sides(library: Path, rows: list[dict]) -> int:
     """
     swapped: list[dict] = []
     try:
-        capture.fix_sides(library, rows, swapped)
+        capture.fix_sides(library, rows, swapped, owners=owners)
     finally:
         for row in swapped:
             sides_changed(row, read_again=True)

@@ -18,6 +18,7 @@ import tempfile
 import unicodedata
 import uuid
 from collections.abc import Callable
+from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
 
@@ -86,6 +87,72 @@ def image_paths(rows: list[dict], sides=("front", "back")) -> set[str]:
     return paths
 
 
+SHARED_SCAN = "These scans share a file. Check both cards and restore separate images before editing."
+
+
+@lru_cache(maxsize=32768)
+def _names(image: str, original: str):
+    """Only cache the spelling of a path. Ownership and file identity can change."""
+    names = []
+    # Legacy references can use another spelling of the containing folder, or
+    # even point an original at a working image. Count the reference without
+    # granting permission to read or replace it through the normal edit API.
+    roots = ("images", "originals")
+    if image and (name := Path(image)).parts and name.parts[0].casefold() in roots and ".." not in name.parts:
+        names.append((name, "image"))
+        if name.parts[0].casefold() == "images":
+            names.append((Path("originals", *name.parts[1:]), "kept"))
+    if (original and (name := Path(original)).parts and name.parts[0].casefold() in roots
+            and ".." not in name.parts):
+        names.append((name, "original"))
+    return tuple((unicodedata.normalize("NFD", str(name)).casefold(), name, role) for name, role in names)
+
+
+def _references(rows):
+    for row in rows:
+        for side in ("front", "back"):
+            for key, name, role in _names(row.get(side + "_file") or "", row.get(side + "_original") or ""):
+                yield key, name, (row["card_id"], side, role)
+
+
+def _same_name(library: Path, name: Path, candidate: Path) -> bool:
+    if name == candidate:
+        return True
+    try:
+        return (library / candidate).samefile(library / name)
+    except FileNotFoundError:
+        # Reserve an absent companion until both names can be checked.
+        return (library / name).exists() == (library / candidate).exists()
+
+
+def shared_images(library: Path, rows: list[dict]) -> set[str]:
+    """A working image or its pre-edit copy cannot establish two independent faces."""
+    from card_grading import scanner_evidence
+
+    seen, possible = {}, {}
+    for key, name, owner in _references(rows):
+        if key in seen:
+            possible.setdefault(key, [seen[key]]).append((name, owner))
+        else:
+            seen[key] = name, owner
+    # Stat only candidate collisions. Group by volume and file number so a
+    # repeated filename on hundreds of rows needs no pairwise comparison.
+    held = set()
+    for aliases in possible.values():
+        by_file = {}
+        for name, owner in aliases:
+            stamp = scanner_evidence.file_stamp(library / name)
+            by_file.setdefault(stamp[:2], set()).add(owner)
+        for identity, owners in by_file.items():
+            # An absent original is still reserved. Never manufacture its
+            # replacement by creating the pre-edit copy of an unrelated JPEG.
+            if not identity and not any(role == "original" for _, _, role in owners):
+                continue
+            if len(owners) > 1 and any(role != "original" for _, _, role in owners):
+                held.update(cid for cid, _, _ in owners)
+    return held
+
+
 def media_references(library: Path, paths, rows: list[dict]) -> dict[str, set[tuple[str, str, str]]]:
     """Find the faces using each path, including implicit pre-edit copies.
 
@@ -96,37 +163,30 @@ def media_references(library: Path, paths, rows: list[dict]) -> dict[str, set[tu
     if not paths or not rows:
         return {}
 
-    def key(path: Path) -> str:
-        return unicodedata.normalize("NFD", str(path)).casefold()
-
     candidates = {}
     for rel in paths:
         name = Path(rel)
-        candidates.setdefault(key(name), []).append((name, rel))
+        key = unicodedata.normalize("NFD", str(name)).casefold()
+        candidates.setdefault(key, []).append((name, rel))
     owners = {}
-
-    def record(name: Path, owner: tuple[str, str, str]) -> None:
-        for candidate, rel in candidates.get(key(name), ()):
-            if name != candidate:
-                try:
-                    if not (library / candidate).samefile(library / name):
-                        continue
-                except FileNotFoundError:
-                    # If only one exists these names are distinct on this volume.
-                    # Reserve an absent companion until both names can be checked.
-                    if (library / name).exists() != (library / candidate).exists():
-                        continue
-            owners.setdefault(rel, set()).add(owner)
-
-    for row in rows:
-        for side in ("front", "back"):
-            image = row.get(side + "_file")
-            if image and (name := Path(image)).parts[:1] == ("images",):
-                record(name, (row["card_id"], side, "image"))
-                record(Path("originals") / name.relative_to("images"), (row["card_id"], side, "kept"))
-            if original := row.get(side + "_original"):
-                record(Path(original), (row["card_id"], side, "original"))
+    for key, name, owner in _references(rows):
+        for candidate, rel in candidates.get(key, ()):
+            if _same_name(library, name, candidate):
+                owners.setdefault(rel, set()).add(owner)
     return owners
+
+
+def require_editable(library: Path, paths, rows: list[dict], *, subjects: set[str] | None = None) -> None:
+    """Check the entire catalogue before opening a journal, even for a filtered operation."""
+    if not paths:
+        return
+    for owners in media_references(library, paths, rows).values():
+        if len(owners) > 1 or (subjects is not None and any(owner[0] not in subjects for owner in owners)):
+            raise ApiError(SHARED_SCAN, HTTPStatus.CONFLICT)
+    for rel in paths:
+        path = _path(library, rel)
+        if path.exists() and path.stat().st_nlink > 1:
+            raise ApiError(SHARED_SCAN, HTTPStatus.CONFLICT)
 
 
 def _path(library: Path, rel: str) -> Path:
@@ -234,7 +294,7 @@ def recover(library: Path) -> None:
 
 
 @contextlib.contextmanager
-def media(library: Path, paths, *, keep=True):
+def media(library: Path, paths, *, keep=True, editing: list[dict] | None = None):
     """Save durable originals before touching either side. Clear recovery only at commit.
 
     Pass ``keep=False`` for a change that Activity does not list: nothing would ever ask for its photos again.
@@ -243,6 +303,8 @@ def media(library: Path, paths, *, keep=True):
         yield {}
         return
     recover(library)
+    if editing is not None:
+        require_editable(library, paths, editing)
     saved, fresh = {}, set()
 
     def begin(db):
@@ -634,6 +696,8 @@ def undo(app, options: dict) -> dict:
         if any(digest != saved["images"][rel] and
                (event["kind"] != "delete" or digest != saved["originals"][rel]) for rel, digest in files.items()):
             raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+        changing = {rel for rel, digest in files.items() if digest != saved["originals"][rel]}
+        require_editable(library, changing, rows, subjects=set(cards))
         checks = {}
         catalogue.commit_review(library, lambda db: checks.update(_metadata(db, cards)))
         earlier = _before_refreshes(library, event["seq"], {cid: current[cid] for cid in cards if cid in current})

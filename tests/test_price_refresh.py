@@ -15,6 +15,7 @@ from card_grading import (
     prices,
     sets,
 )
+from independent_faces import independent_faces
 
 BARE = dict(year="1996", brand="TOPPS", card_number="138", player="ALEX SMITH")
 BASE = BARE | {"brand": "TOPPS BASKETBALL"}
@@ -45,7 +46,8 @@ def studio(tmp_path, monkeypatch):
     for i in range(1, 8):
         rows.append(blank | BASE | dict(card_id=str(i), card_number=str(i), player="OTHER PLAYER",
                                         read_by=identify.BY_HAND, card_code=f"1996-TOPPSBASKETBALL-{i}-PLAYER"))
-    app.write_catalogue(tmp_path, [], rows)
+    # The seven checklist peers are different cards in the same batch.
+    app.write_catalogue(tmp_path, [], [rows[0], *(independent_faces(tmp_path, r) for r in rows[1:])])
     api = app.CardApp(tmp_path)
     yield api
     api.close()

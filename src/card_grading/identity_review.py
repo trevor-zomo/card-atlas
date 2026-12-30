@@ -589,8 +589,11 @@ def read_missing(app, options: dict) -> dict:
         _, rows = read_catalogue(app.library)
         saved = identity_drafts.records(app.library)
         todo = []
+        shared = activity.shared_images(app.library, rows)
+        if cid in shared:
+            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         for row in rows:
-            if ((cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
+            if (row["card_id"] in shared or (cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
                     or row.get("read_by") == identify.BY_HAND or row.get("card_code")):
                 continue
             if not _eligible(app.library, row) and not (
@@ -625,7 +628,8 @@ def read_missing(app, options: dict) -> dict:
                 now = next((r for r in latest if r["card_id"] == key), None)
                 records = identity_drafts.records(app.library)
                 current = identity_drafts.current(app.library, now, records) if now else {}
-                if (not now or identity_drafts.version(app.library, now, current) != version
+                if (not now or key in activity.shared_images(app.library, latest)
+                        or identity_drafts.version(app.library, now, current) != version
                         or now.get("card_code") or now.get("read_by") == identify.BY_HAND):
                     changed += 1
                 elif duplicates.pending(now):
@@ -639,7 +643,7 @@ def read_missing(app, options: dict) -> dict:
                         duplicates.hold(now, conflict)
                         prices.forget_prices(now)
                         angles = {}
-                    with activity.media(app.library, activity.image_paths([now], angles), keep=False):
+                    with activity.media(app.library, activity.image_paths([now], angles), keep=False, editing=latest):
                         if angles:
                             page_history.remember(app.library, now)
                         for side, angle in angles.items():

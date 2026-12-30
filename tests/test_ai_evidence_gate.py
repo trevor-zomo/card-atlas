@@ -24,6 +24,7 @@ from card_grading import (
     specimens,
     storage,
 )
+from independent_faces import independent_faces
 from synthetic_surround import textured_backing
 
 
@@ -495,6 +496,8 @@ def test_a_corner_only_supplied_by_a_second_scan_cannot_certify_the_original_pai
 def test_a_linked_warning_also_pauses_the_original(api, signal):
     columns, (row,) = app.read_catalogue(api.library)
     other = row | dict(card_id="A-0002", duplicate="rescan", same_as=row["card_id"], triage="")
+    assert evidence_checks.problem(api.library, [row, other], row["card_id"]) == "pair"
+    other = independent_faces(api.library, other)
     # Both rows carry the approved measurement for this exact pair of passes.
     keys = sorted(grader.measurement_key(api.library, r) for r in (row, other))
     row[scan_backing.MEASURE_MEDIA] = other[scan_backing.MEASURE_MEDIA] = "|".join(keys)
@@ -676,6 +679,8 @@ def test_cli_does_not_resubmit_an_in_transit_copy(api, monkeypatch, capsys):
 def test_a_warning_on_a_linked_pass_cannot_certify_a_saved_estimate(api, change):
     columns, (first,) = app.read_catalogue(api.library)
     peer = first | dict(card_id="A-0002", duplicate="rescan", same_as=CID, triage="")
+    assert evidence_checks.problem(api.library, [first, peer], CID) == "pair"
+    peer = independent_faces(api.library, peer)
     keys = sorted(grader.measurement_key(api.library, row) for row in (first, peer))
     first[scan_backing.MEASURE_MEDIA] = peer[scan_backing.MEASURE_MEDIA] = "|".join(keys)
     grader.apply_grade_to_row(first, answer(), media=grader.pair_digest(api.library, first))
@@ -888,6 +893,8 @@ def test_protected_peer_only_blocks_grading_for_a_pair_dispute(api, monkeypatch,
     columns, (row,) = app.read_catalogue(api.library)
     row["card_code"] = ""
     peer = row | dict(card_id="A-0002", protection=protection.MANUAL, capture_source="photo", triage="")
+    assert evidence_checks.problem(api.library, [row, peer], CID) == "pair"
+    peer = independent_faces(api.library, peer)
     if signal == "raw":
         peer.update(read_source="device", read_front="TEST PLAYER", read_back="WRONG PLAYER")
     elif signal in {"pair", "glare"}:

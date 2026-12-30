@@ -1408,7 +1408,8 @@ def swap_sides(library: Path, row: dict) -> None:
             row[front], row[back] = row.get(back, ""), row.get(front, "")
 
 
-def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None) -> list[dict]:
+def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None,
+              *, owners: list[dict] | None = None) -> list[dict]:
     """Put the cards of a catalogue whose images are the wrong way round right. Returns their rows.
 
     The rows are added to ``swapped`` as their files change, so that whoever calls this knows
@@ -1438,6 +1439,9 @@ def fix_sides(library: Path, rows: list[dict], swapped: list[dict] | None = None
             margins.append(margin)
         for row, back_first in zip(load, backs_first(margins), strict=True):
             if back_first:
+                from card_grading import activity
+
+                activity.require_editable(library, activity.image_paths([row]), rows if owners is None else owners)
                 page_history.remember(library, row)
                 swap_sides(library, row)
                 swapped.append(row)

@@ -22,6 +22,7 @@ from card_grading import (
 )
 from card_grading.app_card_ops import CardOpsMixin
 from card_grading.app_settings import ApiError, read_catalogue, write_catalogue
+from independent_faces import independent_faces
 
 CARD = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
 PROOF = dict(front="PETE ROSE", back="PETE ROSE", number="320", warning="", sure=True, twin=False)
@@ -481,7 +482,7 @@ def test_size_twins_with_different_checklist_spellings_still_need_measurements(l
     card = CARD | dict(card_number="64", player="DAVID CHALK")
     reading = card | dict(evidence=PROOF | dict(number="64", front=card["player"], back=card["player"]))
     _, (blank,) = read_catalogue(root)
-    write_catalogue(root, [], [blank, blank | dict(card_id="B")])
+    write_catalogue(root, [], [blank, independent_faces(root, blank | dict(card_id="B"))])
     identity_review.decide(local, dict(action="stage", card_id="A", reading=reading, suggestions=[card],
                                        version=identity_drafts.version(root, blank, {})))
     assert not identity_review.detail(local, "A")["quick"]
@@ -527,7 +528,8 @@ def test_an_incomplete_guide_cannot_overrule_an_independently_measured_size(loca
     code = identify.card_code(*(card[field] for field in identify.CODE_FIELDS))
     prior = blank | read(brand=edition, card_code=code) | dict(price_product="price guide", price_ungraded="30.00")
     owner = prior | dict(card_id="C", price_product=prices.BY_HAND, price_ungraded="7.25")
-    write_catalogue(root, columns, [blank, prior | dict(card_id="B"), owner])
+    write_catalogue(root, columns, [blank, independent_faces(root, prior | dict(card_id="B")),
+                                    independent_faces(root, owner)])
     if expected:
         assert local.device_read_card("A", card | dict(evidence=PROOF))["price_ungraded"] == "30.00"
     else:

@@ -220,7 +220,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     The returned map is for this operation only. In particular, do not write its projection back
     to the catalogue. Restoring the original files must restore the saved readings and history.
     """
-    from card_grading import app_cards, confidence, copy_positions, grader, identity_review, specimens
+    from card_grading import activity, app_cards, confidence, copy_positions, grader, identity_review, specimens
 
     originals = specimens.original_cards(rows)
     roots = {originals[cid]["card_id"] for cid in only if cid in originals} if only is not None else None
@@ -228,6 +228,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
     copied = {cid for cid, _ in reused_photos(library, rows)}
+    copied.update(activity.shared_images(library, rows))
     disputed_pages, shared = page_identity.review(library, rows)
     copied.update(disputed_pages)
     groups, blocked = {}, {}

@@ -14,6 +14,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 from card_grading import (
+    activity,
     backup,
     calibration,
     capture,
@@ -970,6 +971,10 @@ class PipelineMixin:
         """
         _, rows = read_catalogue(self.library)
         held = identity_drafts.held_ids(self.library, rows)
+        shared = activity.shared_images(self.library, rows)
+        if any(r["card_id"] in shared and (batch is None or r["batch"] == batch) for r in rows):
+            job.say(activity.SHARED_SCAN)
+        held.update(shared)
         scoped = [row for row in rows if row["card_id"] not in held and (batch is None or row["batch"] == batch)]
         to_read = scoped if redo else [row for row in scoped if is_unread(row)]
         if not to_read:
@@ -1209,12 +1214,13 @@ class PipelineMixin:
                 if any(not row.get(capture.SIDES_COLUMN) for row in fresh):
                     # A background side correction would discard the draft tied to these scan bytes.
                     held = identity_drafts.held_ids(self.library, fresh)
+                    held.update(activity.shared_images(self.library, rows))
                     fresh = [row for row in fresh if row["card_id"] not in held]
                     unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
                 if unchecked:
                     job.say(f"Checking which side of {cards_of(unchecked)} is the front ...")
                     try:
-                        swapped = fix_sides(self.library, fresh)
+                        swapped = fix_sides(self.library, fresh, owners=rows)
                     finally:   # also when it fails halfway: images have changed places by then
                         write_catalogue(self.library, columns, rows)
                 else:

@@ -427,6 +427,14 @@ class CardApp(CardOpsMixin, PipelineMixin):
         for saved, view in zip(rows, cards, strict=True):
             copies.explain(view, saved)
         checks = repairs.queue(rows, identities, holds=holds)
+        if "pair" in holds.values():
+            shared = activity.shared_images(self.library, rows)
+            for item in checks:
+                if item["card_id"] in shared:
+                    item.update(kind="pair", reason=activity.SHARED_SCAN)
+            for item in identities["items"]:
+                if item["card_id"] in shared:
+                    item.update(status="review", check_pair=True, pair_hint=activity.SHARED_SCAN, can_read=False)
         flagged = {item["card_id"] for item in checks if item["kind"] == "pair"}
         for view in cards:
             if view["card_id"] in flagged:
@@ -542,6 +550,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         """
         gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
         held = identity_drafts.held_ids(self.library, rows)
+        held.update(activity.shared_images(self.library, rows))
         pending = {}
         if self._price_retry.is_file():
             pricable = [r for r in rows if r["card_id"] not in held and r.get("card_code")

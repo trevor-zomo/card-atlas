@@ -668,7 +668,8 @@ def apply(app, options) -> dict:
             activity.write_image(activity._path(app.library, rel), data)
             _verify_file(app.library, rel, expected[rel])
 
-        with activity.media(app.library, activity.image_paths(selected, [side]) | sources.keys()) as saved:
+        media = activity.image_paths(selected, [side]) | sources.keys()
+        with activity.media(app.library, media, editing=rows) as saved:
             for rel, data in sources.items():
                 install(rel, data)
             for row, checked in zip(selected, proposal.checks, strict=True):

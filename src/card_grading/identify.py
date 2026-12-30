@@ -803,6 +803,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         activity.recover(library)
         _, rows = read_catalogue(catalogue_path)
     held = identity_drafts.held_ids(library, rows)
+    shared = activity.shared_images(library, rows)
+    if any(r["card_id"] in shared and (batch is None or r["batch"] == batch) for r in rows):
+        say(activity.SHARED_SCAN)
+    held.update(shared)
     todo = [row for row in rows
             if row["card_id"] not in held and (batch is None or row["batch"] == batch)
             and needs_read(row, redo=redo)]
@@ -861,6 +865,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 columns, current = read_catalogue(catalogue_path)
                 turns, images = {}, set()
                 held_now = identity_drafts.held_ids(library, current)
+                held_now.update(activity.shared_images(library, current))
                 of_loads = sets.load_sets(current, checklist)
                 for row in current:
                     result, to_turn = results.get(row["card_id"], (None, {}))
@@ -894,7 +899,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                         turns[row["card_id"]] = turn
                         images |= activity.image_paths([row], [column.removesuffix("_file") for column in turn])
                 # the photos and what is known of them change together, or not at all: also when the app is closed
-                with activity.media(library, images, keep=False):
+                with activity.media(library, images, keep=False, editing=current):
                     return add_to(columns, current, results, turns, last)
 
         try:
