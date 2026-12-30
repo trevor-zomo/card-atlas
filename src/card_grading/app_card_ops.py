@@ -559,7 +559,8 @@ class CardOpsMixin:
         current = next((r for r in copies.rows if r["card_id"] == cid), row) if copies.plans else row
         view = card_view(current, settings, load_places(rows, self.library), finest_scans(copies.rows),
                          has_photo=cid in photo_groups(copies.rows),
-                         price_issues=prices.price_issues(self.library, [row], holds={cid: hold}), hold=hold)
+                         price_issues=prices.price_issues(self.library, [row], holds={cid: hold},
+                                                          catalogue_rows=rows), hold=hold)
         specimens.enrich(self.library, rows, [view], settings)
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,
                              library=self.library)
@@ -582,8 +583,11 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
+            owners = set()
             if identity_edit:
-                activity.require_unshared(self.library, rows, identity_review.linked_owners(rows, {card_id}))
+                owners = identity_review.linked_owners(rows, {card_id})
+                activity.require_unshared(self.library, rows, owners)
+                identity_review.require_reader_pages(self.library, rows, owners)
             if not mark_protected:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
@@ -662,14 +666,16 @@ class CardOpsMixin:
                 other["card_id"] for other in after.get(card_id, [row])
                 if (quote := _guide_quote(other)) and quote != before_quotes.get(other["card_id"], ())
             }
-            guarded = set(measured)
+            guarded = set(measured) | owners
             if identity_edit:
                 guarded.update(identity_review.linked_owners(rows, {card_id}))
             if repriced:
                 guarded.update(identity_review.linked_owners(rows, repriced))
+            verify = identity_review.commit_guard(self.library, rows, guarded,
+                                                  review_pages=identity_edit or bool(repriced))
             change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
                                         review=storage.queued_again({card_id}) if queued else None,
-                                        before_commit=identity_review.commit_guard(self.library, rows, guarded))
+                                        before_commit=verify)
             return self._card_result(row, rows) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:

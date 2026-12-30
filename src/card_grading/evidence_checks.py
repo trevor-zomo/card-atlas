@@ -253,6 +253,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     copied.update(activity.shared_images(library, rows) if shared_images is None else shared_images)
     disputed_pages, shared = page_identity.review(library, rows)
     copied.update(disputed_pages)
+    # Suspending a link pauses the transfer. It cannot resolve which
+    # physical copy owns a disputed page, even in a single-card query.
+    copied = duplicates.linked_owners(rows, copied)
     groups, blocked = {}, {}
     expected, present, all_captures = {}, {}, {}
     for row in rows:

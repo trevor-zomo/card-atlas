@@ -201,10 +201,26 @@ def _item(library, row: dict, record: dict, size: str | None = None, *, linked_k
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
-def _hold_pages(item: dict) -> None:
+def _page_hold_key(library: Path, disputed: set[str]) -> str:
+    """A page restored or exchanged elsewhere must reopen a deferred dispute."""
+    from card_grading import evidence_checks
+
+    media = evidence_checks.media_revision(library, catalogue.revision(library))
+    return "pages:" + hashlib.sha256(json.dumps([media, sorted(disputed)]).encode()).hexdigest()
+
+
+def _later_key(library: Path, rows: list[dict], cid: str) -> str:
+    linked = _linked_shared_key(library, rows, cid)
+    if linked:
+        return linked
+    disputed = identify_media.disputed_pages(library, rows)
+    return _page_hold_key(library, disputed) if cid in disputed else ""
+
+
+def _hold_pages(item: dict, *, keep_later: bool = False) -> None:
     # Existing clients already disable adoption of a shared image. The page flag
     # distinguishes conflicting originals from two references to one file.
-    item.update(status="review", check_pair=True, pair_hint=PAGE_DISPUTE, can_read=False,
+    item.update(status="later" if keep_later else "review", check_pair=True, pair_hint=PAGE_DISPUTE, can_read=False,
                 shared_image=True, page_dispute=True)
 
 
@@ -305,6 +321,7 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
     shared_in = activity.shared_images(library, rows) if shared is None else set(shared)
     graph_rows = catalogue_rows if catalogue_rows is not None else _catalogue_for_links(library, rows, shared_in)
     disputed = None
+    page_key = None
     groups = duplicates.copy_groups(graph_rows) if shared_in else {}
     linked_shared = linked_owners(graph_rows, shared_in) if shared_in else set()
     conflicts = None
@@ -343,7 +360,9 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
                 else:
                     _hold_shared(item)
         elif cid in disputed:
-            _hold_pages(item)
+            if record.get("later") and page_key is None:
+                page_key = _page_hold_key(library, disputed)
+            _hold_pages(item, keep_later=_effective_later(record, page_key or ""))
         else:
             if item["status"] == "suggested":
                 if checklist is None:
@@ -490,7 +509,8 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     groups = duplicates.copy_groups(graph_rows) if shared_in else {}
     linked_shared = linked_owners(graph_rows, shared_in) if shared_in else set()
     is_shared = cid in linked_shared
-    disputed = not is_shared and cid in identify_media.disputed_pages(app.library, graph_rows)
+    page_issues = set() if is_shared else identify_media.disputed_pages(app.library, graph_rows)
+    disputed = cid in page_issues
     direct_shared_flag = False
     linked_info = {}
     linked_key = ""
@@ -522,7 +542,8 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
     item = _item(app.library, row, record, size, linked_key=linked_key)
     if disputed:
-        _hold_pages(item)
+        _hold_pages(item, keep_later=bool(record.get("later") and
+                                          _effective_later(record, _page_hold_key(app.library, page_issues))))
         warning = PAGE_DISPUTE
     elif direct_shared_flag:
         _hold_shared(item)
@@ -867,7 +888,7 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
             if _retire_disputed_quote(row, record):
                 update = columns, rows
         elif action in ("later", "resume"):
-            linked_key = _linked_shared_key(app.library, rows, cid)
+            linked_key = _later_key(app.library, rows, cid)
             base = {k: v for k, v in record.items() if k != "linked_shared"}
             if action == "later":
                 record = base | {"signature": signature, "later": True} | (
@@ -876,7 +897,7 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
                 record = base | {"signature": signature, "later": False}
 
             def verify_linked() -> None:
-                if _linked_shared_key(app.library, rows, cid) != linked_key:
+                if _later_key(app.library, rows, cid) != linked_key:
                     raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
 
             extra = verify_linked
@@ -900,8 +921,9 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         change = activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                                  review=lambda db: identity_drafts.store(db, cid, record),
                                  before_commit=commit_guard(
-                                     app.library, rows, guarded, review_pages=True, observed=observed,
-                                     reviewed=reviewed, files=pre_files, intact=intact_rows, extra=extra),
+                                     app.library, rows, guarded, review_pages=action in ("stage", "confirm"),
+                                     observed=observed, reviewed=reviewed, files=pre_files,
+                                     intact=intact_rows, extra=extra),
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "activity_id": change, "confirmed": action == "confirm",
                 "price": row.get("price_ungraded") or "", "price_note": row.get("price_note") or ""}
