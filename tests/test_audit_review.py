@@ -179,14 +179,69 @@ def test_no_warning_from_an_unbound_unsupported_or_unknown_result():
         assert not reader_audit.warning(reader_audit.Finding("s", status, why, key))
 
 
-def _selection(root, row):
+def _selection(root, row, *, shared=False):
     cards = [row]
-    for cid, color in [("two", "orange"), ("three", "purple"), ("four", "lime")]:
+    for cid, color, reverse in [("two", "orange", "black"), ("three", "purple", "white"), ("four", "lime", "pink")]:
         image = "images/box/" + cid + ".jpg"
         (root / image).write_bytes(jpeg(color))
-        cards.append(row | dict(card_id=cid, front_file=image, price_product="", price_ungraded=""))
+        # The mixed audit needs four independent pairs. Also exercise the original
+        # shared-back fixture below, where none of the four is eligible for Vision.
+        back = row["back_file"]
+        if not shared:
+            back = "images/box/" + cid + "-back.jpg"
+            (root / back).write_bytes(jpeg(reverse))
+        cards.append(row | dict(card_id=cid, front_file=image, back_file=back, price_product="", price_ungraded=""))
     app.write_catalogue(root, [], cards)
     return cards
+
+
+@pytest.mark.parametrize("only", [(), ("test",)])
+def test_shared_back_excludes_all_owners_even_outside_the_selection(saved, only):
+    root, row, helper, log, responses = saved
+    prior = _selection(root, row, shared=True)
+    responses.extend([reply(verified_number="321"), reply(), reply(sure=False), reply(position="Kicker")])
+    before = catalogue.revision(root)
+    result = audit_review.run(root, helper, card_ids=only, flag_disputes=True)
+    assert result["counts"] == {"excluded": len(only) or 4}
+    assert not result["activity_id"] and not log and not history(root)
+    assert app.read_catalogue(root)[1] == prior and catalogue.revision(root) == before
+    assert prices.price_issues(root, prior) == {"test": prices.PAIR_QUOTE}
+
+
+@pytest.mark.parametrize("when", ["before", "during", "commit"])
+def test_shared_alias_on_another_row_cannot_justify_a_warning(saved, monkeypatch, when):
+    root, row, helper, log, responses = saved
+    prior = _selection(root, row)
+    before = catalogue.revision(root)
+
+    def collide():
+        other = root / prior[-1]["front_file"]
+        other.unlink()
+        other.hardlink_to(root / row["back_file"])
+        return reply(verified_number="321")
+
+    if when == "before":
+        collide()
+    if when == "commit":
+        store = activity._event
+
+        def event(*args, **kwargs):
+            store(*args, **kwargs)
+            collide()
+
+        monkeypatch.setattr(activity, "_event", event)
+    responses.append(collide if when == "during" else reply(verified_number="321"))
+
+    def check():
+        return audit_review.run(root, helper, card_ids=("test",), flag_disputes=True)
+
+    if when == "before":
+        assert check()["counts"] == {"excluded": 1} and not log
+    else:
+        with pytest.raises(ApiError, match="changed"):
+            check()
+    assert app.read_catalogue(root)[1] == prior
+    assert not history(root) and catalogue.revision(root) == before
 
 
 def test_mixed_batch_changes_only_the_two_conflicting_records_and_undoes_as_one(saved):

@@ -95,7 +95,9 @@ def _snapshot(library: Path) -> _Snapshot:
                                  WHERE s.voided_at IS NULL"""))
     if len({r.get("card_id") for r in rows}) != len(rows) or any(not r.get("card_id") for r in rows):
         raise ApiError(UNREADY)
-    reserved = drafts | capture.saved_targets(library, rows)
+    # Inspect all owners before selecting a batch. A shared image could be the
+    # reason two readings disagree, even if only one owner is being checked.
+    reserved = drafts | capture.saved_targets(library, rows) | activity.shared_images(library, rows)
     for row in rows:
         if (row["card_id"], row.get("scanned_at") or "") in sent:
             reserved.add(row["card_id"])
@@ -164,6 +166,10 @@ def run(library: Path, helper: Path, *, batch="", card_ids=(), flag_disputes=Fal
             rows = {row["card_id"]: row for row in current.rows}
 
             def check(ids):
+                # Another file can become an alias without changing the chosen
+                # row's bytes, its reader binding or the catalogue revision.
+                if set(ids) & activity.shared_images(root, current.rows):
+                    raise ApiError(CHANGED)
                 for cid in ids:
                     if observed[cid].binding and not audit.current(root, rows[cid], observed[cid]):
                         raise ApiError(CHANGED)
