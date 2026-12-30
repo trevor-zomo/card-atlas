@@ -15,7 +15,6 @@ from card_grading import (
     acquisition_positions,
     activity,
     assess,
-    boundary,
     capture,
     card_review,
     condition,
@@ -29,7 +28,6 @@ from card_grading import (
     match_evidence,
     miscut,
     prices,
-    print_frame,
     protection,
     reader_images,
     rescan_print,
@@ -528,12 +526,8 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
         if centring and "front" not in assessed.landmark_conflicts:
             centrings.append(centring.scaled(dpi / resolution))
             starts.append(scan_start(front) if cut_off and min(front.size) >= 50 else "")
-            if centring.framed and "front" not in print_conflicts:
-                _, plan = boundary.measurement_plan(front, bool(starts[-1]))
-                candidates = (starts[-1],) if starts[-1] else ()
-                checked = print_frame.check_front(front, plan, candidates, centring)
-                if checked and checked.get("conflict"):
-                    print_conflicts.add("front")
+            if "front" not in print_conflicts and confidence.disputed_front(front, centring, starts[-1]):
+                print_conflicts.add("front")
             if support:
                 edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))

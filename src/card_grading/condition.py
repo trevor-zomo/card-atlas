@@ -1013,6 +1013,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     bases: dict[str, float] = {}
     pass_corners, reviews = [], []
     landmark_conflicts = set()
+    mixed_models = set()
     models: dict[str, Centering] = {}
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
         # Use a separate result per face. A hypothetical feed edge is never another observation.
@@ -1026,8 +1027,9 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                                       if look is not None for corner in look.wear))
         fronts.append(pair["front"][0] if "front" in pair else None)
         for side, (centring, look) in pair.items():
-            if centring and (centring.landmark_conflict
-                             or not same_border_model(models.setdefault(side, centring), centring)):
+            if centring and not same_border_model(models.setdefault(side, centring), centring):
+                mixed_models.add(side)
+            if centring and (centring.landmark_conflict or side in mixed_models):
                 landmark_conflicts.add(side)
             base = bases.setdefault(side, resolution)
             if look is not None:
@@ -1039,7 +1041,12 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     # Preserve the distinction between an absent face and an image with no measurable outline.
     looked = {side: _together(found, supported[side]) if found else None
               for side, found in looks.items() if side in bases}
-    result = assess_looks(looked, resolutions, any(scan[2] for scan in scans))
+    # A face without a usable outline can still contradict the border model.
+    # Keep the measured wear, even when only one pass contributes corners.
+    # An isolated landmark warning still allows a separate condition reading.
+    agreed = {side: replace(look, centring=None) if look is not None and side in mixed_models else look
+              for side, look in looked.items()}
+    result = assess_looks(agreed, resolutions, any(scan[2] for scan in scans))
     conflicts = []
     if support and len(scans) > 1:
         for side, merged in looked.items():

@@ -8,6 +8,7 @@ from math import prod
 from typing import NamedTuple
 
 from card_grading import (
+    boundary,
     capture,
     centering,
     condition,
@@ -15,6 +16,7 @@ from card_grading import (
     grade_explanation,
     miscut,
     prices,
+    print_frame,
     protection,
     scan_backing,
     scans,
@@ -35,6 +37,17 @@ SCALE_ISSUE = CaptureIssue("inspect", "Check the scan resolution before relying 
 PAIR_ISSUE = CaptureIssue("verify", grade_explanation.PAIR_ADVICE)
 
 
+def disputed_front(front, centre: centering.Centering, start: str) -> bool:
+    """Apply the same front landmark check to the recorded and alternative feed edges."""
+    if centre.landmark_conflict:
+        return True
+    if not centre.framed:
+        return False
+    _, plan = boundary.measurement_plan(front, bool(start))
+    checked = print_frame.check_front(front, plan, (start,) if start else (), centre)
+    return bool(checked and checked.get("conflict"))
+
+
 def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
                 support: list[dict[str, set[str]]] | None = None) -> str:
     """Replay only tied feed edges. Keep the primary result first, including a missing grade.
@@ -53,25 +66,32 @@ def check_edges(scans: list[tuple], dpi: float, ceiling: int | None, *,
     if count > MAX_EDGE_COMBINATIONS:
         return "null"
     results = [ceiling]
+    disputed = {}
     cases = product(*choices)
     next(cases)  # The normal grader has already evaluated the first combination.
     for case in cases:
         pairs = list(zip(case[::2], case[1::2], strict=True))
         trial, borders, edges = [], [], []
+        conflict = False
         for i, (front, back, cut, centre, resolution) in enumerate(scans):
             if pairs[i][0] != choices[2 * i][0]:
                 centre = centering.measure_centering(front, pairs[i][0])
             if centre is not None:
+                key = (i, pairs[i][0])
+                if key not in disputed:
+                    disputed[key] = disputed_front(front, centre, pairs[i][0])
+                conflict |= disputed[key]
                 borders.append(centre.scaled(dpi / resolution))
                 if support:
                     edges.append(support[i]["front"])
             trial.append((front, back, cut, centre, resolution))
         combined = centering.combined(borders, support=edges)
         evidence = {"support": support} if support else {}
-        measured = condition.assess_scans(trial, dpi, feed_edges=pairs, **evidence).columns()
+        assessed = condition.assess_scans(trial, dpi, feed_edges=pairs, **evidence)
+        measured = assessed.columns()
         if combined is not None:
             measured["centering_worst"] = f"{combined.worst:.0f}"
-        grade = prices.scan_grade(measured)
+        grade = None if conflict or assessed.landmark_conflicts else prices.scan_grade(measured)
         if grade not in results:
             results.append(grade)
     return json.dumps(results, separators=(",", ":"))
