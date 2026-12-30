@@ -139,7 +139,9 @@ def test_f3a_mixed_fill_with_real_worn_corner_preserves_damage_while_withholding
 @pytest.mark.parametrize("worn_corner,expected_grade,expected_edges", [
     ("top-left", 5, "[5,9]"),
     ("bottom-right", 5, "[5,9]"),
-    ("bottom-left", 5, "[5]"),
+    # Every hypothesis sees this damaged corner. The only other tip
+    # changes with the feed, so it cannot grant the one-corner allowance.
+    ("bottom-left", 4, "[4,5]"),
     ("top-right", 9, "[9]"),  # Shared by both tied edges (right and top): excluded under every hypothesis.
 ])
 @pytest.mark.parametrize("turn", [0, 90, 180, 270])
@@ -156,7 +158,17 @@ def test_f3b_tied_framed_corners_keep_true_wear_and_rotation_invariance(
     assert res["condition_grade"] == str(expected_grade)
     assert prices.scan_grade(res) == expected_grade
     assert res[confidence.EDGE_COLUMN] == expected_edges
-    if expected_grade == 5:
+    if worn_corner == "bottom-left":
+        assert res["corners_seen"] == "1"
+        # If either direction is independently established, both tips are real.
+        candidates = centering.scan_start_candidates(f)
+        assert len(candidates) == 2
+        for edge in candidates:
+            fixed = f.copy()
+            scans.mark_edge(fixed, edge)
+            measured = app_cards.measure_images([(fixed, b, True, 300)], 300)
+            assert measured["corners_seen"] == "2" and prices.scan_grade(measured) == 5
+    if expected_grade in (4, 5):
         assert float(res["corner_wear"]) > 1.0
     else:
         assert float(res["corner_wear"]) < 0.1

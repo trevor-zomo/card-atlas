@@ -883,7 +883,7 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
         measured_vals = [m for m in measures.values() if m is not None]
         back_uncertain_model = (
             side == "back" and resolved is not None and not resolved.landmark_conflict
-            and (len(measured_vals) < len(candidates)
+            and ((len(measured_vals) < len(candidates) and resolved.made_up)
                  or (len(measured_vals) > 1
                      and any(not same_border_model(measured_vals[0], m) for m in measured_vals[1:])))
         )
@@ -898,6 +898,12 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
                 out.centring = outline_centring
             outlines[edge] = out
             tied_looks[edge] = _build_look(out, edge, side, dpi)
+        # Candidate-only locations may expose damage. They cannot act as
+        # corroborating clean tips when ranking or combining the passes.
+        common = _common_sites(tied_looks, "wear")
+        for edge, option in tied_looks.items():
+            if option:
+                tied_looks[edge] = replace(option, provisional=frozenset(option.wear) - common)
         chosen = min(candidates, key=lambda edge: _look_rank(side, tied_looks[edge], True))
         return _Face(face.pixels, face_centring, outlines[chosen], plan, tilt, chosen, tied_looks)
     if plan or centring is None:
@@ -1148,9 +1154,11 @@ def _together(looks: list[Look], support: list[set[str]] | None = None) -> Look:
     starts = {look.start for look in looks}
     centrings = [look.centring for look in looks if look.centring is not None]
     edges = [s for look, s in zip(looks, support, strict=True) if look.centring is not None] if support else None
+    wear = mean([look.wear for look in looks])
+    provisional = frozenset(wear).difference(*(look.confirmed_corners for look in looks))
     return Look(combined(centrings, support=edges), starts.pop() if len(starts) == 1 else "",
-                mean([look.wear for look in looks]), mean([look.corner_marks for look in looks]),
-                mean([look.edge_marks for look in looks]))
+                wear, mean([look.corner_marks for look in looks]), mean([look.edge_marks for look in looks]),
+                provisional=provisional)
 
 
 def measurement_caps(side: str, look: Look) -> dict[tuple[str, str], int]:
@@ -1160,7 +1168,10 @@ def measurement_caps(side: str, look: Look) -> dict[tuple[str, str], int]:
     # and one corner of a scan reads a little high by itself (the one in the scanner's shadow)
     grades = sorted((_allowed(value, CORNER_LIMITS), value, name) for name, value in look.wear.items())
     for place, (grade, _, name) in enumerate(grades):
-        if place == 0 and len(grades) > 1:
+        # A hypothetical sharp tip must never improve the cap from a
+        # confirmed worn one. Preserve the separate worst-case wear trial
+        # when the damage itself is provisional.
+        if place == 0 and len(grades) > 1 and (name in look.provisional or len(look.confirmed_corners) > 1):
             grade = min(grade + 1, grades[1][0])
         caps["wear", name] = grade
     for name, value in look.corner_marks.items():
@@ -1370,8 +1381,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
         grade = result.grade
         # A full interior frame independently observed under every hypothesis
         # can still set a provisional ceiling. A plain clipped border cannot.
-        fixed_frame = any(c and c.framed and not (c.made_up or c.landmark_conflict or c.tied_edges)
-                          for c in fronts)
+        fixed_frame = any(_fixed_frame(c) for c in fronts)
         if not front_count and not fixed_frame and grade and grade > MAX_GRADE_FRONT_UNSEEN:
             grade = None
         if grade == 10 and (front_count < 4 or back_count != 4):
@@ -1406,6 +1416,11 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                    conflicts=tuple(dict.fromkeys(conflicts)), reviews=edge_review.columns(reviews))
 
 
+def _fixed_frame(centre: Centering | None) -> bool:
+    """The print frame itself must be independent of every feed hypothesis."""
+    return bool(centre and centre.framed and not (centre.made_up or centre.landmark_conflict or centre.tied_edges))
+
+
 def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_off: bool) -> Condition:
     """Apply the same condition rules to combined measurements and isolated inspection trials."""
     seen = {side: look for side, look in looked.items() if look is not None}
@@ -1424,7 +1439,9 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
     notes += [NOTE_FRONT_UNSEEN if side == "front" else f"the {side} could not be looked at"
               for side, look in looked.items() if look is None]
     grade: int | None
-    if not corners_seen or seen["front"].centring is None:
+    front = seen.get("front")
+    frame_limit = front and front.provisional and _fixed_frame(front.centring)
+    if not front or front.centring is None or (not corners_seen and not frame_limit):
         # With no measurable picture border, corner shape can still rule out
         # high grades. Missing border evidence cannot support a high estimate.
         if corners_seen:
