@@ -436,14 +436,29 @@ function labelCornerSources(sources, cards, face, turned, columns) {
       const {cells, data} = columns[index];
       if (data.side !== face || data.scale_warning || facts.image_sha256 !== data.image_sha256 ||
           facts.measured.length !== data.corners_seen) return false;
+      const provisional = data.provisional_corners ?? [], candidates = data.cut_edge_candidates;
+      if (!valid(provisional)) return false;
+      if (provisional.length && (!Array.isArray(candidates) || candidates.length < 2 ||
+          new Set(candidates).size !== candidates.length ||
+          !candidates.every(edge => ["top","right","bottom","left"].includes(edge)))) return false;
       for (const [i, [code]] of CORNERS.entries()) {
         const key = comparisonCorner(code, index === 1 && turned);
-        const point = data.corners[key]?.point;
-        if (!facts.measured.includes(key)) {
+        const tip = data.corners?.[key], point = tip?.point;
+        const possible = provisional.includes(key);
+        if (possible !== (tip?.provisional === true)) return false;
+        const measured = facts.measured.includes(key);
+        if (!measured && !possible) {
           if (point !== null) return false;
           continue;
         }
         if (!Array.isArray(point) || point.length !== 2 || !point.every(Number.isFinite)) return false;
+        // A possible tip can have source pixels for inspection. It must
+        // never receive a measurement or a backing label.
+        if (provisional.length && candidates.some(edge => key.includes(edge[0])) !== possible) return false;
+        if (possible) {
+          if (measured) return false;
+          continue;
+        }
         // Count each physical corner once, in the orientation of the original.
         seen.add(code);
         if (facts.backed.includes(key)) supported.add(code);

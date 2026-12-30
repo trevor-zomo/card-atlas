@@ -2486,6 +2486,40 @@ async function verifyPaperGuides() {
         image_sha256:hash(owner.card_id,face), extra_rows};
     }
     const sources = owner => ({front:source(owner,"front"), back:source(owner,"back")});
+    // An uncertain point can be inspected, but never billed as backed.
+    const compare = run("labelCornerSources");
+    function tiedPair() {
+      const pair = {version:1, target:sources(first), scan:sources(repeat)};
+      Object.assign(pair.target.back, {measured:["bl"], backed:[], review:[]});
+      const columns = [first, repeat].map((item, i) => ({
+        cells:Array.from({length:4}, () => page.document.createElement("td")),
+        data:{side:"back", image_sha256:hash(item.card_id,"back"), corners_seen:i ? 2 : 1,
+          cut_edge_candidates:i ? ["top"] : ["top", "right"], provisional_corners:i ? [] : ["br"],
+          corners:{tl:{point:null}, tr:{point:null}, bl:{point:[3,4]}, br:{point:[8,4],provisional:!i}}}
+      }));
+      return {pair, columns};
+    }
+    {
+      const {pair, columns} = tiedPair();
+      assert.match(compare(pair, [first,repeat], "back", false, columns), /2\/4 back corners measured/);
+      assert.equal(columns[0].cells.filter(c => words(c)).length, 1);
+    }
+    for (const corrupt of [
+      (d, p) => { d.corners_seen++; p.measured.push("br"); p.backed.push("br"); },
+      d => { d.provisional_corners = []; },
+      d => { d.corners.br.provisional = false; },
+      d => { d.corners.br.point = [Infinity, 4]; },
+      d => { d.provisional_corners.push("br"); },
+      d => { d.corners.br.point = null; },
+      d => { d.cut_edge_candidates = ["top"]; },
+      d => { d.cut_edge_candidates = ["top", "top"]; },
+      d => { d.cut_edge_candidates = ["top", "left"]; },
+    ]) {
+      const {pair, columns} = tiedPair();
+      corrupt(columns[0].data, pair.target.back);
+      assert.equal(compare(pair, [first,repeat], "back", false, columns), false);
+      assert.ok(columns.every(col => col.cells.every(c => !words(c))));
+    }
     page.fetch = async url => {
       const scan = url.includes("two") ? repeat : opposite;
       if (url.startsWith("/api/rescans/alignment?")) {

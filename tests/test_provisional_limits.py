@@ -43,6 +43,20 @@ def test_clean_or_omitted_provisional_corner_does_not_raise_the_limit(turn):
         assert view["defects"]["ceiling"] == prices.scan_grade(result) == 5
         assert view["defects"]["corners"][tentative]["without_wear"] == 5
         assert result["condition_grade"] == "5"
+        assert not any(t.get("wear_allowance") for t in view["defects"]["corner_analysis"].values())
+
+
+def test_allowance_label_tracks_the_actual_wear_limit():
+    stock = body()
+    back = paper(100, 100, reverse=True).resize((767, 1067))
+    scans.mark_edge(back, "top")
+    for position, treated in (("top-left", True), ("bottom-left", False)):
+        face = _wear_corner(stock, position, 10, COOL_BACKING)
+        front = ImageOps.expand(face, (14, 3, 3, 14), COOL_BACKING)
+        detail = defects.inspect(front, 300, "front", cut_off=True, other=back)["defects"]
+        code = "tl" if position == "top-left" else "bl"
+        assert detail["corner_analysis"][code]["wear_allowance"] is treated
+        assert detail["corner_analysis"][code]["wear_cap"] == (6 if treated else 5)
 
 
 @pytest.mark.parametrize("dpi,cap", [(600, 9), (300, 7)])

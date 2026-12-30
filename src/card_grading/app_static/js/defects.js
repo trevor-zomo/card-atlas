@@ -209,7 +209,8 @@ function defectInspector(data, refresh, photos = {}, card = {}) {
         }
       }
       if (analysis && analysis.marks_cap == null && analysis.findings.length) details.push(text("Shape only. Color was not assessed."));
-      if (analysis && data.corners_seen > 1) details.push(text("Wear caps include the one-corner allowance."));
+      if (analysis?.wear_allowance === true)
+        details.push(text("This wear cap includes the one-corner allowance."));
       details.push(text("Each row tests one measurement. A tie can keep the ceiling unchanged."));
     }
     if (support(active) != null) details.push(text("The support percentage measures the edge fit. It does not predict a grade."));
