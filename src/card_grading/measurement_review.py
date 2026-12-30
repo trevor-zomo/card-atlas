@@ -299,7 +299,15 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
     # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
     if (not receipt_only and review["action"] == "rescan"
             and (before or is_stale(old) or old.get("corners_seen"))):
-        return review["advice"], lost
+        # Correcting a false count on a verified archive must leave its
+        # missing backing visible and grading paused. This is a review of
+        # the stored result, never approval of the capture or another feed.
+        if not (unverified_prior and _lost_corners(old, new) and review["ai_paused"]
+                and grader.archived_pair(new) and new.get(scan_backing.ASSESSMENT)
+                and not new.get(scan_backing.MEASURE_MEDIA) and not new.get(scan_backing.CONFLICT)
+                and all((confidence._count(new.get(k)) or 0) >= 2 for k in ("corners_seen", "back_corners_seen"))
+                and scan_backing.advice(new) == ("rescan", review["advice"])):
+            return review["advice"], lost
     if before and after > before and review["level"] in ("low", "unrated"):
         return "There is too little evidence to raise this limit.", lost
     return backing_issue(old, new), []
@@ -336,6 +344,49 @@ def _unchanged_direct_replay(library: Path, row: dict, after: dict) -> bool:
         return False
     key = scan_backing.assessment_key(row, row | {stamp: ""})
     return row.get(stamp) == hashlib.sha256((source + key).encode()).hexdigest()
+
+
+def _corrective_measurement(library: Path, group: list[dict], after: dict) -> bool:
+    """Distinguish a disputed prior count from evidence that a recheck has lost a real corner."""
+    row = group[0]
+    prior = row.get(scan_backing.MEASURE_MEDIA)
+    updated = after.get(scan_backing.MEASURE_MEDIA)
+    if not _lost_corners(row, after) and (not prior or len(group) != 1 or not updated):
+        return False
+    if prior:
+        # A surviving participant's own stamp is insufficient if its result
+        # also used a missing or now protected pass.
+        if protection.receipts_within_group(library, row, group, check_individual=True):
+            return False
+        if len(group) == 1 and _unchanged_direct_replay(library, row, after):
+            return False
+    elif (row.get(scan_backing.ASSESSMENT) or row.get("source_digest") or row.get("folder_originals")
+          or any(row.get(side + suffix) for side in ("front", "back") for suffix in (
+              "_input_sha256", "_crop_sha256", "_original"))):
+        # A legacy record with original page references has independent
+        # evidence. Never retire its requested sites on a count alone.
+        return False
+    if len(group) > 1:
+        return evidence_checks.joint_measurement(library, [scan | after for scan in group])
+    new = row | after
+    if updated:
+        return grader.measurement_binding(library, new) == (updated, False)
+    return bool(grader.archived_pair(new) and not capture.intake_cut(new)
+                and (new.get("front_backing") or new.get("back_backing"))
+                and intact_sources(library, new) and not scan_backing.issue(new)
+                and after.get(scan_backing.ASSESSMENT) == scan_backing.assessment_key(new, new))
+
+
+def _loses_prior_evidence(group: list[dict], after: dict) -> bool:
+    """A shared change replaces the findings on every contributing scan."""
+    for scan in group:
+        if old := _limit(scan):
+            current = _limit(scan | after)
+            if not current or current > old:
+                return True
+        if _weaker_condition(scan, after) or backing_issue(scan, after):
+            return True
+    return False
 
 
 def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
@@ -376,17 +427,10 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         and all((row.get(k) or "") == v for k, v in after.items()
                 if k not in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
     )
-    # Keep legitimate earlier receipt versions in force. Only the current,
-    # independently measured single pass can replace an unverifiable reading.
-    prior = row.get(scan_backing.MEASURE_MEDIA)
-    updated = after.get(scan_backing.MEASURE_MEDIA)
-    unverified_prior = bool(
-        len(scans) == 1 and not guided and prior and updated
-        and grader.measurement_key(library, row) not in scan_backing.receipt_parts(prior)
-        and grader.measurement_binding(library, new) == (updated, False)
-        and not _unchanged_direct_replay(library, row, after)
-    )
+    unverified_prior = not guided and _corrective_measurement(library, scans, after)
     blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior)
+    if not blocked and unverified_prior and _loses_prior_evidence(scans[1:], after):
+        blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
     sites = lost or missing_sites(new)
     hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
             and all(not value for key, value in after.items() if key != scan_backing.COLUMN)
@@ -413,6 +457,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     if unverified_prior:
         reason = ("The earlier result could not be verified. Compare the saved images "
                   "before accepting this measurement. " + reason)
+        if review["action"] == "rescan" and not blocked:
+            reason += " This correction still needs a rescan. " + review["advice"]
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
             "old": _limit(row), "new": _limit(new),
             "reason": blocked or reason, "unverified_prior": unverified_prior,
@@ -474,8 +520,11 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
-    if (change.get("state") == "pending" and change.get("unverified_prior")
-            and _weaker_condition(group[0], proposed)):
+    # Older previews may predate the correction flag. Check the saved
+    # evidence and all participating rows again before display and apply.
+    if (change.get("state") == "pending"
+            and (change.get("unverified_prior") or _corrective_measurement(library, group, proposed))
+            and _loses_prior_evidence(group, proposed)):
         return True
     if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
         return True
