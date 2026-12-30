@@ -141,7 +141,7 @@ def pair_digest(library: Path, row: dict) -> str:
             if not relative.is_relative_to("images") or ".." in relative.parts or path.resolve() != path:
                 return ""
             stamp = scanner_evidence.file_stamp(path)
-            if not stamp or not (digest := scanner_evidence._digest_at(path, stamp)):
+            if not stamp or not stamp[2] or not (digest := scanner_evidence._digest_at(path, stamp)):
                 return ""
             digests.append(digest)
         if digests[0] == digests[1]:

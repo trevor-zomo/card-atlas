@@ -820,12 +820,17 @@ def intact_originals(library: Path, row: dict) -> bool:
 
 
 def _library_file(library: Path, relative: str | None) -> Path | None:
-    """Resolve an existing file strictly inside ``library``."""
+    """Use the named working file. A link cannot stand in for a missing face."""
     if not relative:
         return None
     try:
-        path = (library / relative).resolve()
-        return path if path.is_relative_to(library.resolve()) and path.is_file() else None
+        root = library.resolve()
+        name = Path(relative)
+        path = root / name
+        if name.is_absolute() or ".." in name.parts or path.resolve() != path:
+            return None
+        stamp = scanner_evidence.file_stamp(path)
+        return path if stamp and stamp[2] else None
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -864,13 +869,13 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             cut_off = capture.intake_cut(scan) if linked else capture.is_cut_off(scan)
             front_path = _library_file(library, scan.get("front_file"))
             if not front_path:
-                return {scan_backing.COLUMN: "missing"} if peers else {}
+                return {scan_backing.COLUMN: "missing"} if peers or scan.get("front_file") else {}
             back_path = _library_file(library, scan.get("back_file"))
-            if peers and not back_path:
+            if (peers or scan.get("back_file")) and not back_path:
                 return {scan_backing.COLUMN: "missing"}
             if seal_media:
                 keys.append(grader.measurement_source(library, scan))
-                if peers and not keys[-1]:
+                if (peers or back_path) and not keys[-1]:
                     return {scan_backing.COLUMN: "missing"}
             front, back = Image.open(front_path), None
             opened.append(front)

@@ -274,6 +274,14 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
               and (row.get("corners_seen") or row.get("ai_grade"))
               and not grader.pair_digest(library, row)):
             blocked.setdefault(root, "missing")
+        # An unmeasured pair may need the reader to detect a repeated face.
+        # Check file availability separately. Guided capture can still record
+        # its protected repair result, never a grade, for a missing extra pass.
+        elif (row.get("front_file") and row.get("back_file")
+              and not row.get("source_digest") and not row.get("folder_originals")
+              and (grading or not row.get("rescan_step"))
+              and not all(app_cards._library_file(library, row[side + "_file"]) for side in ("front", "back"))):
+            blocked.setdefault(root, "missing")
         elif scan_backing.issue(row):
             blocked.setdefault(root, "missing")
         elif row.get(scan_backing.COLUMN) == "scale" or inconsistent_scale(library, row):
