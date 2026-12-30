@@ -2037,16 +2037,22 @@ public struct GradingHistory: Decodable, Sendable {
 
     /// A linked scan with separate history may have a different specimen and no group members.
     /// Keep that history readable only for the requested capture and its own blocked records.
-    public func access(for card: Card) -> Access? {
+    public func access(for card: Card, ownershipIssue: String? = nil) -> Access? {
         guard !cardID.isEmpty, cardID == card.cardId, !captureID.isEmpty, captureID == card.captureID,
               !specimenID.isEmpty else { return nil }
         let regular = matchingCapture && specimenID == card.specimenID
         guard regular || separateHistory else { return nil }
+        let hold = card.positionIssue ?? ownershipIssue ?? card.sharedImageNotice
+            ?? (card.gradeReview?.action == "verify"
+                ? "Check both faces before recording a PSA submission or return."
+                : nil)
         let warning: String
         if !blocked.isEmpty {
             warning = blocked
         } else if let issue = card.gradingIssue {
             warning = issue
+        } else if let hold {
+            warning = hold
         } else if version.isEmpty || (latest != nil && !ownsLatest) ||
                     (latest?.status ?? "") != (card.gradingStatus ?? "") {
             warning = "The PSA record changed. Reload the collection before editing it."
@@ -2057,7 +2063,7 @@ public struct GradingHistory: Decodable, Sendable {
         return .init(warning: warning,
                      canSubmit: regular && warning.isEmpty && (active == nil || active == "returned"),
                      canReturn: regular && warning.isEmpty && ownsLatest && active == "submitted",
-                     canVoid: ownsLatest && !version.isEmpty && (warning.isEmpty || !blocked.isEmpty || card.hasGradingConflict))
+                     canVoid: ownsLatest && !version.isEmpty && (warning.isEmpty || !blocked.isEmpty || card.hasGradingConflict || hold != nil))
     }
 
     /// Enforce confirmation and the original owning record even if a stale control is tapped.
@@ -2082,11 +2088,14 @@ public struct GradingHistory: Decodable, Sendable {
 
 extension Card {
     /// SwiftUI uses the same key to discard an open editor and to reject late replies.
-    public func gradingHistoryKey(source: String, imageVersion: Int, online: Bool) -> [String] {
+    public func gradingHistoryKey(source: String, imageVersion: Int, online: Bool,
+                                  ownershipIssue: String? = nil) -> [String] {
         [source, cardId, String(imageVersion), String(online), specimenID ?? "", captureID ?? "",
          activityID ?? "", editVersion ?? "", imageRevision ?? "", scannedAt, frontFile, backFile,
          frontOriginal, backOriginal, year, brand, player, cardNumber, cardCode, dpi,
-         gradingStatus ?? "", gradingConflict ?? "", location?.title ?? "", protection, duplicate, sameAs]
+         gradingStatus ?? "", gradingConflict ?? "", location?.title ?? "", protection, duplicate, sameAs,
+         sharedImage == true ? "shared" : "", pageDispute == true ? "page_dispute" : "",
+         sharedFaces ?? "", gradeReview?.action ?? "", positionIssue ?? "", ownershipIssue ?? ""]
     }
 }
 

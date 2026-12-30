@@ -157,10 +157,18 @@ struct GradingDecisionView: View {
                 .font(.note).foregroundStyle(AppColors.muted)
             NoticeBanner(text: FeederReview.displayAdvice(sharedIssue ?? card.currentEvidenceNote(item.reason)),
                          tone: ownershipHeld ? .warn : .accent)
-            GradeFacts([("Your grade", card.ownGrade.isEmpty ? "—" : card.ownGrade),
+            let manualHeld = ownershipHeld && card.hasManualPrices && !card.hasUnconfirmedPrice
+            let rawText: String = {
+                if ownershipHeld {
+                    guard manualHeld, let raw = item.raw else { return "—" }
+                    return gradeCash(raw) + " (manual)"
+                }
+                return gradeCash(item.raw)
+            }()
+            GradeFacts([("Your grade", ownershipHeld ? "—" : (card.ownGrade.isEmpty ? "—" : card.ownGrade)),
                         ("AI estimate", paused ? "Paused" : card.gradeReview?.prediction.map(String.init) ?? "—"),
                         ("Scan limit", paused ? "—" : card.gradeReview?.ceiling.map(String.init) ?? "—"),
-                        ("Raw price", gradeCash(item.raw))])
+                        ("Raw price", rawText)])
             if !card.scanLimitReason.isEmpty {
                 Text(card.scanLimitReason).font(.reading).foregroundStyle(AppColors.muted)
             }
@@ -240,6 +248,7 @@ struct GradingDecisionView: View {
     private var scenarios: some View {
         SectionCard(padding: 16) {
             let supported = !ownershipHeld && item.supportsProceeds(for: card)
+            let manualHeld = ownershipHeld && card.hasManualPrices && !card.hasUnconfirmedPrice
             Text("Grading vs. raw").font(.heading)
             Text(gradeCash(item.cost) + (included ? " including this copy’s share of shipping and insurance." :
                     " grading fee before shipping and insurance."))
@@ -248,15 +257,16 @@ struct GradingDecisionView: View {
                 Grid(alignment: .trailing, horizontalSpacing: 13, verticalSpacing: 11) {
                     GridRow {
                         Text("PSA")
-                        Text("Price")
+                        Text(manualHeld ? "Manual price" : "Price")
                         Text("Net")
                         Text("Vs. raw")
                     }.font(.note.bold()).foregroundStyle(AppColors.muted)
                     ForEach(item.ladder) { row in
-                        let above = item.aboveLimit(row, for: card)
+                        let above = ownershipHeld ? false : item.aboveLimit(row, for: card)
+                        let shownPrice = ownershipHeld && !manualHeld ? nil : row.price
                         GridRow {
                             Text("\(row.grade)" + (above ? "*" : ""))
-                            Text(gradeCash(row.price))
+                            Text(gradeCash(shownPrice))
                             Text(gradeCash(supported && !above ? row.net : nil))
                             Text(gradeCash(supported && !above ? row.gain : nil, signed: true)).fontWeight(.semibold)
                         }.font(.item.monospacedDigit()).foregroundStyle(above ? AppColors.muted : AppColors.ink)
@@ -267,12 +277,18 @@ struct GradingDecisionView: View {
             if supported {
                 GradeFacts([("Break even", item.breakEven.map { "PSA \($0)" } ?? "—"),
                             ("Gain of \(gradeCash(data.target))", item.targetGrade.map { "PSA \($0)" } ?? "—")])
+            } else if manualHeld {
+                Text("Manual prices only. Confirm both faces before relying on a grading gain or target grade.")
+                    .font(.reading).foregroundStyle(AppColors.muted)
+            } else if ownershipHeld {
+                Text("Prices and grading gains are paused until both faces are confirmed.")
+                    .font(.reading).foregroundStyle(AppColors.muted)
             } else {
                 Text("Guide prices only. The current evidence cannot support a grading gain or a target grade.")
                     .font(.reading).foregroundStyle(AppColors.muted)
             }
             Text("A dash means no supported value." +
-                 (item.ladder.contains { item.aboveLimit($0, for: card) } ? " * Above the measured limit." : ""))
+                 (!ownershipHeld && item.ladder.contains { item.aboveLimit($0, for: card) } ? " * Above the measured limit." : ""))
                 .font(.note).foregroundStyle(AppColors.muted)
         }
     }

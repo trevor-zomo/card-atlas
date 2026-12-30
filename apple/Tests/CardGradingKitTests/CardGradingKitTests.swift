@@ -3441,4 +3441,57 @@ extension CardGradingKitTests {
         #expect(updated.latest == nil && updated.records.first?.historicalTitle == "Voided submission")
         await #expect(throws: APIError.self) { _ = try await api.gradingHistory("wrong") }
     }
+
+    @Test("Grading history keys and access update on shared, page-dispute, verify and linked holds while preserving void")
+    @MainActor func gradingHistoryUpdatesOnOwnershipHolds() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+
+        let clean = try returnCard(["grading_status": "returned", "grading_conflict": ""], omit: ["review_summary"])
+        let submitted = try returnCard(["grading_status": "submitted", "grading_conflict": ""], omit: ["review_summary", "location"])
+        let returned = try returnedHistory(["blocked": ""])
+        let pending = try returnedHistory(["blocked": ""], record: ["id": "pending", "card_id": "A", "status": "submitted"])
+
+        // Positive baseline: clean card permits submit/return and produces a stable key.
+        store.state.cards = [clean]
+        let baseKey = clean.gradingHistoryKey(source: "local", imageVersion: 1, online: true)
+        let baseStoreKey = store.gradingHistoryKey(for: clean)
+        let cleanAccess = try #require(store.gradingHistoryAccess(returned, for: clean))
+        #expect(cleanAccess.warning.isEmpty && cleanAccess.canSubmit && cleanAccess.canVoid)
+        let pendingAccess = try #require(pending.access(for: submitted))
+        #expect(pendingAccess.warning.isEmpty && pendingAccess.canReturn && pendingAccess.canVoid)
+
+        // Direct shared_image, page_dispute, shared_faces, verify action and position_conflict invalidate key and block submit/return.
+        let heldVariants: [[String: Any]] = [
+            ["shared_image": true],
+            ["page_dispute": true],
+            ["shared_faces": "A front · B back"],
+            ["grade_review": ["action": "verify", "ai_paused": true]],
+            ["position_conflict": true],
+        ]
+        for fields in heldVariants {
+            let held = try returnCard(["grading_status": "returned", "grading_conflict": ""].merging(fields) { _, v in v },
+                                      omit: ["review_summary"])
+            #expect(held.gradingHistoryKey(source: "local", imageVersion: 1, online: true) != baseKey)
+            let access = try #require(returned.access(for: held))
+            #expect(!access.warning.isEmpty && !access.canSubmit && !access.canReturn && access.canVoid)
+            let heldSubmitted = try returnCard(["grading_status": "submitted", "grading_conflict": ""].merging(fields) { _, v in v },
+                                               omit: ["review_summary", "location"])
+            let returnAccess = try #require(pending.access(for: heldSubmitted))
+            #expect(!returnAccess.warning.isEmpty && !returnAccess.canReturn && returnAccess.canVoid)
+        }
+
+        // Linked rescan shared hold updates store.gradingHistoryKey and blocks submit/return while keeping void accessible.
+        store.state.cards = [
+            clean,
+            Card(cardId: "A_rescan", batch: "box01", sameAs: "A", duplicate: "rescan",
+                 sharedImage: true, sharedFaces: "A_rescan back · Z front"),
+        ]
+        #expect(store.gradingHistoryKey(for: clean) != baseStoreKey)
+        let linkedAccess = try #require(store.gradingHistoryAccess(returned, for: clean))
+        #expect(linkedAccess.warning.contains("A_rescan back · Z front"))
+        #expect(!linkedAccess.canSubmit && !linkedAccess.canReturn && linkedAccess.canVoid)
+    }
 }

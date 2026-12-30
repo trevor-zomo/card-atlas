@@ -209,7 +209,7 @@ struct CardCenteringSectionView: View {
                 }
                 Spacer()
                 HStack(spacing: 6) {
-                    if let geom = inspectGeometry, geom.measured, let label = geom.methodDisplayLabel, geom.method != "classic" {
+                    if !held, let geom = inspectGeometry, geom.measured, let label = geom.methodDisplayLabel, geom.method != "classic" {
                         PillBadge(
                             text: label,
                             tone: .neutral,
@@ -273,9 +273,10 @@ struct CardCenteringSectionView: View {
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
                     .padding(.top, 2)
-                let notes = [CardLogic.cornersSeenText(card), card.conditionNote.isEmpty ? nil : card.conditionNote]
+                let notes = held ? [] : [CardLogic.cornersSeenText(card), card.conditionNote.isEmpty ? nil : card.conditionNote]
                     .compactMap { $0 }
-                Text(notes.isEmpty ? "Physical border check from front scan" : "Scan notes: \(notes.joined(separator: " \u{00b7} "))")
+                Text(held ? "Check both faces before using border measurements." :
+                     notes.isEmpty ? "Physical border check from front scan" : "Scan notes: \(notes.joined(separator: " \u{00b7} "))")
                     .font(.note)
                     .foregroundStyle(AppColors.muted)
             }
@@ -536,8 +537,10 @@ struct CardValueLadderSectionView: View {
     var body: some View {
         // Every row, its price, its net and its marks come from the server as they are.
         let sharedIssue = store.sharedImageIssue(for: card)
-        let paused = card.aiGradingPaused || sharedIssue != nil
-        let rows = card.hasUnconfirmedPrice ? [] : card.ladder
+        let presentation = store.valueLadderPresentation(for: card)
+        let paused = !presentation.showVerifiedEstimates
+        let manualHeld = presentation.ownershipHeld && presentation.manualOnly
+        let rows = presentation.rows
         let query = [card.year, card.brand, card.cardNumber.isEmpty ? nil : "#\(card.cardNumber)", card.player]
             .compactMap { ($0?.isEmpty == false) ? $0 : nil }
             .joined(separator: " ")
@@ -547,9 +550,13 @@ struct CardValueLadderSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Price by grade")
                         .font(.heading)
-                    Text(card.hasUnconfirmedPrice ? "Confirm the player and printing before using prices." :
+                    Text(presentation.ownershipHeld ?
+                         (presentation.manualOnly
+                            ? "Manual prices only. Confirm both faces before relying on a grade or valuation."
+                            : "Prices paused until both faces are confirmed. You can still record manual prices.") :
+                         card.hasUnconfirmedPrice ? "Confirm the player and printing before using prices." :
                          sharedIssue == nil && card.personalGradeScenario != nil ? "Your grade is hypothetical and excluded from submission estimates." :
-                         paused ? "Guide prices only. Grading is paused." :
+                         paused ? (presentation.manualOnly ? "Manual prices only. Grading is paused." : "Guide prices only. Grading is paused.") :
                          "Hypothetical gain vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
@@ -557,20 +564,28 @@ struct CardValueLadderSectionView: View {
                 Spacer()
             }
 
+            if presentation.ownershipHeld, let personal = presentation.manualOwnerValue {
+                Text("My own value (manual only): \(CardLogic.formatMoney(personal))")
+                    .font(.note.weight(.medium))
+                    .foregroundStyle(AppColors.muted)
+            }
+
             if rows.isEmpty {
-                Text(card.hasUnconfirmedPrice ? "Check the card identity and refresh the listing before using prices." :
+                Text(presentation.ownershipHeld ?
+                     (sharedIssue ?? "Confirm both faces before using guide prices. Enter manual prices under Edit details if needed.") :
+                     card.hasUnconfirmedPrice ? "Check the card identity and refresh the listing before using prices." :
                      "No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
                     .font(.reading)
                     .foregroundStyle(AppColors.muted)
             } else {
                 VStack(spacing: 6) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                        valueLadderRow(row, paused: paused)
+                        valueLadderRow(row, paused: paused, manualHeld: manualHeld)
                     }
                 }
             }
 
-            if !paused && !card.hasUnconfirmedPrice && card.reviewSummary == nil && !card.guideScenarioOnly {
+            if presentation.showVerifiedEstimates && card.reviewSummary == nil && !card.guideScenarioOnly {
                 gradingVerdict(card)
             }
 
@@ -593,8 +608,10 @@ struct CardValueLadderSectionView: View {
                 .foregroundStyle(AppColors.accent)
             }
 
-            if !card.priceProduct.isEmpty {
-                Text("Source: \(card.priceProduct.replacingOccurrences(of: "price guide: ", with: ""))")
+            if !card.priceProduct.isEmpty && (!presentation.ownershipHeld || presentation.manualOnly) {
+                Text(manualHeld
+                     ? "Source: entered by hand (manual only)"
+                     : "Source: \(card.priceProduct.replacingOccurrences(of: "price guide: ", with: ""))")
                     .font(.fine)
                     .foregroundStyle(AppColors.muted)
             }
@@ -621,7 +638,7 @@ struct CardValueLadderSectionView: View {
         }
     }
 
-    private func valueLadderRow(_ row: LadderRow, paused: Bool) -> some View {
+    private func valueLadderRow(_ row: LadderRow, paused: Bool, manualHeld: Bool) -> some View {
         let source = paused ? nil : row.source(for: card)
         let above = paused ? false : row.aboveLimit(for: card)
         let highlight = !above && source != nil
@@ -638,7 +655,7 @@ struct CardValueLadderSectionView: View {
                     .foregroundStyle(above ? AppColors.muted : net >= 0 ? AppColors.good : AppColors.alert)
                     .frame(minWidth: 78, alignment: .trailing)
             } else {
-                Text(row.isRaw && price != nil ? "Baseline" : "\u{2014}")
+                Text(manualHeld && price != nil ? "Manual only" : row.isRaw && price != nil ? "Baseline" : "\u{2014}")
                     .font(.fine.weight(.medium))
                     .foregroundStyle(AppColors.muted)
                     .frame(minWidth: 78, alignment: .trailing)
@@ -652,7 +669,7 @@ struct CardValueLadderSectionView: View {
                     .foregroundStyle(above ? AppColors.muted : AppColors.ink)
                 if let source {
                     PillBadge(text: source.title, tone: .accent, compact: true)
-                } else if card.meetsHigherTarget && row.isLong && !above && !card.guideScenarioOnly {
+                } else if !paused && card.meetsHigherTarget && row.isLong && !above && !card.guideScenarioOnly {
                     PillBadge(text: "Long shot", tone: .neutral, compact: true)
                 }
                 if above {

@@ -4552,6 +4552,30 @@ struct LanesTests {
         }
     }
 
+    @MainActor @Test("Manual fees on paused scans never enable a grade, export or unverified total")
+    func heldManualFeesOnly() async throws {
+        try await withStore { store in
+            let fees = editState(priced(held: true), graded: 10)
+            LaneServer.handler = { _, _, _ in (200, fees) }
+            await store.refresh()
+            #expect(store.submissionValuesHeld && store.submissionNet == -25)
+            #expect(await store.exportSubmissionCSV(notify: false) == nil)
+            #expect(store.worthGradingCount == 0)
+            let original = store.state
+            store.state.cards[0].judgedPrice = "150"
+            #expect(store.submissionNet == nil)
+            store.state = original
+            store.state.cards[0].priceUnconfirmed = true
+            #expect(store.submissionNet == nil)
+            store.state = original
+            store.state.cards[0].sharedImage = true
+            #expect(store.submissionNet == nil)
+            store.state = original
+            store.state.settings.fee = 45
+            #expect(store.submissionNet == nil)
+        }
+    }
+
     @MainActor @Test("A late edit cannot replace a saved price reversal or an evidence hold with the same version")
     func lateEditAfterRefresh() async throws {
         for held in [false, true] {
@@ -6059,6 +6083,312 @@ struct LanesTests {
                 } catch APIError.httpError(409, _) {}
                 #expect(LaneServer.requests(to: "/api/repairs/apply").isEmpty)
             }
+        }
+    }
+
+    @Test("Held edits block direct identity, own grade and PSA submit while allowing recovery edits, clean pending passes and stale-version checks")
+    @MainActor func guardedCardEditsAndTriageHolds() async throws {
+        try await withStore { store in
+            let snapshot = #"""
+            {"library":"/cards",
+             "home":{"source":{"key":"lib-a","name":"Cards","host":"mac","label":"Mac"},
+                     "tasks":[],"boxes":[],"batch":"box01","recent":[]},
+             "cards":[
+               {"card_id":"reused","batch":"box01","card_code":"1989-UD-1","player":"KEN GRIFFEY JR",
+                "front_file":"f1.jpg","back_file":"b1.jpg","scanned_at":"t1","edit_version":"v1",
+                "own_grade":"8","triage":"submit","shared_image":true,"shared_faces":"reused front · other back"},
+               {"card_id":"disputed","batch":"box01","card_code":"1989-UD-2","player":"RANDY JOHNSON",
+                "front_file":"f2.jpg","back_file":"b2.jpg","scanned_at":"t2","edit_version":"v1",
+                "page_dispute":true,"shared_faces":"disputed front · other front"},
+               {"card_id":"orig","batch":"box01","card_code":"1989-UD-3","player":"NOLAN RYAN",
+                "front_file":"f3.jpg","back_file":"b3.jpg","scanned_at":"t3","edit_version":"v1",
+                "own_grade":"9","triage":"submit"},
+               {"card_id":"rescan1","batch":"box01","card_code":"1989-UD-3","player":"NOLAN RYAN",
+                "front_file":"f4.jpg","back_file":"b4.jpg","scanned_at":"t4","edit_version":"v1",
+                "duplicate":"rescan","same_as":"orig","shared_image":true,"shared_faces":"rescan1 back · peer front"},
+               {"card_id":"verify_only","batch":"box01","card_code":"1989-UD-4","player":"CAL RIPKEN",
+                "front_file":"f5.jpg","back_file":"b5.jpg","scanned_at":"t5","edit_version":"v1",
+                "grade_review":{"ai_paused":true,"action":"verify"}},
+               {"card_id":"pending_clean","batch":"box01","second_look":"yes",
+                "front_file":"f6.jpg","back_file":"b6.jpg","scanned_at":"t6","edit_version":"v1"},
+               {"card_id":"pending_warn","batch":"box01","second_look":"review",
+                "front_file":"f7.jpg","back_file":"b7.jpg","scanned_at":"t7","edit_version":"v1",
+                "read_by":"Mac","read_warning":"Different names appear on the two faces."},
+               {"card_id":"clean","batch":"box01","card_code":"1989-UD-5","player":"TONY GWYNN",
+                "front_file":"f8.jpg","back_file":"b8.jpg","scanned_at":"t8","edit_version":"v1"}
+             ]}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            store.connectionStatus = .online
+
+            let reused = try #require(store.card(withId: "reused"))
+            let disputed = try #require(store.card(withId: "disputed"))
+            let orig = try #require(store.card(withId: "orig"))
+            let verifyOnly = try #require(store.card(withId: "verify_only"))
+            let clean = try #require(store.card(withId: "clean"))
+
+            // Negative: direct identity edits, setting own_grade, and PSA submit triage are blocked across all holds.
+            for card in [reused, disputed, orig, verifyOnly] {
+                #expect(store.cardEditWarning(for: card.cardId, displayedCard: card) != nil)
+                #expect(await store.updateCard(card.cardId, changes: ["player": "OTHER"], version: "v1") == false)
+                #expect(await store.updateCard(card.cardId, changes: ["team": "MARINERS"], version: "v1") == false)
+                #expect(await store.updateCard(card.cardId, changes: ["own_grade": "9"], version: "v1") == false)
+                #expect(await store.updateCard(card.cardId, changes: ["triage": "submit"], version: "v1") == false)
+                await store.setTriage(cards: [card], status: .submit)
+            }
+            // Pending pass with a pair read warning blocks direct identity confirmation.
+            #expect(await store.updateCard("pending_warn", changes: ["player": "PETE ROSE"], version: "v1") == false)
+            #expect(LaneServer.routes.isEmpty)
+
+            // Negative: a stale displayed card or stale editVersion after a refresh is blocked locally without POSTing.
+            let staleClean = clean
+            if let idx = store.state.cards.firstIndex(where: { $0.cardId == "clean" }) {
+                store.state.cards[idx].editVersion = "v2"
+            }
+            #expect(await store.updateCard("clean", changes: ["note": "stale write"], version: "v1") == false)
+            await store.setTriage(cards: [staleClean], status: .submit)
+            #expect(LaneServer.routes.isEmpty)
+
+            // Positive: clearing own_grade, notes, protection, miscut, manual price, and leaving PSA queue remain allowed.
+            LaneServer.handler = { method, path, _ in
+                if method == "POST" && path == "/api/triage" {
+                    return (200, #"{"changed":1,"activity_id":"tr1"}"#)
+                }
+                if method == "POST" && path.hasPrefix("/api/card/") {
+                    let cid = String(path.dropFirst("/api/card/".count))
+                    return (200, #"{"card_id":"\#(cid)","batch":"box01","edit_version":"v2","activity_id":"ed1"}"#)
+                }
+                return (200, snapshot)
+            }
+            #expect(await store.updateCard("reused", changes: ["own_grade": "", "note": "Keep for comparison"], version: "v1"))
+            #expect(await store.updateCard("orig", changes: ["price_ungraded": "12.50"], version: "v1"))
+            #expect(await store.updateCard("disputed", changes: ["miscut": "review"], version: "v1"))
+            #expect(await store.updateCard("verify_only", changes: ["protection": "manual"], version: "v1"))
+            await store.setTriage(cards: [reused], status: .none)
+            #expect(LaneServer.requests(to: "/api/triage").count == 1)
+
+            // Positive: manual identity correction of a clean pending pass remains allowed.
+            #expect(await store.updateCard("pending_clean", changes: ["player": "PETE ROSE", "year": "1975", "brand": "TOPPS", "card_number": "320"], version: "v1"))
+            #expect(LaneServer.requests(to: "/api/card/pending_clean").count == 1)
+        }
+    }
+
+    @Test("Saving scan findings is blocked on held cards before and during a refresh while clean cards still save")
+    @MainActor func guardedScanFindingSaves() async throws {
+        try await withStore { store in
+            let snapshot = #"""
+            {"library":"/cards",
+             "home":{"source":{"key":"lib-a","name":"Cards","host":"mac","label":"Mac"},
+                     "tasks":[],"boxes":[],"batch":"box01","recent":[]},
+             "cards":[
+               {"card_id":"clean","batch":"box01","front_file":"f1.jpg","back_file":"b1.jpg","edit_version":"v1"},
+               {"card_id":"orig","batch":"box01","front_file":"f2.jpg","back_file":"b2.jpg","edit_version":"v1"},
+               {"card_id":"rescan1","batch":"box01","front_file":"f3.jpg","back_file":"b3.jpg","edit_version":"v1",
+                "duplicate":"rescan","same_as":"orig","page_dispute":true,"shared_faces":"rescan1 front · other front"},
+               {"card_id":"verify_only","batch":"box01","front_file":"f4.jpg","back_file":"b4.jpg","edit_version":"v1",
+                "grade_review":{"ai_paused":true,"action":"verify"}},
+               {"card_id":"protected","batch":"box01","front_file":"f5.jpg","back_file":"b5.jpg","edit_version":"v1",
+                "protection":"manual"}
+             ]}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            store.connectionStatus = .online
+            let report = try JSONDecoder().decode(ScanEvidence.self, from: Data(#"""
+            {"side":"front","width":400,"height":600,"image_sha256":"abc","corners_seen":4,"edges_seen":2,
+             "other_limited":false,"centering_limited":false,"revision":"r1","decisions":{},"findings":[]}
+            """#.utf8))
+
+            // Negative: linked page dispute, verify hold, protected card and missing card all block before posting.
+            for id in ["orig", "verify_only", "protected", "missing"] {
+                #expect(store.findingSaveIssue(for: id) != nil)
+                await #expect(throws: APIError.self) {
+                    _ = try await store.saveFinding(id, report: report, findingID: "f1", decision: .wear)
+                }
+            }
+            #expect(LaneServer.routes.isEmpty)
+
+            // Negative: a hold arriving while saveFinding is in-flight rejects applying the stale reply.
+            var delayed = LaneServer.delayNext("/api/card/clean/evidence").makeAsyncIterator()
+            let task = Task { try await store.saveFinding("clean", report: report, findingID: "f1", decision: .print) }
+            let reply = try #require(await delayed.next())
+            store.state.cards.append(Card(cardId: "clean_rescan", batch: "box01", sameAs: "clean", duplicate: "rescan",
+                                          sharedImage: true, sharedFaces: "clean_rescan back · other front"))
+            reply(200, #"{"revision":"r2","decisions":{"f1":"print"}}"#)
+            await #expect(throws: APIError.self) { _ = try await task.value }
+
+            // Positive: once clean again, saving a scan finding succeeds.
+            store.state.cards.removeAll { $0.cardId == "clean_rescan" }
+            #expect(store.findingSaveIssue(for: "clean") == nil)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/card/clean/evidence" ? (200, #"{"revision":"r2","decisions":{"f1":"wear"}}"#) : (404, "{}")
+            }
+            let saved = try await store.saveFinding("clean", report: report, findingID: "f1", decision: .wear)
+            #expect(saved.revision == "r2" && saved.decisions["f1"] == .wear)
+        }
+    }
+
+    @Test("Shared held cards withhold verified grade, guide value, ladder and PSA queue totals while labeling owner prices as manual only")
+    @MainActor func heldCardPresentationAndQueueChecks() async throws {
+        try await withStore { store in
+            let guideState = #"""
+            {"library":"/cards",
+             "settings":{"fee":25,"min_gain":50},
+             "totals":{"cards":1,"value":"10.00"},
+             "submission":{"cards":1,"fees":"25.00","raw_value":"10.00","graded_value":"150.00","net":"115.00"},
+             "home":{"source":{"key":"lib-a","name":"Cards","host":"mac","label":"Mac"},
+                     "tasks":[],"boxes":[],"batch":"box01","recent":[]},
+             "cards":[
+               {"card_id":"orig","batch":"box01","card_code":"1989-UD-1-GRIFFEY","year":"1989","brand":"UD",
+                "card_number":"1","player":"KEN GRIFFEY JR","front_file":"f1.jpg","back_file":"b1.jpg",
+                "status":"ok","sides":"checked","corners_seen":"4","back_corners_seen":"4",
+                "backing_sites":"front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right|back bottom-left|back bottom-right",
+                "own_grade":"8","ai_grade":"9","scan_grade":"9","triage":"submit",
+                "worth":"10.00","price_ungraded":"10.00","price_psa8":"150.00",
+                "price_product":"price guide: KEN GRIFFEY JR #1","price_unconfirmed":false,
+                "submission_eligible":true,"judged_grade":"8","judged_price":"150.00",
+                "grading_gain":"115.00","worth_grading":true,
+                "ladder":[{"grade":"raw","price":"10.00","net":"","mark":"","ruled_out":false},
+                          {"grade":"8","price":"150.00","net":"115.00","mark":"judged","ruled_out":false}],
+                "grade_review":{"ai_paused":false,"action":"inspect","level":"high","front_corners":4,"back_corners":4,"edge_status":"clear"}}
+             ]}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(guideState.utf8))
+            store.connectionStatus = .online
+            LaneServer.handler = { _, path, _ in path == "/api/submission.csv" ? (200, "csv") : (200, guideState) }
+
+            // Positive baseline: clean queued card presents grade, verified value, ladder and queue net.
+            let origClean = try #require(store.card(withId: "orig"))
+            #expect(!store.submissionValuesHeld && store.submissionNet == 115 && store.worthGradingCount == 1)
+            #expect(await store.exportSubmissionCSV(notify: false) == "csv")
+            let cleanTile = store.tilePresentation(for: origClean)
+            #expect(cleanTile.gradePill == .own("8") && cleanTile.price == .verified(10) && cleanTile.status == .triage(.submit))
+            let cleanLadder = store.valueLadderPresentation(for: origClean)
+            #expect(!cleanLadder.ownershipHeld && cleanLadder.showVerifiedEstimates && cleanLadder.rows.count == 2)
+
+            // Linked rescan hold immediately withholds queue totals, CSV export, tile grade/value, review grade, and guide ladder.
+            store.state.cards.append(Card(cardId: "rescan1", batch: "box01", sameAs: "orig", duplicate: "rescan",
+                                          sharedImage: true, sharedFaces: "rescan1 back · peer front"))
+            #expect(store.submissionValuesHeld && store.submissionNet == nil && store.worthGradingCount == 0)
+            #expect(store.libraryValue == nil)
+            #expect(await store.exportSubmissionCSV(notify: false) == nil)
+            let heldTile = store.tilePresentation(for: origClean)
+            #expect(heldTile.gradePill == nil && heldTile.price == nil && heldTile.status == .checkScans)
+            let heldLadder = store.valueLadderPresentation(for: origClean)
+            #expect(heldLadder.ownershipHeld && !heldLadder.manualOnly && heldLadder.rows.isEmpty && !heldLadder.showVerifiedEstimates)
+            let heldReview = origClean.review(sharedIssue: store.sharedImageIssue(for: origClean))
+            #expect(heldReview.grade == nil && heldReview.source == .none)
+
+            // Unshared gradeReview verify hold also triggers submissionValuesHeld and withholds tile grade/value.
+            store.state.cards.removeAll { $0.cardId == "rescan1" }
+            store.state.cards[0].gradeReview = try JSONDecoder().decode(
+                GradeReview.self, from: Data(#"{"action":"verify","ai_paused":true}"#.utf8))
+            let verifyCard = store.state.cards[0]
+            #expect(store.submissionValuesHeld && store.submissionNet == nil)
+            let verifyTile = store.tilePresentation(for: verifyCard)
+            #expect(verifyTile.gradePill == nil && verifyTile.price == nil && verifyTile.status == .checkScans)
+
+            // Owner manual prices on a held card are labeled manual only with verified gains/marks stripped.
+            var manual = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"manual_held","batch":"box01","front_file":"f2.jpg","back_file":"b2.jpg",
+             "own_grade":"9","triage":"submit","shared_image":true,"shared_faces":"manual_held front · other back",
+             "value":"18.00","price_ungraded":"12.00","price_psa8":"50.00","price_product":"entered by hand",
+             "ladder":[{"grade":"raw","price":"12.00","net":"","mark":"","ruled_out":false},
+                       {"grade":"8","price":"50.00","net":"13.00","mark":"judged","ruled_out":true}]}
+            """#.utf8))
+            store.state.cards = [manual]
+            #expect(manual.hasManualPrices && !manual.hasUnconfirmedPrice)
+            let manualTile = store.tilePresentation(for: manual)
+            #expect(manualTile.gradePill == nil && manualTile.price == .manualOnly(18) && manualTile.status == .checkScans)
+            manual.value = ""
+            #expect(store.tilePresentation(for: manual).price == .manualOnly(12))
+            let manualLadder = store.valueLadderPresentation(for: manual)
+            #expect(manualLadder.ownershipHeld && manualLadder.manualOnly && !manualLadder.showVerifiedEstimates)
+            #expect(manualLadder.rows == [LadderRow(grade: "raw", price: "12.00"), LadderRow(grade: "8", price: "50.00")])
+            #expect(manual.review.grade == nil && manual.review.source == .none && CardLogic.primaryGrade(of: manual) == nil)
+        }
+    }
+
+    @Test("Quick Review checks latest holds before Mark match and Finish while keeping clear and later accessible")
+    @MainActor func quickReviewRespectsLatestHolds() async throws {
+        try await withStore { store in
+            let initialState = #"""
+            {"library":"/cards",
+             "home":{"source":{"key":"lib-a","name":"Cards","host":"mac","label":"Mac"},
+                     "tasks":[],"boxes":[],"batch":"box01","recent":[]},
+             "cards":[
+               {"card_id":"A","batch":"box01","front_file":"f1.jpg","back_file":"b1.jpg","edit_version":"v1"},
+               {"card_id":"B","batch":"box01","front_file":"f2.jpg","back_file":"b2.jpg","edit_version":"v1",
+                "shared_image":true,"shared_faces":"B front · Z back"},
+               {"card_id":"C","batch":"box01","front_file":"f3.jpg","back_file":"b3.jpg","edit_version":"v1",
+                "grade_review":{"ai_paused":true,"action":"verify"}}
+             ]}
+            """#
+            let sessionJSON = #"""
+            {"load_id":"first","version":"g1","items":[
+              {"card_id":"A","version":"va","year":"1975","brand":"TOPPS","player":"PETE ROSE",
+               "card_number":"320","front_name":"PETE ROSE","printed_number":"320","ungraded":"5.00","choice":"confirm"},
+              {"card_id":"B","version":"vb","year":"1975","brand":"TOPPS","player":"NOLAN RYAN",
+               "card_number":"500","front_name":"NOLAN RYAN","printed_number":"500","ungraded":"8.00","choice":"confirm"},
+              {"card_id":"C","version":"vc","year":"1975","brand":"TOPPS","player":"GEORGE BRETT",
+               "card_number":"228","front_name":"GEORGE BRETT","printed_number":"228","ungraded":"9.00","choice":"later"}
+            ]}
+            """#
+            let cleanSessionJSON = #"""
+            {"load_id":"first","version":"g2","items":[
+              {"card_id":"A","version":"va","year":"1975","brand":"TOPPS","player":"PETE ROSE",
+               "card_number":"320","front_name":"PETE ROSE","printed_number":"320","ungraded":"5.00","choice":"confirm"},
+              {"card_id":"B","version":"vb","year":"1975","brand":"TOPPS","player":"NOLAN RYAN",
+               "card_number":"500","front_name":"NOLAN RYAN","printed_number":"500","ungraded":"8.00","choice":"later"}
+            ]}
+            """#
+            let receiptJSON = #"""
+            {"load_id":"first","version":"g3","items":[],"activity_id":"qr1","confirmed":["A"],"priced":1,"later":1,"remaining":0}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(initialState.utf8))
+            store.connectionStatus = .online
+            let session = try JSONDecoder().decode(QuickSession.self, from: Data(sessionJSON.utf8))
+            let cleanSession = try JSONDecoder().decode(QuickSession.self, from: Data(cleanSessionJSON.utf8))
+
+            // Negative: Mark match and Finish are blocked on shared and verify-held cards with zero POSTs.
+            #expect(store.quickReviewConfirmIssue(for: "A") == nil)
+            #expect(store.quickReviewConfirmIssue(for: "B") != nil)
+            #expect(store.quickReviewConfirmIssue(for: "C") != nil)
+            #expect(store.quickReviewFinishIssue(for: session) != nil)
+            #expect(store.quickReviewFinishIssue(for: cleanSession) == nil)
+            await #expect(throws: APIError.self) { _ = try await store.quickReview(.mark("B", .confirm), session: session) }
+            await #expect(throws: APIError.self) { _ = try await store.quickReview(.mark("C", .confirm), session: session) }
+            await #expect(throws: APIError.self) { _ = try await store.quickReview(.finish, session: session) }
+            #expect(LaneServer.routes.isEmpty)
+
+            // Positive: clearing a held card's mark and marking later remain allowed.
+            LaneServer.handler = { _, path, _ in
+                path == "/api/quick-review" ? (200, cleanSessionJSON) : (200, initialState)
+            }
+            _ = try await store.quickReview(.mark("B", .clear), session: session)
+            _ = try await store.quickReview(.mark("B", .later), session: session)
+            #expect(LaneServer.requests(to: "/api/quick-review").count == 2)
+
+            // Negative: Finish refreshes latest state and blocks if a linked/direct hold arrived on the server.
+            LaneServer.forget()
+            let lateHoldState = initialState.replacingOccurrences(
+                of: #""card_id":"A","batch":"box01""#,
+                with: #""card_id":"A","batch":"box01","page_dispute":true,"shared_faces":"A front · X front""#
+            )
+            LaneServer.handler = { _, path, _ in
+                path == "/api/state" ? (200, lateHoldState) : (200, receiptJSON)
+            }
+            await #expect(throws: APIError.self) { _ = try await store.quickReview(.finish, session: cleanSession) }
+            #expect(LaneServer.requests(to: "/api/state").count == 1)
+            #expect(LaneServer.requests(to: "/api/quick-review").isEmpty)
+
+            // Positive: once refreshed state is clean again, Finish posts and completes.
+            LaneServer.forget()
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(initialState.utf8))
+            LaneServer.handler = { _, path, _ in
+                path == "/api/state" ? (200, initialState) : (200, receiptJSON)
+            }
+            let finished = try await store.quickReview(.finish, session: cleanSession)
+            #expect(finished.confirmed == ["A"] && LaneServer.requests(to: "/api/quick-review").count == 1)
         }
     }
 }

@@ -284,8 +284,9 @@ public extension Card {
         }
         let owner = Int(ownGrade)
         if sharedIssue != nil || hasSharedImage || gradeReview?.action == "verify" {
-            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
-                                     recommendation: pageDispute == true ? "Check original pair" : "Check both faces",
+            let originalPair = pageDispute == true || sharedIssue?.contains("original image") == true
+            return CardReviewSummary(source: .none, grade: nil, interval: nil,
+                                     recommendation: originalPair ? "Check original pair" : "Check both faces",
                                      reason: sharedIssue ?? sharedImageNotice ?? "Confirm that both images show this card.")
         }
         if isProtected {

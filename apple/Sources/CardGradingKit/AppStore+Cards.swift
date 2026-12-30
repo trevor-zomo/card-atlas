@@ -133,8 +133,15 @@ extension AppStore {
 
     /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        guard !keptCards.contains(where: { $0.priceUnconfirmed != true && $0.hasUnconfirmedPrice }),
-              let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
+        guard !keptCards.contains(where: { card in
+            if card.priceUnconfirmed != true && card.hasUnconfirmedPrice { return true }
+            if card.priceUnconfirmed != true && sharedImageIssue(for: card) != nil && !card.hasManualPrices {
+                let worth = CardLogic.amount(card.worth) ?? 0
+                let personal = CardLogic.amount(card.value) ?? 0
+                return worth > 0 && personal <= 0
+            }
+            return false
+        }), let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
         return value == 0 && valuedCardCount == 0 ? nil : value
     }
 
@@ -158,12 +165,23 @@ extension AppStore {
         state.submission?.cards ?? submissionQueueCards.count
     }
 
-    /// Verify a current aggregate against its own rows. Never substitute a locally calculated net.
-    public var submissionValuesHeld: Bool {
+    public var submissionValuesHeld: Bool { invalidSubmission(allowFeesOnly: false) }
+
+    /// Verify the server's figures against their own rows. A queue of paused manual
+    /// prices can still show the confirmed fee, without enabling a grade or export.
+    private func invalidSubmission(allowFeesOnly: Bool) -> Bool {
         let queued = submissionQueueCards
         guard let total = state.submission else { return !queued.isEmpty }
+        let feesOnly = allowFeesOnly && !queued.isEmpty && queued.allSatisfy {
+            $0.submissionEligible == false && $0.hasManualPrices && $0.priceUnconfirmed == false
+                && $0.judgedGrade.isEmpty && $0.judgedPrice.isEmpty && $0.gradingGain.isEmpty && !$0.worthGrading
+        }
         guard total.cards == queued.count,
-              !queued.contains(where: { $0.unreliableSubmission || $0.submissionEstimateIssue != nil }) else { return true }
+              !queued.contains(where: {
+                  $0.unreliableSubmission || $0.submissionEstimateIssue != nil
+                      || sharedImageIssue(for: $0) != nil || ($0.gradeReview?.action == "verify" && !feesOnly)
+                      || $0.hasPositionConflict
+              }) else { return true }
         func cents(_ text: String) -> Int? { CardLogic.cents(CardLogic.amount(text)) }
         guard let fee = CardLogic.cents(state.settings.fee), fee >= 0, let fees = cents(total.fees),
               Double(fees) == Double(fee) * Double(queued.count), let net = cents(total.net),
@@ -189,7 +207,7 @@ extension AppStore {
 
     /// What the queued submission nets after fees, by the server's sums; `nil` when the server does not say.
     public var submissionNet: Double? {
-        guard !submissionValuesHeld else { return nil }
+        guard !invalidSubmission(allowFeesOnly: true) else { return nil }
         return state.submission.flatMap { CardLogic.amount($0.net) }
     }
 
@@ -206,7 +224,156 @@ extension AppStore {
     }
 
     public var worthGradingCount: Int {
-        keptCards.filter { $0.meetsGradingTarget }.count
+        keptCards.filter {
+            $0.meetsGradingTarget && sharedImageIssue(for: $0) == nil
+                && $0.gradeReview?.action != "verify" && !$0.hasPositionConflict
+        }.count
+    }
+
+    /// Presentation state for a collection tile, respecting live ownership and pair holds.
+    public struct CardTilePresentation: Equatable, Sendable {
+        public enum GradePill: Equatable, Sendable {
+            case own(String)
+            case protected
+            case ai(Int, lowConfidence: Bool)
+            case scan(Int, lowConfidence: Bool)
+        }
+
+        public enum PriceDisplay: Equatable, Sendable {
+            case verified(Double)
+            case manualOnly(Double)
+        }
+
+        public enum Status: Equatable, Sendable {
+            case checkPositions
+            case checkPSAHistory
+            case checkScans
+            case triage(TriageStatus)
+            case checkIdentity
+            case checkEdges
+            case checkGrade
+            case setAside
+            case ownerQuote
+            case gradeROI(guideOnly: Bool)
+            case duplicate
+            case review
+            case watchlist
+        }
+
+        public let gradePill: GradePill?
+        public let price: PriceDisplay?
+        public let status: Status?
+    }
+
+    public func tilePresentation(for card: Card) -> CardTilePresentation {
+        let ownershipHeld = sharedImageIssue(for: card) != nil || card.hasSharedImage || card.gradeReview?.action == "verify"
+
+        let gradePill: CardTilePresentation.GradePill?
+        if card.hasGradingConflict || card.hasPositionConflict || ownershipHeld {
+            gradePill = nil
+        } else if !card.ownGrade.isEmpty {
+            gradePill = .own(card.ownGrade)
+        } else if card.isProtected {
+            gradePill = .protected
+        } else if card.aiGradingPaused {
+            gradePill = nil
+        } else if let grade = card.aiGradeNumber {
+            gradePill = .ai(grade, lowConfidence: card.gradeReview?.level == "low")
+        } else if let n = Int(card.scanGrade) {
+            gradePill = .scan(n, lowConfidence: card.gradeReview?.level == "low")
+        } else {
+            gradePill = nil
+        }
+
+        let price: CardTilePresentation.PriceDisplay?
+        if ownershipHeld || card.hasPositionConflict {
+            price = card.manualWorthAmount.map(CardTilePresentation.PriceDisplay.manualOnly)
+        } else {
+            let worth = card.worthAmount
+            price = worth > 0 ? .verified(worth) : nil
+        }
+
+        let status: CardTilePresentation.Status?
+        if card.hasPositionConflict {
+            status = .checkPositions
+        } else if card.hasGradingConflict {
+            status = .checkPSAHistory
+        } else if ownershipHeld {
+            status = .checkScans
+        } else if !card.edgeReview.isEmpty || !card.cornerTipReview.isEmpty {
+            status = .checkScans
+        } else {
+            let triage = CardLogic.triageStatus(of: card)
+            if triage != .none {
+                status = .triage(triage)
+            } else if card.hasUnconfirmedPrice {
+                status = .checkIdentity
+            } else if card.gradeReview?.edgeStatus == "sensitive" {
+                status = .checkEdges
+            } else if card.gradeReview?.conflict == true {
+                status = .checkGrade
+            } else if CardLogic.isToSetAside(card) {
+                status = .setAside
+            } else if card.standaloneOwnerQuote {
+                status = .ownerQuote
+            } else if card.aiGradingPaused && !card.isProtected {
+                status = .checkScans
+            } else if card.meetsGradingTarget {
+                status = .gradeROI(guideOnly: card.guideScenarioOnly)
+            } else if CardLogic.isUndecidedDuplicate(card) {
+                status = .duplicate
+            } else if card.needsLook {
+                status = .review
+            } else if !CardLogic.watchedAlert(card).isEmpty {
+                status = .watchlist
+            } else {
+                status = nil
+            }
+        }
+
+        return CardTilePresentation(gradePill: gradePill, price: price, status: status)
+    }
+
+    /// Presentation state for the price-by-grade ladder, withholding guide quotes while held
+    /// and stripping verified gains/markers from any shown owner manual prices.
+    public struct CardValueLadderPresentation: Equatable, Sendable {
+        public let ownershipHeld: Bool
+        public let manualOnly: Bool
+        public let rows: [LadderRow]
+        public let manualOwnerValue: Double?
+        public let showVerifiedEstimates: Bool
+    }
+
+    public func valueLadderPresentation(for card: Card) -> CardValueLadderPresentation {
+        let ownershipHeld = sharedImageIssue(for: card) != nil || card.hasSharedImage
+            || card.gradeReview?.action == "verify" || card.hasPositionConflict
+        let manualOnly = card.hasManualPrices && !card.hasUnconfirmedPrice
+        let paused = card.aiGradingPaused || ownershipHeld
+        let rows: [LadderRow]
+        if card.hasUnconfirmedPrice {
+            rows = []
+        } else if ownershipHeld {
+            rows = manualOnly ? card.ladder.map { LadderRow(grade: $0.grade, price: $0.price) } : []
+        } else {
+            rows = card.ladder
+        }
+        let personal = CardLogic.amount(card.value).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        return CardValueLadderPresentation(
+            ownershipHeld: ownershipHeld,
+            manualOnly: manualOnly,
+            rows: rows,
+            manualOwnerValue: personal,
+            showVerifiedEstimates: !paused && !card.hasUnconfirmedPrice
+        )
+    }
+
+    public func gradingHistoryKey(for card: Card) -> [String] {
+        card.gradingHistoryKey(source: collectionSource, imageVersion: imageVersions[card.cardId] ?? 0,
+                               online: connectionStatus.isOnline, ownershipIssue: sharedImageIssue(for: card))
+    }
+
+    public func gradingHistoryAccess(_ history: GradingHistory, for card: Card) -> GradingHistory.Access? {
+        history.access(for: card, ownershipIssue: sharedImageIssue(for: card))
     }
 
     /// Never promote another copy based on a stale or disputed leader.
@@ -338,6 +505,194 @@ extension AppStore {
         return true
     }
 
+    private static let identityFields: Set<String> = [
+        "player", "brand", "year", "card_number", "team", "player_position",
+    ]
+
+    /// Current warning banner for a card editor, including live linked/scoped holds and pair checks.
+    public func cardEditWarning(for cardID: String, displayedCard: Card? = nil) -> String? {
+        let live = card(withId: cardID)
+        let current = live ?? displayedCard
+        if let issue = current?.positionIssue ?? displayedCard?.positionIssue { return issue }
+        if let issue = current.flatMap({ sharedImageIssue(for: $0) }) ?? displayedCard.flatMap({ sharedImageIssue(for: $0) }) {
+            return issue
+        }
+        if current?.gradeReview?.action == "verify" || displayedCard?.gradeReview?.action == "verify" {
+            return "Compare both faces before confirming identity changes. Notes, protection, miscut flags and manual prices remain available."
+        }
+        if let current, current.pendingMatch && current.readBy != "hand" && !current.productConflict,
+           let warning = current.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines), !warning.isEmpty {
+            return warning
+        }
+        return nil
+    }
+
+    /// Returns a block reason when `changes` would confirm identity, set a personal grade, or
+    /// add a card to the PSA queue while held. Individual clearing, notes, marking protected or
+    /// possible miscut, manually recording a price, and manual correction of a clean pending pass
+    /// remain allowed.
+    public func cardEditBlockReason(for cardID: String, changes: [String: String], displayedCard: Card? = nil) -> String? {
+        let live = card(withId: cardID)
+        guard let current = live ?? displayedCard else {
+            return "This card is no longer available. Refresh before editing."
+        }
+        if current.hasPositionConflict || displayedCard?.hasPositionConflict == true {
+            let onlyProtect = changes == ["protection": "manual"] && !current.isProtected
+            guard onlyProtect, current.editVersion?.isEmpty == false else {
+                return current.positionIssue ?? displayedCard?.positionIssue
+                    ?? "Review feeder positions in Rescan Center before editing this card."
+            }
+            return nil
+        }
+        let shared = sharedImageIssue(for: current) ?? displayedCard.flatMap { sharedImageIssue(for: $0) }
+        let verify = current.gradeReview?.action == "verify" || displayedCard?.gradeReview?.action == "verify"
+        let identityEdit = changes.keys.contains(where: Self.identityFields.contains)
+        let settingOwnGrade = changes["own_grade"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let submittingTriage = changes["triage"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "submit"
+
+        if identityEdit {
+            if let shared { return shared }
+            if verify { return "Check both scans before confirming the identity." }
+            if let item = state.identityQueue?.items.first(where: { $0.cardID == cardID && $0.checkPair == true }) {
+                return item.imageHoldMessage ?? "Check both scans in Identify cards before saving these details."
+            }
+            if current.pendingMatch && current.readBy != "hand" && !current.productConflict,
+               let warning = current.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines), !warning.isEmpty {
+                return warning
+            }
+        }
+        if settingOwnGrade {
+            if let shared { return shared }
+            if verify { return "Check the scan pair before setting a grade." }
+            if let issue = current.gradingIssue ?? displayedCard?.gradingIssue { return issue }
+        }
+        if submittingTriage {
+            if let shared { return shared }
+            if verify { return "Check the scan pair before adding to the PSA queue." }
+            if let issue = current.gradingIssue ?? displayedCard?.gradingIssue { return issue }
+            if current.gradingStatus == "submitted" || displayedCard?.gradingStatus == "submitted" {
+                return "This card is already recorded as at PSA."
+            }
+        }
+        return nil
+    }
+
+    public func triageBlockReason(cards: [Card], status: TriageStatus) -> String? {
+        guard !cards.isEmpty else { return "Select at least one card first." }
+        let ids = Set(cards.map(\.id))
+        if let conflict = cards.first(where: \.hasPositionConflict)
+            ?? state.cards.first(where: { ids.contains($0.id) && $0.hasPositionConflict }) {
+            return conflict.positionIssue ?? "Review feeder positions in Rescan Center before editing these cards."
+        }
+        guard status == .submit else { return nil }
+        for displayed in cards {
+            guard let live = card(withId: displayed.cardId) else {
+                return "Refresh the library before updating the PSA queue."
+            }
+            if let issue = cardEditBlockReason(for: displayed.cardId, changes: ["triage": "submit"], displayedCard: displayed) {
+                return issue
+            }
+            if let shown = displayed.editVersion, !shown.isEmpty,
+               let current = live.editVersion, !current.isEmpty, shown != current {
+                return "This card changed. Review the latest details before adding it to the PSA queue."
+            }
+        }
+        return nil
+    }
+
+    public func findingSaveIssue(for cardID: String) -> String? {
+        guard let current = card(withId: cardID) else {
+            return "This card is no longer available. Reload before saving findings."
+        }
+        if let issue = current.positionIssue { return issue }
+        if current.isProtected { return "Automatic grading and scan findings are paused for protected cards." }
+        if let issue = sharedImageIssue(for: current) { return issue }
+        if current.gradeReview?.action == "verify" {
+            return "Check both faces in Scan repair before saving scan findings."
+        }
+        return nil
+    }
+
+    /// Save a scan finding decision only while the card remains unheld on the current connection.
+    public func saveFinding(_ cardId: String, report: ScanEvidence, findingID: String,
+                            decision: FindingDecision) async throws -> FindingReviews {
+        guard let client, connectionStatus.isOnline else {
+            throw APIError.networkError("Connect to the library before saving scan findings.")
+        }
+        if let issue = findingSaveIssue(for: cardId) {
+            throw APIError.httpError(409, issue)
+        }
+        let source = collectionSource
+        let beforeImage = imageVersions[cardId] ?? 0
+        let updates = try await client.saveFinding(cardId, report: report, findingID: findingID, decision: decision)
+        guard isCurrent(client), source == collectionSource else { throw CancellationError() }
+        if let issue = findingSaveIssue(for: cardId) {
+            throw APIError.httpError(409, issue)
+        }
+        if (imageVersions[cardId] ?? 0) != beforeImage {
+            throw APIError.httpError(409, "The scan changed. Reload the findings.")
+        }
+        return updates
+    }
+
+    /// Quick Review confirms checklist identities in batches. Check the latest store state
+    /// before marking a match or confirming the group so holds arriving on refresh block it.
+    public func quickReviewConfirmIssue(for cardID: String) -> String? {
+        guard let card = card(withId: cardID) else {
+            return "Reload Quick Review to check the latest cards before confirming."
+        }
+        if let issue = card.positionIssue { return issue }
+        if let issue = sharedImageIssue(for: card) { return issue }
+        if card.gradeReview?.action == "verify" {
+            return "Check both faces of \(cardID) before confirming this match."
+        }
+        if let item = state.identityQueue?.items.first(where: { $0.cardID == cardID && $0.checkPair == true }) {
+            return item.imageHoldMessage ?? "Check both faces of \(cardID) in Identify cards before confirming."
+        }
+        return nil
+    }
+
+    public func quickReviewFinishIssue(for session: QuickSession) -> String? {
+        for item in session.marked where item.choice == .confirm {
+            if let issue = quickReviewConfirmIssue(for: item.id) {
+                return issue
+            }
+        }
+        return nil
+    }
+
+    public func quickReview(_ action: QuickAction, session: QuickSession? = nil) async throws -> QuickSession {
+        guard connectionStatus.isOnline, let client else {
+            throw APIError.networkError("Reconnect to the library to continue.")
+        }
+        switch action {
+        case .mark(let id, .confirm):
+            if let issue = quickReviewConfirmIssue(for: id) {
+                throw APIError.httpError(409, issue)
+            }
+        case .finish:
+            guard let session else {
+                throw APIError.decodeError("Review at least one suggestion first.")
+            }
+            if let issue = quickReviewFinishIssue(for: session) {
+                throw APIError.httpError(409, issue)
+            }
+            let source = collectionSource
+            let beforeGen = snapshotGeneration
+            await refresh()
+            guard isCurrent(client), source == collectionSource else { throw CancellationError() }
+            guard connectionStatus.isOnline, snapshotGeneration != beforeGen else {
+                throw APIError.networkError("Reconnect and reload Quick Review before confirming.")
+            }
+            if let issue = quickReviewFinishIssue(for: session) {
+                throw APIError.httpError(409, issue)
+            }
+        default:
+            break
+        }
+        return try await client.quickReview(action, session: session)
+    }
+
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {
         guard let client else { showToast("Offline — connect to the server to edit"); return false }
         guard let edit = beginEdit(cardId) else { return false }
@@ -347,14 +702,13 @@ extension AppStore {
                 showToast("Review feeder positions in Rescan Center before editing this card.")
                 return false
             }
-        }
-        if changes["own_grade"] != nil {
-            if let issue = sharedImageIssue(for: edit.card) {
+        } else {
+            if let issue = cardEditBlockReason(for: cardId, changes: changes) {
                 showToast(issue)
                 return false
             }
-            if edit.card.gradeReview?.action == "verify" {
-                showToast("Check the scan pair before setting a grade.")
+            if let version, !version.isEmpty, let current = edit.card.editVersion, !current.isEmpty, version != current {
+                showToast("This card changed. Review the latest card details before saving.")
                 return false
             }
         }
@@ -484,7 +838,10 @@ extension AppStore {
     }
 
     public func setTriage(cards: [Card], status: TriageStatus) async {
-        guard canEdit(cards) else { return }
+        if let issue = triageBlockReason(cards: cards, status: status) {
+            showToast(issue)
+            return
+        }
         guard let client else {
             showToast("Offline — connect to the server to update triage")
             return
@@ -494,12 +851,14 @@ extension AppStore {
             let result = try await client.setTriage(cardIds: ids, triage: status.rawValue)
             guard isCurrent(client) else { return }
             let idSet = Set(ids)
-            // Publish once. Each write to state rebuilds the scan index for every card.
-            var updated = state.cards
-            for idx in updated.indices where idSet.contains(updated[idx].cardId) {
-                updated[idx].triage = status.rawValue
+            if status != .submit || triageBlockReason(cards: cards, status: status) == nil {
+                // Publish once. Each write to state rebuilds the scan index for every card.
+                var updated = state.cards
+                for idx in updated.indices where idSet.contains(updated[idx].cardId) {
+                    updated[idx].triage = status.rawValue
+                }
+                state.cards = updated
             }
-            state.cards = updated
             let verb = status == .none ? "Cleared triage on" : "Marked"
             let suffix = status == .none ? "" : " as \(status.label)"
             showToast("\(verb) \(cards.count) card\(cards.count == 1 ? "" : "s")\(suffix)", undo: result.activityID)

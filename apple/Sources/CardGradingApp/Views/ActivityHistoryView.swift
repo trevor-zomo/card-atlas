@@ -193,7 +193,7 @@ struct ActivityHistoryView: View {
                     }
                     if scope == .card, changeID == nil, let cardID,
                        let card = store.card(withId: cardID), card.specimenID != nil {
-                        let key = store.historyKey(card)
+                        let key = store.gradingHistoryKey(for: card)
                         GradingHistoryPanel(card: card, key: key, saving: $saving) { attempt += 1 }
                             .id(key)
                     }
@@ -330,13 +330,6 @@ struct ActivityHistoryView: View {
     }
 }
 
-private extension AppStore {
-    func historyKey(_ card: Card) -> [String] {
-        card.gradingHistoryKey(source: collectionSource, imageVersion: imageVersions[card.cardId] ?? 0,
-                               online: connectionStatus.isOnline)
-    }
-}
-
 private struct GradingHistoryPanel: View {
     @EnvironmentObject private var store: AppStore
     let card: Card
@@ -359,14 +352,14 @@ private struct GradingHistoryPanel: View {
 
     private var current: Bool {
         guard let live = store.card(withId: card.cardId) else { return false }
-        return store.historyKey(live) == key
+        return store.gradingHistoryKey(for: live) == key
     }
 
     var body: some View {
         SectionCard {
             Text(CardLogic.displayTitle(card)).font(.item.bold())
             Text(CardLogic.displaySubtitle(card)).font(.note).foregroundStyle(AppColors.muted)
-            if let history, let access = history.access(for: card), current {
+            if let history, let access = store.gradingHistoryAccess(history, for: card), current {
                 let n = history.captures.count
                 Text("Recorded copy \(history.specimenID.prefix(8)) · \(n) \(n == 1 ? "scan" : "scans")")
                     .font(.note).foregroundStyle(AppColors.muted)
@@ -492,7 +485,7 @@ private struct GradingHistoryPanel: View {
         do {
             let response = try await client.gradingHistory(card.cardId)
             guard request == pending, current, !Task.isCancelled else { return }
-            guard response.access(for: card) != nil else {
+            guard store.gradingHistoryAccess(response, for: card) != nil else {
                 error = "PSA history could not be matched to this copy. Refresh the library and check the original submission."
                 return
             }
@@ -503,9 +496,10 @@ private struct GradingHistoryPanel: View {
     }
 
     private func save(_ mode: Edit, _ value: GradingHistory) async {
-        guard !saving, current, edit == mode, history?.version == value.version,
+        guard !saving, let live = store.card(withId: card.cardId),
+              store.gradingHistoryKey(for: live) == key, edit == mode, history?.version == value.version,
               let client = store.client, store.connectionStatus.isOnline,
-              let access = value.access(for: card) else { return }
+              let access = store.gradingHistoryAccess(value, for: live) else { return }
         let action: GradingAction
         let day = date.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
         switch mode {

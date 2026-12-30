@@ -238,7 +238,8 @@ struct CardDetailView: View {
                             }
                             .disabled(isMeasuring || !store.canMeasureCard(card))
 
-                            if card.readBy != "hand" && store.sharedImageIssue(for: card) == nil {
+                            if card.readBy != "hand" && store.sharedImageIssue(for: card) == nil
+                                && card.gradeReview?.action != "verify" {
                                 let readingCard = store.deviceReadingCardIds.contains(card.cardId)
                                 Button {
                                     Task { _ = await store.readCardOnDevice(card.cardId) }
@@ -548,9 +549,9 @@ struct CardDetailView: View {
     }
 
     private func ownGrade(_ card: Card) -> some View {
-        CardQuickGradeSectionView(card: card) { saveField("own_grade", $0) }
+        CardQuickGradeSectionView(card: card) { saveField("own_grade", $0, version: card.editVersion) }
             .id(Destination.owner)
-            .disabled(savingGrade || card.gradeReview?.action == "verify" || store.sharedImageIssue(for: card) != nil)
+            .disabled(savingGrade)
     }
 
     private func imageStage(_ card: Card) -> some View {
@@ -570,7 +571,7 @@ struct CardDetailView: View {
         VStack(spacing: 14) {
             CardReviewOverview(card: card, explain: { reveal(.explanation, proxy: proxy) },
                                showPrices: { reveal(.prices, proxy: proxy) },
-                               setCut: { saveField("miscut", $0) }, savingCut: savingGrade)
+                               setCut: { saveField("miscut", $0, version: card.editVersion) }, savingCut: savingGrade)
             if !card.isProtected {
                 ConditionOverview(card: card, isMeasuring: isMeasuring, perform: performGradeAction,
                     explain: { reveal(.explanation, proxy: proxy) }, centering: { showCentering(proxy: proxy) },
@@ -664,14 +665,16 @@ struct CardDetailView: View {
     private func triageAndActionsBar(_ card: Card) -> some View {
         let currentTriage = CardLogic.triageStatus(of: card)
         let statuses: [TriageStatus] = [.evaluate, .submit, .pass]
+        let submitIssue = store.triageBlockReason(cards: [card], status: .submit)
 
         return SectionCard(padding: 12, spacing: 8) {
             Text("Grading decision").font(.heading)
             HStack(spacing: 8) {
                 ForEach(Array(statuses.enumerated()), id: \.offset) { _, status in
                     let isSelected = (currentTriage == status)
+                    let next: TriageStatus = isSelected ? .none : status
+                    let blocked = next == .submit && submitIssue != nil
                     Button {
-                        let next: TriageStatus = isSelected ? .none : status
                         savingTriage = true
                         saveLabel = "Saving…"
                         Task {
@@ -702,8 +705,16 @@ struct CardDetailView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .disabled(!store.connectionStatus.isOnline || savingTriage)
+                    .disabled(!store.connectionStatus.isOnline || savingTriage || blocked)
                 }
+            }
+            if let submitIssue {
+                Text(currentTriage == .submit
+                     ? "This card is on hold. Tap PSA queue to remove it before exporting."
+                     : submitIssue)
+                    .font(.note)
+                    .foregroundStyle(AppColors.warn)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack(spacing: 8) {
                 Button { showComparison = true } label: { Text("Compare cards").frame(maxWidth: .infinity) }
@@ -750,6 +761,7 @@ struct CardDetailView: View {
         let hasDup = !card.sameAs.isEmpty
         let hasIdentify = !card.identifyNote.isEmpty
         let isUnread = card.unread && store.connectionStatus.isOnline && store.sharedImageIssue(for: card) == nil
+            && card.gradeReview?.action != "verify"
         let hasScanReview = card.status == "needs_review" && !card.note.isEmpty
         let hasPriceNote = !card.priceNote.isEmpty
         let alertText = CardLogic.watchedAlert(card)
@@ -918,15 +930,19 @@ struct CardDetailView: View {
 
     private func saveField(_ field: String, _ newValue: String, version: String? = nil) {
         guard !savingGrade else { return }
-        if field == "own_grade", let current = card,
-           current.gradeReview?.action == "verify" || store.sharedImageIssue(for: current) != nil {
+        let displayed = card
+        let effectiveVersion = version ?? displayed?.editVersion
+        let changes = [field: newValue]
+        if let issue = store.cardEditBlockReason(for: currentId, changes: changes, displayedCard: displayed) {
+            store.showToast(issue)
+            saveLabel = "Not saved"
             return
         }
         savingGrade = true
         let id = currentId
         saveLabel = "Saving…"
         Task {
-            let ok = await store.updateCard(id, changes: [field: newValue], version: version)
+            let ok = await store.updateCard(id, changes: changes, version: effectiveVersion)
             savingGrade = false
             if currentId == id {
                 saveLabel = ok ? "Saved" : "Not saved"

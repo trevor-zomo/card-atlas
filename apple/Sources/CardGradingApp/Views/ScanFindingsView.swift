@@ -48,8 +48,16 @@ struct ScanFindingsView: View {
         _category = State(initialValue: category)
     }
 
+    private var liveCard: Card {
+        store.card(withId: card.cardId) ?? card
+    }
+
+    private var holdIssue: String? {
+        store.findingSaveIssue(for: card.cardId)
+    }
+
     private var loadKey: String {
-        "\(card.cardId)|\(side)|\(store.imageVersions[card.cardId] ?? 0)|\(retry)"
+        "\(store.collectionSource)|\(card.cardId)|\(side)|\(store.imageVersions[card.cardId] ?? 0)|\(liveCard.frontFile)|\(liveCard.backFile)|\(liveCard.imageRevision ?? "")|\(retry)"
     }
 
     var body: some View {
@@ -57,7 +65,10 @@ struct ScanFindingsView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(CardLogic.displayTitle(card)).font(.heading).id("top")
+                        Text(CardLogic.displayTitle(liveCard)).font(.heading).id("top")
+                        if let holdIssue {
+                            NoticeBanner(text: holdIssue, tone: .warn)
+                        }
                         if let face, face.report.side == side {
                             let items = face.report.visible(category)
                             if let selection, items.indices.contains(selection) {
@@ -72,7 +83,7 @@ struct ScanFindingsView: View {
                                 Text(loadError)
                             } actions: {
                                 Button("Retry") { retry += 1 }.buttonStyle(.tonal)
-                                if !card.frontFile.isEmpty && !card.backFile.isEmpty {
+                                if !liveCard.frontFile.isEmpty && !liveCard.backFile.isEmpty {
                                     Button("Check the \(otherSide)") { switchSide() }.buttonStyle(.tonal)
                                 }
                             }
@@ -108,7 +119,13 @@ struct ScanFindingsView: View {
         #endif
         .interactiveDismissDisabled(saving)
         .task(id: loadKey) { await loadFace() }
-        .onChange(of: store.serverURLString) { _, _ in dismiss() }
+        .onChange(of: holdIssue) { _, issue in
+            if issue != nil {
+                status = ""
+                failedDecision = nil
+            }
+        }
+        .onChange(of: store.collectionSource) { _, _ in dismiss() }
     }
 
     private var otherSide: String { side == "front" ? "back" : "front" }
@@ -136,7 +153,7 @@ struct ScanFindingsView: View {
             return
         }
         do {
-            let result = try await ReviewedFace.load(card: card, side: side, client: client)
+            let result = try await ReviewedFace.load(card: liveCard, side: side, client: client)
             guard !Task.isCancelled, loadKey == key else { return }
             face = result
         } catch {
@@ -150,7 +167,13 @@ struct ScanFindingsView: View {
     }
 
     private func save(_ decision: FindingDecision, on finding: ScanFinding) {
-        guard let captured = face, !saving else { return }
+        guard let captured = face, store.isCurrent(captured.client), !saving else { return }
+        if let holdIssue {
+            status = ""
+            saveError = holdIssue
+            failedDecision = nil
+            return
+        }
         let key = loadKey
         saving = true
         status = "Saving…"
@@ -159,32 +182,35 @@ struct ScanFindingsView: View {
         Task {
             defer { saving = false }
             do {
-                let updates = try await captured.client.saveFinding(card.cardId, report: captured.report,
-                                                                     findingID: finding.id, decision: decision)
+                let updates = try await store.saveFinding(card.cardId, report: captured.report,
+                                                          findingID: finding.id, decision: decision)
                 guard key == loadKey, face?.report.imageSHA256 == captured.report.imageSHA256 else { return }
                 face?.report.apply(updates)
                 status = decision == .unreviewed ? "Review cleared" : "Saved for this scan"
+            } catch is CancellationError {
+                return
             } catch {
                 guard key == loadKey else { return }
                 status = ""
                 saveError = error.localizedDescription
-                failedDecision = decision
+                failedDecision = holdIssue == nil ? decision : nil
             }
         }
     }
 
     @ViewBuilder private func overview(_ face: ReviewedFace, items: [ScanFinding]) -> some View {
+        let current = liveCard
         let report = face.report
         let reviewed = report.findings.filter { report.decisions[$0.id] != nil }.count
-        let savedCorners = report.side == "front" ? card.gradeReview?.frontCorners : card.gradeReview?.backCorners
-        if !card.frontFile.isEmpty && !card.backFile.isEmpty {
+        let savedCorners = report.side == "front" ? current.gradeReview?.frontCorners : current.gradeReview?.backCorners
+        if !current.frontFile.isEmpty && !current.backFile.isEmpty {
             Picker("Scan side", selection: Binding(get: { side }, set: { if side != $0 { switchSide() } })) {
                 Text("Front").tag("front")
                 Text("Back").tag("back")
             }
             .pickerStyle(.segmented).labelsHidden()
         }
-        RimReviewNotice(card: card, report: report)
+        RimReviewNotice(card: current, report: report)
         FindingMap(image: face.image, report: report, items: items, select: { select($0) })
         SectionCard(padding: 14, spacing: 10) {
             HStack {
@@ -200,9 +226,10 @@ struct ScanFindingsView: View {
             .pickerStyle(.segmented).labelsHidden()
             Text(items.isEmpty ? emptyMessage(report) : "Choose a number to magnify the original pixels.")
                 .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
-            if let note = report.comparisonNote(savedLimit: Int(card.scanGrade),
-                                                needsMeasurement: card.gradeReview?.action == "measure",
-                                                savedCorners: savedCorners, gradingPaused: card.aiGradingPaused) {
+            if let note = report.comparisonNote(savedLimit: Int(current.scanGrade),
+                                                needsMeasurement: current.gradeReview?.action == "measure",
+                                                savedCorners: savedCorners,
+                                                gradingPaused: current.aiGradingPaused || holdIssue != nil) {
                 Text(note)
                     .font(.note).fixedSize(horizontal: false, vertical: true)
             }
@@ -210,7 +237,7 @@ struct ScanFindingsView: View {
                 Text("Centering limits this grade. See the centering overlay on the card screen.")
                     .font(.note).fixedSize(horizontal: false, vertical: true)
             }
-            if report.otherLimited && !card.frontFile.isEmpty && !card.backFile.isEmpty {
+            if report.otherLimited && !current.frontFile.isEmpty && !current.backFile.isEmpty {
                 Button("View limiting \(otherSide) scan") { switchSide() }.buttonStyle(.tonal)
             }
             ForEach(Array(items.enumerated()), id: \.element.id) { i, item in
@@ -221,7 +248,7 @@ struct ScanFindingsView: View {
     }
 
     private func emptyMessage(_ report: ScanEvidence) -> String {
-        if !RimReview(card: card, report: report).isEmpty {
+        if !RimReview(card: liveCard, report: report).isEmpty {
             return "No numbered findings in this view. Check the listed locations separately."
         }
         if category == .surface {
@@ -273,8 +300,13 @@ struct ScanFindingsView: View {
             Picker("Your assessment", selection: Binding(get: { decision }, set: { save($0, on: finding) })) {
                 ForEach(FindingDecision.allCases, id: \.self) { value in Text(value.label).tag(value) }
             }
-            .pickerStyle(.menu).disabled(saving)
-            if let saveError {
+            .pickerStyle(.menu).disabled(saving || holdIssue != nil || !store.connectionStatus.isOnline)
+            if let holdIssue {
+                Text("Saving findings is paused while this card is on hold.")
+                    .font(.note).foregroundStyle(AppColors.warn).fixedSize(horizontal: false, vertical: true)
+                Text(holdIssue)
+                    .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
+            } else if let saveError {
                 Text(saveError).font(.note).foregroundStyle(AppColors.alert).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     if let failedDecision {

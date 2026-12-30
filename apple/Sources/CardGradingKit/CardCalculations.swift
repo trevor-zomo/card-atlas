@@ -252,7 +252,8 @@ public enum CardLogic {
 
     /// The card's single headline PSA grade (1 to 10): owner override first, then AI grade, then scan fallback.
     public static func primaryGrade(of card: Card) -> Int? {
-        guard !card.hasGradingConflict, !card.hasPositionConflict else { return nil }
+        guard !card.hasGradingConflict, !card.hasPositionConflict,
+              !card.hasSharedImage, card.gradeReview?.action != "verify" else { return nil }
         if let own = Int(card.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
             return own
         }
@@ -500,7 +501,9 @@ public enum CardLogic {
             result.sort { ($0.year.isEmpty ? "9999" : $0.year) < ($1.year.isEmpty ? "9999" : $1.year) }
         case .grade:
             func rank(_ c: Card) -> (Int, Int, Double) {
-                if c.hasGradingConflict { return (-1, 0, -1) }
+                if c.hasGradingConflict || c.hasPositionConflict || c.hasSharedImage || c.gradeReview?.action == "verify" {
+                    return (-1, 0, -1)
+                }
                 if let own = Int(c.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
                     return (own, 3, Double(own))
                 }
@@ -535,6 +538,18 @@ public enum CardLogic {
 public extension Card {
     /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
     var worthAmount: Double { CardLogic.amount(hasUnconfirmedPrice ? value : worth) ?? 0 }
+
+    /// Hand-entered owner ladder prices, distinct from guide quotes and server-bound listings.
+    var hasManualPrices: Bool {
+        priceProduct == "entered by hand" && priceAuthority == nil && (priceBinding ?? "").isEmpty
+    }
+
+    /// Owner-entered value or hand-entered raw quote only; excludes guide and API prices.
+    var manualWorthAmount: Double? {
+        if let personal = CardLogic.amount(value), personal.isFinite, personal > 0 { return personal }
+        if hasManualPrices, let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 { return raw }
+        return nil
+    }
 
     internal var productConflict: Bool {
         [identifyNote, priceNote, readWarning ?? ""].contains {
@@ -704,6 +719,7 @@ public extension Card {
         let binding = priceBinding ?? ""
         if priceProduct == "entered by hand" { return priceAuthority != nil || !binding.isEmpty }
         let priced = submissionEligible == true || ([priceUngraded] + gradeQuotes).contains { !$0.isEmpty }
+        if hasSharedImage && (priced || !priceProduct.isEmpty) { return true }
         if (productConflict && (priced || !priceProduct.isEmpty)) || priceNote.localizedCaseInsensitiveContains("looked up by its card number alone") ||
             priceNote.localizedCaseInsensitiveContains("Comparison only. Confirm the complete title and printing") ||
             priceNote.localizedCaseInsensitiveContains("prices are for the cheapest") { return true }

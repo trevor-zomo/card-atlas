@@ -7,62 +7,52 @@ struct CardTileView: View {
     let card: Card
     var compact: Bool = false
 
+    private var presentation: AppStore.CardTilePresentation {
+        store.tilePresentation(for: card)
+    }
+
     /// The card's single headline grade: my own grade (gold), else AI grade (indigo; green for 9+),
     /// else scan ceiling fallback only before AI grading has run.
     private var floatingPill: (text: String, tone: BadgeTone, quiet: Bool)? {
-        if card.hasGradingConflict || card.hasPositionConflict { return nil }
-        if !card.ownGrade.isEmpty {
-            return ("My \(card.ownGrade)", .gold, false)
+        switch presentation.gradePill {
+        case .own(let grade):
+            ("My \(grade)", .gold, false)
+        case .protected:
+            ("Protected", .neutral, true)
+        case .ai(let grade, let low):
+            ("AI \(grade)", low ? .warn : (grade >= 9 ? .good : .accent), false)
+        case .scan(let n, let low):
+            ("Scan ≤\(n)", low ? .warn : (n >= 9 ? .good : .neutral), true)
+        case nil:
+            nil
         }
-        if card.isProtected { return ("Protected", .neutral, true) }
-        if card.aiGradingPaused { return nil }
-        let low = card.gradeReview?.level == "low"
-        if let grade = card.aiGradeNumber {
-            return ("AI \(grade)", low ? .warn : (grade >= 9 ? .good : .accent), false)
-        }
-        if let n = Int(card.scanGrade) {
-            return ("Scan ≤\(n)", low ? .warn : (n >= 9 ? .good : .neutral), true)
-        }
-        return nil
     }
 
     private var statusIndicator: (text: String, tone: BadgeTone)? {
-        if card.hasPositionConflict { return ("Check positions", .warn) }
-        if card.hasGradingConflict { return ("Check PSA history", .warn) }
-        if !card.edgeReview.isEmpty || !card.cornerTipReview.isEmpty { return ("Check scans", .warn) }
-        let triage = CardLogic.triageStatus(of: card)
-        if triage != .none {
-            return (triage.shortLabel, CollectorStyle.triageTone(triage))
+        switch presentation.status {
+        case .checkPositions: ("Check positions", .warn)
+        case .checkPSAHistory: ("Check PSA history", .warn)
+        case .checkScans: ("Check scans", .warn)
+        case .triage(let triage): (triage.shortLabel, CollectorStyle.triageTone(triage))
+        case .checkIdentity: ("Check identity", .warn)
+        case .checkEdges: ("Check edges", .warn)
+        case .checkGrade: ("Check grade", .warn)
+        case .setAside: ("Set aside", .alert)
+        case .ownerQuote: ("Owner quote", .neutral)
+        case .gradeROI(let guideOnly): (guideOnly ? "Guide scenario" : "Grade ROI", guideOnly ? .neutral : .good)
+        case .duplicate: ("Duplicate?", .warn)
+        case .review: ("Review", .warn)
+        case .watchlist: ("Watchlist", .alert)
+        case nil: nil
         }
-        if card.hasUnconfirmedPrice { return ("Check identity", .warn) }
-        if card.gradeReview?.edgeStatus == "sensitive" { return ("Check edges", .warn) }
-        if card.gradeReview?.conflict == true { return ("Check grade", .warn) }
-        if CardLogic.isToSetAside(card) {
-            return ("Set aside", .alert)
-        }
-        if card.standaloneOwnerQuote { return ("Owner quote", .neutral) }
-        if card.aiGradingPaused && !card.isProtected { return ("Check scans", .warn) }
-        if card.meetsGradingTarget {
-            return card.guideScenarioOnly ? ("Guide scenario", .neutral) : ("Grade ROI", .good)
-        }
-        if CardLogic.isUndecidedDuplicate(card) {
-            return ("Duplicate?", .warn)
-        }
-        if card.needsLook {
-            return ("Review", .warn)
-        }
-        if !CardLogic.watchedAlert(card).isEmpty {
-            return ("Watchlist", .alert)
-        }
-        return nil
     }
 
     private var primaryPriceLabel: String? {
-        let w = card.worthAmount
-        if w > 0 {
-            return CollectorStyle.compactMoney(w)
+        switch presentation.price {
+        case .verified(let amount): CollectorStyle.compactMoney(amount)
+        case .manualOnly(let amount): "\(CollectorStyle.compactMoney(amount)) manual"
+        case nil: nil
         }
-        return nil
     }
 
     var body: some View {
@@ -111,6 +101,7 @@ struct CardTileView: View {
                             .font((compact ? Font.fine : Font.note).weight(.bold).monospacedDigit())
                             .foregroundStyle(AppColors.ink)
                             .lineLimit(1)
+                            .minimumScaleFactor(0.8)
                     } else {
                         Text("\u{2014}")
                             .font(.fine)

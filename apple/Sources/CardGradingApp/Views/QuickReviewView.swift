@@ -145,7 +145,12 @@ struct QuickReviewView: View {
             if let problem {
                 HStack {
                     NoticeBanner(text: problem, tone: .warn)
-                    Button("Reload") { send(.open) }.buttonStyle(.tonal).disabled(saving)
+                    Button("Reload") {
+                        Task {
+                            await store.refresh()
+                            await update(.open)
+                        }
+                    }.buttonStyle(.tonal).disabled(saving)
                 }.padding(.horizontal)
             }
             if let notice { NoticeBanner(text: notice, tone: .accent).padding(.horizontal) }
@@ -168,6 +173,7 @@ struct QuickReviewView: View {
             session = nil
             activeScope = scope
             page = .loading
+            await store.refresh()
             await update(.open)
         }
         .onDisappear {
@@ -206,7 +212,7 @@ struct QuickReviewView: View {
 
     private func scan(_ session: QuickSession, item: QuickCandidate) -> some View {
         let marked = session.marked.count
-        let issue = store.card(withId: item.id)?.positionIssue
+        let issue = store.quickReviewConfirmIssue(for: item.id)
         return VStack(spacing: 0) {
             if let issue { NoticeBanner(text: issue, tone: .warn) }
             GeometryReader { proxy in
@@ -285,7 +291,7 @@ struct QuickReviewView: View {
     private func review(_ session: QuickSession) -> some View {
         let marked = session.marked.count, matches = session.items.filter { $0.choice == .confirm }.count
         let left = session.items.count - marked
-        let held = session.marked.contains { $0.choice == .confirm && store.card(withId: $0.id)?.hasPositionConflict == true }
+        let finishIssue = store.quickReviewFinishIssue(for: session)
         return VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -293,12 +299,13 @@ struct QuickReviewView: View {
                     Text("Select a card to check it again. " + (left > 0 ? "\(left) unmarked will stay in the inbox." :
                         "One confirmation will save these choices.")).font(.reading).foregroundStyle(AppColors.muted)
                     ForEach(Array(session.items.enumerated()), id: \.element.id) { offset, item in
-                        let action = item.choice == .clear ? "Unmarked" : item.choice == .confirm ? "Match" : "Later"
-                        OrganizerLink(symbol: item.choice == .clear ? "magnifyingglass" : "checkmark.circle",
+                        let itemHeld = item.choice == .confirm && store.quickReviewConfirmIssue(for: item.id) != nil
+                        let action = item.choice == .clear ? "Unmarked" : item.choice == .confirm ? (itemHeld ? "Match · on hold" : "Match") : "Later"
+                        OrganizerLink(symbol: itemHeld ? "exclamationmark.triangle" : item.choice == .clear ? "magnifyingglass" : "checkmark.circle",
                                       title: "\(CardLogic.nice(item.player)) · #\(item.number)",
                                       subtitle: "\(item.id) · \(action)") { show(offset) }
                     }
-                    if held { NoticeBanner(text: "Clear disputed matches or review their feeder positions first.", tone: .warn) }
+                    if let finishIssue { NoticeBanner(text: finishIssue, tone: .warn) }
                     Button("Discard group…") { discard = true }.buttonStyle(.tonal(.alert))
                 }.padding(16)
             }
@@ -307,7 +314,7 @@ struct QuickReviewView: View {
                 Spacer()
                 if marked > 0 {
                     Button("Confirm \(marked) \(marked == 1 ? "choice" : "choices")") { send(.finish) }
-                        .buttonStyle(.primary).disabled(problem != nil || held)
+                        .buttonStyle(.primary).disabled(problem != nil || finishIssue != nil)
                 }
             }.padding(12).background(AppColors.panelBackground)
         }
@@ -376,7 +383,10 @@ struct QuickReviewView: View {
 
     private func choose(_ choice: QuickChoice) {
         guard let current, !saving, choice != .confirm || (images != nil && problem == nil) else { return }
-        if choice == .confirm && store.card(withId: current.id)?.hasPositionConflict == true { return }
+        if choice == .confirm, let issue = store.quickReviewConfirmIssue(for: current.id) {
+            problem = issue
+            return
+        }
         send(.mark(current.id, choice))
     }
 
@@ -395,7 +405,7 @@ struct QuickReviewView: View {
         notice = nil
         defer { saving = false }
         do {
-            let result = try await client.quickReview(action, session: session)
+            let result = try await store.quickReview(action, session: session)
             guard store.isCurrent(client) else { return }
             session = result
             switch action {
@@ -424,6 +434,8 @@ struct QuickReviewView: View {
                 page = .start
                 await store.refresh()
             }
+        } catch is CancellationError {
+            return
         } catch {
             if store.isCurrent(client) { problem = error.localizedDescription }
         }

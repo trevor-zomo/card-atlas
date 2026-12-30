@@ -143,7 +143,7 @@ struct SubmissionQueueView: View {
                     tint: .primary
                 )
                 summaryMetric(
-                    label: "Net vs. raw",
+                    label: held && net != nil ? "Fees only" : "Net vs. raw",
                     value: net.map { CollectorStyle.signedMoney($0) } ?? "\u{2014}",
                     // (green is money earned, red money lost; nothing either way is plain)
                     tint: net.map { $0 > 0.005 ? AppColors.good : ($0 < -0.005 ? AppColors.alert : AppColors.ink) } ?? AppColors.muted
@@ -152,7 +152,9 @@ struct SubmissionQueueView: View {
 
             if held {
                 NoticeBanner(
-                    text: "Refresh the queue and check the grades, prices and fee. Totals and CSV export are paused.",
+                    text: net == nil
+                        ? "Refresh the queue and check the grades, prices and fee. Totals and CSV export are paused."
+                        : "Only fees are shown. Check the scans before using grades or exporting the queue.",
                     tone: .warn
                 )
             } else if submissionCards.contains(where: { $0.submissionGainAmount == nil }) {
@@ -268,6 +270,8 @@ struct SubmissionQueueView: View {
     // MARK: - Card Row
 
     private func queueCardRow(card: Card, allIds: [String], held: Bool) -> some View {
+        let ownershipHeld = store.sharedImageIssue(for: card) != nil || card.hasSharedImage
+            || card.gradeReview?.action == "verify" || card.hasPositionConflict
         let issue = card.submissionEstimateIssue
 
         return HStack(spacing: 12) {
@@ -300,30 +304,38 @@ struct SubmissionQueueView: View {
                             .lineLimit(1)
 
                         HStack(spacing: 6) {
-                            if !card.hasGradingConflict && !card.ownGrade.isEmpty {
-                                PillBadge(text: "My grade \(card.ownGrade)", tone: .gold, compact: true)
-                            } else if let grade = card.aiGradeNumber {
-                                PillBadge(text: "AI \(grade)", tone: issue != nil || card.gradeReview?.level == "low" ? .warn :
-                                            (grade >= 9 ? .good : .accent), compact: true)
-                            } else if let est = CardLogic.scanEstimateLabel(card) {
-                                PillBadge(text: est.capitalized, tone: .neutral, compact: true)
-                            }
-
-                            if card.hasUnconfirmedPrice {
-                                PillBadge(text: "Check identity", tone: .warn, compact: true)
-                            } else if let issue {
-                                PillBadge(text: issue, tone: .warn, compact: true)
-                            } else if let g = card.submissionGainAmount {
+                            if ownershipHeld {
                                 PillBadge(
-                                    text: "\(CollectorStyle.signedMoney(g, compact: true)) at PSA \(card.judgedGrade)",
-                                    tone: g >= 0 ? .good : .alert,
+                                    text: card.hasPositionConflict ? "Check positions" : "Check scans",
+                                    tone: .warn,
                                     compact: true
                                 )
-                            } else if !held {
-                                PillBadge(text: "Fee only", tone: .neutral, compact: true)
+                            } else {
+                                if !card.hasGradingConflict && !card.ownGrade.isEmpty {
+                                    PillBadge(text: "My grade \(card.ownGrade)", tone: .gold, compact: true)
+                                } else if let grade = card.aiGradeNumber {
+                                    PillBadge(text: "AI \(grade)", tone: issue != nil || card.gradeReview?.level == "low" ? .warn :
+                                                (grade >= 9 ? .good : .accent), compact: true)
+                                } else if let est = CardLogic.scanEstimateLabel(card) {
+                                    PillBadge(text: est.capitalized, tone: .neutral, compact: true)
+                                }
+
+                                if card.hasUnconfirmedPrice {
+                                    PillBadge(text: "Check identity", tone: .warn, compact: true)
+                                } else if let issue {
+                                    PillBadge(text: issue, tone: .warn, compact: true)
+                                } else if let g = card.submissionGainAmount {
+                                    PillBadge(
+                                        text: "\(CollectorStyle.signedMoney(g, compact: true)) at PSA \(card.judgedGrade)",
+                                        tone: g >= 0 ? .good : .alert,
+                                        compact: true
+                                    )
+                                } else if !held {
+                                    PillBadge(text: "Fee only", tone: .neutral, compact: true)
+                                }
                             }
                         }
-                        if issue == nil, card.ownGrade.isEmpty, let gain = card.submissionGainAmount,
+                        if !ownershipHeld, issue == nil, card.ownGrade.isEmpty, let gain = card.submissionGainAmount,
                            let estimate = card.supportedAIValue, estimate.expectedNet != gain,
                            let basis = card.modelPriceBasis {
                             Text("Model average \(CollectorStyle.signedMoney(estimate.expectedNet)) after the fee vs. \(basis).")
