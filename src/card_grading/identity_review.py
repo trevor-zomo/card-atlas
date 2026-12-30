@@ -842,7 +842,7 @@ def apply_identity(app, row, record, fields, *, checked_pair=False):
         row["capture_checks"] = json.dumps(checks) if checks else ""
     if not keep_prices:
         prices.forget_prices(row)
-        prices.price_row(row, app.library)
+        prices.price_row(row, app.library, checked_pair=checked_pair is True)
     row["alert"] = identify.alert_for(row, identify.load_watchlist(app.library))
     return {"confirmed": code, "stamp": row.get("scanned_at")}
 

@@ -1344,19 +1344,26 @@ def disputed_reading(record: dict) -> bool:
 
 
 def _review_hold(library: Path, row: dict, drafts: dict | None = None,
-                 *, disputed_pages: set[str] | None = None) -> bool:
+                 *, disputed_pages: set[str] | None = None, checked_pair: bool = False) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
     if row.get("card_id"):
         if disputed_pages is None:
             # A linked pass or a retained original can be disputed even without working images.
             rows = read_catalogue(library / CATALOGUE_FILE)[1]
-            disputed_pages = _disputed_pairs(library, rows)
             # Single-row callers can be preparing a change that has not yet been saved.
             # Require both the committed evidence and the proposed ownership to be clear.
             cid = row["card_id"]
             saved = next((r for r in rows if r["card_id"] == cid), {})
             fields = ("front_file", "back_file", "front_original", "back_original",
                       "front_input_sha256", "back_input_sha256", "same_as", "duplicate", duplicates.MOVED_COLUMN)
+            if (saved and checked_pair is True and row.get("read_by") == identify.BY_HAND
+                    and all((saved.get(k) or "") == (row.get(k) or "") for k in fields)):
+                # Identity confirmation and its quote commit together. Reflect
+                # only the reviewed warning in this in-memory copy. Keep all
+                # original paths, digests, ownership and other dispute checks.
+                for key in ("read_by", "read_warning", "identify_note", "note", "capture_checks"):
+                    saved[key] = row.get(key) or ""
+            disputed_pages = _disputed_pairs(library, rows)
             if cid not in disputed_pages and any(k in row and row[k] != saved.get(k, "") for k in fields):
                 proposed = [r for r in rows if r["card_id"] != cid]
                 disputed_pages = _disputed_pairs(library, [*proposed, saved | row])
@@ -1394,13 +1401,13 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None,
     return bool(record)
 
 
-def price_row(row: dict, library: Path, redo: bool = False) -> bool:
+def price_row(row: dict, library: Path, redo: bool = False, *, checked_pair: bool = False) -> bool:
     """Look up a single card in the library's local SQLite price guide and update ``row`` in place.
 
     Replace hand prices only on a successful explicit refresh. Returns whether ``row`` changed.
     """
     before = {col: row.get(col, "") for col in PRICE_COLUMNS}
-    if _review_hold(library, row):
+    if _review_hold(library, row, checked_pair=checked_pair):
         return any(row.get(col, "") != before[col] for col in PRICE_COLUMNS)
     if row.get("price_product") == BY_HAND and (not redo or miscut.held(row)):
         return False

@@ -5,7 +5,7 @@ from contextlib import closing
 
 import pytest
 
-from card_grading import app, evidence_checks, identify_media, prices
+from card_grading import app, evidence_checks, identify, identify_media, prices
 from test_identify_ownership import _forbid_hardware
 from test_set_page_review import _by_id, _open_app, _setup_disputed_load
 
@@ -43,6 +43,14 @@ def test_suspended_owner_cannot_get_a_guide_price_through_a_disputed_peer(tmp_pa
     after = _by_id(tmp_path)
     assert after[OWNER].get("price_ungraded", "") == ("12.34" if manual else "")
     assert after[CLEAN]["price_ungraded"] == "1.00"
+
+
+def test_physical_confirmation_does_not_release_a_suspended_owners_disputed_page(tmp_path):
+    suspended(tmp_path)
+    owner = _by_id(tmp_path)[OWNER] | {"read_by": identify.BY_HAND, "read_warning": ""}
+    assert not prices.price_row(owner, tmp_path, checked_pair=True)
+    assert not owner.get("price_ungraded")
+    assert not _by_id(tmp_path)[OWNER].get("price_ungraded")
 
 
 def test_suspended_owner_projection_rechecks_pages_without_overwriting_good_amounts(tmp_path):

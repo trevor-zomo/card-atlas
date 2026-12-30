@@ -163,6 +163,9 @@ def test_http_review_only_persists_evidence_with_no_adoption_rotation_link_price
         with pytest.raises(app.ApiError, match="physical card"):
             identity_review.decide(reopened, decision)
         assert identity_review.decide(reopened, decision | {"checked_pair": True})["price"] == "2.50"
+        confirmed = next(row for row in app.read_catalogue(api.library)[1] if row["card_id"] == cid)
+        assert confirmed["price_ungraded"] == "2.50" and confirmed["read_by"] == identify.BY_HAND
+        assert not confirmed.get("read_warning") and not confirmed.get("ai_grade")
     finally:
         reopened.close()
 
