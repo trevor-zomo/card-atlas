@@ -249,6 +249,7 @@ def reused_photos(library: Path, rows: list[dict]) -> set[tuple[str, str]]:
 
 
 def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False,
+          identity_only: bool = False,
           shared_images: set[str] | None = None, retained: set[str] | None = None) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
@@ -324,7 +325,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
               and not all(page_identity.pixels(app_cards._library_file(library, row[side + "_file"]))
                           for side in ("front", "back") if row.get(side + "_file"))):
             blocked.setdefault(root, "missing")
-        elif scan_backing.issue(row):
+        elif scan_backing.issue(row, identity_only=identity_only and not grading):
             blocked.setdefault(root, "missing")
         elif row.get(scan_backing.COLUMN) == "scale":
             blocked.setdefault(root, "scale")

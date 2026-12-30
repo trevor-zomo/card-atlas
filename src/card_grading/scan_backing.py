@@ -561,7 +561,7 @@ def _mixed_photo(row: dict) -> bool:
                 and bool(row.get("front_backing")) != bool(row.get("back_backing")))
 
 
-def issue(row: dict) -> str:
+def issue(row: dict, *, identity_only: bool = False) -> str:
     """Reject incompatible scale or a damaged reading before any millimetre measurement."""
     for side in ("front", "back"):
         if not intact_reading(row, side):
@@ -576,6 +576,11 @@ def issue(row: dict) -> str:
         if str(data["dpi"]) != str(row.get("dpi")) and not (
                 _mixed_photo(row) and data.get("paired") is True and data["dpi"] == 600):
             return "dpi"
+    # A legacy estimate can lack its own receipt even when both source
+    # pages and their margins are intact. This exception is for reading
+    # printed text only. Never disregard a contradictory existing seal.
+    if identity_only and not row.get(ASSESSMENT):
+        return ""
     if _assessment_present(row) and row.get(COLUMN) not in HOLDS:
         keys = receipt_parts(row.get(ASSESSMENT))
         if assessment_key(row, row) not in keys:

@@ -91,7 +91,9 @@ def _blocked(library, rows, ids):
     from card_grading import copy_positions
 
     conflicts = copy_positions.Inventory(library, rows, ids).blocked
-    return set(conflicts) | evidence_checks.holds(library, rows, ids).keys()
+    broken = identity_review.broken_reader_groups(library, rows, ids, allow_repeat=set())
+    disputed = evidence_checks.holds(library, rows, ids, identity_only=True)
+    return set(conflicts) | broken | disputed.keys()
 
 
 def _items(app, rows, scope, size, previous=None):
