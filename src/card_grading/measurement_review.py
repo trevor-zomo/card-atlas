@@ -389,6 +389,38 @@ def _loses_prior_evidence(group: list[dict], after: dict) -> bool:
     return False
 
 
+_PRIOR_LIMIT = "Retained the earlier condition limit"
+
+
+def _carry_condition_limit(library: Path, old: dict, fresh: dict, *, disputed: bool) -> str:
+    """Keep a lower historical ceiling on a fully measured, independently stricter single pass.
+
+    Only a fresh, verified reading can carry the limit. Never copy an earlier physical
+    measurement, rehabilitate lost wear, reduce an insufficient grade to make it pass,
+    or turn a repeat into an independent measurement.
+    """
+    prior = old.get("condition_grade") or ""
+    if (not disputed and _PRIOR_LIMIT not in (old.get("condition_note") or "")
+            or not re.fullmatch("[1-9]", prior)
+            or fresh.get("corners_seen") != "4" or fresh.get("back_corners_seen") != "4"
+            or not fresh.get(scan_backing.MEASURE_MEDIA) or "|" in fresh[scan_backing.MEASURE_MEDIA]):
+        return ""
+    current, limit = prices.condition_grade(fresh), prices.scan_grade(fresh)
+    if (not current or not limit or not limit <= int(prior) < current
+            or not _limit(old) or limit > _limit(old)
+            or _weaker_condition(old, fresh | {"condition_grade": prior})):
+        return ""
+    source = grader.measurement_source(library, fresh)
+    if not source or grader.measurement_seal(source, fresh, fresh) != fresh[scan_backing.MEASURE_MEDIA]:
+        return ""
+    note = f"{_PRIOR_LIMIT} of {prior} despite a new visible condition reading of {current}."
+    fresh["condition_grade"] = prior
+    fresh["condition_note"] = "; ".join(filter(None, (fresh.get("condition_note"), note)))
+    fresh[scan_backing.MEASURE_MEDIA] = grader.measurement_seal(source, fresh, fresh)
+    scan_backing.bind_assessment([fresh], fresh)
+    return note
+
+
 def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
             reconfirm: bool = False, rows: list[dict] | None = None, records: dict | None = None) -> dict | None:
     row = scans[0]
@@ -411,6 +443,14 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     if not repair and not guided and not reconfirm and all(
             all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
         return None
+    unverified_prior = not guided and _corrective_measurement(library, scans, after)
+    retained = ""
+    if len(scans) == 1 and not guided:
+        retained = _carry_condition_limit(library, row, new, disputed=unverified_prior)
+        if retained:
+            after = {k: new.get(k) or "" for k in MEASURE_COLUMNS}
+            if not reconfirm and all((row.get(k) or "") == value for k, value in after.items()):
+                return None
     # A personal grade or model estimate does not strengthen or weaken physical evidence.
     has_photo = any(scan.get("capture_source") == "photo" for scan in scans)
     previous = confidence.review(row | {"ai_grade": ""}, dpi, {}, has_photo=has_photo)
@@ -427,7 +467,6 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         and all((row.get(k) or "") == v for k, v in after.items()
                 if k not in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
     )
-    unverified_prior = not guided and _corrective_measurement(library, scans, after)
     blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior)
     if not blocked and unverified_prior and _loses_prior_evidence(scans[1:], after):
         blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
@@ -454,6 +493,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     if repair:
         blocked = REPAIR_LINK
     reason = linked_issue.advice if linked_issue else review["limiter"]
+    if retained:
+        reason = retained + " " + reason
     if unverified_prior:
         reason = ("The earlier result could not be verified. Compare the saved images "
                   "before accepting this measurement. " + reason)

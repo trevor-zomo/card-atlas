@@ -118,4 +118,47 @@ def test_no_reappearance_of_uncertified_corners_when_protected_peer_leaves(tmp_p
         measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=[OWNER]))
         fresh = _by_id(tmp_path)[OWNER]
         assert fresh[MEDIA] not in ("", "b" * 64) and fresh["scan_grade"] == "8"
+        assert fresh["condition_grade"] == "9" and "earlier condition limit" in fresh["condition_note"]
+        assert fresh["corners_seen"] == fresh["back_corners_seen"] == "4"
         assert not evidence_checks.problem(tmp_path, [fresh], OWNER, grading=True)
+        change, = measurement_review._load(tmp_path, run["id"])["changes"]
+        assert change["before"][OWNER][MEDIA] == "b" * 64
+        assert change["before"][OWNER]["condition_grade"] == "9"
+        assert "earlier condition limit" in change["reason"]
+    with closing(_open_app(tmp_path)) as api:
+        shown = next(r for r in api.state()["cards"] if r["card_id"] == OWNER)
+        assert shown["scan_grade"] == "8" and shown["condition_grade"] == "9"
+        assert not shown["ai_grade"] and not shown.get("measurement_hold")
+        # On unchanged source pixels a second assessment must not shed the carried limit.
+        replay = api.measure_card(OWNER)["measurement_run"]
+        assert not replay["saved"]
+        assert _by_id(tmp_path)[OWNER]["condition_grade"] == "9"
+        if replay["pending"]:
+            proposal, = measurement_review._load(tmp_path, replay["id"])["changes"]
+            assert proposal["after"]["condition_grade"] == "9"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("corner_wear", "0.82"),
+    ("border_marks", "0.75"),
+    ("condition_note", "back bottom-left corner worn back 0.42 mm"),
+    ("condition_grade", "7"),
+    ("condition_grade", "invalid"),
+])
+def test_tighter_centering_does_not_rehabilitate_an_earlier_adverse_reading(tmp_path, field, value):
+    _setup_protected_peer_group(tmp_path, peer_mode="manual")
+    columns, rows = app.read_catalogue(tmp_path)
+    for participant in rows:
+        participant[MEDIA] = "b" * 64
+        participant["measurement_revision"] = ""
+        participant[field] = value
+    app.write_catalogue(tmp_path, columns, rows)
+    with closing(_open_app(tmp_path)) as api:
+        api.delete_card(PEER)
+        original = _by_id(tmp_path)[OWNER]
+        assert original[field] == value
+        run = api.measure_card(OWNER)["measurement_run"]
+        assert run["protected"] == 1 and not run["pending"] and not run["saved"]
+        with pytest.raises(app.ApiError):
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=[OWNER]))
+        assert _by_id(tmp_path)[OWNER] == original
