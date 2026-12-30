@@ -809,7 +809,8 @@ def test_pilot_with_a_previously_capable_v1_plugin_stops_before_start(tmp_path, 
                           sane_start=Mock(side_effect=AssertionError("No feed with the previous reader")),
                           sane_epsonds_card_prepare_v2=Mock(return_value=7), sane_epsonds_card_window_v1=Mock(),
                           sane_epsonds_card_formats_v1=Mock(side_effect=formats),
-                          sane_epsonds_card_options_v1=Mock(return_value=0), sane_epsonds_card_read_v1=Mock())
+                          sane_epsonds_card_options_v1=Mock(return_value=0), sane_epsonds_card_read_v1=Mock(),
+                          sane_epsonds_card_applied_v1=Mock())
     settings = {"tl-x": 0, "tl-y": 0, "br-x": 110, "br-y": 100, "resolution": 600, "adf-crp": 0, "adf-skew": 0}
     monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
     monkeypatch.setattr(sane_client, "_calibration_settings", lambda *args: settings)

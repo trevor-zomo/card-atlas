@@ -112,7 +112,8 @@ def test_pilot_needs_the_current_normal_exports_before_discovery(tmp_path, monke
 
     monkeypatch.setattr(card_driver.subprocess, "run", inspect)
     normal = b"".join(b"0000 T _sane_epsonds_card_" + suffix + b"\n" for suffix in (
-        b"prepare_v2", b"window_v1", b"formats_v1", b"options_v1", b"flags_v1", b"read_v2", b"pilot_v1"))
+        b"prepare_v2", b"window_v1", b"formats_v1", b"options_v1", b"flags_v1", b"read_v2", b"pilot_v1",
+        b"applied_v1"))
     binary.write_bytes(normal.replace(b"read_v2", b"read_v1"))
     api = app.CardApp(tmp_path / "library", "", "")
     try:
@@ -124,6 +125,12 @@ def test_pilot_needs_the_current_normal_exports_before_discovery(tmp_path, monke
         assert len(calls) == 1
         binary.write_bytes(normal.replace(b"pilot_v1", b"legacy_v1"))
         assert not api.ping()["ff680w_pilot"]
+        binary.write_bytes(normal.replace(b"applied_v1", b"legacy_v1"))
+        assert not api.ping()["ff680w_pilot"]
+        with pytest.raises(app.ApiError, match="verified duplex"):
+            api.scan(dict(batch="Box", device="epsonds:net:127.0.0.1", resolution=600,
+                          single_sided=False, full_area=False, loose_confirmed=True,
+                          request_id="missing-feeder-readback", pilot_cards=1), pilot=True)
         binary.write_bytes(normal + b"0000 T _sane_epsonds_trial_move_v2\n")
         assert not api.ping()["ff680w_pilot"]
         binary.write_bytes(normal)

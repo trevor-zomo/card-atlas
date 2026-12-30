@@ -118,7 +118,7 @@ def test_single_pilot_and_ordinary_stack_have_distinct_bounds(tmp_path, monkeypa
 
     # Exercise the generated argv through the helper, including its actual pair limit.
     lib = SimpleNamespace(sane_init=Mock(return_value=0), sane_open=Mock(return_value=0),
-                          sane_start=Mock(return_value=0), sane_exit=Mock())
+                          sane_start=Mock(return_value=0), sane_exit=Mock(), sane_epsonds_card_applied_v1=Mock())
     monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
     monkeypatch.setattr(sane_client, "_calibration_settings", lambda *a: {"adf-crp": 0, "adf-skew": 0})
     monkeypatch.setattr(card_driver, "prepare", lambda *a: {})

@@ -395,13 +395,24 @@ def _parse_extra_option(raw: str) -> tuple[str, object]:
     return text, True
 
 
+def _normal_card_driver(*, pilot: bool = False):
+    """Recheck the loaded module before initialization, even for direct helper calls."""
+    lib = _load_libsane(str(card_driver.PLUGIN))
+    if any(hasattr(lib, name) for name in ("sane_epsonds_trial_move_v1", "sane_epsonds_trial_move_v2",
+                                          "sane_epsonds_trial_control_v1")):
+        raise RuntimeError("Use the normal FF-680W driver. No feed started.")
+    if pilot and not callable(getattr(lib, "sane_epsonds_card_applied_v1", None)):
+        raise RuntimeError("Rebuild the FF-680W driver for active feeder readback. No feed started.")
+    return lib
+
+
 def _cmd_inspect(device: str) -> int:
     """Dedicated read-only path. Never reach sane_start, a default scanner or the stock backend."""
     if not card_driver.selected_device(device):
         print("Select an Epson USB or Wi-Fi scanner", file=sys.stderr)
         return 1
     try:
-        lib = _load_libsane(str(card_driver.PLUGIN))
+        lib = _normal_card_driver()
         if not hasattr(lib, "sane_epsonds_card_inspect_v1"):
             raise RuntimeError("Rebuild the card driver to enable hardware inspection")
         version, handle = ctypes.c_int(), ctypes.c_void_p()
@@ -494,12 +505,10 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     if args.card_driver:
         device = device.removeprefix("epsonds:")
         try:
-            lib = _load_libsane(str(card_driver.PLUGIN))
-            # Recheck the module actually loaded by this process, including direct helper calls.
-            if any(hasattr(lib, name) for name in ("sane_epsonds_trial_move_v1", "sane_epsonds_trial_move_v2",
-                                                 "sane_epsonds_trial_control_v1")):
-                print("Use the normal FF-680W driver. No feed started.", file=sys.stderr)
-                return 1
+            lib = _normal_card_driver(pilot=bool(args.pilot_cards))
+        except RuntimeError as error:
+            print(error, file=sys.stderr)
+            return 1
         except (OSError, AttributeError) as error:
             print(f"Rebuild the private FF-680W driver. {error}", file=sys.stderr)
             return 1

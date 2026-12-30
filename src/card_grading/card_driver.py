@@ -76,7 +76,8 @@ def _pilot_exports(path: Path, stamp: tuple) -> bool:
         return False
     exports = set(re.findall(rb"\bT\s+_?(sane_epsonds_\w+)", output))
     required = {b"sane_epsonds_card_" + suffix for suffix in (
-        b"read_v2", b"pilot_v1", b"prepare_v2", b"window_v1", b"options_v1", b"formats_v1", b"flags_v1")}
+        b"read_v2", b"pilot_v1", b"applied_v1", b"prepare_v2", b"window_v1", b"options_v1", b"formats_v1",
+        b"flags_v1")}
     return required <= exports and not any(name.startswith(b"sane_epsonds_trial_") for name in exports)
 
 

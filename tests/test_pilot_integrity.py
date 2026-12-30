@@ -176,7 +176,24 @@ def test_archived_pilot_requires_exact_origin_and_strict_data_even_if_hashes_agr
     assert not list((tmp_path / "lost").rglob("manifest.json"))
 
 
-@pytest.mark.parametrize("fault", ["adf-crp", "adf-skew", "trial_move_v1", "trial_move_v2", "trial_control_v1"])
+@pytest.mark.parametrize("symbol", ["trial_move_v1", "trial_move_v2", "trial_control_v1"])
+def test_inspection_rejects_a_trial_module_before_initialization(monkeypatch, capsys, symbol):
+    lib = SimpleNamespace(sane_init=Mock(return_value=0), sane_open=Mock(return_value=0),
+                          sane_epsonds_card_inspect_v1=Mock(), sane_close=Mock(), sane_exit=Mock())
+    trial = Mock(side_effect=AssertionError("No adjustment calls"))
+    setattr(lib, "sane_epsonds_" + symbol, trial)
+    monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
+    monkeypatch.setattr(card_driver, "inspect_device", Mock(return_value={}))
+    assert sane_client.main(["inspect", "--device", "epsonds:libusb:stub"]) == 1
+    assert "normal FF-680W driver" in capsys.readouterr().err
+    lib.sane_init.assert_not_called()
+    lib.sane_open.assert_not_called()
+    card_driver.inspect_device.assert_not_called()
+    trial.assert_not_called()
+
+
+@pytest.mark.parametrize("fault", ["adf-crp", "adf-skew", "trial_move_v1", "trial_move_v2", "trial_control_v1",
+                                   "missing_readback"])
 def test_pilot_requires_explicit_crop_readings_and_normal_loaded_driver(
         tmp_path, monkeypatch, capsys, sane_profile, fault):
     def open_stub(device, handle):
@@ -193,9 +210,11 @@ def test_pilot_requires_explicit_crop_readings_and_normal_loaded_driver(
                           sane_epsonds_card_prepare_v2=Mock(return_value=7), sane_epsonds_card_window_v1=Mock(),
                           sane_epsonds_card_formats_v1=Mock(side_effect=formats),
                           sane_epsonds_card_options_v1=Mock(return_value=0), sane_epsonds_card_read_v2=Mock(),
-                          sane_epsonds_card_pilot_v1=Mock(return_value=0))
+                          sane_epsonds_card_pilot_v1=Mock(return_value=0), sane_epsonds_card_applied_v1=Mock())
     if fault.startswith("trial"):
         setattr(lib, "sane_epsonds_" + fault, Mock(side_effect=AssertionError("No adjustment calls")))
+    elif fault == "missing_readback":
+        del lib.sane_epsonds_card_applied_v1
     else:
         del settings[fault]
     monkeypatch.setattr(sane_client, "_load_libsane", lambda path: lib)
@@ -208,7 +227,7 @@ def test_pilot_requires_explicit_crop_readings_and_normal_loaded_driver(
     assert "No feed started" in capsys.readouterr().err
     lib.sane_start.assert_not_called()
     lib.sane_epsonds_card_pilot_v1.assert_not_called()
-    if fault.startswith("trial"):
+    if fault.startswith("trial") or fault == "missing_readback":
         lib.sane_init.assert_not_called()
     else:
         lib.sane_close.assert_called_once()
