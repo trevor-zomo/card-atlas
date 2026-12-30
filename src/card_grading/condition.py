@@ -1239,6 +1239,36 @@ def _too_many_choices(entries) -> bool:
     return False
 
 
+def _strongest_site(ordered, metric, site):
+    """One feasible selection showing the largest pooled reading at this location."""
+    # Each pass can supply at most one reading. Include all unavoidable
+    # readings, then only optional ones that would increase the mean.
+    selected = []
+    optional = []
+    required = []
+    for index, options in enumerate(ordered):
+        present = [(getattr(look, metric)[site], look) for look in options
+                   if look is not None and site in getattr(look, metric)]
+        if not present:
+            selected.append(options[0])
+            continue
+        value, best = max(present, key=lambda pair: pair[0])
+        if len(present) == len(options):
+            selected.append(best)
+            required.append(value)
+        else:
+            selected.append(next(look for look in options if look is None or site not in getattr(look, metric)))
+            optional.append((value, index, best))
+    total, count = sum(sorted(required)), len(required)
+    for value, index, best in sorted(optional, key=lambda entry: -entry[0]):
+        if count and value * count <= total:
+            break
+        selected[index] = best
+        total += value
+        count += 1
+    return tuple(selected)
+
+
 def _diagnostic_choices(side: str, choices, cut_off: bool):
     """Show examples of possible damage, never a grade from an incomplete search.
 
@@ -1248,6 +1278,10 @@ def _diagnostic_choices(side: str, choices, cut_off: bool):
     """
     ordered = [sorted(options, key=lambda look: _look_rank(side, look, cut_off)) for options in choices]
     yield tuple(options[0] for options in ordered)
+    for metric in ("wear", "corner_marks", "edge_marks"):
+        sites = {site for options in ordered for look in options if look for site in getattr(look, metric)}
+        for site in sorted(sites):
+            yield _strongest_site(ordered, metric, site)
     for pair in combinations(CORNERS, 2):
         for threshold in CORNER_LIMITS.values():
             def excess(look, sites=pair, limit=threshold):
@@ -1258,12 +1292,21 @@ def _diagnostic_choices(side: str, choices, cut_off: bool):
             yield tuple(max(options, key=excess) for options in ordered)
 
 
+def _backing_conflicts(side: str, merged: Look, looks: list[Look]) -> set[str]:
+    """Flag damage that would set a stricter limit without the margin requirement."""
+    caps = measurement_caps(side, merged)
+    all_readings = measurement_caps(side, _together(looks))
+    return {f"{side} {key[1] or 'centering'}" for key, limit in all_readings.items()
+            if limit < caps.get(key, 10)}
+
+
 def _select_side_looks(
     side: str,
     entries: list[tuple[int, Look | None, dict[str, Look | None], set[str] | None]],
     *,
     cut_off: bool,
     mixed_model: bool,
+    conflicts: set[str] | None = None,
 ) -> list[tuple[int, Look | None, set[str] | None]]:
     """Rank pooled readings exactly for grading or return diagnostic examples for review."""
     if not any(len(opts) > 1 for _, _, opts, _ in entries):
@@ -1280,6 +1323,11 @@ def _select_side_looks(
         combo_support = ([sup for look, (_, _, _, sup) in zip(combo, entries, strict=True) if look is not None]
                          if entries[0][3] is not None else None)
         merged = _together(combo_looks, combo_support) if combo_looks else None
+        if merged is not None and combo_support and conflicts is not None and len(combo_looks) > 1:
+            # Two feed hypotheses can give identical supported measurements
+            # while only one exposes a chip on an unsupported edge. Keep the
+            # warning without treating that chip as a verified measurement.
+            conflicts.update(_backing_conflicts(side, merged, combo_looks))
         if merged is not None and mixed_model:
             merged = replace(merged, centring=None)
         rank = _look_rank(side, merged, cut_off)
@@ -1348,11 +1396,13 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     supported: dict[str, list[set[str]]] = {"front": [], "back": []}
     pass_sites: list[set[str]] = [set() for _ in scans]
     borders: set[str] = set()
+    conflicts: set[str] = set()
     ambiguous = False
     for side in ("front", "back"):
         if side not in bases:
             continue
-        selected = _select_side_looks(side, side_entries[side], cut_off=any_cut_off, mixed_model=side in mixed_models)
+        selected = _select_side_looks(side, side_entries[side], cut_off=any_cut_off,
+                                      mixed_model=side in mixed_models, conflicts=conflicts)
         for (idx, look, sup), (_, _, options, _) in zip(selected, side_entries[side], strict=True):
             if len(options) > 1:
                 ambiguous = True
@@ -1400,20 +1450,13 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
         notes += (note,)
         result = replace(result, grade=grade, notes=notes, corners_seen=front_count, back_corners_seen=back_count,
                          observed=tuple(site for site in result.observed if site in actual))
-    conflicts = []
     if support and len(scans) > 1:
         for side, merged in looked.items():
-            if merged is None or len(looks[side]) < 2:
-                continue
-            # Excluding a poor reading must not silently erase worse apparent
-            # damage. Flag the location if it would have set a stricter limit.
-            caps = measurement_caps(side, merged)
-            for key, limit in measurement_caps(side, _together(looks[side])).items():
-                if limit < caps.get(key, 10):
-                    conflicts.append(f"{side} {key[1] or 'centering'}")
+            if merged is not None and len(looks[side]) > 1:
+                conflicts.update(_backing_conflicts(side, merged, looks[side]))
     return replace(result, front_centrings=tuple(fronts), pass_corners=tuple(pass_corners),
                    landmark_conflicts=frozenset(landmark_conflicts),
-                   conflicts=tuple(dict.fromkeys(conflicts)), reviews=edge_review.columns(reviews))
+                   conflicts=tuple(sorted(conflicts)), reviews=edge_review.columns(reviews))
 
 
 def _fixed_frame(centre: Centering | None) -> bool:
