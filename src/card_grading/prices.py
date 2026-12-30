@@ -1247,17 +1247,12 @@ def _set_multiples(library: Path, signature: tuple) -> dict:
 
 
 def _disputed_pairs(library: Path, rows: list[dict]) -> set[str]:
-    """Check ownership across the catalogue, including confirmed passes of the same physical copy."""
-    from card_grading import activity, evidence_checks, page_identity, specimens
+    """A suspended link can still carry owner data from the disputed scan."""
+    from card_grading import activity, identify_media
 
-    disputed = page_identity.disputed(library, rows) | activity.shared_images(library, rows)
-    disputed.update(cid for cid, _ in evidence_checks.reused_photos(library, rows))
-    if not any(row.get("duplicate") == duplicates.RESCAN for row in rows):
-        return disputed
-    originals = specimens.original_cards(rows)
+    disputed = identify_media.disputed_pages(library, rows) | activity.shared_images(library, rows)
     disputed.update(row["card_id"] for row in rows if _disputed_pair(row))
-    roots = {originals[cid]["card_id"] for cid in disputed if cid in originals}
-    return disputed | {cid for cid, root in originals.items() if root["card_id"] in roots}
+    return duplicates.linked_owners(rows, disputed)
 
 
 def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None,
@@ -1277,8 +1272,9 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
         return {}
     # Only an explicit selection settles the edition. An automatically sourced amount
     # still depends on having the correct physical front and back.
-    disputed = (_disputed_pairs(library, rows if catalogue_rows is None else catalogue_rows) if holds is None
-                else {cid for cid, reason in holds.items() if reason == "pair"})
+    catalogue = rows if catalogue_rows is None else catalogue_rows
+    disputed = (_disputed_pairs(library, catalogue) if holds is None else
+                duplicates.linked_owners(catalogue, {cid for cid, reason in holds.items() if reason == "pair"}))
     withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
                   and (not sets.chosen_set(r) or _from_guide(r))]
@@ -1360,7 +1356,7 @@ def _review_hold(library: Path, row: dict, drafts: dict | None = None,
             cid = row["card_id"]
             saved = next((r for r in rows if r["card_id"] == cid), {})
             fields = ("front_file", "back_file", "front_original", "back_original",
-                      "front_input_sha256", "back_input_sha256", "same_as", "duplicate")
+                      "front_input_sha256", "back_input_sha256", "same_as", "duplicate", duplicates.MOVED_COLUMN)
             if cid not in disputed_pages and any(k in row and row[k] != saved.get(k, "") for k in fields):
                 proposed = [r for r in rows if r["card_id"] != cid]
                 disputed_pages = _disputed_pairs(library, [*proposed, saved | row])
@@ -1486,7 +1482,15 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
             say(f"The price guide ({GUIDE_FILE}) does not cover: {', '.join(sorted(uncovered))}")
         if rows != before:
             from card_grading import activity
-            activity.commit(library, "Updated prices", (columns + list(PRICE_COLUMNS), rows), kind="prices")
+
+            changed = {row["card_id"] for row, prior in zip(rows, before, strict=True) if row != prior}
+
+            def verify_pairs() -> None:
+                if changed & (_disputed_pairs(library, rows) ^ disputed_pages):
+                    raise PriceError("The original scan pairs changed during pricing. Check the cards and try again.")
+
+            activity.commit(library, "Updated prices", (columns + list(PRICE_COLUMNS), rows), kind="prices",
+                            before_commit=verify_pairs)
     return len(looked_up), len(found)
 
 
