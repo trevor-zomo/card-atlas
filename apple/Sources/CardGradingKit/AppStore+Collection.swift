@@ -250,7 +250,8 @@ extension AppStore {
             if card?.pageDispute == true || (card?.hasSharedImage == true && !scan.needsSeparateImages) {
                 throw APIError.httpError(409, "Reload the images for \(scan.id) before changing these scans.")
             }
-            return (id: scan.id, card: card, image: imageVersions[scan.id], issue: sharedImageIssue(for: scan.id))
+            return (id: scan.id, card: card, image: imageVersions[scan.id],
+                    issue: sharedImageIssue(for: scan.id), pair: unsavedPairReviews[scan.id])
         }
         let source = collectionSource
         let matcher = guideMatcher, engine = visionEngine, cards = keptCards, device = deviceReaderName
@@ -294,15 +295,37 @@ extension AppStore {
                 throw APIError.httpError(409, issue)
             }
             guard review.card == current, review.image == imageVersions[review.id],
+                  review.pair == unsavedPairReviews[review.id],
                   review.issue == sharedImageIssue(for: review.id) else {
                 throw APIError.httpError(409, "The images or their ownership changed. Reload the scans before repairing.")
             }
         }
         let result = try await client.applyRepair(request, preview: preview, verified: verified,
                                                   readings: readings, checkedIDs: checkedIDs)
-        guard source == collectionSource else { throw CancellationError() }
+        guard source == collectionSource, isCurrent(client) else { throw CancellationError() }
+        let expected = Set(reviewed.map(\.id))
+        guard !result.activityID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              result.cardIDs.count == expected.count, Set(result.cardIDs) == expected else {
+            throw APIError.decodeError("The repair could not be confirmed. Refresh and check the scans before trying again.")
+        }
+        let previous = snapshotGeneration, requestNumber = refreshGeneration + 1
         await refresh()
-        guard isCurrent(client) else { throw CancellationError() }
+        guard isCurrent(client), source == collectionSource else { throw CancellationError() }
+
+        // Only this confirmed repair can retire an unsaved disagreement. Legacy replies
+        // and later turns cannot identify which revision was actually saved.
+        if let revisions = result.imageRevisions, Set(revisions.keys) == expected,
+           refreshGeneration == requestNumber, snapshotGeneration != previous,
+           connectionStatus.isOnline, !Task.isCancelled {
+            for review in reviewed {
+                guard let saved = review.pair, unsavedPairReviews[review.id] == saved,
+                      let before = review.card, let current = card(withId: review.id),
+                      let revision = revisions[review.id], !revision.isEmpty,
+                      before.scannedAt == current.scannedAt, before.imageRevision != revision,
+                      current.imageRevision == revision, current.imageStamp != saved.imageStamp else { continue }
+                unsavedPairReviews[review.id] = nil
+            }
+        }
         return result
     }
 }

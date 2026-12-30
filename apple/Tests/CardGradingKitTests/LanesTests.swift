@@ -6883,6 +6883,38 @@ struct LanesTests {
         }
     }
 
+    @MainActor @Test("A refresh after a lost turn or swap reply cannot settle a local pair disagreement")
+    func refreshedRevisionKeepsUnsettledPair() async throws {
+        for pending in [false, true] {
+            for swap in [false, true] {
+                try await withStore { store in
+                    try prepareRead(store, Self.crossed(), pending: pending, reply: "", status: URLError.timedOut.rawValue)
+                    #expect(await store.readCardOnDevice("A1") == false)
+                    let saved = try #require(store.unsavedPairReviews["A1"])
+                    let changed = """
+                    {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+                      "edit_version":"card-v2","image_revision":"changed","second_look":"\(pending ? "yes" : "")",
+                      "front_file":"\(swap ? "b.jpg" : "f.jpg")","back_file":"\(swap ? "f.jpg" : "b.jpg")"}],
+                     "identity_queue":{"confirmed":0,"items":[]},
+                     "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                             "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+                    """
+                    LaneServer.forget()
+                    LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, changed) : (404, "{}") }
+                    await store.refresh()
+                    let card = try #require(store.card(withId: "A1"))
+                    #expect(card.imageRevision == "changed")
+                    #expect(store.unsavedPairReviews["A1"] == saved)
+                    #expect(!store.canTransformScan(card))
+                    #expect(store.quickReviewConfirmIssue(for: card.id) != nil)
+                    await store.retryPairReview(card.id)
+                    #expect(store.unsavedPairReviews["A1"] == saved)
+                    #expect(!LaneServer.routes.contains { $0.hasPrefix("POST ") })
+                }
+            }
+        }
+    }
+
     @MainActor @Test("Rotate and swap cannot silently release unsaved pair reviews while deliberate repair and settled holds remain operable")
     func transformScanPreservesUnsavedPairReviewsAndAllowsLegitimateSettlement() async throws {
         // Part 1: Failed device review blocks rotate/swap and preserves Quick Review, keep separate and grading holds;
@@ -6951,15 +6983,35 @@ struct LanesTests {
              "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
                      "tasks":[],"boxes":[],"batch":"one","recent":[]}}
             """#
-            LaneServer.handler = { _, path, _ in
-                switch path {
-                case "/image/f.jpg": return (200, "front")
-                case "/api/repairs/apply":
-                    return (200, #"{"activity_id":"rep-1","card_ids":["A1"],"manual":[],"needs_read":[]}"#)
-                case "/api/state": return (200, repairedState)
-                default: return (404, "{}")
+            let receipt = #"{"activity_id":"rep-1","card_ids":["A1"],"manual":[],"needs_read":[],"image_revisions":{"A1":"repaired-rev"}}"#
+            @MainActor func serve(_ reply: String) {
+                LaneServer.handler = { _, path, _ in
+                    switch path {
+                    case "/image/f.jpg": return (200, "front")
+                    case "/api/repairs/apply": return (200, reply)
+                    case "/api/state": return (200, repairedState)
+                    default: return (404, "{}")
+                    }
                 }
             }
+            let oldReceipt = #"{"activity_id":"rep-1","card_ids":["A1"],"manual":[],"needs_read":[]}"#
+            let originalState = store.state
+            for reply in [oldReceipt, receipt.replacingOccurrences(of: "repaired-rev", with: "other-rev")] {
+                serve(reply)
+                _ = try await store.repairScans(request, preview: preview, verified: true)
+                #expect(store.hasUnsavedPairReview(for: "A1"))
+                store.state = originalState
+            }
+            for reply in [receipt.replacingOccurrences(of: "rep-1", with: ""),
+                          receipt.replacingOccurrences(of: "A1", with: "B2")] {
+                serve(reply)
+                await #expect(throws: APIError.self) {
+                    _ = try await store.repairScans(request, preview: preview, verified: true)
+                }
+                #expect(store.hasUnsavedPairReview(for: "A1"))
+                store.state = originalState
+            }
+            serve(receipt)
             let repaired = try await store.repairScans(request, preview: preview, verified: true)
             #expect(repaired.cardIDs == ["A1"])
             #expect(!store.hasUnsavedPairReview(for: "A1"))

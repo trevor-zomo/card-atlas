@@ -909,21 +909,13 @@ public final class AppStore: ObservableObject {
         let byID = Dictionary(state.cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let checkedInQueue = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
         for (id, saved) in unsavedPairReviews {
-            guard let card = byID[id] else {
-                unsavedPairReviews[id] = nil
-                continue
-            }
-            // Typing an identity does not settle a disagreement between two images.
-            // Require a live refreshed snapshot (e.g., after a deliberate scan repair)
-            // before retiring an unsaved review on an image stamp change.
-            if fromRefresh, card.imageStamp != saved.imageStamp {
-                unsavedPairReviews[id] = nil
-                continue
-            }
-            let sameMedia = card.frontFile == saved.frontFile && card.backFile == saved.backFile
-                && (!saved.frontFile.isEmpty || !saved.backFile.isEmpty)
+            // A device may lose the reply to a turn or swap. A different revision,
+            // missing row or local state update does not prove a pair was repaired.
+            guard fromRefresh, let card = byID[id], card.imageStamp == saved.imageStamp,
+                  card.frontFile == saved.frontFile, card.backFile == saved.backFile,
+                  !saved.frontFile.isEmpty || !saved.backFile.isEmpty else { continue }
             if !saved.pending {
-                if checkedInQueue.contains(id) && sameMedia && card.cardCode.isEmpty {
+                if checkedInQueue.contains(id) && card.cardCode.isEmpty {
                     unsavedPairReviews[id] = nil
                 }
                 continue
@@ -931,7 +923,6 @@ public final class AppStore: ObservableObject {
             // Pending second_look='review' conflicts never appear in identity_queue.
             // Reconcile only from a live refreshed server state proving a matching saved conflict
             // on the exact same media (or after keeping separate when it moves into identity_queue).
-            guard fromRefresh, sameMedia else { continue }
             if !card.pendingMatch && checkedInQueue.contains(id) && card.cardCode.isEmpty {
                 unsavedPairReviews[id] = nil
             } else if reconcilesPendingPairReview(card, saved: saved) {

@@ -371,10 +371,12 @@ public struct RepairPreview: Decodable, Sendable {
 
 public struct RepairResult: Decodable, Sendable {
     public let cardIDs, manual, needsRead: [String]
+    public let imageRevisions: [String: String]?
     public let activityID: String
     public let reviewed: Bool?
     public let quotes: [String: String]?
     enum CodingKeys: String, CodingKey {
         case manual, reviewed, quotes, cardIDs = "card_ids", needsRead = "needs_read", activityID = "activity_id"
+        case imageRevisions = "image_revisions"
     }
 }

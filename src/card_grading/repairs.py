@@ -1019,4 +1019,5 @@ def apply(app, options) -> dict:
         with app._thumbnails_lock:
             app._thumbnails.clear()
         return {"activity_id": event, "card_ids": ids, "manual": retained, "quotes": quotes,
+                "image_revisions": {row["card_id"]: row["image_revision"] for row in selected},
                 "needs_read": [cid for cid, draft in drafts.items() if draft.get("needs_read")]}

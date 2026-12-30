@@ -168,6 +168,8 @@ def test_exchanging_backs_reads_both_and_restores_drafts_and_original_bytes(libr
     assert pics(api) == images
     result = repairs.apply(api, data)
     assert measured == read == result["card_ids"] == [A, B]
+    assert result["image_revisions"] == {cid: rows(api)[cid]["image_revision"] for cid in (A, B)}
+    assert all(result["image_revisions"].values()) and len(set(result["image_revisions"].values())) == 2
     assert not result["needs_read"]
     assert all(identity_review.detail(api, k)["status"] == "suggested" for k in (A, B))
     assert pics(api)[A + "_back.jpg"] == images[B + "_back.jpg"]
