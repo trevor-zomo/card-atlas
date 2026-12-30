@@ -809,6 +809,12 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         return {}
     if rescans and match_evidence.copy_conflict(library, [row, *rescans]):
         return {scan_backing.COLUMN: "pair"}
+    # A combined reading for a clipped scan must be traceable to the
+    # complete pair on every pass, even when the other pass has a back.
+    if rescans and any(capture.intake_cut(scan) for scan in (row, *rescans)) and any(
+            not (library / (scan.get(side) or "")).is_file()
+            for scan in (row, *rescans) for side in ("front_file", "back_file")):
+        return {scan_backing.COLUMN: "missing"}
     opened: list[Image.Image] = []
     try:
         images, fine_faces, sources, keys = [], [], [], []
@@ -870,7 +876,7 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         if keys and all(keys):
             if keys != [grader.measurement_source(library, scan) for scan in sources]:
                 return {scan_backing.COLUMN: "missing"}
-            seals = (grader.measurement_seal(key, scan, columns)
+            seals = (grader.measurement_seal(key, scan, columns, linked=len(sources) > 1)
                      for key, scan in zip(keys, sources, strict=True))
             columns[scan_backing.MEASURE_MEDIA] = "|".join(sorted(seals))
         scan_backing.bind_assessment(sources, columns)

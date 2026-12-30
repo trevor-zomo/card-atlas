@@ -253,7 +253,10 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
         if state == "pending":
             measurement_review._check(library, change, group, records=records, listing=cached)
             if measurement_review._cut_preview_outdated(library, change, group):
-                return unavailable | {"message": measurement_review.REMEASURE_CUT}
+                # None of the requested areas can be cleared by an obsolete
+                # or altered proposal. Don't expose its grades or site claims.
+                return unavailable | {"message": measurement_review.REMEASURE_CUT,
+                                      "ok": False, "missing": current["locations"]}
             if not _request_matches(library, base_rows, original, request, check_signature=True, cached=cached):
                 return changed_request
         elif state == "saved":

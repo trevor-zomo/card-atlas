@@ -24,6 +24,7 @@ from synthetic_surround import scanner_surround
 pytest.importorskip("cv2")
 
 from card_grading import app, backup, capture, card_driver, grader, identify, prices  # noqa: E402
+from independent_faces import linked_key
 
 BORDER = (245, 245, 238)
 
@@ -88,7 +89,7 @@ def shared_fixture_readings(library, original, repeat):
     from card_grading import app_cards, scan_backing
 
     repeat.update({key: original.get(key, "") for key in app_cards.MEASURE_COLUMNS})
-    keys = sorted(grader.measurement_key(library, r) for r in (original, repeat))
+    keys = sorted(linked_key(library, r) for r in (original, repeat))
     assert all(keys) and keys[0] != keys[1]
     original[scan_backing.MEASURE_MEDIA] = repeat[scan_backing.MEASURE_MEDIA] = "|".join(keys)
 

@@ -29,6 +29,7 @@ from card_grading import (
     rescan_center,
     sets,
 )
+from independent_faces import linked_key
 from test_local_reader import PAIR, answer
 from test_repairs import AARON, ROSE, card, encoded
 
@@ -397,7 +398,7 @@ def test_late_shared_owner_on_linked_rescan_rejects_and_rolls_back(env, monkeypa
                 color = (40 + s_idx * 45, 70 + s_idx * 40, 110 + s_idx * 30)
                 Image.new("RGB", (1500, 2100), color).save(path, dpi=(600, 600), quality=90)
         rescan.update(duplicate=duplicates.RESCAN, same_as=original["card_id"])
-        joint = "|".join(sorted(grader.measurement_key(root, row) for row in (original, rescan)))
+        joint = "|".join(sorted(linked_key(root, row) for row in (original, rescan)))
         for row in (original, rescan):
             row["measurement_media_sha256"] = joint
     elif operation in ("update_card_identity_stays_linked", "update_card_identity_detaches_rescan",

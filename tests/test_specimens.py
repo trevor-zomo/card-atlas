@@ -21,6 +21,7 @@ from card_grading import (
     specimens,
 )
 from card_grading.app_settings import ApiError
+from independent_faces import linked_key
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ def api(tmp_path):
         rows.append(row)
     rows[1].update(same_as="c0", duplicate="rescan", dpi="600")
     rows[2].update(same_as="c0", duplicate="copy")
-    joint = "|".join(sorted(grader.measurement_key(library, r) for r in rows[:2]))
+    joint = "|".join(sorted(linked_key(library, r) for r in rows[:2]))
     for row in rows[:2]:
         row[scan_backing.MEASURE_MEDIA] = joint
         row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
@@ -190,7 +191,7 @@ def test_a_copy_at_psa_is_not_treated_as_a_raw_card_in_its_box(api):
             "back_corners_seen": "4", "feed_edge_ceilings": "[]", "card_code": "1975-TOPPS-228-NAME"})
     # Model the partial inspection of these two copies, including the jointly measured pair.
     columns, rows = app.read_catalogue(api.library)
-    joint = "|".join(sorted(grader.measurement_key(api.library, r) for r in rows[:2]))
+    joint = "|".join(sorted(linked_key(api.library, r) for r in rows[:2]))
     rows[0][scan_backing.MEASURE_MEDIA] = rows[1][scan_backing.MEASURE_MEDIA] = joint
     rows[2][scan_backing.MEASURE_MEDIA] = grader.measurement_key(api.library, rows[2])
     app.write_catalogue(api.library, columns, rows)

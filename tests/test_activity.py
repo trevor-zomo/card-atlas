@@ -23,6 +23,7 @@ from card_grading import (
     sets,
     storage,
 )
+from independent_faces import linked_reading
 
 CARD = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
 A, B, C = (f"box-{i:04d}" for i in (1, 2, 3))
@@ -372,9 +373,9 @@ def test_a_rescan_link_can_be_undone_once_its_measurement_was(library, monkeypat
     api = library
     corners = "|".join(f"{side} {place} corner" for side in ("front", "back")
                        for place in ("top-left", "top-right", "bottom-left", "bottom-right"))
-    monkeypatch.setattr(app, "measured_row", lambda *_: dict(
+    monkeypatch.setattr(app, "measured_row", lambda *args: linked_reading(dict(
         centering_worst="52", condition_grade="8", corners_seen="4", back_corners_seen="4", measured_sites=corners,
-        feed_edge_ceilings="[]"))
+        feed_edge_ceilings="[]"), *args))
     columns, rows = app.read_catalogue(api.library)
     for row in rows[:2]:
         row.update(CARD, card_code=rows[0]["card_code"], corners_seen="2", back_corners_seen="2",

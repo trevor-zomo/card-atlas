@@ -165,7 +165,7 @@ def measurement_source(library: Path, row: dict) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
-def _measurement_tokens(source: str, row: dict, readings: dict) -> tuple[str, ...]:
+def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:
     """Current and earlier reviews, each bound to this exact import route, media and readings."""
     if not source:
         return ("",)
@@ -181,12 +181,16 @@ def _measurement_tokens(source: str, row: dict, readings: dict) -> tuple[str, ..
         # A v1 linked result may have ignored a wider visible strip on a
         # second clipped exposure. It can be reviewed, never auto-applied.
         versions = ("cut-border-v2:", "cut-border-v1:", *versions)
+    if linked or "|" in (readings.get(scan_backing.MEASURE_MEDIA) or ""):
+        # Previous linked readings could mix plain margins with an inferred
+        # printed header. A single scan never made that cross-pass comparison.
+        versions = ("linked-frame-v1:" + versions[0], *versions)
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
 
 
-def measurement_seal(source: str, row: dict, readings: dict) -> str:
+def measurement_seal(source: str, row: dict, readings: dict, *, linked: bool = False) -> str:
     """Only a completed measurement issues a current receipt."""
-    return _measurement_tokens(source, row, readings)[0]
+    return _measurement_tokens(source, row, readings, linked=linked)[0]
 
 
 def measurement_binding(library: Path, row: dict) -> tuple[str, bool]:

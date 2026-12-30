@@ -116,12 +116,11 @@ def joint_measurement(library: Path, members: list[dict]) -> bool:
     from card_grading import grader
 
     first = members[0]
-    # Older linked results could average a clipped strip into a full border.
-    # Preserve those readings, but require a current measurement of every cut
-    # pass before using the combined result in a grade.
+    # Older linked results could pool incomplete margins and incompatible
+    # printed frames. Keep the readings, but verify every contributing seal.
     for row in members:
-        if capture.intake_cut(row) and (not row.get(scan_backing.MEASURE_MEDIA)
-                                        or grader.measurement_binding(library, row)[1]):
+        if (capture.intake_cut(row) or len(members) > 1) and (
+                not row.get(scan_backing.MEASURE_MEDIA) or grader.measurement_binding(library, row)[1]):
             return False
     # An edit can call this before the current-evidence checks. Equal numbers of
     # participants do not establish that the approved group is still present.

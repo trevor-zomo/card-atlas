@@ -8,6 +8,7 @@ from PIL import Image
 pytest.importorskip("cv2")
 
 from card_grading import assess, capture, catalogue, identify, sets  # noqa: E402
+from independent_faces import linked_key
 
 # the check itself: conftest.py stands in for it in every test
 REAL_CHECK_READER = identify.check_reader
@@ -425,7 +426,7 @@ def test_what_is_scanned_and_changed_meanwhile_is_kept(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("approved", ["remaining", "all", "other", "unreviewed"])
 def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_scans(tmp_path, monkeypatch, approved):
-    from card_grading import app, grader, scan_backing
+    from card_grading import app, scan_backing
 
     library, _ = make_library(tmp_path, cards=3)
     fake_model(monkeypatch, upright_rotation=0)
@@ -439,7 +440,7 @@ def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_sca
     # A prior approval for the two remaining scans can survive a disputed
     # third link. A different or pending group has to go back through Review.
     indices = {"remaining": (0, 2), "all": (0, 1, 2), "other": (0, 1), "unreviewed": ()}[approved]
-    keys = sorted(grader.measurement_key(library, rows[i]) for i in indices)
+    keys = sorted(linked_key(library, rows[i]) for i in indices)
     assert all(keys)
     for row in rows:
         row[scan_backing.MEASURE_MEDIA] = "|".join(keys)

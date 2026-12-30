@@ -13,3 +13,22 @@ def independent_faces(library, row):
         assert not (library / own).samefile(library / rel)
         result[field] = str(own)
     return result
+
+
+def linked_key(library, row, readings=None):
+    """Issue the current linked receipt, distinct from a single-pass receipt."""
+    from card_grading import grader
+
+    return grader.measurement_seal(grader.measurement_source(library, row), row,
+                                   row if readings is None else readings, linked=True)
+
+
+def linked_reading(readings, library=None, row=None, rescans=()):
+    """Make a mock of measured_row issue real file receipts for a linked result."""
+    from card_grading import scan_backing
+
+    if not rescans:
+        return readings
+    keys = [linked_key(library, scan, readings) for scan in (row, *rescans)]
+    assert all(keys)
+    return readings | {scan_backing.MEASURE_MEDIA: "|".join(sorted(keys))}

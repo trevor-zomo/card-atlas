@@ -6,7 +6,7 @@ import io
 
 import pytest
 
-from card_grading import app, app_cards, evidence_checks, grader, scan_backing
+from card_grading import app, app_cards, edge_review, evidence_checks, grader, scan_backing
 from test_export_backing import api as service_fixture
 from test_loose_scan_edges import imported_pair
 from test_rim_holds import _archived_group
@@ -153,6 +153,10 @@ def test_unpaired_folder_backing_cannot_be_migrated_to_a_clearance(service, rout
 def test_linked_old_receipt_checks_each_scan_before_projecting_the_shared_result(tmp_path, pattern):
     rows = _archived_group(tmp_path, pattern, "front", False, repeat_exposure=-1)
     columns = app_cards.measured_row(tmp_path, rows[0], (rows[1],))
+    current = [row | columns for row in rows]
+    assert evidence_checks.joint_measurement(tmp_path, current)
+    current_hold = {row["card_id"]: scan_backing.RECHECK for row in rows} if pattern else {}
+    assert evidence_checks.holds(tmp_path, current, grading=True) == current_hold
     assert bool(columns.pop("edge_review", None)) == bool(pattern)
     keys = sorted(prior_receipt(tmp_path, row | columns, "") for row in rows)
     columns[scan_backing.MEASURE_MEDIA] = "|".join(keys)
@@ -160,6 +164,12 @@ def test_linked_old_receipt_checks_each_scan_before_projecting_the_shared_result
     for row in rows:
         row.update(columns)
     assert not evidence_checks.holds(tmp_path, rows)
-    assert evidence_checks.joint_measurement(tmp_path, rows)
-    expected = {row["card_id"]: scan_backing.RECHECK for row in rows} if pattern else {}
+    assert all(grader.measurement_binding(tmp_path, row) == (prior_receipt(tmp_path, row, ""), True)
+               for row in rows)
+    assert any(edge_review.legacy_findings(tmp_path, row) for row in rows) == bool(pattern)
+    # A clean rim alone cannot establish that both old passes described
+    # the same printed frame. Preserve the seals and require a new reading.
+    assert not evidence_checks.joint_measurement(tmp_path, rows)
+    expected = {row["card_id"]: scan_backing.RECHECK for row in rows}
     assert evidence_checks.holds(tmp_path, rows, grading=True) == expected
+    assert sorted(grader.measurement_key(tmp_path, row) for row in rows) == keys

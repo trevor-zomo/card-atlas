@@ -278,14 +278,17 @@ def test_mixed_framed_and_plain_never_borrows_inferred_width_or_upgrades_frame()
     plain_a = centering.Centering(30, 30, 52, 64, cropped="top")
     plain_b = centering.Centering(30, 30, 126, 64, cropped="top")
 
-    # Plain first + framed inferred second: inferred 390 must NOT become a cropped lower bound.
-    pf = centering.combined([plain_a, framed])
+    # A plain observation alone keeps its provisional ratio. Incompatible
+    # framed and plain widths cannot support a combined ratio in either order.
+    pf = centering.combined([plain_a])
     assert pf.cropped == "top" and pf.top == 52 and pf.cropped_min == 0.0
     assert pf.top_bottom == "45/55"
+    assert centering.combined([plain_a, framed]) is None
+    for order in permutations([framed, plain_a, plain_b]):
+        assert centering.combined(list(order)) is None
 
-    # Framed first + plain clipped passes: framed axis is never modified by plain cropped_min.
-    fpp = centering.combined([framed, plain_a, plain_b])
-    assert fpp.framed and fpp.cropped == "top" and fpp.cropped_min == 0.0
+    fpp = centering.combined([framed])
+    assert fpp.framed and fpp.made_up == "top" and not fpp.cropped and fpp.cropped_min == 0.0
     # Even if constructed directly with cropped_min on a framed Centering, _cropped_axis is a no-op.
     manual = replace(fpp, cropped_min=126.0)
     assert (manual.left_right, manual.top_bottom, manual.worst) == (fpp.left_right, fpp.top_bottom, fpp.worst)

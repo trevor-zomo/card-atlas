@@ -8,6 +8,7 @@ from PIL import Image
 
 from card_grading import app, capture, catalogue, condition, scan_backing
 from card_grading import measurement_review as review
+from independent_faces import linked_reading
 
 TWO_SITES = "front top-left corner|back top-left corner"
 ALL_SITES = "|".join(f"{side} {corner} corner" for side in ("front", "back") for corner in condition.CORNERS)
@@ -26,7 +27,7 @@ def collection(tmp_path, monkeypatch):
                          back_corners_seen="2", feed_edge_ceilings="" if i < 2 else "[]", own_grade="7",
                          player="SAMPLE", price_ungraded="12.00", scanned_at="2026-02-01", card_code=f"code-{i}"))
     app.write_catalogue(tmp_path, [], rows)
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured())
+    monkeypatch.setattr(app, "measured_row", lambda *a: linked_reading(measured(), *a))
     return app.CardApp(tmp_path)
 
 
@@ -95,9 +96,19 @@ def test_measurement_history_keeps_confidence_for_both_results_across_undo(colle
     assert restored == change | {"state": "undone"}
 
 
+def duplex_link(library, rows):
+    (library / "images").mkdir()
+    for i, row in enumerate(rows[:2]):
+        for side, red in (("front", 40), ("back", 90)):
+            path = f"images/{i}-{side}.png"
+            Image.new("RGB", (130, 180), (red, i, 180)).save(library / path)
+            row[f"{side}_file"] = path
+
+
 def test_mixed_photos_cannot_claim_measured_distances_or_high_confidence_in_history(collection):
     api = collection
     columns, rows = app.read_catalogue(api.library)
+    duplex_link(api.library, rows)
     rows[0].update(dpi="600", condition_note="front top-left corner worn back 0.14 mm")
     rows[1].update(same_as="0", duplicate="rescan", card_code="code-0", capture_source="photo")
     app.write_catalogue(api.library, columns, rows)
@@ -122,6 +133,7 @@ def test_batch_undo_stale_image_and_other_copy_link(collection):
     assert act(api, data, ["0", "1", "2"], "undo")["undone"] == 3
     assert all(r["scan_grade"] == "6" for r in app.read_catalogue(api.library)[1])
     cols, rows = app.read_catalogue(api.library)
+    duplex_link(api.library, rows)
     rows[1].update(same_as="0", duplicate="rescan", card_code="code-0")
     app.write_catalogue(api.library, cols, rows)
     linked = run_review(api, scope="card", card_id="1")

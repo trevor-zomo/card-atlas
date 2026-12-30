@@ -24,7 +24,7 @@ from card_grading import (
     specimens,
     storage,
 )
-from independent_faces import independent_faces
+from independent_faces import independent_faces, linked_key
 from synthetic_surround import textured_backing
 
 
@@ -271,7 +271,7 @@ def test_new_and_saved_grades_use_current_files_and_the_same_linked_group(api, m
                            same_as=row["card_id"], triage="")
         assert evidence_checks.problem(api.library, [row, photo], row["card_id"]) == "pair"
         photo = independent_faces(api.library, photo)
-        keys = sorted(grader.measurement_key(api.library, r) for r in (row, photo))
+        keys = sorted(linked_key(api.library, r) for r in (row, photo))
         row[scan_backing.MEASURE_MEDIA] = photo[scan_backing.MEASURE_MEDIA] = "|".join(keys)
         rows.append(photo)
     elif fault == "cut":
@@ -290,7 +290,7 @@ def test_new_and_saved_grades_use_current_files_and_the_same_linked_group(api, m
     verify_api_hold(api)
     if fault == "linked_photo":
         restored[1]["capture_source"] = "scanner"
-        keys = sorted(grader.measurement_key(api.library, r) for r in restored)
+        keys = sorted(linked_key(api.library, r) for r in restored)
         for entry in restored:
             entry[scan_backing.MEASURE_MEDIA] = "|".join(keys)
         app.write_catalogue(api.library, columns, restored)
@@ -514,7 +514,7 @@ def test_a_linked_warning_also_pauses_the_original(api, signal):
     assert evidence_checks.problem(api.library, [row, other], other["card_id"]) == "pair"
     other = independent_faces(api.library, other)
     # Both rows carry the approved measurement for this exact pair of passes.
-    keys = sorted(grader.measurement_key(api.library, r) for r in (row, other))
+    keys = sorted(linked_key(api.library, r) for r in (row, other))
     row[scan_backing.MEASURE_MEDIA] = other[scan_backing.MEASURE_MEDIA] = "|".join(keys)
     other[signal] = "front"
     app.write_catalogue(api.library, columns, [row, other])
@@ -559,7 +559,7 @@ def test_cli_uses_the_same_grade_gate_as_state(api, monkeypatch, capsys, fault):
         photo = row | dict(card_id="A-0002", capture_source="photo", duplicate="rescan", same_as=CID, triage="")
         assert evidence_checks.problem(api.library, [row, photo], CID) == "pair"
         photo = independent_faces(api.library, photo)
-        keys = sorted(grader.measurement_key(api.library, r) for r in (row, photo))
+        keys = sorted(linked_key(api.library, r) for r in (row, photo))
         row[scan_backing.MEASURE_MEDIA] = photo[scan_backing.MEASURE_MEDIA] = "|".join(keys)
         assert not evidence_checks.problem(api.library, [row, photo], CID)
         app.write_catalogue(api.library, cols, [row, photo])
@@ -705,7 +705,7 @@ def test_a_warning_on_a_linked_pass_cannot_certify_a_saved_estimate(api, change)
     peer = first | dict(card_id="A-0002", duplicate="rescan", same_as=CID, triage="")
     assert evidence_checks.problem(api.library, [first, peer], CID) == "pair"
     peer = independent_faces(api.library, peer)
-    keys = sorted(grader.measurement_key(api.library, row) for row in (first, peer))
+    keys = sorted(linked_key(api.library, row) for row in (first, peer))
     first[scan_backing.MEASURE_MEDIA] = peer[scan_backing.MEASURE_MEDIA] = "|".join(keys)
     grader.apply_grade_to_row(first, answer(), media=grader.pair_digest(api.library, first))
     app.write_catalogue(api.library, columns, [first, peer | change])

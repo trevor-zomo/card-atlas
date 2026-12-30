@@ -58,7 +58,9 @@ _HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request", "_r
                          "_restrictions")
 ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
-REMEASURE_CUT = ("The linked preview cannot verify the printed border on a clipped pass. "
+REPAIR_LINK = ("Check both faces of every pass in Scan repair. Restore any missing originals or "
+               "separate the incomplete pass before measuring again.")
+REMEASURE_CUT = ("The linked preview cannot verify that the scans used matching paper edges and printed borders. "
                  "Measure again using the saved scans before applying this change.")
 SITE = re.compile(r"((?:front|back) (?:top|bottom|left|right)(?:-left|-right)? (?:corner|border)) ")
 SCOPES = {"stale": "Older measurements", "waiting": "Waiting cards", "all": "All cards", "card": "One card"}
@@ -262,9 +264,14 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     measure_centering(library, [copies[0]], copies)
     new = copies[0]
     after = {k: new.get(k) or "" for k in MEASURE_COLUMNS}
+    repair = (len(scans) > 1 and not after.get(scan_backing.MEASURE_MEDIA)
+              and (after.get(scan_backing.COLUMN) in ("missing", "") or after.get("corners_seen") or _limit(new)))
+    if repair:
+        after = dict.fromkeys(MEASURE_COLUMNS, "") | {scan_backing.COLUMN: "missing"}
+        new = new | after
     # New location metadata alone does not require a decision on a previously measured card.
     # A previously protected recheck needs an explicit confirmation, even if the original readings return.
-    if not guided and not reconfirm and all(
+    if not repair and not guided and not reconfirm and all(
             all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
         return None
     # A personal grade or model estimate does not strengthen or weaken physical evidence.
@@ -287,6 +294,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
             blocked = "The new scan needs both sides. Keep the saved assessment."
         elif not _limit(new):
             blocked = blocked or "There is still too little evidence for a scan limit."
+    if repair:
+        blocked = REPAIR_LINK
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
             "old": _limit(row), "new": _limit(new),
             "reason": blocked or (linked_issue.advice if linked_issue else review["limiter"]),
@@ -323,8 +332,8 @@ def _load(library: Path, run_id: str) -> dict:
 
 
 def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
-    """Both halves of an old pending review may predate cut-aware centering."""
-    if len(group) < 2 or not any(capture.intake_cut(row) for row in group):
+    """Old proposals could mix two border designs even when neither scan was clipped."""
+    if len(group) < 2:
         return False
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.

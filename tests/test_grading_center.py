@@ -17,6 +17,7 @@ from card_grading import (
     specimens,
     storage,
 )
+from independent_faces import linked_key
 
 CLEAR = dict.fromkeys(grading_plan.CHECKS, "ok")
 
@@ -375,7 +376,7 @@ def test_ties_limit_suggestions_and_rescans_are_never_independent_copies(api):
     assert not item(act(api))["copies"]["leaders"]
     columns, rows = app.read_catalogue(api.library)
     group = [r for r in rows if r["card_id"] in ("a", "c")]
-    joint = "|".join(sorted(grader.measurement_key(api.library, r) for r in group))
+    joint = "|".join(sorted(linked_key(api.library, r) for r in group))
     for row in group:
         row[scan_backing.MEASURE_MEDIA] = joint
         row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)

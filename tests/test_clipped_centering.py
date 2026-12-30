@@ -193,7 +193,7 @@ def test_the_linked_measurement_receipt_follows_intake_through_note_edits():
     assert grader.measurement_seal("image", clear, {}) != grader.measurement_seal("image", clipped, {})
 
 
-@pytest.mark.parametrize("prior", [1, 2], ids=["cut-border-v1", "stock-frame-v9"])
+@pytest.mark.parametrize("prior", [1, 2, 3], ids=["cut-border-v2", "cut-border-v1", "stock-frame-v9"])
 def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior):
     lib = linked(tmp_path, True)
     columns, rows = app.read_catalogue(lib)
@@ -231,7 +231,7 @@ def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior)
         assert not any(row.get("scan_grade") for row in api.state()["cards"])
 
 
-@pytest.mark.parametrize("receipt", ["old", "v9", "absent", "swapped"])
+@pytest.mark.parametrize("receipt", ["v2", "old", "v9", "absent", "swapped"])
 def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt):
     lib = linked(tmp_path, True)
     with closing(app.CardApp(lib, "", "")) as api:
@@ -251,8 +251,8 @@ def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt)
         change["new"] = 10
         tokens = grader._measurement_tokens(grader.measurement_source(lib, second), second, after)
         full = grader.measurement_seal(grader.measurement_source(lib, first), first, after)
-        if receipt in ("old", "v9"):
-            old = tokens[2 if receipt == "v9" else 1]
+        if receipt in ("v2", "old", "v9"):
+            old = tokens[{"v2": 1, "old": 2, "v9": 3}[receipt]]
             after[scan_backing.MEASURE_MEDIA] = "|".join(sorted([old, full]))
         elif receipt == "absent":
             after.pop(scan_backing.MEASURE_MEDIA)
@@ -425,3 +425,87 @@ def test_inspect_card_keeps_inferred_edge_and_legacy_cropped_and_blocks_conflict
 
         m = api.inspect_card("miscut-1")
         assert m["measured"] is False and m["miscut"] == "review"
+
+
+def _plain_passes(root, *, clipped):
+    rows = []
+    (root / "images/box").mkdir(parents=True)
+    for i, amount in enumerate((84, 10), 1):
+        row = dict(card_id=f"box-{i:04d}", batch="box", player="SAMPLE PLAYER",
+                   card_code="1981-TOPPS-10-SAMPLE", dpi="600", scanned_at=f"2026-01-0{i}",
+                   note=capture.NOTE_CUT_OFF if clipped else "", duplicate="rescan" if i == 2 else "",
+                   same_as="box-0001" if i == 2 else "")
+        for side in ("front", "back"):
+            image = paper(136 if side == "front" else 100, 64 if side == "front" else 100,
+                          reverse=side == "back")
+            # Keep landmarks in fixed artwork coordinates through both feed cuts.
+            image.paste((50, 165, 85), (700, 956, 1160, 1376))
+            image.paste((240, 232, 210), (310, 1550, 860, 1690))
+            if clipped:
+                image = image.crop((0, 14 + amount, image.width, image.height))
+                scans.mark_edge(image, "top")
+            name = f"images/box/{i}_{side}.jpg"
+            image.save(root / name, quality=95, dpi=(600, 600), comment=image.info.get("comment", b""))
+            row[f"{side}_file"] = name
+        rows.append(row)
+    return rows
+
+
+@pytest.mark.parametrize("missing", [0, 1])
+@pytest.mark.parametrize("preview", [False, True])
+@pytest.mark.parametrize("clipped", [False, True])
+def test_repair_an_incomplete_link_before_measuring_again(tmp_path, missing, preview, clipped):
+    rows = _plain_passes(tmp_path, clipped=clipped)
+    filename = rows[missing]["back_file"]
+    rows[missing]["back_file"] = ""
+    app.write_catalogue(tmp_path, [], rows)
+    with closing(app.CardApp(tmp_path, "", "")) as api:
+        _, before = app.read_catalogue(tmp_path)
+        _, run = measurement_review.measure(api, before, {"box-0001"}, "Linked", preview=preview)
+        change, = measurement_review.history(tmp_path, run["id"])["changes"]
+        assert change["state"] == "protected" and change["new"] is None
+        assert "Scan repair" in change["reason"] and not change.get("remeasure")
+        assert app.read_catalogue(tmp_path)[1] == before
+        with pytest.raises(app.ApiError):
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=["box-0001"]))
+        assert filename and (tmp_path / filename).is_file()
+        columns, repaired = app.read_catalogue(tmp_path)
+        repaired[missing]["back_file"] = filename
+        app.write_catalogue(tmp_path, columns, repaired)
+        _, current = measurement_review.measure(api, repaired, {"box-0001"}, "Restored", preview=True)
+        assert current["pending"] == 1
+        measurement_review.decide(api, dict(action="apply", run_id=current["id"], card_ids=["box-0001"]))
+        saved = app.read_catalogue(tmp_path)[1]
+        expected = "66/34" if clipped else "68/32"
+        assert all(r["centering_top_bottom"] == expected and r["scan_grade"] == "8" for r in saved)
+        assert evidence_checks.joint_measurement(tmp_path, saved)
+
+
+@pytest.mark.parametrize("omit", [False, True])
+def test_uncut_linked_results_need_matching_border_checks_too(tmp_path, omit):
+    rows = _plain_passes(tmp_path, clipped=False)
+    app.write_catalogue(tmp_path, [], rows)
+    with closing(app.CardApp(tmp_path, "", "")) as api:
+        columns, original = app.read_catalogue(tmp_path)
+        _, run = measurement_review.measure(api, original, {"box-0001"}, "Linked", preview=True)
+        saved = measurement_review._load(tmp_path, run["id"])
+        change, = saved["changes"]
+        assert change["state"] == "pending"
+        after = change["after"]
+        old = [grader._measurement_tokens(grader.measurement_source(tmp_path, row), row, after)[1] for row in original]
+        assert list(sorted(old)) != after[scan_backing.MEASURE_MEDIA].split("|")
+        # Legacy uncut receipts are indistinguishable from two independent
+        # single-pass receipts. Neither these nor a missing seal can suffice.
+        assert old == [grader.measurement_seal(grader.measurement_source(tmp_path, row), row,
+                                               after | {scan_backing.MEASURE_MEDIA: ""}) for row in original]
+        after[scan_backing.MEASURE_MEDIA] = "" if omit else "|".join(sorted(old))
+        catalogue.commit_review(tmp_path, lambda db: measurement_review._store(saved, db))
+        shown, = measurement_review.history(tmp_path, run["id"])["changes"]
+        assert shown["remeasure"] and shown["new"] is None
+        with pytest.raises(app.ApiError, match="Measure again"):
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=["box-0001"]))
+        assert app.read_catalogue(tmp_path)[1] == original
+        app.write_catalogue(tmp_path, columns, [r | after for r in original])
+        stale = app.read_catalogue(tmp_path)[1]
+        assert not evidence_checks.joint_measurement(tmp_path, stale)
+        assert set(evidence_checks.holds(tmp_path, stale, grading=True).values()) == {scan_backing.RECHECK}

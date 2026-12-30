@@ -15,7 +15,7 @@ from card_grading import (
     rescan_center,
     scan_backing,
 )
-from independent_faces import independent_faces
+from independent_faces import independent_faces, linked_reading
 
 SITE = "front top-left corner"
 
@@ -45,14 +45,15 @@ def library(tmp_path, monkeypatch):
                                                        priority=0, manual=True))
 
     catalogue.commit_review(tmp_path, seed)
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured())
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a))
     return app.CardApp(tmp_path)
 
 
-def measured(**kw):
-    return dict(centering_worst="53", condition_grade="8", corners_seen="4", back_corners_seen="4",
-                feed_edge_ceilings="[]", condition_note=SITE + " worn back 0.14 mm",
-                measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES))) | kw
+def measured(*inputs, **kw):
+    readings = dict(centering_worst="53", condition_grade="8", corners_seen="4", back_corners_seen="4",
+                    feed_edge_ceilings="[]", condition_note=SITE + " worn back 0.14 mm",
+                    measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES))) | kw
+    return linked_reading(readings, *inputs)
 
 
 def start(api, ids=("2", "1", "3")):
@@ -188,7 +189,7 @@ def test_guided_resume_review_and_undo(library):
 
 @pytest.mark.parametrize("cap", ["8", "6", "5"])
 def test_matching_one_requested_site_does_not_establish_all_eight(library, monkeypatch, cap):
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured(measured_sites=SITE, condition_grade=cap))
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a, measured_sites=SITE, condition_grade=cap))
     add(library, start(library, ["1"]))
     shown = join(library)
     result = shown["current"]
@@ -243,6 +244,7 @@ def test_direct_apply_still_checks_the_guided_request_after_close(library, chang
         before = app.read_catalogue(api.library)
         shown = current(api)
         assert not shown["current"]["ok"] and shown["current"]["missing"]
+        assert shown["current"]["phase"] == "changed" and "new" not in shown["current"]
         with pytest.raises(app.ApiError, match="missing evidence"):
             act(api, shown, "accept")
         assert act(api, act(api, shown, "skip"), "close") is None
@@ -259,7 +261,7 @@ def test_direct_apply_still_checks_the_guided_request_after_close(library, chang
 def test_seven_named_tips_include_the_request_and_can_improve_a_partial_measurement(library, monkeypatch):
     names = measured()["measured_sites"].replace("back bottom-right corner|", "")
     names += "|front top border|front top-right corner (coarse)"
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured(back_corners_seen="3", measured_sites=names))
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a, back_corners_seen="3", measured_sites=names))
     add(library, start(library, ["1"]))
     shown = join(library)
     assert shown["current"]["ok"] and act(library, shown, "accept")["accepted"] == 1
@@ -270,7 +272,7 @@ def test_seven_named_tips_include_the_request_and_can_improve_a_partial_measurem
 def test_guided_protect_missing_target_retry_and_same_limit(library, monkeypatch):
     api = library
     first = start(api, ["1"])
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured(measured_sites="back top-right corner"))
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a, measured_sites="back top-right corner"))
     add(api, first)
     shown = join(api)
     result = shown["current"]
@@ -281,7 +283,7 @@ def test_guided_protect_missing_target_retry_and_same_limit(library, monkeypatch
     assert retry["step"] != shown["step"] and retry["done"] == 0 and retry["retries"] == 1
     with pytest.raises(app.ApiError, match="moved on"):
         add(api, first)
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured(condition_grade="6"))
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a, condition_grade="6"))
     add(api, retry)
     same = join(api)
     assert same["current"]["state"] == "pending" and same["current"]["new"] == 6
@@ -374,7 +376,7 @@ def test_guided_ready_rechecks_pull_after_an_independent_link(library, monkeypat
     extra = independent_faces(api.library, extra)
     app.write_catalogue(api.library, columns, rows + [extra])
     shown = start(api, ["1"])
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured(condition_grade="6"))
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a, condition_grade="6"))
     assert api.update_card("4", {"duplicate": "rescan"})["measurement_run"]["saved"] == 1
     original = app.read_catalogue(api.library)[1][0]
     assert original["corners_seen"] == original["back_corners_seen"] == "4"
@@ -410,7 +412,7 @@ def test_guided_saved_result_cannot_accept_after_losing_a_capture(library, monke
     measurement_review.decide(api, dict(action="apply", run_id=shown["current"]["run_id"], card_ids=["1"]))
     saved = current(api)
     assert saved["current"]["state"] == "saved" and saved["current"]["ok"]
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured(
+    monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a,
         corners_seen="2", back_corners_seen="2", measured_sites="back bottom-right corner", condition_grade="6"))
     api.update_card(scan["card_id"], {"protection": "manual"})
     original = app.read_catalogue(api.library)[1][0]
@@ -455,7 +457,7 @@ def test_guided_never_counts_an_unsupported_tip_as_a_resolved_request(library, m
     partial = measured(measured_sites="|".join(site + " corner" for site in sorted(scan_backing.SITES)),
                        backing_sites="|".join(sorted(scan_backing.SITES - {target})), backing_review=target)
     assert measurement_review.missing_sites(partial) == [SITE]
-    monkeypatch.setattr(app, "measured_row", lambda *a: partial)
+    monkeypatch.setattr(app, "measured_row", lambda *a: linked_reading(partial, *a))
     add(library, start(library, ["1"]))
     shown = join(library)
     result = shown["current"]

@@ -25,6 +25,7 @@ from card_grading import (
     scanner_evidence,
     specimens,
 )
+from independent_faces import linked_key
 
 
 def forbidden(*args, **kwargs):
@@ -238,7 +239,7 @@ def test_losing_another_linked_original_during_prediction_blocks_publication(sav
     peer["back_file"] = "images/peer.jpg"
     # A combined assessment is current at dispatch. Only the loss of a
     # participating image during the prediction should block publication.
-    keys = sorted(grader.measurement_key(api.library, r) for r in (row, peer))
+    keys = sorted(linked_key(api.library, r) for r in (row, peer))
     row[scan_backing.MEASURE_MEDIA] = peer[scan_backing.MEASURE_MEDIA] = "|".join(keys)
     assert not evidence_checks.holds(api.library, [row, peer], grading=True)
     app.write_catalogue(api.library, columns, [row, peer])

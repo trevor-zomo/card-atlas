@@ -43,6 +43,7 @@ from card_grading.centering import (
     BorderAnalysis,
     Centering,
     combined,
+    same_border_model,
     scan_start_candidates,
 )
 
@@ -1012,6 +1013,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     bases: dict[str, float] = {}
     pass_corners, reviews = [], []
     landmark_conflicts = set()
+    models: dict[str, Centering] = {}
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
         # Use a separate result per face. A hypothetical feed edge is never another observation.
         checks = None
@@ -1024,7 +1026,8 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                                       if look is not None for corner in look.wear))
         fronts.append(pair["front"][0] if "front" in pair else None)
         for side, (centring, look) in pair.items():
-            if centring and centring.landmark_conflict:
+            if centring and (centring.landmark_conflict
+                             or not same_border_model(models.setdefault(side, centring), centring)):
                 landmark_conflicts.add(side)
             base = bases.setdefault(side, resolution)
             if look is not None:

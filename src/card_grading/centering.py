@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import cached_property
+from math import isclose
 
 import numpy as np
 from PIL import Image
@@ -165,16 +166,29 @@ class Centering:
         return max(*self._shares(*self._sides()), *self._shares(*self._ends()))
 
 
+def same_border_model(first: Centering, other: Centering) -> bool:
+    """Two aligned passes can combine only when they agree on the border design and header axis."""
+    return (isclose(first.top_share, other.top_share, rel_tol=0.0, abs_tol=1e-9)
+            and isclose(first.left_share, other.left_share, rel_tol=0.0, abs_tol=1e-9))
+
+
 def combined(centrings: list[Centering], *, support: list[set[str]] | None = None) -> Centering | None:
     """The borders of a card from several scans of it, the same way up and at one resolution (see ``Centering.scaled``).
 
-    Average only complete observations of each edge, preferring those with
-    recorded backing at both ends. Retain an incomplete width for inspection
-    only when no scan supplies that edge, keeping its uncertainty attached and
-    retaining any wider aligned clipped strip as a lower bound on the missing
-    plain width.
+    Require all passes to agree on the border design and header orientation
+    before combining widths. Average only complete observations of each edge,
+    preferring those with recorded backing at both ends. Retain an incomplete
+    width for inspection only when no scan supplies that edge, keeping its
+    uncertainty attached and retaining any wider aligned clipped strip as a
+    lower bound on the missing plain width.
     """
     if not centrings:
+        return None
+    if support and len(support) != len(centrings):
+        raise ValueError("support must match centrings")
+    first = centrings[0]
+    if (any(c.framed and c.cropped for c in centrings)
+            or any(not same_border_model(first, c) for c in centrings)):
         return None
     borders, made_up, cropped, cropped_min = {}, "", "", 0.0
     for side in ("left", "right", "top", "bottom"):
@@ -186,14 +200,14 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
             borders[side] = float(np.mean(seen))
         elif clipped := [c for c in centrings if c.cropped == side]:
             cropped = side
-            first = getattr(clipped[0], side)
-            borders[side] = first
+            observed = getattr(clipped[0], side)
+            borders[side] = observed
             bound = max(max(getattr(c, side), c.cropped_min) for c in clipped)
-            cropped_min = float(bound) if bound > first and not centrings[0].framed else 0.0
+            cropped_min = float(bound) if bound > observed and not first.framed else 0.0
         else:
             made_up = side
             borders[side] = float(np.mean([getattr(c, side) for c in centrings]))
-    return replace(centrings[0], **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
+    return replace(first, **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
                    landmark_conflict=any(c.landmark_conflict for c in centrings))
 
 

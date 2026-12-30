@@ -22,7 +22,7 @@ from card_grading import (
     repairs,
     scan_backing,
 )
-from independent_faces import independent_faces
+from independent_faces import independent_faces, linked_key
 
 
 @pytest.fixture
@@ -176,7 +176,7 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     rows[4].update(card_code="", identify_note="Check the name", status="needs_review")
     rows[20].update(duplicate="rescan", same_as="card-1", card_code="A1", value="400", corners_seen="0",
                     back_corners_seen="1")
-    joint = "|".join(sorted(grader.measurement_key(tmp_path, row) for row in (rows[0], rows[20])))
+    joint = "|".join(sorted(linked_key(tmp_path, row) for row in (rows[0], rows[20])))
     rows[0]["measurement_media_sha256"] = rows[20]["measurement_media_sha256"] = joint
     rows[21].update(second_look="review", value="800", corners_seen="0")
     # Of these fifteen measured pairs, two still need a backing check.
@@ -245,9 +245,14 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     assert "Failed or interrupted imports" not in loads["calibration"]
 
 
-def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(tmp_path, monkeypatch, recorded_pages):
+@pytest.mark.parametrize("readable", [True, False])
+def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(
+        tmp_path, monkeypatch, recorded_pages, readable):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
     _fixture_pages(tmp_path)
+    if readable:
+        Image.new("RGB", (75, 105), (180, 38, 27)).save(tmp_path / "images/a.jpg")
+        Image.new("RGB", (75, 105), (40, 65, 110)).save(tmp_path / "images/b.jpg")
     extra = "back bottom-left"
     common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
                   front_file="images/a.jpg", back_file="images/b.jpg",
@@ -284,9 +289,20 @@ def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(
                    comparison={"first": cards["first"]["edit_version"]})
     event = api.confirm_duplicates(request)
     reopened = app.CardApp(tmp_path).state()
-    assert not any(i["card_id"] == "second" for i in reopened["home"]["inbox"]["items"])
+    remaining = [i["kind"] for i in reopened["home"]["inbox"]["items"] if i["card_id"] == "second"]
+    # Corrupt bytes still require a pair check even after the copy decision.
+    assert remaining == ([] if readable else ["pair"])
     after, earlier = reopened["home"]["loads"]
-    assert earlier == one and after["coverage"] == before | {"copies": []}
+    assert earlier == one
+    if readable:
+        assert after["coverage"] == before | {"copies": []}
+    else:
+        assert after["coverage"] == before | {
+            "copies": [], "backing": {}, "inspect": [], "unknown": ["second"], "unverified": ["second"],
+        }
+        _, saved = app.read_catalogue(tmp_path)
+        copy = next(r for r in saved if r["card_id"] == "second")
+        assert capture.pair_flagged(copy) and copy["backing_review"] == extra
     assert reopened["totals"] == state["totals"]
     activity.undo(api, {"id": event["activity_id"]})
     assert app.CardApp(tmp_path).state()["home"]["loads"] == [two, one]
