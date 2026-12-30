@@ -662,6 +662,39 @@ def _backing_counted(pixels: np.ndarray, colour: np.ndarray, marks: dict) -> boo
     return any(pair <= confirmed | disputed and pair & disputed for pair in ({"left", "right"}, {"top", "bottom"}))
 
 
+def _surround_as_border(pixels: np.ndarray, colour: np.ndarray, marks: dict) -> bool:
+    """Reject a wide neutral surround when the supposed picture begins with more paper.
+
+    A large margin can fill the entire sampling ring. In that case a plain
+    paper edge can look like the first ink line. The ambiguity is a reason
+    to withhold the ratio, never to move a corner or assume genuine backing.
+    """
+    short = min(pixels.shape[:2])
+    # Same neutral backing range used by boundary._scanner_edge.
+    if (short < boundary.MIN_SIDE or np.ptp(colour) > 28 or colour[0] - colour[2] > 8
+            or max(colour) < 24 or min(colour) > 222):
+        return False
+    span = max(MIN_BORDER_LINES, round(.006 * short))
+    suspect = {side: end for side, (width, end) in marks.items() if end - width < span and width >= 2 * span}
+    if len(suspect) < 3:
+        return False
+    count = 0
+    strips = boundary._strips(pixels, max(suspect.values()) + span + 1)
+    for side, strip in zip(("left", "top", "right", "bottom"), strips, strict=True):
+        if not (line := suspect.get(side)):
+            continue
+        outer = strip[:, :line - span]
+        stock = strip[:, line + 1:line + span + 1]
+        surround = rgb.maximum(np.abs(outer - colour)) <= COLOR_TOLERANCE
+        light = ((rgb.minimum(stock) >= WHITE_MIN) & (np.ptp(stock, axis=2) <= WHITE_SPREAD)
+                 & (stock[:, :, 2] - stock[:, :, 0] <= WHITE_BLUE)
+                 & (rgb.maximum(np.abs(stock - colour)) > COLOR_TOLERANCE))
+        consistent = (surround.mean(axis=1) >= 1 - MAX_BORDER_NOISE) & light.all(axis=1)
+        if consistent.mean() >= WHITE_LINE_FRACTION:
+            count += 1
+    return count >= 3
+
+
 def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -> Centering | None:
     """Measure a plain border of one colour around the picture."""
     pixels = face.pixels
@@ -690,7 +723,7 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
     # Recovering one narrow strip says nothing about backing or print on the other sides.
     result = Centering(**{side: mark[0] for side, mark in marks.items()}, cropped=start,
                        visible=VisibleBorders(**marks))
-    if _backing_counted(pixels, border_color, marks):
+    if _backing_counted(pixels, border_color, marks) or _surround_as_border(pixels, border_color, marks):
         return replace(result, landmark_conflict=True)
     # On light stock, skip the full frame check unless the picture gives
     # way to another band of paper inside the existing frame search.
