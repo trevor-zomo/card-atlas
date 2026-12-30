@@ -116,14 +116,13 @@ def _rescan_versions(library, rows, ids: set[str]) -> dict[str, str]:
             copy_positions.require(library, rows, {cid, other}, proposed=[(cid, other)])
         except ApiError:
             continue
-        # Keep the device review signature and the two primary row versions. Also bind
-        # every linked pass and the retained originals that are absent from that signature.
+        # Both clients require four hashes, with the two edit versions in slots 0 and 2.
+        # Bind the linked passes and retained originals into the comparison signature.
         peers = _peer_versions(rows, by_id[cid])
         files = reader_images.snapshot_files(library, rows, {cid, *peers})
-        evidence = hashlib.sha256(json.dumps((peers, files), sort_keys=True).encode()).hexdigest()
-        primary = [token for row in (by_id[cid], by_id[other])
-                   for token in (activity.version(row), identity_drafts.signature(library, row))]
-        offered[cid] = ".".join((*primary, evidence))
+        evidence = json.dumps((identity_drafts.signature(library, by_id[cid]), peers, files), sort_keys=True)
+        offered[cid] = ".".join((activity.version(by_id[cid]), hashlib.sha256(evidence.encode()).hexdigest(),
+                                 activity.version(by_id[other]), identity_drafts.signature(library, by_id[other])))
     return offered
 
 
@@ -293,7 +292,7 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
 
         _, participants = read_catalogue(app.library)
         target = next((r for r in participants if r["card_id"] == row.get("rescan_target")), None)
-        expected = version.split(".")[2:4]
+        expected = version.split(".")[2:]
 
     def check_source():
         _check_library(app, key, revision)
@@ -343,7 +342,10 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         reading = reading | {"evidence": reading["evidence"] | {"warning": warning, "sure": False}}
     payload = payload | {"reading": reading}
     if conflict or (pending and match_evidence.local_pair_warning(reading)):
-        token = {"device_review_version": version.split(".")[1]} if pending else {"version": version}
+        # The device review route expects just the selected pair. _current has checked the
+        # complete comparison version, and observed rechecks the exact images at commit.
+        token = ({"device_review_version": identity_drafts.signature(app.library, row)}
+                 if pending else {"version": version})
         app.device_read_card(cid, payload | {"review_only": True, "_version": stamp} | token,
                              library_key=key, observed=observed)
         return "review", False

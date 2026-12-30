@@ -2,6 +2,7 @@
 
 import copy
 import io
+import re
 import threading
 from pathlib import Path
 
@@ -50,6 +51,20 @@ def body(api):
 
 def send(api, proposed, *, route=ROUTE):
     return request(api, route, proposed, key=dashboard.source(api.library)["key"])
+
+
+def test_directed_read_preserves_client_version_contract(prepared, monkeypatch):
+    # The browser and Apple app require exactly four hashes. The Apple button also
+    # compares parts 0 and 2 with the displayed scan and original edit versions.
+    api = prepared
+    request_body = body(api)
+    value = request_body["targets"][0]["version"]
+    assert re.fullmatch(r"[a-f0-9]{64}(?:\.[a-f0-9]{64}){3}", value)
+    cards = {row["card_id"]: row for row in api.state()["cards"]}
+    assert value.split(".")[::2] == [cards[cid]["edit_version"] for cid in ("C", "B")]
+    answer(monkeypatch, payload=PAIR | {"front_rotation": 0})
+    assert send(api, request_body)[0] == 200
+    assert wait(api).card_ids == ["C"]
 
 
 def test_finishing_a_mac_read_does_not_unlock_an_old_card_list(prepared, monkeypatch):
