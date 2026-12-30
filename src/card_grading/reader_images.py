@@ -1,10 +1,11 @@
-"""Hold a Mac read to its two original inputs until the library commit finishes."""
+"""Keep reader results bound to the original inputs through catalogue commit."""
 
 from __future__ import annotations
 
 import hashlib
 import io
 import json
+import os
 import stat
 from collections.abc import Callable
 from functools import lru_cache
@@ -20,6 +21,130 @@ from card_grading.app_settings import ApiError
 _CHANGED = "The saved pair changed during reading. Check both images in Identification."
 MEDIA = "read_media_sha256"
 REVIEW = "The images for this reading changed. Restore the original pair or correct the card in Scan repair."
+
+
+def file_state(root: Path, rel: str) -> tuple[str, str]:
+    """Hash a regular library file directly without following symlinks or using stat caches."""
+    if not rel:
+        return "empty", ""
+    try:
+        raw = Path(rel)
+        if raw.is_absolute():
+            if not raw.is_relative_to(root):
+                return "outside", ""
+            raw = raw.relative_to(root)
+        if not raw.parts or ".." in raw.parts:
+            return "invalid", ""
+        path = root / raw
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            return "symlink", ""
+        if path.resolve() != path:
+            return "redirect", ""
+        if not stat.S_ISREG(info.st_mode):
+            return "other", ""
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            finfo = os.fstat(stream.fileno())
+            if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino) or not stat.S_ISREG(finfo.st_mode):
+                return "changed", ""
+            for chunk in iter(lambda: stream.read(1024 * 512), b""):
+                digest.update(chunk)
+        return "file", digest.hexdigest()
+    except FileNotFoundError:
+        return "missing", ""
+    except (OSError, RuntimeError, ValueError):
+        return "error", ""
+
+
+def _row_media_paths(row: dict) -> list[str]:
+    """Every working face, explicit original, and implicit kept original referenced by ``row``."""
+    paths: list[str] = []
+    for side in ("front", "back"):
+        if rel := (row.get(side + "_file") or ""):
+            paths.append(rel)
+            name = Path(rel)
+            if (not name.is_absolute() and ".." not in name.parts
+                    and name.parts and name.parts[0].casefold() == "images"):
+                paths.append(str(Path(capture.ORIGINALS_DIR, *name.parts[1:])))
+        if orig := (row.get(side + "_original") or ""):
+            paths.append(orig)
+    return paths
+
+
+def snapshot_files(library: Path, rows: list[dict], card_ids: set[str]) -> dict[str, tuple[str, str]]:
+    """Capture exact content state for every media file of ``card_ids``."""
+    if not card_ids:
+        return {}
+    root = library.resolve()
+    snapshot: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if row.get("card_id") not in card_ids:
+            continue
+        for rel in _row_media_paths(row):
+            if rel not in snapshot:
+                snapshot[rel] = file_state(root, rel)
+    return snapshot
+
+
+def files_match(library: Path, expected: dict[str, tuple[str, str]]) -> bool:
+    root = library.resolve()
+    return all(file_state(root, rel) == state for rel, state in expected.items())
+
+
+def verify_files(library: Path, expected: dict[str, tuple[str, str]]) -> None:
+    if expected and not files_match(library, expected):
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+
+
+def turn_verified(library: Path, rel: str, angle: int, expected_digest: str, saved: dict[str, str],
+                   rows: list[dict], card_id: str) -> tuple[str, str, str]:
+    """Rotate only the exact pre-analysis bytes, keeping the pre-turn original intact."""
+    root = library.resolve()
+    path = activity._path(library, rel)
+    if not path.is_relative_to(root / "images"):
+        raise ApiError("Only images inside the library can be changed.")
+    kept_rel = str(Path(capture.ORIGINALS_DIR) / Path(rel).relative_to("images"))
+    kept_path = activity._path(library, kept_rel)
+    if saved.get(rel) != expected_digest or kept_rel not in saved:
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+    activity.require_editable(library, [rel, kept_rel], rows, subjects={card_id})
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT) from exc
+    if stat.S_ISLNK(info.st_mode) or path.resolve() != path or not stat.S_ISREG(info.st_mode):
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+    if info.st_nlink > 1:
+        raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+    with path.open("rb") as stream:
+        finfo = os.fstat(stream.fileno())
+        if (finfo.st_dev, finfo.st_ino) != (info.st_dev, info.st_ino):
+            raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        raw = stream.read()
+    if hashlib.sha256(raw).hexdigest() != expected_digest:
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+    expected_kept = saved[kept_rel] or expected_digest
+    if not saved[kept_rel]:
+        if kept_path.exists() or kept_path.is_symlink():
+            raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        activity.write_image(kept_path, raw)
+    elif file_state(root, kept_rel) != ("file", expected_kept):
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+    target = io.BytesIO()
+    capture.render_turn(io.BytesIO(raw), target, -angle)
+    turned = target.getvalue()
+    try:
+        after_info = path.lstat()
+    except OSError as exc:
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT) from exc
+    if (stat.S_ISLNK(after_info.st_mode) or path.resolve() != path
+            or not stat.S_ISREG(after_info.st_mode) or file_state(root, rel) != ("file", expected_digest)):
+        raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+    if after_info.st_nlink > 1:
+        raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+    activity.write_image(path, turned)
+    return hashlib.sha256(turned).hexdigest(), kept_rel, expected_kept
 
 
 @lru_cache(maxsize=2048)

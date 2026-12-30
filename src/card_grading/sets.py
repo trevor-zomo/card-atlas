@@ -43,7 +43,6 @@ import contextlib
 import csv
 import datetime
 import difflib
-import json
 import operator
 import os
 import re
@@ -1010,41 +1009,6 @@ def _row_key(row: dict, index: int) -> str:
     return (row.get("card_id") or "").strip() or f"\0row/{index}"
 
 
-def _copy_groups(rows: list[dict]) -> dict[str, set[str]]:
-    """Connected physical-copy groups across confirmed rescans and suspended owner transfers."""
-    edges: dict[str, set[str]] = {}
-    for index, row in enumerate(rows):
-        cid = _row_key(row, index)
-        if row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN:
-            target = (row.get(duplicates.SAME_AS_COLUMN) or "").strip()
-            if target and target != cid:
-                edges.setdefault(cid, set()).add(target)
-                edges.setdefault(target, set()).add(cid)
-        if moved := row.get(duplicates.MOVED_COLUMN):
-            try:
-                target, _ = json.loads(moved)
-            except (ValueError, TypeError):
-                target = ""
-            if isinstance(target, str):
-                target = target.strip()
-                if target and target != cid:
-                    edges.setdefault(cid, set()).add(target)
-                    edges.setdefault(target, set()).add(cid)
-    groups: dict[str, set[str]] = {}
-    for start in edges:
-        if start in groups:
-            continue
-        group, pending = set(), [start]
-        while pending:
-            current = pending.pop()
-            if current not in group:
-                group.add(current)
-                pending.extend(edges.get(current, ()))
-        for member in group:
-            groups[member] = group
-    return groups
-
-
 def _lexical_shared_images(rows: list[dict]) -> set[str]:
     """Detect path-level image sharing when no library directory is available for inode checks."""
     seen: dict[str, tuple[str, str, str]] = {}
@@ -1086,7 +1050,7 @@ def _held_for_check(library: Path | None, rows: list[dict], batch: str | None, *
     from card_grading import activity, copy_positions
 
     probed = _probe_rows(rows)
-    groups = _copy_groups(probed)
+    groups = duplicates.copy_groups(probed)
     counts = Counter(row["card_id"] for row in probed)
     held = {cid for cid, count in counts.items() if count > 1}
     if library is None:

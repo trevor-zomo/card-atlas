@@ -37,6 +37,70 @@ SECOND_LOOK_COLUMN = "second_look"
 SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW, SECOND_LOOK_NONE = "yes", "review", "none"
 
 
+def _moved_target(row: dict) -> str:
+    """Return the original card ID still holding transferred owner fields from a suspended link."""
+    raw = row.get(MOVED_COLUMN)
+    if not raw:
+        return ""
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return ""
+    if isinstance(parsed, list) and len(parsed) == 2 and isinstance(parsed[0], str):
+        return parsed[0].strip()
+    return ""
+
+
+def copy_groups(rows: list[dict]) -> dict[str, set[str]]:
+    """Connected physical-copy groups across confirmed rescans and suspended owner transfers.
+
+    Hints (undecided look-alikes, confirmed separate copies, and pending targets/suggestions
+    without a suspended owner transfer) are never linked.
+    """
+    edges: dict[str, set[str]] = {}
+    for row in rows:
+        cid = (row.get("card_id") or "").strip()
+        if not cid:
+            continue
+        if row.get(DUPLICATE_COLUMN) == RESCAN:
+            target = (row.get(SAME_AS_COLUMN) or "").strip()
+            if target and target != cid:
+                edges.setdefault(cid, set()).add(target)
+                edges.setdefault(target, set()).add(cid)
+        if target := _moved_target(row):
+            if target != cid:
+                edges.setdefault(cid, set()).add(target)
+                edges.setdefault(target, set()).add(cid)
+    groups: dict[str, set[str]] = {}
+    for start in edges:
+        if start in groups:
+            continue
+        group, pending = set(), [start]
+        while pending:
+            current = pending.pop()
+            if current not in group:
+                group.add(current)
+                pending.extend(edges.get(current, ()))
+        for member in group:
+            groups[member] = group
+    return groups
+
+
+def linked_owners(rows: list[dict], card_ids: set[str]) -> set[str]:
+    """Expand ``card_ids`` across confirmed rescans and suspended owner transfers."""
+    if not card_ids:
+        return set()
+    groups = copy_groups(rows)
+    if not groups:
+        return set(card_ids)
+    present = {cid for row in rows if (cid := (row.get("card_id") or "").strip())}
+    expanded = set(card_ids)
+    for cid in card_ids:
+        if group := groups.get(cid):
+            expanded.update(member for member in group if member in present)
+    return expanded
+
+
 def pending(row: dict) -> bool:
     return row.get(SECOND_LOOK_COLUMN) in (SECOND_LOOK_WAITING, SECOND_LOOK_REVIEW)
 

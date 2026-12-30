@@ -1353,11 +1353,11 @@ def backs_first(margins: list[float | None]) -> list[bool]:
 
 
 def render_turn(source: Path | io.BytesIO, destination: Path | io.BytesIO, clockwise: int) -> Image.Image:
-    """Render a quarter turn of a saved JPEG, retaining the feed marker and density."""
+    """Keep the input format for an in-memory turn and preserve JPEG feed and density metadata."""
     with Image.open(source) as image:
+        image_format = image.format if isinstance(destination, io.BytesIO) else None
         dpi = image.info.get("dpi")
         turned = scans.rotated_card(image, clockwise)
-    image_format = "JPEG" if isinstance(destination, io.BytesIO) else None
     turned.save(destination, format=image_format, quality=95, comment=turned.info.get("comment", b""),
                 **({"dpi": dpi} if dpi else {}))
     return turned
