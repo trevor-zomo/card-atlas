@@ -843,11 +843,12 @@ extension AppStore {
         }
     }
 
-    // Unknown results stay with their own library and scan. A device retry can
-    // still deliver a previously unsaved disagreement, never a weaker identity.
+    // Unknown results stay with their own library, scan and comparison original.
+    // A device retry can still deliver a previously unsaved disagreement, never a weaker identity.
     func macReadPending(for id: String) -> Bool {
         readingSavedIdentities || !macReadSnapshotIsCurrent || directedMacReads.values.contains {
-            $0.target.source == collectionSource && $0.target.scanID == id
+            $0.target.source == collectionSource
+                && ($0.target.scanID == id || $0.target.originalID == id)
                 && ($0.uncertain || $0.superseded || $0.job?.isRunning == true)
         }
     }
@@ -932,11 +933,119 @@ extension AppStore {
         return exact
     }
 
+    private enum TerminalOutcomeCheck {
+        case keep
+        case settleReview(TrackedMacRescanRead.Review)
+        case stale
+    }
+
+    private func directedReadMedia(_ card: Card) -> TrackedMacRescanRead.Media {
+        .init(card, cacheVersion: imageVersions[card.cardId] ?? 0)
+    }
+
+    private static func workJobsAgree(_ polled: JobStatus?, _ current: JobStatus?) -> Bool {
+        if let polled {
+            return current?.sameRun(as: polled) == true && current?.state == polled.state
+        }
+        return current == nil
+    }
+
+    private func offerVersionConflicts(for entry: TrackedMacRescanRead, expectingNoOffer: Bool) -> Bool {
+        guard let offers = state.rescanCenter?.filter({ $0.cardID == entry.target.scanID && $0.kind == .match }) else {
+            return false
+        }
+        for offer in offers where offer.targetID == entry.target.originalID {
+            if let liveVersion = offer.localReadVersion,
+               expectingNoOffer || liveVersion != entry.version {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func isProvenRemovedCard(_ cardID: String) -> Bool {
+        guard state.rescanCenter != nil, state.identityQueue != nil, state.home != nil,
+              let totals = state.totals, totals.cards >= 0 else {
+            return false
+        }
+        let kept = keptCards
+        let uniqueKept = Set(kept.map(\.cardId))
+        guard uniqueKept.count == kept.count, totals.cards == uniqueKept.count else {
+            return false
+        }
+        if state.cards.contains(where: { $0.cardId == cardID }) { return false }
+        if state.rescanCenter?.contains(where: { $0.cardID == cardID || $0.targetID == cardID }) == true { return false }
+        if state.rescanSession?.current?.scanID == cardID || state.rescanSession?.current?.cardID == cardID { return false }
+        if state.identityQueue?.items.contains(where: { $0.id == cardID }) == true { return false }
+        if state.home?.inbox?.items.contains(where: { $0.id == cardID || $0.targetID == cardID }) == true { return false }
+        if state.home?.cleanup?.current?.cardID == cardID || state.home?.cleanup?.current?.scan.cardID == cardID {
+            return false
+        }
+        if state.scanRepairs?.contains(where: { $0.id == cardID }) == true { return false }
+        return true
+    }
+
+    private func canReconcileRemovedScan(_ entry: TrackedMacRescanRead) -> Bool {
+        guard connectionStatus.isOnline, !pollDisconnected, macReadSnapshotIsCurrent,
+              jobs.work?.isRunning != true,
+              let previous = entry.polledTerminalSnapshot, previous < snapshotGeneration,
+              isProvenRemovedCard(entry.target.scanID) else {
+            return false
+        }
+        let savedWork = state.jobs?.work ?? state.job
+        return savedWork?.isRunning != true
+            && Self.workJobsAgree(entry.polledTerminalWork, savedWork)
+            && Self.workJobsAgree(entry.polledTerminalWork, jobs.work)
+    }
+
+    private func terminalOutcomeState(
+        for entry: TrackedMacRescanRead,
+        scan: Card,
+        original: Card
+    ) -> TerminalOutcomeCheck {
+        let stamps = entry.version.split(separator: ".", omittingEmptySubsequences: false)
+        guard let job = entry.job, !job.isRunning, !entry.uncertain, !entry.superseded,
+              stamps.count == 4, stamps.allSatisfy({ !$0.isEmpty }),
+              scan.pendingMatch, scan.duplicate.isEmpty, scan.readBy != "hand",
+              original.editVersion == String(stamps[2]),
+              entry.scanMedia == directedReadMedia(scan),
+              entry.originalMedia == directedReadMedia(original) else { return .stale }
+        let scanEdit = String(stamps[0])
+        let warning = scan.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let wroteScan = !job.isFailed && job.cardIds.contains(entry.target.scanID)
+        if !wroteScan {
+            guard scan.secondLook == "yes", scan.cardCode.isEmpty, scan.readBy.isEmpty, warning.isEmpty,
+                  scan.editVersion == scanEdit,
+                  !offerVersionConflicts(for: entry, expectingNoOffer: false) else {
+                return .stale
+            }
+            return .keep
+        }
+        guard macReadSnapshotIsCurrent else { return .keep }
+        if !scan.cardCode.isEmpty && warning.isEmpty {
+            return .stale
+        }
+        let review = TrackedMacRescanRead.Review(
+            editVersion: scan.editVersion, warning: warning, readBy: scan.readBy, secondLook: scan.secondLook
+        )
+        let consumed = scan.editVersion != scanEdit
+        guard !offerVersionConflicts(for: entry, expectingNoOffer: consumed) else { return .stale }
+        if let saved = entry.review { return saved == review ? .keep : .stale }
+        // A real review can change the scan version and retire the waiting offer. Accept
+        // that transition only once. Future refreshes must match the saved review exactly.
+        if consumed && (scan.editVersion?.isEmpty != false || scan.secondLook != "review" || scan.readBy.isEmpty) {
+            return .stale
+        }
+        return .settleReview(review)
+    }
+
     private func directedMacReadOutcome(for entry: TrackedMacRescanRead, mismatchedOriginal: Bool) -> DirectedMacReadOutcome? {
         let target = entry.target
         guard target.source == collectionSource else { return nil }
         let scan = card(withId: target.scanID)
-        if scan == nil || scan?.duplicate == "rescan" { return nil }
+        if let scan, !scan.pendingMatch || !scan.duplicate.isEmpty || scan.readBy == "hand" {
+            return nil
+        }
         let scope = target.originalID
         if entry.uncertain {
             let message = mismatchedOriginal
@@ -977,6 +1086,13 @@ extension AppStore {
             }
             return nil
         }
+        if job.isDone && !job.finishedWithProblem && job.cardIds.contains(target.scanID) && !macReadSnapshotIsCurrent {
+            return DirectedMacReadOutcome(target: target, kind: .running, message: "Refreshing saved scans…", job: job)
+        }
+        guard let scan, let original = card(withId: target.originalID) else { return nil }
+        if case .stale = terminalOutcomeState(for: entry, scan: scan, original: original) {
+            return nil
+        }
         if job.isFailed {
             let parts = Self.directedReadSummary(for: job, scanID: target.scanID)
             return DirectedMacReadOutcome(target: target, kind: .failed, message: parts.message, detail: parts.detail, job: job)
@@ -990,10 +1106,7 @@ extension AppStore {
                 let parts = Self.directedReadSummary(for: job, scanID: target.scanID)
                 return DirectedMacReadOutcome(target: target, kind: .manual, message: parts.message, detail: parts.detail, job: job)
             }
-            if !macReadSnapshotIsCurrent {
-                return DirectedMacReadOutcome(target: target, kind: .running, message: "Refreshing saved scans…", job: job)
-            }
-            if scan?.cardCode.isEmpty == true || scan?.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+            if scan.cardCode.isEmpty || scan.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
                 let text = job.message.trimmingCharacters(in: .whitespacesAndNewlines)
                 return DirectedMacReadOutcome(
                     target: target,
@@ -1014,15 +1127,36 @@ extension AppStore {
                 directedMacReads.removeValue(forKey: target)
                 continue
             }
-            guard let tracked = entry.job, tracked.isRunning else { continue }
-            if let workJob, workJob.sameRun(as: tracked) {
-                if workJob != tracked {
-                    entry.job = workJob
+            if let tracked = entry.job, tracked.isRunning {
+                if let workJob, workJob.sameRun(as: tracked) {
+                    if workJob != tracked {
+                        entry.job = workJob
+                        directedMacReads[target] = entry
+                    }
+                } else {
+                    entry.job = nil
+                    entry.superseded = true
+                    if workJob?.isRunning != true && !pollDisconnected && connectionStatus.isOnline {
+                        entry.polledTerminalSnapshot = snapshotGeneration
+                        entry.polledTerminalWork = workJob
+                    } else {
+                        entry.polledTerminalSnapshot = nil
+                        entry.polledTerminalWork = nil
+                    }
                     directedMacReads[target] = entry
                 }
-            } else {
-                entry.job = nil
-                entry.superseded = true
+                continue
+            }
+            guard entry.uncertain || entry.superseded else { continue }
+            if workJob?.isRunning == true || pollDisconnected || !connectionStatus.isOnline {
+                if entry.polledTerminalSnapshot != nil || entry.polledTerminalWork != nil {
+                    entry.polledTerminalSnapshot = nil
+                    entry.polledTerminalWork = nil
+                    directedMacReads[target] = entry
+                }
+            } else if entry.polledTerminalSnapshot == nil || !Self.workJobsAgree(entry.polledTerminalWork, workJob) {
+                entry.polledTerminalSnapshot = snapshotGeneration
+                entry.polledTerminalWork = workJob
                 directedMacReads[target] = entry
             }
         }
@@ -1032,15 +1166,32 @@ extension AppStore {
         guard !directedMacReads.isEmpty else { return }
         let source = collectionSource
         let byID = Dictionary(state.cards.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for (target, entry) in directedMacReads {
-            guard target.source == source,
-                  let scan = byID[target.scanID],
-                  scan.pendingMatch, scan.duplicate.isEmpty, scan.readBy != "hand" else {
+        for (target, var entry) in directedMacReads {
+            guard target.source == source else {
                 directedMacReads.removeValue(forKey: target)
                 continue
             }
-            if entry.uncertain {
-                // Keep uncertain held while the scan is still an unread waiting rescan.
+            guard let scan = byID[target.scanID] else {
+                if entry.uncertain || entry.superseded {
+                    if canReconcileRemovedScan(entry) {
+                        directedMacReads.removeValue(forKey: target)
+                    }
+                    continue
+                }
+                guard let job = entry.job, !job.isRunning else { continue }
+                let wroteScan = !job.isFailed && job.cardIds.contains(target.scanID)
+                if wroteScan && !macReadSnapshotIsCurrent { continue }
+                if macReadSnapshotIsCurrent && isProvenRemovedCard(target.scanID) {
+                    directedMacReads.removeValue(forKey: target)
+                }
+                continue
+            }
+            guard scan.pendingMatch, scan.duplicate.isEmpty, scan.readBy != "hand" else {
+                directedMacReads.removeValue(forKey: target)
+                continue
+            }
+            if entry.uncertain || entry.superseded {
+                // Keep uncertain/superseded held while the scan is still an unread waiting rescan.
                 // If the scan itself already advanced to review/identified on the server,
                 // macRescanRead is ineligible anyway and the card's saved state takes over.
                 if scan.secondLook != "yes" || !scan.cardCode.isEmpty || !scan.readBy.isEmpty
@@ -1049,19 +1200,22 @@ extension AppStore {
                 }
                 continue
             }
-            if entry.superseded {
-                if !scan.cardCode.isEmpty {
+            guard let job = entry.job, !job.isRunning else { continue }
+            let wroteScan = !job.isFailed && job.cardIds.contains(target.scanID)
+            if wroteScan && !macReadSnapshotIsCurrent { continue }
+            guard let original = byID[target.originalID] else {
+                if macReadSnapshotIsCurrent && isProvenRemovedCard(target.originalID) {
                     directedMacReads.removeValue(forKey: target)
                 }
                 continue
             }
-            guard let job = entry.job, !job.isRunning else { continue }
-            if job.isDone && !job.finishedWithProblem && job.cardIds.contains(target.scanID) {
-                if macReadSnapshotIsCurrent && !scan.cardCode.isEmpty
-                    && scan.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-                    directedMacReads.removeValue(forKey: target)
-                }
-            } else if !scan.cardCode.isEmpty {
+            switch terminalOutcomeState(for: entry, scan: scan, original: original) {
+            case .keep:
+                break
+            case .settleReview(let review):
+                entry.review = review
+                directedMacReads[target] = entry
+            case .stale:
                 directedMacReads.removeValue(forKey: target)
             }
         }
@@ -1107,17 +1261,11 @@ extension AppStore {
         }
         // A lost receipt cannot be recovered by guessing from job kind, order or card IDs.
         // Two consistent observations can release the retry hold, never transfer control.
-        if let polledWork {
-            guard jobs.work?.sameRun(as: polledWork) == true, jobs.work?.state == polledWork.state else {
-                return false
-            }
-        } else if jobs.work != nil {
-            return false
-        }
+        guard Self.workJobsAgree(polledWork, jobs.work) else { return false }
         guard let current = directedMacReads[target] else {
             return !hasUncertainMacRescanRead(scanID: target.scanID, originalID: target.originalID)
         }
-        guard current == entry else { return false }
+        guard current.attempt == entry.attempt, current.uncertain || current.superseded else { return false }
         directedMacReads.removeValue(forKey: target)
         return true
     }
@@ -1252,6 +1400,8 @@ extension AppStore {
         let rescanTarget = plan.rescan.map {
             DirectedMacReadTarget(source: source, scanID: plan.targets[0].cardID, originalID: $0.originalID)
         }
+        let scanMedia = rescanTarget.flatMap { card(withId: $0.scanID) }.map(directedReadMedia)
+        let originalMedia = rescanTarget.flatMap { card(withId: $0.originalID) }.map(directedReadMedia)
         if let rescanTarget, directedMacReads[rescanTarget]?.uncertain != true,
            directedMacReads[rescanTarget]?.superseded != true {
             directedMacReads.removeValue(forKey: rescanTarget)
@@ -1261,7 +1411,7 @@ extension AppStore {
         defer { if isCurrent(client) { startingMacRead = false } }
         do {
             var job = try await client.readOnMac(plan)
-            guard isCurrent(client) else { throw CancellationError() }
+            guard isCurrent(client), collectionSource == source else { throw CancellationError() }
             if plan.rescan != nil && job.requestID == before?.requestID {
                 throw APIError.decodeError("Old rescan read receipt.")
             }
@@ -1277,15 +1427,20 @@ extension AppStore {
             }
             if let rescanTarget {
                 directedMacReads[rescanTarget] = TrackedMacRescanRead(
-                    target: rescanTarget, version: plan.targets[0].version,
-                    job: job, uncertain: false, superseded: false
+                    target: rescanTarget,
+                    version: plan.targets[0].version,
+                    job: job,
+                    uncertain: false,
+                    superseded: false,
+                    scanMedia: scanMedia,
+                    originalMedia: originalMedia
                 )
             }
             started(job, in: .work)
             // Supersede any state request that could still publish the old queue or hide Stop.
             if !job.isRunning || fetchingState { await refresh() }
         } catch {
-            guard isCurrent(client) else { throw CancellationError() }
+            guard isCurrent(client), collectionSource == source else { throw CancellationError() }
             if error is CancellationError { throw error }
             let definiteClientRejection: Bool
             if case APIError.httpError(let code, _) = error, (400..<500).contains(code) {
@@ -1296,8 +1451,13 @@ extension AppStore {
             if let rescanTarget, !definiteClientRejection {
                 // Bind an uncertain outcome to this exact target and source until Jobs reconciliation.
                 directedMacReads[rescanTarget] = TrackedMacRescanRead(
-                    target: rescanTarget, version: plan.targets[0].version,
-                    job: nil, uncertain: true, superseded: false
+                    target: rescanTarget,
+                    version: plan.targets[0].version,
+                    job: nil,
+                    uncertain: true,
+                    superseded: false,
+                    scanMedia: scanMedia,
+                    originalMedia: originalMedia
                 )
             }
             // A missing receipt can still mean a running job. Only refresh, never resubmit.
@@ -1822,11 +1982,16 @@ extension AppStore {
                 && state.identityQueue?.items.first(where: { $0.id == cardID })?.checkPair != true
                 && sharedImageIssue(for: cardID) == nil
         }
-        let unresolved = directedMacReads.values.compactMap {
-            $0.target.source == collectionSource && ($0.uncertain || $0.superseded) ? $0.target.scanID : nil
+        var unresolved = deviceReadingCardIds.union(unsavedPairReviews.keys)
+        for entry in directedMacReads.values where entry.target.source == collectionSource
+            && (entry.uncertain || entry.superseded || entry.job?.isRunning == true) {
+            unresolved.insert(entry.target.scanID)
+            unresolved.insert(entry.target.originalID)
         }
-        return deviceReadingCardIds.union(unsavedPairReviews.keys).union(unresolved).allSatisfy {
-            !batch.isEmpty && card(withId: $0)?.batch != batch
+        // A partial snapshot cannot establish that an omitted target belongs to a different box.
+        return unresolved.allSatisfy { id in
+            guard !batch.isEmpty, let box = card(withId: id)?.batch, !box.isEmpty else { return false }
+            return box != batch
         }
     }
 

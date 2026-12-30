@@ -201,6 +201,36 @@ public final class AppStore: ObservableObject {
         var job: JobStatus?
         let uncertain: Bool
         var superseded: Bool
+        // Retrying the same version is a different request. An older refresh must never
+        // clear the hold for a later attempt, even when neither reply made it back.
+        let attempt = UUID()
+
+        struct Media: Equatable, Sendable {
+            let front: String
+            let back: String
+            let stamp: String
+            let cacheVersion: Int
+
+            init(_ card: Card, cacheVersion: Int) {
+                front = card.frontFile
+                back = card.backFile
+                stamp = card.imageStamp
+                self.cacheVersion = cacheVersion
+            }
+        }
+
+        struct Review: Equatable, Sendable {
+            let editVersion: String?
+            let warning: String
+            let readBy: String
+            let secondLook: String
+        }
+
+        var scanMedia: Media?
+        var originalMedia: Media?
+        var review: Review?
+        var polledTerminalSnapshot: Int?
+        var polledTerminalWork: JobStatus?
     }
 
     struct UnsavedPairReview: Equatable, Sendable {
