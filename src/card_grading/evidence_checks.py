@@ -284,7 +284,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         if blocked.get(root) == "pair":
             continue
         if row.get(scan_backing.ASSESSMENT):
-            expected.setdefault(root, set()).update(str(row[scan_backing.ASSESSMENT]).split("|"))
+            expected.setdefault(root, set()).update(scan_backing.receipt_parts(row[scan_backing.ASSESSMENT]))
             present.setdefault(root, set()).add(scan_backing.assessment_key(row, row))
         if not app_cards.intact_sources(library, row):
             blocked.setdefault(root, "missing")
@@ -350,14 +350,15 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             # A single archived scan can have only a backing receipt.
             legacy = True
             if seal := row.get(scan_backing.MEASURE_MEDIA):
-                if not isinstance(seal, str):
-                    blocked.setdefault(root, scan_backing.RECHECK)
-                    continue
-                parts = seal.split("|")
-                if len(parts) != participants[root] or parts != sorted(set(parts)) or not parts[0]:
+                parts = scan_backing.receipt_parts(seal)
+                if len(parts) != participants[root]:
                     blocked.setdefault(root, scan_backing.RECHECK)
                 measured.setdefault(root, set()).update(parts)
                 key, legacy = grader.measurement_binding(library, row)
+                # A current one-pass receipt still describes this scan
+                # after a new peer joins. Keep the group on hold above,
+                # without re-running its individual measurement as legacy.
+                legacy = legacy or len(parts) not in (1, participants[root])
                 if not key:
                     blocked.setdefault(root, scan_backing.RECHECK)
                 actual.setdefault(root, set()).add(key)
@@ -378,7 +379,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                          or row.get("ai_grade") or row.get(grader.AI_MEDIA))):
                 blocked.setdefault(root, scan_backing.RECHECK)
             if legacy and blocked.get(root, scan_backing.RECHECK) == scan_backing.RECHECK:
-                if findings := edge_review.legacy_findings(library, row):
+                if findings := edge_review.legacy_findings(library, row, single_pass=participants[root] == 1):
                     if "missing" in findings:
                         # A recheck cannot recover absent or unrecognized working files.
                         # Show Scan repair instead of offering them as older measurements.

@@ -381,7 +381,7 @@ def columns(reviews: list[Review], *saved: dict | None) -> dict[str, str]:
     return result
 
 
-def legacy_findings(library: Path, row: dict) -> set[str]:
+def legacy_findings(library: Path, row: dict, *, single_pass: bool = False) -> set[str]:
     """Check old evidence for new vetoes without changing any grade, measurement or receipt."""
     from card_grading import capture, scan_backing, scanner_evidence
 
@@ -415,7 +415,8 @@ def legacy_findings(library: Path, row: dict) -> set[str]:
         # without a print or wear warning. A single pass that lost that
         # face cannot retain its old corner result. Joint receipts are
         # checked as a group, never against one constituent in isolation.
-        if all("|" not in str(row.get(k) or "") for k in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)):
+        if single_pass or all(len(scan_backing.receipt_parts(row.get(k))) < 2
+                              for k in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)):
             for key in unavailable:
                 if row.get(key) in ("1", "2", "3", "4"):
                     new.add(scan_backing.RECHECK)

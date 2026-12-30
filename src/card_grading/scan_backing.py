@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from functools import lru_cache
 from math import ceil
 
@@ -130,6 +131,16 @@ def assessment_key(row: dict, columns: dict) -> str:
 def bind_assessment(sources: list[dict], columns: dict) -> None:
     if columns.get(COLUMN) and any(row.get("source_digest") or row.get("folder_originals") for row in sources):
         columns[ASSESSMENT] = "|".join(sorted(assessment_key(row, columns) for row in sources))
+
+
+def receipt_parts(receipt: object) -> tuple[str, ...]:
+    """Reject malformed, repeated or reordered contributors before making a set."""
+    if not isinstance(receipt, str) or not receipt:
+        return ()
+    parts = receipt.split("|")
+    if parts != sorted(set(parts)) or not all(re.fullmatch(r"[0-9a-f]{64}", part) for part in parts):
+        return ()
+    return tuple(parts)
 
 
 def _assessment_present(row: dict) -> bool:
@@ -551,7 +562,7 @@ def issue(row: dict) -> str:
                 _mixed_photo(row) and data.get("paired") is True and data["dpi"] == 600):
             return "dpi"
     if _assessment_present(row) and row.get(COLUMN) not in HOLDS:
-        keys = str(row.get(ASSESSMENT) or "").split("|")
+        keys = receipt_parts(row.get(ASSESSMENT))
         if assessment_key(row, row) not in keys:
             return "record"
     return ""
