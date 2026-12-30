@@ -216,6 +216,62 @@ def _assert_withdrawn(row: dict) -> None:
     assert not any(row.get(k) for k in (*app_cards.MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS, "measurement_revision"))
 
 
+@pytest.mark.parametrize("protected", [False, True])
+def test_detached_scan_cannot_supply_a_previous_joint_grade_on_undo(tmp_path, protected):
+    front, back = _make_face(33), _make_face(34)
+    first = _make_row(tmp_path, "Box1-0001", front, back)
+    peer = _make_row(tmp_path, "Box1-0002", _slight_variant(front, (180, 90, 40)),
+                     _slight_variant(back, (100, 80, 50)), load_id="load-2", pos="2",
+                     same_as=first["card_id"], duplicate=duplicates.RESCAN)
+    rows = [first, peer]
+    app_cards.measure_centering(tmp_path, rows, rows)
+    for row in rows:
+        grader.apply_grade_to_row(row, _ai_result(9), media=grader.pair_digest(tmp_path, row))
+    assert first["ai_grade"] == "9" and "|" in first["measurement_media_sha256"]
+    capture.write_catalogue(tmp_path / capture.CATALOGUE_FILE, _catalogue_columns(), rows)
+    with closing(_open_app(tmp_path)) as api:
+        cols, current = app.read_catalogue(tmp_path)
+        protection.withdraw_measurements(current, {first["card_id"]})
+        app_cards.measure_centering(tmp_path, [current[0]], [])
+        single = activity.commit(tmp_path, "Remeasured alone", (cols, current), focus=first["card_id"])
+        if protected:
+            api.update_card(peer["card_id"], {"protection": protection.MANUAL})
+        api.update_card(peer["card_id"], {"duplicate": duplicates.COPY})
+        snapshot = _snapshot_library(tmp_path)
+        assert not app_cards.same_card(snapshot["rows"])
+        with pytest.raises(app.ApiError, match="linked|separated") as error:
+            activity.undo(api, {"id": single})
+        assert error.value.status == 409
+        assert _snapshot_library(tmp_path) == snapshot
+
+
+def test_measurement_undo_may_not_restore_a_grade_after_a_protected_owner_appears(tmp_path):
+    front, back = _make_face(41), _make_face(42)
+    first = _make_row(tmp_path, "Box1-0001", front, back)
+    app_cards.measure_centering(tmp_path, [first], [first])
+    first.update(centering_worst="55", scan_grade="9")
+    capture.write_catalogue(tmp_path / capture.CATALOGUE_FILE, _catalogue_columns(), [first])
+    with closing(_open_app(tmp_path)) as api:
+        _, rows = app.read_catalogue(tmp_path)
+        _, run = measurement_review.measure(api, rows, {first["card_id"]}, "Check", preview=True)
+        action = dict(run_id=run["id"], card_ids=[first["card_id"]])
+        measurement_review.decide(api, action | {"action": "apply"})
+        owner = _make_row(tmp_path, "Box2-0001", front, back, batch="Box2", load_id="load-2", pos="2",
+                          protection_val=protection.MANUAL)
+        cols, rows = app.read_catalogue(tmp_path)
+        capture.write_catalogue(tmp_path / capture.CATALOGUE_FILE, cols, [*rows, owner])
+        before = _snapshot_library(tmp_path)
+        assert evidence_checks.holds(tmp_path, before["rows"]) == {first["card_id"]: "protected"}
+        with pytest.raises(app.ApiError, match="evidence|protected") as error:
+            measurement_review.decide(api, action | {"action": "undo"})
+        assert error.value.status == 409
+        assert _snapshot_library(tmp_path) == before
+        api.update_card(owner["card_id"], {"protection": ""})
+        measurement_review.decide(api, action | {"action": "undo"})
+        restored = app.read_catalogue(tmp_path)[1][0]
+        assert restored["scan_grade"] == "9" and restored["centering_worst"] == "55"
+
+
 def _card_view(api: app.CardApp, cid: str) -> dict:
     return next(c for c in api.state()["cards"] if c["card_id"] == cid)
 

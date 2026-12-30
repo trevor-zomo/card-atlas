@@ -865,11 +865,16 @@ def _check_protection(library: Path, before_rows: dict[str, dict], rows: list[di
                     HTTPStatus.CONFLICT,
                 )
 
-    all_protected = {r["card_id"] for r in rows if protection.held(r)} | set(post_copies)
-    if not all_protected:
-        return
     groups = app_cards.same_card(rows)
-    if not groups:
+    for cid in sorted(check_grade_targets):
+        if protection.missing_contributor(library, post_by_id[cid], groups.get(cid, [])):
+            raise ApiError(
+                f"{cid} was measured with scans that are no longer linked or have changed. "
+                "Check the contributing scans before restoring this result.",
+                HTTPStatus.CONFLICT,
+            )
+    all_protected = {r["card_id"] for r in rows if protection.held(r)} | set(post_copies)
+    if not groups or not all_protected:
         return
 
     # A new exclusion or changed link can invalidate any dependent peer.

@@ -1037,7 +1037,13 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             if action == "undo":
                 from card_grading import copy_positions
                 copy_positions.require(app.library, rows, wanted)
-            if action == "apply" and evidence_checks.holds(app.library, rows, wanted):
+            # An undo can reintroduce an older grade just as an approval can.
+            # Do allow removal of a first measurement without reviving findings.
+            restoring = wanted if action == "apply" else {
+                c["card_id"] for c in chosen
+                if any(record.get(k) for record in c["before"].values() for k in MEASURE_COLUMNS)
+            }
+            if restoring and evidence_checks.holds(app.library, rows, restoring):
                 raise ApiError("The evidence changed since this review. Check both sides and the original files.",
                                HTTPStatus.CONFLICT)
             groups = _groups(rows)

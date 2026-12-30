@@ -146,6 +146,30 @@ def _has_independent_legacy_hold(library, member: dict, blocked_ids: set[str]) -
             and measurement_review._snapshot(member) == (measurement_review._OPTIONAL_DEFAULTS | expected))
 
 
+def missing_contributor(library, row: dict, group: list[dict]) -> bool:
+    """Restoring an older joint result requires every contributing scan to remain linked."""
+    from card_grading import scan_backing
+
+    members, saved = _run_members(library, row.get("measurement_revision") or "", row)
+    if saved and members and len(members) > 1:
+        # The saved review names the contributors even when an older
+        # image lacks a digest. Eligibility still checks the files afresh.
+        return not members.issubset(scan["card_id"] for scan in group)
+    for field in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT):
+        saved = (row.get(field) or "").split("|")
+        if len(saved) < 2:
+            continue
+        if len(saved) > len(group) or len(set(saved)) != len(saved) or "" in saved:
+            return True
+        if field == scan_backing.MEASURE_MEDIA:
+            present = {t for scan in group for t in _measurement_tokens_for(library, scan, row, linked=True)}
+        else:
+            present = {scan_backing.assessment_key(scan, row) for scan in group}
+        if not set(saved) <= present:
+            return True
+    return False
+
+
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
                           surviving: list[dict], blocked_ids: set[str]) -> bool:
     from card_grading import scan_backing
