@@ -53,14 +53,24 @@ def library(tmp_path, monkeypatch):
     return app.CardApp(tmp_path)
 
 
-def test_same_second_receipts_exclude_linked_scans_and_pending_matches(library):
+@pytest.mark.parametrize("available", [True, False])
+def test_same_second_receipts_exclude_linked_scans_and_pending_matches(library, available):
+    if available:
+        (library.library / "images").mkdir(exist_ok=True)
+        for row in app.read_catalogue(library.library)[1]:
+            _write_pair(library.library / row["front_file"], library.library / row["back_file"])
     state = library.state()
     second, first, legacy = state["home"]["loads"]
     assert legacy["id"].startswith("legacy-") and legacy["card_ids"] == ["early", "other"]
     assert first["id"] == "first" and first["card_ids"] == ["one", "two"]
     assert (first["added"], first["identified"], first["aside"], first["value"]) == (2, 1, 1, "10.00")
     # These two rows have no measurements. Both still belong in the load.
-    assert first["waiting"] == {"measure": 2, "read": 1, "grade": 0}
+    if available:
+        assert first["waiting"] == {"measure": 2, "read": 1, "grade": 0}
+    else:
+        assert first["waiting"] == {"measure": 0, "read": 0, "grade": 0}
+        assert first["coverage"]["inspect"] == first["coverage"]["unverified"] == ["one", "two"]
+        assert not first["coverage"]["backing"]
     assert all(c["grade_review"]["ai_paused"] for c in state["cards"] if c["load_id"] == "first")
     assert second["id"] == "second" and second["card_ids"] == ["three", "four", "five"]
     assert (second["captured"], second["added"], second["identified"], second["linked"], second["matches"]) == (
@@ -150,11 +160,19 @@ def recorded_pages(monkeypatch):
     monkeypatch.setattr(app_cards, "intact_originals", intact)
 
 
-def _fixture_pages(root):
+def _write_pair(front, back):
+    Image.new("RGB", (75, 105), (180, 38, 27)).save(front)
+    Image.new("RGB", (75, 105), (40, 65, 110)).save(back)
+
+
+def _fixture_pages(root, *, readable=True):
     images = root / "images"
     images.mkdir()
-    (images / "a.jpg").write_bytes(b"front")
-    (images / "b.jpg").write_bytes(b"back")
+    if readable:
+        _write_pair(images / "a.jpg", images / "b.jpg")
+    else:
+        (images / "a.jpg").write_bytes(b"front")
+        (images / "b.jpg").write_bytes(b"back")
 
 
 @pytest.mark.usefixtures("recorded_pages")
@@ -249,10 +267,7 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
 def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(
         tmp_path, monkeypatch, recorded_pages, readable):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
-    _fixture_pages(tmp_path)
-    if readable:
-        Image.new("RGB", (75, 105), (180, 38, 27)).save(tmp_path / "images/a.jpg")
-        Image.new("RGB", (75, 105), (40, 65, 110)).save(tmp_path / "images/b.jpg")
+    _fixture_pages(tmp_path, readable=readable)
     extra = "back bottom-left"
     common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
                   front_file="images/a.jpg", back_file="images/b.jpg",
@@ -273,7 +288,11 @@ def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(
     assert (two["captured"], two["added"], two["linked"], two["matches"], two["value"]) == (3, 1, 1, 1, "3.00")
     before = two["coverage"]
     assert before["copies"] == before["inspect"] == ["second"]
-    assert before["backing"] == {"second": 7} and not before["incomplete"] and not before["rescan"]
+    assert not before["incomplete"] and not before["rescan"]
+    if readable:
+        assert before["backing"] == {"second": 7}
+    else:
+        assert not before["backing"] and before["unverified"] == before["unknown"] == ["second"]
     assert state["totals"] == {"cards": 2, "value": "6.00"}
     home = state["home"]
     item = next(i for i in home["inbox"]["items"] if i["card_id"] == "second")
