@@ -797,6 +797,74 @@ def _scale_warp(sx: float, sy: float, cx: float, cy: float, tx0: int, ty0: int) 
     return np.array([[sx, 0.0, bx - sx * cx], [0.0, sy, by - sy * cy]], dtype=np.float32)
 
 
+def _oob_subtemplate_warps(
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    *,
+    sub_rms_floor: float = MIN_SUBTEMPLATE_RMS,
+) -> list[tuple[int, int, np.ndarray]]:
+    """Return raw subtemplate integer translations whose overlap violates bounds."""
+    hf, wf = fixed.shape[:2]
+    hm, wm = moving.shape[:2]
+    small_is_moving = hm * wm <= hf * wf
+    small, large = (moving, fixed) if small_is_moving else (fixed, moving)
+    hs, ws = small.shape[:2]
+    hl, wl = large.shape[:2]
+    if hs >= ws:
+        tw = min(max(8, round(ws * SUBTEMPLATE_WIDTH)), wl)
+        th = min(max(8, round(hs * SUBTEMPLATE_HEIGHT)), hl)
+        x0 = (ws - tw) // 2
+        positions = [(x0, y0) for y0 in dict.fromkeys((0, (hs - th) // 2, hs - th))]
+    else:
+        tw = min(max(8, round(ws * SUBTEMPLATE_HEIGHT)), wl)
+        th = min(max(8, round(hs * SUBTEMPLATE_WIDTH)), hl)
+        y0 = (hs - th) // 2
+        positions = [(x0, y0) for x0 in dict.fromkeys((0, (ws - tw) // 2, ws - tw))]
+    seen: set[tuple[int, int]] = set()
+    warps: list[tuple[int, int, np.ndarray]] = []
+    for px, py in positions:
+        tpl = np.ascontiguousarray(small[py : py + th, px : px + tw])
+        if _rms_lab(tpl.reshape(-1, 3)) < sub_rms_floor:
+            continue
+        res = cv2.matchTemplate(large, tpl, cv2.TM_CCOEFF_NORMED)
+        _, peak, _, (lx, ly) = cv2.minMaxLoc(res)
+        if not math.isfinite(peak):
+            continue
+        ox, oy = (px - lx, py - ly) if small_is_moving else (lx - px, ly - py)
+        if (ox, oy) in seen:
+            continue
+        seen.add((ox, oy))
+        warp_o = np.array([[1.0, 0.0, float(ox)], [0.0, 1.0, float(oy)]], dtype=np.float32)
+        if not _overlap_satisfies_bounds(hf, wf, hm, wm, warp_o):
+            warps.append((ox, oy, warp_o))
+    return warps
+
+
+def _oob_subtemplate_beats(
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    cand_score: float,
+    cand_warp: np.ndarray,
+    cx: float,
+    cy: float,
+    *,
+    oob_warps: list[tuple[int, int, np.ndarray]],
+) -> float | None:
+    """Return a materially better out-of-bounds subtemplate correlation, else None."""
+    if not oob_warps:
+        return None
+    center = np.array([cx, cy], dtype=np.float64)
+    mapped = cand_warp[:, :2].astype(np.float64) @ center + cand_warp[:, 2].astype(np.float64)
+    cand_tx, cand_ty = float(mapped[0] - cx), float(mapped[1] - cy)
+    for ox, oy, warp_o in oob_warps:
+        if abs(ox - cand_tx) <= OFFSET_DEDUP_PX and abs(oy - cand_ty) <= OFFSET_DEDUP_PX:
+            continue
+        cand_o = _warp_raw_corr(fixed, moving, warp_o)
+        if _materially_better_corr(cand_o, cand_score):
+            return cand_o
+    return None
+
+
 def _out_of_bounds_beats_score0(
     fixed: np.ndarray,
     moving: np.ndarray,
@@ -806,6 +874,8 @@ def _out_of_bounds_beats_score0(
     cy: float,
     score0: float,
     raw_affine: np.ndarray | None,
+    *,
+    get_oob_warps=None,
 ) -> float | None:
     """Return a materially better out-of-bounds correlation when valid ECC fails, else None."""
     if raw_affine is not None:
@@ -848,37 +918,12 @@ def _out_of_bounds_beats_score0(
             return cand
     # Check whether a raw subtemplate translation outside overlap bounds beats score0
     # (e.g. a sub-50% smooth sliver whose center-aligned fallback stayed inside bounds).
-    small_is_moving = hm * wm <= hf * wf
-    small, large = (moving, fixed) if small_is_moving else (fixed, moving)
-    hs, ws = small.shape[:2]
-    hl, wl = large.shape[:2]
-    if hs >= ws:
-        tw = min(max(8, round(ws * SUBTEMPLATE_WIDTH)), wl)
-        th = min(max(8, round(hs * SUBTEMPLATE_HEIGHT)), hl)
-        x0 = (ws - tw) // 2
-        positions = [(x0, y0) for y0 in dict.fromkeys((0, (hs - th) // 2, hs - th))]
-    else:
-        tw = min(max(8, round(ws * SUBTEMPLATE_HEIGHT)), wl)
-        th = min(max(8, round(hs * SUBTEMPLATE_WIDTH)), hl)
-        y0 = (hs - th) // 2
-        positions = [(x0, y0) for x0 in dict.fromkeys((0, (ws - tw) // 2, ws - tw))]
-    for px, py in positions:
-        tpl = np.ascontiguousarray(small[py : py + th, px : px + tw])
-        if _rms_lab(tpl.reshape(-1, 3)) < MIN_SUBTEMPLATE_RMS:
-            continue
-        res = cv2.matchTemplate(large, tpl, cv2.TM_CCOEFF_NORMED)
-        _, peak, _, (lx, ly) = cv2.minMaxLoc(res)
-        if not math.isfinite(peak):
-            continue
-        ox, oy = (px - lx, py - ly) if small_is_moving else (lx - px, ly - py)
-        if abs(ox - tx0) <= OFFSET_DEDUP_PX and abs(oy - ty0) <= OFFSET_DEDUP_PX:
-            continue
-        warp_o = np.array([[1.0, 0.0, float(ox)], [0.0, 1.0, float(oy)]], dtype=np.float32)
-        if not _overlap_satisfies_bounds(hf, wf, hm, wm, warp_o):
-            cand_o = _warp_raw_corr(fixed, moving, warp_o)
-            if _materially_better_corr(cand_o, score0):
-                return cand_o
-    return None
+    sub_warps = _oob_subtemplate_warps(fixed, moving) if get_oob_warps is None else get_oob_warps()
+    warp0 = np.array([[1.0, 0.0, float(tx0)], [0.0, 1.0, float(ty0)]], dtype=np.float32)
+    return _oob_subtemplate_beats(fixed, moving, score0, warp0, cx, cy, oob_warps=sub_warps)
+
+
+_NONPLANAR_ROT_PROBES = (-9.0, -6.0, -3.0, 3.0, 6.0, 9.0)
 
 
 def _nonplanar_match_verified(
@@ -888,6 +933,8 @@ def _nonplanar_match_verified(
     cy: float,
     cand_score: float,
     cand_warp: np.ndarray,
+    *,
+    get_oob_warps=None,
 ) -> bool:
     """Ensure a high-scoring raw cross match is localized by non-planar artwork, not a 2D plane."""
     metrics = _plane_detrend_metrics(fixed, moving, cand_warp)
@@ -899,56 +946,177 @@ def _nonplanar_match_verified(
     if min_ratio >= _LINEAR_DOMINATED_RATIO:
         return True
     # When a 2D linear ramp carries >75% of overlap variance, verify that out-of-bounds
-    # isotropic scaling (preserving cand_warp's rotation and center mapping) does not
-    # materially improve raw or plane-detrended agreement.
+    # translations or out-of-bounds scales (along cand_warp's rotation and any materially
+    # better in-bounds rotation) do not materially improve raw or plane-detrended agreement.
     hf, wf = fixed.shape[:2]
     hm, wm = moving.shape[:2]
     u_m, _, vt_m = np.linalg.svd(cand_warp[:, :2].astype(np.float64))
     rot_m = u_m @ vt_m
     center = np.array([cx, cy], dtype=np.float64)
     mapped = cand_warp[:, :2].astype(np.float64) @ center + cand_warp[:, 2].astype(np.float64)
+    cand_tx, cand_ty = float(mapped[0] - cx), float(mapped[1] - cy)
 
-    def rotated_scale_warp(scale: float) -> np.ndarray:
-        lin = scale * rot_m
-        shift = mapped - lin @ center
-        return np.hstack([lin, shift[:, None]]).astype(np.float32)
+    sub_warps = _oob_subtemplate_warps(fixed, moving) if get_oob_warps is None else get_oob_warps()
+    for ox, oy, warp_o in sub_warps:
+        if abs(ox - cand_tx) <= OFFSET_DEDUP_PX and abs(oy - cand_ty) <= OFFSET_DEDUP_PX:
+            continue
+        dm_o = _plane_detrend_metrics(fixed, moving, warp_o)
+        if (
+            dm_o is not None
+            and dm_o[0] >= cand_score
+            and (_materially_better_corr(dm_o[0], cand_score) or _materially_better_detrended(dm_o[1], nl_corr))
+        ):
+            return False
 
-    bound_cache: dict[float, tuple[bool, float | None, float | None]] = {}
+    # Check out-of-bounds isotropic scales at their optimal translation so clipped
+    # scale-mismatched hypotheses (e.g. 1.8x sideways past-square vs partial under JPEG,
+    # or 1.11x ps_partial vs ps on a <50% lateral sliver) cannot hide when scaling around
+    # the overlap center shifts away from the true edge.
+    opt_bound_cache: dict[float, tuple[bool, float | None, float | None]] = {}
 
-    def boundary_eval(scale: float) -> tuple[bool, float | None, float | None]:
+    def opt_scale_eval(scale: float) -> tuple[bool, float | None, float | None]:
+        rw, rh = round(wm / scale), round(hm / scale)
+        if min(rw, rh) < 16:
+            return True, None, None
+        m_res = cv2.resize(moving, (rw, rh), interpolation=cv2.INTER_AREA if scale > 1.0 else cv2.INTER_LINEAR)
+        small_is_m = rh * rw <= hf * wf
+        small, large = (m_res, fixed) if small_is_m else (fixed, m_res)
+        hs, ws_s = small.shape[:2]
+        hl, wl = large.shape[:2]
+        tw = min(max(8, round(ws_s * SUBTEMPLATE_WIDTH)), wl)
+        th = min(max(8, round(hs * SUBTEMPLATE_WIDTH)), hl)
+        x0, y0 = (ws_s - tw) // 2, (hs - th) // 2
+        tpl = np.ascontiguousarray(small[y0 : y0 + th, x0 : x0 + tw])
+        if _rms_lab(tpl.reshape(-1, 3)) < MIN_SUBTEMPLATE_RMS:
+            return True, None, None
+        res = cv2.matchTemplate(large, tpl, cv2.TM_CCOEFF_NORMED)
+        _, peak, _, (lx, ly) = cv2.minMaxLoc(res)
+        if not math.isfinite(peak):
+            return True, None, None
+        p_s_x, p_s_y = x0 + 0.5 * tw - 0.5, y0 + 0.5 * th - 0.5
+        p_l_x, p_l_y = lx + 0.5 * tw - 0.5, ly + 0.5 * th - 0.5
+        if small_is_m:
+            pm_x, pm_y = (p_s_x + 0.5) * (wm / rw) - 0.5, (p_s_y + 0.5) * (hm / rh) - 0.5
+            pf_x, pf_y = p_l_x, p_l_y
+        else:
+            pf_x, pf_y = p_s_x, p_s_y
+            pm_x, pm_y = (p_l_x + 0.5) * (wm / rw) - 0.5, (p_l_y + 0.5) * (hm / rh) - 0.5
+        warp_st = np.array(
+            [[scale, 0.0, pm_x - scale * pf_x], [0.0, scale, pm_y - scale * pf_y]],
+            dtype=np.float32,
+        )
+        ok_st = _overlap_satisfies_bounds(hf, wf, hm, wm, warp_st)
+        dm_st = _plane_detrend_metrics(fixed, moving, warp_st)
+        return ok_st, None if dm_st is None else dm_st[0], None if dm_st is None else dm_st[1]
+
+    def opt_boundary_eval(scale: float) -> tuple[bool, float | None, float | None]:
         bs = min(MAX_SINGULAR_VALUE, max(MIN_SINGULAR_VALUE, scale))
-        if bs not in bound_cache:
-            wb = rotated_scale_warp(bs)
-            ok = _overlap_satisfies_bounds(hf, wf, hm, wm, wb)
-            dm = _plane_detrend_metrics(fixed, moving, wb)
-            bound_cache[bs] = (ok, None if dm is None else dm[0], None if dm is None else dm[1])
-        return bound_cache[bs]
+        if bs not in opt_bound_cache:
+            opt_bound_cache[bs] = opt_scale_eval(bs)
+        return opt_bound_cache[bs]
 
-    for bs in (MIN_SINGULAR_VALUE, 1.0 / 1.05, 1.05, MAX_SINGULAR_VALUE):
-        ok_b, raw_b, nl_b = boundary_eval(bs)
-        if not ok_b and (
-            _materially_better_corr(raw_b, cand_score) or _materially_better_detrended(nl_b, nl_corr)
+    for bs in (MIN_SINGULAR_VALUE, MAX_SINGULAR_VALUE):
+        ok_b, raw_b, nl_b = opt_boundary_eval(bs)
+        if (
+            not ok_b
+            and raw_b is not None
+            and raw_b >= cand_score
+            and (_materially_better_corr(raw_b, cand_score) or _materially_better_detrended(nl_b, nl_corr))
         ):
             return False
 
     for scale in _OOB_SCALE_PROBES:
-        ws = rotated_scale_warp(scale)
-        dm = _plane_detrend_metrics(fixed, moving, ws)
-        if dm is None:
+        _, raw_st, nl_st = opt_scale_eval(scale)
+        if raw_st is None or raw_st < cand_score:
             continue
-        raw_s, nl_s = dm[0], dm[1]
-        raw_beats = _materially_better_corr(raw_s, cand_score)
-        nl_beats = _materially_better_detrended(nl_s, nl_corr)
+        raw_beats = _materially_better_corr(raw_st, cand_score)
+        nl_beats = _materially_better_detrended(nl_st, nl_corr)
         if not (raw_beats or nl_beats):
             continue
         if abs(scale - 1.0) < 0.20:
-            ok_b, raw_b, nl_b = boundary_eval(scale)
+            ok_b, raw_b, nl_b = opt_boundary_eval(scale)
             if ok_b:
-                raw_beats = raw_beats and (raw_b is None or raw_s > raw_b)
-                nl_beats = nl_beats and (nl_b is None or nl_s > nl_b)
+                raw_beats = raw_beats and (raw_b is None or raw_st > raw_b)
+                nl_beats = nl_beats and (nl_b is None or (nl_st is not None and nl_st > nl_b))
                 if not (raw_beats or nl_beats):
                     continue
         return False
+
+    def scales_ok(rot: np.ndarray, base_raw: float, base_nl: float) -> bool:
+        def rot_scale_warp(sx: float, sy: float) -> np.ndarray:
+            lin = rot @ np.diag([sx, sy])
+            shift = mapped - lin @ center
+            return np.hstack([lin, shift[:, None]]).astype(np.float32)
+
+        bound_cache: dict[tuple[float, float], tuple[bool, float | None, float | None]] = {}
+
+        def boundary_eval(sx: float, sy: float) -> tuple[bool, float | None, float | None]:
+            bx = min(MAX_SINGULAR_VALUE, max(MIN_SINGULAR_VALUE, sx))
+            by = min(MAX_SINGULAR_VALUE, max(MIN_SINGULAR_VALUE, sy))
+            key = (bx, by)
+            if key not in bound_cache:
+                wb = rot_scale_warp(bx, by)
+                ok = _overlap_satisfies_bounds(hf, wf, hm, wm, wb)
+                dm = _plane_detrend_metrics(fixed, moving, wb)
+                bound_cache[key] = (ok, None if dm is None else dm[0], None if dm is None else dm[1])
+            return bound_cache[key]
+
+        for bs in (MIN_SINGULAR_VALUE, 1.0 / 1.05, 1.05, MAX_SINGULAR_VALUE):
+            ok_b, raw_b, nl_b = boundary_eval(bs, bs)
+            if not ok_b and (
+                _materially_better_corr(raw_b, base_raw) or _materially_better_detrended(nl_b, base_nl)
+            ):
+                return False
+
+        for scale in _OOB_SCALE_PROBES:
+            for sx, sy in ((scale, scale), (scale, 1.0), (1.0, scale)):
+                ws = rot_scale_warp(sx, sy)
+                dm = _plane_detrend_metrics(fixed, moving, ws)
+                if dm is None:
+                    continue
+                raw_s, nl_s = dm[0], dm[1]
+                raw_beats = _materially_better_corr(raw_s, base_raw)
+                nl_beats = _materially_better_detrended(nl_s, base_nl)
+                if not (raw_beats or nl_beats):
+                    continue
+                if abs(scale - 1.0) < 0.20:
+                    ok_b, raw_b, nl_b = boundary_eval(sx, sy)
+                    if ok_b:
+                        raw_beats = raw_beats and (raw_b is None or raw_s > raw_b)
+                        nl_beats = nl_beats and (nl_b is None or nl_s > nl_b)
+                        if not (raw_beats or nl_beats):
+                            continue
+                return False
+        return True
+
+    if not scales_ok(rot_m, cand_score, nl_corr):
+        return False
+
+    # If cand_warp failed to capture an in-bounds rotation (e.g. unrefined fallback on
+    # a 1D-dominated rotated smooth gradient), verify overlap and scale bounds at the best
+    # in-bounds rotation too so wrong-scale rotated slivers cannot hide behind 0-deg error.
+    theta0 = math.degrees(math.atan2(float(rot_m[1, 0]), float(rot_m[0, 0])))
+    best_rot: tuple[float, float, np.ndarray, bool] | None = None
+    for d_deg in _NONPLANAR_ROT_PROBES:
+        ang = theta0 + d_deg
+        if abs(ang) > 9.0:
+            continue
+        rad = math.radians(ang)
+        rot_p = np.array([[math.cos(rad), -math.sin(rad)], [math.sin(rad), math.cos(rad)]], dtype=np.float64)
+        shift_p = mapped - rot_p @ center
+        wp = np.hstack([rot_p, shift_p[:, None]]).astype(np.float32)
+        dm_p = _plane_detrend_metrics(fixed, moving, wp)
+        if dm_p is None:
+            continue
+        if best_rot is None or dm_p[0] > best_rot[0]:
+            best_rot = (dm_p[0], dm_p[1], rot_p, _overlap_satisfies_bounds(hf, wf, hm, wm, wp))
+    if best_rot is not None:
+        raw_p, nl_p, rot_p, ok_p = best_rot
+        if _materially_better_corr(raw_p, cand_score) or _materially_better_detrended(nl_p, nl_corr):
+            if not ok_p:
+                return False
+            if not scales_ok(rot_p, max(cand_score, raw_p), max(nl_corr, nl_p)):
+                return False
     return True
 
 
@@ -1055,6 +1223,15 @@ def _directed_turn(
     # Any directed score below 2*MIN_CROSS_SCORE - 1 cannot reach MIN_CROSS_SCORE when averaged.
     min_candidate = 2.0 * MIN_CROSS_SCORE - 1.0
     check_nonplanar = verify_nonplanar and not allow_skew and min_rms is None
+    sub_rms_floor = MIN_SUBTEMPLATE_RMS if min_rms is None else min(MIN_SUBTEMPLATE_RMS, min_rms * 0.5)
+    oob_sub_warps: list[tuple[int, int, np.ndarray]] | None = None
+
+    def get_oob_sub_warps() -> list[tuple[int, int, np.ndarray]]:
+        nonlocal oob_sub_warps
+        if oob_sub_warps is None:
+            oob_sub_warps = _oob_subtemplate_warps(fixed, moving, sub_rms_floor=sub_rms_floor)
+        return oob_sub_warps
+
     best: float | None = None
     oob_best: float | None = None
     for tx0, ty0, score0, init_warp in skew_entries:
@@ -1067,7 +1244,7 @@ def _directed_turn(
         if allow_skew or not use_ecc:
             if not use_ecc:
                 if check_nonplanar and score0 >= min_candidate and not _nonplanar_match_verified(
-                    fixed, moving, cx, cy, score0, warp0
+                    fixed, moving, cx, cy, score0, warp0, get_oob_warps=get_oob_sub_warps
                 ):
                     continue
                 if best is None or score0 > best:
@@ -1110,7 +1287,7 @@ def _directed_turn(
                 cand = max(score0, refined_score)
                 cand_warp = warp if refined_score >= score0 else warp0
                 if check_nonplanar and cand >= min_candidate and not _nonplanar_match_verified(
-                    fixed, moving, cx, cy, cand, cand_warp
+                    fixed, moving, cx, cy, cand, cand_warp, get_oob_warps=get_oob_sub_warps
                 ):
                     continue
                 if best is None or cand > best:
@@ -1124,24 +1301,19 @@ def _directed_turn(
                     if oob_best is None or raw_corr > oob_best:
                         oob_best = raw_corr
                     continue
-            if check_nonplanar and score0 >= min_candidate and not _nonplanar_match_verified(
-                fixed, moving, cx, cy, score0, warp0
-            ):
-                continue
-            if best is None or score0 > best:
-                best = score0
-            continue
 
         # If affine/rigid ECC failed to confirm a valid warp, refuse unrefined score0 whenever
         # an out-of-bounds warp, scale probe, or clipped-sliver offset materially improves fit.
         if score0 >= min_candidate:
-            oob_corr = _out_of_bounds_beats_score0(fixed, moving, tx0, ty0, cx, cy, score0, raw_affine)
+            oob_corr = _out_of_bounds_beats_score0(
+                fixed, moving, tx0, ty0, cx, cy, score0, raw_affine, get_oob_warps=get_oob_sub_warps
+            )
             if oob_corr is not None:
                 if oob_best is None or oob_corr > oob_best:
                     oob_best = oob_corr
                 continue
         if check_nonplanar and score0 >= min_candidate and not _nonplanar_match_verified(
-            fixed, moving, cx, cy, score0, warp0
+            fixed, moving, cx, cy, score0, warp0, get_oob_warps=get_oob_sub_warps
         ):
             continue
         if best is None or score0 > best:
@@ -1672,8 +1844,19 @@ def crossed_sides(
         std_sb_raw: float | None = None
         std_sb_raw_done = False
 
-        def std_straight_ok(pair_f: bool, floor: float, *, is_detail: bool) -> bool:
+        def std_raw_straight(pair_f: bool) -> float | None:
             nonlocal std_sf_raw, std_sf_raw_done, std_sb_raw, std_sb_raw_done
+            if pair_f:
+                if not std_sf_raw_done:
+                    std_sf_raw = _best_straight_pair(fa, fb, sim=sim_raw, skew_sim=skew_raw, floor=std_raw_top)
+                    std_sf_raw_done = True
+                return std_sf_raw
+            if not std_sb_raw_done:
+                std_sb_raw = _best_straight_pair(ba, bb, sim=sim_raw, skew_sim=skew_raw, floor=std_raw_top)
+                std_sb_raw_done = True
+            return std_sb_raw
+
+        def std_straight_ok(pair_f: bool, floor: float, *, is_detail: bool) -> bool:
             if is_detail:
                 hp_s = get_hp_std()
                 if hp_s is None:
@@ -1681,15 +1864,42 @@ def crossed_sides(
                 u, v = (hp_s[0], hp_s[2]) if pair_f else (hp_s[1], hp_s[3])
                 score = _best_straight_pair(u, v, sim=sim_detail, skew_sim=skew_detail, floor=std_det_top)
                 return score is not None and score >= floor
-            if pair_f:
-                if not std_sf_raw_done:
-                    std_sf_raw = _best_straight_pair(fa, fb, sim=sim_raw, skew_sim=skew_raw, floor=std_raw_top)
-                    std_sf_raw_done = True
-                return std_sf_raw is not None and std_sf_raw >= floor
-            if not std_sb_raw_done:
-                std_sb_raw = _best_straight_pair(ba, bb, sim=sim_raw, skew_sim=skew_raw, floor=std_raw_top)
-                std_sb_raw_done = True
-            return std_sb_raw is not None and std_sb_raw >= floor
+            score = std_raw_straight(pair_f)
+            return score is not None and score >= floor
+
+        def raw_straight_disagrees(quad: _Quad, red_f: bool, red_b: bool, bar: float) -> bool:
+            """True iff raw Lab measured at least one straight pair at <= bar (not abstention)."""
+            if red_f:
+                sf_std = std_raw_straight(True)
+                if sf_std is not None and sf_std <= bar:
+                    return True
+            if red_b:
+                sb_std = std_raw_straight(False)
+                if sb_std is not None and sb_std <= bar:
+                    return True
+            strict_bar = math.nextafter(bar, math.inf)
+            sf = _best_straight_pair(quad[0], quad[2], sim=sim_raw, skew_sim=skew_raw, floor=strict_bar)
+            if sf is not None and sf <= bar:
+                return True
+            sb = _best_straight_pair(quad[1], quad[3], sim=sim_raw, skew_sim=skew_raw, floor=strict_bar)
+            return sb is not None and sb <= bar
+
+        def detail_can_refute_raw(quad: _Quad, hp_quad: _Quad, min_sd: float, bar: float) -> bool:
+            """Confirm high-pass straight agreement is not masking a smooth-color front/back swap."""
+            cab_d = sim_detail(hp_quad[0], hp_quad[3])
+            cba_d = sim_detail(hp_quad[1], hp_quad[2])
+            if cab_d is not None and cba_d is not None and min_sd - max(cab_d, cba_d) >= MIN_DETAIL_MARGIN:
+                return True
+            strict_bar = math.nextafter(bar, math.inf)
+            sim_low = lambda u, v: _pair_similarity(u, v, min_rms=MIN_DETAIL_RMS_LAB)  # noqa: E731
+            skew_low = lambda u, v: _pair_similarity(  # noqa: E731
+                u, v, min_rms=MIN_DETAIL_RMS_LAB, allow_skew=True
+            )
+            sf_low = _best_straight_pair(quad[0], quad[2], sim=sim_low, skew_sim=skew_low, floor=strict_bar)
+            if sf_low is None or sf_low <= bar:
+                return False
+            sb_low = _best_straight_pair(quad[1], quad[3], sim=sim_low, skew_sim=skew_low, floor=strict_bar)
+            return sb_low is not None and sb_low > bar
 
         def straight_min(
             quad: _Quad,
@@ -1744,9 +1954,22 @@ def crossed_sides(
                 (red_f and not std_straight_ok(True, raw_low, is_detail=False))
                 or (red_b and not std_straight_ok(False, raw_low, is_detail=False))
             )
+            raw_std_disagreed = (
+                raw_bar is not None
+                and not raw_refuted
+                and (
+                    (red_f and (sf_std := std_raw_straight(True)) is not None and sf_std <= raw_bar)
+                    or (red_b and (sb_std := std_raw_straight(False)) is not None and sb_std <= raw_bar)
+                )
+            )
 
             det_bars_pre = [
-                b for b, done in ((det_bar, det_refuted), (raw_det_bar, raw_refuted)) if b is not None and not done
+                b
+                for b, done in (
+                    (det_bar, det_refuted),
+                    (raw_det_bar, raw_refuted or raw_std_disagreed),
+                )
+                if b is not None and not done
             ]
             det_low_pre = (
                 min(MIN_DETAIL_CROSS_SCORE, *det_bars_pre) if is_std else (min(det_bars_pre) if det_bars_pre else None)
@@ -1786,11 +2009,12 @@ def crossed_sides(
             if not det_possible:
                 continue
             # Detail straight-side refutation applies whenever det_bar is still unrefuted,
-            # on the standard quad, or when raw abstained on a resampled low-contrast quad.
+            # on the standard quad, or when raw genuinely abstained on a low-contrast quad
+            # without any raw straight disagreement.
             det_bars: list[float] = []
             if det_bar is not None and not det_refuted:
                 det_bars.append(det_bar)
-            if raw_det_bar is not None and not raw_refuted and min_s is None:
+            if raw_det_bar is not None and not raw_refuted and not raw_std_disagreed and min_s is None:
                 det_bars.append(raw_det_bar)
             if not is_std and not det_bars:
                 continue
@@ -1815,9 +2039,12 @@ def crossed_sides(
                 if (
                     raw_bar is not None
                     and not raw_refuted
+                    and not raw_std_disagreed
                     and min_s is None
                     and min_sd >= MIN_DETAIL_CROSS_SCORE
                     and min_sd > raw_bar
+                    and not raw_straight_disagrees(quad, red_f, red_b, raw_bar)
+                    and detail_can_refute_raw(quad, hp_quad, min_sd, raw_bar)
                 ):
                     raw_refuted = True
                 if is_std and min_sd >= MIN_DETAIL_CROSS_SCORE:
