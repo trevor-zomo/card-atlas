@@ -1065,6 +1065,258 @@ async function testReadPublishedAfterRefresh() {
   }
 }
 
+async function testSupersededReadPublishedAfterRefresh() {
+  const running = {number:7, lane:"work", kind:"identities", state:"running", step:"read",
+    done:0, total:1, log:[], request_id:"mac:" + "a".repeat(32)};
+  const toolDone = {number:8, lane:"work", kind:"tool", state:"done", log:[], message:"Prices updated"};
+  const toolRunning = {number:8, lane:"work", kind:"tool", state:"running", step:"price", done:0, total:1, log:[]};
+
+  // All three panels: lost POST -> idle refresh before #7 publishes -> #7 running ->
+  // superseded by unrelated completed tool #8 -> single /api/state failure -> recovery.
+  // Also cover another-tab ("elsewhere") read superseded by #8.
+  for (const panel of ["identity", "session", "matches"]) for (const delay of ["late", "elsewhere"]) {
+    for (const outcome of ["still-unread", "identified"]) {
+      if (delay === "elsewhere" && outcome === "identified") continue;
+      const env = createEnv(readingState());
+      env.setDetailHandler(() => ({
+        card_id: "A", version: "id-A", status: "waiting", check_pair: false, read: false,
+        can_read: true, can_read_local: true, warning: "",
+        fields: { year: "", brand: "", card_number: "", player: "" },
+        candidates: [], facts: [], front_rotation: 0, back_rotation: 0,
+      }));
+      await settle();
+      const button = await openMacRead(env, panel);
+      const expectedPosts = delay === "late" ? 1 : 0;
+
+      if (delay === "late") {
+        env.setPostHandler(async () => { throw new Error("lost post"); });
+        await button().onclick();
+        assert.equal(env.posts.length, 1);
+        // Idle refresh before server publishes job #7 clears unknownMacRead.
+        await env.run("tick()");
+        await settle();
+        assert.equal(env.run("unknownMacRead"), null);
+        assert.equal(env.run("idReview.readAfter < appliedRequest"), true);
+      }
+
+      // Next poll observes identities #7 running without claiming local ownership.
+      const busy = readingState();
+      busy.jobs.work = running;
+      env.setJobs({...busy.jobs, queue:busy.queue});
+      env.setState(busy);
+      await env.run("tick()");
+      await settle();
+      assert.equal(env.run("lanes.work?.number"), 7);
+      assert.equal(env.run("lanes.work?.kind"), "identities");
+      assert.equal(env.run("idReview.readJob"), null);
+      assert.equal(env.run("idReview.localJob"), null);
+      assert.equal(env.run("centerState.readJob"), null);
+      assert.equal(env.run("guidedJob"), null);
+      assert.equal(env.run("unknownMacRead"), null);
+
+      // Unrelated completed tool #8 replaces #7 and /api/state fails once (still connected).
+      env.setJobs({scan:null, work:toolDone, revision:"rev-2", feeder_revision:"", queue:busy.queue});
+      env.setStateHandler(async () => { throw new Error("transient state failure"); });
+      await env.run("tick()");
+      await settle();
+
+      assert.equal(env.run("pollErrors"), 1);
+      assert.equal(env.run("disconnected()"), false);
+      assert.equal(env.run("idReview.readAfter >= appliedRequest"), true,
+        panel + " (" + delay + ") must fence after #7 is superseded by tool #8");
+      assert.equal(env.run("refreshPending"), true);
+      // Do not adopt unrelated job #8 or claim #7 as this tab's receipt.
+      assert.equal(env.run("idReview.readJob"), null);
+      assert.equal(env.run("idReview.localJob"), null);
+      assert.equal(env.run("centerState.readJob"), null);
+      assert.equal(env.run("guidedJob"), null);
+      assert.equal(env.run("unknownMacRead"), null);
+      assert.doesNotMatch(env.$("identity-message").textContent, /Prices updated/);
+      assert.doesNotMatch(env.$("center-message").textContent, /Prices updated/);
+
+      // Stale state must reject resubmission on existing and recreated controls.
+      env.setPostHandler(async () => ({...running, number:9, request_id:"mac:" + "b".repeat(32)}));
+      assert.equal(button().disabled, true, panel + " live button must stay disabled");
+      await button().onclick();
+      assert.equal(env.posts.length, expectedPosts, panel + " must block second POST on stale cards");
+
+      if (panel === "identity") {
+        const singleBtn = env.findButton(env.$("identity-body"), "Read & price this card on Mac");
+        assert.ok(singleBtn && singleBtn.disabled === true, "Identity single-card button must stay disabled");
+        await singleBtn.onclick();
+        assert.equal(env.posts.length, expectedPosts);
+        env.$("identity-review").close();
+        const reopened = await openMacRead(env, "identity");
+        assert.equal(reopened().disabled, true, "Reopened Identity must stay fenced before fresh state");
+        await reopened().onclick();
+        assert.equal(env.posts.length, expectedPosts);
+      } else if (panel === "session") {
+        env.run('openCenter("session")');
+        assert.equal(button().disabled, true, "Reopened Session must stay fenced before fresh state");
+        await button().onclick();
+        assert.equal(env.posts.length, expectedPosts);
+        // Opening Identification on the same library preserves the fence.
+        await env.run("openIdentities()");
+        await settle();
+        assert.equal(env.run("idReview.readAfter >= appliedRequest"), true);
+        env.$("identity-review").close();
+      } else {
+        env.findButton(env.$("center-content"), "Back").onclick();
+        await settle();
+        assert.equal(button().disabled, true, "Matches button recreated on Back must stay disabled");
+        await button().onclick();
+        assert.equal(env.posts.length, expectedPosts);
+        env.findButton(env.$("center-content"), "Front").onclick();
+        await settle();
+        assert.equal(button().disabled, true, "Matches button recreated on Front must stay disabled");
+        await button().onclick();
+        assert.equal(env.posts.length, expectedPosts);
+        env.run('openCenter("matches")');
+        await env.findButton(env.$("center-content"), "Compare scans").onclick();
+        await settle();
+        assert.equal(button().disabled, true, "Reopened Matches must stay fenced before fresh state");
+        await button().onclick();
+        assert.equal(env.posts.length, expectedPosts);
+      }
+
+      // Recovery: next tick delivers a fresh same-library cards snapshot -> fence lifts.
+      env.setStateHandler(null);
+      const recovered = outcome === "identified"
+        ? (() => {
+            const next = postReadState(readingState(), toolDone);
+            next.identity_queue.items = [];
+            next.cards[2].card_code = "1975-TOPPS-100-BENCH";
+            next.cards[2].player = "JOHNNY BENCH";
+            return next;
+          })()
+        : {...readingState(), jobs:{scan:null, work:toolDone, revision:"rev-2", feeder_revision:""}};
+      env.setState(recovered);
+      await env.run("tick()");
+      await settle();
+
+      assert.equal(env.run("pollErrors"), 0);
+      assert.equal(env.run("idReview.readAfter < appliedRequest"), true, panel + " fence must lift after fresh state");
+      assert.equal(env.run("refreshPending"), false);
+      assert.equal(env.posts.length, expectedPosts);
+
+      if (outcome === "identified") {
+        if (panel === "identity") {
+          assert.equal(button(), undefined, "Identified card no longer offers stale Mac read button");
+        } else if (panel === "session") {
+          assert.equal(button(), undefined, "Identified rescan advances Session past identify phase");
+          assert.match(env.words(env.$("center-content")), /Confirm the copy/);
+        } else {
+          assert.equal(env.$("center-title").textContent, "Comparison changed");
+          env.run('openCenter("matches")');
+          assert.match(env.words(env.$("center-content")), /Pete Rose #320/);
+        }
+      } else {
+        env.$(panel === "identity" ? "identity-review" : "scan-center").close();
+        const freshBtn = await openMacRead(env, panel);
+        assert.equal(freshBtn().disabled, false, panel + " must re-enable after fresh same-library snapshot");
+        await freshBtn().onclick();
+        await settle();
+        assert.equal(env.posts.length, expectedPosts + 1, panel + " allows deliberate new POST after recovery");
+      }
+    }
+  }
+
+  // Intermediate running tool #8 -> completed tool #8, and cleared work: null after #7 running,
+  // both hold the fence across failed /api/state refreshes until fresh same-library cards arrive.
+  for (const replacement of ["running-then-done-tool", "cleared-work"]) {
+    const env = createEnv(readingState());
+    await settle();
+    const button = await openMacRead(env, "identity");
+    const busy = readingState();
+    busy.jobs.work = running;
+    env.setJobs({...busy.jobs, queue:busy.queue});
+    env.setState(busy);
+    await env.run("tick()");
+    await settle();
+
+    env.setStateHandler(async () => { throw new Error("state unavailable"); });
+    if (replacement === "running-then-done-tool") {
+      env.setJobs({scan:null, work:toolRunning, revision:"rev-2", feeder_revision:"", queue:busy.queue});
+      await env.run("tick()");
+      await settle();
+      assert.equal(env.run("idReview.readAfter >= appliedRequest"), true);
+      env.run("adopt(" + JSON.stringify({scan:null, work:toolDone, revision:"rev-2", feeder_revision:"", queue:busy.queue}) + ")");
+    } else {
+      env.setJobs({scan:null, work:null, revision:"rev-2", feeder_revision:"", queue:busy.queue});
+      await env.run("tick()");
+      await settle();
+    }
+    assert.equal(env.run("idReview.readAfter >= appliedRequest"), true, replacement + " must hold fence");
+    assert.equal(button().disabled, true);
+    await button().onclick();
+    assert.equal(env.posts.length, 0);
+
+    env.setStateHandler(null);
+    const doneWork = replacement === "running-then-done-tool" ? toolDone : null;
+    env.setState({...readingState(), jobs:{scan:null, work:doneWork, revision:"rev-2", feeder_revision:""}});
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter < appliedRequest"), true);
+    assert.equal(env.run("refreshPending"), false);
+    assert.equal(button().disabled, false);
+  }
+
+  // Control: unrelated tool jobs must never be adopted or falsely arm the local-read fence.
+  for (const startWork of [null, {number:6, lane:"work", kind:"tool", state:"running", step:"price", done:0, total:1, log:[]}]) {
+    const init = readingState();
+    init.jobs.work = startWork;
+    const env = createEnv(init);
+    await settle();
+    const button = await openMacRead(env, "identity");
+    env.setJobs({scan:null, work:toolDone, revision:"rev-2", feeder_revision:"", queue:init.queue});
+    env.setStateHandler(async () => { throw new Error("transient failure after unrelated tool"); });
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter < appliedRequest"), true,
+      "Unrelated tool job must not arm the local identity read fence");
+    assert.equal(env.run("unknownMacRead"), null);
+    assert.equal(env.run("idReview.readJob"), null);
+    assert.equal(button().disabled, false);
+  }
+
+  // Control: clean switch to an unrelated library while Lib 1 had #7 running must never carry
+  // cross-library read state or fence Lib 2 across any panel.
+  for (const lib2Work of [null, toolDone]) {
+    const env = createEnv(readingState());
+    await settle();
+    const busy1 = readingState();
+    busy1.jobs.work = running;
+    env.setJobs({...busy1.jobs, queue:busy1.queue});
+    env.setState(busy1);
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("lanes.work?.number"), 7);
+
+    const lib2 = readingState();
+    lib2.library += "-other";
+    lib2.home.source.key = "other-library-control";
+    lib2.jobs.work = lib2Work;
+    lib2.jobs.revision = "rev-other";
+    env.setState(lib2);
+    env.setJobs({...lib2.jobs, queue:lib2.queue});
+    await env.run("refresh()");
+    await settle();
+
+    assert.equal(env.run("state.home.source.key"), "other-library-control");
+    assert.equal(env.run("idReview.readAfter < appliedRequest"), true,
+      "Prior library's running read must not fence an unrelated library");
+    assert.equal(env.run("refreshPending"), false);
+    assert.equal(env.run("unknownMacRead"), null);
+    assert.deepEqual(env.run("lanes.work"), lib2Work);
+
+    for (const panel of ["identity", "session", "matches"]) {
+      const btn = await openMacRead(env, panel);
+      assert.equal(btn().disabled, false, "Unrelated library " + panel + " must remain usable");
+      env.$(panel === "identity" ? "identity-review" : "scan-center").close();
+    }
+  }
+}
+
 async function testSupersededRead() {
   for (const panel of ["session", "matches", "identity"]) {
     const env = createEnv(readingState());
@@ -1161,6 +1413,7 @@ async function testPreservedGuardsAndControls() {
   await testNewLibraryPendingRead();
   await testLateMacReadResponse();
   await testReadPublishedAfterRefresh();
+  await testSupersededReadPublishedAfterRefresh();
   console.log(JSON.stringify({ ok: true, suite: "web_rescan_reader_regressions" }));
 })().catch(error => {
   console.error(error);

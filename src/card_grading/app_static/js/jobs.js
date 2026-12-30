@@ -163,6 +163,7 @@ function gate() {
 
 // Take in what the server says of its jobs and of the cards that wait. Returns whether the cards have to
 // be fetched anew: a job has ended or begun, or another number of cards waits
+let workLibrary = null;
 function adopt(jobs) {
   if (!validEnvelope(jobs)) {
     cancelFeedReview(changedPass);
@@ -173,15 +174,20 @@ function adopt(jobs) {
   }
   const mark = () => JSON.stringify([scanStamp(lanes.scan),
     lanes.work && [lanes.work.number, lanes.work.request_id, lanes.work.state], queue && queue.waiting]);
-  const before = mark(), prior = lanes.work;
+  const before = mark(), library = identityKey();
+  const prior = workLibrary === library ? lanes.work : null;
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
+  workLibrary = lanes.work ? library : null;
   // A read can appear after an idle refresh or be started in another tab.
-  // Require updated cards on its terminal poll without claiming the receipt.
+  // Require updated cards on its terminal poll or replacement without claiming the receipt.
   const work = lanes.work, shown = state.jobs?.work;
-  if (work?.kind === "identities" && work.state !== "running" &&
-      (!sameWorkJob(work, prior) || prior.state !== work.state) &&
-      (!sameWorkJob(work, shown) || shown.state !== work.state))
-    waitForLocalCards();
+  const terminalRead = work?.kind === "identities" && work.state !== "running" &&
+    (!sameWorkJob(work, prior) || prior.state !== work.state) &&
+    (!sameWorkJob(work, shown) || shown.state !== work.state);
+  const replacedRead =
+    (prior?.kind === "identities" && prior.state === "running" && !sameWorkJob(work, prior)) ||
+    (shown?.kind === "identities" && shown.state === "running" && !sameWorkJob(work, shown));
+  if (terminalRead || replacedRead) waitForLocalCards();
   // Never cover Stop with a stale approval if another client started a pass.
   if (feedReview && (JSON.stringify(scanStamp(lanes.scan)) !== JSON.stringify(feedReview.pass.last) ||
       jobs.revision !== feedReview.pass.revision || jobs.feeder_revision !== feedReview.pass.feederRevision))
@@ -298,7 +304,20 @@ function trackJob(job) {
     polling = null;
     deferPassRefresh();
   }
-  if (job && job.lane) lanes[job.lane] = job;
+  if (job && job.lane) {
+    let replaced = false;
+    if (job.lane === "work") {
+      const library = identityKey();
+      const prior = workLibrary === library ? lanes.work : null;
+      replaced = prior?.kind === "identities" && prior.state === "running" && !sameWorkJob(job, prior);
+      workLibrary = library;
+    }
+    lanes[job.lane] = job;
+    if (replaced) {
+      waitForLocalCards();
+      workspaceProgress();
+    }
+  }
   renderActivity();
   gate();
   clearTimeout(pollTimer);

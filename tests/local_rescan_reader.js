@@ -5,7 +5,8 @@ const assert = require("node:assert/strict");
 
 module.exports = async ({page, getElementById:$, run, words, settled}) => {
   await settled();
-  const before = run(`({state, lanes, libraryChanged, secondClick, pollErrors, requestJSON, trackJob, openCenter,
+  const before = run(`({state, lanes, workLibrary:typeof workLibrary === "undefined" ? undefined : workLibrary,
+    libraryChanged, secondClick, pollErrors, requestJSON, trackJob, openCenter,
     refresh, polling, refreshPending, stateRequest, appliedRequest, readAfter:idReview.readAfter, guidedJob,
     turns:{...turns}, center:{...centerState}, open:centerDialog.open, identityOpen:identityDialog.open,
     review:{...idReview}, readIdentities, message:$("center-message").textContent})`);
@@ -126,6 +127,32 @@ module.exports = async ({page, getElementById:$, run, words, settled}) => {
     assert.equal($("center-message").textContent, fastDone.message);
     run('appliedRequest = ++stateRequest; lanes = {scan:null,work:null};');
 
+    // An unowned running identities job superseded by an unrelated tool job must fence stale reads
+    // without claiming ownership, and must not leak across a library switch.
+    const unownedRun = {number:9, kind:"identities", lane:"work", state:"running", log:[], request_id:"mac:"+"4".repeat(32)};
+    const unrelatedTool = {number:10, kind:"tool", lane:"work", state:"done", log:[], message:"Other tool"};
+    run(`guidedJob = null; centerState.readJob = null; state.jobs = {scan:null, work:null, revision:"r3", feeder_revision:""};
+      adopt({scan:null, work:${JSON.stringify(unownedRun)}, revision:"r3", feeder_revision:""});
+      state.jobs.work = ${JSON.stringify(unownedRun)};`);
+    assert.equal(run("idReview.readAfter < appliedRequest"), true);
+    run(`adopt({scan:null, work:${JSON.stringify(unrelatedTool)}, revision:"r4", feeder_revision:""});`);
+    assert.equal(run("idReview.readAfter >= appliedRequest"), true);
+    assert.equal(run("refreshPending"), true);
+    assert.equal(run("guidedJob"), null);
+    assert.equal(run("centerState.readJob"), null);
+    assert.equal(action().disabled, true);
+    assert.equal(run('localRescanButton(state.cards[1], true)').disabled, true);
+    run(`appliedRequest = ++stateRequest; refreshPending = false;
+      state.jobs = {scan:null, work:${JSON.stringify(unownedRun)}, revision:"r5", feeder_revision:""};
+      adopt({scan:null, work:${JSON.stringify(unownedRun)}, revision:"r5", feeder_revision:""});
+      state.home.source.key = "other-private";
+      state.jobs = {scan:null, work:${JSON.stringify(unrelatedTool)}, revision:"r6", feeder_revision:""};
+      adopt({scan:null, work:${JSON.stringify(unrelatedTool)}, revision:"r6", feeder_revision:""});`);
+    assert.equal(run("idReview.readAfter < appliedRequest"), true);
+    assert.equal(run("refreshPending"), false);
+    state.home.source.key = "private";
+    run('appliedRequest = ++stateRequest; lanes = {scan:null,work:null}; if (typeof workLibrary !== "undefined") workLibrary = null;');
+
     // Changing the checklist query leaves the selected box and the selected card intact.
     const identity = {card_id:"B-2", version:"v", status:"waiting", can_read:true, candidates:[]};
     state.identity_queue = {items:[identity], external_reader:true};
@@ -153,6 +180,7 @@ module.exports = async ({page, getElementById:$, run, words, settled}) => {
     page._dr.restore = before;
     run(`({state,lanes,libraryChanged,secondClick,pollErrors,requestJSON,trackJob,openCenter,refresh,polling,
         refreshPending,stateRequest,appliedRequest,guidedJob,readIdentities} = _dr.restore);
+      if (typeof workLibrary !== "undefined") workLibrary = _dr.restore.workLibrary;
       turns = {..._dr.restore.turns};
       Object.assign(centerState,_dr.restore.center);Object.assign(idReview,_dr.restore.review);
       centerDialog.open=_dr.restore.open;identityDialog.open=_dr.restore.identityOpen;
