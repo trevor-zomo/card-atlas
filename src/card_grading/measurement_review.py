@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import math
 import re
 import uuid
 from collections import Counter
@@ -163,14 +164,38 @@ def _limit(row: dict) -> int | None:
     return prices.scan_grade(row) or (int(value) if str(value) in {str(n) for n in range(1, 11)} else None)
 
 
-def _limit_sites(row: dict) -> list[str]:
-    """Preserve both the first finding and the most worn corner, even if another defect leads."""
-    sites = []
-    for i, note in enumerate((row.get("condition_note") or "").split("; ")):
-        match = SITE.match(note)
-        if match and (i == 0 or (row.get("corner_wear") and f"worn back {row['corner_wear']} mm" in note)):
-            sites.append(match[1])
-    return sites
+def _site_findings(row: dict) -> dict[tuple[str, str], float]:
+    """Keep every recorded site, including less prominent wear on a second corner."""
+    findings = {}
+    for note in (row.get("condition_note") or "").split(";"):
+        if not (match := SITE.match(note.strip())):
+            continue
+        detail = match.string[match.end():]
+        wear = re.fullmatch(r"worn back ([0-9]+(?:[.][0-9]+)?) mm", detail)
+        key = match[1], "wear" if wear else detail
+        findings[key] = max(findings.get(key, 0), float(wear[1]) if wear else 0)
+    return findings
+
+
+def _weaker_condition(old: dict, new: dict) -> bool:
+    """A tighter centering limit cannot compensate for discarded condition evidence."""
+    for field in ("corner_wear", "border_marks", "condition_grade"):
+        if not old.get(field):
+            continue
+        try:
+            earlier = float(old[field])
+            current = float(new.get(field) or 0)
+        except (ValueError, OverflowError, TypeError):
+            return True
+        if not (math.isfinite(earlier) and math.isfinite(current)):
+            return True
+        if field == "condition_grade":
+            if not 1 <= current <= earlier <= 10:
+                return True
+        elif current < earlier:
+            return True
+    readings = _site_findings(new)
+    return any(key not in readings or readings[key] < value for key, value in _site_findings(old).items())
 
 
 def supported_sites(row: dict) -> set[str]:
@@ -246,7 +271,7 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
              unverified_prior: bool = False) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
-    lost = [site for site in _limit_sites(old) if site not in coverage]
+    lost = list(dict.fromkeys(site for site, _ in _site_findings(old) if site not in coverage))
     if new.get(scan_backing.COLUMN) == "scale":
         return scan_backing.SCALE_ADVICE, lost
     if new.get(scan_backing.COLUMN) == "print":
@@ -267,6 +292,8 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
     # damage locations above, backing checks below and the old limit still stand.
     if before and unverified_prior and after > before:
         return KEEP_EARLIER, lost
+    if unverified_prior and _weaker_condition(old, new):
+        return "The new reading would drop an earlier condition finding. Inspect the original scans.", lost
     if before and _lost_corners(old, new) and (not unverified_prior or _replayed_receipt(old, new)):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
     # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
@@ -447,6 +474,9 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
+    if (change.get("state") == "pending" and change.get("unverified_prior")
+            and _weaker_condition(group[0], proposed)):
+        return True
     if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
         return True
     # The grade limit is derived and is not one of the sealed physical
