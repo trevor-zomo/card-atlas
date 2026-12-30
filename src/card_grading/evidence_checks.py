@@ -377,6 +377,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             if seal := row.get(scan_backing.MEASURE_MEDIA):
                 parts = scan_backing.receipt_parts(seal)
                 if len(parts) != participants[root]:
+                    # Separate one-pass receipts do not bind a shared result.
+                    unverified.add(root)
                     blocked.setdefault(root, scan_backing.RECHECK)
                 measured.setdefault(root, set()).update(parts)
                 key, legacy = grader.measurement_binding(library, row)
@@ -395,6 +397,13 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and not confidence.ai_issue(row)):
                 # An old, unbound pair can be measured again without losing the saved grade or submission history.
                 blocked.setdefault(root, scan_backing.RECHECK)
+            # A disputed outline can spare the other face only when both
+            # faces are bound. Some single archived scans have that binding
+            # in the original crop and backing assessment receipts above.
+            if not seal and (participants[root] > 1 or (
+                row.get("back_file") and not (grader.archived_pair(row) and row.get(scan_backing.ASSESSMENT))
+            )):
+                unverified.add(root)
             # A previous measurement could treat the visible fragment as a
             # complete border, even with just one pass. Keep the history and
             # require a fresh reading before projecting a grade or ceiling.

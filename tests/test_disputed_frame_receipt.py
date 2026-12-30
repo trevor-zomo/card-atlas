@@ -1,11 +1,13 @@
 """A bad seal invalidates both faces even if only one outline is disputed."""
 
+import csv
+import io
 from contextlib import closing
 
 import pytest
 from PIL import Image
 
-from card_grading import app, duplicates, evidence_checks, grader, protection, scan_backing
+from card_grading import app, duplicates, evidence_checks, grader, prices, protection, scan_backing
 from test_clipped_centering import paper
 from test_independent_decisions import CODE, FIELDS, OWNER, PEER, row
 from test_protection_activity_restore import _open_app
@@ -75,3 +77,49 @@ def test_unaffected_face_requires_an_intact_receipt(tmp_path, disputed, other, c
                                              "centering_left_right", "centering_top_bottom", "condition_grade",
                                              "scan_grade", "ai_grade", "grading_gain"))
         assert not any(view["grade_review"].get(key) for key in ("front_corners", "back_corners"))
+
+
+@pytest.mark.parametrize("disputed", ["front", "back"])
+@pytest.mark.parametrize("receipts", ["none", "solo_and_missing", "two_solo", "one_intact"])
+def test_only_bound_measurements_on_the_other_face_can_reach_catalogue_and_export(tmp_path, disputed, receipts):
+    owner = _capture(tmp_path, disputed)
+    owner.update(triage="submit", price_product=prices.BY_HAND, price_psa9="200.00", price_ungraded="2.00")
+    cards = [owner]
+    key = scan_backing.MEASURE_MEDIA
+    if receipts == "none":
+        owner[key] = ""
+        other = "back" if disputed == "front" else "front"
+        Image.new("RGB", (750, 1050), (30, 30, 30)).save(tmp_path / owner[other + "_file"], dpi=(300, 300))
+    elif receipts != "one_intact":
+        peer = dict(owner, card_id=PEER, position="2", same_as=OWNER, duplicate=duplicates.RESCAN,
+                    scanned_at="2026-12-28T13:00:00", triage="")
+        for side in ("front_file", "back_file"):
+            peer[side] = owner[side].replace(OWNER, PEER)
+            with Image.open(tmp_path / owner[side]) as image:
+                repeat = image.convert("RGB").point(lambda x: max(0, x - 2))
+            repeat.save(tmp_path / peer[side], dpi=(300, 300), quality=95)
+        peer[key] = prior_receipt(tmp_path, peer, "stock-frame-v13:") if receipts == "two_solo" else ""
+        cards.append(peer)
+    app.write_catalogue(tmp_path, [], cards)
+    before = app.read_catalogue(tmp_path)[1]
+    with closing(_open_app(tmp_path)) as service:
+        state = next(card for card in service.state()["cards"] if card["card_id"] == OWNER)
+        edited = service.update_card(OWNER, {"note": "review"})
+    with closing(_open_app(tmp_path)) as service:
+        reopened = next(card for card in service.state()["cards"] if card["card_id"] == OWNER)
+        exported, = csv.DictReader(io.StringIO(service.submission_csv().decode()))
+    after = app.read_catalogue(tmp_path)[1]
+    for rows in (before, after):
+        hold = evidence_checks.problem(tmp_path, rows, OWNER, grading=True)
+        expected = scan_backing.OUTLINE_RECHECKS if receipts == "one_intact" else scan_backing.UNBOUND_FRAME_RECHECKS
+        assert expected[hold] == {disputed}
+        assert [r[key] for r in rows] == [r[key] for r in cards]
+        assert all(r["corners_seen"] == r["back_corners_seen"] == "4" for r in rows)
+    front = receipts == "one_intact" and disputed == "back"
+    for view in (state, edited, reopened):
+        assert not view.get("scan_grade") and not view.get("condition_grade")
+        assert (view.get("corners_seen") or "") == ("4" if front else "")
+        back = receipts == "one_intact" and disputed == "front"
+        assert (view.get("back_corners_seen") or "") == ("4" if back else "")
+    assert exported["centering_left_right"] == exported["centering_top_bottom"] == ("50/50" if front else "")
+    assert not exported["scan_grade"] and not exported["judged_grade"] and not exported["est_net_gain"]
