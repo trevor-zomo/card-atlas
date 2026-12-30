@@ -175,6 +175,31 @@ def _review_guard(library: Path, rows: list[dict], ids: set[str]):
     return identity_review.commit_guard(library, rows, owners, files=files, intact=intact, review_pages=True)
 
 
+def _turn_with_receipt(library: Path, row: dict, rows: list[dict], side: str, clockwise: int,
+                       saved: dict, files: dict) -> None:
+    """Update only the two expected byte states produced by this edit."""
+    rel = row[side + "_file"]
+    original = str(Path(capture.ORIGINALS_DIR) / Path(rel).relative_to("images"))
+    reader_images.verify_files(library, files)
+    if (original not in saved or files.get(original) != (
+            ("file", saved[original]) if saved[original] else ("missing", ""))):
+        raise ApiError("The kept original changed while turning the card.", HTTPStatus.CONFLICT)
+    # Retain the first copy through the regular journal. A newly created
+    # original must match the actual pre-turn input; never refresh the journal.
+    capture.keep_original(library, rel)
+    expected = saved | {original: saved[original] or files[rel][1]}
+    # The recognition engine reports counterclockwise turns. The editor uses clockwise.
+    digest, kept_rel, kept = reader_images.turn_verified(
+        library, rel, -clockwise, files[rel][1], expected, rows, row["card_id"])
+    files[rel] = ("file", digest)
+    files[kept_rel] = ("file", kept)
+
+
+def _turned_sources(intact: tuple[dict, ...], row: dict) -> tuple[dict, ...]:
+    """The relevant crop receipt changes on a turn. All other pass receipts stay fixed."""
+    return tuple(row.copy() if prior["card_id"] == row["card_id"] else prior for prior in intact)
+
+
 class CardOpsMixin:
     """Mixin for image serving, card inspection, and single/bulk card edits on ``CardApp``."""
 
@@ -1045,9 +1070,12 @@ class CardOpsMixin:
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
                                HTTPStatus.CONFLICT)
 
-            # The selected pair can turn in this transaction. Other passes
-            # must stay byte-for-byte intact, even if the new identity unlinks them.
-            peer_files, peer_archives = media_guard_state(self.library, rows, owners - {card_id})
+            # A ReadPair tracks its own images through turns. Front-only and
+            # legacy reads need the same commit checks as the other passes.
+            guarded_files = owners - {card_id} if observed or reader_images.managed_pair(row) else owners
+            peer_files, peer_archives = media_guard_state(self.library, rows, guarded_files)
+            if card_id in guarded_files and not any(r["card_id"] == card_id for r in peer_archives):
+                raise ApiError("Restore the saved scan before reading it.", HTTPStatus.CONFLICT)
 
             def retire_unsupported_quote() -> None:
                 # A repeat cannot validate an old quote when the guide has gained a competing edition.
@@ -1159,12 +1187,11 @@ class CardOpsMixin:
                         continue
                     if not scanner_evidence.intact_crop(self.library, row, side):
                         raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
-                    capture.keep_original(self.library, rel)
                     if observed:
+                        capture.keep_original(self.library, rel)
                         observed.turn(rel, deg)
                     else:
-                        activity.require_editable(self.library, [rel], rows, subjects={card_id})
-                        capture.rotate_saved(path, deg)
+                        _turn_with_receipt(self.library, row, rows, side, deg, saved, peer_files)
                     scanner_evidence.record_crop(self.library, row, side)
                     rotated = True
 
@@ -1173,6 +1200,8 @@ class CardOpsMixin:
                     observed.record(row)
                 elif row.get(reader_images.MEDIA) and rotated:
                     reader_images.bind(self.library, row)
+                if rotated and not observed:
+                    peer_archives = _turned_sources(peer_archives, row)
                 missing_msg = "year, maker, card number or player is missing"
                 row["identify_note"] = note if note else ("" if new_code else missing_msg)
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
@@ -1238,19 +1267,18 @@ class CardOpsMixin:
             activity.require_unshared(self.library, rows, guarded)
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
-            if not intact_sources(self.library, row):
+            files, intact = media_guard_state(self.library, rows, guarded)
+            if not any(r["card_id"] == card_id for r in intact):
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             approvals = approved_turns(self.library, rows, {card_id})
             with activity.media(self.library, activity.image_paths([row], [side]), editing=rows) as saved:
                 page_history.remember(self.library, row)
-                capture.keep_original(self.library, row[f"{side}_file"])
-                path = self.library / row[f"{side}_file"]
-                activity.require_editable(self.library, [row[f"{side}_file"]], rows, subjects={card_id})
-                capture.rotate_saved(path, degrees)
+                _turn_with_receipt(self.library, row, rows, side, degrees, saved, files)
                 scanner_evidence.record_crop(self.library, row, side)
                 if row.get(reader_images.MEDIA):
                     reader_images.bind(self.library, row)
+                intact = _turned_sources(intact, row)
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
@@ -1258,7 +1286,8 @@ class CardOpsMixin:
                 receipt = activity.commit(
                     self.library, f"Rotated {side}", (columns, rows), focus=card_id, subjects=[card_id], images=saved,
                     before_commit=identity_review.commit_guard(
-                        self.library, rows, guarded, edited=saved, review_pages=measured))
+                        self.library, rows, guarded, edited=saved, review_pages=measured,
+                        files=files, intact=intact))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def swap_card(self, card_id: str, version=None) -> dict:
