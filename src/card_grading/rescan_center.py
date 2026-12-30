@@ -47,6 +47,7 @@ from card_grading.app_cards import (
     feed_change,
     feed_dimensions,
     open_comparison,
+    reconcile_measurement_groups,
     remeasure_groups,
     same_card,
 )
@@ -704,9 +705,11 @@ def resolve(app, options: dict) -> dict:
             draft = identity_drafts.current(app.library, row, identity_drafts.records(app.library, ids=[cid]))
             row.update(second_look="", duplicate="", same_as="", rescan_target="", rescan_stamp="", rescan_code="",
                        rescan_reason="", rescan_suggestion="")
+            before = [r.copy() for r in rows]
             detached = duplicates.mark_same_codes(rows)
-            if detached:
-                remeasure_groups(app.library, rows, detached)
+            changed = reconcile_measurement_groups(app.library, before, rows, detached)
+            if changed:
+                remeasure_groups(app.library, rows, changed, prior=before)
             if row.get("same_as"):
                 row["duplicate"] = duplicates.COPY
 

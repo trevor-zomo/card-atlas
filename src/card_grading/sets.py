@@ -1239,7 +1239,7 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
             detached_peers = duplicates.linked_owners(probed, detached)
             for rel, stamp in _snapshot_media_stamps(resolved_root, probed, detached_peers).items():
                 observed_stamps.setdefault(rel, stamp)
-            to_remeasure = app_cards.measurement_group_changes(resolved_root, rows, staged, detached)
+            to_remeasure = app_cards.reconcile_measurement_groups(resolved_root, rows, staged, detached)
             if to_remeasure:
                 # A correction can detach a later rescan from an original whose
                 # first pass is still awaiting review. Do not silently remeasure it.

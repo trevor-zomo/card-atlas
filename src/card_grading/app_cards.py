@@ -1137,15 +1137,23 @@ def measurement_group_ids(library: Path, rows: list[dict], *,
             for cid, group in _measurement_group_map(library, rows, protected=protected).items()}
 
 
-def measurement_group_changes(library: Path, before: list[dict], after: list[dict],
-                              candidates: set[str] | None = None) -> set[str]:
-    """Return cards whose non-protected measurement group membership actually changed."""
+def reconcile_measurement_groups(library: Path, before: list[dict], after: list[dict],
+                                 candidates: set[str] | None = None) -> set[str]:
+    """Withdraw readings from departed protected passes and return the loose scans to remeasure.
+
+    Correcting a name or number can separate a confirmed repeat. A protected
+    repeat was already excluded from the loose measurement set, so comparing
+    that set alone can release an old joint result when the link disappears.
+    """
     if candidates is not None and not candidates:
         return set()
     m_before = measurement_group_ids(library, before)
     m_after = measurement_group_ids(library, after)
     ids = candidates if candidates is not None else {r["card_id"] for r in before} | {r["card_id"] for r in after}
-    return {cid for cid in ids if m_before.get(cid, []) != m_after.get(cid, [])}
+    changed = {cid for cid in ids if m_before.get(cid, []) != m_after.get(cid, [])}
+    derived, _ = protection.separated_derived_peers(library, before, after, same_card(before), same_card(after))
+    protection.withdraw_measurements(after, derived)
+    return changed | derived
 
 
 def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
@@ -1257,6 +1265,9 @@ def fix_sides(library: Path, rows: list[dict], *, owners: list[dict] | None = No
         for row in swapped:
             sides_changed(row, read_again=True)
     if swapped:
+        before = [r.copy() for r in rows]
         duplicates.mark_look_alikes(library, rows, again=True)
-        duplicates.mark_same_codes(rows)
+        if detached := duplicates.mark_same_codes(rows):
+            # This low-level repair leaves changed readings for the next assessment.
+            protection.withdraw_measurements(rows, reconcile_measurement_groups(library, before, rows, detached))
     return len(swapped)

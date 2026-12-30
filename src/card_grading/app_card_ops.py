@@ -75,6 +75,7 @@ from card_grading.app_cards import (
     measurement_group_ids,
     pass_issue,
     photo_groups,
+    reconcile_measurement_groups,
     remeasure_groups,
     same_card,
     sides_changed,
@@ -1091,8 +1092,7 @@ class CardOpsMixin:
                     page_history.remember(self.library, candidate)
                 if observed:
                     observed.will_turn(saved, rotations, row)
-                before = same_card(rows)
-                m_before = measurement_group_ids(self.library, rows) if before else {}
+                before_rows = [r.copy() for r in rows]
                 previous_quote = prices.quote_identity(row)
                 row.update(candidate)
                 for side, deg in rotations.items():
@@ -1131,22 +1131,16 @@ class CardOpsMixin:
                     # identical file pair cannot confirm which copy was handled.
                     duplicates.hold(row, "Compare both faces and wear. Confirm the physical copy before linking.")
                 duplicates.mark_same_codes(rows)
-                after = same_card(rows)
-                m_after = measurement_group_ids(self.library, rows) if after else {}
-                to_measure = {
-                    other["card_id"] for other in rows
-                    if [scan["card_id"] for scan in before.get(other["card_id"], [])]
-                    != [scan["card_id"] for scan in after.get(other["card_id"], [])]
-                    and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], [])
-                }
+                to_measure = reconcile_measurement_groups(self.library, before_rows, rows)
                 if rotated:
+                    m_after = measurement_group_ids(self.library, rows)
                     row["image_revision"] = uuid.uuid4().hex
                     grader.clear_grade_from_row(row)
                     to_measure.update(m_after.get(card_id, [card_id]) if not protection.held(row) else (card_id,))
                 measured = set()
                 if to_measure:
                     shared_before = activity.shared_images(self.library, rows)
-                    remeasure_groups(self.library, rows, to_measure, turned_groups=approvals)
+                    remeasure_groups(self.library, rows, to_measure, turned_groups=approvals, prior=before_rows)
                     measured = identity_review.measured_targets(rows, to_measure, shared_before)
                 guarded = identity_review.linked_owners(rows, {card_id} | measured)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,

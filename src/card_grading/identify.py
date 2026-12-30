@@ -1033,7 +1033,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     row[ALERT_COLUMN] = alert(row)
         working = [row.copy() if row["card_id"] in immutable else row for row in current]
         detached = duplicates.mark_same_codes(working) - immutable
-        to_measure.update(app_cards.measurement_group_changes(library, before, current, detached))
+        to_measure.update(app_cards.reconcile_measurement_groups(library, before, current, detached))
         # A new identity can detach a scan or change which peer measurements
         # are used. Include both groupings, even when a peer was not a read target.
         measured = identity_review.measured_targets(current, to_measure, shared_before)
