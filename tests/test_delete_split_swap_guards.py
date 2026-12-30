@@ -435,8 +435,9 @@ def test_protected_peer_departure_preserves_independent_manual_hold_and_clears_s
     assert "grading_hold" not in rec_after and "hold_run" not in rec_after and "group" not in rec_after
 
 
-@pytest.mark.parametrize("action", ["delete", "split_update", "split_bulk"])
-def test_protected_peer_departure_does_not_reaffirm_tampered_independently_sealed_owner(tmp_path, action):
+@pytest.mark.parametrize("action", ["delete", "split_update", "split_bulk", "swap"])
+@pytest.mark.parametrize("copy_seal", [True, False])
+def test_protected_peer_departure_does_not_reaffirm_tampered_independently_sealed_owner(tmp_path, action, copy_seal):
     lib = tmp_path / action
     lib.mkdir()
     app.save_settings(lib, {"auto": False, "notify": False})
@@ -454,10 +455,16 @@ def test_protected_peer_departure_does_not_reaffirm_tampered_independently_seale
         assert api.measure_card("Box1-0001")["measurement_run"]["saved"] == 1
         before_seal = _by_id(lib)["Box1-0001"][scan_backing.MEASURE_MEDIA]
         assert before_seal and "|" not in before_seal
+        if copy_seal:
+            cols, rows = app.read_catalogue(lib)
+            next(r for r in rows if r["card_id"] == peer["card_id"])[scan_backing.MEASURE_MEDIA] = before_seal
+            app.write_catalogue(lib, cols, rows)
         # Tamper owner's working JPEG on disk with a different valid image.
         _make_face(91).save(lib / owner["front_file"], dpi=(600, 600), quality=95)
         if action == "delete":
             api.delete_card("Box1-0002")
+        elif action == "swap":
+            api.swap_card("Box1-0002")
         elif action == "split_update":
             api.update_card("Box1-0002", {"duplicate": duplicates.COPY})
         else:

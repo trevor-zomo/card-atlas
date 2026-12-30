@@ -411,7 +411,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         # result on the loose scan. Require the remaining evidence to stand
         # alone even before the operator separates or deletes the repeat.
         protected_groups = {r["card_id"]: captures for root, captures in all_captures.items()
-                            if len(captures) > 1 and (root not in blocked or blocked[root] == scan_backing.RECHECK)
+                            if len(captures) > 1 and (root not in blocked
+                                                      or blocked[root] in scan_backing.MEASUREMENT_RECHECKS)
                             for r in captures if protection.held(r)}
         if protected_groups:
             for member in protection.derived_peers(library, rows, set(protected_groups), groups=protected_groups):

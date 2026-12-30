@@ -252,7 +252,7 @@ def missing_contributor(library, row: dict, group: list[dict]) -> bool:
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
                           surviving: list[dict], blocked_ids: set[str], *,
                           preserve_tampered_own: bool = False) -> bool:
-    from card_grading import grader, scan_backing
+    from card_grading import scan_backing
 
     rev = member.get("measurement_revision") or ""
     rev_excludes_blocked = False
@@ -276,29 +276,25 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
     if (raw_media and not media) or (raw_backing and not backing):
         return True
 
-    # Older linked records sometimes copied the original's single-pass
-    # receipt. Only the owner can validate it against its own ID, files,
-    # calibration and readings. A copy on the protected peer supplies no
-    # evidence for either card and cannot invalidate a proven single pass.
-    if (len(media) == 1 and (not rev or rev_excludes_blocked)
-            and not member.get(scan_backing.MERGED_TIPS) and not member.get(scan_backing.UNVERIFIED_TIPS)
-            and grader.measurement_binding(library, member) == (raw_media, False)
-            and receipts_within_group(library, member, [member], check_individual=True)):
-        return False
-
+    # Linked rows may carry a copy of the same reading. Establish ownership
+    # from the bound inputs of each participant. Mere equality with a field
+    # on a protected row cannot identify a contributor or clear a media hold.
     if media:
         linked = len(media) > 1
         if any(tok in media for s in blocked_prior
                for tok in _measurement_tokens_for(library, s, member, linked=linked)):
             return True
-        if any(s.get(scan_backing.MEASURE_MEDIA) == raw_media for s in blocked_prior):
-            return True
 
     if backing:
         if any(scan_backing.assessment_key(s, member) in backing for s in blocked_prior):
             return True
-        if any(s.get(scan_backing.ASSESSMENT) == raw_backing for s in blocked_prior):
-            return True
+
+    # An unresolved history entry cannot disambiguate a shared receipt.
+    if rev and not rev_excludes_blocked and any(
+        (media and s.get(scan_backing.MEASURE_MEDIA) == raw_media)
+        or (backing and s.get(scan_backing.ASSESSMENT) == raw_backing) for s in blocked_prior
+    ):
+        return True
 
     if (len(backing) > 1 or member.get(scan_backing.MERGED_TIPS) or member.get(scan_backing.UNVERIFIED_TIPS)):
         if len(media) < 2:
