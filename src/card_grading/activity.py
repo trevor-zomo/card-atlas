@@ -13,6 +13,7 @@ import datetime
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import uuid
 from collections.abc import Callable
@@ -95,14 +96,20 @@ def _path(library: Path, rel: str) -> Path:
     return path
 
 
-def _images(library: Path, paths, db=None) -> dict:
+def _images(library: Path, paths, db=None, *, readonly: list[str] | None = None) -> dict:
     result = {}
     for rel in paths:
         path = _path(library, rel)
         if not path.exists():
             result[rel] = ""
             continue
-        data = path.read_bytes()
+        with path.open("rb") as stream:
+            # Different files can have identical bytes. Owner-write belongs
+            # to the original's path, not the deduplicated activity image.
+            if (readonly is not None and Path(rel).parts[0] == "originals"
+                    and not os.fstat(stream.fileno()).st_mode & stat.S_IWUSR):
+                readonly.append(rel)
+            data = stream.read()
         key = hashlib.sha256(data).hexdigest()
         if db is not None:
             db.execute("INSERT OR IGNORE INTO activity_images VALUES (?, ?)", (key, data))
@@ -110,20 +117,41 @@ def _images(library: Path, paths, db=None) -> dict:
     return result
 
 
-def write_image(path: Path, data: bytes) -> None:
+def write_image(path: Path, data: bytes, *, readonly: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
             stream.write(data)
             stream.flush()
+            if readonly:
+                # Only remove permissions, and only on our unpublished copy.
+                os.fchmod(stream.fileno(), os.fstat(stream.fileno()).st_mode & stat.S_IRUSR)
             os.fsync(stream.fileno())
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
 
 
-def _restore(library: Path, images: dict) -> None:
+def _readonly_originals(paths, images: dict) -> set[str]:
+    if (not isinstance(paths, list)
+            or any(not isinstance(path, str) or Path(path).parts[:1] != ("originals",) or not images.get(path)
+                   for path in paths)):
+        raise ApiError("Check the saved original file record before recovery.", HTTPStatus.CONFLICT)
+    return set(paths)
+
+
+def _pending_readonly(raw: str | None, images: dict) -> set[str]:
+    if raw is None:   # Legacy journal, or all originals were writable.
+        return set()
+    try:
+        paths = json.loads(raw)
+    except (ValueError, TypeError) as error:
+        raise ApiError("Check the saved original file record before recovery.", HTTPStatus.CONFLICT) from error
+    return _readonly_originals(paths, images)
+
+
+def _restore(library: Path, images: dict, *, readonly: set[str] | None = None) -> None:
     for rel, digest in images.items():
         path = _path(library, rel)
         if not digest:
@@ -133,7 +161,10 @@ def _restore(library: Path, images: dict) -> None:
         if not saved or hashlib.sha256(saved[0][0]).hexdigest() != digest:
             raise ApiError("The saved scan is missing or damaged. Restore the library backup.", HTTPStatus.CONFLICT)
         if not path.exists() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            write_image(path, saved[0][0])
+            if readonly and rel in readonly:
+                write_image(path, saved[0][0], readonly=True)
+            else:
+                write_image(path, saved[0][0])
     for rel in images:   # what an interrupted swap had put aside: the next swap would take it for the other side
         path = _path(library, rel)
         path.with_name(path.name + ".swap").unlink(missing_ok=True)
@@ -141,10 +172,12 @@ def _restore(library: Path, images: dict) -> None:
 
 def recover(library: Path) -> None:
     """Called under the library lock on startup and after an interrupted media change."""
-    pending = catalogue.review_data(library, "SELECT files FROM image_recovery")
+    pending = catalogue.review_data(
+        library, "SELECT files, (SELECT value FROM meta WHERE key='image_recovery_readonly') FROM image_recovery")
     if pending:
         images = json.loads(pending[0][0])
-        _restore(library, images)
+        readonly = _pending_readonly(pending[0][1], images)
+        _restore(library, images, readonly=readonly)
 
         def done(db):
             db.execute("DELETE FROM image_recovery")
@@ -170,9 +203,12 @@ def media(library: Path, paths, *, keep=True):
 
     def begin(db):
         known = {digest for (digest,) in db.execute("SELECT digest FROM activity_images")}
-        saved.update(_images(library, sorted(paths), db))
+        readonly = []
+        saved.update(_images(library, sorted(paths), db, readonly=readonly))
         fresh.update(set(saved.values()) - known)
         db.execute("INSERT INTO image_recovery VALUES (1, ?)", (json.dumps(saved),))
+        if readonly:
+            db.execute("INSERT INTO meta VALUES ('image_recovery_readonly', ?)", (json.dumps(readonly),))
 
     catalogue.commit_review(library, begin)
     try:
@@ -365,7 +401,10 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
             review(db)
         after = _metadata(db, ids) if review else before
         photos = _images(library, images) if images else {}
+        readonly = []
         if images:
+            if modes := db.execute("SELECT value FROM meta WHERE key='image_recovery_readonly'").fetchone():
+                readonly = sorted(_pending_readonly(modes[0], images))
             db.execute("DELETE FROM image_recovery")
         if not deltas and before == after and (images or {}) == photos and not run_id:
             return
@@ -387,6 +426,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
         first = focus if focus in ids else next(iter(cards), "")
         player = (new.get(first) or {}).get("player") or (old.get(first) or {}).get("player") or ""
         payload = {"cards": cards, "originals": images or {}, "images": photos}
+        if readonly:
+            payload["readonly_originals"] = readonly
         if retained_pairs:
             payload["retained_pairs"] = retained_pairs
         _event(db, event_id, kind, title, cards, first, player, payload, run_id)
@@ -613,7 +654,8 @@ def undo(app, options: dict) -> dict:
                    cards, event["card_id"], event["player"], undo_record)
 
         with media(library, saved["images"]):
-            _restore(library, saved["originals"])
+            readonly = _readonly_originals(saved.get("readonly_originals", []), saved["originals"])
+            _restore(library, saved["originals"], readonly=readonly)
             # Undo can restore a previous link, or bring back a removed member.
             # Its earlier decision is no substitute for the original feeder record.
             from card_grading import copy_positions

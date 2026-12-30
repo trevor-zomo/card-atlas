@@ -168,6 +168,12 @@ CREATE TABLE IF NOT EXISTS image_recovery (
     slot INTEGER PRIMARY KEY CHECK(slot=1),
     files TEXT NOT NULL
 );
+-- Keep the flat recovery map readable by older clients. Its optional
+-- companion must expire in the same transaction even on an older client.
+CREATE TRIGGER IF NOT EXISTS clear_image_recovery_modes
+AFTER DELETE ON image_recovery BEGIN
+    DELETE FROM meta WHERE key='image_recovery_readonly';
+END;
 CREATE TABLE IF NOT EXISTS cards (
     seq INTEGER PRIMARY KEY,
     card_id TEXT NOT NULL DEFAULT '',
