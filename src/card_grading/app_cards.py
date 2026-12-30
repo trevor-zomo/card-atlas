@@ -288,7 +288,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
                               "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
-                              "front_page_pixels", "back_page_pixels", "protected_input_sha256", "prior_pages",
+                              "front_page_pixels", "back_page_pixels", "protected_input_sha256",
+                              "protected_pair_sha256", "prior_pages",
                               "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
                               scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, reader_images.MEDIA,
                               "inherited_set", duplicates.MOVED_COLUMN)}

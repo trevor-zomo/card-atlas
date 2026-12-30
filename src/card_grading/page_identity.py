@@ -279,6 +279,14 @@ class _Index:
                 if crop and key and crop != key}
 
 
+def protected_pair_key(row: dict) -> str:
+    """Restrict a known two-source repair to this exact pair, including past copies of either input."""
+    keys = [row.get(side + "_input_sha256") or "" for side in SIDES]
+    if any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in keys):
+        return ""
+    return hashlib.sha256("".join(sorted(keys)).encode()).hexdigest()
+
+
 def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
                      index: _Index | None = None, prefer: set[str] | None = None) -> dict[str, dict[str, str]]:
     """Map reused input digests to their owners. Compare exact files or full rasters, never similar artwork."""
@@ -301,17 +309,23 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
     for tier in tiers:
         for row in tier:
             cid = row["card_id"]
-            marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL else ""
             raw = [row.get(side + "_input_sha256") for side in SIDES]
+            pair = row.get("protected_pair_sha256")
+            marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL and not pair else ""
             for i in (0, 1):
                 if marked and raw[i] != marked:
                     continue
                 for key in (index.sources.get(cid, ("", ""))[i], index.crops.get(cid, ("", ""))[i]):
                     record_owner(key, cid)
+            # Keep the old digest blank for a protected pair. Older readers
+            # then conservatively hold both. An exact two-source receipt can
+            # exclude unrelated loose images removed during the repair.
+            both = row["protection"] != protection.MANUAL and pair and pair == protected_pair_key(row)
             for face in index.earlier.owners.get(cid, ()):
-                if not marked or marked == face.raw:
-                    for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
-                        record_owner(key, cid)
+                if (marked and marked != face.raw) or (both and face.raw not in raw):
+                    continue
+                for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
+                    record_owner(key, cid)
     copies = {}
     for row in rows:
         cid = row["card_id"]

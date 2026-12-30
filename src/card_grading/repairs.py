@@ -605,6 +605,22 @@ def _check_ownership(library: Path, rows: list[dict], selected: list[dict],
     activity.require_unshared(library, projected, involved)
 
 
+def _protect_replacement(row: dict, side: str, incoming: bool, status: str) -> None:
+    """Preserve specific protected inputs without transferring a stale one-face restriction."""
+    if (not protection.held(row) or status == protection.MANUAL
+            or (incoming and row["protection"] == protection.REUSED)):
+        row["protection"] = status
+    marked = row.get("protected_input_sha256")
+    if not marked:
+        return
+    other = "back" if side == "front" else "front"
+    retained = marked == row.get(other + "_input_sha256")
+    if incoming and retained and row["protection"] != protection.MANUAL:
+        row["protected_pair_sha256"] = page_identity.protected_pair_key(row)
+    if incoming or not retained or row["protection"] == protection.MANUAL:
+        row["protected_input_sha256"] = ""
+
+
 def _repair_sources(library, selected, proposal):
     """Move the source reference with an exchanged face. Never silently opt a card back into grading."""
     writes = {}
@@ -618,30 +634,25 @@ def _repair_sources(library, selected, proposal):
             if row.get(backing) or (donor and donor.get(backing)):
                 row[backing] = donor.get(backing, "") if donor else ""
         digest = proposal.side + "_input_sha256"
+        if row.get("protected_pair_sha256"):
+            row["protected_pair_sha256"] = ""
         if donor:
             if row.get(digest) or capture.keeps_uploads(row) or donor.get(digest):
                 row[digest] = donor.get(digest, "")
             if row.get(key) or donor.get(key):
                 row[key] = donor.get(key) or ""
             if protection.held(donor):
-                if not protection.held(row) or donor["protection"] == protection.MANUAL:
-                    row["protection"] = donor["protection"]
-                if row.get("protected_input_sha256") and (
-                        row["protection"] == protection.MANUAL
-                        or row["protected_input_sha256"] not in (
-                            row.get("front_input_sha256"), row.get("back_input_sha256"))):
-                    row["protected_input_sha256"] = ""
+                marked = donor.get("protected_input_sha256")
+                retained = "front" if proposal.side == "back" else "back"
+                incoming = (donor["protection"] == protection.MANUAL or not marked
+                            or marked == donor.get(digest) or marked != donor.get(retained + "_input_sha256"))
+                _protect_replacement(row, proposal.side, incoming, donor["protection"])
         else:
             # A retake belongs to this library even if the original load did
             # not archive its pages. Keep the exact upload apart from the crop.
             row[digest] = hashlib.sha256(proposal.replacement).hexdigest()
             if proposal.protected or protection.held(row):
-                row["protection"] = row.get("protection") or protection.DETECTED
-                if row.get("protected_input_sha256") and (
-                        proposal.protected or row["protection"] == protection.MANUAL
-                        or row["protected_input_sha256"] not in (
-                            row.get("front_input_sha256"), row.get("back_input_sha256"))):
-                    row["protected_input_sha256"] = ""
+                _protect_replacement(row, proposal.side, proposal.protected, protection.DETECTED)
             with Image.open(io.BytesIO(proposal.replacement)) as image:
                 suffix = capture.SOURCE_EXTENSIONS[image.format]
                 row[proposal.side + "_page_pixels"] = row[digest] + ":" + page_identity.raster(image)

@@ -598,9 +598,10 @@ class CardOpsMixin:
             change(row)
             protection_changed = was_protected != protection.held(row)
             protection_updated = protection.held(row) and row["protection"] != previous_protection
-            if ((protection_changed or row.get("protection") == protection.MANUAL)
-                    and row.get("protected_input_sha256")):
-                row["protected_input_sha256"] = ""
+            if protection_changed or row.get("protection") == protection.MANUAL:
+                for field in ("protected_input_sha256", "protected_pair_sha256"):
+                    if row.get(field):
+                        row[field] = ""
             repeated = set()
             if protection_updated:
                 repeated = protection.mark_repeats(self.library, rows, {card_id}) or set()
