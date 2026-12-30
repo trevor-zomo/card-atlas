@@ -146,7 +146,7 @@ struct GuidedSessionView: View {
         let readIssue = item.scanID.flatMap { store.pendingReadIssue(for: $0) } ?? store.pendingReadIssue(for: item.cardID)
         let blocked = ownershipIssue != nil || readIssue != nil
             || original?.gradeReview?.action == "verify" || scan?.gradeReview?.action == "verify"
-        let macOutcome = scan.flatMap { store.directedMacReadOutcome(scanID: $0.cardId, originalID: item.cardID) }
+        let macOutcome = scan.flatMap { store.visibleDirectedMacReadOutcome(scanID: $0.cardId, originalID: item.cardID) }
         return VStack(alignment: .leading, spacing: 12) {
             SectionCard(padding: 16) {
                 if let original {
@@ -216,10 +216,7 @@ struct GuidedSessionView: View {
                             if macOutcome.needsReconciliation {
                                 Button("Check Jobs & refresh") {
                                     perform {
-                                        _ = await store.reconcileMacRescanRead(
-                                            scanID: macOutcome.target.scanID,
-                                            originalID: macOutcome.target.originalID
-                                        )
+                                        _ = await store.reconcileMacRescanRead(target: macOutcome.target)
                                     }
                                 }
                                 .buttonStyle(.tonal)

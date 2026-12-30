@@ -6696,6 +6696,493 @@ struct LanesTests {
             #expect(finished.confirmed == ["A"] && LaneServer.requests(to: "/api/quick-review").count == 1)
         }
     }
+
+    @MainActor @Test("Pending match resolution guards unsaved pair reviews, unresolved or running Mac reads and on-device reads")
+    func resolveRescanGuardsPendingReads() async throws {
+        try await withStore { store in
+            let data = directedLibrary()
+            let matchRoute = "/api/rescans/match"
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let client = try #require(store.client)
+            let scan = try #require(store.card(withId: "repeat"))
+
+            // 1. Unsaved pair review blocks resolveRescan(separate) before any POST.
+            store.unsavedPairReviews["repeat"] = AppStore.UnsavedPairReview(
+                imageStamp: scan.imageStamp, frontFile: scan.frontFile, backFile: scan.backFile,
+                pending: true, editVersion: scan.editVersion, deviceReviewVersion: "pair-v1", readBy: "Mac"
+            )
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            #expect(LaneServer.requests(to: matchRoute).isEmpty)
+            store.unsavedPairReviews.removeAll()
+
+            // 2. Running directed Mac read / readingSavedIdentities blocks resolveRescan.
+            let running = directedJob(10, marker: "a", state: "running")
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, running) : (200, data) }
+            let plan1 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first"))
+            try await store.readOnMac(plan1)
+            #expect(store.readingSavedIdentities)
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            #expect(LaneServer.requests(to: matchRoute).isEmpty)
+
+            // 3. Superseded directed Mac read blocks resolveRescan until reconciled.
+            let unrelated = job(11, "Prices", lane: "work", kind: "tool", state: "done", message: "Done")
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":\#(unrelated),"queue":null}"#) : (200, data)
+            }
+            await store.refreshJobs()
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first")?.kind == .superseded)
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            #expect(LaneServer.requests(to: matchRoute).isEmpty)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":null,"queue":null}"#) : (200, data)
+            }
+            #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first"))
+
+            // 4. Uncertain (lost reply) directed Mac read blocks resolveRescan.
+            let plan2 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first"))
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : (URLError.timedOut.rawValue, "") }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan2) }
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            #expect(LaneServer.requests(to: matchRoute).isEmpty)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":null,"queue":null}"#) : (200, data)
+            }
+            #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first"))
+
+            // 5. Finished identities poll without refreshed snapshot (!macReadSnapshotIsCurrent) blocks resolveRescan.
+            let finishedRead = directedJob(12, marker: "b", state: "done", cardIds: ["repeat"])
+            let withFinished = data.replacingOccurrences(of: #""work":null"#, with: #""work":\#(finishedRead)"#)
+            store.takeLanes(of: try JSONDecoder().decode(AppState.self, from: Data(withFinished.utf8)))
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            #expect(LaneServer.requests(to: matchRoute).isEmpty)
+            LaneServer.handler = { _, _, _ in (200, data) }
+            await store.refresh()
+
+            // 6. On-device reading and offline state block resolveRescan.
+            store.deviceReadingCardIds.insert("repeat")
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            store.deviceReadingCardIds.remove("repeat")
+            store.connectionStatus = .offline("Offline")
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, approval: nil, using: client) }
+            store.connectionStatus = .online
+            #expect(LaneServer.requests(to: matchRoute).isEmpty)
+
+            // Positive 1: Clean pending match can be kept separate.
+            let currentClient = try #require(store.client)
+            let currentScan = try #require(store.card(withId: "repeat"))
+            LaneServer.handler = { _, path, _ in
+                path == matchRoute ? (200, #"{"card_id":"repeat","linked":false,"activity_id":"sep-1"}"#) : (200, data)
+            }
+            let separated = try await store.resolveRescan(currentScan, approval: nil, using: currentClient)
+            #expect(!separated.linked && separated.activityID == "sep-1")
+            #expect(LaneServer.requests(to: matchRoute).count == 1)
+            #expect(LaneServer.requests(to: matchRoute).first?["decision"] as? String == "separate")
+
+            // Positive 2: Pending match with a persisted server pair warning (no unsavedPairReviews) remains separable.
+            let persistedWarning = data.replacingOccurrences(
+                of: #""second_look":"yes""#,
+                with: #""second_look":"review","read_warning":"Different names appear on the two faces.","grade_review":{"action":"verify","ai_paused":true}"#
+            )
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(persistedWarning.utf8))
+            let warnedScan = try #require(store.card(withId: "repeat"))
+            LaneServer.handler = { _, path, _ in
+                path == matchRoute ? (200, #"{"card_id":"repeat","linked":false,"activity_id":"sep-2","check_pair":true}"#) : (200, persistedWarning)
+            }
+            let keptWarned = try await store.resolveRescan(warnedScan, approval: nil, using: currentClient)
+            #expect(!keptWarned.linked && keptWarned.checkPair == true)
+            #expect(LaneServer.requests(to: matchRoute).count == 2)
+        }
+    }
+
+    @MainActor @Test("Bulk keep-separate rejects the entire batch before any API call when any card has a pending read issue")
+    func bulkDuplicatesRejectsPendingReadIssues() async throws {
+        try await withStore { store in
+            let fixture = #"""
+            {"library":"my_cards","home":{"source":{"key":"mac","label":"Mac","host":"Office","name":"my_cards"},
+             "tasks":[],"recent":[],"batch":"one","boxes":[]},
+             "cards":[
+               {"card_id":"O1","batch":"one","player":"Orig One","front_file":"o1f.jpg","back_file":"o1b.jpg","edit_version":"o1"},
+               {"card_id":"O2","batch":"one","player":"Orig Two","front_file":"o2f.jpg","back_file":"o2b.jpg","edit_version":"o2"},
+               {"card_id":"A","batch":"one","player":"First","same_as":"O1","front_file":"af.jpg","back_file":"ab.jpg","edit_version":"a"},
+               {"card_id":"B","batch":"one","player":"Second","same_as":"O2","front_file":"bf.jpg","back_file":"bb.jpg","edit_version":"b"},
+               {"card_id":"C","batch":"two","player":"Third","same_as":"O1","front_file":"cf.jpg","back_file":"cb.jpg","edit_version":"c"}
+             ],
+             "jobs":{"scan":null,"work":null}}
+            """#
+            let endpoint = "/api/duplicates/confirm"
+            LaneServer.handler = { _, path, _ in (200, path == endpoint ? #"{"changed":2}"# : fixture) }
+            await store.refresh()
+            store.selectedFilter = .undecided
+            store.selectedCardBatch = "one"
+            let batchSelection = try #require(DuplicateSelection(
+                cards: store.filteredCards, source: store.collectionSource, libraryKey: store.state.home?.source.key
+            ))
+            #expect(store.filteredCards.map(\.id) == ["A", "B"])
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) == nil)
+
+            // 1. Unsaved pair review on one card in the batch rejects the entire batch with zero POSTs.
+            let cardB = try #require(store.card(withId: "B"))
+            store.unsavedPairReviews["B"] = AppStore.UnsavedPairReview(
+                imageStamp: cardB.imageStamp, frontFile: cardB.frontFile, backFile: cardB.backFile,
+                pending: false, editVersion: cardB.editVersion, deviceReviewVersion: nil, readBy: "Mac"
+            )
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) != nil)
+            await store.decideDuplicates(batchSelection, duplicate: "copy")
+            #expect(LaneServer.requests(to: endpoint).isEmpty)
+            store.unsavedPairReviews.removeAll()
+
+            // 2. Unsaved pair review on a card's sameAs target rejects the batch with zero POSTs.
+            let cardO2 = try #require(store.card(withId: "O2"))
+            store.unsavedPairReviews["O2"] = AppStore.UnsavedPairReview(
+                imageStamp: cardO2.imageStamp, frontFile: cardO2.frontFile, backFile: cardO2.backFile,
+                pending: false, editVersion: cardO2.editVersion, deviceReviewVersion: nil, readBy: "Mac"
+            )
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) != nil)
+            await store.decideDuplicates(batchSelection, duplicate: "copy")
+            #expect(LaneServer.requests(to: endpoint).isEmpty)
+            store.unsavedPairReviews.removeAll()
+
+            // 3. On-device reading on one card in the batch rejects the entire batch.
+            store.deviceReadingCardIds.insert("A")
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) != nil)
+            await store.decideDuplicates(batchSelection, duplicate: "copy")
+            #expect(LaneServer.requests(to: endpoint).isEmpty)
+            store.deviceReadingCardIds.remove("A")
+
+            // 4. Running Mac identity read blocks the entire batch.
+            let runningRead = job(7, "Read on this Mac", lane: "work", kind: "identities", state: "running")
+            let withRunning = fixture.replacingOccurrences(of: #""work":null"#, with: #""work":\#(runningRead)"#)
+            store.takeLanes(of: try JSONDecoder().decode(AppState.self, from: Data(withRunning.utf8)))
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) != nil)
+            await store.decideDuplicates(batchSelection, duplicate: "copy")
+            #expect(LaneServer.requests(to: endpoint).isEmpty)
+
+            // 5. Terminal identities read before state snapshot catches up blocks the batch.
+            let doneRead = job(7, "Read on this Mac", lane: "work", kind: "identities", state: "done")
+            let withDone = fixture.replacingOccurrences(of: #""work":null"#, with: #""work":\#(doneRead)"#)
+            store.takeLanes(of: try JSONDecoder().decode(AppState.self, from: Data(withDone.utf8)))
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) != nil)
+            await store.decideDuplicates(batchSelection, duplicate: "copy")
+            #expect(LaneServer.requests(to: endpoint).isEmpty)
+
+            // Positive: After refresh clears the Mac read snapshot and only an unrelated box has an unsaved review, box one posts.
+            await store.refresh()
+            let cardC = try #require(store.card(withId: "C"))
+            store.unsavedPairReviews["C"] = AppStore.UnsavedPairReview(
+                imageStamp: cardC.imageStamp, frontFile: cardC.frontFile, backFile: cardC.backFile,
+                pending: false, editVersion: cardC.editVersion, deviceReviewVersion: nil, readBy: "Mac"
+            )
+            #expect(store.duplicateBatchIssue(for: store.filteredCards) == nil)
+            await store.decideDuplicates(batchSelection, duplicate: "copy")
+            let sent = LaneServer.requests(to: endpoint)
+            #expect(sent.count == 1)
+            #expect((sent.first?["card_ids"] as? [String]) == ["A", "B"])
+        }
+    }
+
+    @MainActor @Test("Rotate and swap cannot silently release unsaved pair reviews while deliberate repair and settled holds remain operable")
+    func transformScanPreservesUnsavedPairReviewsAndAllowsLegitimateSettlement() async throws {
+        // Part 1: Failed device review blocks rotate/swap and preserves Quick Review, keep separate and grading holds;
+        // failed repair keeps the hold while deliberate repair settles it.
+        try await withStore { store in
+            try prepareRead(store, Self.crossed(), reply: "", status: URLError.timedOut.rawValue)
+            #expect(await store.readCardOnDevice("A1") == false)
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+            let card = try #require(store.card(withId: "A1"))
+            #expect(!store.canTransformScan(card))
+
+            LaneServer.forget()
+            await store.rotateCard("A1", side: "front", degrees: 90)
+            await store.swapCard("A1")
+            #expect(LaneServer.requests(to: "/api/card/A1/rotate").isEmpty)
+            #expect(LaneServer.requests(to: "/api/card/A1/swap").isEmpty)
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+
+            // Quick Review, grading and identity edits remain blocked.
+            let quickJSON = #"""
+            {"load_id":"first","version":"g1","items":[
+              {"card_id":"A1","version":"va","year":"1975","brand":"TOPPS","player":"PETE ROSE",
+               "card_number":"320","front_name":"PETE ROSE","printed_number":"320","ungraded":"5.00","choice":"confirm"}
+            ]}
+            """#
+            let session = try JSONDecoder().decode(QuickSession.self, from: Data(quickJSON.utf8))
+            #expect(store.quickReviewConfirmIssue(for: "A1") != nil)
+            await #expect(throws: APIError.self) { _ = try await store.quickReview(.mark("A1", .confirm), session: session) }
+            await #expect(throws: APIError.self) { _ = try await store.quickReview(.finish, session: session) }
+            #expect(await store.aiGradeCard("A1") == false)
+            #expect(await store.updateCard("A1", changes: ["own_grade": "8"]) == false)
+            #expect(await store.updateCard("A1", changes: ["triage": "submit"]) == false)
+            await store.setTriage(cards: [card], status: .submit)
+            #expect(LaneServer.routes.isEmpty)
+
+            // Direct non-refresh imageRevision mutation cannot silently clear unsavedPairReviews.
+            store.state.cards[0].imageRevision = "local-turn"
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+            store.state.cards[0].imageRevision = nil
+
+            // A failed deliberate repair keeps unsavedPairReviews intact.
+            let repairCard = RepairScan(
+                cardID: "A1", version: "v", frontName: "", backName: "", number: "", warning: "",
+                frontFile: "f.jpg", backFile: "b.jpg", imageRevision: nil,
+                place: 1, total: 1, frontRotation: 0, backRotation: 0, manual: false
+            )
+            let request = RepairRequest(card: repairCard, side: .back, source: .replacement(Data([1, 2, 3])))
+            let preview = RepairPreview(preview: "reviewed", checks: [.init(cardID: "A1", issues: [])], thumbnail: nil)
+            let cleanRead = DeviceCardReading(confidence: .sure, year: "1975", brand: "Topps", cardNumber: "320", player: "PETE ROSE")
+            store.deviceReader = { _, _, _, _, _, _, _ in cleanRead }
+            LaneServer.handler = { _, path, _ in
+                switch path {
+                case "/image/f.jpg": return (200, "front")
+                case "/api/repairs/apply": return (500, #"{"error":"Failed"}"#)
+                default: return (404, "{}")
+                }
+            }
+            await #expect(throws: APIError.self) { _ = try await store.repairScans(request, preview: preview, verified: true) }
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+
+            // A successful deliberate repair that refreshes with a new image_revision legitimately settles the old unsaved pair review.
+            let repairedState = #"""
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+              "edit_version":"card-v2","image_revision":"repaired-rev","front_file":"f.jpg","back_file":"b.jpg"}],
+             "identity_queue":{"confirmed":0,"items":[]},
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """#
+            LaneServer.handler = { _, path, _ in
+                switch path {
+                case "/image/f.jpg": return (200, "front")
+                case "/api/repairs/apply":
+                    return (200, #"{"activity_id":"rep-1","card_ids":["A1"],"manual":[],"needs_read":[]}"#)
+                case "/api/state": return (200, repairedState)
+                default: return (404, "{}")
+                }
+            }
+            let repaired = try await store.repairScans(request, preview: preview, verified: true)
+            #expect(repaired.cardIDs == ["A1"])
+            #expect(!store.hasUnsavedPairReview(for: "A1"))
+        }
+
+        // Part 2: Settling a failed write via retryPairReview persists the server verify hold and re-enables legitimate rotate/swap.
+        try await withStore { store in
+            try prepareRead(store, Self.crossed(), reply: "", status: URLError.timedOut.rawValue)
+            #expect(await store.readCardOnDevice("A1") == false)
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+
+            let persistedVerify = #"""
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+              "edit_version":"card-v2","device_review_version":"pair-v2","front_file":"f.jpg","back_file":"b.jpg",
+              "grade_review":{"action":"verify","ai_paused":true}}],
+             "identity_queue":{"confirmed":0,"items":[{"card_id":"A1","version":"draft-v2","can_read":true,
+              "read":true,"status":"review","check_pair":true}]},
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """#
+            let initialSnapshot = #"""
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+              "edit_version":"card-v1","device_review_version":"pair-v1","front_file":"f.jpg","back_file":"b.jpg"}],
+             "identity_queue":{"confirmed":0,"items":[{"card_id":"A1","version":"draft-v1","can_read":true,
+              "read":false,"status":"waiting","check_pair":false}]},
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """#
+            let stateCount = Counter()
+            LaneServer.handler = { _, path, _ in
+                switch path {
+                case "/image/f.jpg", "/image/b.jpg": return (200, "scan")
+                case "/api/ping": return (200, Self.reviewPing)
+                case Self.readPath: return (200, Self.reviewSaved)
+                case "/api/state":
+                    stateCount.add()
+                    return (200, stateCount.value == 1 ? initialSnapshot : persistedVerify)
+                default: return (404, "{}")
+                }
+            }
+            await store.retryPairReview("A1")
+            #expect(!store.hasUnsavedPairReview(for: "A1"))
+            let verifyCard = try #require(store.card(withId: "A1"))
+            #expect(verifyCard.gradeReview?.action == "verify")
+            #expect(store.canTransformScan(verifyCard))
+
+            let swappedCardJSON = #"""
+            {"card_id":"A1","batch":"one","unread":true,"position":1,"edit_version":"card-v3",
+             "image_revision":"swapped-rev","front_file":"f.jpg","back_file":"b.jpg",
+             "grade_review":{"action":"verify","ai_paused":true},"activity_id":"swap-1"}
+            """#
+            let swappedState = persistedVerify
+                .replacingOccurrences(of: #""edit_version":"card-v2""#, with: #""edit_version":"card-v3","image_revision":"swapped-rev""#)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/card/A1/swap" ? (200, swappedCardJSON) : (200, swappedState)
+            }
+            await store.swapCard("A1")
+            #expect(LaneServer.requests(to: "/api/card/A1/swap").count == 1)
+            #expect(store.card(withId: "A1")?.imageRevision == "swapped-rev")
+            #expect(store.card(withId: "A1")?.gradeReview?.action == "verify")
+        }
+
+        // Part 3: If an unsaved pair review appears while a rotation is already in flight, rebinding keeps it held.
+        try await withStore { store in
+            let initial = #"""
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","unread":true,"position":1,
+              "edit_version":"card-v1","image_revision":"rev-1","front_file":"f.jpg","back_file":"b.jpg"}],
+             "identity_queue":{"confirmed":0,"items":[]},
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """#
+            let rotatedCard = #"""
+            {"card_id":"A1","batch":"one","unread":true,"position":1,"edit_version":"card-v2",
+             "image_revision":"rev-2","front_file":"f.jpg","back_file":"b.jpg","activity_id":"rot-1"}
+            """#
+            let rotatedState = initial
+                .replacingOccurrences(of: #""edit_version":"card-v1","image_revision":"rev-1""#,
+                                      with: #""edit_version":"card-v2","image_revision":"rev-2""#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(initial.utf8))
+            store.connectionStatus = .online
+            var wait = LaneServer.delayNext("/api/card/A1/rotate").makeAsyncIterator()
+            let task = Task { await store.rotateCard("A1", side: "front", degrees: 90) }
+            let reply = try #require(await wait.next())
+            let before = try #require(store.card(withId: "A1"))
+            store.unsavedPairReviews["A1"] = AppStore.UnsavedPairReview(
+                imageStamp: before.imageStamp, frontFile: before.frontFile, backFile: before.backFile,
+                pending: false, editVersion: before.editVersion, deviceReviewVersion: nil, readBy: "Mac"
+            )
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, rotatedState) : (404, "{}") }
+            reply(200, rotatedCard)
+            await task.value
+            #expect(store.card(withId: "A1")?.imageRevision == "rev-2")
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+        }
+    }
+
+    @MainActor @Test("Offer originalID change keeps unresolved directed Mac reads visible and reconcilable under their original scope without retargeting")
+    func directedMacReadOfferChangeVisibilityAndScopedReconciliation() async throws {
+        let parts1 = ["a", "b", "c", "d"].map { String(repeating: $0, count: 64) }
+        let parts2 = ["a", "b", "e", "f"].map { String(repeating: $0, count: 64) }
+        func twoOriginalLibrary(target: String, work: String = "null") -> String {
+            let version = (target == "first" ? parts1 : parts2).joined(separator: ".")
+            return """
+            {"library":"cards","home":{"source":{"key":"K","name":"C","host":"M","label":"Mac"},
+             "batch":"box","tasks":[],"boxes":[],"recent":[]},"cards":[
+             {"card_id":"first","batch":"box","front_file":"1f","back_file":"1b","card_code":"1975-X-1",
+              "edit_version":"\(parts1[2])"},
+             {"card_id":"second","batch":"box","front_file":"3f","back_file":"3b","card_code":"1975-X-2",
+              "edit_version":"\(parts2[2])"},
+             {"card_id":"repeat","batch":"retakes","front_file":"2f","back_file":"2b","second_look":"yes",
+              "rescan_target":"\(target)","edit_version":"\(parts1[0])"}],
+             "rescan_center":[{"card_id":"repeat","kind":"match","pulled":false,"requested":true,"priority":1,
+              "locations":[],"reason":"","target_id":"\(target)","candidates":[],
+              "local_read_version":"\(version)"}],
+             "identity_queue":{"local_reader":true,"external_reader":false,"items":[],"confirmed":0},
+             "jobs":{"scan":null,"work":\(work)}}
+            """
+        }
+
+        // Case 1: Lost reply (uncertain) on "first", then offer switches to "second" (and nil).
+        try await withStore { store in
+            let offer1 = twoOriginalLibrary(target: "first")
+            let offer2 = twoOriginalLibrary(target: "second")
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(offer1.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let plan1 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first"))
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, offer2) : (URLError.timedOut.rawValue, "") }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan1) }
+            #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+
+            // Work for "repeat" is blocked under "second", exact lookup stays nil (no silent retargeting),
+            // while visibleDirectedMacReadOutcome surfaces the original ("first") target for reconciliation.
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "second"))
+            #expect(store.pendingReadIssue(for: "repeat") != nil)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "second") == nil)
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "second") == nil)
+
+            let visibleForSecond = try #require(store.visibleDirectedMacReadOutcome(scanID: "repeat", originalID: "second"))
+            #expect(visibleForSecond.kind == .uncertain && visibleForSecond.needsReconciliation)
+            #expect(visibleForSecond.target.scanID == "repeat" && visibleForSecond.target.originalID == "first")
+            #expect(visibleForSecond.target.source == store.collectionSource)
+            #expect(visibleForSecond.message.contains("first"))
+
+            let visibleForNil = try #require(store.visibleDirectedMacReadOutcome(scanID: "repeat", originalID: nil))
+            #expect(visibleForNil.target == visibleForSecond.target && visibleForNil.kind == .uncertain)
+
+            // Calling reconcile with the new originalID ("second") or a mismatched source fails closed with zero requests.
+            let routesBeforeWrong = LaneServer.routes
+            #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "second") == false)
+            let wrongSource = DirectedMacReadTarget(source: "http://other:8765|OTHER", scanID: "repeat", originalID: "first")
+            #expect(await store.reconcileMacRescanRead(target: wrongSource) == false)
+            #expect(LaneServer.routes == routesBeforeWrong)
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "second"))
+
+            // Offline / failing Jobs or state refresh during reconciliation keeps the original hold without extra reads.
+            LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (503, "{}") : (200, offer2) }
+            #expect(await store.reconcileMacRescanRead(target: visibleForSecond.target) == false)
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "second"))
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":null,"queue":null}"#) : (503, "{}")
+            }
+            #expect(await store.reconcileMacRescanRead(target: visibleForSecond.target) == false)
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "second"))
+            #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+
+            // Once Jobs and state agree idle, reconciling the original target clears the hold without auto-reissuing a read.
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":null,"queue":null}"#) : (200, offer2)
+            }
+            #expect(await store.reconcileMacRescanRead(target: visibleForSecond.target) == true)
+            #expect(LaneServer.requests(to: macRescanRoute).count == 1)
+            #expect(!store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "second"))
+            #expect(store.pendingReadIssue(for: "repeat") == nil)
+            #expect(store.visibleDirectedMacReadOutcome(scanID: "repeat", originalID: "second") == nil)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "second") != nil)
+        }
+
+        // Case 2: Superseded read on "first" is never shadowed by a prior terminal failure on "second".
+        try await withStore { store in
+            let offer2 = twoOriginalLibrary(target: "second")
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(offer2.utf8))
+            store.connectionStatus = .online
+            let failed2 = directedJob(20, marker: "a", state: "failed", message: "Old second failure.")
+            let stateFailed2 = twoOriginalLibrary(target: "second", work: failed2)
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, failed2) : (200, stateFailed2) }
+            let plan2 = try #require(store.macRescanRead(scanID: "repeat", originalID: "second"))
+            try await store.readOnMac(plan2)
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "second")?.kind == .failed)
+
+            // Offer switches to "first" with the same terminal work job in state;
+            // outdated terminal failure on "second" must not appear for "first".
+            let offer1WithFailed2 = twoOriginalLibrary(target: "first", work: failed2)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(offer1WithFailed2.utf8))
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "first") == nil)
+            #expect(store.visibleDirectedMacReadOutcome(scanID: "repeat", originalID: "first") == nil)
+
+            // Start running read on "first", then supersede it and switch offer back to "second".
+            let run1 = directedJob(21, marker: "b", state: "running")
+            LaneServer.handler = { _, path, _ in path == macRescanRoute ? (200, run1) : (200, offer1WithFailed2) }
+            let plan1 = try #require(store.macRescanRead(scanID: "repeat", originalID: "first"))
+            try await store.readOnMac(plan1)
+            let unrelated = job(22, "Prices", lane: "work", kind: "tool", state: "done", message: "Done")
+            let offer2WithUnrelated = twoOriginalLibrary(target: "second", work: unrelated)
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":\#(unrelated),"queue":null}"#) : (200, offer2WithUnrelated)
+            }
+            await store.refreshJobs()
+
+            let surfaced = try #require(store.visibleDirectedMacReadOutcome(scanID: "repeat", originalID: "second"))
+            #expect(surfaced.kind == .superseded && surfaced.needsReconciliation)
+            #expect(surfaced.target.originalID == "first")
+            #expect(store.directedMacReadOutcome(scanID: "repeat", originalID: "second")?.kind == .failed)
+            #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "second") == false)
+
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":null,"queue":null}"#) : (200, offer2)
+            }
+            #expect(await store.reconcileMacRescanRead(target: surfaced.target) == true)
+            #expect(!store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "second"))
+            #expect(LaneServer.requests(to: macRescanRoute).count == 2)
+        }
+    }
 }
 
 /// A count that the mock server's answers go by.

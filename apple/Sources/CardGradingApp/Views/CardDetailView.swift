@@ -239,7 +239,7 @@ struct CardDetailView: View {
                             .disabled(isMeasuring || !store.canMeasureCard(card))
 
                             if card.readBy != "hand" && store.sharedImageIssue(for: card) == nil
-                                && card.gradeReview?.action != "verify" {
+                                && card.gradeReview?.action != "verify" && store.pendingReadIssue(for: card.cardId) == nil {
                                 let readingCard = store.deviceReadingCardIds.contains(card.cardId)
                                 Button {
                                     Task { _ = await store.readCardOnDevice(card.cardId) }
@@ -760,16 +760,70 @@ struct CardDetailView: View {
         let hasSetAside = !card.setAside.isEmpty
         let hasDup = !card.sameAs.isEmpty
         let hasIdentify = !card.identifyNote.isEmpty
+        let hasUnsavedPair = store.hasUnsavedPairReview(for: card.cardId)
+        let macOutcome = card.pendingMatch
+            ? store.visibleDirectedMacReadOutcome(scanID: card.cardId, originalID: card.rescanTargetID)
+            : nil
+        let macBlocking = macOutcome.map { $0.needsReconciliation || $0.kind == .running } == true
+        let cardPendingRead = store.pendingReadIssue(for: card.cardId)
+        let pendingRead = (hasUnsavedPair || macBlocking) ? nil : cardPendingRead
         let isUnread = card.unread && store.connectionStatus.isOnline && store.sharedImageIssue(for: card) == nil
-            && card.gradeReview?.action != "verify"
+            && card.gradeReview?.action != "verify" && cardPendingRead == nil
         let hasScanReview = card.status == "needs_review" && !card.note.isEmpty
         let hasPriceNote = !card.priceNote.isEmpty
         let alertText = CardLogic.watchedAlert(card)
 
         let hasCloserLook = !card.closerLook.isEmpty
 
-        if hasSetAside || hasDup || hasIdentify || isUnread || hasScanReview || hasPriceNote || !alertText.isEmpty || hasCloserLook {
+        if hasUnsavedPair || macOutcome != nil || pendingRead != nil || hasSetAside || hasDup || hasIdentify
+            || isUnread || hasScanReview || hasPriceNote || !alertText.isEmpty || hasCloserLook {
             VStack(alignment: .leading, spacing: 8) {
+                if let macOutcome {
+                    if macOutcome.kind == .running {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(macOutcome.message).font(.note).foregroundStyle(AppColors.muted)
+                            if let job = macOutcome.job, job.isRunning && job.cancellable {
+                                Spacer()
+                                Button("Stop") {
+                                    Task { await store.cancelJob(in: .work, matching: job) }
+                                }.buttonStyle(.tonal)
+                            }
+                        }
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            NoticeBanner(text: macOutcome.message, tone: macOutcome.kind == .failed ? .alert : .warn)
+                            if !macOutcome.detail.isEmpty {
+                                Text(macOutcome.detail).font(.note).foregroundStyle(AppColors.muted)
+                            }
+                            if macOutcome.needsReconciliation {
+                                Button("Check Jobs & refresh") {
+                                    Task { _ = await store.reconcileMacRescanRead(target: macOutcome.target) }
+                                }
+                                .buttonStyle(.tonal)
+                                .disabled(store.isReadingOnDevice)
+                            }
+                        }
+                    }
+                }
+                if hasUnsavedPair {
+                    VStack(alignment: .leading, spacing: 8) {
+                        NoticeBanner(text: "Pair review not saved for \(card.cardId). Refresh and check both scans before continuing.", tone: .warn)
+                        FlowLayout(spacing: 8) {
+                            Button("Refresh") { Task { await store.refresh() } }
+                                .buttonStyle(.tonal)
+                                .disabled(!store.connectionStatus.isOnline || store.deviceReadingCardIds.contains(card.cardId))
+                            Button("Retry review from saved images") {
+                                Task { await store.retryPairReview(card.cardId) }
+                            }
+                            .buttonStyle(.tonal)
+                            .disabled(!store.connectionStatus.isOnline || store.isReadingOnDevice
+                                      || store.isWorkLaneBusy || store.deviceReadingCardIds.contains(card.cardId))
+                        }
+                    }
+                } else if let pendingRead {
+                    NoticeBanner(text: pendingRead, tone: .warn)
+                }
                 if isUnread {
                     let readingCard = store.deviceReadingCardIds.contains(card.cardId)
                     HStack(spacing: 10) {
@@ -1008,7 +1062,10 @@ private struct DuplicateNotice: View {
                     }.disabled(save.busy)
                     Button("Separate copy") {
                         save.decideCopy(card, earlier: earlier, in: store, approval: nil)
-                    }.buttonStyle(.tonal).disabled(save.busy || !store.connectionStatus.isOnline)
+                    }.buttonStyle(.tonal)
+                        .disabled(save.busy || !store.connectionStatus.isOnline
+                                  || store.pendingReadIssue(for: card.id) != nil
+                                  || store.pendingReadIssue(for: earlier.id) != nil)
                 } else {
                     Text("Reload the earlier card before deciding.").font(.reading)
                 }

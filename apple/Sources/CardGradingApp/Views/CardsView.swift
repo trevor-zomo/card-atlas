@@ -365,8 +365,15 @@ struct CardsView: View {
     private func bulkDuplicateBar(filtered: [Card]) -> some View {
         let current = DuplicateSelection(cards: filtered, source: store.collectionSource,
                                          libraryKey: store.state.home?.source.key)
+        let readIssue = store.duplicateBatchIssue(for: filtered)
         return FlowLayout(spacing: 8) {
-            if let proposal = pendingBulkDecision, proposal == current {
+            if let readIssue {
+                Label(readIssue, systemImage: "exclamationmark.triangle.fill")
+                    .font(.note.weight(.medium))
+                Button("Refresh") { Task { await store.refresh() } }
+                    .buttonStyle(.tonal)
+                    .disabled(!store.connectionStatus.isOnline)
+            } else if let proposal = pendingBulkDecision, proposal == current {
                 let box = store.selectedCardBatch.isEmpty ? "" : " in \(store.selectedCardBatch)"
                 Text("Keep \(Activity.cards(filtered.count))\(box) as separate copies?").font(.note.weight(.medium))
                 Button("Confirm") {
@@ -384,6 +391,7 @@ struct CardsView: View {
             }
         }
         .onChange(of: current) { _, _ in pendingBulkDecision = nil }
+        .onChange(of: readIssue) { _, issue in if issue != nil { pendingBulkDecision = nil } }
         .onDisappear { pendingBulkDecision = nil }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

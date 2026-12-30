@@ -914,7 +914,9 @@ public final class AppStore: ObservableObject {
                 continue
             }
             // Typing an identity does not settle a disagreement between two images.
-            if card.imageStamp != saved.imageStamp {
+            // Require a live refreshed snapshot (e.g., after a deliberate scan repair)
+            // before retiring an unsaved review on an image stamp change.
+            if fromRefresh, card.imageStamp != saved.imageStamp {
                 unsavedPairReviews[id] = nil
                 continue
             }

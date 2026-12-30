@@ -845,7 +845,8 @@ extension AppStore {
     // still deliver a previously unsaved disagreement, never a weaker identity.
     func macReadPending(for id: String) -> Bool {
         readingSavedIdentities || !macReadSnapshotIsCurrent || directedMacReads.values.contains {
-            $0.target.source == collectionSource && $0.target.scanID == id && ($0.uncertain || $0.superseded)
+            $0.target.source == collectionSource && $0.target.scanID == id
+                && ($0.uncertain || $0.superseded || $0.job?.isRunning == true)
         }
     }
 
@@ -900,40 +901,91 @@ extension AppStore {
     public func directedMacReadOutcome(scanID: String, originalID: String) -> DirectedMacReadOutcome? {
         let target = DirectedMacReadTarget(source: collectionSource, scanID: scanID, originalID: originalID)
         guard let entry = directedMacReads[target] else { return nil }
-        let scan = card(withId: scanID)
+        return directedMacReadOutcome(for: entry, mismatchedOriginal: false)
+    }
+
+    /// Returns the directed Mac read outcome for `(scanID, originalID)`, or surfaces any active
+    /// or unresolved blocking read for `scanID` on the current library source under its original
+    /// `target` scope so a changed offer can never hide a lockout or admit an outdated terminal result.
+    public func visibleDirectedMacReadOutcome(scanID: String, originalID: String?) -> DirectedMacReadOutcome? {
+        let currentOriginal = originalID?.isEmpty == true ? nil : originalID
+        let exact = currentOriginal.flatMap { directedMacReadOutcome(scanID: scanID, originalID: $0) }
+        if let exact, exact.needsReconciliation || exact.kind == .running {
+            return exact
+        }
+        let source = collectionSource
+        let candidates = directedMacReads.values
+            .filter { $0.target.source == source && $0.target.scanID == scanID && $0.target.originalID != currentOriginal }
+            .sorted { lhs, rhs in
+                let lhsRank = lhs.uncertain ? 0 : (lhs.superseded ? 1 : 2)
+                let rhsRank = rhs.uncertain ? 0 : (rhs.superseded ? 1 : 2)
+                if lhsRank != rhsRank { return lhsRank < rhsRank }
+                return lhs.target.originalID < rhs.target.originalID
+            }
+        for entry in candidates {
+            if let outcome = directedMacReadOutcome(for: entry, mismatchedOriginal: true) {
+                return outcome
+            }
+        }
+        return exact
+    }
+
+    private func directedMacReadOutcome(for entry: TrackedMacRescanRead, mismatchedOriginal: Bool) -> DirectedMacReadOutcome? {
+        let target = entry.target
+        guard target.source == collectionSource else { return nil }
+        let scan = card(withId: target.scanID)
         if scan == nil || scan?.duplicate == "rescan" { return nil }
+        let scope = target.originalID
         if entry.uncertain {
-            return DirectedMacReadOutcome(
-                target: target,
-                kind: .uncertain,
-                message: "Couldn’t confirm the Mac read. Check Jobs and refresh before trying again."
-            )
+            let message = mismatchedOriginal
+                ? "Couldn’t confirm an earlier Mac read for \(target.scanID) against \(scope). Check Jobs and refresh before trying again."
+                : "Couldn’t confirm the Mac read. Check Jobs and refresh before trying again."
+            return DirectedMacReadOutcome(target: target, kind: .uncertain, message: message)
         }
         if entry.superseded {
-            return DirectedMacReadOutcome(
-                target: target,
-                kind: .superseded,
-                message: "The Mac read is no longer the current job. Check Jobs and refresh."
-            )
+            let message = mismatchedOriginal
+                ? "An earlier Mac read for \(target.scanID) against \(scope) is no longer the current job. Check Jobs and refresh."
+                : "The Mac read is no longer the current job. Check Jobs and refresh."
+            return DirectedMacReadOutcome(target: target, kind: .superseded, message: message)
         }
         guard let job = entry.job else { return nil }
         if job.isRunning {
-            let text = job.latestLogLine.isEmpty
-                ? "Reading saved images on this Mac. Check Jobs before confirming the copy."
-                : job.latestLogLine
+            let text: String
+            if mismatchedOriginal {
+                text = job.latestLogLine.isEmpty
+                    ? "An earlier Mac read for \(target.scanID) against \(scope) is still running. Check Jobs before confirming the copy."
+                    : "\(job.latestLogLine) (started against \(scope))"
+            } else {
+                text = job.latestLogLine.isEmpty
+                    ? "Reading saved images on this Mac. Check Jobs before confirming the copy."
+                    : job.latestLogLine
+            }
             return DirectedMacReadOutcome(target: target, kind: .running, message: text, job: job)
         }
+        if mismatchedOriginal {
+            // Never admit an outdated terminal outcome (failed, problem, manual, review)
+            // from another original as a result for the current offer.
+            if job.isDone && job.cardIds.contains(target.scanID) && !macReadSnapshotIsCurrent {
+                return DirectedMacReadOutcome(
+                    target: target,
+                    kind: .running,
+                    message: "Refreshing saved scans from earlier read against \(scope)…",
+                    job: job
+                )
+            }
+            return nil
+        }
         if job.isFailed {
-            let parts = Self.directedReadSummary(for: job, scanID: scanID)
+            let parts = Self.directedReadSummary(for: job, scanID: target.scanID)
             return DirectedMacReadOutcome(target: target, kind: .failed, message: parts.message, detail: parts.detail, job: job)
         }
         if job.finishedWithProblem {
-            let parts = Self.directedReadSummary(for: job, scanID: scanID)
+            let parts = Self.directedReadSummary(for: job, scanID: target.scanID)
             return DirectedMacReadOutcome(target: target, kind: .problem, message: parts.message, detail: parts.detail, job: job)
         }
         if job.isDone {
-            if !job.cardIds.contains(scanID) {
-                let parts = Self.directedReadSummary(for: job, scanID: scanID)
+            if !job.cardIds.contains(target.scanID) {
+                let parts = Self.directedReadSummary(for: job, scanID: target.scanID)
                 return DirectedMacReadOutcome(target: target, kind: .manual, message: parts.message, detail: parts.detail, job: job)
             }
             if !macReadSnapshotIsCurrent {
@@ -1014,16 +1066,19 @@ extension AppStore {
     }
 
     /// Reconcile an uncertain or superseded directed Mac rescan read directly against `/api/jobs`
-    /// and `/api/state`. Retry remains blocked until both succeed and no active job is running.
+    /// and `/api/state` using its exact original target scope. Retry remains blocked until both
+    /// succeed and no active job is running; never retargets across sources or originals.
     @discardableResult
-    public func reconcileMacRescanRead(scanID: String, originalID: String) async -> Bool {
-        let target = DirectedMacReadTarget(source: collectionSource, scanID: scanID, originalID: originalID)
-        guard let entry = directedMacReads[target], entry.uncertain || entry.superseded else { return true }
+    public func reconcileMacRescanRead(target: DirectedMacReadTarget) async -> Bool {
+        guard target.source == collectionSource else { return false }
+        guard let entry = directedMacReads[target], entry.uncertain || entry.superseded else {
+            return !hasUncertainMacRescanRead(scanID: target.scanID, originalID: target.originalID)
+        }
         guard let client else {
             showToast("Offline — connect to the server to check Jobs.")
             return false
         }
-        let source = collectionSource
+        let source = target.source
         let polledWork: JobStatus?
         do {
             let snapshot = try await client.fetchJobs()
@@ -1057,10 +1112,47 @@ extension AppStore {
         } else if jobs.work != nil {
             return false
         }
-        guard let current = directedMacReads[target] else { return true }
+        guard let current = directedMacReads[target] else {
+            return !hasUncertainMacRescanRead(scanID: target.scanID, originalID: target.originalID)
+        }
         guard current == entry else { return false }
         directedMacReads.removeValue(forKey: target)
         return true
+    }
+
+    @discardableResult
+    public func reconcileMacRescanRead(scanID: String, originalID: String) async -> Bool {
+        await reconcileMacRescanRead(
+            target: DirectedMacReadTarget(source: collectionSource, scanID: scanID, originalID: originalID)
+        )
+    }
+
+    /// Guard pending match resolution (both linking and keeping separate) against unsaved pair
+    /// reviews, active or unresolved Mac reads, stale snapshots and on-device reads before dispatch.
+    public func resolveRescan(_ scan: Card, approval: CopyReview.Approval? = nil,
+                              using client: APIClient) async throws -> MatchResult {
+        guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
+        guard connectionStatus.isOnline else {
+            throw APIError.networkError("Reconnect to the library before saving.")
+        }
+        if let issue = pendingReadIssue(for: scan.id) {
+            throw APIError.httpError(409, issue)
+        }
+        guard card(withId: scan.id) == scan, scan.pendingMatch, scan.duplicate.isEmpty else {
+            throw APIError.httpError(409, "Refresh the current match before saving.")
+        }
+        if let approval {
+            guard approval.review.scan == scan else {
+                throw APIError.httpError(409, "Check the current match again before saving.")
+            }
+            try checkCopyReview(approval.review, using: client)
+        }
+        let source = collectionSource
+        let result = try await client.resolveRescan(scan, original: approval?.review.earlier, approval: approval)
+        guard isCurrent(client), source == collectionSource, !Task.isCancelled else {
+            throw CancellationError()
+        }
+        return result
     }
 
     /// A pending rescan lives outside the unread queue. Only the offered position
@@ -1554,11 +1646,27 @@ extension AppStore {
 
     // MARK: - Duplicates & Settings
 
+    public func duplicateBatchIssue(for cards: [Card]) -> String? {
+        for card in cards {
+            if let issue = pendingReadIssue(for: card.id) { return issue }
+            if !card.sameAs.isEmpty, let issue = pendingReadIssue(for: card.sameAs) { return issue }
+        }
+        return nil
+    }
+
     public func decideDuplicates(_ selection: DuplicateSelection, duplicate: String) async {
-        guard duplicate == "copy", let client, connectionStatus.isOnline, selectedFilter == .undecided,
-              selection == DuplicateSelection(cards: filteredCards, source: collectionSource,
+        guard duplicate == "copy", let client, connectionStatus.isOnline, selectedFilter == .undecided else {
+            showToast("Selection changed. Review the cards and confirm again.")
+            return
+        }
+        let current = filteredCards
+        guard selection == DuplicateSelection(cards: current, source: collectionSource,
                                               libraryKey: state.home?.source.key) else {
             showToast("Selection changed. Review the cards and confirm again.")
+            return
+        }
+        if let issue = duplicateBatchIssue(for: current) {
+            showToast(issue)
             return
         }
         do {

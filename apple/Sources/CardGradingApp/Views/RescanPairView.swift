@@ -117,9 +117,9 @@ struct RescanPairView: View {
             if let printWarning { NoticeBanner(text: printWarning, tone: .warn) }
             if let errorMessage { NoticeBanner(text: errorMessage, tone: .alert) }
             if !linked && !compareCopies {
-                let macOutcome = original.flatMap { store.directedMacReadOutcome(scanID: scan.id, originalID: $0.id) }
+                let macOutcome = store.visibleDirectedMacReadOutcome(scanID: scan.id, originalID: original?.id)
                 if let macOutcome {
-                    macReadStatus(macOutcome, original: original)
+                    macReadStatus(macOutcome)
                 }
                 if store.hasUnsavedPairReview(for: scan.id) {
                     VStack(alignment: .leading, spacing: 8) {
@@ -286,7 +286,7 @@ struct RescanPairView: View {
         store.readingSavedIdentities
     }
 
-    @ViewBuilder private func macReadStatus(_ outcome: DirectedMacReadOutcome, original: Card?) -> some View {
+    @ViewBuilder private func macReadStatus(_ outcome: DirectedMacReadOutcome) -> some View {
         if outcome.kind == .running {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -304,9 +304,9 @@ struct RescanPairView: View {
                 if !outcome.detail.isEmpty {
                     Text(outcome.detail).font(.note).foregroundStyle(AppColors.muted)
                 }
-                if outcome.needsReconciliation, let original {
+                if outcome.needsReconciliation {
                     Button("Check Jobs & refresh") {
-                        Task { await reconcileRescan(original: original) }
+                        Task { await reconcileRescan(target: outcome.target) }
                     }
                     .buttonStyle(.tonal)
                     .disabled(saving || store.isReadingOnDevice)
@@ -332,12 +332,12 @@ struct RescanPairView: View {
         }
     }
 
-    private func reconcileRescan(original: Card) async {
+    private func reconcileRescan(target: DirectedMacReadTarget) async {
         guard !saving else { return }
         saving = true
         errorMessage = nil
         defer { saving = false }
-        _ = await store.reconcileMacRescanRead(scanID: scan.id, originalID: original.id)
+        _ = await store.reconcileMacRescanRead(target: target)
     }
 
     private func refreshPair() async {
@@ -365,7 +365,7 @@ struct RescanPairView: View {
                     throw APIError.httpError(409, "Check the selected original before linking.")
                 }
             }
-            let result = try await client.resolveRescan(scan, original: approval?.review.earlier, approval: approval)
+            let result = try await store.resolveRescan(scan, approval: approval, using: client)
             guard store.isCurrent(client) else { return }
             await store.refresh()
             guard store.isCurrent(client) else { return }

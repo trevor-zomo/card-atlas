@@ -151,8 +151,63 @@ struct InboxCardView: View {
     }
 
     @ViewBuilder private var comparison: some View {
+        let macOutcome = item.kind == "match"
+            ? store.visibleDirectedMacReadOutcome(scanID: card.id, originalID: original?.id)
+            : nil
+        let macBlocking = macOutcome.map { $0.needsReconciliation || $0.kind == .running } == true
+        let hasUnsavedPair = store.hasUnsavedPairReview(for: card.id)
+        let pendingRead = (hasUnsavedPair || macBlocking)
+            ? nil
+            : (store.pendingReadIssue(for: card.id)
+               ?? (item.kind != "match" ? original.flatMap { store.pendingReadIssue(for: $0.id) } : nil))
         Text(item.title).font(.title2.bold())
         Text(FeederReview.displayAdvice(match?.reason ?? item.reason)).font(.reading)
+        if let macOutcome {
+            if macOutcome.kind == .running {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(macOutcome.message).font(.note).foregroundStyle(AppColors.muted)
+                    if let job = macOutcome.job, job.isRunning && job.cancellable {
+                        Spacer()
+                        Button("Stop") {
+                            Task { await store.cancelJob(in: .work, matching: job) }
+                        }.buttonStyle(.tonal)
+                    }
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    NoticeBanner(text: macOutcome.message, tone: macOutcome.kind == .failed ? .alert : .warn)
+                    if !macOutcome.detail.isEmpty {
+                        Text(macOutcome.detail).font(.note).foregroundStyle(AppColors.muted)
+                    }
+                    if macOutcome.needsReconciliation {
+                        Button("Check Jobs & refresh") {
+                            Task { _ = await store.reconcileMacRescanRead(target: macOutcome.target) }
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(save.busy || store.isReadingOnDevice)
+                    }
+                }
+            }
+        }
+        if hasUnsavedPair {
+            VStack(alignment: .leading, spacing: 8) {
+                NoticeBanner(text: "Pair review not saved for \(card.id). Refresh and check both scans before continuing.", tone: .warn)
+                FlowLayout(spacing: 8) {
+                    Button("Refresh") { Task { await store.refresh() } }
+                        .buttonStyle(.tonal)
+                        .disabled(save.busy || store.readingSavedIdentities)
+                    Button("Retry review from saved images") {
+                        Task { await store.retryPairReview(card.id) }
+                    }
+                    .buttonStyle(.tonal)
+                    .disabled(save.busy || store.isReadingOnDevice || store.isWorkLaneBusy
+                              || store.deviceReadingCardIds.contains(card.id))
+                }
+            }
+        } else if let pendingRead {
+            NoticeBanner(text: pendingRead, tone: .warn)
+        }
         let available = choices
         if available.count > 1 {
             Picker("Earlier copy", selection: Binding(get: { original?.id ?? "" }, set: { chosen = $0 })) {
@@ -179,8 +234,11 @@ struct InboxCardView: View {
             } else {
                 Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
             }
+            let separateBlocked = save.busy || store.readingSavedIdentities
+                || store.pendingReadIssue(for: card.id) != nil
+                || (item.kind != "match" && (original == nil || original.flatMap { store.pendingReadIssue(for: $0.id) } != nil))
             Button("Separate copy") { decide(other: original, approval: nil) }.buttonStyle(.tonal(.accent))
-                .disabled(original == nil && item.kind != "match")
+                .disabled(separateBlocked)
         } else if shared {
             if card.canRepairScans {
                 Button("Compare and repair") { editor = InboxEditor(id: item.id, repairKind: "pair") }
@@ -259,13 +317,16 @@ struct InboxCardView: View {
             if let other { save.decideCopy(card, earlier: other, in: store, approval: approval) }
             return
         }
+        if let issue = store.pendingReadIssue(for: card.id) {
+            save.problem = issue
+            return
+        }
         save.perform(store) { client in
             guard store.isCurrent(client), store.card(withId: card.id) == card,
                   approval == nil || original == approval?.review.earlier else {
                 throw APIError.httpError(409, "Check the current match again before saving.")
             }
-            if let approval { try store.checkCopyReview(approval.review, using: client) }
-            let result = try await client.resolveRescan(card, original: approval?.review.earlier, approval: approval)
+            let result = try await store.resolveRescan(card, approval: approval, using: client)
             return (result.linked ? "Scans linked. Check measurement history for proposed changes." :
                         result.separateMessage, result.activityID)
         }
@@ -274,11 +335,18 @@ struct InboxCardView: View {
 
 extension CollectionSave {
     func decideCopy(_ scan: Card, earlier: Card, in store: AppStore, approval: CopyReview.Approval?) {
+        if let issue = store.pendingReadIssue(for: scan.id) ?? store.pendingReadIssue(for: earlier.id) {
+            problem = issue
+            return
+        }
         guard let pair = store.copyReview(scan, earlier: earlier), approval == nil || approval?.review == pair else {
             problem = "These scans changed. Review both cards again before saving."
             return
         }
         perform(store) { client in
+            if let issue = store.pendingReadIssue(for: scan.id) ?? store.pendingReadIssue(for: earlier.id) {
+                throw APIError.httpError(409, issue)
+            }
             try store.checkCopyReview(pair, using: client)
             let reply = try await client.compareDuplicate(scan, with: earlier, sameCopy: approval != nil,
                                                           approval: approval)

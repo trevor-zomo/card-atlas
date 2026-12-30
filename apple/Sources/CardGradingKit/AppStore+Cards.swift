@@ -544,6 +544,7 @@ extension AppStore {
 
     public func canTransformScan(_ card: Card) -> Bool {
         !card.hasPositionConflict && sharedImageIssue(for: card) == nil
+            && pendingReadIssue(for: card.cardId) == nil
     }
 
     public var unreadCount: Int {
@@ -921,13 +922,14 @@ extension AppStore {
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
-        if let issue = sharedImageIssue(for: edit.card) {
+        if let issue = sharedImageIssue(for: edit.card) ?? pendingReadIssue(for: cardId) {
             showToast(issue)
             return
         }
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
                                                       version: edit.card.editVersion)
+            rebindUnsavedPairReview(for: cardId, from: edit.card, to: updated, client: client)
             _ = await finishEdit(updated, for: edit, from: client, message: "Rotated \(side)",
                                  refresh: true, invalidatedSides: [side])
         } catch {
@@ -938,17 +940,35 @@ extension AppStore {
     public func swapCard(_ cardId: String) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
-        if let issue = sharedImageIssue(for: edit.card) {
+        if let issue = sharedImageIssue(for: edit.card) ?? pendingReadIssue(for: cardId) {
             showToast(issue)
             return
         }
         do {
             let updated = try await client.swapCard(cardId, version: edit.card.editVersion)
+            rebindUnsavedPairReview(for: cardId, from: edit.card, to: updated, client: client)
             _ = await finishEdit(updated, for: edit, from: client, message: "Swapped front and back",
                                  refresh: true, invalidatedSides: ["front", "back"])
         } catch {
             showError(error, from: client)
         }
+    }
+
+    /// Turning or swapping keeps the same two images. If an unsaved pair review appeared while
+    /// a transform was already in flight, carry it onto the transformed image stamp so refresh
+    /// cannot silently release the unsettled disagreement.
+    private func rebindUnsavedPairReview(for cardId: String, from before: Card, to updated: Card, client: APIClient) {
+        guard isCurrent(client), updated.id == cardId,
+              let saved = unsavedPairReviews[cardId], saved.imageStamp == before.imageStamp else { return }
+        unsavedPairReviews[cardId] = UnsavedPairReview(
+            imageStamp: updated.imageStamp,
+            frontFile: updated.frontFile,
+            backFile: updated.backFile,
+            pending: updated.pendingMatch,
+            editVersion: updated.editVersion,
+            deviceReviewVersion: updated.deviceReviewVersion,
+            readBy: saved.readBy
+        )
     }
 
     /// Has the AI grader grade one card now. Returns whether it did.
