@@ -3736,6 +3736,51 @@ struct LanesTests {
         }
     }
 
+    @Test("A missing Tools box never switches the next request to every card")
+    @MainActor func missingToolsBox() async throws {
+        try await withStore { store in
+            let full = state(jobs: #"{"scan":null,"work":null}"#, queue: nil)
+            let changed = full.replacingOccurrences(of: "box03", with: "box05")
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(full.utf8))
+            store.connectionStatus = .online
+            store.toolsBatch = "box03"
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, changed) : (404, "{}") }
+            await store.refresh()
+            #expect(store.batches.contains("box05") && !store.batches.contains("box03"))
+            #expect(store.toolsBatch == "box03")
+            await store.startPrices(redo: false)
+            await store.startPrices(redo: true, batch: "box03")
+            await store.startIdentify(redo: false)
+            await store.startProcess(redo: false)
+            await store.startAIGrade(redo: false)
+            for path in ["/api/prices", "/api/prices/box", "/api/identify", "/api/process", "/api/ai_grade"] {
+                #expect(LaneServer.requests(to: path).isEmpty, "\(path)")
+            }
+            store.toolsBatch = "box05"
+            await store.startPrices(redo: false)
+            let selected = LaneServer.requests(to: "/api/prices/box")
+            #expect(selected.count == 1 && selected.first?["batch"] as? String == "box05")
+            #expect(LaneServer.requests(to: "/api/prices").isEmpty)
+            store.toolsBatch = ""
+            await store.startPrices(redo: false)
+            #expect(LaneServer.requests(to: "/api/prices").count == 1)
+        }
+    }
+
+    @Test("Tools on-device reading leaves pending comparisons for a directed read")
+    @MainActor func toolsSkipPendingPasses() async throws {
+        for scope in ["", "one"] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed(), pending: true)
+                store.startDeviceRead(batch: scope)
+                await store.deviceReadTask?.value
+                #expect(LaneServer.requests(to: Self.readPath).isEmpty)
+                #expect(LaneServer.requests(to: Self.decidePath).isEmpty)
+                #expect(store.card(withId: "A1")?.pendingMatch == true)
+            }
+        }
+    }
+
     @Test("Single, bulk and Identify deliver conflicting evidence without adopting, rotating or grading it")
     @MainActor func deviceReviewDelivery() async throws {
         for way in ["single", "bulk", "identify", "pending"] {

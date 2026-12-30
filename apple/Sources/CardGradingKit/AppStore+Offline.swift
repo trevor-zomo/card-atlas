@@ -544,6 +544,7 @@ extension AppStore {
     /// checklists, saving each identified card back to the server so work can continue when the
     /// remote VLM card reader is unavailable. Send disputed faces to review and leave empty reads for the server.
     public func startDeviceRead(batch: String? = nil) {
+        guard requireToolsBox(batch ?? "") else { return }
         beginReading(batch: batch, staging: false)
     }
 
@@ -568,7 +569,8 @@ extension AppStore {
         let items = Dictionary((state.identityQueue?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let targets = state.cards.filter { card in
             let item = items[card.id]
-            guard !card.hasPositionConflict, sharedImageIssue(for: card) == nil, card.readBy != "hand",
+            guard !card.hasPositionConflict, !CardLogic.isRescan(card),
+                  sharedImageIssue(for: card) == nil, card.readBy != "hand",
                   scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
                 return false
             }

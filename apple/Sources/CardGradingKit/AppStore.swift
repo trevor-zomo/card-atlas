@@ -231,6 +231,19 @@ public final class AppStore: ObservableObject {
     @Published public var activeSetFilter: ActiveSetFilter?
     @Published public var toolsBatch: String = ""
 
+    /// The empty selection explicitly means all boxes. Retain an absent
+    /// selection on refresh so it can never turn into a library-wide action.
+    public var toolsBatchMissing: Bool { !toolsBatch.isEmpty && !batches.contains(toolsBatch) }
+
+    func requireToolsBox(_ batch: String) -> Bool {
+        guard batch.isEmpty || (!batch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                 && batches.contains(batch)) else {
+            showToast("That box is no longer available. Choose another box or select All boxes.")
+            return false
+        }
+        return true
+    }
+
     // MARK: - Persisted Scan / Tools Inputs
 
     @Published public var scanBatch: String {
@@ -765,10 +778,6 @@ public final class AppStore: ObservableObject {
             if !batches.contains(selectedCardBatch) {
                 selectedCardBatch = ""
             }
-            if !batches.contains(toolsBatch) {
-                toolsBatch = ""
-            }
-
             await saveCurrentSnapshot()
             let stats = await cache.stats()
             guard generation == refreshGeneration else { return }

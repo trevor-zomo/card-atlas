@@ -1399,6 +1399,7 @@ extension AppStore {
     public func startProcess(redo: Bool) async {
         guard externalServiceAllowed() else { return }
         let batch = toolsBatch
+        guard requireToolsBox(batch) else { return }
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         await startTool("label and score cards") { try await $0.startProcess(redo: redo, batch: batch) }
     }
@@ -1406,6 +1407,7 @@ extension AppStore {
     public func startIdentify(redo: Bool) async {
         guard externalServiceAllowed() else { return }
         let batch = toolsBatch
+        guard requireToolsBox(batch) else { return }
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         await startTool("read cards") { try await $0.startIdentify(redo: redo, batch: batch) }
     }
@@ -1465,6 +1467,7 @@ extension AppStore {
 
     public func startPrices(redo: Bool, batch: String? = nil) async {
         let selection = batch ?? toolsBatch
+        guard requireToolsBox(selection) else { return }
         await startTool("look prices up") { try await $0.startPrices(redo: redo, batch: selection) }
     }
 
@@ -1472,6 +1475,7 @@ extension AppStore {
     public func startAIGrade(redo: Bool) async {
         guard externalServiceAllowed() else { return }
         let batch = toolsBatch
+        guard requireToolsBox(batch) else { return }
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         let held = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
         guard state.cards.contains(where: {
@@ -1497,6 +1501,7 @@ extension AppStore {
     public func startFetchPricesAPI(token: String, onlyMissing: Bool) async {
         guard externalServiceAllowed() else { return }
         let batch = toolsBatch
+        guard requireToolsBox(batch) else { return }
         await startTool("fetch prices") {
             try await $0.startFetchPricesAPI(token: token, onlyMissing: onlyMissing, batch: batch)
         }

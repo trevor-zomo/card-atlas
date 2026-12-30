@@ -312,6 +312,9 @@ struct ToolsView: View {
         if !store.connectionStatus.isOnline {
             return "Offline. Connect to the server to run these."
         }
+        if store.toolsBatchMissing {
+            return "The selected box is unavailable. Choose another box or select All boxes."
+        }
         if store.isReadingOnDevice {
             return "Reading cards on this \(store.deviceReaderName). The steps can be started again when it is done."
         }
@@ -355,12 +358,24 @@ struct ToolsView: View {
         }
     }
 
+    private func inSelectedBox(_ operation: @escaping @MainActor () async -> Void) {
+        let source = store.collectionSource
+        let batch = store.toolsBatch
+        Task { @MainActor in
+            guard source == store.collectionSource, batch == store.toolsBatch, !store.toolsBatchMissing else {
+                store.showToast("The selection changed. Choose a box and try again.")
+                return
+            }
+            await operation()
+        }
+    }
+
     private func start(_ step: PipelineStep, redo: Bool) {
         if step.id == "measure" {
             reviewPage = .preview(redo ? .all(batch: store.toolsBatch) : .waiting(batch: store.toolsBatch))
             return
         }
-        Task {
+        inSelectedBox {
             switch step.id {
             case "read": await store.startIdentify(redo: redo)
             case "price": await store.startPrices(redo: redo)
@@ -462,6 +477,9 @@ struct ToolsView: View {
                 .font(.item.weight(.semibold))
             Picker("Box", selection: $store.toolsBatch) {
                 Text("All boxes").tag("")
+                if store.toolsBatchMissing {
+                    Text("\(store.toolsBatch) (unavailable)").tag(store.toolsBatch)
+                }
                 ForEach(store.batches, id: \.self) { batch in
                     let n = store.state.cards.filter { $0.batch == batch }.count
                     Text("\(batch) (\(n.formatted()))").tag(batch)
@@ -478,7 +496,7 @@ struct ToolsView: View {
     private func runEverything(blocked: Bool) -> some View {
         HStack(spacing: 6) {
             Button {
-                Task { await store.startProcess(redo: false) }
+                inSelectedBox { await store.startProcess(redo: false) }
             } label: {
                 Label("Run all steps", systemImage: "play.fill")
             }
@@ -487,7 +505,7 @@ struct ToolsView: View {
 
             moreMenu(blocked: blocked) {
                 Button("Run everything, reading every card again") {
-                    Task { await store.startProcess(redo: true) }
+                    inSelectedBox { await store.startProcess(redo: true) }
                 }
             }
         }
@@ -640,7 +658,7 @@ struct ToolsView: View {
                     #if os(iOS)
                     .controlSize(.small)
                     #endif
-                    .disabled(!store.canReadOnDevice)
+                    .disabled(blocked || !store.canReadOnDevice)
                 }
 
                 Button(step.run) {
@@ -1060,12 +1078,12 @@ struct ToolsView: View {
                         .font(.reading)
                         .tint(AppColors.accentFill)
                     Button {
-                        Task { await store.startFetchPricesAPI(token: apiToken, onlyMissing: apiOnlyMissing) }
+                        inSelectedBox { await store.startFetchPricesAPI(token: apiToken, onlyMissing: apiOnlyMissing) }
                     } label: {
                         Text("Fetch from the API").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.tonal)
-                    .disabled(blocked || (apiToken.isEmpty && !db.hasToken))
+                    .disabled(blocked || store.toolsBatchMissing || (apiToken.isEmpty && !db.hasToken))
                 }
                 .padding(.top, 8)
             }
