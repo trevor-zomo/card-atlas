@@ -1,6 +1,9 @@
 """Explicit offline reading must stay local through health checks, retries, and old clients."""
 
 import json
+import socket
+from http.client import HTTPConnection
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -102,6 +105,83 @@ def test_mac_only_requires_a_local_listener_and_installed_helper_before_opening(
     with pytest.raises(SystemExit, match="CardAtlasReader"):
         app_http.main(["--mac-reader-only", "--library", str(root), "--no_browser"])
     assert not root.exists()
+
+
+@pytest.mark.parametrize("reader_only", [False, True])
+def test_occupied_port_cannot_open_or_create_library(tmp_path, monkeypatch, reader_only):
+    monkeypatch.setattr(reader_pipe, "installed", lambda: tmp_path / "fixture")
+    monkeypatch.setattr(app, "CardApp", lambda *a, **kw: pytest.fail("opened a library before binding"))
+    root = tmp_path / "unopened"
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with pytest.raises(OSError):
+            app.make_server(root, port=listener.getsockname()[1], mac_reader_only=reader_only)
+        assert not root.exists()
+
+
+def test_library_initialization_failure_releases_reserved_port(tmp_path, monkeypatch):
+    reserved = []
+    original = app_http.ThreadingHTTPServer.server_activate
+
+    def activate(server):
+        original(server)
+        reserved.append(server.server_address)
+
+    def fail(*args, **kwargs):
+        assert len(reserved) == 1
+        raise ValueError("Library unavailable")
+
+    monkeypatch.setattr(app_http.ThreadingHTTPServer, "server_activate", activate)
+    monkeypatch.setattr(app, "CardApp", fail)
+    with pytest.raises(ValueError, match="Library unavailable"):
+        app.make_server(tmp_path, port=0)
+    with socket.socket() as replacement:
+        replacement.bind(reserved[0])
+
+
+def test_displaced_reader_clients_cannot_touch_regular_state_or_launch_work(tmp_path, monkeypatch, serve_library):
+    def blocked(*args, **kwargs):
+        pytest.fail("a request reached the replacement library")
+
+    def query(address, path, key, *, body=None, flag="1"):
+        url = urlsplit(address)
+        headers = {"X-Card-Mac-Reader-Only": flag, "Content-Type": "application/json"}
+        if key is not None:
+            headers["X-Card-Library"] = key
+        conn = HTTPConnection(url.hostname, url.port, timeout=5)
+        try:
+            conn.request("GET" if body is None else "POST", path, body, headers)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    monkeypatch.setattr(reader_pipe, "installed", lambda: tmp_path / "fixture")
+    with serve_library(tmp_path, mac_reader_only=True) as (api, address):
+        info = request(api, "/api/ping")[1]
+        key = info["library_key"]
+        for path in ("/api/ping", "/api/jobs"):
+            status, result = query(address, path, key)
+            assert status == 200
+            assert result["mac_reader_only"] is True and result["library"] == str(tmp_path.resolve())
+            assert result["library_key"] == key
+        status, result = query(address, "/api/state", key)
+        assert status == 200 and result["identity_queue"]["mac_reader_only"] is True
+        for bad, flag in [(None, "1"), ("", "1"), ("different", "1"), (key, "true"), (key, "0")]:
+            status, result = query(address, "/api/jobs", bad, flag=flag)
+            assert status == 409 and result["library_changed"] is True
+    with serve_library(tmp_path) as (regular, address):
+        assert request(regular, "/api/ping")[1]["library_key"] == key
+        for attr in ("state", "jobs_view", "reader_state", "grader_state", "start", "list_scanners"):
+            monkeypatch.setattr(regular, attr, blocked)
+        for path in ["/api/jobs", "/api/state", "/api/reader", "/api/grader", "/api/ping"]:
+            status, result = query(address, path, key)
+            assert status == 409 and result["library_changed"] is True and result["error"]
+        for path in ["/api/settings", "/api/identities/local/v1", "/api/cancel"]:
+            status, result = query(address, path, key, body="{}")
+            assert status == 409 and result["library_changed"] is True
+        assert not any(regular.jobs.values())
 
 
 def test_mac_only_keeps_local_price_files_but_declines_downloads(tmp_path, monkeypatch, serve_library):

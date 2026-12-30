@@ -280,6 +280,14 @@ def make_handler(app: CardApp, check_host: bool = True,
                 # A replacement server can have the same address, filenames and card versions.
                 # Verify the source the user saw before dispatching a request for that library.
                 expected = self.headers.get("X-Card-Library")
+                reader_only = self.headers.get("X-Card-Mac-Reader-Only")
+                if reader_only is not None and (reader_only != "1" or not expected or not app.mac_reader_only):
+                    # Even a GET for jobs or state can check a configured model.
+                    # A reader-only tab must not trigger that on a replacement server.
+                    self._json({"library_changed": True,
+                                "error": "Mac reader mode changed. Check the library and server before continuing."},
+                               HTTPStatus.CONFLICT)
+                    return
                 if expected is not None and expected != dashboard.source(app.library)["key"]:
                     self._json({"library_changed": True,
                                 "error": "This address serves a different library. Check the library before saving."},
@@ -342,7 +350,11 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.job.as_dict() if app.job else None)
                 elif url.path == "/api/jobs":
                     # the job of each lane, and how the cards that wait stand
-                    self._json(app.jobs_view() | {"queue": app.queue_state()})
+                    jobs = app.jobs_view() | {"queue": app.queue_state()}
+                    if app.mac_reader_only:
+                        jobs.update(mac_reader_only=True, library_key=dashboard.source(app.library)["key"],
+                                    library=str(app.library.resolve()))
+                    self._json(jobs)
                 elif url.path == "/api/guide":
                     # the set lists and prices for the phone to keep (see ``offline``)
                     self._snapshot(guide=True)
@@ -519,25 +531,37 @@ def make_server(library: Path, host: str = "127.0.0.1", port: int = DEFAULT_PORT
             raise ApiError("Mac reader only requires this Mac. Use --host 127.0.0.1 without --lan.")
         host, url, grader_url = "127.0.0.1", "", ""
     helper = reader_pipe.installed() if mac_reader or mac_reader_only else None
-    library.mkdir(parents=True, exist_ok=True)
-    from card_grading.app import CardApp
-    card_app = CardApp(library, url, grader_url=grader_url)
-    card_app.mac_reader = helper
-    card_app.mac_reader_only = mac_reader_only
 
     class Server(ThreadingHTTPServer):
         # A library view can request many thumbnails and API responses at once.
         request_queue_size = 32
+        card_app: CardApp | None = None
 
         def server_close(self) -> None:
-            card_app.close()
-            super().server_close()
+            try:
+                if self.card_app is not None:
+                    self.card_app.close()
+            finally:
+                super().server_close()
 
-    server = Server((host, port), make_handler(card_app, check_host=host in LOCAL_HOSTS, token=token))
-    server.daemon_threads = True
-    server.card_app = card_app
-    card_app.watch()
-    return server
+    # Reserve the actual socket first. Checking a port in a separate process
+    # cannot prevent a different listener from winning the race. Opening a
+    # library can already repair an interrupted import, even before watch().
+    from card_grading.app import CardApp
+    server = Server((host, port), BaseHTTPRequestHandler)
+    try:
+        library.mkdir(parents=True, exist_ok=True)
+        card_app = CardApp(library, url, grader_url=grader_url)
+        server.card_app = card_app
+        card_app.mac_reader = helper
+        card_app.mac_reader_only = mac_reader_only
+        server.RequestHandlerClass = make_handler(card_app, check_host=host in LOCAL_HOSTS, token=token)
+        server.daemon_threads = True
+        card_app.watch()
+        return server
+    except BaseException:
+        server.server_close()
+        raise
 
 
 def main(argv: list[str] | None = None) -> None:

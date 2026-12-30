@@ -103,10 +103,10 @@ From the project root with an editable install, build the on-device reader. Star
 
 ```bash
 swift build --package-path apple -c release --product CardAtlasReader
-card-grading-app --library ./pilot_library --host 127.0.0.1 --port 8770 --no_browser --mac-reader-only
+card-grading-app --library ./pilot_library --host 127.0.0.1 --port 0 --no_browser --mac-reader-only
 ```
 
-Open [the local pilot](http://127.0.0.1:8770) and verify **Mac reader only** and the active library before importing. This choice binds to this Mac and disables external reader and grader requests, background model work, price downloads and online price lookups for this session. It leaves saved server addresses and the usual auto setting alone. Local CSV files and manual review remain available. Scanner discovery and any confirmed feed are separate operations. The older `--mac-reader` switch offers the reader alongside configured services and can still run background model jobs.
+Open only the address printed by this successful start. Port zero lets macOS choose an available port. Verify **Mac reader only** and the active library before importing. If startup failed, leave other running services alone. This choice binds to this Mac and disables external reader and grader requests, background model work, price downloads and online price lookups for this session. It leaves saved server addresses and the usual auto setting alone. Local CSV files and manual review remain available. Scanner discovery and any confirmed feed are separate operations. The older `--mac-reader` switch offers the reader alongside configured services and can still run background model jobs.
 
 In **Tools**, pick a box or all cards. Use a fresh library with the matching local sports checklist and free guide. In **Tools → Identify cards**, choose **Read & price … unread on Mac** or **Read & price this card on Mac** for eligible saved pairs. The bulk button takes up to 500 eligible unread cards at a time. The control needs the opt-in server and a current view of the saved cards. Opening a library alone does not run this reader.
 

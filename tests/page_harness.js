@@ -3318,7 +3318,8 @@ function checkGuideTitles(run) {
       }
       if (url === "/api/measurements/preview") {
         result.preview = JSON.parse(options.body);
-        return {ok:true, json:async () => ({lane:"work", number:37, state:"running", kind:"preview", log:[], done:0})};
+        return {ok:true, json:async () => ({lane:"work", number:37, state:"running", kind:"preview",
+          started_at:"2026-12-28T02:07:18", log:[], done:0})};
       }
       if (url === "/api/measurements?run_id=older") {
         return {ok:true, json:async () => ({id:"older", label:"Older", created:card.scanned_at, protected:1,
@@ -3484,7 +3485,9 @@ function checkGuideTitles(run) {
     run("state=originalSnapshot");
     run('openCenter()');
     await getElementById("remeasureall").onclick();
-    run('reviewProgress({lane:"work", number:37, state:"done", run_id:"older"})');
+    assert.equal(run("centerState.job.kind"), "preview");
+    assert.match(content(getElementById("center-content")), /Stop preview/);
+    run('reviewProgress({lane:"work", number:37, state:"done", kind:"preview", started_at:"2026-12-28T02:07:18", run_id:"older"})');
     await settled();
     result.review = content(getElementById("center-content"));
     result.results = run(`["pending","saved","dismissed","undone","protected"].map(state =>
