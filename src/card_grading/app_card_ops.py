@@ -638,7 +638,7 @@ class CardOpsMixin:
 
     # ---- changes to one card
 
-    def _review_details(self, rows, cards, copies, holds, shared, notices, *, catalogue_rows=None):
+    def _review_details(self, rows, cards, copies, holds, shared, notices, *, catalogue_rows=None, retained=None):
         """Apply the same holds and actions to a complete snapshot or one replacement card."""
         records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=getattr(self, "guide_at_hand", None),
@@ -654,6 +654,17 @@ class CardOpsMixin:
         for view in cards:
             if view["card_id"] in flagged:
                 grade_explanation.require_pair(view)
+        if retained:
+            # Show the previously saved observations only after the grade,
+            # price, and rescan decisions have been made on the held view.
+            for saved, view in zip(rows, cards, strict=True):
+                cid = saved["card_id"]
+                if (cid in retained and cid == view["card_id"] and cid not in flagged
+                        and holds.get(cid) == scan_backing.RECHECK and not miscut.held(saved)
+                        and not view.get("position_conflict") and not view.get("protection")):
+                    view["measurement_history_only"] = True
+                    for key in ("corners_seen", "back_corners_seen", "centering_worst"):
+                        view[key] = saved.get(key, "")
         return cards, records, identities, rescans, checks
 
     def _card_result(self, row: dict, rows: list[dict]) -> dict:
@@ -666,8 +677,9 @@ class CardOpsMixin:
         # A repeated-file hint needs the first matching scan and every exclusion
         # in catalogue order. Ordinary edits only need grades for the edited card.
         compare = row.get("same_as") and not row.get("duplicate") and not duplicates.pending(row)
+        retained = set()
         holds = evidence_checks.holds(self.library, rows, None if compare else {cid}, grading=True,
-                                     shared_images=shared)
+                                     shared_images=shared, retained=retained)
         hold = holds.get(cid, "")
         copies = copy_positions.Inventory(self.library, rows, {cid})
         current = next((r for r in copies.rows if r["card_id"] == cid), row) if copies.plans else row
@@ -676,7 +688,7 @@ class CardOpsMixin:
                          price_issues=prices.price_issues(self.library, [row], holds={cid: hold},
                                                           catalogue_rows=rows), hold=hold)
         specimens.enrich(self.library, rows, [view], settings)
-        self._review_details([row], [view], copies, holds, shared, notices, catalogue_rows=rows)
+        self._review_details([row], [view], copies, holds, shared, notices, catalogue_rows=rows, retained=retained)
         if compare and (other := duplicates.file_comparisons(rows, holds=holds).get(cid)):
             view["same_files_as"] = other
         return view

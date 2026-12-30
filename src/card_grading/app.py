@@ -408,14 +408,15 @@ class CardApp(CardOpsMixin, PipelineMixin):
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
     def review_cards(self, rows, settings, places, *, holds=None, price_issues=None, copies=None, shared=None,
-                     notices=None):
+                     notices=None, retained=None):
         """Use the same scan and identity safeguards in Home and the grading planner."""
         copies = copies or copy_positions.Inventory(self.library, rows)
         finest = finest_scans(copies.rows)
         photos = photo_groups(copies.rows)
         shared = activity.shared_images(self.library, rows) if shared is None else shared
         if holds is None:
-            holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared)
+            retained = set()
+            holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared, retained=retained)
         if price_issues is None:
             price_issues = prices.price_issues(self.library, rows, holds=holds)
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
@@ -423,7 +424,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
         if notices is None:
             notices = identity_review.review_notices(self.library, rows)
-        return self._review_details(rows, cards, copies, holds, shared, notices)
+        return self._review_details(rows, cards, copies, holds, shared, notices, retained=retained)
 
     def state(self) -> dict:
         # Sample before reading. A concurrent edit can cause an extra refresh but can
@@ -442,7 +443,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         shared_keys = activity.shared_issues(self.library, rows)
         shared = set(shared_keys)
         notices = identity_review.review_notices(self.library, rows, direct=shared_keys)
-        holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared)
+        retained = set()
+        holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared, retained=retained)
         price_issues = prices.price_issues(self.library, rows, holds=holds)
         inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
                      for row in copies.rows]
@@ -457,7 +459,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         "last_import": ""}
         cards, records, identities, rescans, checks = self.review_cards(
             rows, settings, places, holds=holds, price_issues=price_issues, copies=copies, shared=shared,
-            notices=notices)
+            notices=notices, retained=retained)
         # A repeated file pair is a clue for inspection only. Keep it outside
         # the catalogue, match candidates, action payloads and selection state.
         comparisons = duplicates.file_comparisons(rows, holds=holds)

@@ -243,7 +243,7 @@ def reused_photos(library: Path, rows: list[dict]) -> set[tuple[str, str]]:
 
 
 def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False,
-          shared_images: set[str] | None = None) -> dict[str, str]:
+          shared_images: set[str] | None = None, retained: set[str] | None = None) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
     The returned map is for this operation only. In particular, do not write its projection back
@@ -338,6 +338,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         # contribute to a joint measurement, even if more photos are linked.
         participants = Counter(groups.values())
         measured, actual, linked, disputed = {}, {}, {}, {}
+        pending_single: set[str] = set()
         for row in rows:
             cid = row["card_id"]
             if cid not in groups:
@@ -355,10 +356,10 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                 or (not row.get("back_file") and row.get("back_corners_seen") not in (None, "", "0"))
             ):
                 blocked.setdefault(root, "missing")
-            if (measurement_review.grading_hold(row, records.get(cid, {}), library=library,
-                                                group=all_captures.get(root))
-                    or (cid != root and (confidence.linked_capture_issue(row) or scan_backing.review_advice(row)
-                                         or row.get(scan_backing.CONFLICT)))):
+            record = records.get(cid, {})
+            paused = measurement_review.grading_hold(row, record, library=library, group=all_captures.get(root))
+            if cid != root and (confidence.linked_capture_issue(row) or scan_backing.review_advice(row)
+                                or row.get(scan_backing.CONFLICT)):
                 blocked.setdefault(root, scan_backing.RECHECK)
             # A single archived scan can have only a backing receipt.
             legacy = True
@@ -391,6 +392,15 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                     and (seal or any(row.get(name) for name in app_cards.MEASURE_COLUMNS)
                          or row.get("ai_grade") or row.get(grader.AI_MEDIA))):
                 blocked.setdefault(root, scan_backing.RECHECK)
+            if paused:
+                # An unapplied proposal can leave one independently verified
+                # reading intact. Still run every check on that saved pass.
+                if (cid == root and len(all_captures[root]) == 1 and not legacy
+                        and record.get("hold_run") and record.get("binding")
+                        and record.get("signature") and record.get("group") == [cid]):
+                    pending_single.add(cid)
+                else:
+                    blocked.setdefault(root, scan_backing.RECHECK)
             if legacy and blocked.get(root, scan_backing.RECHECK) == scan_backing.RECHECK:
                 if findings := edge_review.legacy_findings(library, row, single_pass=participants[root] == 1):
                     if "missing" in findings:
@@ -437,6 +447,10 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         for cid, record in specimens.projections(library, rows, selected=set(groups)).items():
             if record.conflict:
                 blocked.setdefault(groups[cid], scan_backing.RETURN_REVIEW)
+        if retained is not None:
+            retained.update(pending_single.difference(blocked))
+        for root in pending_single:
+            blocked.setdefault(root, scan_backing.RECHECK)
     result = {cid: blocked[root] for cid, root in groups.items() if root in blocked}
     # Plastic excludes measurement. It cannot make an unresolved pair
     # reliable for identification, pricing, or later removal of the label.

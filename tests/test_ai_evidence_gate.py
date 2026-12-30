@@ -410,6 +410,50 @@ def test_a_protected_recheck_preserves_the_original_and_pauses_grading_until_rec
     assert api.state()["submission"]["net"] == "171.00"
 
 
+@pytest.mark.parametrize("changed", ["pixels", "corners_seen", "centering_worst", "receipt"])
+def test_a_held_prior_reading_is_history_only_while_its_receipt_is_intact(api, monkeypatch, changed):
+    from card_grading import measurement_review
+
+    cid = "A-0001"
+    monkeypatch.setattr(grader, "grade_for_model", lambda *_: answer())
+    api.ai_grade_card(cid)
+    monkeypatch.setattr(grader, "grade_for_model", rejected)
+    monkeypatch.setattr(measurement_review, "measure_centering",
+                        lambda root, targets, rows: targets[0].update(corners_seen="3", condition_grade="9"))
+    before = api.measure_card(cid)
+    columns, (row,) = app.read_catalogue(api.library)
+    for view in (before, api.state()["cards"][0], api._card_result(row, [row])):
+        assert view["measurement_history_only"] and view["measurement_hold"]
+        assert (view["corners_seen"], view["back_corners_seen"], view["centering_worst"]) == ("4", "4", "52")
+        assert not view["scan_grade"] and not view["condition_grade"]
+        withheld(view)
+    path = api.library / row["front_file"]
+    original = path.read_bytes()
+    original_row = row.copy()
+    if changed == "pixels":
+        with Image.open(path) as face:
+            altered = face.copy()
+        altered.paste("navy", (200, 300, 470, 571))
+        altered.save(path, dpi=(600, 600))
+    else:
+        if changed == "receipt":
+            row[scan_backing.MEASURE_MEDIA] = "c" * 64
+        else:
+            row[changed] = "3" if changed == "corners_seen" else "50"
+        app.write_catalogue(api.library, columns, [row])
+    for view in (api.state()["cards"][0], api._card_result(row, [row])):
+        assert not any(view.get(key) for key in ("measurement_history_only", "corners_seen", "back_corners_seen",
+                                                  "centering_worst", "scan_grade", "condition_grade"))
+        withheld(view)
+    if changed == "pixels":
+        path.write_bytes(original)
+    else:
+        app.write_catalogue(api.library, columns, [original_row])
+    restored = api.state()["cards"][0]
+    assert restored["measurement_history_only"] and restored["corners_seen"] == "4"
+    withheld(restored)
+
+
 @pytest.mark.parametrize("batch", [False, True])
 def test_dispute_during_grader_health_check_prevents_dispatch(api, monkeypatch, batch):
     cid = "A-0001"
