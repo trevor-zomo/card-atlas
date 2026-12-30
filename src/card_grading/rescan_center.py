@@ -415,10 +415,8 @@ def _exact_replay(library: Path, first: dict, again: dict) -> bool:
     if (first.get("folder_originals") or "") != (again.get("folder_originals") or ""):
         return False
     if again.get("rescan_target") or again.get("rescan_step"):
-        # Only old in-place reviews may point to the same two library paths. A
-        # separately submitted directed pass always needs a physical copy check.
-        if again.get("folder_originals") or any(first.get(k) != again.get(k) for k in ("front_file", "back_file")):
-            return False
+        # A directed rescan always needs an explicit physical copy decision.
+        return False
     for row in (first, again):
         if row.get("source_digest") or row.get("front_backing") or row.get("back_backing"):
             return False  # A physical acquisition always requires its own copy decision.
@@ -438,6 +436,8 @@ def _exact_replay(library: Path, first: dict, again: dict) -> bool:
             digest = key.removesuffix("_file") + "_input_sha256"
             if not first.get(digest) or first[digest] != again.get(digest):
                 return False
+            if (root / first[key]).samefile(root / again[key]):
+                return False  # A shared working file is not a second import.
             a, b = (_replayed_bytes(root, r[key]) for r in (first, again))
             if not a or a != b:
                 return False
@@ -463,6 +463,11 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
         unassigned = [r for r in waiting if not r.get("rescan_target") and not protection.held(r)]
         guesses = duplicates.join_second_looks(unassigned, [r for r in rows if not protection.held(r)],
                                                lambda r, other: borders_apart(app.library, r, other))
+        # Check participants against the entire catalogue before moving any
+        # decisions. One disputed replay must not abort the rest of the queue.
+        # Measurement still rechecks the linked groups before the atomic write.
+        participants = {cid for row in waiting for cid in (row["card_id"], *_candidates(row, originals))}
+        held = evidence_checks.holds(app.library, rows, participants)
         joined = set()
         for row in waiting:
             cid = row["card_id"]
@@ -488,6 +493,8 @@ def join(app, job: Job, *, only: str = "") -> list[str]:
                 reason = warning
             elif _different_names(row, originals[code][0]) or any(_uncertain(r) for r in (row, originals[code][0])):
                 reason = (row.get("identify_note") or "Check the scan and its identity before combining measurements.")
+            elif cid in held or candidates[0] in held:
+                rejected = reason = "Check the original files and paired faces before linking these scans."
             elif not _exact_replay(app.library, originals[code][0], row):
                 row["rescan_suggestion"] = candidates[0]
                 reason = ("The identity matches. Compare both faces, cuts and wear. Confirm the same physical "

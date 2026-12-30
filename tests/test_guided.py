@@ -5,7 +5,17 @@ import hashlib
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, catalogue, guided, measurement_review, rescan_center, scan_backing
+from card_grading import (
+    app,
+    capture,
+    catalogue,
+    evidence_checks,
+    guided,
+    measurement_review,
+    rescan_center,
+    scan_backing,
+)
+from independent_faces import independent_faces
 
 SITE = "front top-left corner"
 
@@ -20,7 +30,7 @@ def library(tmp_path, monkeypatch):
         back = f"images/{n}_back.png"
         for name, color in ((img, (40, int(n), 10)), (back, (20, 50, int(n)))):
             Image.new("RGB", (1500, 2100), color).save(tmp_path / name, dpi=(600, 600))
-        # These guided-session controls replay the original files. New acquisitions require a copy decision.
+        # Guided passes keep separate image files and require an explicit copy decision.
         rows.append(dict(card_id=n, batch="a", front_file=img, back_file=back, scanned_at=n, status="ok",
                          front_input_sha256=hashlib.sha256((tmp_path / img).read_bytes()).hexdigest(),
                          back_input_sha256=hashlib.sha256((tmp_path / back).read_bytes()).hexdigest(),
@@ -63,15 +73,65 @@ def add(api, state, code=True):
                                                        rescan_step=state["step"]))
     columns, rows = app.read_catalogue(api.library)
     row = next(r for r in rows if r["card_id"] == cid)
-    scan = row | metadata | {"card_id": str(len(rows) + 1), "scanned_at": "new",
-                             "card_code": row["card_code"] if code else ""}
+    scan = independent_faces(
+        api.library,
+        row | metadata | {"card_id": str(len(rows) + 1), "scanned_at": "new",
+                          "card_code": row["card_code"] if code else ""},
+    )
     app.write_catalogue(api.library, columns, rows + [scan])
     return scan
 
 
-def join(api):
+def join(api, *, confirm=True):
     rescan_center.join(api, app.Job("Combine", False))
-    return current(api)
+    shown = current(api)
+    if confirm:
+        assert shown["current"]["phase"] == "compare"
+        cid = shown["current"]["card_id"]
+        scan_id = shown["current"]["scan_id"]
+        rows = {row["card_id"]: row for row in app.read_catalogue(api.library)[1]}
+        rescan_center.resolve(api, dict(card_id=scan_id, stamp=rows[scan_id]["scanned_at"], decision="link",
+                                        target_id=cid, target_stamp=rows[cid]["scanned_at"],
+                                        code=rows[scan_id]["card_code"]))
+        return current(api)
+    return shown
+
+
+@pytest.mark.parametrize("fault", ["shared", "same_target", "other_owner", "unrelated_conflict"])
+def test_disputed_replay_cannot_stop_unrelated_rescans(library, fault):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    first, second, third = rows
+    saved = [independent_faces(api.library, row | dict(card_id=str(i), scanned_at="again", second_look="yes"))
+             for i, row in enumerate(rows, 4)]
+    bad, replay, directed = saved
+    directed["rescan_target"] = third["card_id"]
+    rows.extend(saved)
+    if fault == "same_target":
+        bad.update(rescan_target="1", front_file=first["front_file"], back_file=first["back_file"])
+    elif fault == "shared":
+        bad["back_file"] = "./" + first["back_file"]
+    else:
+        # A shared file elsewhere in the catalogue can invalidate a participant
+        # even though the two rows being considered have disjoint paths.
+        peer = first if fault == "other_owner" else bad
+        rows.append(dict(peer, card_id="7", card_code="other", second_look="", player="ANOTHER"))
+    app.write_catalogue(api.library, columns, rows)
+    assert evidence_checks.problem(api.library, rows, "1" if fault == "other_owner" else "4") == "pair"
+    assert rescan_center._exact_replay(api.library, second, replay)
+    assert not rescan_center._exact_replay(api.library, third, directed)
+    messages = rescan_center.join(api, app.Job("Combine", False))
+    assert messages and "1 of 3" in messages[0]
+    result = {r["card_id"]: r for r in app.read_catalogue(api.library)[1]}
+    assert result["4"]["second_look"] == "review" and not result["4"]["duplicate"]
+    assert "original files" in result["4"]["rescan_reason"].lower()
+    assert result["1"]["scan_grade"] == "6"
+    assert result["5"]["duplicate"] == "rescan" and result["5"]["same_as"] == "2"
+    assert result["6"]["second_look"] == "review" and not result["6"]["duplicate"]
+    assert result["6"]["rescan_suggestion"] == "3"
+    assert not rescan_center.join(api, app.Job("Reopen saved queue", False))
+    if fault in ("shared", "same_target"):
+        assert not rescan_center._exact_replay(api.library, first, bad)
 
 
 def test_guided_capture_requires_both_faces_before_starting_a_job(library):
@@ -280,7 +340,7 @@ def test_guided_protected_capture_can_be_reviewed_after_restart(library, protect
     shown = start(api, ["1"])
     scan = add(api, shown)
     api.update_card("1" if protect_original else scan["card_id"], {"protection": "manual"})
-    assert join(api)["current"]["phase"] in ("compare", "changed")
+    assert join(api, confirm=False)["current"]["phase"] in ("compare", "changed")
     with pytest.raises(app.ApiError, match="protected") as exc:
         rescan_center.resolve(api, dict(card_id=scan["card_id"], stamp="new", decision="link", target_id="1",
                                         target_stamp="1", code=scan["card_code"]))
@@ -296,6 +356,8 @@ def test_guided_ready_rechecks_pull_after_an_independent_link(library, monkeypat
     api = library
     columns, rows = app.read_catalogue(api.library)
     extra = rows[0] | dict(card_id="4", scanned_at="again", same_as="1")
+    assert evidence_checks.problem(api.library, rows + [extra], "1") == "pair"
+    extra = independent_faces(api.library, extra)
     app.write_catalogue(api.library, columns, rows + [extra])
     shown = start(api, ["1"])
     monkeypatch.setattr(app, "measured_row", lambda *a: measured(condition_grade="6"))
@@ -324,12 +386,11 @@ def test_guided_saved_result_cannot_accept_after_losing_a_capture(library, monke
             rows[-1][side + "_file"] = str(path.relative_to(api.library))
             rows[-1][side + "_input_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         app.write_catalogue(api.library, columns, rows)
-    shown = join(api)
-    if not same_input:
-        assert shown["current"]["phase"] == "compare"
-        rescan_center.resolve(api, dict(card_id=scan["card_id"], stamp="new", decision="link", target_id="1",
-                                        target_stamp="1", code=scan["card_code"]))
-        shown = current(api)
+    shown = join(api, confirm=False)
+    assert shown["current"]["phase"] == "compare"
+    rescan_center.resolve(api, dict(card_id=scan["card_id"], stamp="new", decision="link", target_id="1",
+                                    target_stamp="1", code=scan["card_code"]))
+    shown = current(api)
     measurement_review.decide(api, dict(action="apply", run_id=shown["current"]["run_id"], card_ids=["1"]))
     saved = current(api)
     assert saved["current"]["state"] == "saved" and saved["current"]["ok"]
@@ -461,8 +522,11 @@ def test_wait_for_comparison_before_allowing_another_pass(library, known):
 @pytest.mark.parametrize("stamp,target,holds", [("1", "1", True), ("old", "1", False), ("1", "", False)])
 def test_defer_only_the_original_with_a_pending_targeted_capture(library, stamp, target, holds):
     columns, rows = app.read_catalogue(library.library)
-    scan = rows[0] | dict(card_id="4", scanned_at="another", second_look="review", rescan_target=target,
-                          rescan_stamp=stamp, rescan_suggestion="1")
+    scan = independent_faces(
+        library.library,
+        rows[0] | dict(card_id="4", scanned_at="another", second_look="review", rescan_target=target,
+                       rescan_stamp=stamp, rescan_suggestion="1"),
+    )
     app.write_catalogue(library.library, columns, rows + [scan])
     items = library.review_cards(rows + [scan], library.settings(), {})[3]
     assert any(i["kind"] == "match" and i["card_id"] == "4" for i in items)
@@ -476,3 +540,67 @@ def test_defer_only_the_original_with_a_pending_targeted_capture(library, stamp,
                                   feeder_settings=library.settings())
     else:
         assert start(library, ["1"])["current"]["phase"] == "ready"
+
+
+@pytest.mark.parametrize("prefix", ["", "./"])
+def test_guided_blocks_scans_that_share_a_file_path(library, prefix):
+    api = library
+    columns, rows = app.read_catalogue(api.library)
+    extra = independent_faces(api.library, rows[0] | dict(card_id="4", scanned_at="again", same_as="1"))
+    extra["front_file"] = prefix + rows[0]["front_file"]
+    app.write_catalogue(api.library, columns, rows + [extra])
+    assert evidence_checks.holds(api.library, rows + [extra], {"1", "4"}) == {"1": "pair", "4": "pair"}
+    with pytest.raises(app.ApiError, match="original files") as exc:
+        start(api, ["1"])
+    assert exc.value.status == 409
+    with pytest.raises(app.ApiError, match="original files") as exc:
+        rescan_center.prepare(api.library, dict(batch="a", second_look=True, rescan_target="1"))
+    assert exc.value.status == 412
+    with pytest.raises(app.ApiError, match="Closer look") as exc:
+        rescan_center.check_closer(api.library, dict(second_look=True, closer_ids=["1"]), api.settings())
+    assert exc.value.status == 412
+    with pytest.raises(app.ApiError, match="original files and paired faces") as exc:
+        api.update_card("4", {"duplicate": "rescan"})
+    assert exc.value.status == 409
+    session = start(api, ["2"])
+    metadata = rescan_center.prepare(api.library, dict(second_look=True, rescan_target="2", batch="a",
+                                                       rescan_step=session["step"]))
+    columns, rows = app.read_catalogue(api.library)
+    original = next(r for r in rows if r["card_id"] == "2")
+    shared_scan = independent_faces(api.library, original | metadata | dict(card_id="5", scanned_at="new",
+                                                                            second_look="review"))
+    shared_scan["front_file"] = prefix + original["front_file"]
+    app.write_catalogue(api.library, columns, rows + [shared_scan])
+    resumed = current(api)
+    assert resumed["current"]["phase"] == "changed" and not resumed["current"].get("ok")
+    with pytest.raises(app.ApiError, match="missing evidence") as exc:
+        act(api, resumed, "accept")
+    assert exc.value.status == 409
+    with pytest.raises(app.ApiError, match="original files and paired faces") as exc:
+        rescan_center.resolve(api, dict(card_id="5", stamp="new", decision="link", target_id="2",
+                                        target_stamp="2", code=original["card_code"]))
+    assert exc.value.status == 409
+    assert act(api, resumed, "skip")["skipped"] == 1
+
+
+@pytest.mark.parametrize("prefix", ["", "./"])
+def test_guided_blocks_linked_scans_that_share_a_file_path(library, prefix):
+    api = library
+    scan = add(api, start(api, ["1"]))
+    shown = join(api)
+    assert shown["current"]["phase"] == "result" and shown["current"]["ok"]
+    columns, rows = app.read_catalogue(api.library)
+    linked = next(r for r in rows if r["card_id"] == scan["card_id"])
+    assert linked["duplicate"] == "rescan" and linked["same_as"] == "1"
+    linked["front_file"] = prefix + rows[0]["front_file"]
+    app.write_catalogue(api.library, columns, rows)
+    assert evidence_checks.holds(api.library, rows, {"1", scan["card_id"]}) == {"1": "pair", scan["card_id"]: "pair"}
+    held = current(api)
+    assert held["current"]["phase"] == "changed" and not held["current"].get("ok")
+    with pytest.raises(app.ApiError, match="missing evidence") as exc:
+        act(api, held, "accept")
+    assert exc.value.status == 409
+    with pytest.raises(app.ApiError, match="original files") as exc:
+        measurement_review.decide(api, dict(action="apply", run_id=shown["current"]["run_id"], card_ids=["1"]))
+    assert exc.value.status == 409
+    assert app.read_catalogue(api.library)[1][0]["scan_grade"] == "6"
