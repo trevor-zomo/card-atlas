@@ -162,13 +162,16 @@ def _withdraw_disputed(library: Path, rows: list[dict], affected: set[str], disp
     return affected - held
 
 
-def _review_guard(library: Path, rows: list[dict], ids: set[str]):
+def _review_guard(library: Path, rows: list[dict], ids: set[str], *, grading_choice=False):
     """Keep a grading choice or annotation bound to the faces actually reviewed."""
     if not ids:
         return None
     owners = identity_review.linked_owners(rows, ids)
     copy_positions.check_change(library, rows, owners)
     files, intact = media_guard_state(library, rows, owners)
+    if grading_choice and any(
+            entry.conflict for entry in specimens.projections(library, rows, selected=owners).values()):
+        raise ApiError(scan_backing.RETURN_ADVICE, HTTPStatus.CONFLICT)
     if "pair" in evidence_checks.holds(library, rows, owners, grading=True).values():
         raise ApiError("Check both sides and restore separate images before reviewing this card.",
                        HTTPStatus.CONFLICT)
@@ -753,12 +756,18 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
-            check_review = _review_guard(self.library, rows, {card_id}) if grading_choice else None
+            check_review = (_review_guard(self.library, rows, {card_id}, grading_choice=True)
+                            if grading_choice else None)
             owners = set()
             if identity_edit:
                 owners = identity_review.linked_owners(rows, {card_id})
                 activity.require_unshared(self.library, rows, owners)
                 identity_review.require_reader_pages(self.library, rows, owners)
+                if any(peer["card_id"] != card_id and peer["card_id"] in owners and (
+                        capture.pair_flagged(peer) or match_evidence.pair_hold(peer)
+                        or identity_review.needs_pair_check(self.library, peer)) for peer in rows):
+                    raise ApiError("Check the linked scan pair in Identify cards before editing this identity.",
+                                   HTTPStatus.CONFLICT)
             if not mark_protected:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
@@ -1765,7 +1774,8 @@ class CardOpsMixin:
                     row[TRIAGE_COLUMN] = value
                     changed.add(row["card_id"])
             if changed:
-                verify = _review_guard(self.library, rows, changed) if value == "submit" else None
+                verify = (_review_guard(self.library, rows, changed, grading_choice=True)
+                          if value == "submit" else None)
                 receipt = activity.commit(self.library, "Updated grading queue", (columns, rows),
                                           before_commit=verify,
                                           review=storage.queued_again(changed) if value == "submit" else None)

@@ -15,6 +15,7 @@ from card_grading import (
     capture_quality,
     catalogue,
     dashboard,
+    evidence_checks,
     identify,
     identity_drafts,
     identity_review,
@@ -83,6 +84,16 @@ def _candidate(app, rows, row, records, shared):
                      "front_file": row["front_file"], "back_file": row["back_file"]}
 
 
+def _blocked(library, rows, ids):
+    """Quick Review cannot settle a pairing or ownership dispute on any linked scan."""
+    if not ids:
+        return set()
+    from card_grading import copy_positions
+
+    conflicts = copy_positions.Inventory(library, rows, ids).blocked
+    return set(conflicts) | evidence_checks.holds(library, rows, ids).keys()
+
+
 def _items(app, rows, scope, size, previous=None):
     selected = rows
     if scope:
@@ -95,9 +106,10 @@ def _items(app, rows, scope, size, previous=None):
         by_id = {r["card_id"]: r for r in selected}
         selected = [by_id[cid] for cid in previous if cid in by_id]
     results = []
-    shared = identity_review.linked_owners(rows, activity.shared_images(app.library, rows))
+    candidates = {r["card_id"] for r in selected if r["card_id"] in records}
+    blocked = _blocked(app.library, rows, candidates)
     for row in selected:
-        if item := _candidate(app, rows, row, records, shared):
+        if item := _candidate(app, rows, row, records, blocked):
             if previous and (old := previous.get(item["card_id"])) and item == old | {"choice": ""}:
                 item["choice"] = old["choice"]
             results.append(item)
@@ -205,6 +217,12 @@ def update(app, options):
             item = next((i for i in session["items"] if i["card_id"] == options.get("card_id")), None)
             if not item or options.get("choice") not in ("confirm", "later", ""):
                 raise ApiError("Choose a card in this group and mark it, set it aside for later or clear its mark.")
+            if options["choice"] == "confirm":
+                _, rows = read_catalogue(app.library)
+                cid = item["card_id"]
+                row = next((r for r in rows if r["card_id"] == cid), None)
+                if row is None or cid in _blocked(app.library, rows, {cid}):
+                    raise ApiError(STALE, HTTPStatus.CONFLICT)
             item["choice"] = options["choice"]
         elif action == "finish":
             return _commit(app, session, options)
