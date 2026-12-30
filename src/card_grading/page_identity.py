@@ -279,12 +279,40 @@ class _Index:
                 if crop and key and crop != key}
 
 
-def protected_pair_key(row: dict) -> str:
-    """Restrict a known two-source repair to this exact pair, including past copies of either input."""
+def protected_pair_key(row: dict, *, transferred=False) -> str:
+    """Bind both confirmed inputs, or the two left after the last marked input moved away."""
     keys = [row.get(side + "_input_sha256") or "" for side in SIDES]
     if any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in keys):
         return ""
-    return hashlib.sha256("".join(sorted(keys)).encode()).hexdigest()
+    prefix = b"transferred:" if transferred else b""
+    return hashlib.sha256(prefix + "".join(sorted(keys)).encode()).hexdigest()
+
+
+def protected_inputs(row: dict) -> set[str] | None:
+    """Which sources can carry a hold to another scan? None means no safe restriction."""
+    from card_grading import protection
+
+    if not protection.held(row):
+        return set()
+    if row["protection"] == protection.MANUAL:
+        return None
+    marked = row.get("protected_input_sha256")
+    pair = row.get("protected_pair_sha256")
+    if pair and not marked:
+        if pair == protected_pair_key(row):
+            return {row[side + "_input_sha256"] for side in SIDES}
+        if pair == protected_pair_key(row, transferred=True):
+            return set()
+    if marked and not pair and re.fullmatch(r"[0-9a-f]{64}", marked):
+        if any(row.get(side + "_input_sha256") == marked for side in SIDES):
+            return {marked}
+        from card_grading import page_history
+        try:
+            if any(face.retired and face.raw == marked for face in page_history.decode(row.get(page_history.COLUMN))):
+                return {marked}
+        except page_history.CaptureError:
+            pass
+    return None
 
 
 def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
@@ -319,19 +347,16 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
         for row in tier:
             cid = row["card_id"]
             raw = [row.get(side + "_input_sha256") for side in SIDES]
-            pair = row.get("protected_pair_sha256")
-            marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL and not pair else ""
+            scoped = protected_inputs(row)
             for i in (0, 1):
-                if marked and raw[i] != marked:
+                if scoped is not None and raw[i] not in scoped:
                     continue
                 for key in (index.sources.get(cid, ("", ""))[i], working(row, i)):
                     record_owner(key, cid)
-            # Keep the old digest blank for a protected pair. Older readers
-            # then conservatively hold both. An exact two-source receipt can
-            # exclude unrelated loose images removed during the repair.
-            both = row["protection"] != protection.MANUAL and pair and pair == protected_pair_key(row)
             for face in index.earlier.owners.get(cid, ()):
-                if (marked and marked != face.raw) or (both and face.raw not in raw):
+                # An exchanged image that returned to its own row is only
+                # pairing history here. A retired retake still belongs here.
+                if (not face.retired and face.raw not in raw) or (scoped is not None and face.raw not in scoped):
                     continue
                 for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
                     record_owner(key, cid)
