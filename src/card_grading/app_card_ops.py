@@ -1064,8 +1064,9 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
-            copy_positions.check_change(self.library, rows, {card_id})
-            owners = identity_review.linked_owners(rows, {card_id})
+            scope = identity_review.reader_scope(rows, row)
+            copy_positions.check_change(self.library, rows, scope)
+            owners = identity_review.linked_owners(rows, scope)
             activity.require_unshared(self.library, rows, owners)
             identity_review.require_reader_pages(self.library, rows, owners)
             if observed:
@@ -1074,7 +1075,7 @@ class CardOpsMixin:
                 return self._card_result(row, rows)
             if capture.pair_flagged(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
-            if identity_review.broken_reader_groups(self.library, rows, {card_id}):
+            if identity_review.broken_reader_groups(self.library, rows, scope, allow_repeat={card_id}):
                 raise ApiError("Check the images and originals for every linked scan before saving this reading.",
                                HTTPStatus.CONFLICT)
             if not intact_sources(self.library, row):
@@ -1097,7 +1098,7 @@ class CardOpsMixin:
                     checked = row.copy()
                     if prices.price_row(checked, self.library) and not checked.get("price_product"):
                         row.update(checked)
-                        guarded = identity_review.linked_owners(rows, {card_id})
+                        guarded = owners | identity_review.linked_owners(rows, scope)
                         activity.commit(
                             self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id,
                             before_commit=identity_review.commit_guard(
@@ -1144,7 +1145,7 @@ class CardOpsMixin:
                     row.update(candidate, card_code="", read_warning=conflict, identify_note=note or conflict)
                     duplicates.hold(row, conflict)
                     prices.forget_prices(row)
-                    guarded = identity_review.linked_owners(rows, {card_id})
+                    guarded = owners | identity_review.linked_owners(rows, scope)
                     change = activity.commit(
                         self.library, "Check the scan pair", (columns, rows), focus=card_id,
                         before_commit=identity_review.commit_guard(
@@ -1158,6 +1159,13 @@ class CardOpsMixin:
                     identity_review.hold_device_read(self, row, reading, rotations, conflict,
                                                      snapshot=(columns, rows), observed=observed)
                 raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
+            # Pair warnings above can still be recorded. Never adopt a reading,
+            # rotate a face or price a directed scan against a different original.
+            if duplicates.pending(row) and (target := row.get("rescan_target")):
+                selected = next((other for other in rows if other["card_id"] == target), None)
+                if not identity_review.current_reader_target(row, selected):
+                    raise ApiError("The selected original changed. Review both scans in Matches before reading.",
+                                   HTTPStatus.CONFLICT)
             if sets.weaker_printing(row, row | cleaned):
                 retire_unsupported_quote()
                 raise ApiError("This reading omits the saved series or printing. Correct the card by hand if needed.",
@@ -1209,7 +1217,7 @@ class CardOpsMixin:
                     rotated = True
 
                 row.update(identify.tidy(row))
-                if observed and new_code:
+                if observed and (new_code or (row.get(reader_images.MEDIA) and rotated)):
                     observed.record(row)
                 elif row.get(reader_images.MEDIA) and rotated:
                     reader_images.bind(self.library, row)
@@ -1244,7 +1252,7 @@ class CardOpsMixin:
                         peer_archives += intact
                     remeasure_groups(self.library, rows, to_measure, turned_groups=approvals, prior=before_rows)
                     measured = identity_review.measured_targets(rows, to_measure, shared_before)
-                guarded = owners | identity_review.linked_owners(rows, {card_id} | measured)
+                guarded = owners | identity_review.linked_owners(rows, scope | measured)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
                                 subjects=[card_id], images=saved,
                                 before_commit=identity_review.commit_guard(

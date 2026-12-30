@@ -89,9 +89,7 @@ def _rescan_versions(library, rows, ids: set[str]) -> dict[str, str]:
         if (not row or row.get("second_look") != duplicates.SECOND_LOOK_WAITING
                 or row.get("duplicate") or row.get("read_warning") or row.get("same_as")
                 or not (target := by_id.get(row.get("rescan_target")))
-                or not duplicates.original(target) or not target.get("card_code")
-                or not row.get("rescan_stamp") or row["rescan_stamp"] != target.get("scanned_at")
-                or row.get("rescan_code") and row["rescan_code"] != target["card_code"]
+                or not identity_review.current_reader_target(row, target) or not target.get("card_code")
                 or identity_drafts.current(library, row, saved)
                 or not _eligible(library, identity_review._item(library, row, {}), row, rescan=True)):
             continue
@@ -104,7 +102,7 @@ def _rescan_versions(library, rows, ids: set[str]) -> dict[str, str]:
     involved = set(pairs) | set(pairs.values())
     blocked = (set(evidence_checks.holds(library, rows, only=involved)) | activity.shared_images(library, rows)
                | identify_media.disputed_pages(library, rows)
-               | identity_review.broken_reader_groups(library, rows, involved))
+               | identity_review.broken_reader_groups(library, rows, involved, allow_repeat=set(pairs)))
     offered = {}
     for cid, other in pairs.items():
         if {cid, other} & blocked:

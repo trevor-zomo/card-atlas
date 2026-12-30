@@ -83,33 +83,63 @@ def measured_targets(rows: list[dict], changed: set[str], shared_before: set[str
     return measured
 
 
-def broken_reader_groups(library: Path, rows: list[dict], selected: set[str]) -> set[str]:
-    """A missing pass at the start of a read cannot become its accepted baseline.
+def reader_scope(rows: list[dict], row: dict) -> set[str]:
+    """Return ``row`` and, for a pending directed rescan, its existing comparison target."""
+    scope = {row["card_id"]}
+    if duplicates.pending(row) and (target := (row.get("rescan_target") or "").strip()):
+        if any(other["card_id"] == target for other in rows):
+            scope.add(target)
+    return scope
 
-    Check only existing members of the selected physical copies. A pending
-    directed rescan names its comparison card separately. Printing matches
-    and unrelated copies do not participate.
+
+def current_reader_target(row: dict, target: dict | None) -> bool:
+    """Only the original selected at capture can support a directed reading."""
+    return bool(target and target["card_id"] == row.get("rescan_target") and duplicates.original(target)
+                and row.get("rescan_stamp") and row["rescan_stamp"] == target.get("scanned_at")
+                and (not row.get("rescan_code") or row["rescan_code"] == target.get("card_code")))
+
+
+def _row_reader_broken(library: Path, row: dict, *, allow_repeat: bool = False) -> bool:
+    """True when ``row`` cannot supply intact, decodable working images for a reader baseline."""
+    if reader_images.managed_pair(row):
+        issue = reader_images.working_pair_issue(library, row)
+        if allow_repeat and issue == match_evidence.REPEATED_FACE:
+            return False
+        return bool(issue)
+    # Older and front-only records may legitimately have no back.
+    # A regular file alone does not establish that any pixels survived.
+    return (not row.get("front_file") or not intact_sources(library, row)
+            or any(not page_identity.pixels(_library_file(library, path))
+                   for key in ("front_file", "back_file") if (path := row.get(key))))
+
+
+def broken_reader_groups(library: Path, rows: list[dict], selected: set[str], *,
+                         allow_repeat: set[str] | None = None) -> set[str]:
+    """A missing or unreadable pass at the start of a read cannot become its accepted baseline.
+
+    Check every selected card and every existing member of its physical-copy
+    group. A pending directed rescan passes its comparison target in ``selected``.
+    Printing matches and unrelated copies do not participate.
     """
-    groups = duplicates.copy_groups(rows)
-    checking = {cid for cid in selected if cid in groups}
-    if not checking:
+    if not selected:
         return set()
+    groups = duplicates.copy_groups(rows)
     broken: set[str] = set()
     for row in rows:
         cid = row["card_id"]
-        group = groups.get(cid)
-        if not group or group.isdisjoint(checking) or cid in broken:
+        if cid in broken:
             continue
-        if reader_images.managed_pair(row):
-            problem = bool(reader_images.working_pair_issue(library, row))
-        else:
-            # Older and front-only records may legitimately have no back.
-            # A regular file alone does not establish that any pixels survived.
-            problem = (not row.get("front_file") or not intact_sources(library, row)
-                       or any(not page_identity.pixels(_library_file(library, path))
-                              for key in ("front_file", "back_file") if (path := row.get(key))))
-        if problem:
-            broken.update(group)
+        group = groups.get(cid)
+        if group:
+            if group.isdisjoint(selected):
+                continue
+            if _row_reader_broken(library, row):
+                broken.update(group)
+        elif cid in selected:
+            # Standalone cards may still enter a pair-hold/repeat path on themselves
+            # when explicitly permitted, while corrupt, empty, or unintact faces block.
+            if _row_reader_broken(library, row, allow_repeat=allow_repeat is None or cid in allow_repeat):
+                broken.add(cid)
     return broken
 
 
@@ -727,10 +757,11 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
                 or match_evidence.pair_hold(row)):
             raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
         activity.check_version(row, options.get("_version") or "")
-        guarded = linked_owners(rows, {cid})
+        scope = reader_scope(rows, row)
+        guarded = linked_owners(rows, scope)
         activity.require_unshared(app.library, rows, guarded)
         require_reader_pages(app.library, rows, guarded)
-        if broken_reader_groups(app.library, rows, {cid}):
+        if broken_reader_groups(app.library, rows, scope, allow_repeat={cid}):
             raise ApiError("Check the images and originals for every linked scan before review.",
                            HTTPStatus.CONFLICT)
         if observed is not None:

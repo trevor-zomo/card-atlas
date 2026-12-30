@@ -262,13 +262,36 @@ class ReadPair:
         self.applied = None
         self.inputs = {row[f"{side}_file"]: data for side, data in zip(("front", "back"), images, strict=True)}
         self.expected = {name: hashlib.sha256(data).hexdigest() for name, data in self.inputs.items()}
+        self.kept: dict[str, tuple[str, str]] = {}
+        self.originals: dict[str, tuple[str, str]] = {}
+        for name in self.inputs:
+            rel = Path(name)
+            if not rel.is_relative_to("images") or ".." in rel.parts:
+                raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+            kept = str(Path(capture.ORIGINALS_DIR) / rel.relative_to("images"))
+            state = file_state(self.root, kept)
+            if state[0] not in ("file", "missing"):
+                raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+            self.kept[kept] = state
+        for side in ("front", "back"):
+            if orig := (row.get(side + "_original") or ""):
+                norm = str(Path(orig))
+                if norm not in self.kept and norm not in self.expected:
+                    self.originals[orig] = file_state(self.root, orig)
         self.check()
 
     def check(self) -> None:
         for name, digest in self.expected.items():
             path = self.root / name
-            if (not path.is_relative_to(self.root / ("images" if name in self.inputs else "originals"))
-                    or path.resolve() != path or not scanner_evidence.matches(path, digest)):
+            if (not path.is_relative_to(self.root / "images")
+                    or path.resolve() != path or file_state(self.root, name) != ("file", digest)):
+                raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        for kept, state in self.kept.items():
+            path = self.root / kept
+            if not path.is_relative_to(self.root / capture.ORIGINALS_DIR) or file_state(self.root, kept) != state:
+                raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        for orig, state in self.originals.items():
+            if file_state(self.root, orig) != state:
                 raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
 
     def will_turn(self, saved: dict[str, str], rotations: dict, row: dict) -> None:
@@ -278,10 +301,13 @@ class ReadPair:
             name = row.get(side + "_file")
             if name not in self.inputs or saved.get(name) != self.expected[name]:
                 raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
-            original = str(Path("originals") / Path(name).relative_to("images"))
+            original = str(Path(capture.ORIGINALS_DIR) / Path(name).relative_to("images"))
             if original not in saved:
                 raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
-            self.expected[original] = saved[original] or self.expected[name]
+            expected_before = ("file", saved[original]) if saved[original] else ("missing", "")
+            if self.kept.get(original) != expected_before:
+                raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+            self.kept[original] = ("file", saved[original] or self.expected[name])
 
     def turn(self, name: str, degrees: int) -> None:
         """Never read an unrelated replacement as the input to a rotation."""
@@ -294,11 +320,15 @@ class ReadPair:
             info = path.lstat()
         except OSError as exc:
             raise ApiError(_CHANGED, HTTPStatus.CONFLICT) from exc
-        if (stat.S_ISLNK(info.st_mode) or path.resolve() != path
-                or not scanner_evidence.matches(path, self.expected[name])):
+        if stat.S_ISLNK(info.st_mode) or path.resolve() != path:
             raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
         if info.st_nlink > 1:
             raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+        if file_state(self.root, name) != ("file", self.expected[name]):
+            raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+        kept = str(Path(capture.ORIGINALS_DIR) / Path(name).relative_to("images"))
+        if kept in self.kept and file_state(self.root, kept) != self.kept[kept]:
+            raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
         activity.write_image(path, data)
         self.expected[name] = hashlib.sha256(data).hexdigest()
 
