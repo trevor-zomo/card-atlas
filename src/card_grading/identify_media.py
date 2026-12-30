@@ -38,6 +38,19 @@ class Decoded:
         return all(expected.get(row[col]) == ("file", sha) for col, sha in self.digests.items())
 
 
+def kept_original_rel(relative: str) -> str:
+    """Return the implicit pre-turn original path ``originals/<subpath>`` for a face under ``images/``."""
+    if not relative:
+        return ""
+    name = Path(relative)
+    if (not name.is_absolute() and ".." not in name.parts
+            and name.parts and name.parts[0].casefold() == "images"):
+        from card_grading import capture
+
+        return str(Path(capture.ORIGINALS_DIR, *name.parts[1:]))
+    return ""
+
+
 @dataclass(frozen=True)
 class Observed:
     """Immutable snapshot of a card's source bindings and on-disk image digests when reading started."""
@@ -46,15 +59,17 @@ class Observed:
     after_seq: int
     sources: tuple[str, ...]
     files: tuple[tuple[str, str, str], ...]
+    kept: tuple[tuple[str, str, str], ...] = ()
+    originals: tuple[tuple[str, str, str], ...] = ()
+    decoded_files: tuple[tuple[str, str], ...] = ()
 
     def with_seen(self, before_seq: int, seen: dict[str, str], after_seq: int) -> Observed:
-        updated = tuple(
-            (col, "ok", seen[col]) if col in seen else (col, state, digest)
-            for col, state, digest in self.files
+        start_seq = self.before_seq if not before_seq else min(self.before_seq, before_seq)
+        end_seq = max(self.after_seq, after_seq)
+        return Observed(
+            start_seq, end_seq, self.sources, self.files, self.kept, self.originals,
+            tuple(sorted(seen.items())),
         )
-        known = {col for col, _, _ in updated}
-        extra = tuple((col, "ok", digest) for col, digest in seen.items() if col not in known)
-        return Observed(before_seq, after_seq, self.sources, updated + extra)
 
 
 def _source_binding(row: dict) -> tuple[str, ...]:
@@ -152,33 +167,50 @@ def sources_intact(library: Path, row: dict) -> bool:
 
 
 def observe_card(library: Path, row: dict) -> Observed | None:
-    """Snapshot a card's source bindings and current image digests before reading."""
+    """Snapshot a card's source bindings, working faces, and kept/local originals before reading."""
+    from card_grading import reader_images
+
     before_seq = activity_seq(library)
+    root = library.resolve()
     files: list[tuple[str, str, str]] = []
+    kept: list[tuple[str, str, str]] = []
+    originals: list[tuple[str, str, str]] = []
+    seen_paths: set[str] = set()
     for side in ("front", "back"):
         col = f"{side}_file"
         rel = row.get(col) or ""
-        if not rel:
-            continue
-        state, digest = file_state(library, rel)
-        if state == "invalid":
-            return None
-        files.append((col, state, digest))
+        if rel:
+            state, digest = file_state(library, rel)
+            if state == "invalid":
+                return None
+            files.append((col, state, digest))
+            seen_paths.add(rel)
+            if kept_rel := kept_original_rel(rel):
+                kstate, kdigest = file_state(library, kept_rel)
+                if not reader_images.usable_kept_original(root, kept_rel, "file" if kstate == "ok" else kstate):
+                    return None
+                kept.append((col, kstate, kdigest))
+                seen_paths.add(kept_rel)
+        if orig := (row.get(f"{side}_original") or ""):
+            if orig not in seen_paths and resolve_library_path(library, orig) is not None:
+                ostate, odigest = reader_images.file_state(root, orig)
+                if ostate not in ("file", "missing"):
+                    return None
+                originals.append((orig, ostate, odigest))
+                seen_paths.add(orig)
     after_seq = activity_seq(library)
-    return Observed(before_seq, after_seq, _source_binding(row), tuple(files))
+    return Observed(before_seq, after_seq, _source_binding(row), tuple(files), tuple(kept), tuple(originals))
 
 
-def _verifiably_turned(library: Path, row: dict, side: str, before: str, after: str,
-                       before_seq: int, after_seq: int) -> bool:
-    """Whether ``before`` became ``after`` solely through recorded CardAtlas turns on this face."""
+def _side_turn_transitions(library: Path, row: dict, side: str, before_seq: int,
+                           kept_rel: str = "") -> list[tuple[int, tuple[str, str], tuple[str, str]] | None]:
+    """Return ordered allowed turn transitions for ``(working_rel, kept_rel)`` after ``before_seq``."""
     from card_grading import catalogue
 
-    if not before or not after or before == after:
-        return False
     cid = row.get("card_id") or ""
     path = row.get(f"{side}_file") or ""
     if not cid or not path:
-        return False
+        return []
     events = catalogue.review_data(
         library,
         "SELECT a.seq, a.kind, a.title, a.payload FROM activity a "
@@ -187,101 +219,153 @@ def _verifiably_turned(library: Path, row: dict, side: str, before: str, after: 
         (cid, before_seq),
     )
     if not events:
-        return False
+        return []
     allowed_titles = {f"Rotated {side}", "Read card on device"}
-    transitions: list[tuple[int, str, str] | None] = []
+    transitions: list[tuple[int, tuple[str, str], tuple[str, str]] | None] = []
     for seq, kind, title, raw in events:
         try:
             event = json.loads(raw)
         except (ValueError, TypeError, RecursionError):
-            return False
+            return [None]
         if not isinstance(event, dict):
-            return False
+            return [None]
         if kind == "undo":
             reverses = event.get("reverses")
             if not isinstance(reverses, str) or not reverses:
-                return False
+                return [None]
             prior = catalogue.review_data(
                 library, "SELECT kind, title, payload FROM activity WHERE id = ?", (reverses,))
             if not prior:
-                return False
+                return [None]
             rev_kind, rev_title, rev_raw = prior[0]
             try:
                 rev = json.loads(rev_raw)
                 images = rev.get("images") or {}
                 originals = rev.get("originals") or {}
             except (AttributeError, ValueError, TypeError, RecursionError):
-                return False
-            old_hash, new_hash = originals.get(path), images.get(path)
-            if old_hash == new_hash:
-                continue
-            if (rev_kind != "edit" or rev_title not in allowed_titles
-                    or not isinstance(old_hash, str) or not old_hash
-                    or not isinstance(new_hash, str) or not new_hash):
-                transitions.append(None)
-            else:
-                transitions.append((seq, new_hash, old_hash))
+                return [None]
+            if not isinstance(images, dict) or not isinstance(originals, dict):
+                return [None]
+            eff_kind, eff_title, reverse = rev_kind, rev_title, True
         else:
             images = event.get("images")
             originals = event.get("originals")
             if not isinstance(images, dict) or not isinstance(originals, dict):
                 continue
-            old_hash, new_hash = originals.get(path), images.get(path)
-            if old_hash == new_hash:
-                continue
-            if (kind != "edit" or title not in allowed_titles
-                    or not isinstance(old_hash, str) or not old_hash
-                    or not isinstance(new_hash, str) or not new_hash):
+            eff_kind, eff_title, reverse = kind, title, False
+        old_w, new_w = originals.get(path), images.get(path)
+        old_k = originals.get(kept_rel) if kept_rel else ""
+        new_k = images.get(kept_rel) if kept_rel else ""
+        working_changed = old_w != new_w
+        kept_changed = bool(kept_rel) and old_k != new_k
+        if not working_changed and not kept_changed:
+            continue
+        if (eff_kind != "edit" or eff_title not in allowed_titles
+                or not isinstance(old_w, str) or not old_w
+                or not isinstance(new_w, str) or not new_w):
+            transitions.append(None)
+            continue
+        if kept_rel:
+            if (kept_rel not in originals or kept_rel not in images
+                    or not isinstance(old_k, str) or not isinstance(new_k, str)):
                 transitions.append(None)
-            else:
-                transitions.append((seq, old_hash, new_hash))
-    if not transitions:
-        return False
+                continue
+            # A legitimate turn either records the first correct save of the pre-turn
+            # working bytes ("" -> old_w) or preserves an existing kept original unchanged.
+            valid_kept = (old_k == "" and new_k == old_w) or (bool(old_k) and new_k == old_k)
+            if not valid_kept:
+                transitions.append(None)
+                continue
+        src = (new_w, new_k) if reverse else (old_w, old_k)
+        dst = (old_w, old_k) if reverse else (new_w, new_k)
+        transitions.append((seq, src, dst))
+    return transitions
 
-    def follows(start: int) -> bool:
-        digest = before
+
+def _verifiably_turned_pair(library: Path, row: dict, side: str,
+                            before_w: str, before_k: str, after_w: str, after_k: str,
+                            before_seq: int, after_seq: int, *, decoded_sha: str,
+                            kept_rel: str = "") -> bool:
+    """Whether ``(before_w, before_k)`` became ``(after_w, after_k)`` solely via recorded CardAtlas turns."""
+    transitions = _side_turn_transitions(library, row, side, before_seq, kept_rel=kept_rel)
+    if not transitions:
+        return before_w == decoded_sha == after_w and before_k == after_k
+
+    def follows(start: int, initial: tuple[str, str]) -> bool:
+        state = initial
+        saw_decoded = state[0] == decoded_sha
         for item in transitions[start:]:
             if item is None:
                 return False
-            _, src, dst = item
-            if src != digest:
+            seq, src, dst = item
+            if src != state:
                 return False
-            digest = dst
-        return digest == after
+            state = dst
+            if seq <= after_seq and state[0] == decoded_sha:
+                saw_decoded = True
+        return saw_decoded and state == (after_w, after_k)
 
-    if follows(0):
+    if follows(0, (before_w, before_k)):
         return True
     for index, item in enumerate(transitions):
-        if item is not None and item[0] <= after_seq and item[2] == before and follows(index + 1):
-            return True
+        if item is not None and item[0] <= after_seq and item[2] == (before_w, before_k):
+            if follows(index + 1, (before_w, before_k)):
+                return True
     return False
 
 
 def check_observed(library: Path, row: dict, observed: Observed | None) -> tuple[bool, dict[str, tuple[str, str]]]:
-    """Verify that ``row`` and its on-disk images still represent what the reader observed."""
+    """Verify that ``row``, its working images, and its kept/local originals still match what was observed."""
     if observed is None or _source_binding(row) != observed.sources:
         return False, {}
+    kept_by_col = {col: (state, digest) for col, state, digest in observed.kept}
+    decoded_by_col = dict(observed.decoded_files)
     expected: dict[str, tuple[str, str]] = {}
     for col, seen_state, seen_digest in observed.files:
         rel = row.get(col) or ""
+        side = col.removesuffix("_file")
+        kept_rel = kept_original_rel(rel)
         state, digest = file_state(library, rel)
-        if seen_state == "missing":
-            if state != "missing":
+        seen_kstate = seen_kdigest = kstate = kdigest = ""
+        if kept_rel:
+            if col not in kept_by_col:
                 return False, {}
-            expected[col] = ("missing", "")
+            seen_kstate, seen_kdigest = kept_by_col[col]
+            kstate, kdigest = file_state(library, kept_rel)
+            if kstate == "invalid":
+                return False, {}
+        if seen_state == "missing":
+            if state != "missing" or col in decoded_by_col:
+                return False, {}
+            expected[rel] = ("missing", "")
+            if kept_rel:
+                if (kstate, kdigest) != (seen_kstate, seen_kdigest):
+                    return False, {}
+                expected[kept_rel] = (kstate, kdigest)
             continue
         if state != "ok":
             return False, {}
-        side = col.removesuffix("_file")
         crop_sha = row.get(f"{side}_crop_sha256")
         if crop_sha and digest != crop_sha:
             return False, {}
-        if digest == seen_digest or _verifiably_turned(
-            library, row, side, seen_digest, digest, observed.before_seq, observed.after_seq
+        decoded_sha = decoded_by_col.get(col, seen_digest)
+        before_k = seen_kdigest if kept_rel and seen_kstate == "ok" else ""
+        after_k = kdigest if kept_rel and kstate == "ok" else ""
+        if not _verifiably_turned_pair(
+            library, row, side, seen_digest, before_k, digest, after_k,
+            observed.before_seq, observed.after_seq, decoded_sha=decoded_sha, kept_rel=kept_rel,
         ):
-            expected[col] = ("ok", digest)
-        else:
             return False, {}
+        expected[rel] = ("ok", digest)
+        if kept_rel:
+            expected[kept_rel] = (kstate, kdigest)
+    if observed.originals:
+        from card_grading import reader_images
+
+        root = library.resolve()
+        for orig_rel, seen_ostate, seen_odigest in observed.originals:
+            if reader_images.file_state(root, orig_rel) != (seen_ostate, seen_odigest):
+                return False, {}
     return True, expected
 
 

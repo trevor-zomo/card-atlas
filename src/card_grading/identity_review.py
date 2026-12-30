@@ -110,22 +110,50 @@ def current_reader_target(row: dict, target: dict | None) -> bool:
                 and (not row.get("rescan_code") or row["rescan_code"] == target.get("card_code")))
 
 
-def _row_reader_broken(library: Path, row: dict, *, allow_repeat: bool = False) -> bool:
+def _pending_target_valid(row: dict, rows: list[dict]) -> bool:
+    """Verify a directed pending rescan still points to its original target."""
+    target_id = row.get("rescan_target") or ""
+    if not target_id:
+        return not (row.get("rescan_stamp") or row.get("rescan_code"))
+    target = next((other for other in rows if other["card_id"] == target_id), None)
+    return bool(target_id.strip()) and current_reader_target(row, target)
+
+
+def _kept_originals_valid(library: Path, row: dict) -> bool:
+    """Any implicit kept pre-turn original under originals/ must be a regular file or absent."""
+    root = library.resolve()
+    for side in ("front", "back"):
+        if kept := identify_media.kept_original_rel(row.get(side + "_file") or ""):
+            state, _ = reader_images.file_state(root, kept)
+            if not reader_images.usable_kept_original(root, kept, state):
+                return False
+    return True
+
+
+def _row_reader_broken(library: Path, row: dict, *, allow_repeat: bool = False,
+                       allow_imageless: bool = False) -> bool:
     """True when ``row`` cannot supply intact, decodable working images for a reader baseline."""
+    if not _kept_originals_valid(library, row):
+        return True
     if reader_images.managed_pair(row):
         issue = reader_images.working_pair_issue(library, row)
         if allow_repeat and issue == match_evidence.REPEATED_FACE:
             return False
         return bool(issue)
+    if not intact_sources(library, row):
+        return True
+    front, back = row.get("front_file") or "", row.get("back_file") or ""
+    if not front:
+        return not (allow_imageless and not back)
     # Older and front-only records may legitimately have no back.
     # A regular file alone does not establish that any pixels survived.
-    return (not row.get("front_file") or not intact_sources(library, row)
-            or any(not page_identity.pixels(_library_file(library, path))
-                   for key in ("front_file", "back_file") if (path := row.get(key))))
+    return any(not page_identity.pixels(_library_file(library, path))
+               for path in (front, back) if path)
 
 
 def broken_reader_groups(library: Path, rows: list[dict], selected: set[str], *,
-                         allow_repeat: set[str] | None = None) -> set[str]:
+                         allow_repeat: set[str] | None = None,
+                         allow_imageless: set[str] | None = None) -> set[str]:
     """A missing or unreadable pass at the start of a read cannot become its accepted baseline.
 
     Check every selected card and every existing member of its physical-copy
@@ -149,7 +177,11 @@ def broken_reader_groups(library: Path, rows: list[dict], selected: set[str], *,
         elif cid in selected:
             # Standalone cards may still enter a pair-hold/repeat path on themselves
             # when explicitly permitted, while corrupt, empty, or unintact faces block.
-            if _row_reader_broken(library, row, allow_repeat=allow_repeat is None or cid in allow_repeat):
+            if _row_reader_broken(
+                library, row,
+                allow_repeat=allow_repeat is None or cid in allow_repeat,
+                allow_imageless=bool(allow_imageless and cid in allow_imageless),
+            ):
                 broken.add(cid)
     return broken
 
@@ -768,7 +800,14 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
                 or match_evidence.pair_hold(row)):
             raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
         activity.check_version(row, options.get("_version") or "")
+        pending = duplicates.pending(row)
+        if pending and not _pending_target_valid(row, rows):
+            raise ApiError("The selected original changed. Review both scans in Matches before reading.",
+                           HTTPStatus.CONFLICT)
         scope = reader_scope(rows, row)
+        from card_grading import copy_positions
+
+        copy_positions.check_change(app.library, rows, scope)
         guarded = linked_owners(rows, scope)
         activity.require_unshared(app.library, rows, guarded)
         require_reader_pages(app.library, rows, guarded)
@@ -782,7 +821,6 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         saved_draft = identity_drafts.records(app.library, ids=[cid]).get(cid)
         if saved_draft and saved_draft.get("signature") == checked_sig:
             raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
-        pending = duplicates.pending(row)
         if pending:
             fresh = "version" not in options and options.get("device_review_version") == checked_sig
         else:
@@ -828,7 +866,8 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
                                  before_commit=commit_guard(
                                      app.library, rows, guarded, review_pages=True, observed=observed,
                                      reviewed=((pre_row, checked_sig),),
-                                     files=pre_files, intact=intact_rows),
+                                     files=pre_files, intact=intact_rows,
+                                     extra=lambda: copy_positions.check_change(app.library, rows, scope)),
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "review_only": True, "check_pair": True, "confirmed": False, "activity_id": change}
 
@@ -928,10 +967,28 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         reviewed = ((pre_row, signature),)
         extra = None
         if action in ("stage", "confirm"):
+            from card_grading import copy_positions
+
             guarded = pre_owners
             activity.require_unshared(app.library, rows, guarded)
             require_reader_pages(app.library, rows, guarded)
+            copy_positions.check_change(app.library, rows, {cid})
+            if observed is not None:
+                observed.check()
+            allow_repeat = {cid} if action == "stage" else set()
+            allow_imageless = {cid} if observed is None and len(guarded) == 1 else set()
+            if (broken_reader_groups(app.library, rows, {cid}, allow_repeat=allow_repeat,
+                                     allow_imageless=allow_imageless)
+                    or not intact_sources(app.library, row)):
+                raise ApiError("Check the images and originals for every linked scan before saving.",
+                               HTTPStatus.CONFLICT)
+            reader_images.verify_files(app.library, pre_files)
             intact_rows = tuple(r.copy() for r in rows if r["card_id"] in guarded and intact_sources(app.library, r))
+
+            def check_positions() -> None:
+                copy_positions.check_change(app.library, rows, guarded)
+
+            extra = check_positions
         elif action in ("later", "resume"):
             guarded = {cid}
             activity.require_unshared(app.library, rows, guarded)
@@ -963,9 +1020,6 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
 
             extra = verify_linked
         elif action == "confirm":
-            from card_grading import copy_positions
-
-            copy_positions.check_change(app.library, rows, {cid})
             record = apply_identity(app, row, record, options.get("fields"), checked_pair=options.get("checked_pair"))
             shared_before = activity.shared_images(app.library, rows)
             detached = refresh_links(app.library, rows)
@@ -992,15 +1046,38 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
 
 def read_missing(app, options: dict) -> dict:
     """Generate drafts only. Recheck each identity, both scans and the collector's latest decision at commit."""
+    from card_grading import copy_positions
+
     app.require_external_services()
     batch = str(options.get("batch") or "").strip()
     cid = _safe_card_id(options["card_id"]) if options.get("card_id") else ""
     if cid:
         with app.lock:
             _, current_rows = read_catalogue(app.library)
-            if cid in linked_owners(current_rows, activity.shared_images(app.library, current_rows)):
+            selected = next((r for r in current_rows if r["card_id"] == cid), None)
+            scope = reader_scope(current_rows, selected) if selected else {cid}
+            owners = linked_owners(current_rows, scope)
+            if owners & activity.shared_images(app.library, current_rows):
                 raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
-            require_reader_pages(app.library, current_rows, {cid})
+            require_reader_pages(app.library, current_rows, owners)
+            if (selected and selected.get("read_by") != identify.BY_HAND and not selected.get("card_code")
+                    and (_eligible(app.library, selected)
+                         or (duplicates.pending(selected) and not match_evidence.pair_hold(selected)))):
+                copy_positions.check_change(app.library, current_rows, scope)
+                if duplicates.pending(selected) and not _pending_target_valid(selected, current_rows):
+                    raise ApiError("The selected original changed. Review both scans in Matches before reading.",
+                                   HTTPStatus.CONFLICT)
+                if (broken_reader_groups(app.library, current_rows, scope, allow_repeat={cid})
+                        or not intact_sources(app.library, selected)):
+                    raise ApiError("Check the images and originals for every linked scan before reading.",
+                                   HTTPStatus.CONFLICT)
+
+    def _positions_ok(rows: list[dict], scope: set[str]) -> bool:
+        try:
+            copy_positions.check_change(app.library, rows, scope)
+            return True
+        except ApiError:
+            return False
 
     def work(job: Job) -> str:
         with app.lock:
@@ -1008,11 +1085,14 @@ def read_missing(app, options: dict) -> dict:
             saved = identity_drafts.records(app.library)
             todo = []
             shared = linked_owners(rows, activity.shared_images(app.library, rows))
-            if cid in shared:
-                raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
             disputed = identify_media.disputed_pages(app.library, rows)
-            if cid in disputed:
-                raise ApiError(PAGE_DISPUTE, HTTPStatus.CONFLICT)
+            if cid:
+                selected = next((r for r in rows if r["card_id"] == cid), None)
+                sel_owners = linked_owners(rows, reader_scope(rows, selected) if selected else {cid})
+                if sel_owners & shared:
+                    raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+                if sel_owners & disputed:
+                    raise ApiError(PAGE_DISPUTE, HTTPStatus.CONFLICT)
             blocked = shared | disputed
             for row in rows:
                 if (row["card_id"] in blocked or (cid and row["card_id"] != cid) or (batch and row["batch"] != batch)
@@ -1021,10 +1101,17 @@ def read_missing(app, options: dict) -> dict:
                 if not _eligible(app.library, row) and not (
                         cid and duplicates.pending(row) and not match_evidence.pair_hold(row)):
                     continue
-                if duplicates.pending(row) and not intact_sources(app.library, row):
-                    continue
                 key = row["card_id"]
-                owners = linked_owners(rows, {key})
+                scope = reader_scope(rows, row)
+                owners = linked_owners(rows, scope)
+                if owners & blocked:
+                    continue
+                if duplicates.pending(row) and not _pending_target_valid(row, rows):
+                    continue
+                if (not _positions_ok(rows, scope)
+                        or broken_reader_groups(app.library, rows, scope, allow_repeat={key})
+                        or not intact_sources(app.library, row)):
+                    continue
                 pre_files = reader_images.snapshot_files(app.library, rows, owners)
                 sig = identity_drafts.signature(app.library, row)
                 if not reader_images.files_match(app.library, pre_files):
@@ -1034,7 +1121,7 @@ def read_missing(app, options: dict) -> dict:
                 if not cid and (record or row.get("identify_note")) and not record.get("needs_read"):
                     continue
                 intact_ids = {r["card_id"] for r in rows if r["card_id"] in owners and intact_sources(app.library, r)}
-                todo.append((row.copy(), identity_drafts.version_for(sig, record), sig, owners, pre_files,
+                todo.append((row.copy(), identity_drafts.version_for(sig, record), sig, scope, owners, pre_files,
                              intact_ids))
         if not todo:
             return "No missing identities to read here."
@@ -1044,7 +1131,7 @@ def read_missing(app, options: dict) -> dict:
         job.stoppable = True
         job.at(STEP_READ, 0, len(todo))
         kept = changed = 0
-        for index, (row, version, pre_sig, pre_owners, pre_files, pre_intact_ids) in enumerate(todo):
+        for index, (row, version, pre_sig, pre_scope, pre_owners, pre_files, pre_intact_ids) in enumerate(todo):
             if job.stop.is_set():
                 break
             key = row["card_id"]
@@ -1053,10 +1140,14 @@ def read_missing(app, options: dict) -> dict:
                 cur = next((r for r in cur_rows if r["card_id"] == key), None)
                 cur_records = identity_drafts.records(app.library, ids=[key])
                 cur_draft = identity_drafts.current(app.library, cur, cur_records) if cur else {}
-                cur_owners = linked_owners(cur_rows, {key}) if cur else set()
-                if (not cur or cur_owners != pre_owners
+                cur_scope = reader_scope(cur_rows, cur) if cur else set()
+                cur_owners = linked_owners(cur_rows, cur_scope) if cur else set()
+                if (not cur or cur_scope != pre_scope or cur_owners != pre_owners
                         or bool(cur_owners & activity.shared_images(app.library, cur_rows))
                         or bool(cur_owners & identify_media.disputed_pages(app.library, cur_rows))
+                        or (duplicates.pending(cur) and not _pending_target_valid(cur, cur_rows))
+                        or not _positions_ok(cur_rows, cur_scope)
+                        or bool(broken_reader_groups(app.library, cur_rows, cur_scope, allow_repeat={key}))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, cur, cur_draft) != version
                         or cur.get("card_code") or cur.get("read_by") == identify.BY_HAND
@@ -1087,10 +1178,14 @@ def read_missing(app, options: dict) -> dict:
                 now = next((r for r in latest if r["card_id"] == key), None)
                 records = identity_drafts.records(app.library, ids=[key])
                 current = identity_drafts.current(app.library, now, records) if now else {}
-                guarded = linked_owners(latest, {key}) if now else set()
-                if (not now or guarded != pre_owners or not decoded.matches(row, pre_files)
+                now_scope = reader_scope(latest, now) if now else set()
+                guarded = linked_owners(latest, now_scope) if now else set()
+                if (not now or now_scope != pre_scope or guarded != pre_owners or not decoded.matches(row, pre_files)
                         or bool(guarded & activity.shared_images(app.library, latest))
                         or bool(guarded & identify_media.disputed_pages(app.library, latest))
+                        or (duplicates.pending(now) and not _pending_target_valid(now, latest))
+                        or not _positions_ok(latest, now_scope)
+                        or bool(broken_reader_groups(app.library, latest, now_scope, allow_repeat={key}))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, now, current) != version
                         or now.get("card_code") or now.get("read_by") == identify.BY_HAND
@@ -1124,6 +1219,11 @@ def read_missing(app, options: dict) -> dict:
                             state = expected_files.get(rel)
                             if not state or state[0] != "file":
                                 raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+                            if kept_rel := identify_media.kept_original_rel(rel):
+                                saved_kept = saved_media.get(kept_rel)
+                                expected_saved = ("file", saved_kept) if saved_kept else ("missing", "")
+                                if kept_rel not in saved_media or expected_files.get(kept_rel) != expected_saved:
+                                    raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
                             turned_digest, kept_rel, kept_digest = reader_images.turn_verified(
                                 app.library, rel, angle, state[1], saved_media, latest, key)
                             expected_files[rel] = ("file", turned_digest)
@@ -1142,11 +1242,18 @@ def read_missing(app, options: dict) -> dict:
                             prices.price_row(now, app.library)
                         intact_rows = ((now,) if key in pre_intact_ids else ()) + intact_peers
                         reviewed = () if angles else ((pre_now, pre_sig),)
+
+                        def verify_pending(rows_now=latest, scope_now=now_scope, row_now=now) -> None:
+                            copy_positions.check_change(app.library, rows_now, scope_now)
+                            if not _pending_target_valid(row_now, rows_now):
+                                raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+
                         catalogue.commit_review(
                             app.library, lambda db: db.execute("DELETE FROM image_recovery"), (columns, latest),
                             before_commit=commit_guard(
                                 app.library, latest, guarded, review_pages=True, edited=saved_media,
-                                reviewed=reviewed, files=expected_files, intact=intact_rows))
+                                reviewed=reviewed, files=expected_files, intact=intact_rows,
+                                extra=verify_pending))
                     if angles:
                         with app._thumbnails_lock:
                             app._thumbnails.clear()
@@ -1166,7 +1273,9 @@ def read_missing(app, options: dict) -> dict:
                                     before_commit=commit_guard(
                                         app.library, latest, guarded, review_pages=True,
                                         reviewed=((pre_now, pre_sig),),
-                                        files=pre_files, intact=intact_rows))
+                                        files=pre_files, intact=intact_rows,
+                                        extra=lambda rows_now=latest, scope_now=now_scope: copy_positions.check_change(
+                                            app.library, rows_now, scope_now)))
                     kept += 1
             job.at(STEP_READ, index + 1, len(todo))
         prefix = "Stopped. " if job.stop.is_set() else ""

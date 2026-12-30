@@ -270,7 +270,9 @@ def _peer_versions(rows: list[dict], row: dict) -> dict[str, str]:
 
 def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict,
            images: tuple[bytes, bytes], revision: str, guide: checklist_search.Index,
-           verify_peers: Callable[[], None] | None) -> tuple[str, bool]:
+           verify_peers: Callable[[], None] | None, *,
+           pre_kept: dict[str, tuple[str, str]] | None = None,
+           pre_originals: dict[str, tuple[str, str]] | None = None) -> tuple[str, bool]:
     """Use the same locked activity and media transactions as a read from an Apple client."""
     stamp = activity.version(row)
     pending = duplicates.pending(row)
@@ -292,7 +294,8 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
                 raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
 
     def observed_pair():
-        return reader_images.ReadPair(app.library, row, images, check_source)
+        return reader_images.ReadPair(app.library, row, images, check_source,
+                                      kept=pre_kept, originals=pre_originals)
 
     observed = observed_pair()
     if decision == "repeat":
@@ -393,11 +396,13 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                         with app.lock:
                             _, rows = read_catalogue(app.library)
                             row = _current(app, batch, item, rescan=rescan, rows=rows)[cid]
-                            # Keep the comparison sources stable while the library lock
-                            # is free, and again as the final evidence is committed.
+                            reader_images.verify_files(app.library, submitted_files[cid])
+                            # Keep the card's own kept/archived originals and all comparison
+                            # sources stable while the library lock is free, and again at commit.
                             peers = _peer_versions(rows, row)
                             files, intact = media_guard_state(app.library, rows, set(peers)) if peers else ({}, ())
                             images = _files(app.library, row)
+                            pre_observed = reader_images.ReadPair(app.library, row, images, lambda: None)
                         repeat = _repeated(*images)
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
                         counts["skipped"] += 1
@@ -421,6 +426,7 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                                         or _peer_versions(rows, current) != peers
                                         or _files(app.library, current) != images):
                                     raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+                                pre_observed.recheck()
                                 # Recognition runs unlocked. Keep the old file receipts
                                 # but check ownership against the current catalogue, including
                                 # any new card that now shares a comparison image.
@@ -431,7 +437,9 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                                 if job.stop.is_set():
                                     break
                                 result, priced = _store(app, key, cid, version, current, decision, payload,
-                                                        images, revision, index, verify_peers)
+                                                        images, revision, index, verify_peers,
+                                                        pre_kept=pre_observed.kept,
+                                                        pre_originals=pre_observed.originals)
                                 if result != "manual":
                                     job.card_ids.append(cid)
                                 counts[result] += 1
@@ -462,7 +470,11 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
     with app.lock:
         _check_library(app, key)
         app._require_idle_writer()
-        _current(app, batch, selected, rescan=rescan)
+        submitted = _current(app, batch, selected, rescan=rescan)
+        submitted_files = {
+            cid: reader_images.snapshot_files(app.library, [row], {cid})
+            for cid, row in submitted.items()
+        }
         # Job numbers restart with the server. Keep this receipt outside the feeder ID alphabet.
         return app.start("Read on this Mac", work, writes_catalogue=False, kind="identities", stoppable=True,
                          request_id="mac:" + uuid.uuid4().hex)

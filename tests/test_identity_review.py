@@ -333,7 +333,9 @@ def test_targeted_read_turns_only_the_new_capture_and_keeps_the_raw_file(workspa
     for side in ("front", "back"):
         (folder / f"{side}.jpg").write_bytes(original)
     scan = next(r for r in rows if r["card_id"] == "E")
-    scan.update(front_file="images/other/front.jpg", back_file="images/other/back.jpg", rescan_target="0")
+    target = next(r for r in rows if r["card_id"] == "0")
+    scan.update(front_file="images/other/front.jpg", back_file="images/other/back.jpg", rescan_target="0",
+                rescan_stamp=target["scanned_at"], rescan_code=target["card_code"])
     app.write_catalogue(api.library, columns, rows)
 
     def reader(row, *args, found, **kw):

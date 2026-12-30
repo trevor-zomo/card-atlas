@@ -891,6 +891,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 turns: dict[str, dict[str, int]] = {}
                 turn_seen: dict[str, dict[str, str]] = {}
                 expected_media: dict[str, dict[str, tuple[str, str]]] = {}
+                expected_originals: dict[str, tuple[str, str]] = {}
                 images: set[str] = set()
                 seen_ids = {row["card_id"] for row in current}
                 dropped_read: set[str] = {cid for cid in results if cid not in seen_ids}
@@ -914,7 +915,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                             new_changed_media.add(cid)
                             new_unread.append(restore)
                         continue
-                    still_valid, expected_by_col = identify_media.check_observed(library, row, observed)
+                    still_valid, expected_by_path = identify_media.check_observed(library, row, observed)
                     if not still_valid:
                         dropped_read.add(cid)
                         continue
@@ -941,19 +942,24 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                         turn_seen[cid] = {col: candidate_turn[col][1] for col in turn}
                         images |= activity.image_paths([row], [column.removesuffix("_file") for column in turn])
                     if cid in applied or cid in turns:
-                        expected_media[cid] = expected_by_col
+                        expected_media[cid] = expected_by_path
+                        if observed is not None:
+                            for orig_rel, ostate, odigest in observed.originals:
+                                expected_originals[orig_rel] = (ostate, odigest)
 
                 # The recovery journal itself commits before any rotation. A peer
                 # can change during that write, before we begin remeasurement.
                 related = duplicates.linked_owners(current, set(expected_media)) - set(expected_media)
                 linked = [r for r in current if r["card_id"] in related]
                 linked_versions = activity.image_versions(library, linked)
+                linked_files = reader_images.snapshot_files(library, current, related)
                 # Image versions cover the pages themselves. Check their
                 # load receipts separately, before writing any recovery data.
                 archives = tuple(r.copy() for r in linked if app_cards.intact_sources(library, r))
                 with activity.media(library, images, keep=False, editing=current) as saved:
                     updated = add_to(
-                        columns, current, applied, turns, turn_seen, expected_media, linked_versions, archives,
+                        columns, current, applied, turns, turn_seen, expected_media, expected_originals,
+                        linked_versions, linked_files, archives,
                         saved, immutable, changed_media | new_changed_media, mirror, last,
                     )
                 read.difference_update(dropped_read)
@@ -979,7 +985,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         turns: dict[str, dict[str, int]],
         turn_seen: dict[str, dict[str, str]],
         expected_media: dict[str, dict[str, tuple[str, str]]],
+        expected_originals: dict[str, tuple[str, str]],
         linked_versions: dict[str, str],
+        linked_files: dict[str, tuple[str, str]],
         archives: tuple[dict, ...],
         saved: dict[str, str],
         immutable: set[str],
@@ -1017,10 +1025,17 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     for column, rotation in turns[cid].items():
                         side = column.removesuffix("_file")
                         scanner_evidence.require_crop(library, row, side)
+                        rel = row[column]
+                        if kept_rel := identify_media.kept_original_rel(rel):
+                            exp_kept = expected_media[cid].get(kept_rel)
+                            saved_kept = saved.get(kept_rel)
+                            expected_saved = ("ok", saved_kept) if saved_kept else ("missing", "")
+                            if kept_rel not in saved or exp_kept != expected_saved:
+                                raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
                         digest, original, kept = reader_images.turn_verified(
-                            library, row[column], rotation, turn_seen[cid][column], saved, current, cid,
+                            library, rel, rotation, turn_seen[cid][column], saved, current, cid,
                         )
-                        turned_digests[row[column]] = digest
+                        turned_digests[rel] = digest
                         turned_digests[original] = kept
                         scanner_evidence.record_crop(library, row, side)
                 except (OSError, scanner_evidence.CaptureError) as error:
@@ -1054,6 +1069,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         peer_photos = activity.image_versions(library, peers)
         if any(peer_photos.get(cid) != digest for cid, digest in linked_versions.items()):
             raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+        reader_images.verify_files(library, linked_files)
+        extra_peer_ids = {r["card_id"] for r in peers} - set(linked_versions)
+        peer_files = linked_files | reader_images.snapshot_files(library, current, extra_peer_ids)
         if to_measure:
             keep = {old["card_id"] for old, new in zip(before, current, strict=True)
                     if old["card_id"] in to_measure and old["card_id"] not in turns and duplicates.original(old)
@@ -1074,7 +1092,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             touched = changed_ids | set(turns) | set(applied)
             guarded = duplicates.linked_owners(before, touched)
             guarded.update(duplicates.linked_owners(current, touched | measured))
-            base_guard = identity_review.commit_guard(library, current, guarded, edited=saved, intact=archives)
+            base_guard = identity_review.commit_guard(
+                library, current, guarded, edited=saved, files=peer_files, intact=archives,
+            )
             by_id = {row["card_id"]: row for row in current}
 
             def verify_commit() -> None:
@@ -1088,16 +1108,19 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 if activity.image_versions(library, peers) != peer_photos:
                     raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
                 reader_images.verify_files(library, {rel: ("file", digest) for rel, digest in turned_digests.items()})
-                for cid, expected_by_col in expected_media.items():
+                if expected_originals:
+                    reader_images.verify_files(library, expected_originals)
+                for cid, expected_by_path in expected_media.items():
                     row = by_id[cid]
                     if not identify_media.sources_intact(library, row):
                         raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
-                    for col, (exp_state, exp_digest) in expected_by_col.items():
-                        rel = row.get(col) or ""
+                    for rel, (exp_state, exp_digest) in expected_by_path.items():
+                        if rel in turned_digests:
+                            continue
                         state, digest = identify_media.file_state(library, rel)
                         if state == "invalid":
                             raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
-                        if rel not in turned_digests and (state, digest) != (exp_state, exp_digest):
+                        if (state, digest) != (exp_state, exp_digest):
                             raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
 
                 # A peer's original can be restored during recognition or even

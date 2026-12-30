@@ -15,7 +15,7 @@ from pathlib import Path
 import cv2
 from PIL import Image
 
-from card_grading import activity, capture, scanner_evidence
+from card_grading import activity, capture, page_identity, scanner_evidence
 from card_grading.app_settings import ApiError
 
 _CHANGED = "The saved pair changed during reading. Check both images in Identification."
@@ -41,7 +41,7 @@ def file_state(root: Path, rel: str) -> tuple[str, str]:
             return "symlink", ""
         if path.resolve() != path:
             return "redirect", ""
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return "other", ""
         digest = hashlib.sha256()
         with path.open("rb") as stream:
@@ -50,11 +50,20 @@ def file_state(root: Path, rel: str) -> tuple[str, str]:
                 return "changed", ""
             for chunk in iter(lambda: stream.read(1024 * 512), b""):
                 digest.update(chunk)
+            end = os.fstat(stream.fileno())
+            if (end.st_nlink != 1 or end.st_ctime_ns != info.st_ctime_ns or end.st_size != info.st_size
+                    or not os.path.samestat(end, path.lstat())):
+                return "changed", ""
         return "file", digest.hexdigest()
     except FileNotFoundError:
         return "missing", ""
     except (OSError, RuntimeError, ValueError):
         return "error", ""
+
+
+def usable_kept_original(root: Path, rel: str, state: str) -> bool:
+    """A first turn may have no backup yet. A saved one must still decode as one image."""
+    return state == "missing" or (state == "file" and bool(page_identity.pixels(root / rel)))
 
 
 def _row_media_paths(row: dict) -> list[str]:
@@ -138,11 +147,11 @@ def turn_verified(library: Path, rel: str, angle: int, expected_digest: str, sav
         after_info = path.lstat()
     except OSError as exc:
         raise ApiError(_CHANGED, HTTPStatus.CONFLICT) from exc
+    if stat.S_ISREG(after_info.st_mode) and after_info.st_nlink > 1:
+        raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
     if (stat.S_ISLNK(after_info.st_mode) or path.resolve() != path
             or not stat.S_ISREG(after_info.st_mode) or file_state(root, rel) != ("file", expected_digest)):
         raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
-    if after_info.st_nlink > 1:
-        raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
     activity.write_image(path, turned)
     return hashlib.sha256(turned).hexdigest(), kept_rel, expected_kept
 
@@ -255,7 +264,9 @@ def bind(library: Path, row: dict) -> None:
 class ReadPair:
     """Use the observed bytes for rotation and verify both files inside the write transaction."""
 
-    def __init__(self, library: Path, row: dict, images: tuple[bytes, bytes], checking: Callable[[], None]):
+    def __init__(self, library: Path, row: dict, images: tuple[bytes, bytes], checking: Callable[[], None], *,
+                 kept: dict[str, tuple[str, str]] | None = None,
+                 originals: dict[str, tuple[str, str]] | None = None):
         self.root = library.resolve()
         self.check_source = checking
         self.scanned = row.copy()
@@ -268,16 +279,19 @@ class ReadPair:
             rel = Path(name)
             if not rel.is_relative_to("images") or ".." in rel.parts:
                 raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
-            kept = str(Path(capture.ORIGINALS_DIR) / rel.relative_to("images"))
-            state = file_state(self.root, kept)
-            if state[0] not in ("file", "missing"):
+            orig = str(Path(capture.ORIGINALS_DIR) / rel.relative_to("images"))
+            state = kept[orig] if kept is not None and orig in kept else file_state(self.root, orig)
+            if not usable_kept_original(self.root, orig, state[0]):
                 raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
-            self.kept[kept] = state
+            self.kept[orig] = state
         for side in ("front", "back"):
             if orig := (row.get(side + "_original") or ""):
                 norm = str(Path(orig))
                 if norm not in self.kept and norm not in self.expected:
-                    self.originals[orig] = file_state(self.root, orig)
+                    self.originals[orig] = (
+                        originals[orig] if originals is not None and orig in originals
+                        else file_state(self.root, orig)
+                    )
         self.check()
 
     def check(self) -> None:
