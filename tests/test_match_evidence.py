@@ -10,21 +10,41 @@ READING = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE"
                identify_note="The card comes in two sizes.", read_by="Mac")
 
 
+def _duplex_files(library, index):
+    paths = {}
+    for side, shade in (("front", 70), ("back", 150)):
+        path = f"{index}-{side}.png"
+        Image.new("RGB", (150, 210), (shade, 70 + index, 210)).save(library / path)
+        paths[side + "_file"] = path
+    return paths
+
+
+def test_device_read_requires_the_card_even_with_corroborating_text(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    app.write_catalogue(tmp_path, [], [dict(card_id="1", batch="test", status="ok")])
+    before = app.read_catalogue(tmp_path)
+    service = app.CardApp(tmp_path)
+    with pytest.raises(app.ApiError, match="images and originals") as error:
+        service.device_read_card("1", READING)
+    assert error.value.status == 409 and app.read_catalogue(tmp_path) == before
+
+
 def test_price_refresh_respects_both_faces_when_two_sports_share_numbers(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
-    sets.add_set(tmp_path, "1976", "Topps", ["Reggie Jackson #500|5.00||", "Dodgers Team #46|2.25||",
-                                            "Checklist 265-396 #392|2.26||"], "baseball")
     cards = [("500", "FRAN TARKENTON", "Quarterback"), ("46", "NEIL CLABO", "Punter"),
              ("392", "LLOYD MUMPHORD", "Cornerback")]
-    app.write_catalogue(tmp_path, [], [dict(card_id=n, batch="box", status="ok", miscut="review" if n == "500" else "")
-                                       for n, _, _ in cards])
+    app.write_catalogue(tmp_path, [], [dict(card_id=n, batch="box", status="ok", miscut="review" if n == "500" else "",
+                                            **_duplex_files(tmp_path, i))
+                                       for i, (n, _, _) in enumerate(cards)])
     service = app.CardApp(tmp_path)
     warning = "Check the set before grading."
     for number, name, position in cards:
         proof = dict(front=name.title(), back=name, number=number, sure=False, twin=False, warning=warning)
         service.device_read_card(number, dict(year="1976", brand="TOPPS", card_number=number, player=name,
                                               player_position=position, identify_note=warning, evidence=proof))
-    service._check_sets()
+    # Refresh earlier reads after a different sport with overlapping numbers is added.
+    sets.add_set(tmp_path, "1976", "Topps", ["Reggie Jackson #500|5.00||", "Dodgers Team #46|2.25||",
+                                            "Checklist 265-396 #392|2.26||"], "baseball")
     assert prices.price_library(tmp_path, redo=True) == (2, 0)
     _, rows = app.read_catalogue(tmp_path)
     for row, (number, name, position) in zip(rows, cards, strict=True):
@@ -41,6 +61,29 @@ def test_price_refresh_respects_both_faces_when_two_sports_share_numbers(tmp_pat
     assert inventory["have"] == 0 and inventory["unknown"] == ["500", "46", "392"]
     cleared = service.update_card("500", {"miscut": ""})
     assert not cleared["price_ungraded"] and "sport" in cleared["price_note"]
+    # A full set recheck also retires the unsupported identification.
+    service._check_sets()
+    assert prices.price_library(tmp_path, redo=True) == (0, 0)
+    for held in app.read_catalogue(tmp_path)[1]:
+        assert not held.get("card_code") and not held.get("price_ungraded")
+        assert held["identify_note"] == match_evidence.SET_UNCONFIRMED
+
+
+@pytest.mark.parametrize("number,name", [("500", "FRAN TARKENTON"), ("46", "NEIL CLABO"),
+                                         ("392", "LLOYD MUMPHORD")])
+def test_live_read_cannot_use_another_sports_checklist(tmp_path, monkeypatch, number, name):
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    sets.add_set(tmp_path, "1976", "Topps", ["Reggie Jackson #500|5.00||", "Dodgers Team #46|2.25||",
+                                            "Checklist 265-396 #392|2.26||"], "baseball")
+    app.write_catalogue(tmp_path, [], [dict(card_id=number, status="ok", **_duplex_files(tmp_path, 0))])
+    service = app.CardApp(tmp_path)
+    proof = dict(front=name.title(), back=name, number=number, sure=False, twin=False, warning="")
+    with pytest.raises(app.ApiError) as error:
+        service.device_read_card(number, dict(year="1976", brand="TOPPS", card_number=number, player=name,
+                                              identify_note="Check the set before grading.", evidence=proof))
+    assert error.value.status == 409 and match_evidence.SET_UNCONFIRMED in str(error.value)
+    saved, = app.read_catalogue(tmp_path)[1]
+    assert not saved.get("card_code") and not saved.get("price_ungraded")
 
 
 def test_corroborated_readings_select_the_right_sport_and_respect_miscuts(tmp_path, monkeypatch):
@@ -48,8 +91,8 @@ def test_corroborated_readings_select_the_right_sport_and_respect_miscuts(tmp_pa
     sets.add_set(tmp_path, "1976", "Topps", ["Reggie Jackson #500|5||"], "baseball")
     sets.add_set(tmp_path, "1976", "Topps Football", ["Fran Tarkenton #500|2.75|44|210|12.50|4.25|"], "football")
     app.write_catalogue(tmp_path, [], [dict(card_id=cid, batch="test", status="ok",
-                                            miscut="review" if cid == "cut" else "")
-                                       for cid in ("cut", "baseball")])
+                                            miscut="review" if cid == "cut" else "", **_duplex_files(tmp_path, i))
+                                       for i, cid in enumerate(("cut", "baseball"))])
     service = app.CardApp(tmp_path)
     for cid, player in (("cut", "FRAN TARKENTON"), ("baseball", "REGGIE JACKSON")):
         proof = dict(front=player.title(), back=player, number="500", sure=False, twin=False, warning="")
@@ -82,7 +125,8 @@ def test_qualified_prices_require_a_unique_number_player_and_publisher(tmp_path,
              ("O-PEE-CHEE HOCKEY", "Hockey Player", "5")]
     for brand, name, price in cards:
         sets.add_set(tmp_path, "1979", brand, [f"{name} #18|{price}"])
-    app.write_catalogue(tmp_path, [], [dict(card_id=str(i), batch="test", status="ok") for i in range(5)])
+    app.write_catalogue(tmp_path, [], [dict(card_id=str(i), batch="test", status="ok", **_duplex_files(tmp_path, i))
+                                       for i in range(5)])
     service = app.CardApp(tmp_path)
     for i, (brand, player, _) in enumerate(cards):
         proof = dict(front=player.upper(), back=player, number="18", sure=False, twin=False, warning="")
@@ -227,6 +271,25 @@ def test_device_read_keeps_unsupported_pairs_separate(twins, issue):
     else:
         proof[issue] = {"front": "", "back": "OTHER PLAYER", "number": "12"}[issue]
     app.write_catalogue(twins.library, columns, rows)
+    if issue in ("changed", "two"):
+        # Neither a stale target nor two records sharing its files can accept a read.
+        before = app.read_catalogue(twins.library)
+        with pytest.raises(app.ApiError) as error:
+            twins.device_read_card("new", READING | {"evidence": proof})
+        assert error.value.status == 409 and str(error.value)
+        assert app.read_catalogue(twins.library) == before
+        assert before[1][-1]["second_look"] == duplicates.SECOND_LOOK_WAITING
+        assert not before[1][-1].get("same_as")
+        if issue == "changed":
+            assert "original changed" in str(error.value)
+            rows[0]["scanned_at"] = "old"
+        else:
+            # Keep both copies and their identities. Use independently captured faces.
+            for side, color in (("front", (221, 81, 21)), ("back", (131, 46, 101))):
+                path = f"other-{side}.jpg"
+                Image.new("RGB", (680, 950), color).save(twins.library / path, dpi=(300, 300))
+                rows[1][side + "_file"] = path
+        app.write_catalogue(twins.library, columns, rows)
     result = twins.device_read_card("new", READING | {"evidence": proof})
     assert result["second_look"] == "review" and not result["same_as"] and result["rescan_reason"]
     if issue == "two":

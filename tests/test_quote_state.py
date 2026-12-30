@@ -1,6 +1,7 @@
 """A guide ladder belongs to one identity and can never become an owner quote by implication."""
 
 import pytest
+from PIL import Image
 
 from card_grading import activity, app, capture, identify, prices, sets
 
@@ -18,16 +19,51 @@ def saved(library):
     return app.read_catalogue(library)[1][0]
 
 
+LISTINGS = ["Alex Smith #20|4|160", "Alex Smith [Blue] #20|22|280", "Lee Parker #30|1.75|15"]
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
-    sets.add_set(tmp_path, "1982", "Test", ["Alex Smith #20|4|160", "Alex Smith [Blue] #20|22|280",
-                                             "Lee Parker #30|1.75|15"], "fixture")
+    sets.add_set(tmp_path, "1982", "Test", LISTINGS, "fixture")
     app.write_catalogue(tmp_path, [], [sample()])
     assert prices.price_library(tmp_path) == (1, 1)
     service = app.CardApp(tmp_path)
     yield service
     service.close()
+
+
+@pytest.fixture
+def duplex(tmp_path, monkeypatch):
+    monkeypatch.setattr(capture, "scanner_installed", lambda: False)
+    monkeypatch.setattr(capture, "scan_pages", lambda *a, **kw: pytest.fail("scanner called"))
+    # Start with a valid quote before importing the checklist. A new read
+    # that already contradicts a loaded checklist must be refused outright.
+    guide = tmp_path / "source"
+    sets.add_set(guide, "1982", "Test", LISTINGS, "fixture")
+    (tmp_path / prices.GUIDE_FILE).write_bytes((guide / prices.GUIDE_FILE).read_bytes())
+    Image.new("RGB", (160, 220), "navy").save(tmp_path / "front.png")
+    Image.new("RGB", (160, 220), "tan").save(tmp_path / "back.png")
+    app.write_catalogue(tmp_path, [], [sample(front_file="front.png", back_file="back.png")])
+    assert prices.price_library(tmp_path) == (1, 1)
+    assert saved(tmp_path)["price_ungraded"] == "4.00"
+    service = app.CardApp(tmp_path)
+    yield service
+    service.close()
+
+
+@pytest.mark.parametrize("other", ["RICK SMITH", "ALEN SMITH", "ALEX SMITH JR.", "SMITH LEE"])
+def test_incompatible_read_does_not_transfer_the_existing_quote(duplex, other):
+    sets.add_set(duplex.library, "1982", "Test", LISTINGS, "fixture")
+    before = saved(duplex.library)
+    evidence = dict(front=other, back=other, number="20", warning="", sure=True, twin=False)
+    with pytest.raises(app.ApiError) as err:
+        duplex.device_read_card("a", FIRST | dict(player=other, evidence=evidence))
+    assert err.value.status == 409
+    row = saved(duplex.library)
+    assert row["player"] == FIRST["player"] and row["card_code"] == CODE
+    # The unchanged stored identity still matches its own quote.
+    assert row == before and "ALEX SMITH" in row["price_product"] and row["price_ungraded"] == "4.00"
 
 
 @pytest.mark.parametrize("together", [True, False])
@@ -78,11 +114,13 @@ def test_incomplete_owner_edit_stays_unpriced_after_refresh(client):
 
 
 @pytest.mark.parametrize("paired", [False, True])
-def test_same_code_device_correction_cannot_reuse_a_different_first_name(client, paired):
+def test_same_code_device_correction_cannot_reuse_a_different_first_name(duplex, paired):
+    client = duplex
     update = FIRST | dict(player="RICK SMITH")
     if paired:
         update["evidence"] = dict(front="Rick Smith", back="Rick Smith", number="20", warning="", sure=True, twin=False)
     client.device_read_card("a", update)
+    sets.add_set(client.library, "1982", "Test", LISTINGS, "fixture")
     row = saved(client.library)
     assert row["card_code"] == CODE and row["player"] == "RICK SMITH"
     assert not row["price_product"] and not row["price_dearest"] and not row["price_psa9"]
@@ -142,11 +180,13 @@ def test_graded_amount_without_raw_cannot_claim_a_gain_in_the_app_or_cli(client,
     ("SMITH LEE", "", ""),
 ])
 @pytest.mark.parametrize("front", [False, True])
-def test_checklist_refresh_preserves_device_names_and_printings(client, player, raw, grade, front):
+def test_checklist_refresh_preserves_device_names_and_printings(duplex, player, raw, grade, front):
+    client = duplex
     update = FIRST | dict(player=player)
     if front:
         update["evidence"] = dict(front=player, back="", number="20", warning="", sure=True, twin=False)
     client.device_read_card("a", update)
+    sets.add_set(client.library, "1982", "Test", LISTINGS, "fixture")
     for _ in range(2):
         client._check_and_price(app.Job("Test", False))
         row = saved(client.library)

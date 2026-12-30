@@ -521,6 +521,8 @@ def guide_lookup(row: dict, guide: list[dict] | PriceGuide | pricedb.SqliteGuide
         return result | {"price_note": miscut.PRICE_NOTE}, None
     if (row.get("read_warning") or (row.get("front_file") and row.get("back_file"))) and (
             conflict := match_evidence.pair_hold(row)):
+        if conflict == match_evidence.SET_UNCONFIRMED:
+            conflict += " Verify the sport and series before pricing."
         return result | {"price_note": conflict}, None
     if any(NOTE_PRODUCT in (row.get(field) or "") for field in ("identify_note", "read_warning")):
         return result | {"price_note": row.get("identify_note") or NOTE_PRODUCT}, None
