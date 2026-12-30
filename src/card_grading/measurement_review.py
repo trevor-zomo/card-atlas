@@ -257,6 +257,22 @@ def _protect(old: dict, new: dict, review: dict) -> tuple[str, list[str]]:
     return backing_issue(old, new), []
 
 
+_UNSEALED_PROTECTED_HOLDS = ("missing", "scale", "alignment", "print")
+
+
+def _protected_hold(change: dict) -> bool:
+    """A protected missing/scale/alignment/print hold never issues a linked receipt."""
+    if change.get("state") != "protected":
+        return False
+    after = change.get("after")
+    if not isinstance(after, dict) or after.get(scan_backing.COLUMN) not in _UNSEALED_PROTECTED_HOLDS:
+        return False
+    if (change.get("new") is not None or change.get("front") or change.get("back")
+            or change.get("level") != "unrated" or not change.get("reason")):
+        return False
+    return all(not value for key, value in after.items() if key != scan_backing.COLUMN)
+
+
 def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = None, *,
             reconfirm: bool = False, rows: list[dict] | None = None, records: dict | None = None) -> dict | None:
     row = scans[0]
@@ -265,8 +281,12 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     measure_centering(library, [copies[0]], copies)
     new = copies[0]
     after = {k: new.get(k) or "" for k in MEASURE_COLUMNS}
-    repair = (len(scans) > 1 and not after.get(scan_backing.MEASURE_MEDIA)
-              and (after.get(scan_backing.COLUMN) in ("missing", "") or after.get("corners_seen") or _limit(new)))
+    hold_outcome = (
+        after.get(scan_backing.COLUMN) in ("scale", "print", "alignment", "pair", scan_backing.POSITIONS)
+        and all(not value for key, value in after.items() if key != scan_backing.COLUMN)
+    )
+    repair = (len(scans) > 1 and not hold_outcome
+              and not evidence_checks.joint_measurement(library, [s | after for s in scans]))
     if repair:
         after = dict.fromkeys(MEASURE_COLUMNS, "") | {scan_backing.COLUMN: "missing"}
         new = new | after
@@ -282,19 +302,25 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     review = confidence.review(new | {"ai_grade": ""}, dpi, {}, has_photo=has_photo, linked_issue=linked_issue)
     blocked, lost = _protect(row, new, review)
     sites = lost or missing_sites(new)
+    hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
+            and all(not value for key, value in after.items() if key != scan_backing.COLUMN)
+            and bool(blocked or repair))
     if guided:
         required = guided_required(library, scans if rows is None else rows, row, guided,
                                    records=records, cached=False)
-        missing = guided_missing(after, required)
-        if missing:
-            sites = missing
-            blocked = ("Check the extra rows of the original Epson JPEG before handling this card again. "
-                       "The requested corners still lack verified backing." if after.get(scan_backing.EXTRA)
-                       else "The new scan still misses a requested area or its backing. Keep the saved assessment.")
-        elif not all((library / (guided.get(f) or "")).is_file() for f in ("front_file", "back_file")):
-            blocked = "The new scan needs both sides. Keep the saved assessment."
-        elif not _limit(new):
-            blocked = blocked or "There is still too little evidence for a scan limit."
+        if hold:
+            sites = required
+        else:
+            missing = guided_missing(after, required)
+            if missing:
+                sites = missing
+                blocked = ("Check the extra rows of the original Epson JPEG before handling this card again. "
+                           "The requested corners still lack verified backing." if after.get(scan_backing.EXTRA)
+                           else "The new scan still misses a requested area or its backing. Keep the saved assessment.")
+            elif not all((library / (guided.get(f) or "")).is_file() for f in ("front_file", "back_file")):
+                blocked = "The new scan needs both sides. Keep the saved assessment."
+            elif not _limit(new):
+                blocked = blocked or "There is still too little evidence for a scan limit."
     if repair:
         blocked = REPAIR_LINK
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
@@ -334,7 +360,7 @@ def _load(library: Path, run_id: str) -> dict:
 
 def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
     """Old proposals could mix two border designs even when neither scan was clipped."""
-    if len(group) < 2:
+    if len(group) < 2 or _protected_hold(change):
         return False
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
@@ -971,6 +997,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             _check(app.library, change, group, records=current_records)
             if (not preview and change["card_id"] not in guided and change["state"] == "pending"
                     and change["card_id"] not in undone_first
+                    and not _cut_preview_outdated(app.library, change, group)
                     and (change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
                          or (linked and change["old"] is None))):
                 was_active[change["card_id"]] = active(group[0], current_records.get(change["card_id"], {}),

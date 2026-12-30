@@ -818,6 +818,17 @@ def intact_originals(library: Path, row: dict) -> bool:
     return scanner_evidence.intact_pages(library, key, row, names)
 
 
+def _library_file(library: Path, relative: str | None) -> Path | None:
+    """Resolve an existing file strictly inside ``library``."""
+    if not relative:
+        return None
+    try:
+        path = (library / relative).resolve()
+        return path if path.is_relative_to(library.resolve()) and path.is_file() else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
     """The centring and condition columns of a card, from its images. Empty when they cannot be opened.
 
@@ -827,43 +838,43 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
     scans of the same card: they are measured with it, so that what one scan does not show is
     taken from another (see ``condition.assess_scans``), turned to lie as the card does in ``row``.
     """
-    if (protection.held(row) or capture.pair_flagged(row) or confidence.repeated_image(row)
-            or any(match_evidence.pair_hold(r) for r in (row, *rescans))):
+    if (protection.held(row) or any(
+            capture.pair_flagged(r) or confidence.repeated_image(r) or match_evidence.pair_hold(r)
+            for r in (row, *rescans))):
         return {}
     if rescans and match_evidence.copy_conflict(library, [row, *rescans]):
         return {scan_backing.COLUMN: "pair"}
-    # A combined reading for a clipped scan must be traceable to the
-    # complete pair on every pass, even when the other pass has a back.
-    if rescans and any(capture.intake_cut(scan) for scan in (row, *rescans)) and any(
-            not (library / (scan.get(side) or "")).is_file()
-            for scan in (row, *rescans) for side in ("front_file", "back_file")):
-        return {scan_backing.COLUMN: "missing"}
+    # A combined reading must be traceable to the complete pair on every
+    # participating pass, even when another pass has both sides.
+    peers = tuple(scan for scan in rescans if not protection.held(scan))
     opened: list[Image.Image] = []
     try:
         images, fine_faces, sources, keys = [], [], [], []
         # A linked reading must cover the whole group, even for archived
         # folder inputs without scanner backing measurements.
-        seal_media = (bool(rescans) or not grader.archived_pair(row)
+        seal_media = (bool(peers) or not grader.archived_pair(row)
                       or not (row.get("front_backing") or row.get("back_backing")))
         fronts, backs, duplex = [], [], []
         direction = None
-        for scan in (row, *rescans):
-            if protection.held(scan) or capture.pair_flagged(scan) or confidence.repeated_image(scan):
-                continue
+        for scan in (row, *peers):
             if scan_backing.issue(scan) or not intact_sources(library, scan):
                 return {scan_backing.COLUMN: "missing"}
-            linked = bool(rescans) or scan.get("duplicate") == duplicates.RESCAN
+            linked = bool(peers) or scan.get("duplicate") == duplicates.RESCAN
             cut_off = capture.intake_cut(scan) if linked else capture.is_cut_off(scan)
-            if not scan.get("front_file") or not (library / scan["front_file"]).is_file():
-                if scan is row:
-                    return {}
-                continue
+            front_path = _library_file(library, scan.get("front_file"))
+            if not front_path:
+                return {scan_backing.COLUMN: "missing"} if peers else {}
+            back_path = _library_file(library, scan.get("back_file"))
+            if peers and not back_path:
+                return {scan_backing.COLUMN: "missing"}
             if seal_media:
                 keys.append(grader.measurement_source(library, scan))
-            front, back = Image.open(library / scan["front_file"]), None
+                if peers and not keys[-1]:
+                    return {scan_backing.COLUMN: "missing"}
+            front, back = Image.open(front_path), None
             opened.append(front)
-            if scan.get("back_file") and (library / scan["back_file"]).is_file():
-                back = Image.open(library / scan["back_file"])
+            if back_path:
+                back = Image.open(back_path)
                 opened.append(back)
             if scans.scale_conflict(scan, front, back):
                 return {scan_backing.COLUMN: "scale"}
@@ -899,7 +910,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
                 return {scan_backing.COLUMN: scan_backing.POSITIONS}
         columns = measure_images(images, images[0][3], sources=sources, fine_faces=fine_faces)
         if keys and all(keys):
-            if keys != [grader.measurement_source(library, scan) for scan in sources]:
+            if (len(sources) != len(peers) + 1
+                    or keys != [grader.measurement_source(library, scan) for scan in sources]):
                 return {scan_backing.COLUMN: "missing"}
             seals = (grader.measurement_seal(key, scan, columns, linked=len(sources) > 1)
                      for key, scan in zip(keys, sources, strict=True))
@@ -910,8 +922,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         return {scan_backing.COLUMN: "print"}
     except _Unaligned:
         return {scan_backing.COLUMN: "alignment"}
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return {scan_backing.COLUMN: "missing"} if peers else {}
     finally:
         for image in opened:
             image.close()

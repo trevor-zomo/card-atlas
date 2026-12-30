@@ -304,7 +304,8 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
         required = measurement_review.guided_required(
             library, base_rows, pre_original, scan, current["locations"],
             records=records, cached=cached, has_active_request=has_active)
-        missing = measurement_review.guided_missing(after, required)
+        missing = (required if measurement_review._protected_hold(change)
+                   else measurement_review.guided_missing(after, required))
         coverage = {}
         if sites := after.get(scan_backing.COLUMN):
             names = set(sites.split("|"))
