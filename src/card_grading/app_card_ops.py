@@ -448,6 +448,8 @@ class CardOpsMixin:
             candidates = scan_start_candidates(front) if clipped else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start, for_review=True)
+            if len(candidates) > 1 and measured and measured.made_up:
+                return {"measured": False, "width": width, "height": height, "uncertain_edge": True}
             check = print_frame.check_front(front, plan, candidates, measured)
             extra = {"print_frame": check} if check and check.get("paths") else {}
             if (measured is not None and measured.visible and not measured.landmark_conflict

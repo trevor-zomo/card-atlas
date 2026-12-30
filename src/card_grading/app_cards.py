@@ -45,7 +45,7 @@ from card_grading.app_settings import (
     ApiError,
     _app_attr,
 )
-from card_grading.centering import combined, scan_start
+from card_grading.centering import combined, scan_start, scan_start_candidates
 from card_grading.centering import measure_centering as measure_centering_of
 from card_grading.defect_evidence import artwork_turns
 
@@ -525,12 +525,16 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     for i, (pair, centring) in enumerate(zip(images, assessed.front_centrings, strict=True)):
         front, back, cut_off, resolution = pair
         if centring and "front" not in assessed.landmark_conflicts:
-            centrings.append(centring.scaled(dpi / resolution))
-            starts.append(scan_start(front) if cut_off and min(front.size) >= 50 else "")
-            if "front" not in print_conflicts and confidence.disputed_front(front, centring, starts[-1]):
+            candidates = scan_start_candidates(front) if cut_off and min(front.size) >= 50 else ("",)
+            if "front" not in print_conflicts and confidence.disputed_front(front, centring, candidates[0]):
                 print_conflicts.add("front")
-            if support:
-                edges.append(support[i]["front"])
+            # A hypothetical border belongs to its sensitivity trial. A tie
+            # cannot name the clipped edge for the saved measurement.
+            if len(candidates) == 1 or not centring.made_up:
+                centrings.append(centring.scaled(dpi / resolution))
+                starts.append(candidates[0])
+                if support:
+                    edges.append(support[i]["front"])
         card_scans.append((front, back, cut_off, centring, resolution))
     centring = combined(centrings, support=edges)
     columns = {} if centring is None else {

@@ -289,7 +289,7 @@ def _inspect(rgb, plan, candidates, *, stock=False):
     if len(candidates) > 1:
         return result | {"reason": "feed"}
     start = candidates[0] if candidates else ""
-    if layout == "black" and start and edges[start] > 0:
+    if layout in ("black", "color") and start and edges[start] > 0:
         start = ""
     estimate = _estimate(widths, layout, share, start)
     result.update(status="provisional", reason=None, inferred=estimate.made_up or None,

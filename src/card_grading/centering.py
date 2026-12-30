@@ -472,18 +472,21 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
             (at for at in range(edge, limit) if white_share[at] >= WHITE_LINE_FRACTION), None)
         # (the border at which the scan began may be all but gone, on a card that is off centre that way:
         # what the scan did not show of it is made up below)
-        narrowest = 0 if side == start else max(MIN_BORDER_LINES, round(len(card_share) * MIN_BORDER_FRACTION))
+        clipped = side == start and edge == 0
+        narrowest = 0 if clipped else max(MIN_BORDER_LINES, round(len(card_share) * MIN_BORDER_FRACTION))
         if line is None or line - edge < narrowest:
             return None
         marks[side] = (line - edge, line)
         borders[side] = float(line - edge)
 
-    # the scan did not show one edge whole: its border is what is missing of the design's proportions
+    # A duplex cutoff can concern only the back. Never replace a visible
+    # paper boundary with the design's nominal border, even on the feed side.
+    made_up = start if start and marks[start][0] == marks[start][1] else ""
     sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
-    if start in ("left", "right"):
-        borders[start] += max(0.0, FRAMED_SIDES_TO_ENDS * ends - sides)
-    elif start in ("top", "bottom"):
-        borders[start] += max(0.0, sides / FRAMED_SIDES_TO_ENDS - ends)
+    if made_up in ("left", "right"):
+        borders[made_up] += max(0.0, FRAMED_SIDES_TO_ENDS * ends - sides)
+    elif made_up in ("top", "bottom"):
+        borders[made_up] += max(0.0, sides / FRAMED_SIDES_TO_ENDS - ends)
     sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
     upside_down = borders["bottom"] > borders["top"]
     top_share = 1 - FRAMED_TOP_SHARE if upside_down else FRAMED_TOP_SHARE
@@ -491,7 +494,7 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
             or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
         return None
     return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
-                     top_share=top_share, made_up=start, visible=VisibleBorders(**marks))
+                     top_share=top_share, made_up=made_up, visible=VisibleBorders(**marks))
 
 
 def _sloping_frame(white: np.ndarray, dark: np.ndarray, edge: int, limit: int) -> int | None:
