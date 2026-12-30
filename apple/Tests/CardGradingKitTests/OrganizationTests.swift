@@ -2058,4 +2058,557 @@ struct VerifiedPricingTests {
             #expect(selected(.all, sort).first == "clear")
         }
     }
+
+    @Test("Healthy linked rescans stay actionable while linked verify and position conflicts protect owners and sibling rescans")
+    @MainActor func linkedDisputeTypedHoldsAndHealthyControls() async throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Control 1: healthy linked rescan (`action == "inspect"`, no dispute) must NOT silence owner.
+        let healthyOwner = try heldFixtureCard("c_ok", extra: [
+            "centering_left_right": "58/42", "centering_top_bottom": "56/44", "centering_worst": "58",
+            "corner_wear": "0.14", "border_marks": "0.04",
+            "worth": "12.00", "price_ungraded": "12.00", "price_psa9": "150.00",
+            "judged_grade": "9", "judged_price": "150.00", "grading_gain": "113.00", "worth_grading": true,
+            "ai_ev": ["expected_value": 150, "expected_net": 113, "raw_value": 12, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "Consider grading", "reason": "Verified",
+                               "comparison": ["grade": 9, "raw": 1200, "price": 15000, "fee": 2500, "net": 12500,
+                                              "gain": 11300, "break_even": 3700, "above_limit": false],
+                               "interval": ["low": 9, "high": 9, "share": 1]],
+            "closer_look": "Check gloss",
+        ])
+        let healthyRescan = try heldFixtureCard("r_ok", extra: [
+            "duplicate": "rescan", "same_as": "c_ok",
+            "worth": "12.00", "price_ungraded": "12.00",
+        ])
+        // Control 2: separate physical copy (`duplicate == "copy"`) stays unaffected by sibling rescan holds.
+        let separateCopy = try heldFixtureCard("copy_ok", extra: [
+            "duplicate": "copy", "same_as": "c_verify",
+            "centering_left_right": "56/44", "centering_top_bottom": "54/46", "centering_worst": "56",
+            "worth": "15.00", "price_ungraded": "15.00", "price_psa9": "150.00",
+            "judged_grade": "9", "judged_price": "150.00", "grading_gain": "110.00", "worth_grading": true,
+            "ai_ev": ["expected_value": 150, "expected_net": 110, "raw_value": 15, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "Consider grading", "reason": "Verified",
+                               "comparison": ["grade": 9, "raw": 1500, "price": 15000, "fee": 2500, "net": 12500,
+                                              "gain": 11000, "break_even": 4000, "above_limit": false],
+                               "interval": ["low": 9, "high": 9, "share": 1]],
+        ])
+
+        // Linked verify on rescan r_verify with stale clean owner c_verify and stale clean sibling r_verify_sib.
+        let verifyOwner = try heldFixtureCard("c_verify", extra: [
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+            "corner_wear": "0.10", "border_marks": "0.02",
+            "worth": "250.00", "price_ungraded": "250.00", "price_psa9": "600.00",
+            "judged_grade": "9", "judged_price": "600.00", "grading_gain": "325.00", "worth_grading": true,
+            "ai_ev": ["expected_value": 600, "expected_net": 325, "raw_value": 250, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "Consider grading", "reason": "Verified",
+                               "comparison": ["grade": 9, "raw": 25000, "price": 60000, "fee": 2500, "net": 57500,
+                                              "gain": 32500, "break_even": 27500, "above_limit": false],
+                               "interval": ["low": 9, "high": 9, "share": 1]],
+            "ladder": [["grade": "9", "price": "600.00", "net": "325.00", "mark": "judged"]],
+            "closer_look": "Check corner",
+        ])
+        let verifyRescan = try heldFixtureCard("r_verify", extra: [
+            "duplicate": "rescan", "same_as": "c_verify",
+            "grade_review": ["ai_paused": true, "action": "verify", "front_corners": 4, "back_corners": 4,
+                             "advice": "Confirm both faces show the same card."],
+        ])
+        let verifySibling = try heldFixtureCard("r_verify_sib", extra: [
+            "duplicate": "rescan", "same_as": "c_verify",
+            "worth": "250.00", "price_ungraded": "250.00", "corner_wear": "0.10", "border_marks": "0.02",
+        ])
+
+        // Linked positionConflict via duplicate=="rescan" AND via projected positionReview.members (cleared duplicate/same_as).
+        let posOwner = try heldFixtureCard("c_pos", extra: [
+            "worth": "300.00", "price_ungraded": "300.00", "price_psa9": "700.00",
+            "judged_grade": "9", "judged_price": "700.00", "grading_gain": "375.00", "worth_grading": true,
+            "ai_ev": ["expected_value": 700, "expected_net": 375, "raw_value": 300, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "Consider grading", "reason": "Verified",
+                               "comparison": ["grade": 9, "raw": 30000, "price": 70000, "fee": 2500, "net": 67500,
+                                              "gain": 37500, "break_even": 32500, "above_limit": false],
+                               "interval": ["low": 9, "high": 9, "share": 1]],
+            "ladder": [["grade": "9", "price": "700.00", "net": "375.00", "mark": "judged"]],
+        ])
+        let posRescan = try heldFixtureCard("r_pos", extra: [
+            "duplicate": "rescan", "same_as": "c_pos",
+            "position_conflict": true, "rescan_blocked": "Feeder positions overlap on this pass.",
+        ])
+        let posSibling = try heldFixtureCard("r_pos_sib", extra: [
+            "duplicate": "rescan", "same_as": "c_pos",
+            "worth": "300.00", "price_ungraded": "300.00",
+        ])
+        let projectedOwner = try heldFixtureCard("c_proj", extra: [
+            "worth": "400.00", "price_ungraded": "400.00", "price_psa9": "800.00",
+            "judged_grade": "9", "judged_price": "800.00", "grading_gain": "375.00", "worth_grading": true,
+            "ai_ev": ["expected_value": 800, "expected_net": 375, "raw_value": 400, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "Consider grading", "reason": "Verified",
+                               "comparison": ["grade": 9, "raw": 40000, "price": 80000, "fee": 2500, "net": 77500,
+                                              "gain": 37500, "break_even": 42500, "above_limit": false],
+                               "interval": ["low": 9, "high": 9, "share": 1]],
+        ])
+        var projectedPeer = try heldFixtureCard("r_proj", extra: [
+            "position_conflict": true, "rescan_blocked": "Check projected group positions.",
+        ])
+        projectedPeer.positionReview = PositionReview(
+            members: ["c_proj", "r_proj"], counted: ["c_proj", "r_proj"], unassigned: []
+        )
+        let projectedSibling = try heldFixtureCard("r_proj_sib", extra: [
+            "duplicate": "rescan", "same_as": "c_proj",
+            "worth": "400.00", "price_ungraded": "400.00",
+        ])
+
+        // Healthy linked control first on its own: nothing silenced.
+        store.state.cards = [healthyOwner, healthyRescan]
+        store.state.totals = LibraryTotals(cards: 1, value: "12.00")
+        #expect(store.libraryValue == 12)
+        #expect(store.libraryValueSummary == .amount(12))
+        #expect(store.worthGradingCount == 1)
+        #expect(store.activeOpportunityCards(from: ["c_ok"]).map(\.cardId) == ["c_ok"])
+        let healthyMatch = store.matchSummary(for: healthyOwner)
+        #expect(!healthyMatch.ownershipHeld && healthyMatch.rawPrice == 12 && healthyMatch.psa9Price == 150 && healthyMatch.centeringVerified)
+        let healthyTile = store.tilePresentation(for: healthyOwner)
+        #expect(healthyTile.gradePill == .ai(9, lowConfidence: false) && healthyTile.price == .verified(12))
+        #expect(healthyTile.status == .gradeROI(guideOnly: false))
+        let healthyLadder = store.valueLadderPresentation(for: healthyOwner)
+        #expect(!healthyLadder.ownershipHeld && healthyLadder.showVerifiedEstimates)
+        let healthyCond = store.conditionPresentation(for: healthyOwner)
+        #expect(!healthyCond.held && !healthyCond.paused && healthyCond.corners == "4/4 front · 0.14 mm max")
+        #expect(healthyCond.edges == "4% max border marks" && healthyCond.centering == "58/42 · 56/44")
+        let healthyComp = store.compareCardPresentation(for: healthyOwner)
+        #expect(!healthyComp.ownershipHeld && healthyComp.aiEstimate == "9" && healthyComp.leftRight == "58/42" && healthyComp.rawPrice == "$12.00")
+        let healthyQueueRow = store.queueRowPresentation(for: healthyOwner, queueHeld: false)
+        #expect(healthyQueueRow.holdBadge == nil && healthyQueueRow.gradeBadge == .ai(9, warn: false))
+        #expect(healthyQueueRow.outcomeBadge == .gain(amount: 113, grade: "9"))
+
+        // Full deck with healthy + separate copy + linked verify + linked positionConflict + projected positionReview.members.
+        store.state.cards = [
+            healthyOwner, healthyRescan, separateCopy,
+            verifyOwner, verifyRescan, verifySibling,
+            posOwner, posRescan, posSibling,
+            projectedOwner, projectedPeer, projectedSibling,
+        ]
+        store.state.totals = LibraryTotals(cards: 6, value: "977.00")
+
+        // Filters & sorts protect owners and sibling rescans while preserving healthy linked & separate copy controls.
+        func filtered(_ filter: CardFilter, sort: CardSort = .scan) -> [String] {
+            store.selectedFilter = filter
+            store.selectedSort = sort
+            return store.filteredCards.map(\.cardId)
+        }
+        #expect(filtered(.worth) == ["c_ok", "copy_ok"])
+        #expect(filtered(.top) == ["c_ok", "copy_ok"])
+        #expect(filtered(.aiGraded) == ["c_ok", "copy_ok"])
+        #expect(filtered(.priced) == ["c_ok", "copy_ok"])
+        #expect(Array(filtered(.all, sort: .value).prefix(2)) == ["copy_ok", "c_ok"])
+        #expect(Array(filtered(.all, sort: .grade).prefix(2)) == ["c_ok", "copy_ok"])
+        #expect(Array(filtered(.all, sort: .gradingGain).prefix(2)) == ["c_ok", "copy_ok"])
+        #expect(Array(filtered(.all, sort: .centeringBest).prefix(2)) == ["copy_ok", "c_ok"])
+        #expect(filtered(.rescans, sort: .value).first == "r_ok")
+        #expect(filtered(.rescans, sort: .centeringBest).first == "r_ok")
+        #expect(store.closerLookCards.map(\.cardId) == ["c_ok", "c_verify"])
+
+        // Totals, opportunity counts, match summary, tiles, ladder, review, condition, compare and queue rows.
+        #expect(store.libraryValue == nil)
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 2, held: true))
+        #expect(store.cardsValueSummary(for: [verifyOwner], showsWholeLibrary: false) == .unavailable(valuedCount: 0, held: true))
+        #expect(store.cardsValueSummary(for: [verifySibling], showsWholeLibrary: false) == .unavailable(valuedCount: 0, held: true))
+        #expect(store.cardsValueSummary(for: [projectedOwner], showsWholeLibrary: false) == .unavailable(valuedCount: 0, held: true))
+        #expect(store.worthGradingCount == 2)
+        #expect(store.activeOpportunityCards(from: ["c_ok", "copy_ok", "c_verify", "c_pos", "c_proj"]).map(\.cardId) == ["c_ok", "copy_ok"])
+
+        for affected in [verifyOwner, verifySibling] {
+            let match = store.matchSummary(for: affected)
+            #expect(match.ownershipHeld && match.rawPrice == nil && match.psa9Price == nil && match.centeringText == nil && !match.centeringVerified)
+            let tile = store.tilePresentation(for: affected)
+            #expect(tile.gradePill == nil && tile.price == nil && tile.status == .checkScans)
+            let ladder = store.valueLadderPresentation(for: affected)
+            #expect(ladder.ownershipHeld && ladder.rows.isEmpty && !ladder.showVerifiedEstimates)
+            let review = store.cardReview(for: affected)
+            #expect(review.recommendation == "Check both faces" && review.grade == nil && review.source == .none)
+            let cond = store.conditionPresentation(for: affected)
+            #expect(cond.held && cond.paused && cond.confidence == "unrated" && cond.centering == "Paused" && cond.corners == "Paused" && cond.edges == "Paused")
+            let comp = store.compareCardPresentation(for: affected)
+            #expect(comp.ownershipHeld && comp.ownGrade == "Paused" && comp.aiEstimate == "Paused" && comp.scanLimit.isEmpty && comp.leftRight.isEmpty && comp.cornerWear.isEmpty && comp.rawPrice == "—")
+            let qRow = store.queueRowPresentation(for: affected, queueHeld: true)
+            #expect(qRow.holdBadge == .checkScans && qRow.gradeBadge == nil && qRow.outcomeBadge == nil && qRow.modelAverage == nil)
+        }
+
+        for affected in [posOwner, posSibling, projectedOwner, projectedSibling] {
+            #expect(store.activePositionConflictIssue(for: affected) != nil)
+            #expect(store.activePositionConflictTargetID(for: affected) != nil)
+            let match = store.matchSummary(for: affected)
+            #expect(match.ownershipHeld && match.rawPrice == nil && match.psa9Price == nil && match.centeringText == nil)
+            let tile = store.tilePresentation(for: affected)
+            #expect(tile.gradePill == nil && tile.price == nil && tile.status == .checkPositions)
+            let ladder = store.valueLadderPresentation(for: affected)
+            #expect(ladder.ownershipHeld && ladder.rows.isEmpty && !ladder.showVerifiedEstimates)
+            let review = store.cardReview(for: affected)
+            #expect(review.recommendation == "Grading paused" && review.grade == nil && review.source == .none)
+            let cond = store.conditionPresentation(for: affected)
+            #expect(cond.held && cond.paused && cond.centering == "Paused" && cond.corners == "Paused" && cond.edges == "Paused")
+            let comp = store.compareCardPresentation(for: affected)
+            #expect(comp.ownershipHeld && comp.ownGrade == "Paused" && comp.aiEstimate == "Paused" && comp.rawPrice == "—")
+            let qRow = store.queueRowPresentation(for: affected, queueHeld: true)
+            #expect(qRow.holdBadge == .checkPositions && qRow.gradeBadge == nil && qRow.outcomeBadge == nil && qRow.modelAverage == nil)
+        }
+
+        // Queue values, PSA CSV export and #297 fee-only exception under linked verify vs linked positionConflict.
+        var queuedVerify = verifyOwner
+        queuedVerify.triage = "submit"
+        store.state.cards = [queuedVerify, verifyRescan]
+        store.state.settings.fee = 25
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25.00", rawValue: "250.00", gradedValue: "600.00", net: "325.00")
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        #expect(store.submissionSummary.status == .reviewRequired && store.submissionSummary.fees == nil)
+        #expect(await store.exportSubmissionCSV(notify: false) == nil)
+
+        // Genuine manual-price fee-only row with linked verify preserves #297 fee-only net (-$25) while blocking CSV export.
+        let manualOwner = try heldFixtureCard("manual_linked", extra: [
+            "triage": "submit", "submission_eligible": false, "price_unconfirmed": false,
+            "price_product": "entered by hand", "value": "18.00", "worth": "18.00",
+            "price_ungraded": "12.00", "price_psa9": "150.00",
+            "judged_grade": "", "judged_price": "", "grading_gain": "", "worth_grading": false,
+            "ladder": [["grade": "9", "price": "150.00", "net": "113.00", "mark": "judged"]],
+        ])
+        let manualVerifyPeer = try heldFixtureCard("manual_peer_verify", extra: [
+            "duplicate": "rescan", "same_as": "manual_linked",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [manualOwner, manualVerifyPeer]
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25.00", rawValue: "12.00", gradedValue: "12.00", net: "-25.00")
+        #expect(store.submissionValuesHeld && store.submissionNet == -25)
+        #expect(store.submissionSummary.status == .heldFeesOnly(-25) && store.submissionSummary.fees == 25)
+        #expect(store.submissionSummary.rawValue == nil && store.submissionSummary.gradedValue == nil)
+        #expect(await store.exportSubmissionCSV(notify: false) == nil)
+        // Genuine manual valuation is retained on tiles, ladder, match summary, compare and subset total.
+        #expect(store.tilePresentation(for: manualOwner).price == .manualOnly(18))
+        #expect(store.cardsValueSummary(for: [manualOwner], showsWholeLibrary: false) == .amount(18))
+        let manualLadder = store.valueLadderPresentation(for: manualOwner)
+        #expect(manualLadder.ownershipHeld && manualLadder.manualOnly && manualLadder.manualOwnerValue == 18 && manualLadder.rows.count == 1 && manualLadder.rows[0].net.isEmpty)
+        let manualMatch = store.matchSummary(for: manualOwner)
+        #expect(manualMatch.ownershipHeld && manualMatch.manualOnly && manualMatch.rawPrice == 12 && manualMatch.psa9Price == 150 && manualMatch.centeringText == nil)
+        let manualComp = store.compareCardPresentation(for: manualOwner)
+        #expect(manualComp.rawPrice == "$12.00 (manual)" && manualComp.psa9Price == "$150.00 (manual)")
+
+        // Linked positionConflict on the same manual fee-only row blocks even fee-only totals.
+        let manualPosPeer = try heldFixtureCard("manual_peer_pos", extra: [
+            "duplicate": "rescan", "same_as": "manual_linked", "position_conflict": true,
+        ])
+        store.state.cards = [manualOwner, manualPosPeer]
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        #expect(store.submissionSummary.status == .reviewRequired && store.submissionSummary.fees == nil)
+    }
+
+    @Test("Verified submitted and returned PSA results stay intact in Card.review and AppStore.cardReview while conflicts and holds still override")
+    @MainActor func verifiedPSARecordReviewPreservation() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Verified returned PSA 9 card (triage != submit, so hasSubmissionQuote == false) must NOT be clobbered.
+        let returnedClean = try heldFixtureCard("ret_clean", extra: [
+            "grading_status": "returned", "grading_conflict": "",
+            "specimen_id": "spec-ret-1", "capture_id": "cap-ret-1",
+            "triage": "", "worth_grading": false, "long_shot": false,
+            "review_summary": [
+                "source": "ai", "grade": 9,
+                "recommendation": "PSA 9",
+                "reason": "Certificate 12345678, checked on 2026-12-20.",
+                "comparison": ["grade": 9, "raw": 1000, "price": 15000, "fee": 2500, "net": 12500,
+                               "gain": 11500, "break_even": 3500, "above_limit": false],
+                "interval": ["low": 9, "high": 9, "share": 1],
+            ],
+        ])
+        // Verified returned card that is now slabbed (isProtected) and unpriced still preserves PSA 9 & certificate.
+        let returnedProtected = try heldFixtureCard("ret_slab", extra: [
+            "grading_status": "returned", "grading_conflict": "",
+            "specimen_id": "spec-ret-2", "capture_id": "cap-ret-2",
+            "protection": "slab", "own_grade": "", "price_ungraded": "", "price_psa9": "", "price_psa10": "",
+            "review_summary": [
+                "source": "none",
+                "recommendation": "PSA 8.5",
+                "reason": "Certificate 98765432, checked on 2026-12-18.",
+            ],
+        ])
+        // Verified submitted ("At PSA") card preserves At PSA and sent date with comparison stripped.
+        let submittedClean = try heldFixtureCard("sub_clean", extra: [
+            "grading_status": "submitted", "grading_conflict": "",
+            "specimen_id": "spec-sub-1", "capture_id": "cap-sub-1",
+            "triage": "", "worth_grading": false, "long_shot": false,
+            "review_summary": [
+                "source": "ai", "grade": 9,
+                "recommendation": "At PSA",
+                "reason": "Sent on 2026-12-10. Record the returned grade in Card history.",
+                "comparison": ["grade": 9, "raw": 1000, "price": 15000, "fee": 2500, "net": 12500,
+                               "gain": 11500, "break_even": 3500, "above_limit": false],
+            ],
+        ])
+
+        store.state.cards = [returnedClean, returnedProtected, submittedClean]
+
+        for summary in [returnedClean.review(sharedIssue: nil), store.cardReview(for: returnedClean)] {
+            #expect(summary.recommendation == "PSA 9")
+            #expect(summary.reason == "Certificate 12345678, checked on 2026-12-20.")
+            #expect(summary.comparison == nil && summary.source == .ai && summary.grade == 9)
+        }
+        #expect(returnedClean.personalGradeScenario == nil)
+
+        for summary in [returnedProtected.review(sharedIssue: nil), store.cardReview(for: returnedProtected)] {
+            #expect(summary.recommendation == "PSA 8.5")
+            #expect(summary.reason == "Certificate 98765432, checked on 2026-12-18.")
+            #expect(summary.comparison == nil && summary.source == .none && summary.grade == nil && summary.interval == nil)
+        }
+
+        for summary in [submittedClean.review(sharedIssue: nil), store.cardReview(for: submittedClean)] {
+            #expect(summary.recommendation == "At PSA")
+            #expect(summary.reason == "Sent on 2026-12-10. Record the returned grade in Card history.")
+            #expect(summary.comparison == nil && summary.source == .ai && summary.grade == 9)
+        }
+
+        // Unverified / forged PSA summaries are rejected and never trusted.
+        let forgedZeroCert = try heldFixtureCard("forged_cert", extra: [
+            "grading_status": "returned", "grading_conflict": "",
+            "specimen_id": "spec-f1", "capture_id": "cap-f1",
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "PSA 9", "reason": "Certificate 0000000."],
+        ])
+        let forgedDate = try heldFixtureCard("forged_date", extra: [
+            "grading_status": "submitted", "grading_conflict": "",
+            "specimen_id": "spec-f2", "capture_id": "cap-f2",
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "At PSA",
+                               "reason": "Sent on 2026-02-30. Record the returned grade in Card history."],
+        ])
+        #expect(forgedZeroCert.review(sharedIssue: nil).recommendation != "PSA 9")
+        #expect(forgedDate.review(sharedIssue: nil).recommendation != "At PSA")
+
+        // Direct or linked holds ALWAYS override a verified PSA return/submission.
+        #expect(returnedClean.review(sharedIssue: "ret_clean front · other back · Restore separate images.").recommendation == "Check both faces")
+        let linkedVerify = try heldFixtureCard("ret_peer_v", extra: [
+            "duplicate": "rescan", "same_as": "ret_clean",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [returnedClean, linkedVerify]
+        let verifyOverride = store.cardReview(for: returnedClean)
+        #expect(verifyOverride.recommendation == "Check both faces" && verifyOverride.grade == nil && verifyOverride.source == .none)
+
+        let linkedPos = try heldFixtureCard("ret_peer_p", extra: [
+            "duplicate": "rescan", "same_as": "ret_clean",
+            "position_conflict": true, "rescan_blocked": "Feeder positions conflict.",
+        ])
+        store.state.cards = [returnedClean, linkedPos]
+        let posOverride = store.cardReview(for: returnedClean)
+        #expect(posOverride.recommendation == "Grading paused" && posOverride.grade == nil && posOverride.source == .none)
+
+        let linkedConflict = try heldFixtureCard("ret_peer_g", extra: [
+            "duplicate": "rescan", "same_as": "ret_clean",
+            "grading_status": "conflict", "grading_conflict": "Return mismatch on linked scan.",
+        ])
+        store.state.cards = [returnedClean, linkedConflict]
+        let conflictOverride = store.cardReview(for: returnedClean)
+        #expect(conflictOverride.recommendation == "Check PSA history" && conflictOverride.grade == nil && conflictOverride.source == .none)
+    }
+
+    @Test("Storage copy comparison, comparableLeaders, sets aggregates, ConditionOverview, CompareCardsSheet and Inbox evidenceLabel enforce holds while preserving controls")
+    @MainActor func storageSetsConditionCompareAndEvidenceControls() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let copyA = try heldFixtureCard("copyA", extra: [
+            "year": "1989", "brand": "UD", "card_number": "1",
+            "scan_grade": "9", "corner_wear": "0.12", "border_marks": "0.04",
+            "worth": "15.00", "price_ungraded": "15.00",
+            "grade_review": ["ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                             "front_corners": 4, "back_corners": 4, "ceiling": 9, "edge_status": "clear",
+                             "prediction": 9, "limiter": "Limited to 9 by minor wear."],
+        ])
+        let copyB = try heldFixtureCard("copyB", extra: [
+            "year": "1989", "brand": "UD", "card_number": "1", "duplicate": "copy", "same_as": "copyA",
+            "scan_grade": "7", "corner_wear": "0.35", "border_marks": "0.08",
+            "worth": "10.00", "price_ungraded": "10.00",
+            "grade_review": ["ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                             "front_corners": 4, "back_corners": 4, "ceiling": 7, "edge_status": "clear",
+                             "prediction": 7, "limiter": "Limited to 7 by corner wear."],
+        ])
+        let copies = PhysicalCopies(cardIDs: ["copyA", "copyB"], leaders: ["copyA"], measured: 2, limit: 9)
+
+        // Clean baseline for comparableLeaders and copyComparisonPresentation.
+        store.state.cards = [copyA, copyB]
+        #expect(store.comparableLeaders(copies) == ["copyA"])
+        let cleanComp = store.copyComparisonPresentation(for: copies, currentCard: copyA)
+        #expect(cleanComp.leaders == ["copyA"] && cleanComp.limit == 9 && cleanComp.measuredCount == 2)
+        #expect(cleanComp.entries.first(where: { $0.id == "copyA" })?.ceiling == 9)
+        #expect(cleanComp.entries.first(where: { $0.id == "copyB" })?.ceiling == 7)
+
+        // Linked verify, linked positionConflict, linked gradingConflict and changed ceiling invalidate comparableLeaders & copyComparisonPresentation.
+        let verifyPeerA = try heldFixtureCard("peerA_v", extra: [
+            "duplicate": "rescan", "same_as": "copyA",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [copyA, copyB, verifyPeerA]
+        #expect(store.comparableLeaders(copies).isEmpty)
+        let heldComp = store.copyComparisonPresentation(for: copies, currentCard: copyB)
+        #expect(heldComp.leaders.isEmpty && heldComp.limit == nil && heldComp.measuredCount == 1)
+        #expect(heldComp.entries.first(where: { $0.id == "copyA" })?.ceiling == nil)
+        #expect(heldComp.entries.first(where: { $0.id == "copyA" })?.subtitle.contains("Limited to 9") == false)
+
+        var loweredA = copyA
+        loweredA.scanGrade = "7"
+        loweredA.gradeReview = try JSONDecoder().decode(GradeReview.self, from: Data(#"""
+            {"ai_paused":false,"action":"inspect","level":"high","dpi":600,"front_corners":4,"back_corners":4,"ceiling":7,"edge_status":"clear"}
+        """#.utf8))
+        store.state.cards = [loweredA, copyB]
+        #expect(store.comparableLeaders(copies).isEmpty)
+
+        // SetsView aggregates & value sorting: withhold held guide set value, preserve clean & manual-valued sets.
+        let heldSetCard = try heldFixtureCard("set_held", extra: [
+            "year": "1981", "brand": "FLEER", "card_number": "10",
+            "card_code": "1981-FLEER-10-GRIFFEY", "price_product": "price guide: KEN GRIFFEY JR #10",
+            "worth": "250.00", "price_ungraded": "250.00",
+        ])
+        let heldSetPeer = try heldFixtureCard("set_held_peer", extra: [
+            "duplicate": "rescan", "same_as": "set_held",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        let manualSetCard = try heldFixtureCard("set_manual", extra: [
+            "year": "1982", "brand": "TOPPS", "card_number": "20",
+            "value": "18.00", "worth": "18.00", "price_ungraded": "18.00",
+            "price_product": "entered by hand", "position_conflict": true,
+        ])
+        let mismatched = try heldFixtureCard("set_clean", extra: [
+            "year": "1983", "brand": "DONRUSS", "card_number": "30",
+            "worth": "15.00", "price_ungraded": "15.00",
+        ])
+        let cleanSetCard = try heldFixtureCard("set_clean", extra: [
+            "year": "1983", "brand": "DONRUSS", "card_number": "30",
+            "card_code": "1983-DONRUSS-30-GRIFFEY", "price_product": "price guide: KEN GRIFFEY JR #30",
+            "worth": "15.00", "price_ungraded": "15.00",
+        ])
+        let heldSet = SetInventory(year: "1981", brand: "FLEER", cardsCount: 100, have: 1, copies: 1, value: 250.0, doubles: [:], unknown: [], missing: [])
+        let manualSet = SetInventory(year: "1982", brand: "TOPPS", cardsCount: 100, have: 1, copies: 1, value: 18.0, doubles: [:], unknown: [], missing: [])
+        let cleanSet = SetInventory(year: "1983", brand: "DONRUSS", cardsCount: 100, have: 1, copies: 1, value: 15.0, doubles: [:], unknown: [], missing: [])
+        #expect(!heldSetCard.hasUnconfirmedPrice)
+        #expect(!cleanSetCard.hasUnconfirmedPrice)
+        #expect(mismatched.hasUnconfirmedPrice)
+        store.state.cards = [mismatched]
+        #expect(store.setValueSummary(for: cleanSet) == .unavailable(valuedCount: 0, held: true))
+        store.state.cards = [heldSetCard, heldSetPeer, manualSetCard, cleanSetCard]
+        store.state.sets = [heldSet, manualSet, cleanSet]
+
+        #expect(store.setValueSummary(for: heldSet) == .unavailable(valuedCount: 0, held: true))
+        #expect(store.setValueSummary(for: manualSet) == .amount(18))
+        #expect(store.setValueSummary(for: cleanSet) == .amount(15))
+        #expect(store.setsValueSummary == .unavailable(valuedCount: 0, held: true))
+        #expect(store.browsedSets(order: .value).map(\.year) == ["1982", "1983", "1981"])
+
+        store.state.sets = [manualSet, cleanSet]
+        #expect(store.setsValueSummary == .amount(33))
+        var staleSet = cleanSet
+        staleSet.value = 250
+        #expect(store.setValueSummary(for: staleSet) == .unavailable(valuedCount: 1, held: true))
+        store.state.cards = [manualSetCard]
+        #expect(store.setValueSummary(for: cleanSet) == .unavailable(valuedCount: 0, held: true))
+
+        // A narrowed or stale selection may contain a link that hasn't arrived in the main list.
+        store.state.cards = [heldSetCard]
+        #expect(store.cardsValueSummary(for: [heldSetCard], showsWholeLibrary: false) == .amount(250))
+        let repeatScan = try heldFixtureCard("repeat", extra: ["duplicate": "rescan", "same_as": "set_held"])
+        let separate = try heldFixtureCard("separate", extra: ["duplicate": "copy", "same_as": "set_held"])
+        #expect(store.cardsValueSummary(for: [heldSetCard, repeatScan, separate], showsWholeLibrary: false) == .amount(260))
+        #expect(store.cardsValueSummary(for: [heldSetCard, heldSetCard], showsWholeLibrary: false)
+                == .unavailable(valuedCount: 1, held: true))
+        #expect(store.cardsValueSummary(for: [heldSetCard, heldSetPeer], showsWholeLibrary: false)
+                == .unavailable(valuedCount: 0, held: true))
+        let outsideScan = try heldFixtureCard("outside", extra: ["duplicate": "rescan", "same_as": "set_held"])
+        store.state.cards = [heldSetPeer]
+        #expect(store.isOwnershipOrPairHeld(for: outsideScan))
+        #expect(store.cardsValueSummary(for: [outsideScan], showsWholeLibrary: false)
+                == .unavailable(valuedCount: 0, held: true))
+
+        // ConditionOverview, CompareCardsSheet & InboxView.evidenceLabel: preserve clean incomplete AI-paused scan, withhold invalid/held scans.
+        let partial = try heldFixtureCard("partial_ok", extra: [
+            "corners_seen": "2", "back_corners_seen": "2", "corner_wear": "0.45", "border_marks": "0.12",
+            "scan_grade": "6", "condition_grade": "6", "backing_sites": "front bottom-left|back top-right",
+            "grade_review": [
+                "ai_paused": true, "action": "rescan", "level": "low", "dpi": 600,
+                "ceiling": 6, "evidence_limit": 6, "front_corners": 2, "back_corners": 2,
+                "edge_status": "clear", "conflict": false, "advice": "Rescan to capture the missing corners.",
+            ],
+        ])
+        let measHeld = try heldFixtureCard("meas_held", extra: [
+            "corner_wear": "0.12", "border_marks": "0.04", "measurement_hold": "recheck",
+            "grade_review": ["ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                             "front_corners": 4, "back_corners": 4, "ceiling": 9, "edge_status": "clear",
+                             "limiter": "Limited to 9 by minor wear.", "advice": "Stale advice."],
+        ])
+        let psaConflict = try heldFixtureCard("psa_conf", extra: [
+            "grading_status": "conflict", "grading_conflict": "Check original submission.",
+            "corner_wear": "0.12", "border_marks": "0.04",
+            "worth": "10.00", "price_ungraded": "10.00",
+        ])
+        let posCopy = try heldFixtureCard("pos_copy", extra: [
+            "same_as": "copyA", "position_conflict": true, "rescan_blocked": "Feeder positions overlap.",
+            "grade_review": ["ai_paused": false, "action": "inspect", "front_corners": 4, "back_corners": 4, "advice": "Stale advice."],
+        ])
+        store.state.cards = [partial, measHeld, psaConflict, posCopy, heldSetCard, heldSetPeer, cleanSetCard]
+
+        let partialCond = store.conditionPresentation(for: partial)
+        #expect(!partialCond.held && partialCond.paused && partialCond.confidence == "unrated")
+        #expect(partialCond.centering == "Paused" && partialCond.corners == "2/4 front · 0.45 mm max" && partialCond.edges == "12% max border marks")
+
+        let measCond = store.conditionPresentation(for: measHeld)
+        #expect(measCond.paused && measCond.centering == "Paused" && measCond.corners == "Paused" && measCond.edges == "Paused")
+        #expect(!measCond.reason.contains("Limited to 9"))
+        let measComp = store.compareCardPresentation(for: measHeld)
+        #expect(measComp.aiEstimate == "Paused" && measComp.leftRight.isEmpty && measComp.cornerWear.isEmpty)
+
+        let conflictComp = store.compareCardPresentation(for: psaConflict)
+        #expect(conflictComp.ownGrade == "Check history" && conflictComp.aiEstimate == "Paused" && conflictComp.cornerWear.isEmpty && conflictComp.rawPrice == "$10.00")
+
+        let receiptJSON = #"""
+        {"id":"load-1","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"265.00",
+         "card_ids":["partial_ok","meas_held","psa_conf","pos_copy","set_held","set_clean"],
+         "captured":6,"added":6,"removed":0,"linked":0,"matches":0,"identified":6,"measured":6,"graded":4,"priced":2,"aside":0,
+         "waiting":{},
+         "coverage":{"incomplete":["partial_ok"],"unknown":[],"unverified":[],"inspect":["meas_held","set_held"],"rescan":["partial_ok"],"copies":["pos_copy"],"protected":[],"artifacts":[],
+                     "backing":{"partial_ok":2,"meas_held":8,"set_held":8,"pos_copy":8,"set_clean":8},"reviewed":0}}
+        """#
+        let receipt = try JSONDecoder().decode(ImportReceipt.self, from: Data(receiptJSON.utf8))
+        let partialLabel = store.evidenceLabel(for: partial, in: receipt, group: .rescan)
+        #expect(partialLabel.contains("Front 2/4") && partialLabel.contains("Back 2/4") && partialLabel.contains("2/8 supported"))
+        #expect(partialLabel.contains("Rescan to capture the missing corners."))
+
+        let cleanLabel = store.evidenceLabel(for: cleanSetCard, in: receipt, group: .inspect)
+        #expect(cleanLabel.contains("Front 4/4") && cleanLabel.contains("Back 4/4") && cleanLabel.contains("8/8 supported"))
+
+        for heldCard in [measHeld, psaConflict, heldSetCard, posCopy] {
+            let label = store.evidenceLabel(for: heldCard, in: receipt, group: heldCard.cardId == "pos_copy" ? .copies : .inspect)
+            #expect(!label.contains("Front 4/4") && !label.contains("Back 4/4") && !label.contains("8/8 supported"))
+            #expect(!label.contains("Stale advice") && !label.contains("Compare with copyA"))
+        }
+
+        // Import receipt value label withholds raw server aggregate when a receipt card carries a withheld guide value.
+        #expect(store.importValueLabel(for: receipt) == "Unavailable")
+        let cleanReceiptJSON = receiptJSON
+            .replacingOccurrences(of: #""card_ids":["partial_ok","meas_held","psa_conf","pos_copy","set_held","set_clean"]"#,
+                                  with: #""card_ids":["set_clean"]"#)
+            .replacingOccurrences(of: #""value":"265.00""#, with: #""value":"15.00""#)
+            .replacingOccurrences(of: #""priced":2"#, with: #""priced":1"#)
+            .replacingOccurrences(of: #""captured":6,"added":6"#, with: #""captured":1,"added":1"#)
+        let cleanReceipt = try JSONDecoder().decode(ImportReceipt.self, from: Data(cleanReceiptJSON.utf8))
+        #expect(store.importValueLabel(for: cleanReceipt) == "$15.00")
+        let staleJSON = cleanReceiptJSON.replacingOccurrences(of: #""value":"15.00""#, with: #""value":"250.00""#)
+        let staleReceipt = try JSONDecoder().decode(ImportReceipt.self, from: Data(staleJSON.utf8))
+        #expect(store.importValueLabel(for: staleReceipt) == "Unavailable")
+        store.state.cards = []
+        #expect(store.importValueLabel(for: cleanReceipt) == "Unavailable")
+        store.state.cards = [mismatched]
+        #expect(store.importValueLabel(for: cleanReceipt) == "Unavailable")
+    }
 }

@@ -26,7 +26,9 @@ struct SubmissionQueueView: View {
                     submissionSummaryStrip
                     submissionCardsList
                     let submitted = store.keptCards.filter { $0.gradingStatus == "submitted" }
-                    let disputed = store.keptCards.filter { $0.hasGradingConflict && $0.gradingStatus != "submitted" }
+                    let disputed = store.keptCards.filter {
+                        store.activeGradingConflictIssue(for: $0) != nil && $0.gradingStatus != "submitted"
+                    }
                     if !disputed.isEmpty {
                         SectionCard {
                             Text("Check PSA history").font(.headline)
@@ -49,7 +51,7 @@ struct SubmissionQueueView: View {
                                     VStack(alignment: .leading) {
                                         Text(CardLogic.displayTitle(card)).font(.item.weight(.semibold))
                                         Text(CardLogic.displaySubtitle(card) + " · " + card.cardId).font(.note)
-                                        if card.hasGradingConflict {
+                                        if store.activeGradingConflictIssue(for: card) != nil {
                                             Text("Check PSA history").font(.note).foregroundStyle(AppColors.warn)
                                         }
                                     }
@@ -268,9 +270,7 @@ struct SubmissionQueueView: View {
     // MARK: - Card Row
 
     private func queueCardRow(card: Card, allIds: [String], held: Bool) -> some View {
-        let ownershipHeld = store.sharedImageIssue(for: card) != nil || card.hasSharedImage
-            || card.gradeReview?.action == "verify" || card.hasPositionConflict
-        let issue = card.submissionEstimateIssue
+        let presentation = store.queueRowPresentation(for: card, queueHeld: held)
 
         return HStack(spacing: 12) {
             Button {
@@ -302,41 +302,49 @@ struct SubmissionQueueView: View {
                             .lineLimit(1)
 
                         HStack(spacing: 6) {
-                            if ownershipHeld {
-                                PillBadge(
-                                    text: card.hasPositionConflict ? "Check positions" : "Check scans",
-                                    tone: .warn,
-                                    compact: true
-                                )
-                            } else {
-                                if !card.hasGradingConflict && !card.ownGrade.isEmpty {
-                                    PillBadge(text: "My grade \(card.ownGrade)", tone: .gold, compact: true)
-                                } else if let grade = card.aiGradeNumber {
-                                    PillBadge(text: "AI \(grade)", tone: issue != nil || card.gradeReview?.level == "low" ? .warn :
-                                                (grade >= 9 ? .good : .accent), compact: true)
-                                } else if let est = CardLogic.scanEstimateLabel(card) {
-                                    PillBadge(text: est.capitalized, tone: .neutral, compact: true)
+                            if let holdBadge = presentation.holdBadge {
+                                let label: String = switch holdBadge {
+                                case .checkPositions: "Check positions"
+                                case .checkPSAHistory: "Check PSA history"
+                                case .checkScans: "Check scans"
                                 }
-
-                                if card.hasUnconfirmedPrice {
-                                    PillBadge(text: "Check identity", tone: .warn, compact: true)
-                                } else if let issue {
-                                    PillBadge(text: issue, tone: .warn, compact: true)
-                                } else if let g = card.submissionGainAmount {
+                                PillBadge(text: label, tone: .warn, compact: true)
+                            } else {
+                                switch presentation.gradeBadge {
+                                case .own(let own):
+                                    PillBadge(text: "My grade \(own)", tone: .gold, compact: true)
+                                case .ai(let grade, let warn):
                                     PillBadge(
-                                        text: "\(CollectorStyle.signedMoney(g, compact: true)) at PSA \(card.judgedGrade)",
-                                        tone: g >= 0 ? .good : .alert,
+                                        text: "AI \(grade)",
+                                        tone: warn ? .warn : (grade >= 9 ? .good : .accent),
                                         compact: true
                                     )
-                                } else if !held {
+                                case .scan(let label):
+                                    PillBadge(text: label, tone: .neutral, compact: true)
+                                case nil:
+                                    EmptyView()
+                                }
+
+                                switch presentation.outcomeBadge {
+                                case .checkIdentity:
+                                    PillBadge(text: "Check identity", tone: .warn, compact: true)
+                                case .issue(let text):
+                                    PillBadge(text: text, tone: .warn, compact: true)
+                                case .gain(let amount, let grade):
+                                    PillBadge(
+                                        text: "\(CollectorStyle.signedMoney(amount, compact: true)) at PSA \(grade)",
+                                        tone: amount >= 0 ? .good : .alert,
+                                        compact: true
+                                    )
+                                case .feeOnly:
                                     PillBadge(text: "Fee only", tone: .neutral, compact: true)
+                                case nil:
+                                    EmptyView()
                                 }
                             }
                         }
-                        if !ownershipHeld, issue == nil, card.ownGrade.isEmpty, let gain = card.submissionGainAmount,
-                           let estimate = card.supportedAIValue, estimate.expectedNet != gain,
-                           let basis = card.modelPriceBasis {
-                            Text("Model average \(CollectorStyle.signedMoney(estimate.expectedNet)) after the fee vs. \(basis).")
+                        if let modelAverage = presentation.modelAverage {
+                            Text("Model average \(CollectorStyle.signedMoney(modelAverage.expectedNet)) after the fee vs. \(modelAverage.basis).")
                                 .font(.fine)
                                 .foregroundStyle(AppColors.muted)
                                 .fixedSize(horizontal: false, vertical: true)

@@ -14,10 +14,6 @@ struct SetsView: View {
     @State private var query = ""
     @State private var order = SetInventory.Order.owned
 
-    private var totalSetsValue: Double {
-        store.state.sets.reduce(0) { $0 + $1.value }
-    }
-
     private var totalUniqueCards: Int {
         store.state.sets.reduce(0) { $0 + $1.have }
     }
@@ -52,7 +48,7 @@ struct SetsView: View {
                     setsSummaryStrip
 
                     searchAndSort
-                    let matches = SetInventory.browse(store.state.sets, search: query, order: order)
+                    let matches = store.browsedSets(search: query, order: order)
                     if matches.isEmpty {
                         ContentUnavailableView {
                             Label("No matching sets", systemImage: "magnifyingglass")
@@ -113,10 +109,15 @@ struct SetsView: View {
     }
 
     private var setsSummaryStrip: some View {
-        HStack(spacing: 12) {
+        let valueText: String = switch store.setsValueSummary {
+        case .amount(let total): CollectorStyle.compactMoney(total)
+        case .none: "\u{2014}"
+        case .unavailable: "Unavailable"
+        }
+        return HStack(spacing: 12) {
             summaryPill(title: "Sets", value: "\(store.state.sets.count)")
             summaryPill(title: "Unique cards", value: totalUniqueCards.formatted())
-            summaryPill(title: "Est. value", value: CollectorStyle.compactMoney(totalSetsValue))
+            summaryPill(title: "Est. value", value: valueText)
         }
     }
 
@@ -171,10 +172,17 @@ struct SetsView: View {
                             .font(.heading)
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
-                        if set.value > 0 {
-                            Text(CardLogic.formatMoney(set.value))
+                        switch store.setValueSummary(for: set) {
+                        case .amount(let amount):
+                            Text(CardLogic.formatMoney(amount))
                                 .font(.item.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(AppColors.ink)
+                        case .unavailable:
+                            Text("Value unavailable")
+                                .font(.note.weight(.medium))
+                                .foregroundStyle(AppColors.muted)
+                        case .none:
+                            EmptyView()
                         }
                     }
 

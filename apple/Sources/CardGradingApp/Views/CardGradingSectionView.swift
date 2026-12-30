@@ -145,7 +145,7 @@ struct CardGradeReviewSection: View {
                     Text(FeederReview.displayAdvice(card.currentEvidenceNote(review.advice))).font(.note).foregroundStyle(AppColors.muted)
                 }
             } else {
-                Text(store.scanLimitReason(for: card)).font(.reading)
+                Text(store.activeScanLimitReason(for: card)).font(.reading)
                 warnings
                 Divider()
                 Text(action).font(.item.weight(.semibold))
@@ -162,7 +162,7 @@ struct CardGradeReviewSection: View {
                     if !paused && review.explanation != nil { warnings }
                     Text("Confidence depends on corner visibility, resolution and how much the result changes when a feed edge is excluded."
                         + (paused || review.prediction == nil ? "" : " It also accounts for how widely the model spreads its predictions."))
-                    if !paused, let range = card.review.interval {
+                    if !paused, let range = store.cardReview(for: card).interval {
                         Text(range.label + ". This is the narrowest range around the estimate containing at least 80% of the model’s probability. Actual grades can fall outside it.")
                     }
                 }
@@ -370,7 +370,7 @@ struct CardAIGradeSectionView: View {
     var body: some View {
         let grading = store.aiGradingCardIds.contains(card.cardId)
         let noGrader = store.connectionStatus.isOnline && store.state.grader == nil
-        let held = store.hasMeasurementHold(for: card)
+        let held = store.hasActiveMeasurementHold(for: card)
         let canGrade = store.connectionStatus.isOnline && !noGrader && !held && store.canRequestAIGrade(for: card)
 
         SectionCard {
@@ -542,6 +542,7 @@ struct CardValueLadderSectionView: View {
 
     var body: some View {
         // Every row, its price, its net and its marks come from the server as they are.
+        let positionIssue = store.activePositionConflictIssue(for: card)
         let sharedIssue = store.sharedImageIssue(for: card)
         let presentation = store.valueLadderPresentation(for: card)
         let paused = !presentation.showVerifiedEstimates
@@ -558,10 +559,14 @@ struct CardValueLadderSectionView: View {
                         .font(.heading)
                     Text(presentation.ownershipHeld ?
                          (presentation.manualOnly
-                            ? "Manual prices only. Confirm both faces before relying on a grade or valuation."
-                            : "Prices paused until both faces are confirmed. You can still record manual prices.") :
+                            ? (positionIssue != nil
+                                ? "Manual prices only. Confirm feeder positions before relying on a grade or valuation."
+                                : "Manual prices only. Confirm both faces before relying on a grade or valuation.")
+                            : (positionIssue != nil
+                                ? "Prices paused until feeder positions are confirmed. You can still record manual prices."
+                                : "Prices paused until both faces are confirmed. You can still record manual prices.")) :
                          card.hasUnconfirmedPrice ? "Confirm the player and printing before using prices." :
-                         sharedIssue == nil && card.personalGradeScenario != nil ? "Your grade is hypothetical and excluded from submission estimates." :
+                         !store.hasDecisionHold(for: card) && card.personalGradeScenario != nil ? "Your grade is hypothetical and excluded from submission estimates." :
                          paused ? (presentation.manualOnly ? "Manual prices only. Grading is paused." : "Guide prices only. Grading is paused.") :
                          "Hypothetical gain vs raw after \(CardLogic.formatMoney(store.state.settings.fee)) fee")
                         .font(.note)
@@ -578,7 +583,7 @@ struct CardValueLadderSectionView: View {
 
             if rows.isEmpty {
                 Text(presentation.ownershipHeld ?
-                     (sharedIssue ?? "Confirm both faces before using guide prices. Enter manual prices under Edit details if needed.") :
+                     (positionIssue ?? sharedIssue ?? "Confirm both faces before using guide prices. Enter manual prices under Edit details if needed.") :
                      card.hasUnconfirmedPrice ? "Check the card identity and refresh the listing before using prices." :
                      "No prices for this card yet. Enter them under Edit details, or run Price in Tools.")
                     .font(.reading)

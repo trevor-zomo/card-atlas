@@ -236,6 +236,7 @@ public struct CopyComparisonPresentation: Equatable, Sendable {
         public let id: String
         public let isCurrent: Bool
         public let isLeader: Bool
+        public let ceiling: Int?
         public let subtitle: String
     }
 
@@ -274,8 +275,8 @@ extension AppStore {
 
     private func decisionHoldReason(for id: String, card extraCard: Card?) -> String? {
         let current = extraCard ?? card(withId: id)
-        if let issue = positionConflictIssue(for: id, card: extraCard) { return issue }
-        if let issue = current?.gradingIssue ?? card(withId: id)?.gradingIssue { return issue }
+        if let issue = activePositionConflictIssue(for: id, card: extraCard) { return issue }
+        if let issue = activeGradingConflictIssue(for: id, card: extraCard) { return issue }
         if let issue = extraCard.flatMap({ sharedImageIssue(for: $0) }) ?? sharedImageIssue(for: id) { return issue }
         if hasVerifyHold(for: id, card: extraCard) {
             if let current, current.gradeReview?.action == "verify" {
@@ -333,6 +334,7 @@ extension AppStore {
         for id in copies.cardIDs {
             guard let other = card(withId: id) else { continue }
             let otherHeld = hasDecisionHold(for: other)
+            var verifiedCeiling: Int?
             if !otherHeld, !other.aiGradingPaused, !CardLogic.isRescan(other),
                !other.hasInvalidMeasurementState, other.gradeReview?.conflict != true {
                 let scanCap = Int(other.scanGrade.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -340,9 +342,10 @@ extension AppStore {
                 if let ceiling = reviewCap ?? scanCap, (1...10).contains(ceiling),
                    reviewCap == nil || scanCap == nil || reviewCap == scanCap {
                     liveMeasured[id] = ceiling
+                    verifiedCeiling = ceiling
                 }
             }
-            let limitNote = scanLimitReason(for: other)
+            let limitNote = activeScanLimitReason(for: other)
             let subtitle = [other.location?.title, limitNote.isEmpty ? nil : limitNote]
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
@@ -351,6 +354,7 @@ extension AppStore {
                 id: id,
                 isCurrent: id == currentCard.id,
                 isLeader: false,
+                ceiling: verifiedCeiling,
                 subtitle: subtitle
             ))
         }
@@ -378,6 +382,7 @@ extension AppStore {
                 id: entry.id,
                 isCurrent: entry.isCurrent,
                 isLeader: leaderSet.contains(entry.id),
+                ceiling: entry.ceiling,
                 subtitle: entry.subtitle
             )
         }

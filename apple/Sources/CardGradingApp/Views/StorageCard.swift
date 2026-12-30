@@ -28,8 +28,8 @@ struct StorageCard: View {
                             .font(.note).foregroundStyle(AppColors.muted).textSelection(.enabled)
                     }
                     CatalogPair(card: card, height: 205)
-                    if let issue = store.sharedImageIssue(for: card) {
-                        NoticeBanner(text: issue, tone: .warn)
+                    if let issue = store.decisionHoldReason(for: card) {
+                        NoticeBanner(text: FeederReview.displayAdvice(issue), tone: .warn)
                     }
                     FlowLayout(spacing: 9) {
                         Button("Open card") { presented = .card(card.id, [card.id]) }.buttonStyle(.tonal)
@@ -85,31 +85,30 @@ struct StorageCard: View {
     }
 
     private func measuredCopies(_ copies: PhysicalCopies) -> some View {
-        let leaders = store.comparableLeaders(copies)
+        let projection = store.copyComparisonPresentation(for: copies, currentCard: card)
         return SectionCard {
-            Text("Physical copies · \(copies.cardIDs.count)").font(.heading)
-            if let limit = copies.limit, !leaders.isEmpty {
-                Text(leaders.count == 1 ? "Best measured copy · \(leaders[0])" :
-                        "\(leaders.count) tied for the highest scan limit")
+            Text("Physical copies · \(projection.totalCount)").font(.heading)
+            if let limit = projection.limit, !projection.leaders.isEmpty {
+                Text(projection.leaders.count == 1 ? "Best measured copy · \(projection.leaders[0])" :
+                        "\(projection.leaders.count) tied for the highest scan limit")
                     .font(.item.bold()).foregroundStyle(AppColors.accent)
                 Text("A scan limit of \(limit) is an upper bound. Check the surface and edges in person before grading.")
                     .font(.reading)
             } else {
                 Text("Measure at least two copies and resolve conflicting scans to compare limits.").font(.reading)
             }
-            Text("\(copies.measured) of \(copies.cardIDs.count) have comparable measurements.")
+            Text("\(projection.measuredCount) of \(projection.totalCount) have comparable measurements.")
                 .font(.note).foregroundStyle(AppColors.muted)
-            ForEach(copies.cardIDs, id: \.self) { id in
-                if let copy = store.card(withId: id) {
-                    let sharedIssue = store.sharedImageIssue(for: copy)
-                    let paused = copy.aiGradingPaused || sharedIssue != nil
-                    let mark = leaders.contains(id) ? (leaders.count > 1 ? "Tied" : "Highest") : ""
-                    let limit = paused ? "" : copy.gradeReview?.ceiling.map { "Limit \($0)" } ?? "No limit"
-                    let note = sharedIssue ?? copy.scanLimitReason
-                    let text = [mark, limit, note, id].filter { !$0.isEmpty }
-                    if id == card.id {
+            ForEach(projection.entries) { entry in
+                if let copy = store.card(withId: entry.id) {
+                    let mark = entry.isLeader ? (projection.leaders.count > 1 ? "Tied" : "Highest") : ""
+                    let copyHeld = store.hasActiveMeasurementHold(for: copy) || copy.aiGradingPaused
+                    let limit = entry.ceiling.map { "Limit \($0)" } ?? (copyHeld ? "" : "No limit")
+                    let note = store.activeScanLimitReason(for: copy)
+                    let text = [mark, limit, note, entry.id].filter { !$0.isEmpty }
+                    if entry.isCurrent {
                         Text("This copy · \(text.joined(separator: " · "))").font(.item.weight(.medium))
-                    } else { row(id, note: text.joined(separator: " · ")) }
+                    } else { row(entry.id, note: text.joined(separator: " · ")) }
                 }
             }
             Button("Compare side by side") { presented = .rescan(.compareCopies(card.id)) }.buttonStyle(.tonal)

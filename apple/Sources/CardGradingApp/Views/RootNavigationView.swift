@@ -158,15 +158,16 @@ struct RootNavigationView: View {
                     Button {
                         showSubmissionQueue = true
                     } label: {
+                        let queue = store.submissionSummary
                         HStack(spacing: 8) {
                             Image(systemName: "checkmark.seal")
                                 .foregroundStyle(AppColors.accent)
                                 .frame(width: 20)
                             Text("To send to PSA")
                             Spacer()
-                            Text("\(store.submissionCount)")
-                                .font(.fine.monospacedDigit().weight(store.submissionCount > 0 ? .semibold : .regular))
-                                .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : AppColors.muted)
+                            Text("\(queue.cardCount)")
+                                .font(.fine.monospacedDigit().weight(queue.cardCount > 0 ? .semibold : .regular))
+                                .foregroundStyle(queue.cardCount > 0 ? AppColors.accent : (queue.status == .reviewRequired ? AppColors.warn : AppColors.muted))
                         }
                     }
                     .buttonStyle(.plain)
@@ -248,11 +249,12 @@ struct RootNavigationView: View {
                     Button {
                         showSubmissionQueue = true
                     } label: {
+                        let queue = store.submissionSummary
                         PillBadge(
-                            text: store.submissionCount > 0
-                                ? "PSA queue (\(store.submissionCount))"
-                                : "PSA queue",
-                            tone: store.submissionCount > 0 ? .accent : .neutral,
+                            text: queue.cardCount > 0
+                                ? "PSA queue (\(queue.cardCount))"
+                                : (queue.status == .reviewRequired ? "Review PSA queue" : "PSA queue"),
+                            tone: queue.cardCount > 0 ? .accent : (queue.status == .reviewRequired ? .warn : .neutral),
                             systemImage: "checkmark.seal"
                         )
                     }
@@ -386,19 +388,20 @@ struct RootNavigationView: View {
                     .accessibilityLabel(store.connectionStatus.isOnline ? "Connected to the server" : "Offline")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
+                    let queue = store.submissionSummary
                     Button {
                         showSubmissionQueue = true
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: store.submissionCount > 0 ? "checkmark.seal.fill" : "checkmark.seal")
-                            if store.submissionCount > 0 {
-                                Text("\(store.submissionCount)")
+                            Image(systemName: queue.cardCount > 0 ? "checkmark.seal.fill" : "checkmark.seal")
+                            if queue.cardCount > 0 {
+                                Text("\(queue.cardCount)")
                                     .font(.fine.weight(.bold).monospacedDigit())
                             }
                         }
-                        .foregroundStyle(store.submissionCount > 0 ? AppColors.accent : .primary)
+                        .foregroundStyle(queue.cardCount > 0 ? AppColors.accent : (queue.status == .reviewRequired ? AppColors.warn : .primary))
                     }
-                    .tint(store.submissionCount > 0 ? AppColors.accent : .primary)
+                    .tint(queue.cardCount > 0 ? AppColors.accent : (queue.status == .reviewRequired ? AppColors.warn : .primary))
                     .accessibilityLabel("PSA submission queue")
 
                     Button {

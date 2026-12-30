@@ -89,9 +89,13 @@ struct CardDetailView: View {
         card.flatMap { store.sharedImageIssue(for: $0) } ?? store.sharedImageIssue(for: currentId)
     }
 
+    private var decisionHold: String? {
+        card.flatMap { store.decisionHoldReason(for: $0) } ?? store.decisionHoldReason(for: currentId)
+    }
+
     private var geometryKey: [String] {
         [store.collectionSource, currentId, String(store.imageVersions[currentId] ?? 0),
-         store.connectionStatus.isOnline ? "online" : "offline", sharedIssue ?? ""]
+         store.connectionStatus.isOnline ? "online" : "offline", sharedIssue ?? "", decisionHold ?? ""]
             + (card?.inspectOverlayKey(hasLinkedScans: hasLinkedScans) ?? [])
     }
 
@@ -101,12 +105,12 @@ struct CardDetailView: View {
 
     /// A hold can appear while the overlay or lightbox is open, before the next task runs.
     private var inspectGeometry: CardInspectGeometry? {
-        guard sharedIssue == nil else { return nil }
+        guard decisionHold == nil else { return nil }
         return overlaySession.verifiedOverlay(for: card, currentKey: geometryKey)
     }
 
     private var overlayNotice: String? {
-        guard sharedIssue == nil else { return nil }
+        guard decisionHold == nil else { return nil }
         return overlaySession.overlayNotice(for: card, currentKey: geometryKey, hasLinkedScans: hasLinkedScans)
     }
 
@@ -117,7 +121,7 @@ struct CardDetailView: View {
                     ScrollViewReader { proxy in
                         ScrollView {
                             Group {
-                                if let issue = card.positionIssue {
+                                if let issue = store.activePositionConflictIssue(for: card) {
                                     positionContent(card, issue: issue)
                                 } else {
                                     reviewContent(card, proxy: proxy)
@@ -446,15 +450,19 @@ struct CardDetailView: View {
     }
 
     private func positionContent(_ card: Card, issue: String) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let targetID = store.activePositionConflictTargetID(for: card) ?? card.id
+        let plan = card.positionReview ?? store.card(withId: targetID)?.positionReview
+        return VStack(alignment: .leading, spacing: 14) {
             cardHeaderStrip(card).id("identity")
             NoticeBanner(text: issue, tone: .warn)
             Text("Grading and edits are paused. Review this group in Tools › Rescan Center › Matches.")
                 .font(.reading)
-            if let plan = card.positionReview, plan.complete {
-                Text(plan.counted.contains(card.id) ? "Counted separately · \(card.id)" :
-                        "Unassigned · \(card.id) is excluded from totals").font(.heading)
-                Button("Review feeder positions") { reviewPage = .pair(card.id) }.buttonStyle(.primary)
+            if let plan, plan.complete {
+                if plan.members.contains(card.id) {
+                    Text(plan.counted.contains(card.id) ? "Counted separately · \(card.id)" :
+                            "Unassigned · \(card.id) is excluded from totals").font(.heading)
+                }
+                Button("Review feeder positions") { reviewPage = .pair(targetID) }.buttonStyle(.primary)
             }
             CatalogPair(card: card, height: 290)
             FlowLayout(spacing: 8) {
@@ -475,12 +483,15 @@ struct CardDetailView: View {
     }
 
     private func reviewContent(_ card: Card, proxy: ScrollViewProxy) -> some View {
-        let ownershipIssue = store.sharedImageIssue(for: card)
+        let holdReason = store.decisionHoldReason(for: card)
+        let bannerIssue = store.sharedImageIssue(for: card)
+            ?? store.activeGradingConflictIssue(for: card)
+            ?? (store.hasVerifyHold(for: card) && card.gradeReview?.action != "verify" ? holdReason : nil)
         return VStack(alignment: .leading, spacing: 14) {
             cardHeaderStrip(card).id("identity")
             copyActions(card)
-            if let ownershipIssue {
-                NoticeBanner(text: ownershipIssue, tone: .warn)
+            if let bannerIssue {
+                NoticeBanner(text: FeederReview.displayAdvice(bannerIssue), tone: .warn)
             }
             #if os(macOS)
             HStack(alignment: .top, spacing: 14) {
@@ -518,7 +529,7 @@ struct CardDetailView: View {
                                 }
                             }, perform: performGradeAction)
                         }
-                        if !card.aiGradingPaused && ownershipIssue == nil && (!store.macReaderOnly || card.hasAIGrade) {
+                        if !card.aiGradingPaused && holdReason == nil && (!store.macReaderOnly || card.hasAIGrade) {
                             CardAIGradeSectionView(card: card)
                         }
                     }.id(Destination.explanation)
@@ -534,8 +545,8 @@ struct CardDetailView: View {
                     DisclosureGroup("Centering measurements", isExpanded: $expandedCentering) {
                         if card.hasCutFlag {
                             Text("Centering is paused because the visible frame may include another card.").font(.note)
-                        } else if let ownershipIssue {
-                            Text(ownershipIssue).font(.note).foregroundStyle(AppColors.muted)
+                        } else if let holdReason {
+                            Text(FeederReview.displayAdvice(holdReason)).font(.note).foregroundStyle(AppColors.muted)
                         } else {
                             CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
                                                      onMeasure: { measureCard(card.cardId) })
@@ -724,7 +735,7 @@ struct CardDetailView: View {
             }
             .buttonStyle(.tonal).controlSize(.small)
             if store.state.home?.gradingCenter != nil, !card.isProtected, !CardLogic.isRescan(card),
-               store.sharedImageIssue(for: card) == nil, card.gradeReview?.action != "verify" {
+               !store.isOwnershipOrPairHeld(for: card) {
                 OrganizerLink(symbol: "checkmark.seal", title: "Grading center",
                               subtitle: "Inspect this copy and compare grades after costs") {
                     collectionPage = .grading(card.id)
@@ -930,10 +941,10 @@ struct CardDetailView: View {
 
     private func loadGeometry() async {
         let key = geometryKey
-        let canInspect = sharedIssue == nil
+        let canInspect = decisionHold == nil
             && card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true
             && store.connectionStatus.isOnline
-        if (card?.currentCentering == nil || sharedIssue != nil) && stageMode == .centering {
+        if (card?.currentCentering == nil || decisionHold != nil) && stageMode == .centering {
             stageMode = .card
         }
         guard let request = overlaySession.beginLoad(cardID: currentId, key: key, canInspect: canInspect) else {

@@ -130,7 +130,8 @@ struct GradingDecisionView: View {
     let queue, leave, inspect: () -> Void
 
     private var included: Bool { data.plan.ids.contains(item.id) }
-    private var positionIssue: String? { store.positionConflictIssue(for: card) }
+    private var positionIssue: String? { store.activePositionConflictIssue(for: card) }
+    private var gradingIssue: String? { store.activeGradingConflictIssue(for: card) }
     private var holdReason: String? { store.decisionHoldReason(for: card) }
     private var held: Bool { holdReason != nil }
     private var paused: Bool { card.aiGradingPaused || held }
@@ -155,7 +156,7 @@ struct GradingDecisionView: View {
                         ("AI estimate", paused ? "Paused" : card.gradeReview?.prediction.map(String.init) ?? "—"),
                         ("Scan limit", paused ? "—" : card.gradeReview?.ceiling.map(String.init) ?? "—"),
                         ("Raw price", rawText)])
-            let limitReason = held ? "" : store.scanLimitReason(for: card)
+            let limitReason = held ? "" : store.activeScanLimitReason(for: card)
             if !limitReason.isEmpty {
                 Text(limitReason).font(.reading).foregroundStyle(AppColors.muted)
             }
@@ -186,7 +187,7 @@ struct GradingDecisionView: View {
 
     private var actions: some View {
         FlowLayout(spacing: 8) {
-            if let positionTarget = store.positionConflictTargetID(for: card) {
+            if let positionTarget = store.activePositionConflictTargetID(for: card) {
                 Button("Review feeder positions") { present(.rescan(.pair(positionTarget))) }
             }
             if item.group != "recorded" && !held {
@@ -195,7 +196,7 @@ struct GradingDecisionView: View {
             if !held, card.gradeReview?.action == "measure", item.group != "hold", store.canMeasureCard(card) {
                 Button("Measure scans") { present(.rescan(.preview(.card(card.id)))) }
             }
-            if positionIssue == nil && !card.hasGradingConflict && (["rescan", "hold"].contains(item.group) || held),
+            if positionIssue == nil && gradingIssue == nil && (["rescan", "hold"].contains(item.group) || held),
                card.canRepairScans {
                 Button("Check scans") { present(.repairs(cardID: card.id)) }
             }
@@ -273,7 +274,7 @@ struct GradingDecisionView: View {
             } else if positionIssue != nil {
                 Text("Prices and grading gains are paused until feeder positions are reviewed.")
                     .font(.reading).foregroundStyle(AppColors.muted)
-            } else if card.hasGradingConflict {
+            } else if gradingIssue != nil {
                 Text("Prices and grading gains are paused until PSA history is checked.")
                     .font(.reading).foregroundStyle(AppColors.muted)
             } else if held {

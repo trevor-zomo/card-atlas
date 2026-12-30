@@ -1183,7 +1183,7 @@ struct CardShowScannerView: View {
                 }
             }
             if summary.ownershipHeld {
-                Text(card.hasPositionConflict
+                Text(store.activePositionConflictIssue(for: card) != nil
                     ? "Feeder positions need review. Guide prices and saved centering are withheld."
                     : (summary.manualOnly
                         ? "Manual prices only. Check both scans before relying on saved centering."

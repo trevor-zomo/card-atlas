@@ -272,22 +272,98 @@ public extension Card {
         review(sharedIssue: nil)
     }
 
-    /// A related scan may supply a hold even when this card predates the shared-image fields.
-    func review(sharedIssue: String?) -> CardReviewSummary {
-        if let positionIssue {
-            return CardReviewSummary(source: .none, grade: nil, interval: nil,
-                                     recommendation: "Grading paused", reason: positionIssue)
+    private static func isValidServerDate(_ text: String) -> Bool {
+        guard text.range(of: #"\A[1-9][0-9]{3}-[0-9]{2}-[0-9]{2}\z"#, options: .regularExpression) != nil else {
+            return false
         }
-        if let gradingIssue {
+        let format = Date.ISO8601FormatStyle().year().month().day()
+        guard let day = try? format.parse(text), format.format(day) == text else { return false }
+        return true
+    }
+
+    /// Preserves a server-verified submitted or returned PSA record when no conflict or hold is active.
+    private var verifiedPSARecordSummary: CardReviewSummary? {
+        guard !hasGradingConflict,
+              gradingConflict == "",
+              let specimen = specimenID?.trimmingCharacters(in: .whitespacesAndNewlines), !specimen.isEmpty,
+              let capture = captureID?.trimmingCharacters(in: .whitespacesAndNewlines), !capture.isEmpty,
+              let summary = reviewSummary else { return nil }
+        let front = frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let back = backFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !front.isEmpty, !back.isEmpty, front != back else { return nil }
+
+        let validRecord: Bool
+        switch gradingStatus {
+        case "returned":
+            guard summary.recommendation.range(of: #"\APSA (?:10|[1-9]|[1-8]\.5)\z"#, options: .regularExpression) != nil,
+                  let match = summary.reason.wholeMatch(of: #/Certificate ([0-9]{7,10})(?:, checked on ([1-9][0-9]{3}-[0-9]{2}-[0-9]{2}))?\./#)
+            else { return nil }
+            let cert = String(match.1)
+            guard cert.contains(where: { $0 != "0" }) else { return nil }
+            if let checked = match.2 {
+                guard Self.isValidServerDate(String(checked)) else { return nil }
+            }
+            validRecord = true
+        case "submitted":
+            guard summary.recommendation == "At PSA",
+                  let match = summary.reason.wholeMatch(of: #/Sent on ([1-9][0-9]{3}-[0-9]{2}-[0-9]{2})\. Record the returned grade in Card history\./#)
+            else { return nil }
+            guard Self.isValidServerDate(String(match.1)) else { return nil }
+            validRecord = true
+        default:
+            validRecord = false
+        }
+        guard validRecord else { return nil }
+
+        let owner = Int(ownGrade)
+        let measurementsPaused = isProtected || hasCutFlag || aiGradingPaused || hasInvalidMeasurementState
+        let model = measurementsPaused ? nil : Int(aiGrade)
+        let limit = measurementsPaused ? nil : Int(scanGrade)
+        let source: CardReviewSummary.Source = owner != nil ? .owner : model != nil ? .ai : limit != nil ? .scan : .none
+        let grade = owner ?? model ?? limit
+        var interval: CardReviewSummary.Interval?
+        if source == .ai, let range = summary.interval,
+           let share = modelShare({ range.low <= $0 && $0 <= range.high }) {
+            interval = .init(low: range.low, high: range.high, share: share)
+        }
+        return CardReviewSummary(
+            comparison: nil,
+            source: source,
+            grade: grade,
+            interval: interval,
+            recommendation: summary.recommendation,
+            reason: summary.reason
+        )
+    }
+
+    /// A related scan may supply a hold even when this card predates the shared-image fields.
+    func review(
+        sharedIssue: String?,
+        positionIssue: String? = nil,
+        verifyHold: Bool = false,
+        gradingIssue: String? = nil
+    ) -> CardReviewSummary {
+        if let issue = positionIssue ?? self.positionIssue {
             return CardReviewSummary(source: .none, grade: nil, interval: nil,
-                                     recommendation: "Check PSA history", reason: gradingIssue)
+                                     recommendation: "Grading paused", reason: issue)
+        }
+        if let issue = gradingIssue ?? self.gradingIssue {
+            return CardReviewSummary(source: .none, grade: nil, interval: nil,
+                                     recommendation: "Check PSA history", reason: issue)
         }
         let owner = Int(ownGrade)
-        if sharedIssue != nil || hasSharedImage || gradeReview?.action == "verify" {
+        if sharedIssue != nil || hasSharedImage || verifyHold || gradeReview?.action == "verify" {
             let originalPair = pageDispute == true || sharedIssue?.contains("original image") == true
+            let reason = sharedIssue ?? sharedImageNotice
+                ?? (verifyHold && gradeReview?.action != "verify"
+                    ? "Compare both images with the physical card before relying on these measurements."
+                    : "Confirm that both images show this card.")
             return CardReviewSummary(source: .none, grade: nil, interval: nil,
                                      recommendation: originalPair ? "Check original pair" : "Check both faces",
-                                     reason: sharedIssue ?? sharedImageNotice ?? "Confirm that both images show this card.")
+                                     reason: reason)
+        }
+        if let verifiedPSA = verifiedPSARecordSummary {
+            return verifiedPSA
         }
         if isProtected {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
@@ -403,7 +479,8 @@ public extension Card {
 
     /// Keep an explicitly chosen personal scenario separate from a submitted grade and its totals.
     var personalGradeScenario: CardReviewSummary.Comparison? {
-        guard !hasGradingConflict, !hasSharedImage, !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
+        guard (gradingStatus ?? "").isEmpty, !hasGradingConflict, !hasSharedImage, !hasSubmissionQuote, !hasUnconfirmedPrice,
+              !automaticGradingPaused, !disputedEvidence,
               !CardLogic.isRescan(self), gradeReview?.action != "verify", !frontFile.isEmpty,
               !backFile.isEmpty, !incompleteScanPair,
               let owner = Int(ownGrade), (1...10).contains(owner), owner <= (priceCeiling ?? 10),

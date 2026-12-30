@@ -33,7 +33,7 @@ extension AppStore {
 
     /// The cards the server wants scanned once more, most worth the trouble first.
     public var closerLookCards: [Card] {
-        CardLogic.closerLookOrder(state.cards)
+        CardLogic.closerLookOrder(state.cards, heldCardIDs: sharedImageHeldIDs)
     }
 
     public var batches: [String] {
@@ -132,7 +132,7 @@ extension AppStore {
 
     // The library's totals and the submission's sums are the server's own figures.
 
-    private var sharedImageHeldIDs: Set<String> {
+    private var sharedImageSeedIDs: Set<String> {
         var seeds: Set<String> = []
         for item in state.home?.inbox?.items ?? [] where item.needsSeparateImages {
             seeds.insert(item.id)
@@ -144,69 +144,153 @@ extension AppStore {
             seeds.insert(step.cardID)
             seeds.insert(step.scan.cardID)
         }
-        return CardLogic.linkedSharedHoldIDs(in: state.cards, extraHeldIDs: seeds)
+        return seeds
     }
 
-    private func isValueOrGradeHeld(_ card: Card, sharedHeld: Set<String>) -> Bool {
-        sharedHeld.contains(card.cardId) || card.hasSharedImage
-            || card.gradeReview?.action == "verify" || card.hasPositionConflict
+    private var sharedImageHeldIDs: Set<String> {
+        linkedHolds.sharedImage
     }
 
-    private func hasWithheldGuideValue(_ card: Card, sharedHeld: Set<String>) -> Bool {
-        if card.priceUnconfirmed != true && card.hasUnconfirmedPrice { return true }
-        guard card.priceUnconfirmed != true, isValueOrGradeHeld(card, sharedHeld: sharedHeld), !card.hasManualPrices else {
-            return false
-        }
-        let personal = CardLogic.amount(card.value)
-        let worth = CardLogic.amount(card.worth) ?? 0
-        let raw = CardLogic.amount(card.priceUngraded) ?? 0
-        if let personal, personal.isFinite, personal > 0 {
-            return worth > 0 && (CardLogic.cents(worth) == nil || CardLogic.cents(worth) != CardLogic.cents(personal))
-        }
-        return worth > 0 || raw > 0 || !card.priceProduct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    internal var linkedHolds: CardLogic.LinkedCardHolds {
+        CardLogic.linkedHolds(in: state.cards, extraSharedIDs: sharedImageSeedIDs)
     }
 
-    private func trustedCollectionValue(for card: Card, sharedHeld: Set<String>) -> Double? {
-        if card.hasUnconfirmedPrice {
-            guard let personal = CardLogic.amount(card.value), personal.isFinite, personal >= 0 else { return nil }
-            return personal
+    public func activePositionConflictIssue(for id: String) -> String? {
+        activePositionConflictIssue(for: id, card: nil)
+    }
+
+    public func activePositionConflictIssue(for card: Card) -> String? {
+        activePositionConflictIssue(for: card.cardId, card: card)
+    }
+
+    internal func activePositionConflictIssue(for id: String, card extraCard: Card?) -> String? {
+        if let issue = positionConflictIssue(for: id, card: extraCard) { return issue }
+        let memberIDs = Set([id] + linkedMembers(for: id, card: extraCard).map(\.cardId))
+        if let extraCard, extraCard.hasPositionConflict,
+           extraCard.positionReview?.members.contains(where: memberIDs.contains) == true {
+            return extraCard.positionIssue
         }
-        if isValueOrGradeHeld(card, sharedHeld: sharedHeld) {
-            if let personal = CardLogic.amount(card.value), personal.isFinite, personal >= 0 {
-                return personal
-            }
-            if card.hasManualPrices, let raw = CardLogic.amount(card.priceUngraded), raw.isFinite, raw >= 0 {
-                return raw
-            }
-            return nil
+        if let source = state.cards.first(where: { row in
+            row.hasPositionConflict && (
+                memberIDs.contains(row.cardId)
+                    || row.positionReview?.members.contains(where: memberIDs.contains) == true
+            )
+        }) {
+            return source.positionIssue
         }
-        if let worth = CardLogic.amount(card.worth), worth.isFinite, worth >= 0 { return worth }
-        if let personal = CardLogic.amount(card.value), personal.isFinite, personal >= 0 { return personal }
-        if let raw = CardLogic.amount(card.priceUngraded), raw.isFinite, raw >= 0 { return raw }
         return nil
     }
 
-    private func hasWithheldLibraryValue(sharedHeld: Set<String>) -> Bool {
-        keptCards.contains { hasWithheldGuideValue($0, sharedHeld: sharedHeld) }
+    public func activePositionConflictTargetID(for card: Card) -> String? {
+        if let target = positionConflictTargetID(for: card) { return target }
+        let memberIDs = Set([card.cardId] + linkedMembers(for: card.cardId, card: card).map(\.cardId))
+        return state.cards.first { row in
+            row.hasPositionConflict && (
+                memberIDs.contains(row.cardId)
+                    || row.positionReview?.members.contains(where: memberIDs.contains) == true
+            )
+        }?.cardId
+    }
+
+    public func activeGradingConflictIssue(for id: String) -> String? {
+        activeGradingConflictIssue(for: id, card: nil)
+    }
+
+    public func activeGradingConflictIssue(for card: Card) -> String? {
+        activeGradingConflictIssue(for: card.cardId, card: card)
+    }
+
+    internal func activeGradingConflictIssue(for id: String, card extraCard: Card?) -> String? {
+        if let issue = extraCard?.gradingIssue ?? card(withId: id)?.gradingIssue { return issue }
+        return linkedMembers(for: id, card: extraCard).compactMap(\.gradingIssue).first
+    }
+
+    public func isOwnershipOrPairHeld(for card: Card) -> Bool {
+        let holds = linkedHolds
+        if isValueOrGradeHeld(card, holds: holds) { return true }
+        // A displayed row can carry a link that the current snapshot no longer contains.
+        return card.duplicate == "rescan" && holds.ownershipOrPairHeld(card.sameAs)
+    }
+
+    public func hasActiveMeasurementHold(for card: Card) -> Bool {
+        hasMeasurementHold(for: card)
+            || activePositionConflictIssue(for: card) != nil
+            || activeGradingConflictIssue(for: card) != nil
+    }
+
+    public func activeScanLimitReason(for card: Card) -> String {
+        if let issue = activePositionConflictIssue(for: card) {
+            return FeederReview.displayAdvice(issue)
+        }
+        if let issue = activeGradingConflictIssue(for: card) {
+            return FeederReview.displayAdvice(issue)
+        }
+        return scanLimitReason(for: card)
+    }
+
+    public func cardReview(for card: Card) -> CardReviewSummary {
+        card.review(
+            sharedIssue: sharedImageIssue(for: card),
+            positionIssue: activePositionConflictIssue(for: card),
+            verifyHold: hasVerifyHold(for: card),
+            gradingIssue: activeGradingConflictIssue(for: card)
+        )
+    }
+
+    private func isValueOrGradeHeld(_ card: Card, holds: CardLogic.LinkedCardHolds) -> Bool {
+        // The projection already includes the queue flags, position members and all
+        // linked scans. Walking the full catalogue again per row stalls the main actor.
+        card.cardId.isEmpty || holds.ownershipOrPairHeld(card.cardId)
+            || card.hasSharedImage || card.gradeReview?.action == "verify" || card.hasPositionConflict
+    }
+
+    /// Validate the quote once per row. A stored personal value can still be useful
+    /// when the server total includes a different, unverified guide amount.
+    private func checkedValue(_ card: Card, holds: CardLogic.LinkedCardHolds) -> (amount: Double?, held: Bool) {
+        func amount(_ text: String) -> Double? {
+            guard let value = CardLogic.amount(text), value.isFinite, value >= 0 else { return nil }
+            return value
+        }
+        let personal = amount(card.value)
+        if card.hasUnconfirmedPrice {
+            // Current snapshots explicitly suppress the disputed quote on the server.
+            return (personal, card.priceUnconfirmed != true)
+        }
+        let worth = amount(card.worth)
+        let raw = amount(card.priceUngraded)
+        guard isValueOrGradeHeld(card, holds: holds) else { return (worth ?? personal ?? raw, false) }
+        if card.hasManualPrices { return (personal ?? raw, false) }
+        if let personal, personal > 0 {
+            let conflict = (worth ?? 0) > 0
+                && (CardLogic.cents(worth) == nil || CardLogic.cents(worth) != CardLogic.cents(personal))
+            return (personal, conflict)
+        }
+        let withheld = (worth ?? 0) > 0 || (raw ?? 0) > 0
+            || !card.priceProduct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return (personal, withheld)
+    }
+
+    private func hasWithheldLibraryValue(holds: CardLogic.LinkedCardHolds) -> Bool {
+        keptCards.contains { checkedValue($0, holds: holds).held }
             || state.cards.contains {
                 $0.hasPositionConflict && $0.positionReview?.complete == false
-                    && hasWithheldGuideValue($0, sharedHeld: sharedHeld)
+                    && checkedValue($0, holds: holds).held
             }
     }
 
     /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        let sharedHeld = sharedImageHeldIDs
-        guard !hasWithheldLibraryValue(sharedHeld: sharedHeld),
+        let holds = linkedHolds
+        guard !hasWithheldLibraryValue(holds: holds),
               let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
         return value == 0 && valuedCardCount == 0 ? nil : value
     }
 
     /// Distinguishes clean unpriced collections, clean zero/positive totals, and unavailable totals.
     public var libraryValueSummary: CollectionValueSummary {
-        let sharedHeld = sharedImageHeldIDs
-        let valued = keptCards.filter { trustedCollectionValue(for: $0, sharedHeld: sharedHeld) != nil }.count
-        if hasWithheldLibraryValue(sharedHeld: sharedHeld) {
+        let holds = linkedHolds
+        let valued = keptCards.filter { checkedValue($0, holds: holds).amount != nil }.count
+        if hasWithheldLibraryValue(holds: holds) {
             return .unavailable(valuedCount: valued, held: true)
         }
         if let value = state.totals.flatMap({ CardLogic.amount($0.value) }) {
@@ -219,33 +303,141 @@ extension AppStore {
     /// and a locally validated sum for narrowed subsets without leaking untrusted guide values.
     public func cardsValueSummary(for cards: [Card], showsWholeLibrary: Bool) -> CollectionValueSummary {
         if showsWholeLibrary { return libraryValueSummary }
-        let sharedHeld = sharedImageHeldIDs
+        // Include both snapshots so a stale view cannot drop an old or newly discovered link.
+        let holds = CardLogic.linkedHolds(in: state.cards + cards, extraSharedIDs: sharedImageSeedIDs)
+        return checkedAggregate(cards, excludingRepeats: true, holds: holds)
+    }
+
+    /// Value summary for a single set inventory row, withholding raw server aggregates
+    /// whenever a card in the set carries an untrusted guide value.
+    public func setValueSummary(for set: SetInventory) -> CollectionValueSummary {
+        let key = GuideSet.id(year: set.year, brand: set.brand)
+        return setValueSummary(for: set, members: inventoryMembers[key] ?? [], holds: linkedHolds)
+    }
+
+    private var inventoryMembers: [String: [Card]] {
+        Dictionary(grouping: state.cards.filter {
+            !GuideSet.numberKey($0.cardNumber).isEmpty && (!CardLogic.isRescan($0) || $0.hasPositionConflict)
+        }) { GuideSet.id(year: $0.year, brand: $0.brand) }
+    }
+
+    /// Compare money as whole cents and withhold a cached aggregate if any contributing
+    /// record is missing, disputed, repeated or no longer backs the amount shown.
+    private func checkedAggregate(
+        _ members: [Card], count: Int? = nil, total: Double? = nil,
+        excludingRepeats: Bool = false, holds: CardLogic.LinkedCardHolds
+    ) -> CollectionValueSummary {
+        var sum = 0
+        var valued = 0
+        var seen: Set<String> = []
+        var withheld = false
+        for card in members {
+            let value = checkedValue(card, holds: holds)
+            if value.held { withheld = true }
+            // Count a linked repeat only as evidence. Separate copies retain their own IDs.
+            if excludingRepeats && CardLogic.isRescan(card) { continue }
+            guard !card.cardId.isEmpty, seen.insert(card.cardId).inserted else {
+                withheld = true
+                continue
+            }
+            if let quote = value.amount {
+                guard let cents = CardLogic.cents(quote), cents >= 0, sum <= Int.max - cents else {
+                    withheld = true
+                    continue
+                }
+                sum += cents
+                valued += 1
+            }
+        }
+        if let count, count != seen.count { withheld = true }
+        if let total, sum != CardLogic.cents(total) { withheld = true }
+        if withheld { return .unavailable(valuedCount: valued, held: true) }
+        if let total { return total > 0 ? .amount(total) : .none }
+        return valued > 0 ? .amount(Double(sum) / 100) : .none
+    }
+
+    private func setValueSummary(
+        for set: SetInventory, members: [Card], holds: CardLogic.LinkedCardHolds
+    ) -> CollectionValueSummary {
+        checkedAggregate(members, count: set.copies, total: set.value, holds: holds)
+    }
+
+    /// Aggregate value across sets, withheld if any set includes an untrusted guide value.
+    public var setsValueSummary: CollectionValueSummary {
+        let holds = linkedHolds
         var sum = 0.0
-        var valuedCount = 0
-        var hasHeldGuideValue = false
-        for card in cards {
-            if hasWithheldGuideValue(card, sharedHeld: sharedHeld) {
-                hasHeldGuideValue = true
-            }
-            if let amount = trustedCollectionValue(for: card, sharedHeld: sharedHeld) {
-                sum += amount
-                valuedCount += 1
+        var valuedSets = 0
+        var totalValuedCards = 0
+        var hasHeldSet = false
+        let inventory = inventoryMembers
+        for set in state.sets {
+            let key = GuideSet.id(year: set.year, brand: set.brand)
+            switch setValueSummary(for: set, members: inventory[key] ?? [], holds: holds) {
+            case .amount(let value):
+                sum += value
+                valuedSets += 1
+            case .unavailable(let valuedCount, _):
+                hasHeldSet = true
+                totalValuedCards += valuedCount
+            case .none:
+                break
             }
         }
-        if hasHeldGuideValue {
-            return .unavailable(valuedCount: valuedCount, held: true)
+        if hasHeldSet {
+            return .unavailable(valuedCount: totalValuedCards, held: true)
         }
-        return valuedCount > 0 ? .amount(abs(sum) < 1e-9 ? 0 : sum) : .none
+        return valuedSets > 0 ? .amount(abs(sum) < 1e-9 ? 0 : sum) : .none
+    }
+
+    /// Browses sets while ranking `.value` strictly by trusted set totals rather than raw held values.
+    public func browsedSets(search: String = "", order: SetInventory.Order = .owned) -> [SetInventory] {
+        guard order == .value else {
+            return SetInventory.browse(state.sets, search: search, order: order)
+        }
+        let holds = linkedHolds
+        let matches = SetInventory.browse(state.sets, search: search, order: .owned)
+        let inventory = inventoryMembers
+        func rank(_ set: SetInventory) -> (Int, Double) {
+            let key = GuideSet.id(year: set.year, brand: set.brand)
+            return switch setValueSummary(for: set, members: inventory[key] ?? [], holds: holds) {
+            case .amount(let value): (1, value)
+            case .none: (0, 0)
+            case .unavailable: (-1, 0)
+            }
+        }
+        return matches.map { ($0, rank($0)) }.sorted { left, right in
+            let (a, ra) = left, (b, rb) = right
+            if ra.0 != rb.0 { return ra.0 > rb.0 }
+            if ra.1 != rb.1 { return ra.1 > rb.1 }
+            if a.have != b.have { return a.have > b.have }
+            return a.displayTitle.localizedStandardCompare(b.displayTitle) == .orderedAscending
+        }.map { $0.0 }
+    }
+
+    /// Verified value label for an import receipt, withholding raw server value when any card
+    /// in that import currently has a withheld guide value.
+    public func importValueLabel(for load: ImportReceipt) -> String {
+        let ids = Set(load.cardIDs)
+        let members = state.cards.filter { ids.contains($0.cardId) }
+        guard ids.count == load.cardIDs.count, members.count == ids.count,
+              Set(members.map(\.cardId)) == ids, let total = CardLogic.amount(load.value) else {
+            return "Unavailable"
+        }
+        let holds = linkedHolds
+        let result = checkedAggregate(members, count: load.added, total: total, excludingRepeats: true, holds: holds)
+        if case .unavailable = result { return "Unavailable" }
+        return load.valueLabel
     }
 
     /// Active grading opportunities from the inbox, excluding cards whose scans, positions
     /// or PSA history are currently held.
     public func activeOpportunityCards(from ids: [String]) -> [Card] {
-        let sharedHeld = sharedImageHeldIDs
+        let holds = linkedHolds
         return ids.compactMap { id in
             guard let card = card(withId: id),
                   !CardLogic.isRescan(card),
-                  !isValueOrGradeHeld(card, sharedHeld: sharedHeld),
+                  !isValueOrGradeHeld(card, holds: holds),
+                  !holds.gradingConflict.contains(card.cardId),
                   !card.hasGradingConflict,
                   !card.hasInvalidMeasurementState,
                   !card.hasUnconfirmedPrice else { return nil }
@@ -256,7 +448,11 @@ extension AppStore {
     /// Verified match summary for Card Show Mode, withholding untrusted guide prices and
     /// saved centering while held and preserving genuine manual prices.
     public func matchSummary(for card: Card) -> CardMatchSummary {
-        CardLogic.matchSummary(for: card, ownershipHeld: sharedImageIssue(for: card) != nil)
+        CardLogic.matchSummary(
+            for: card,
+            ownershipHeld: isOwnershipOrPairHeld(for: card),
+            measurementHeld: hasActiveMeasurementHold(for: card)
+        )
     }
 
     /// Summary state for the PSA queue strip and macOS menu bar, withholding stale fees
@@ -298,8 +494,8 @@ extension AppStore {
 
     /// Only count prices that can contribute to collection value. A graded sale is not a raw value.
     public var valuedCardCount: Int {
-        let sharedHeld = sharedImageHeldIDs
-        return keptCards.filter { trustedCollectionValue(for: $0, sharedHeld: sharedHeld) != nil }.count
+        let holds = linkedHolds
+        return keptCards.filter { checkedValue($0, holds: holds).amount != nil }.count
     }
 
     public var libraryCardCount: Int {
@@ -317,15 +513,19 @@ extension AppStore {
     private func invalidSubmission(allowFeesOnly: Bool) -> Bool {
         let queued = submissionQueueCards
         guard let total = state.submission else { return !queued.isEmpty }
+        let holds = linkedHolds
         let feesOnly = allowFeesOnly && !queued.isEmpty && queued.allSatisfy {
             $0.submissionEligible == false && $0.hasManualPrices && $0.priceUnconfirmed == false
                 && $0.judgedGrade.isEmpty && $0.judgedPrice.isEmpty && $0.gradingGain.isEmpty && !$0.worthGrading
         }
         guard total.cards == queued.count,
-              !queued.contains(where: {
-                  $0.unreliableSubmission || $0.submissionEstimateIssue != nil
-                      || sharedImageIssue(for: $0) != nil || ($0.gradeReview?.action == "verify" && !feesOnly)
-                      || $0.hasPositionConflict
+              !queued.contains(where: { card in
+                  let hasShared = card.cardId.isEmpty || holds.sharedImage.contains(card.cardId) || card.hasSharedImage
+                  let hasPosition = holds.positionConflict.contains(card.cardId) || card.hasPositionConflict
+                  let hasGrading = holds.gradingConflict.contains(card.cardId) || card.hasGradingConflict
+                  let hasVerify = holds.verify.contains(card.cardId) || card.gradeReview?.action == "verify"
+                  return card.unreliableSubmission || card.submissionEstimateIssue != nil
+                      || hasShared || hasPosition || hasGrading || (hasVerify && !feesOnly)
               }) else { return true }
         func cents(_ text: String) -> Int? { CardLogic.cents(CardLogic.amount(text)) }
         guard let fee = CardLogic.cents(state.settings.fee), fee >= 0, let fees = cents(total.fees),
@@ -369,9 +569,11 @@ extension AppStore {
     }
 
     public var worthGradingCount: Int {
-        keptCards.filter {
-            $0.meetsGradingTarget && sharedImageIssue(for: $0) == nil
-                && $0.gradeReview?.action != "verify" && !$0.hasPositionConflict
+        let holds = linkedHolds
+        return keptCards.filter {
+            $0.meetsGradingTarget && !holds.decisionHeld($0.cardId)
+                && !$0.hasSharedImage && $0.gradeReview?.action != "verify"
+                && !$0.hasPositionConflict && !$0.hasGradingConflict
         }.count
     }
 
@@ -411,10 +613,13 @@ extension AppStore {
     }
 
     public func tilePresentation(for card: Card) -> CardTilePresentation {
-        let ownershipHeld = sharedImageIssue(for: card) != nil || card.hasSharedImage || card.gradeReview?.action == "verify"
+        let posHeld = activePositionConflictIssue(for: card) != nil
+        let gradingHeld = activeGradingConflictIssue(for: card) != nil
+        let sharedOrVerifyHeld = sharedImageIssue(for: card) != nil || card.hasSharedImage || hasVerifyHold(for: card)
+        let ownershipHeld = posHeld || sharedOrVerifyHeld
 
         let gradePill: CardTilePresentation.GradePill?
-        if card.hasGradingConflict || card.hasPositionConflict || ownershipHeld {
+        if posHeld || gradingHeld || sharedOrVerifyHeld {
             gradePill = nil
         } else if !card.ownGrade.isEmpty {
             gradePill = .own(card.ownGrade)
@@ -431,7 +636,7 @@ extension AppStore {
         }
 
         let price: CardTilePresentation.PriceDisplay?
-        if ownershipHeld || card.hasPositionConflict {
+        if ownershipHeld {
             price = card.manualWorthAmount.map(CardTilePresentation.PriceDisplay.manualOnly)
         } else {
             let worth = card.worthAmount
@@ -439,11 +644,11 @@ extension AppStore {
         }
 
         let status: CardTilePresentation.Status?
-        if card.hasPositionConflict {
+        if posHeld {
             status = .checkPositions
-        } else if card.hasGradingConflict {
+        } else if gradingHeld {
             status = .checkPSAHistory
-        } else if ownershipHeld {
+        } else if sharedOrVerifyHeld {
             status = .checkScans
         } else if !card.edgeReview.isEmpty || !card.cornerTipReview.isEmpty {
             status = .checkScans
@@ -490,15 +695,17 @@ extension AppStore {
     }
 
     public func valueLadderPresentation(for card: Card) -> CardValueLadderPresentation {
-        let ownershipHeld = sharedImageIssue(for: card) != nil || card.hasSharedImage
-            || card.gradeReview?.action == "verify" || card.hasPositionConflict
+        let ownershipHeld = isOwnershipOrPairHeld(for: card)
+        let gradingHeld = activeGradingConflictIssue(for: card) != nil
         let manualOnly = card.hasManualPrices && !card.hasUnconfirmedPrice
-        let paused = card.aiGradingPaused || ownershipHeld
+        let paused = card.aiGradingPaused || ownershipHeld || gradingHeld
         let rows: [LadderRow]
         if card.hasUnconfirmedPrice {
             rows = []
         } else if ownershipHeld {
             rows = manualOnly ? card.ladder.map { LadderRow(grade: $0.grade, price: $0.price) } : []
+        } else if gradingHeld {
+            rows = card.ladder.map { LadderRow(grade: $0.grade, price: $0.price) }
         } else {
             rows = card.ladder
         }
@@ -509,6 +716,261 @@ extension AppStore {
             rows: rows,
             manualOwnerValue: personal,
             showVerifiedEstimates: !paused && !card.hasUnconfirmedPrice
+        )
+    }
+
+    /// Presentation state for ConditionOverview, suppressing stale tips, centering and border marks
+    /// on ownership, pair, position, PSA conflict or invalid-measurement holds while preserving
+    /// clean incomplete AI-paused scans.
+    public struct ConditionOverviewPresentation: Equatable, Sendable {
+        public let held: Bool
+        public let paused: Bool
+        public let confidence: String
+        public let reason: String
+        public let showConflictWarning: Bool
+        public let centering: String
+        public let corners: String
+        public let edges: String
+    }
+
+    public func conditionPresentation(for card: Card) -> ConditionOverviewPresentation {
+        let posIssue = activePositionConflictIssue(for: card)
+        let gradingIssue = activeGradingConflictIssue(for: card)
+        let sharedIssue = sharedImageIssue(for: card)
+        let verifyHold = card.gradeReview?.action == "verify" || hasVerifyHold(for: card)
+        let decisionHeld = posIssue != nil || gradingIssue != nil || sharedIssue != nil || card.hasSharedImage || verifyHold
+        let measurementsHeld = decisionHeld || hasActiveMeasurementHold(for: card) || card.isProtected || card.hasCutFlag
+        let paused = card.aiGradingPaused || measurementsHeld
+        let confidence = paused ? "unrated" : (card.gradeReview?.level ?? "unrated")
+
+        let rawReason = activeScanLimitReason(for: card)
+        let reason = rawReason.isEmpty
+            ? "Measure both scans to check the corners, edges and centering."
+            : rawReason
+
+        let centering: String
+        if measurementsHeld {
+            centering = "Paused"
+        } else {
+            centering = card.currentCentering?.label ?? (card.hasCompleteFaces ? "Check borders" : "Paused")
+        }
+
+        let corners: String
+        if measurementsHeld {
+            corners = "Paused"
+        } else {
+            let trimmed = card.cornersSeen.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let seen = Int(trimmed), (0...4).contains(seen),
+               card.gradeReview?.frontCorners == nil || card.gradeReview?.frontCorners == seen {
+                let canSize = !card.hasCutFlag && (card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil)
+                corners = "\(seen)/4 front" + (card.cornerWear.isEmpty || !canSize ? "" : " · \(card.cornerWear) mm max")
+            } else {
+                corners = "Check tips"
+            }
+        }
+
+        let edges: String
+        if measurementsHeld {
+            edges = "Paused"
+        } else {
+            edges = card.borderShare.map { "\($0) max border marks" } ?? "Check edges"
+        }
+
+        let showConflictWarning = !paused
+            && card.gradeReview?.conflict == true
+            && cardReview(for: card).source == .owner
+
+        return ConditionOverviewPresentation(
+            held: decisionHeld,
+            paused: paused,
+            confidence: confidence,
+            reason: reason,
+            showConflictWarning: showConflictWarning,
+            centering: centering,
+            corners: corners,
+            edges: edges
+        )
+    }
+
+    /// Presentation state for one column in CompareCardsSheet, withholding stale grades,
+    /// measurements and untrusted guide prices while preserving verified manual prices.
+    public struct CompareCardPresentation: Equatable, Sendable {
+        public let ownershipHeld: Bool
+        public let measurementsAvailable: Bool
+        public let ownGrade: String
+        public let aiEstimate: String
+        public let scanLimit: String
+        public let leftRight: String
+        public let topBottom: String
+        public let cornerWear: String
+        public let rawPrice: String
+        public let psa8Price: String
+        public let psa9Price: String
+        public let psa10Price: String
+    }
+
+    public func compareCardPresentation(for card: Card) -> CompareCardPresentation {
+        let ownershipHeld = isOwnershipOrPairHeld(for: card)
+        let gradingHeld = activeGradingConflictIssue(for: card) != nil
+        let measurementHeld = hasActiveMeasurementHold(for: card)
+        let metricsHeld = measurementHeld || card.isProtected || card.hasCutFlag
+        let aiPaused = card.aiGradingPaused || measurementHeld
+
+        let ownGrade = gradingHeld ? "Check history" : ownershipHeld ? "Paused" : card.ownGrade
+        let aiEstimate = aiPaused ? "Paused" : card.aiGrade
+        let scanLimit = aiPaused ? "" : card.scanGrade
+
+        let axes = metricsHeld ? nil : card.currentCentering
+        let canSize = card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil
+        let cornerWear = (!metricsHeld && canSize && card.hasCompleteFaces) ? card.cornerWear : ""
+
+        func comparedPrice(_ value: String) -> String {
+            guard !card.hasUnconfirmedPrice else { return "—" }
+            let formatted = CardLogic.amount(value).flatMap { $0 > 0 ? CardLogic.formatMoney($0) : nil } ?? "—"
+            guard ownershipHeld else { return formatted }
+            guard card.hasManualPrices, formatted != "—" else { return "—" }
+            return "\(formatted) (manual)"
+        }
+
+        return CompareCardPresentation(
+            ownershipHeld: ownershipHeld,
+            measurementsAvailable: axes != nil,
+            ownGrade: ownGrade,
+            aiEstimate: aiEstimate,
+            scanLimit: scanLimit,
+            leftRight: axes?.leftRight ?? "",
+            topBottom: axes?.topBottom ?? "",
+            cornerWear: cornerWear,
+            rawPrice: comparedPrice(card.priceUngraded),
+            psa8Price: comparedPrice(card.pricePsa8),
+            psa9Price: comparedPrice(card.pricePsa9),
+            psa10Price: comparedPrice(card.pricePsa10)
+        )
+    }
+
+    /// Subtitle for one row in the Import Receipt evidence list, suppressing stale corner,
+    /// backing and advice fields whenever the card or a linked rescan is held.
+    public func evidenceLabel(for card: Card, in load: ImportReceipt, group: ImportGroup) -> String {
+        var parts = [CardLogic.placeText(card), card.copyLabel, card.id]
+        let positionHeld = activePositionConflictIssue(for: card) != nil
+        let measurementHeld = hasActiveMeasurementHold(for: card)
+        if !card.isProtected {
+            if measurementHeld {
+                let reason = activeScanLimitReason(for: card)
+                if !reason.isEmpty { parts.append(reason) }
+            } else if card.hasCutFlag {
+                parts.append(FeederReview.displayAdvice(card.gradeReviewAdvice))
+            } else if let review = card.gradeReview {
+                parts.append("Front " + (review.frontCorners.map { "\($0)/4" } ?? "unknown"))
+                parts.append("Back " + (review.backCorners.map { "\($0)/4" } ?? "unknown"))
+                if let receiptCount = load.coverage?.backing[card.id] {
+                    if let liveCount = card.measuredBackingCount {
+                        parts.append("\(liveCount)/8 supported")
+                    } else if card.backingSites == nil {
+                        parts.append("\(receiptCount)/8 supported")
+                    }
+                }
+                if [.backing, .unverified, .inspect, .rescan].contains(group) {
+                    parts.append(FeederReview.displayAdvice(card.currentEvidenceNote(review.advice)))
+                }
+            }
+        } else if positionHeld || sharedImageIssue(for: card) != nil || activeGradingConflictIssue(for: card) != nil {
+            let reason = activeScanLimitReason(for: card)
+            if !reason.isEmpty { parts.append(reason) }
+        }
+        if group == .copies, !positionHeld, !card.sameAs.isEmpty {
+            parts.append("Compare with " + card.sameAs)
+        }
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    /// Presentation state for one row in SubmissionQueueView, protecting linked holds across
+    /// grade, ROI and model-average labels.
+    public struct QueueRowPresentation: Equatable, Sendable {
+        public enum HoldBadge: Equatable, Sendable {
+            case checkPositions
+            case checkPSAHistory
+            case checkScans
+        }
+
+        public enum GradeBadge: Equatable, Sendable {
+            case own(String)
+            case ai(Int, warn: Bool)
+            case scan(String)
+        }
+
+        public enum OutcomeBadge: Equatable, Sendable {
+            case checkIdentity
+            case issue(String)
+            case gain(amount: Double, grade: String)
+            case feeOnly
+        }
+
+        public struct ModelAverage: Equatable, Sendable {
+            public let expectedNet: Double
+            public let basis: String
+        }
+
+        public let holdBadge: HoldBadge?
+        public let gradeBadge: GradeBadge?
+        public let outcomeBadge: OutcomeBadge?
+        public let modelAverage: ModelAverage?
+    }
+
+    public func queueRowPresentation(for card: Card, queueHeld: Bool? = nil) -> QueueRowPresentation {
+        let posHeld = activePositionConflictIssue(for: card) != nil
+        let gradingHeld = activeGradingConflictIssue(for: card) != nil
+        let sharedOrVerifyHeld = sharedImageIssue(for: card) != nil || card.hasSharedImage || hasVerifyHold(for: card)
+        if posHeld {
+            return QueueRowPresentation(holdBadge: .checkPositions, gradeBadge: nil, outcomeBadge: nil, modelAverage: nil)
+        }
+        if gradingHeld {
+            return QueueRowPresentation(holdBadge: .checkPSAHistory, gradeBadge: nil, outcomeBadge: nil, modelAverage: nil)
+        }
+        if sharedOrVerifyHeld {
+            return QueueRowPresentation(holdBadge: .checkScans, gradeBadge: nil, outcomeBadge: nil, modelAverage: nil)
+        }
+
+        let issue = card.submissionEstimateIssue
+        let gradeBadge: QueueRowPresentation.GradeBadge?
+        if !card.ownGrade.isEmpty {
+            gradeBadge = .own(card.ownGrade)
+        } else if let grade = card.aiGradeNumber {
+            gradeBadge = .ai(grade, warn: issue != nil || card.gradeReview?.level == "low")
+        } else if let est = CardLogic.scanEstimateLabel(card) {
+            gradeBadge = .scan(est.capitalized)
+        } else {
+            gradeBadge = nil
+        }
+
+        let held = queueHeld ?? submissionValuesHeld
+        let outcomeBadge: QueueRowPresentation.OutcomeBadge?
+        if card.hasUnconfirmedPrice {
+            outcomeBadge = .checkIdentity
+        } else if let issue {
+            outcomeBadge = .issue(issue)
+        } else if let gain = card.submissionGainAmount {
+            outcomeBadge = .gain(amount: gain, grade: card.judgedGrade)
+        } else if !held {
+            outcomeBadge = .feeOnly
+        } else {
+            outcomeBadge = nil
+        }
+
+        let modelAverage: QueueRowPresentation.ModelAverage?
+        if issue == nil, card.ownGrade.isEmpty, let gain = card.submissionGainAmount,
+           let estimate = card.supportedAIValue, estimate.expectedNet != gain,
+           let basis = card.modelPriceBasis {
+            modelAverage = QueueRowPresentation.ModelAverage(expectedNet: estimate.expectedNet, basis: basis)
+        } else {
+            modelAverage = nil
+        }
+
+        return QueueRowPresentation(
+            holdBadge: nil,
+            gradeBadge: gradeBadge,
+            outcomeBadge: outcomeBadge,
+            modelAverage: modelAverage
         )
     }
 
@@ -523,9 +985,20 @@ extension AppStore {
 
     /// Never promote another copy based on a stale or disputed leader.
     public func comparableLeaders(_ copies: PhysicalCopies) -> [String] {
-        copies.leaders.allSatisfy { id in
+        guard !copies.leaders.isEmpty,
+              Set(copies.leaders).count == copies.leaders.count,
+              Set(copies.leaders).isSubset(of: Set(copies.cardIDs)) else { return [] }
+        return copies.leaders.allSatisfy { id in
             guard let card = card(withId: id) else { return false }
-            return !card.aiGradingPaused && sharedImageIssue(for: card) == nil
+            guard !card.aiGradingPaused,
+                  !hasDecisionHold(for: card),
+                  !CardLogic.isRescan(card),
+                  !card.hasInvalidMeasurementState,
+                  card.gradeReview?.conflict != true else { return false }
+            if let limit = copies.limit, let ceiling = card.gradeReview?.ceiling ?? Int(card.scanGrade) {
+                guard ceiling == limit else { return false }
+            }
+            return true
         } ? copies.leaders : []
     }
 

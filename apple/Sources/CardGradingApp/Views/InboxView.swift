@@ -203,25 +203,11 @@ struct InboxView: View {
         ForEach(ids, id: \.self) { id in
             if let card = cards[id] {
                 OrganizerLink(symbol: "rectangle.portrait", title: card.rescanTitle,
-                              subtitle: evidenceLabel(card, load, group)) {
+                              subtitle: store.evidenceLabel(for: card, in: load, group: group)) {
                     presented = .card(id, ids)
                 }
             }
         }
-    }
-
-    private func evidenceLabel(_ card: Card, _ load: ImportReceipt, _ group: ImportGroup) -> String {
-        var parts = [CardLogic.placeText(card), card.copyLabel, card.id]
-        if !card.isProtected, let review = card.gradeReview {
-            parts.append("Front " + (review.frontCorners.map { "\($0)/4" } ?? "unknown"))
-            parts.append("Back " + (review.backCorners.map { "\($0)/4" } ?? "unknown"))
-            if let count = load.coverage?.backing[card.id] { parts.append("\(count)/8 supported") }
-            if [.backing, .unverified, .inspect, .rescan].contains(group) {
-                parts.append(FeederReview.displayAdvice(card.currentEvidenceNote(review.advice)))
-            }
-        }
-        if group == .copies, !card.sameAs.isEmpty { parts.append("Compare with " + card.sameAs) }
-        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private func groups(_ items: [ReviewItem]) -> some View {
@@ -352,7 +338,7 @@ struct ImportProgress: View {
     var body: some View {
         LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), alignment: .leading)], spacing: 12) {
             metric("Cards added", String(load.added))
-            metric("Value added", load.valueLabel)
+            metric("Value added", store.importValueLabel(for: load))
             metric("To set aside", String(load.aside))
             metric("Open checks", String(items.count))
         }

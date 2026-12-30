@@ -17,7 +17,7 @@ struct CardImageStageView: View {
     var body: some View {
         let hasBack = !card.backFile.isEmpty
         let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
-        let measurementHeld = store.hasMeasurementHold(for: card)
+        let measurementHeld = store.hasActiveMeasurementHold(for: card)
         let verifiedGeometry = measurementHeld ? nil : inspectGeometry
         let effectiveNotice = measurementHeld ? nil : overlayNotice
         let hasMeasuredGeometry = verifiedGeometry?.canProjectGuides == true
