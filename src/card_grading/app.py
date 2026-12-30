@@ -444,7 +444,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         settings, places = self.settings(), load_places(rows, self.library, groups=groups)
         copies = copy_positions.Inventory(self.library, rows)
         kept = [row for row in copies.rows if duplicates.original(row)]
-        shared = activity.shared_images(self.library, rows)
+        shared_keys = activity.shared_issues(self.library, rows)
+        shared = set(shared_keys)
         holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared)
         price_issues = prices.price_issues(self.library, rows, holds=holds)
         inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
@@ -473,11 +474,11 @@ class CardApp(CardOpsMixin, PipelineMixin):
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared=shared)
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=shared_keys)
         waiting = self.waiting(rows, holds=holds)
         home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
         home["inbox"] = inbox.view(
-            self.library, rows, cards, identities, checks, requests, home["loads"], shared=shared)
+            self.library, rows, cards, identities, checks, requests, home["loads"], shared_keys=shared_keys)
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)

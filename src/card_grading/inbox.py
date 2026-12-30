@@ -53,11 +53,11 @@ def _task(row, identity, check, record):
     return None
 
 
-def _issues(library, rows, identities, checks, records, *, shared=None):
+def _issues(library, rows, identities, checks, records, *, shared_keys=None):
     deferred = dict(catalogue.review_data(library, "SELECT card_id, issue FROM inbox_later"))
     pending = {i["card_id"]: i for i in identities["items"]}
     problems = {i["card_id"]: i for i in checks}
-    shared = activity.shared_images(library, rows) if shared is None else shared
+    shared_keys = activity.shared_issues(library, rows) if shared_keys is None else shared_keys
     for row in rows:
         cid = row["card_id"]
         identity = pending.get(cid, {})
@@ -68,16 +68,19 @@ def _issues(library, rows, identities, checks, records, *, shared=None):
         target = (row.get("same_as") or "") if kind == "duplicate" else ""
         # A new scan, changed suggestion or different problem must become visible again.
         # What the set lists add to a pair check comes in after the cards do, and is no other problem.
-        if cid in shared:
-            problem = activity.SHARED_SCAN if kind == "pair" else f"{reason} ({activity.SHARED_SCAN})"
+        if cid in shared_keys:
+            problem = [activity.SHARED_SCAN if kind == "pair" else reason, shared_keys[cid].key]
         else:
             problem = "Check both sides" if kind == "pair" else reason
         issue = _digest([cid, row.get("scanned_at"), row.get("load_id"), kind, problem, target,
                          row.get("image_revision"), identity.get("version"), row.get("measurement_revision")])
-        later = (cid not in shared and identity.get("status") == "later") or deferred.get(cid) == issue
+        later = (cid not in shared_keys and identity.get("status") == "later") or deferred.get(cid) == issue
         version = _digest([activity.version(row), issue, later])
-        yield ({"card_id": cid, "kind": kind, "reason": reason, "target_id": target, "later": later,
-                "version": version}, issue, identity)
+        shown = {"card_id": cid, "kind": kind, "reason": reason, "target_id": target, "later": later,
+                 "version": version}
+        if cid in shared_keys:
+            shown.update(shared_keys[cid].detail())
+        yield shown, issue, identity
 
 
 def _bookmark(library):
@@ -106,8 +109,8 @@ def _resume(bookmark, loads, items):
     return scope, "", ""
 
 
-def view(library, rows, cards, identities, checks, records, loads, *, shared=None):
-    items = [i for i, _, _ in _issues(library, rows, identities, checks, records, shared=shared)]
+def view(library, rows, cards, identities, checks, records, loads, *, shared_keys=None):
+    items = [i for i, _, _ in _issues(library, rows, identities, checks, records, shared_keys=shared_keys)]
     # Scan repair already puts contradictions in the checklist ahead of ambiguous readings.
     repair_order = {item["card_id"]: n for n, item in enumerate(checks)}
     items.sort(key=lambda i: (i["later"], ORDER.index(i["kind"]), repair_order.get(i["card_id"], 0)))
@@ -157,12 +160,13 @@ def update(app, options):
             raise ApiError("Choose a review action.")
         cid = _safe_card_id(options.get("card_id"))
         focus = [r for r in rows if r["card_id"] == cid]
-        shared = activity.shared_images(library, rows)
+        shared_keys = activity.shared_issues(library, rows)
+        shared = set(shared_keys)
         identities = identity_review.queue(library, focus, [{} for _ in focus], guide=app.guide_at_hand, shared=shared)
         holds = evidence_checks.holds(library, rows, {cid}, shared_images=shared)
         checks = repairs.queue(focus, identities, holds=holds, shared=shared)
         current = next(_issues(library, focus, identities, checks, measurement_review.requests(library, rows),
-                               shared=shared), None)
+                               shared_keys=shared_keys), None)
         if not current or current[0]["version"] != options.get("version") or current[0]["later"] == (action == "later"):
             raise ApiError(CHANGED, HTTPStatus.CONFLICT)
         _, key, identity = current
@@ -175,5 +179,9 @@ def update(app, options):
             else:
                 db.execute("DELETE FROM inbox_later WHERE card_id=?", (cid,))
 
-        catalogue.commit_review(library, write)
+        def verify():
+            if shared_keys.get(cid) != activity.shared_issues(library, rows).get(cid):
+                raise ApiError(CHANGED, HTTPStatus.CONFLICT)
+
+        catalogue.commit_review(library, write, before_commit=verify)
         return {"card_id": cid}

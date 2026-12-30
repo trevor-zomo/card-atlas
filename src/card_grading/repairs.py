@@ -125,14 +125,33 @@ def describe(app, row, records, places):
             "warning": problem}
 
 
-def _bytes(library: Path, row: dict, side: str) -> bytes:
+def _working_path(library: Path, row: dict, side: str) -> Path | None:
     rel = row.get(side + "_file")
     if not rel:
-        return b""
+        return None
     path = activity._path(library, rel)
     if not rel.startswith("images/"):
         raise ApiError("Only a scan in this library can be repaired.")
-    return path.read_bytes() if path.is_file() else b""
+    return path
+
+
+def _bytes(library: Path, row: dict, side: str) -> bytes:
+    path = _working_path(library, row, side)
+    return path.read_bytes() if path and path.is_file() else b""
+
+
+def _can_replace(library: Path, rows: list[dict], row: dict, side: str) -> bool:
+    """Preflight a retake without decoding a disputed face or reserving a destination."""
+    cid = row["card_id"]
+    try:
+        copy_positions.check_change(library, rows, {cid})
+        destinations = _destinations(library, rows, [row], side)
+        _check_ownership(library, rows, [row], {cid: None}, side, destinations)
+        for face in SIDES:
+            _working_path(library, row, face)
+    except (ApiError, OSError, ValueError):
+        return False
+    return True
 
 
 def _image(data: bytes) -> Image.Image | None:
@@ -169,7 +188,8 @@ def detail(app, card_id, around="") -> dict:
         focus = describe(app, row, records, places)
         hold = evidence_checks.problem(app.library, rows, row["card_id"])
         conflicts = activity.image_conflicts(app.library, rows)
-        focus.update(activity.shared_detail(conflicts, row["card_id"]))
+        focus.update(activity.shared_detail(
+            conflicts, row["card_id"], can_replace=lambda side: _can_replace(app.library, rows, row, side)))
         shared = focus.get("shared_image", False)
         reason = _hold_reason(row, hold)
         load = [r for r in rows if load_key(r) == load_key(row) and duplicates.original(r)]

@@ -531,3 +531,111 @@ def test_active_cleanup_session_handles_new_shared_conflict_without_409_trap(wor
     assert skipped["skipped"] == 1
     finished = _cleanup_act(api, skipped, "finish")
     assert finished["active"] is False and finished["total"] == 4
+
+
+def test_later_identifies_the_exact_shared_faces_even_across_other_owners(workspace):
+    api = workspace
+    old_back, _ = _share_a_and_b(api, "dot")
+    inbox.update(api, _inbox_req(api.state(), "A", "later"))
+    deferred = api.state()
+    assert _inbox_item(deferred, "A")["later"]
+    columns, rows = app.read_catalogue(api.library)
+    by_id = {r["card_id"]: r for r in rows}
+    a, b, c, d = (by_id[cid] for cid in "ABCD")
+    c_front = c["front_file"]
+    # Changing a peer's personal note does not change the shared file problem.
+    b["note"] = "keep with the other reds"
+    app.write_catalogue(api.library, columns, rows)
+    assert _inbox_item(api.state(), "A")["later"]
+    # The earlier decision never covered the other side.
+    c["front_file"] = "./" + a["back_file"]
+    app.write_catalogue(api.library, columns, rows)
+    expanded = api.state()
+    assert not _inbox_item(expanded, "A")["later"]
+    assert _inbox_item(expanded, "A")["shared_faces"] == "A front · A back · B back · C front"
+    assert _inbox_item(expanded, "B")["shared_image"] is True
+    assert _inbox_item(expanded, "B")["shared_faces"] == "B back · A front"
+    assert not _inbox_item(expanded, "D").get("shared_image")
+    with pytest.raises(app.ApiError) as err:
+        inbox.update(api, _inbox_req(deferred, "A", "resume"))
+    assert err.value.status == 409
+    inbox.update(api, _inbox_req(expanded, "A", "later"))
+    assert _inbox_item(api.state(), "A")["later"]
+    b["back_file"], c["front_file"] = old_back, c_front
+    app.write_catalogue(api.library, columns, rows)
+    assert not _inbox_item(api.state(), "A")["later"]
+    d["front_file"] = "./" + a["back_file"]
+    app.write_catalogue(api.library, columns, rows)
+    issue = _inbox_item(api.state(), "A")
+    assert issue["kind"] == "pair" and not issue["later"]
+
+
+def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace):
+    api = workspace
+    _share_a_and_b(api, "dot")
+    inbox.update(api, _inbox_req(api.state(), "A", "later"))
+    old = api.state()
+    assert _inbox_item(old, "A")["later"]
+    target = api.library / "images/box/A_front.jpg"
+    other = target.with_name("new.jpg")
+    _face(other, (15, 30, 90))
+    other.replace(target)
+    assert not _inbox_item(api.state(), "A")["later"]
+    with pytest.raises(app.ApiError) as error:
+        inbox.update(api, _inbox_req(old, "A", "resume"))
+    assert error.value.status == 409
+
+
+def test_cleanup_skip_is_scoped_to_the_visible_conflict_and_its_owners(workspace):
+    api = workspace
+    _stage_clue_draft(api, "A")
+    _cleanup_act(api, api.state(), "start")
+    _share_a_and_b(api, "dot")
+    before = api.state()["home"]["cleanup"]
+    assert before["current"]["card_id"] == "A"
+    scan = before["current"]["scan"]
+    assert scan["shared_image"] and scan["shared_faces"] == "A front · B back"
+    assert not scan.get("shared_retake")
+    skipped = _cleanup_act(api, before, "skip")
+    assert skipped["skipped"] == 1 and skipped["current"]["card_id"] != "A"
+    columns, rows = app.read_catalogue(api.library)
+    by_id = {r["card_id"]: r for r in rows}
+    by_id["B"]["front_file"] = by_id["A"]["back_file"]
+    app.write_catalogue(api.library, columns, rows)
+    now = api.state()["home"]["cleanup"]
+    assert now["current"]["card_id"] == "A" and now["skipped"] == 0
+    assert now["current"]["scan"]["shared_faces"] == "A front · A back · B front · B back"
+    with pytest.raises(app.ApiError) as conflict:
+        _cleanup_act(api, skipped, "finish")
+    assert conflict.value.status == 409
+    assert _cleanup_act(api, now, "skip")["skipped"] == 1
+    assert api.state()["home"]["cleanup"]["skipped"] == 1
+
+
+@pytest.mark.parametrize("where", ["inbox", "cleanup"])
+def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where):
+    api = workspace
+    _stage_clue_draft(api, "A")
+    _cleanup_act(api, api.state(), "start")
+    _share_a_and_b(api, "dot")
+    state = api.state()
+    assert state["home"]["cleanup"]["current"]["card_id"] == "A"
+    original = catalogue.commit_review
+
+    def change(library, callback, *args, **kwargs):
+        def record(db):
+            callback(db)
+            replaced = library / "images/box/B_front.jpg"
+            replaced.unlink()
+            replaced.hardlink_to(library / "images/box/A_back.jpg")
+        return original(library, record, *args, **kwargs)
+
+    monkeypatch.setattr(catalogue, "commit_review", change)
+    with pytest.raises(app.ApiError) as conflict:
+        if where == "inbox":
+            inbox.update(api, _inbox_req(state, "A", "later"))
+        else:
+            _cleanup_act(api, state, "skip")
+    assert conflict.value.status == 409
+    assert not catalogue.review_data(api.library, "SELECT card_id FROM inbox_later WHERE card_id='A'")
+    assert not cleanup._load(api.library)["skipped"]

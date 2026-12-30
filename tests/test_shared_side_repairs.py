@@ -493,3 +493,43 @@ def test_new_owner_before_edit_commit_keeps_history_and_edited_files_intact(env,
     for side in ("front_file", "back_file"):
         path = Path(first[side])
         assert after[3][path] == before[3][path]
+
+
+@pytest.mark.parametrize("layout,status", [
+    ("destination", 409), ("reserved", 409), ("old_front", 400), ("old_back", 400),
+    ("png", 400), ("dot", 400), ("hardlink", 409),
+])
+def test_no_retake_control_when_the_replacement_cannot_be_saved_safely(env, tmp_path, layout, status):
+    api, rows = env
+    root = api.library
+    a, b = rows[:2]
+    back = root / a["back_file"]
+    if layout in ("destination", "reserved"):
+        b["front_file"], a["back_file"] = a["back_file"], ""
+        if layout == "reserved":
+            back.unlink()
+    elif layout.startswith("old_"):
+        key = layout.removeprefix("old_") + "_file"
+        target = root / "old cards/a.jpg"
+        target.parent.mkdir()
+        (root / a[key]).rename(target)
+        a[key] = "old cards/a.jpg"
+    elif layout == "png":
+        a["back_file"] = "images/Box/Box-0001_back.png"
+        card(12).save(root / a["back_file"], format="PNG")
+        back.unlink()
+    elif layout == "dot":
+        a["back_file"] = "./" + a["back_file"]
+    else:
+        os.link(back, tmp_path / "outside.jpg")
+    a["back_original"] = b["front_file"]
+    app.write_catalogue(root, [], rows)
+    before = _snapshot(root)
+    item = repairs.detail(api, a["card_id"])["card"]
+    assert item["shared_image"] and not item.get("shared_retake")
+    assert not identity_review.detail(api, a["card_id"]).get("shared_retake")
+    req = dict(card_id=a["card_id"], side="back", version=item["version"], photo=encoded(card(99)))
+    with pytest.raises(app.ApiError) as error:
+        repairs.preview(api, req)
+    assert error.value.status == status
+    assert _snapshot(root) == before

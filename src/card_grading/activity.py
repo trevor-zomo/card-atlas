@@ -21,6 +21,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from http import HTTPStatus
 from pathlib import Path
+from typing import NamedTuple
 
 from card_grading import (
     capture_quality,
@@ -148,21 +149,48 @@ def _references(library: Path, rows: list[dict]):
                 yield identities[name], (row["card_id"], side, role)
 
 
-def image_conflicts(library: Path, rows: list[dict]) -> list[set[tuple[str, str, str]]]:
+def _collisions(library: Path, rows: list[dict]):
     """A working image or its pre-edit copy cannot establish two independent faces."""
     seen, repeated = {}, {}
     for key, owner in _references(library.resolve(), rows):
         first = seen.setdefault(key, owner)
         if first != owner:
             repeated.setdefault(key, {first}).add(owner)
-    return [group for group in repeated.values() if any(role != "original" for _, _, role in group)]
+    return [(key, group) for key, group in repeated.items() if any(role != "original" for _, _, role in group)]
+
+
+def image_conflicts(library: Path, rows: list[dict]) -> list[set[tuple[str, str, str]]]:
+    return [group for _, group in _collisions(library, rows)]
+
+
+class SharedIssue(NamedTuple):
+    key: str
+    faces: str
+
+    def detail(self) -> dict:
+        return {"shared_image": True, "shared_faces": self.faces}
+
+
+def shared_issues(library: Path, rows: list[dict]) -> dict[str, SharedIssue]:
+    """Bind Later to the exact files and owners, including peers outside a filtered selection."""
+    versions = {r["card_id"]: (r.get("scanned_at"), r.get("load_id"), r.get("image_revision")) for r in rows}
+    issues: dict[str, list[str]] = {}
+    affected = {}
+    for key, group in _collisions(library, rows):
+        members = sorted({cid for cid, _, _ in group})
+        issue = _hash([key, sorted(group), [versions[cid] for cid in members]])
+        for cid in members:
+            issues.setdefault(cid, []).append(issue)
+            affected.setdefault(cid, []).append(group)
+    return {cid: SharedIssue(_hash(sorted(keys)), shared_detail(affected[cid], cid)["shared_faces"])
+            for cid, keys in issues.items()}
 
 
 def shared_images(library: Path, rows: list[dict]) -> set[str]:
     return {cid for group in image_conflicts(library, rows) for cid, _, _ in group}
 
 
-def shared_detail(conflicts, card_id: str) -> dict:
+def shared_detail(conflicts, card_id: str, *, can_replace: Callable[[str], bool] | None = None) -> dict:
     """Describe the affected faces without exposing file paths or proposing an exchange."""
     affected = [group for group in conflicts if any(cid == card_id for cid, _, _ in group)]
     if not affected:
@@ -177,7 +205,7 @@ def shared_detail(conflicts, card_id: str) -> dict:
     detail = {"shared_image": True, "shared_faces": " · ".join(faces)}
     # A new upload can sever a mistaken original reference. It cannot safely
     # overwrite a shared working face or the file reserved for its backup.
-    if len(affected) == 1:
+    if can_replace and len(affected) == 1:
         for side in ("front", "back"):
             ref = (card_id, side, "original")
             if ref not in owners:
@@ -186,8 +214,9 @@ def shared_detail(conflicts, card_id: str) -> dict:
             own = {face for cid, face, _ in remaining if cid == card_id}
             if side in own or (own and len(remaining) > 1):
                 continue
-            detail["shared_retake"] = side
-            break
+            if can_replace(side):
+                detail["shared_retake"] = side
+                break
     return detail
 
 
