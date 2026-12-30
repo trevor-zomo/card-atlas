@@ -43,6 +43,16 @@ If the one-card test is unsafe or the scanner offers inadequate evidence, stop. 
 - A scan limit is an upper bound. A model estimate is provisional. A professional grade requires an external decision for that exact copy. Inspect surface, creases, stock and wear in hand. A price at a particular grade is conditional on that outcome, and a guide entry is never a guaranteed sale.
 - For a known set, check **year, maker, set, player and printed number** on both faces. Verify variants, team cards and multiple copies individually. Leave unresolved matches on hold. Use **Identify** or [local pricing](grading-and-pricing.md) on the files already saved. The local Mac reader must be built and selected explicitly. The app can also run without automatic identification.
 
+### When a check is still open
+
+| What you see | What to do with the saved images |
+| --- | --- |
+| An identity or price is missing | Check the printed number, player and set on the saved front and back. Leave an uncertain printing or price blank. A matching number by itself is insufficient. |
+| An earlier condition limit is retained | Compare the current reading with the older finding. Keep the stricter limit. A clearer view of one area cannot clear damage in another. |
+| No confirmed front corner count | Treat the front corners as unmeasured, even when an older estimate remains in the history. Inspect the original image and keep any visible damage on record. |
+| A linked scan is disputed | Check all passes and their positions. Leave them unresolved if another copy could be involved. A professional grade stays with its documented physical copy. |
+| A finding or reminder changed while open | Refresh and open both images again. Recheck the card, face and marked site before saving or dismissing anything. |
+
 ## If a pass stops or the result is uncertain
 
 1. Keep the cards in order and pause all new feeds. Check **Jobs** and **Add cards → Saved scans**. Compare the library, load and positions with the existing entries before submitting anything. A failed response may follow a successful save.
@@ -51,13 +61,16 @@ If the one-card test is unsafe or the scanner offers inadequate evidence, stop. 
 4. If the reply is lost, avoid submitting again. Use **Check addition** if it is still offered on the web. After reloading, or on Apple, reopen **Check positions → Compare cards** on that load. A completed addition returns the saved card IDs. Open those cards and check **Original front** and **Original back**. Reconcile all positions against the original stack size, including any cards still outside the catalogue.
 5. Keep unmatched fronts, backs, fragments, failed receipts and original files. The interrupted transfer stays under `failed_scans/<saved load name>/` in the library. Never close a gap by shifting later pages into earlier pairs. Do not rename, edit or delete the saved transfer. If the interface cannot validate the position, leave it unresolved. See [recovery and Activity](user-guide.md#recover-a-stopped-or-uncertain-pass).
 
+**Earlier scanner files** indicate that the folder contains more than one version of a page or receipt. Keep the whole folder intact, including files ending in `.original`. Review the calibration history separately. Never delete or rename one version to get past an import warning.
+
 ## Only pull cards that still lack evidence
 
 1. Check the saved originals and **Review measurements** first. Verify a proposed change and its locations before **Apply**. **Keep current** and **Undo** retain the history. Choosing either leaves a disputed estimate paused. A changed scan requires a fresh review.
 2. Open **Tools → Rescan Center → Pull list**. Sort by box position and check the reason. Resolve a pair or copy dispute in **Scan repair** first. Leave valuable, damaged, protected or otherwise unsuitable cards out of the feeder. Use a non-feeding image or leave the observation unresolved.
 3. For one eligible physical copy, choose **Prepare rescan**. Keep the same face up and turn that same card 180° in its plane so the opposite edge leads. Confirm that specific **one-card** pilot separately. Never flip to a different face or substitute another copy to complete coverage.
-4. Use **Check match** to compare both faces, print, wear and provenance. Choose **Confirm same copy** only when certain. **Keep separate** is for a different physical copy. Leave an ambiguous match unresolved. A matching player and card number alone cannot establish a shared physical copy.
-5. Open **Compare rescans** for the linked copy. On Apple, use **Compare measured corners**. Check which face, pass and site supplies each observation. The selected pair can differ from a saved total across several passes. When a turn needs manual review, do not infer the mapping. Check the uncropped page and the original device JPEG if available. Extra rows alone cannot clear a backing warning.
-6. Check the proposed new sites and any damage visible in either pass. Repeating the same view adds no evidence at an already counted site. Review, apply and reopen the saved measurement. Record which sites came from the complementary pass and which still need inspection. Keep both original passes. Count the card only once.
+4. If **Read rescan on Mac** appears for the pending pass, use it to check the two saved faces. On Apple, **Retry review from saved images** is for an unsaved review. Neither action moves a card. Let the result finish. If the reply is uncertain, refresh and check the original position and repeat together before making another decision. A read alone does not confirm a physical copy.
+5. Use **Check match** to compare both faces, print, wear and provenance. Choose **Confirm same copy** only when certain. **Keep separate** is for a different physical copy. Leave an ambiguous match unresolved. A matching player and card number alone cannot establish a shared physical copy.
+6. Open **Compare rescans** for the linked copy. On Apple, use **Compare measured corners**. Check which face, pass and site supplies each observation. The selected pair can differ from a saved total across several passes. When a turn needs manual review, do not infer the mapping. Check the uncropped page and the original device JPEG if available. Extra rows alone cannot clear a backing warning.
+7. Check the proposed new sites and any damage visible in either pass. Repeating the same view adds no evidence at an already counted site. Review, apply and reopen the saved measurement. Record which sites came from the complementary pass and which still need inspection. Keep both original passes. Count the card only once.
 
 For each stage record the new cards loaded and returned, fronts, backs, verified pairs, unique catalogue copies, complete single passes, complete combined observations, unresolved positions, pricing and identification outcomes, artifacts, time and any physical change. Do not advance with a missing card, unexplained page, physical incident or unresolved transport warning. Always make a new decision before the next stage.
