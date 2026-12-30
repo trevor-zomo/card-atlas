@@ -88,6 +88,8 @@ def _sensitivity(looks, centre, dpi, cut_off, baseline):
         if look is None:
             continue
         for place, wear in sorted(look.wear.items()):
+            if place in look.provisional:
+                continue
             trials = []
             for delta in (-25.4 / dpi, 25.4 / dpi):
                 revised = replace(look, wear=look.wear | {place: max(0., wear + delta)})
@@ -116,13 +118,13 @@ def explain(looks, centre, dpi, cut_off, pair, baseline):
     front = looks.get("front")
     if not centre:
         constraints.append("The front print frame could not be measured.")
-    if not front or not front.wear:
+    if not front or not front.confirmed_corners:
         constraints.append("No front corners measured. Removing the last firm limit can leave no ceiling.")
     if dpi < condition.FINE_DPI:
         constraints.append(f"{dpi:g} dpi cannot distinguish a 10 from a 9.")
     for side, look in looks.items():
-        if look and (side == "front" or cut_off) and 0 < len(look.wear) < len(condition.CORNERS):
-            constraints.append(f"Only {len(look.wear)} of 4 {side} corners measured.")
+        if look and (side == "front" or cut_off) and 0 < len(look.confirmed_corners) < len(condition.CORNERS):
+            constraints.append(f"Only {len(look.confirmed_corners)} of 4 {side} corners measured.")
     sensitive = _sensitivity(looks, centre, dpi, cut_off, baseline) if baseline is not None else []
     # The allowance can only relax a raw wear cap. Reimposing the tightest raw
     # cap leaves all other constraints intact, including a missing ceiling.

@@ -262,10 +262,13 @@ def face(image, view, outline, plan, *, controls=False):
     for name, sides in condition.CORNERS.items():
         key = "".join(s[0] for s in name.split("-"))
         ref = view["corners"][key]
-        measured = ref["wear_mm"] is not None
+        measured = ref["wear_mm"] is not None and not ref.get("provisional")
         entry = dict(state="measured" if measured else "unknown", reason=ref["reason"],
                      point=None, wear_mm=None, styles=None, support=None)
         result["corners"][key] = entry
+        if ref.get("provisional"):
+            entry["reason"] = "feed_ambiguity"
+            continue
         if measured and hidden:
             trial = _intersection(hidden, name, shape, scale)
             if trial:
@@ -303,7 +306,7 @@ def _sensitive(looks, baseline):
         return []
     affected = []
     for side, look in looks.items():
-        missing = [name for name in condition.CORNERS if look is None or name not in look.wear]
+        missing = [name for name in condition.CORNERS if look is None or name not in look.confirmed_corners]
         if not missing:
             continue
         # On a given face the wear allowance is invariant to location. Test a

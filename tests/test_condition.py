@@ -951,8 +951,13 @@ def test_fraying_requires_multiple_resolved_projections_with_a_return_to_the_edg
 def test_missing_and_ambiguous_feed_evidence_never_implies_clean_corners():
     scan = scan_of(make_card())
     report = defects.inspect(scan, 600, "front", cut_off=True)["defects"]
-    assert report["ceiling"] == 9
-    assert report["limiters"] == [{"side": "front", "metric": "coverage", "location": ""}]
+    assert report["ceiling"] is None
+    # A recorded feed edge leaves two certain tips, enough for a limited estimate.
+    marked = scan.copy()
+    scans.mark_edge(marked, "left")
+    supported = defects.inspect(marked, 600, "front", cut_off=True)["defects"]
+    assert supported["ceiling"] == 9
+    assert supported["limiters"] == [{"side": "front", "metric": "coverage", "location": ""}]
     for code, tip in report["corner_analysis"].items():
         if code.endswith("l"):
             assert tip["confidence"] == "unmeasured" and tip["flags"] == ["leading_edge"]

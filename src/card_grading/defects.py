@@ -182,7 +182,7 @@ def _limiters(ceiling: int | None, caps: dict, centre, looks: dict, dpi: float, 
             limits.append({"side": None, "metric": "resolution", "location": ""})
         for side in ("front", "back"):
             look = looks.get(side)
-            if (look and len(look.wear) < len(condition.CORNERS)) or (not look and not limits):
+            if (look and len(look.confirmed_corners) < len(condition.CORNERS)) or (not look and not limits):
                 limits.append({"side": side, "metric": "coverage", "location": ""})
     return limits
 

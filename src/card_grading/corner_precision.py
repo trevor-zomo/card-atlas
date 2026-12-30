@@ -65,7 +65,9 @@ def _readings(side, view, outline, dpi):
         corner = view["corners"][key]
         row = dict(side=side, place=name, key=key, reason=corner["reason"], wear=None,
                    low=None, high=None, median=None, fits=0)
-        if corner["point"] is not None:
+        if corner.get("provisional"):
+            row["reason"] = "feed_ambiguity"
+        elif corner["point"] is not None:
             wear = outline.wear[name]
             row["wear"] = wear
             if len(view["cut_edge_candidates"]) > 1 and set(condition.CORNERS[name]) & set(view["cut_edge_candidates"]):

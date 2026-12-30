@@ -403,14 +403,19 @@ def _edges(field: np.ndarray, dpi: float, source: np.ndarray, *,
         if side in ("right", "bottom"):
             axis = axis[:, ::-1]
         if coloured:
-            # On saturated borders a scanner can tint the last row of backing.
-            # Accept a narrow strip only when that row is neutral and the ink
-            # just inside it is distinct. Keep the measured crossing unaltered.
+            # A saturated print can tint the second sample enough to move the
+            # interpolated crossing slightly inward. Require two distinct
+            # neutral exterior samples before accepting that narrow strip.
             outside = axis[:, 0].astype(np.float32)
-            ink = axis[:, min(depth - 1, round(0.5 / 25.4 * dpi), axis.shape[1] - 1)]
             neutral = ((np.ptp(outside, axis=1) <= TOLERANCE)
                        & (outside[:, 0] - outside[:, 2] <= 10) & (outside.max(axis=1) > 85))
-            visible = neutral & (visible | ((position > 0) & (np.ptp(ink, axis=1) >= 2 * COLOUR_MIN)))
+            if axis.shape[1] > 2:
+                second = axis[:, 1].astype(np.float32)
+                tinted = ((np.ptp(second, axis=1) <= TOLERANCE)
+                          & (second[:, 0] - second[:, 2] <= 10) & (second.max(axis=1) > 85))
+                ink = axis[:, min(depth - 1, round(0.5 / 25.4 * dpi), axis.shape[1] - 1)]
+                visible |= (position > 1) & tinted & (np.ptp(ink, axis=1) >= 2 * COLOUR_MIN)
+            visible &= neutral
             if fringe:
                 recovered = _fringe(axis, strip, dpi, visible)
                 if recovered.any():
@@ -630,6 +635,12 @@ class Look:
     wear: dict[str, float]
     corner_marks: dict[str, float]
     edge_marks: dict[str, float]
+    provisional: frozenset[str] = frozenset()
+
+    @property
+    def confirmed_corners(self) -> set[str]:
+        """Possible wear can constrain a grade without proving a measured site."""
+        return self.wear.keys() - self.provisional
 
 
 @dataclass
@@ -1074,6 +1085,8 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
         # Raw diagnostics count extracted points, including candidate locations.
         # Only a confirmed point can contribute to the operator's coverage.
         view["confirmed_corners_seen"] = len(confirmed)
+        if look:
+            look = replace(look, provisional=frozenset(look.wear) - confirmed)
         for code in view["provisional_corners"]:
             corners[code]["provisional"] = True
     if face.centring and face.centring.landmark_conflict:
@@ -1324,7 +1337,7 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
     """Apply the same condition rules to combined measurements and isolated inspection trials."""
     seen = {side: look for side, look in looked.items() if look is not None}
     limits = [limit for side, look in seen.items() for limit in _limits(side, look)]
-    back_count = len(seen["back"].wear) if "back" in seen else (0 if "back" in looked else None)
+    back_count = len(seen["back"].confirmed_corners) if "back" in seen else (0 if "back" in looked else None)
     if not seen:
         return Condition(None, ("the card's outline could not be told from what lies around it",), None, None,
                          back_corners_seen=back_count)
@@ -1333,7 +1346,7 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
         return max((value for measure in measures for value in measure.values()), default=None)
 
     limits.sort(key=lambda limit: limit[0])
-    corners_seen = len(seen["front"].wear) if "front" in seen else 0
+    corners_seen = len(seen["front"].confirmed_corners) if "front" in seen else 0
     notes = [why for _, why in limits[:4]] + ([f"and {len(limits) - 4} more"] if len(limits) > 4 else [])
     notes += [NOTE_FRONT_UNSEEN if side == "front" else f"the {side} could not be looked at"
               for side, look in looked.items() if look is None]
@@ -1351,7 +1364,7 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
             notes.append(f"nothing found at {max(resolutions):.0f} dpi, which cannot tell a 10 from a 9: "
                          "scan at 600 dpi to look closer")
     # corners that no scan showed: a 10 has four sharp corners
-    if cut_off and any(len(look.wear) < len(CORNERS) for look in seen.values()):
+    if cut_off and any(len(look.confirmed_corners) < len(CORNERS) for look in seen.values()):
         # (the scans began at their edge)
         grade = None if grade is None else min(grade, 9)
         notes.append(NOTE_CUT_OFF)
@@ -1369,7 +1382,7 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
         elif back_count:
             notes.append(f"only {back_count} of the back's {len(CORNERS)} corners were seen")
     observed = tuple(f"{side} {site} {kind}" for side, look in seen.items()
-                     for kind, readings in (("corner", look.wear), ("border", look.edge_marks))
+                     for kind, readings in (("corner", look.confirmed_corners), ("border", look.edge_marks))
                      for site in sorted(readings))
     return Condition(grade, tuple(notes), worst([look.wear for look in seen.values()]),
                      worst([look.corner_marks | {"edge " + name: value for name, value in look.edge_marks.items()}
