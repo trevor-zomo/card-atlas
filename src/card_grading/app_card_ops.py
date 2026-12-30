@@ -1294,7 +1294,8 @@ class CardOpsMixin:
             wanted = set(ids)
             copy_positions.check_change(self.library, rows, wanted)
             before = same_card(rows)
-            m_before = measurement_group_ids(self.library, rows) if before else {}
+            protected = set(protection.shared(self.library, rows)) if before else set()
+            m_before = measurement_group_ids(self.library, rows, protected=protected) if before else {}
             removed = [r for r in rows if r["card_id"] in wanted]
             remaining = [r for r in rows if r["card_id"] not in wanted]
             for other in remaining:
@@ -1304,7 +1305,11 @@ class CardOpsMixin:
             duplicates.take_back(remaining, removed)
             duplicates.mark_same_codes(remaining)
             after = same_card(remaining)
-            m_after = measurement_group_ids(self.library, remaining) if after else {}
+            # A removed owner becomes historical only at commit. Keep
+            # every protected reuse excluded throughout this transition.
+            if after:
+                protected.update(protection.shared(self.library, remaining))
+            m_after = measurement_group_ids(self.library, remaining, protected=protected) if after else {}
             affected = [
                 other for other in remaining
                 if [scan["card_id"] for scan in before.get(other["card_id"], [])]
@@ -1312,7 +1317,7 @@ class CardOpsMixin:
                 and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], [])
             ]
             if affected:
-                remeasure_groups(self.library, remaining, {r["card_id"] for r in affected})
+                remeasure_groups(self.library, remaining, {r["card_id"] for r in affected}, protected=protected)
             paths = set()
             for row in removed:
                 sides = [side for side in ("front", "back")

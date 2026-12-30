@@ -1104,11 +1104,12 @@ def measurement_group_changes(library: Path, before: list[dict], after: list[dic
 
 def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
                      turned_groups: frozenset[frozenset[str]] = frozenset(), preserve=(),
-                     prior: list[dict] | dict[str, dict] | None = None, altered=()) -> None:
+                     prior: list[dict] | dict[str, dict] | None = None, altered=(),
+                     protected: set[str] | None = None) -> None:
     """Replace findings for changed scans and every scan still confirmed as the same physical card."""
     from card_grading import evidence_checks, measurement_review
 
-    protected_shared = set(protection.shared(library, rows))
+    protected_shared = set(protection.shared(library, rows)) if protected is None else protected
     groups = _measurement_group_map(library, rows, protected=protected_shared)
     affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
     candidates = [r for r in rows if r["card_id"] in affected]

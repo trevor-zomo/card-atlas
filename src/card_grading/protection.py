@@ -264,8 +264,12 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
                 return True
             rev_excludes_blocked = matches_saved
 
-    media = [x for x in (member.get(scan_backing.MEASURE_MEDIA) or "").split("|") if x]
-    media_proves_independent = False
+    # Match the actual remaining participants, not a pool of every
+    # historical stamp each of them could have earned. The backing and
+    # working receipts must describe the same set of contributors.
+    if not receipts_within_group(library, member, surviving, check_individual=True):
+        return True
+    media = scan_backing.receipt_parts(member.get(scan_backing.MEASURE_MEDIA))
     if media:
         linked = len(media) > 1
         if any(tok in media for s in blocked_prior
@@ -273,34 +277,19 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
             return True
         if any(s.get(scan_backing.MEASURE_MEDIA) == member.get(scan_backing.MEASURE_MEDIA) for s in blocked_prior):
             return True
-        if linked:
-            surviving_tokens = {tok for r in surviving
-                                for tok in _measurement_tokens_for(library, r, member, linked=True)}
-            if not set(media).issubset(surviving_tokens):
-                return True
-            media_proves_independent = True
-        elif media[0] in _measurement_tokens_for(library, member, member, linked=False):
-            media_proves_independent = True
 
-    backing = [x for x in (member.get(scan_backing.ASSESSMENT) or "").split("|") if x]
-    backing_proves_independent = False
+    backing = scan_backing.receipt_parts(member.get(scan_backing.ASSESSMENT))
     if backing:
         if any(scan_backing.assessment_key(s, member) in backing for s in blocked_prior):
             return True
         if any(s.get(scan_backing.ASSESSMENT) == member.get(scan_backing.ASSESSMENT) for s in blocked_prior):
             return True
-        if len(backing) > 1:
-            if not set(backing).issubset({scan_backing.assessment_key(r, member) for r in surviving}):
-                return True
-            backing_proves_independent = True
-        elif backing[0] == scan_backing.assessment_key(member, member):
-            backing_proves_independent = True
 
-    if member.get(scan_backing.MERGED_TIPS) or member.get(scan_backing.UNVERIFIED_TIPS):
-        if not ((media_proves_independent and len(media) >= 2) or (backing_proves_independent and len(backing) >= 2)):
+    if (len(backing) > 1 or member.get(scan_backing.MERGED_TIPS) or member.get(scan_backing.UNVERIFIED_TIPS)):
+        if len(media) < 2:
             return True
 
-    if media_proves_independent or backing_proves_independent or rev_excludes_blocked:
+    if media or backing or rev_excludes_blocked:
         return False
     if any(_has_measurement_or_grade(s) for s in blocked_prior):
         return True

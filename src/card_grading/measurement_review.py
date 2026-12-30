@@ -768,7 +768,11 @@ def _independent_review_members(library: Path, row: dict, current: dict | None =
     if not cid or not duplicates.original(row) or protection.held(row) or capture.pair_flagged(row):
         return []
     record = (queue_records(library) if records is None else records).get(cid)
-    if not record or not record.get("reason") or record.get("manual"):
+    if not record or not record.get("reason"):
+        return []
+    # A collector's existing rescan reason can acquire an independent
+    # grading hold. Only a manual note with no review can be ignored.
+    if record.get("manual") and not (record.get("hold_run") or record.get("grading_hold")):
         return []
     ctx = getattr(record, "_context", None)
     if ctx is None:
