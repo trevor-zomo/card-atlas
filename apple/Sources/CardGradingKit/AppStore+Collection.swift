@@ -101,6 +101,12 @@ extension AppStore {
     public func repairScans(_ request: RepairRequest, preview: RepairPreview, verified: Bool,
                             checkedIDs: Set<String> = []) async throws -> RepairResult {
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
+        guard request.isPermitted else {
+            throw APIError.httpError(409, "Restore separate images before changing these scans.")
+        }
+        if let held = request.scans.first(where: { card(withId: $0.id)?.hasPositionConflict == true }) {
+            throw APIError.httpError(409, "Review the feeder positions for \(held.id) before changing any of these scans.")
+        }
         guard verified, request.suggestion == nil || Set(request.scans.map(\.id)) == checkedIDs else {
             throw APIError.decodeError("Check the physical cards first.")
         }
@@ -135,6 +141,9 @@ extension AppStore {
         }
         try Task.checkCancellation()
         guard source == collectionSource else { throw CancellationError() }
+        if let held = request.scans.first(where: { card(withId: $0.id)?.hasPositionConflict == true }) {
+            throw APIError.httpError(409, "Review the feeder positions for \(held.id) before changing any of these scans.")
+        }
         if checkPair {
             try await client.requireDeviceReview()
             guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }

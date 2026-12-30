@@ -652,10 +652,10 @@ struct ToolsView: View {
                 .controlSize(.small)
                 #endif
                 .disabled(blocked || (step.id == "grade" && !scopedCards.contains {
-                    $0.canBatchAIGrade && (!$0.hasAIGrade || $0.aiProbMap.isEmpty)
+                    store.canBatchAIGrade(for: $0) && (!$0.hasAIGrade || $0.aiProbMap.isEmpty)
                 }))
 
-                moreMenu(blocked: blocked || (step.id == "grade" && !scopedCards.contains(where: \.canBatchAIGrade))) {
+                moreMenu(blocked: blocked || (step.id == "grade" && !scopedCards.contains { store.canBatchAIGrade(for: $0) })) {
                     if step.id == "read" {
                         Button("Read unread cards on this \(store.deviceReaderName)") {
                             store.startDeviceRead(batch: store.toolsBatch)

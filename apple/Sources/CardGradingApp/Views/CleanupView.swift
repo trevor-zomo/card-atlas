@@ -107,7 +107,8 @@ struct CleanupView: View {
 
     private func card(_ step: CleanupPass.Step) -> some View {
         let scan = step.scan
-        let shared = scan.needsSeparateImages || store.sharedImageIssue(for: step.cardID) != nil
+        let sharedIssue = store.sharedImageIssue(for: step.cardID)
+        let shared = scan.needsSeparateImages || sharedIssue != nil
         let record = store.card(withId: step.cardID)
         let title = record.flatMap { $0.cardCode.isEmpty || $0.player.isEmpty ? nil : CardLogic.displayTitle($0) }
         let facts = [title == nil ? "" : step.title, record?.batch ?? "", scan.stackPosition?.title ?? StackPosition.unverified,
@@ -133,10 +134,12 @@ struct CleanupView: View {
             }
             Text(FeederReview.displayAdvice(step.reason)).font(.reading).fixedSize(horizontal: false, vertical: true)
             if shared {
-                if let faces = scan.sharedFaces {
+                if let faces = scan.sharedFaces ?? store.sharedFaces(for: step.cardID) {
                     Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
                 }
-                Text("Restore separate images before checking the identity or grade.")
+                Text(sharedIssue ?? (scan.pageDispute == true
+                    ? "An original image may belong to more than one pair. Compare both sides and check the original files."
+                    : "Restore separate images before checking the identity or grade."))
                     .font(.note).foregroundStyle(AppColors.muted)
             } else if step.kind == .pair {
                 Text("Compare both sides with the physical card.")
@@ -189,7 +192,8 @@ struct CleanupView: View {
             } else if let step = pass.current {
                 let pending = store.state.identityQueue?.items.first { $0.id == step.cardID }
                 let shared = step.scan.needsSeparateImages || store.sharedImageIssue(for: step.cardID) != nil
-                switch shared ? .pair : step.kind {
+                let verifyBlock = step.kind == .rescan && store.card(withId: step.cardID)?.gradeReview?.action == "verify"
+                switch (shared || verifyBlock) ? .pair : step.kind {
                 case .pair:
                     primary("Compare and repair") { editor = .repair(step.cardID) }
                 case .identity:

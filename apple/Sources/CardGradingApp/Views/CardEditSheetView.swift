@@ -10,12 +10,14 @@ struct CardQuickGradeSectionView: View {
     let onSaveGrade: (String) -> Void
 
     var body: some View {
+        let held = card.gradeReview?.action == "verify" || store.sharedImageIssue(for: card) != nil
         SectionCard(padding: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text(card.aiGradingPaused ? "Your grade is a personal record. Automatic grading stays paused." :
+                    Text(held ? "Check the scan pair before setting a grade." :
+                         card.aiGradingPaused ? "Your grade is a personal record. Automatic grading stays paused." :
                          "Your grade takes priority in the value comparison. Clear it to use the estimate again.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
@@ -27,7 +29,7 @@ struct CardQuickGradeSectionView: View {
                     }
                     .buttonStyle(.tonal)
                     .controlSize(.mini)
-                    .disabled(!store.connectionStatus.isOnline)
+                    .disabled(!store.connectionStatus.isOnline || held)
                 }
             }
 
@@ -59,7 +61,7 @@ struct CardQuickGradeSectionView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("My grade \(g)")
                     .accessibilityAddTraits(active ? .isSelected : [])
-                    .disabled(!store.connectionStatus.isOnline)
+                    .disabled(!store.connectionStatus.isOnline || held)
                 }
             }
         }

@@ -44,7 +44,7 @@ private enum ReviewList: String, CaseIterable {
 }
 
 private struct IdentityLookup: Equatable {
-    let library, cardID, version, query: String
+    let library, cardID, version, query, storeHold: String
     let sharedImage: Bool
     let pageDispute: Bool
     let attempt: Int
@@ -112,15 +112,20 @@ struct IdentityReviewView: View {
         let list = items
         return list.first { $0.cardID == selection } ?? list.first
     }
+    private func isShared(_ item: IdentityItem) -> Bool {
+        item.sharedImage == true || item.pageDispute == true || store.sharedImageIssue(for: item.cardID) != nil
+    }
     private var lookup: IdentityLookup {
         let row = current
         return IdentityLookup(library: store.collectionSource, cardID: row?.cardID ?? "", version: row?.version ?? "",
                               query: search.trimmingCharacters(in: .whitespacesAndNewlines),
+                              storeHold: row.flatMap { store.sharedImageIssue(for: $0.cardID) } ?? "",
                               sharedImage: row?.sharedImage == true, pageDispute: row?.pageDispute == true,
                               attempt: attempt)
     }
     private var editable: Bool {
         current?.canEdit(detail?.item) == true
+            && current.map { !isShared($0) } == true
             && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict == false
     }
     private var canSave: Bool {
@@ -280,7 +285,7 @@ struct IdentityReviewView: View {
             ScrollView {
                 SectionCard(padding: 14) {
                     Text("Unsaved details").font(.heading)
-                    NoticeBanner(text: current?.imageHoldMessage ??
+                    NoticeBanner(text: current?.imageHoldMessage ?? current.flatMap { store.sharedImageIssue(for: $0.cardID) } ??
                         "The scan changed. Check both sides again before confirming.", tone: .warn)
                     Text([correction.year, correction.brand, correction.number, correction.player]
                         .filter { !$0.isEmpty }.joined(separator: " · "))
@@ -332,16 +337,18 @@ struct IdentityReviewView: View {
     }
 
     @ViewBuilder private func controls(_ info: IdentityDetail) -> some View {
-        if info.item.sharedImage == true || current?.sharedImage == true {
+        let storeIssue = store.sharedImageIssue(for: info.item.cardID)
+        let cardDispute = store.card(withId: info.item.cardID)?.pageDispute == true
+        if info.item.sharedImage == true || current.map(isShared) == true || storeIssue != nil {
             SectionCard(padding: 14) {
-                Text(info.item.pageDispute == true || current?.pageDispute == true
+                Text(info.item.pageDispute == true || current?.pageDispute == true || cardDispute
                      ? "Check the original pair" : "Shared scan").font(.heading)
-                if let faces = info.sharedFaces {
+                if let faces = info.sharedFaces ?? store.sharedFaces(for: info.item.cardID) {
                     Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
                 }
                 NoticeBanner(text: current?.matchesDetail(info.item) == true
-                    ? info.imageHoldMessage ?? "Check the original images before editing."
-                    : current?.imageHoldMessage ?? "Reload the current scan before editing.", tone: .warn)
+                    ? info.imageHoldMessage ?? storeIssue ?? "Check the original images before editing."
+                    : current?.imageHoldMessage ?? storeIssue ?? "Reload the current scan before editing.", tone: .warn)
                 if store.state.scanRepairs != nil {
                     Button("Compare scans", systemImage: "viewfinder") {
                         page = .repairs(cardID: info.item.cardID)
@@ -499,7 +506,8 @@ struct IdentityReviewView: View {
         let list = items
         let index = list.firstIndex(of: item) ?? 0
         let later = item.status == .later
-        let moveKey = shortcut || (item.sharedImage == true && !busy && correction == nil && !searching)
+        let itemShared = isShared(item)
+        let moveKey = shortcut || (itemShared && !busy && correction == nil && !searching)
         return HStack(spacing: 8) {
             Button { move(to: list[index - 1]) } label: { Image(systemName: "chevron.left") }
                 .accessibilityLabel("Previous card").reviewKey(.leftArrow, when: moveKey).disabled(index == 0)
@@ -508,7 +516,7 @@ struct IdentityReviewView: View {
                 .accessibilityLabel("Next card").reviewKey(.rightArrow, when: moveKey).disabled(index + 1 >= list.count)
             Spacer(minLength: 0)
             if busy { ProgressView().controlSize(.small) }
-            if item.sharedImage != true {
+            if !itemShared {
                 Button(later ? "Return to list" : "Review later") { decide(later ? .resume : .later) }
                     .reviewKey("l", when: shortcut).disabled(!canSave)
             }
@@ -555,7 +563,7 @@ struct IdentityReviewView: View {
                 return
             }
             if cleanup == nil { store.rememberIdentity(requested.cardID) }
-            if !requested.sharedImage, detail == nil, let draft, draft.card.id == result.item.cardID {
+            if !requested.sharedImage && requested.storeHold.isEmpty, detail == nil, let draft, draft.card.id == result.item.cardID {
                 correction = draft.identity(over: result.fields)
             }
             if requested.query.isEmpty || detail == nil || requested.sharedImage != (detail?.item.sharedImage == true)
@@ -597,6 +605,7 @@ struct IdentityReviewView: View {
             defer { busy = false }
             do {
                 if let issue = store.card(withId: item.id)?.positionIssue { throw APIError.httpError(409, issue) }
+                if let issue = store.sharedImageIssue(for: item.id) { throw APIError.httpError(409, issue) }
                 let saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
                 guard source == store.collectionSource else { return }
                 reset()
@@ -661,7 +670,7 @@ private struct IdentityScans: View {
                     .multilineTextAlignment(.trailing)
             }
             HStack(spacing: 10) { photo(.front); photo(.back) }
-            if detail.item.sharedImage != true && (detail.boxHint != nil || !detail.facts.isEmpty) {
+            if detail.item.sharedImage != true && store.sharedImageIssue(for: card) == nil && (detail.boxHint != nil || !detail.facts.isEmpty) {
                 DisclosureGroup(isExpanded: $expanded) {
                     VStack(alignment: .leading, spacing: 5) {
                         ForEach(detail.facts, id: \.self) { Text($0).font(.note.weight(.medium)) }

@@ -172,6 +172,9 @@ public struct CopyReview: Sendable, Hashable {
         for card in [scan, earlier] {
             let front = card.frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
             let back = card.backFile.trimmingCharacters(in: .whitespacesAndNewlines)
+            if card.hasSharedImage {
+                return card.sharedImageNotice ?? "Restore separate images before confirming the identity or linking scans."
+            }
             if front.isEmpty || back.isEmpty || front == back || card.gradeReview?.action == "verify" {
                 return "Check both faces of \(card.id) in Scan repair before linking."
             }
@@ -230,20 +233,107 @@ extension Card {
 
 extension AppStore {
     public func reviewableIdentity(for id: String) -> IdentityItem? {
-        guard let card = card(withId: id), card.canRepairScans, sharedImageIssue(for: id) == nil else { return nil }
-        return state.identityQueue?.items.first { $0.id == id && $0.sharedImage != true }
+        guard let card = card(withId: id), card.canRepairScans, sharedImageIssue(for: card) == nil else { return nil }
+        return state.identityQueue?.items.first { $0.id == id && $0.sharedImage != true && $0.pageDispute != true }
     }
 
-    /// A queue refresh can change ownership without changing either card record.
-    public func sharedImageIssue(for id: String) -> String? {
-        let item = state.home?.inbox?.items.first { $0.id == id && $0.needsSeparateImages }
-        let held = state.identityQueue?.items.first {
-            $0.id == id && $0.sharedImage == true
+    private func linkedOwnershipIDs(for id: String, extraCard: Card? = nil) -> [String] {
+        guard !id.isEmpty else { return [] }
+        var rows = state.cards
+        if let extraCard, !extraCard.cardId.isEmpty { rows.append(extraCard) }
+        var ordered = [id]
+        var seen: Set<String> = [id]
+        var index = 0
+        while index < ordered.count {
+            let current = ordered[index]
+            index += 1
+            for row in rows where row.duplicate == "rescan" && !row.cardId.isEmpty && !row.sameAs.isEmpty {
+                if row.cardId == current && seen.insert(row.sameAs).inserted {
+                    ordered.append(row.sameAs)
+                } else if row.sameAs == current && seen.insert(row.cardId).inserted {
+                    ordered.append(row.cardId)
+                }
+            }
         }
-        guard item != nil || held != nil else { return nil }
-        if held?.pageDispute == true, let message = held?.imageHoldMessage { return "\(id) · \(message)" }
-        let label = item?.sharedFaces.flatMap { $0.isEmpty ? nil : $0 } ?? id
+        return ordered
+    }
+
+    private func sharedOwnershipStatus(for id: String, card extraCard: Card? = nil) -> (held: Bool, pageDispute: Bool, faces: String?, detailMessage: String?) {
+        let ids = linkedOwnershipIDs(for: id, extraCard: extraCard)
+        guard !ids.isEmpty else { return (false, false, nil, nil) }
+        let inboxItems = state.home?.inbox?.items ?? []
+        let identityItems = state.identityQueue?.items ?? []
+        let cleanupStep = state.home?.cleanup?.current
+        var held = false
+        var pageDispute = false
+        var faces: String?
+        var directPageMessage: String?
+
+        func acceptFaces(_ candidate: String?) {
+            guard faces == nil, let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return }
+            faces = trimmed
+        }
+
+        for memberID in ids {
+            let cards = [extraCard?.cardId == memberID ? extraCard : nil, card(withId: memberID)].compactMap { $0 }
+            for row in cards where row.hasSharedImage {
+                held = true
+                if row.pageDispute == true { pageDispute = true }
+                acceptFaces(row.sharedFaces)
+            }
+            if let item = inboxItems.first(where: { $0.id == memberID && $0.needsSeparateImages }) {
+                held = true
+                if item.pageDispute == true { pageDispute = true }
+                acceptFaces(item.sharedFaces)
+            }
+            if let identity = identityItems.first(where: { $0.id == memberID && ($0.sharedImage == true || $0.pageDispute == true) }) {
+                held = true
+                if identity.pageDispute == true {
+                    pageDispute = true
+                    if memberID == id, directPageMessage == nil { directPageMessage = identity.imageHoldMessage }
+                }
+            }
+            if let cleanupStep,
+               (cleanupStep.cardID == memberID || cleanupStep.scan.cardID == memberID),
+               cleanupStep.scan.needsSeparateImages {
+                held = true
+                if cleanupStep.scan.pageDispute == true { pageDispute = true }
+                acceptFaces(cleanupStep.scan.sharedFaces)
+            }
+        }
+        return (held, pageDispute, faces, directPageMessage)
+    }
+
+    public func sharedFaces(for id: String, card extraCard: Card? = nil) -> String? {
+        sharedOwnershipStatus(for: id, card: extraCard).faces
+    }
+
+    /// A queue refresh, card flag or linked partner can change ownership without changing this card record.
+    public func sharedImageIssue(for id: String) -> String? {
+        sharedImageIssue(for: id, card: nil)
+    }
+
+    public func sharedImageIssue(for card: Card) -> String? {
+        sharedImageIssue(for: card.cardId, card: card)
+    }
+
+    private func sharedImageIssue(for id: String, card extraCard: Card?) -> String? {
+        let status = sharedOwnershipStatus(for: id, card: extraCard)
+        guard status.held else { return nil }
+        let label = status.faces ?? id
+        if status.pageDispute {
+            if status.faces == nil, let message = status.detailMessage { return "\(id) · \(message)" }
+            return "\(label) · An original image may belong to more than one pair. Compare both sides and check the original files."
+        }
         return "\(label) · Restore separate images before confirming the identity or linking scans."
+    }
+
+    public func gradeAction(for card: Card, expanded: Bool) -> GradeAction? {
+        if card.hasGradingConflict || card.hasPositionConflict { return nil }
+        if sharedImageIssue(for: card) != nil || card.gradeReview?.action == "verify" {
+            return card.canRepairScans ? .verify : nil
+        }
+        return card.gradeAction(expanded: expanded)
     }
 
     public func copyReview(_ scan: Card, earlier: Card) -> CopyReview? {
@@ -252,7 +342,7 @@ extension AppStore {
         let match = state.rescanCenter?.first { $0.id == scan.id && $0.kind == .match }
         return CopyReview(scan, earlier: earlier, client: client, scanVersion: imageVersions[scan.id] ?? 0,
                           earlierVersion: imageVersions[earlier.id] ?? 0, candidates: match?.candidates ?? [], store: self,
-                          ownershipIssue: sharedImageIssue(for: scan.id) ?? sharedImageIssue(for: earlier.id))
+                          ownershipIssue: sharedImageIssue(for: scan) ?? sharedImageIssue(for: earlier))
     }
 
     /// Check again inside the queued write, including face versions and the current match list.

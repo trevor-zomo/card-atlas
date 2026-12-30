@@ -401,7 +401,7 @@ struct RescanCenterView: View {
                 if !available.contains(box) { box = "" }
             }
             if store.state.guidedRescans, !rows.isEmpty || store.state.rescanSession != nil {
-                SessionLaunch(items: rows.map(\.entry)) { page = $0 }
+                SessionLaunch(items: rows.filter { store.canPrepareRescan($0.card) }.map(\.entry)) { page = $0 }
             }
             if rows.isEmpty {
                 ContentUnavailableView(all.isEmpty ? "No cards need a rescan" : "No cards match this filter",
@@ -426,6 +426,7 @@ struct RescanCenterView: View {
 
     private func pullRow(_ row: PullRow) -> some View {
         let item = row.entry, card = row.card
+        let sharedIssue = store.sharedImageIssue(for: card)
         return SectionCard(padding: 14, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 RescanThumb(card: card, open: open)
@@ -439,6 +440,9 @@ struct RescanCenterView: View {
                     }
                 }
             }
+            if let sharedIssue {
+                NoticeBanner(text: sharedIssue, tone: .warn)
+            }
             FlowLayout(spacing: 8) {
                 Button {
                     Task { await toggle(item, card) }
@@ -449,6 +453,7 @@ struct RescanCenterView: View {
                 .disabled(savingIDs.contains(item.id) || !store.connectionStatus.isOnline)
                 .accessibilityLabel("\(item.pulled ? "Return to box" : "Mark pulled") \(card.rescanTitle)")
                 Button("Prepare rescan") { prepare(card) }.buttonStyle(.primary)
+                    .disabled(!store.canPrepareRescan(card) || store.isScanLaneBusy)
             }
         }
     }
@@ -541,12 +546,16 @@ struct RescanCenterView: View {
                             Text(card.scanLimitReason).font(.note)
                         }
                     }
+                    if let issue = store.sharedImageIssue(for: card) {
+                        NoticeBanner(text: issue, tone: .warn)
+                    }
                     FlowLayout(spacing: 8) {
                         Button("Open card") { open(card) }.buttonStyle(.tonal)
                         if card.hasPositionConflict {
                             Button("Review feeder positions") { page = .pair(card.id) }.buttonStyle(.tonal)
-                        } else {
+                        } else if store.canPrepareRescan(card) {
                             Button("Prepare rescan") { prepare(card) }.buttonStyle(.primary)
+                                .disabled(store.isScanLaneBusy)
                         }
                     }
                 }

@@ -113,7 +113,7 @@ extension AppStore {
         guard let target = capture.rescanTarget else { return true }
         // A legacy targeted capture must still identify the very same physical copy.
         guard capture.destination == nil, target.library == destination.library,
-              let original = card(withId: target.cardID) else { return false }
+              let original = card(withId: target.cardID), canPrepareRescan(original) else { return false }
         return RescanTarget(original, library: state.library, step: target.step) == target
     }
 
@@ -188,6 +188,15 @@ extension AppStore {
               let card = card(withId: target.cardID), !card.hasPositionConflict, !card.isProtected, !CardLogic.isRescan(card),
               target == RescanTarget(card, library: state.library, step: target.step) else {
             return "The original copy is no longer available for this rescan. Check \(target.cardID) in the library."
+        }
+        if let issue = sharedImageIssue(for: card) {
+            return issue
+        }
+        if card.gradeReview?.action == "verify" {
+            return "Check the scan pair before preparing a second look."
+        }
+        if card.hasGradingConflict || card.gradingStatus?.isEmpty == false {
+            return "Submitted or graded cards can’t have a grading rescan."
         }
         if draft.guided || target.step != nil {
             guard let step = target.step, step == state.rescanSession?.step,
@@ -559,7 +568,8 @@ extension AppStore {
         let items = Dictionary((state.identityQueue?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let targets = state.cards.filter { card in
             let item = items[card.id]
-            guard !card.hasPositionConflict, card.readBy != "hand", scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
+            guard !card.hasPositionConflict, sharedImageIssue(for: card) == nil, card.readBy != "hand",
+                  scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
                 return false
             }
             return staging ? (cardID.map { $0 == card.id } ?? (item?.status == .waiting)) : card.unread
@@ -669,6 +679,10 @@ extension AppStore {
             return false
         }
         guard let card = card(withId: cardId), !card.hasPositionConflict else { return false }
+        if let issue = sharedImageIssue(for: card) {
+            showToast(issue)
+            return false
+        }
         guard !isReadingOnDevice, !deviceReadingCardIds.contains(cardId) else { return false }
         let item = state.identityQueue?.items.first { $0.id == cardId }
         if card.readBy == "hand" {
@@ -746,6 +760,7 @@ extension AppStore {
         @MainActor func checkSnapshot() throws {
             guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
             guard self.card(withId: card.id) == card,
+                  sharedImageIssue(for: card) == nil,
                   state.identityQueue?.items.first(where: { $0.id == card.id }) == item else {
                 throw APIError.httpError(409, "This card changed during reading. Refresh and check both scans.")
             }

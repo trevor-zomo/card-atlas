@@ -312,7 +312,7 @@ extension Card {
         guard !frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         if currentCentering != nil { return true }
         guard !isProtected, !hasCutFlag, !hasPositionConflict, !hasGradingConflict,
-              !pendingMatch, !incompleteScanPair,
+              !hasSharedImage, !pendingMatch, !incompleteScanPair,
               gradeReview?.action != "verify", gradeReview?.action != "measure",
               measurementHold?.isEmpty != false,
               repeatedMarginReview?.isEmpty != false,
@@ -354,6 +354,9 @@ extension Card {
             miscut,
             rescanBlocked ?? "",
             hasPositionConflict ? "position_conflict" : "",
+            sharedImage == true ? "shared_image" : "",
+            pageDispute == true ? "page_dispute" : "",
+            sharedFaces ?? "",
             gradingStatus ?? "",
             gradingConflict ?? "",
             centeringLeftRight,

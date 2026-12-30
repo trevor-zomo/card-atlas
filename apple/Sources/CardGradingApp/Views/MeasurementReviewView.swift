@@ -196,7 +196,9 @@ struct MeasurementRunView: View {
 
     @ViewBuilder private func results(_ run: MeasurementRun) -> some View {
         let changes = run.changes ?? []
-        let held = Set(store.state.cards.filter(\.hasPositionConflict).map(\.id))
+        let held = Set(store.state.cards.filter {
+            $0.hasPositionConflict || $0.gradeReview?.action == "verify" || store.sharedImageIssue(for: $0) != nil
+        }.map(\.id))
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let filtered = changes.filter {
             (status == nil || $0.state == status) &&
@@ -268,14 +270,35 @@ struct MeasurementRunView: View {
             }
             if let card, card.hasPositionConflict {
                 Button("Review feeder positions") { navigate(.pair(card.id)) }.buttonStyle(.tonal)
-            } else if change.state == .protected, let card, !CardLogic.isRescan(card) {
+            } else if let issue = card.flatMap({ store.sharedImageIssue(for: $0) }) ?? store.sharedImageIssue(for: change.cardID) {
+                NoticeBanner(text: issue, tone: .warn)
+                FlowLayout(spacing: 8) {
+                    if change.state == .pending {
+                        Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
+                    }
+                    if change.state == .saved {
+                        Button("Undo") { request(.undo, [change], .saved) }.buttonStyle(.tonal)
+                    }
+                }.disabled(saving || !store.connectionStatus.isOnline)
+            } else if let card, card.gradeReview?.action == "verify" {
+                NoticeBanner(text: "Compare both faces in Scan repair before applying measurements.", tone: .warn)
+                FlowLayout(spacing: 8) {
+                    if change.state == .pending {
+                        Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
+                    }
+                    if change.state == .saved {
+                        Button("Undo") { request(.undo, [change], .saved) }.buttonStyle(.tonal)
+                    }
+                }.disabled(saving || !store.connectionStatus.isOnline)
+            } else if change.state == .protected, let card, store.canPrepareRescan(card) {
                 Button("Prepare rescan") { prepare(card) }.buttonStyle(.tonal)
+                    .disabled(store.isScanLaneBusy)
             } else {
                 FlowLayout(spacing: 8) {
                     if change.state == .pending {
                         if change.canApply {
                             Button("Apply") { request(.apply, [change], .pending) }.buttonStyle(.primary)
-                        } else if let card, !CardLogic.isRescan(card) {
+                        } else if let card, !CardLogic.isRescan(card), store.canMeasureCard(card) {
                             Button("Preview saved scans") { navigate(.preview(.card(card.id))) }.buttonStyle(.primary)
                         }
                         Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)

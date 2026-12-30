@@ -5303,6 +5303,202 @@ struct LanesTests {
         #expect(store.queue == nil && store.waitingCount(step: "read") == 1)
         #expect(store.labelAndScoreRow()?.title == "1 card waits to be read." && store.labelAndScoreRow()?.actions == [.runNow, .dismiss])
     }
+
+    @Test("Ownership holds gate measure, grade, rescan, rotate, swap and cleanup without a queue tile while preserving positive controls")
+    @MainActor func ownershipHoldsWithoutQueueTiles() async throws {
+        try await withStore { store in
+            let snapshot = #"""
+            {"library":"/cards",
+             "home":{"source":{"key":"lib-a","name":"Cards","host":"mac","label":"Mac"},
+                     "tasks":[],"boxes":[],"batch":"box01","recent":[]},
+             "cards":[
+               {"card_id":"reused","batch":"box01","card_code":"1989-UD-1","player":"KEN GRIFFEY JR",
+                "front_file":"f1.jpg","back_file":"b1.jpg","scanned_at":"t1","edit_version":"v1",
+                "shared_image":true,"shared_faces":"reused front · other back",
+                "grade_review":{"ai_paused":false,"action":"measure"}},
+               {"card_id":"disputed","batch":"box01","card_code":"1989-UD-2","player":"RANDY JOHNSON",
+                "front_file":"f2.jpg","back_file":"b2.jpg","scanned_at":"t2","edit_version":"v1",
+                "page_dispute":true,"shared_faces":"disputed front · other front",
+                "grade_review":{"ai_paused":false,"action":"measure"}},
+               {"card_id":"orig","batch":"box01","card_code":"1989-UD-3","player":"NOLAN RYAN",
+                "front_file":"f3.jpg","back_file":"b3.jpg","scanned_at":"t3","edit_version":"v1",
+                "grade_review":{"ai_paused":false,"action":"measure"}},
+               {"card_id":"rescan1","batch":"box01","card_code":"1989-UD-3","player":"NOLAN RYAN",
+                "front_file":"f4.jpg","back_file":"b4.jpg","scanned_at":"t4","edit_version":"v1",
+                "duplicate":"rescan","same_as":"orig",
+                "shared_image":true,"shared_faces":"rescan1 back · peer front"},
+               {"card_id":"verify_only","batch":"box01","card_code":"1989-UD-4","player":"CAL RIPKEN",
+                "front_file":"f5.jpg","back_file":"b5.jpg","scanned_at":"t5","edit_version":"v1",
+                "grade_review":{"ai_paused":true,"action":"verify"}},
+               {"card_id":"copy1","batch":"box01","card_code":"1989-UD-3","player":"NOLAN RYAN",
+                "front_file":"f6.jpg","back_file":"b6.jpg","scanned_at":"t6","edit_version":"v1",
+                "duplicate":"copy","same_as":"orig",
+                "grade_review":{"ai_paused":false,"action":"rescan"}}
+             ]}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            store.connectionStatus = .online
+
+            let reused = try #require(store.card(withId: "reused"))
+            let disputed = try #require(store.card(withId: "disputed"))
+            let orig = try #require(store.card(withId: "orig"))
+            let verifyOnly = try #require(store.card(withId: "verify_only"))
+            let copy1 = try #require(store.card(withId: "copy1"))
+
+            // Direct card flags and linked-rescan partner flags surface via sharedImageIssue without any queue tile.
+            #expect(store.sharedImageIssue(for: reused)?.contains("reused front · other back") == true)
+            #expect(store.sharedImageIssue(for: reused)?.contains("Restore separate images") == true)
+            #expect(store.sharedImageIssue(for: disputed)?.contains("original image") == true)
+            #expect(store.sharedImageIssue(for: disputed)?.contains("disputed front · other front") == true)
+            #expect(store.sharedImageIssue(for: orig)?.contains("rescan1 back · peer front") == true)
+            // Unlinked separate copy (duplicate == "copy") and unshared verify card stay distinct.
+            #expect(store.sharedImageIssue(for: copy1) == nil)
+            #expect(store.sharedImageIssue(for: verifyOnly) == nil)
+
+            // Every disputed/shared/linked card is blocked across measure, grade, own_grade, rescan, rotate, swap, read and grading center.
+            for card in [reused, disputed, orig] {
+                #expect(!store.canMeasureCard(card))
+                #expect(!store.canRequestAIGrade(for: card))
+                #expect(!store.canBatchAIGrade(for: card))
+                #expect(!store.canTransformScan(card))
+                #expect(!store.canPrepareRescan(card))
+                #expect(store.requiresNonFeederCapture(card))
+                #expect(store.gradeAction(for: card, expanded: false) == .verify)
+                #expect(store.gradeAction(for: card, expanded: true) == .verify)
+                await #expect(throws: APIError.self) { _ = try await store.startMeasurementPreview(.card(card.cardId)) }
+                #expect(await store.aiGradeCard(card.cardId) == false)
+                #expect(await store.updateCard(card.cardId, changes: ["own_grade": "9"]) == false)
+                await store.rotateCard(card.cardId, side: "front", degrees: 90)
+                await store.swapCard(card.cardId)
+                #expect(await store.readCardOnDevice(card.cardId) == false)
+                await #expect(throws: APIError.self) { try await store.readMissingIdentities(cardID: card.cardId) }
+                store.prepareRescan(for: card)
+                #expect(store.preparedRescanID == nil)
+                #expect(store.gradingBlockReason(for: .add(card.cardId), proposed: []) != nil)
+                #expect(store.gradingBlockReason(for: .queue([card.cardId]), proposed: []) != nil)
+                #expect(store.gradingBlockReason(for: .remove(card.cardId), proposed: []) == nil)
+            }
+            #expect(store.comparableLeaders(PhysicalCopies(cardIDs: ["orig", "copy1"], leaders: ["orig"], measured: 2, limit: 9)).isEmpty)
+            #expect(store.waitingCount(step: "grade", batch: "box01") == 1)
+
+            // Unshared verify card blocks measure/grade/own_grade/rescan while keeping rotate/swap available.
+            #expect(!store.canMeasureCard(verifyOnly) && !store.canRequestAIGrade(for: verifyOnly) && !store.canPrepareRescan(verifyOnly))
+            #expect(store.canTransformScan(verifyOnly))
+            await #expect(throws: APIError.self) { _ = try await store.startMeasurementPreview(.card(verifyOnly.cardId)) }
+            #expect(await store.updateCard(verifyOnly.cardId, changes: ["own_grade": "8"]) == false)
+            store.prepareRescan(for: verifyOnly)
+            #expect(store.preparedRescanID == nil)
+            #expect(LaneServer.routes.isEmpty)
+
+            // Positive controls: clean separate copy remains fully actionable, and manual protection edit stays allowed on held card.
+            #expect(store.canMeasureCard(copy1) && store.canRequestAIGrade(for: copy1) && store.canBatchAIGrade(for: copy1))
+            #expect(store.canTransformScan(copy1) && store.canPrepareRescan(copy1))
+            #expect(store.comparableLeaders(PhysicalCopies(cardIDs: ["orig", "copy1"], leaders: ["copy1"], measured: 2, limit: 9)) == ["copy1"])
+
+            LaneServer.handler = { method, path, _ in
+                if method == "POST" && path == "/api/card/reused" {
+                    return (200, #"{"card_id":"reused","batch":"box01","protection":"manual","shared_image":true,"edit_version":"v2"}"#)
+                }
+                return (200, snapshot)
+            }
+            #expect(await store.updateCard("reused", changes: ["protection": "manual"]))
+            #expect(LaneServer.requests(to: "/api/card/reused").count == 1)
+
+            // Stale selection: preparing from a stale clean Card or using a prepared draft after a dispute arrives is blocked.
+            LaneServer.forget()
+            store.prepareRescan(for: copy1)
+            #expect(store.preparedRescanID == "copy1")
+            let preparedDraft = store.captureDraft()
+            #expect(store.captureConflict(preparedDraft) == nil)
+            if let idx = store.state.cards.firstIndex(where: { $0.cardId == "copy1" }) {
+                store.state.cards[idx].pageDispute = true
+                store.state.cards[idx].sharedImage = true
+                store.state.cards[idx].sharedFaces = "copy1 front · z front"
+            }
+            #expect(store.captureConflict(preparedDraft)?.contains("original image") == true)
+            store.scanSecondLook = false
+            #expect(!store.canPrepareRescan(copy1))
+            store.prepareRescan(for: copy1)
+            #expect(store.preparedRescanID == nil)
+
+            // Late ownership hold during in-flight aiGradeCard prevents publishing the stale AI grade.
+            if let idx = store.state.cards.firstIndex(where: { $0.cardId == "copy1" }) {
+                store.state.cards[idx].pageDispute = nil
+                store.state.cards[idx].sharedImage = nil
+                store.state.cards[idx].sharedFaces = nil
+            }
+            var delayed = LaneServer.delayNext("/api/card/copy1/ai_grade").makeAsyncIterator()
+            let gradeTask = Task { await store.aiGradeCard("copy1") }
+            let finish = try #require(await delayed.next())
+            store.state.cards.append(Card(cardId: "copy1_rescan", batch: "box01", sameAs: "copy1", duplicate: "rescan",
+                                          sharedImage: true, sharedFaces: "copy1_rescan back · other front"))
+            finish(200, #"{"card_id":"copy1","front_file":"f6.jpg","back_file":"b6.jpg","ai_grade":"10"}"#)
+            #expect(await gradeTask.value == false)
+            #expect(store.card(withId: "copy1")?.aiGrade.isEmpty == true)
+
+            // Scan repair store gate blocks forbidden actions while preserving permitted single-side shared_retake.
+            LaneServer.forget()
+            let disputedScan = try JSONDecoder().decode(RepairScan.self, from: Data(#"""
+            {"card_id":"disputed","version":"v1","front_name":"","back_name":"","number":"","warning":"",
+             "front_file":"f2.jpg","back_file":"b2.jpg","place":1,"total":2,"front_rotation":0,"back_rotation":0,
+             "manual":true,"shared_image":true,"page_dispute":true,"shared_retake":"back"}
+            """#.utf8))
+            let blockedRepair = RepairRequest(card: disputedScan, side: .back, source: .replacement(Data([1, 2, 3])))
+            let preview = RepairPreview(preview: "tok", checks: [.init(cardID: "disputed", issues: [])], thumbnail: nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.repairScans(blockedRepair, preview: preview, verified: true)
+            }
+            #expect(LaneServer.routes.isEmpty)
+
+            let retakeScan = try JSONDecoder().decode(RepairScan.self, from: Data(#"""
+            {"card_id":"reused","version":"v1","front_name":"","back_name":"","number":"","warning":"",
+             "front_file":"f1.jpg","back_file":"b1.jpg","place":1,"total":2,"front_rotation":0,"back_rotation":0,
+             "manual":true,"shared_image":true,"shared_faces":"reused back · peer front","shared_retake":"back"}
+            """#.utf8))
+            let permittedRepair = RepairRequest(card: retakeScan, side: .back, source: .replacement(Data([1, 2, 3])))
+            let retakePreview = RepairPreview(preview: "tok2", checks: [.init(cardID: "reused", issues: [])], thumbnail: nil)
+            LaneServer.handler = { method, path, _ in
+                if method == "POST" && path == "/api/repairs/apply" {
+                    return (200, #"{"card_ids":["reused"],"manual":["reused"],"needs_read":[],"activity_id":"act1"}"#)
+                }
+                return (200, snapshot)
+            }
+            let repairResult = try await store.repairScans(permittedRepair, preview: retakePreview, verified: true)
+            #expect(repairResult.cardIDs == ["reused"] && LaneServer.requests(to: "/api/repairs/apply").count == 1)
+
+            // Healthy original whose linked rescan is shared remains repairable when /api/repairs returns a clean RepairScan.
+            LaneServer.forget()
+            let healthyOrigScan = try JSONDecoder().decode(RepairScan.self, from: Data(#"""
+            {"card_id":"orig","version":"v1","front_name":"","back_name":"","number":"","warning":"",
+             "front_file":"f3.jpg","back_file":"b3.jpg","place":1,"total":2,"front_rotation":0,"back_rotation":0,
+             "manual":true}
+            """#.utf8))
+            let origRepair = RepairRequest(card: healthyOrigScan, side: .back, source: .replacement(Data([4, 5, 6])))
+            let origPreview = RepairPreview(preview: "tok3", checks: [.init(cardID: "orig", issues: [])], thumbnail: nil)
+            LaneServer.handler = { method, path, _ in
+                if method == "POST" && path == "/api/repairs/apply" {
+                    return (200, #"{"card_ids":["orig"],"manual":["orig"],"needs_read":[],"activity_id":"act2"}"#)
+                }
+                return (200, snapshot)
+            }
+            let origResult = try await store.repairScans(origRepair, preview: origPreview, verified: true)
+            #expect(origResult.cardIDs == ["orig"] && LaneServer.requests(to: "/api/repairs/apply").count == 1)
+
+            // Cleanup rescan refuses to start when the current scan has an ownership dispute.
+            LaneServer.forget()
+            let cleanup = try JSONDecoder().decode(CleanupPass.self, from: Data(#"""
+            {"version":"c1","active":true,"total":1,"remaining":1,"skipped":0,"added":0,
+             "counts":{"pair":0,"identity":0,"rescan":1},
+             "current":{"kind":"rescan","card_id":"disputed","reason":"Check corners","scan":
+               {"card_id":"disputed","version":"v1","front_name":"","back_name":"","number":"","warning":"",
+                "front_file":"f2.jpg","back_file":"b2.jpg","place":1,"total":2,"front_rotation":0,"back_rotation":0,
+                "manual":true,"page_dispute":true}}}
+            """#.utf8))
+            store.state.home?.cleanup = cleanup
+            await #expect(throws: APIError.self) { try await store.startCleanupRescan(cleanup) }
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
 }
 
 /// A count that the mock server's answers go by.

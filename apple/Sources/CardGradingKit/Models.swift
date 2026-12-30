@@ -475,6 +475,9 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var rescanBlocked: String?
     public var positionConflict: Bool?
     public var positionReview: PositionReview?
+    public var sharedImage: Bool?
+    public var pageDispute: Bool?
+    public var sharedFaces: String?
     public var duplicate: String
     public var secondLook: String
     public var copyNumber = 0
@@ -546,10 +549,21 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var frontOriginal: String
     public var backOriginal: String
     public var isProtected: Bool { !protection.isEmpty }
+    public var hasSharedImage: Bool {
+        sharedImage == true || pageDispute == true || sharedFaces?.isEmpty == false
+    }
+    public var sharedImageNotice: String? {
+        guard hasSharedImage else { return nil }
+        let label = sharedFaces.flatMap { $0.isEmpty ? nil : $0 } ?? cardId
+        if pageDispute == true {
+            return "\(label) · An original image may belong to more than one pair. Compare both sides and check the original files."
+        }
+        return "\(label) · Restore separate images before confirming the identity or linking scans."
+    }
     public var automaticGradingPaused: Bool { isProtected || hasCutFlag || hasPositionConflict }
     /// A review can pause predictions without changing the rules for handling the physical card.
     public var aiGradingPaused: Bool {
-        automaticGradingPaused || hasGradingConflict || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
+        automaticGradingPaused || hasGradingConflict || hasSharedImage || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
             !edgeReview.isEmpty || !cornerTipReview.isEmpty || backingHeld ||
             hasMergedCornerSites || hasUnverifiedCornerSites
     }
@@ -655,6 +669,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case sameAs = "same_as"
         case sameFilesAs = "same_files_as", rescanBlocked = "rescan_blocked"
         case positionConflict = "position_conflict", positionReview = "position_review"
+        case sharedImage = "shared_image", pageDispute = "page_dispute", sharedFaces = "shared_faces"
         case secondLook = "second_look"
         case copyNumber = "copy_number", copyCount = "copy_count"
         case cardSize = "card_size"
@@ -807,10 +822,16 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         aiProbMap: [String: Double] = [:],
         aiEV: AIGradeValue? = nil,
         priceUnconfirmed: Bool? = nil,
-        submissionEligible: Bool? = nil
+        submissionEligible: Bool? = nil,
+        sharedImage: Bool? = nil,
+        pageDispute: Bool? = nil,
+        sharedFaces: String? = nil
     ) {
         self.priceUnconfirmed = priceUnconfirmed
         self.submissionEligible = submissionEligible
+        self.sharedImage = sharedImage
+        self.pageDispute = pageDispute
+        self.sharedFaces = sharedFaces
         self.aiGrade = aiGrade
         self.aiExpected = aiExpected
         self.aiModel = aiModel
@@ -1005,6 +1026,34 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         }
         if c.contains(.positionReview) {
             positionReview = (try? c.decode(PositionReview.self, forKey: .positionReview)) ?? .invalid
+        }
+        // Earlier servers omit these flags. A malformed ownership claim stays on hold.
+        let decodedDispute: Bool? = c.contains(.pageDispute)
+            ? ((try? c.decode(Bool.self, forKey: .pageDispute)) != false ? true : nil)
+            : nil
+        let decodedFaces: String?
+        let malformedFaces: Bool
+        if c.contains(.sharedFaces) {
+            if let text = try? c.decode(String.self, forKey: .sharedFaces) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                decodedFaces = trimmed.isEmpty ? nil : trimmed
+                malformedFaces = false
+            } else {
+                decodedFaces = nil
+                malformedFaces = true
+            }
+        } else {
+            decodedFaces = nil
+            malformedFaces = false
+        }
+        let decodedShared = try? c.decode(Bool.self, forKey: .sharedImage)
+        pageDispute = decodedDispute
+        sharedFaces = decodedFaces
+        if decodedDispute == true || decodedFaces != nil || malformedFaces ||
+            (c.contains(.sharedImage) && decodedShared != false) {
+            sharedImage = true
+        } else {
+            sharedImage = decodedShared
         }
         duplicate = c.decodeFlexibleString(.duplicate)
         secondLook = c.decodeFlexibleString(.secondLook)

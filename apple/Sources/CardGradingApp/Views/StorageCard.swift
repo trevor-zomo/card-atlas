@@ -28,8 +28,14 @@ struct StorageCard: View {
                             .font(.note).foregroundStyle(AppColors.muted).textSelection(.enabled)
                     }
                     CatalogPair(card: card, height: 205)
+                    if let issue = store.sharedImageIssue(for: card) {
+                        NoticeBanner(text: issue, tone: .warn)
+                    }
                     FlowLayout(spacing: 9) {
                         Button("Open card") { presented = .card(card.id, [card.id]) }.buttonStyle(.tonal)
+                        if store.sharedImageIssue(for: card) != nil, card.canRepairScans, store.state.scanRepairs != nil {
+                            Button("Repair scans") { presented = .repairs(cardID: card.id) }.buttonStyle(.tonal(.accent))
+                        }
                         if let item = store.state.home?.inbox?.items.first(where: { $0.id == card.id }) {
                             Button(item.title) {
                                 presented = .inbox(.review(group: item.group, preferred: item.id))
@@ -95,9 +101,12 @@ struct StorageCard: View {
                 .font(.note).foregroundStyle(AppColors.muted)
             ForEach(copies.cardIDs, id: \.self) { id in
                 if let copy = store.card(withId: id) {
+                    let sharedIssue = store.sharedImageIssue(for: copy)
+                    let paused = copy.aiGradingPaused || sharedIssue != nil
                     let mark = leaders.contains(id) ? (leaders.count > 1 ? "Tied" : "Highest") : ""
-                    let limit = copy.aiGradingPaused ? "" : copy.gradeReview?.ceiling.map { "Limit \($0)" } ?? "No limit"
-                    let text = [mark, limit, copy.scanLimitReason, id].filter { !$0.isEmpty }
+                    let limit = paused ? "" : copy.gradeReview?.ceiling.map { "Limit \($0)" } ?? "No limit"
+                    let note = sharedIssue ?? copy.scanLimitReason
+                    let text = [mark, limit, note, id].filter { !$0.isEmpty }
                     if id == card.id {
                         Text("This copy · \(text.joined(separator: " · "))").font(.item.weight(.medium))
                     } else { row(id, note: text.joined(separator: " · ")) }

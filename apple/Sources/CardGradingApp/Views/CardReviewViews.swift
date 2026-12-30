@@ -51,11 +51,11 @@ struct RimReviewNotice: View {
     }
 
     var body: some View {
-        if let inspection = BackingInspection(card, in: store.state.cards) {
+        if store.sharedImageIssue(for: card) == nil, let inspection = BackingInspection(card, in: store.state.cards) {
             BackingInspectionNotice(inspection: inspection)
         }
         let review = RimReview(card: card, report: report)
-        if !review.isEmpty && !card.isProtected && card.gradeReview?.action != "verify" {
+        if !review.isEmpty && !card.isProtected && card.gradeReview?.action != "verify" && store.sharedImageIssue(for: card) == nil {
             VStack(alignment: .leading, spacing: 7) {
                 Label("Check in hand before grading", systemImage: "exclamationmark.triangle")
                     .font(.item.weight(.semibold)).foregroundStyle(AppColors.warn)
@@ -65,7 +65,9 @@ struct RimReviewNotice: View {
                     .foregroundStyle(AppColors.muted)
                 FlowLayout(spacing: 8) {
                     ForEach(review.sides, id: \.self) { side in
-                        let scans = card.originals(for: side, in: store.state.cards)
+                        let scans = card.originals(for: side, in: store.state.cards).filter {
+                            store.sharedImageIssue(for: $0) == nil
+                        }
                         if scans.count > 1 {
                             Menu("Original \(side)") {
                                 ForEach(scans) { scan in
@@ -103,17 +105,23 @@ struct RimReviewNotice: View {
 }
 
 struct CardReviewOverview: View {
+    @EnvironmentObject private var store: AppStore
     let card: Card
     let explain: () -> Void
     let showPrices: () -> Void
     let setCut: (String) -> Void
     let savingCut: Bool
 
+    private var sharedIssue: String? { store.sharedImageIssue(for: card) }
+    private var ownershipHeld: Bool { sharedIssue != nil || card.hasSharedImage || card.gradeReview?.action == "verify" }
+    private var paused: Bool { card.aiGradingPaused || sharedIssue != nil }
+
     private var explanation: String {
         if card.isProtected { return card.ownGrade.isEmpty ? "Sleeve or holder" : "Your own grade" }
+        if ownershipHeld { return "Review both images before relying on a grade." }
         if card.hasCutFlag { return "Standard grading and guide prices are paused for this copy." }
         if card.standaloneOwnerQuote { return "Your grade and prices. AI grading is paused." }
-        if card.aiGradingPaused { return "Review both images before relying on a grade." }
+        if paused { return "Review both images before relying on a grade." }
         return switch card.review.source {
         case .owner: comparison == nil ? "Your recorded grade." : "Used for the price comparison."
         case .ai: card.review.interval?.label ?? "Grade probabilities unavailable."
@@ -123,8 +131,9 @@ struct CardReviewOverview: View {
     }
 
     private var comparison: CardReviewSummary.Comparison? {
+        guard !ownershipHeld else { return nil }
         if let scenario = card.personalGradeScenario { return scenario }
-        guard !card.hasUnconfirmedPrice, !card.aiGradingPaused || card.standaloneOwnerQuote else { return nil }
+        guard !card.hasUnconfirmedPrice, !paused || card.standaloneOwnerQuote else { return nil }
         return card.review.comparison
     }
 
@@ -148,14 +157,14 @@ struct CardReviewOverview: View {
         if comparison != nil {
             return [personal, "Before shipping and selling fees"].filter { !$0.isEmpty }.joined(separator: " · ")
         }
-        if card.gradeReview?.action == "verify" { return "Confirm both faces before pricing" }
+        if ownershipHeld { return "Confirm both faces before pricing" }
         if !personal.isEmpty { return personal }
         if card.hasCutFlag { return hasQuotes ? "Your prices" : "Check sales of similar miscuts" }
         return missing ? "— Price unavailable" : "Guide prices"
     }
 
     private var reference: String {
-        guard !card.aiGradingPaused else { return "" }
+        guard !paused else { return "" }
         let source = card.review.source
         return [
             source == .owner && !card.aiGrade.isEmpty ? "AI estimate \(card.aiGrade)" : nil,
@@ -164,7 +173,7 @@ struct CardReviewOverview: View {
     }
 
     var body: some View {
-        let summary = card.review
+        let summary = card.review(sharedIssue: sharedIssue)
         SectionCard(padding: 16, spacing: 13) {
             HStack(spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -199,7 +208,7 @@ struct CardReviewOverview: View {
                 Text(summary.recommendation).font(.item.weight(.semibold))
                 Text(FeederReview.displayAdvice(card.currentEvidenceNote(summary.reason))).font(.note).foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
-                if card.hasCutFlag && card.gradeReview?.action != "verify" {
+                if card.hasCutFlag && !ownershipHeld {
                     FlowLayout(spacing: 8) {
                         if card.miscut == "review" {
                             Button("Mark as miscut") { setCut("marked") }.buttonStyle(.primary)
@@ -224,7 +233,7 @@ struct CardReviewOverview: View {
                         .font(.note.weight(.semibold)).foregroundStyle(AppColors.muted)
                 }
                 GradeFacts(amounts(comparison))
-            } else if card.gradeReview?.action != "verify" && (!card.hasCutFlag || hasQuotes) {
+            } else if !ownershipHeld && (!card.hasCutFlag || hasQuotes) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .leading), count: columns), spacing: 10) {
                     ForEach(values.indices, id: \.self) { i in
                         VStack(alignment: .leading, spacing: 3) {
@@ -259,6 +268,10 @@ struct ConditionOverview: View {
     let inspect: (FindingCategory) -> Void
     let ownGrade: () -> Void
 
+    private var sharedIssue: String? { store.sharedImageIssue(for: card) }
+    private var ownershipHeld: Bool { sharedIssue != nil || card.gradeReview?.action == "verify" }
+    private var paused: Bool { card.aiGradingPaused || ownershipHeld }
+
     private var hasScan: Bool { !card.frontFile.isEmpty || !card.backFile.isEmpty }
     private var tips: String {
         guard !card.cornersSeen.isEmpty else { return "Check tips" }
@@ -266,16 +279,18 @@ struct ConditionOverview: View {
         return "\(card.cornersSeen)/4 front" + (card.cornerWear.isEmpty || !canSize ? "" : " · \(card.cornerWear) mm max")
     }
     private var reason: String {
+        if let sharedIssue { return sharedIssue }
         let note = card.scanLimitReason
         return note.isEmpty ? "Measure both scans to check the corners, edges and centering." : note
     }
 
     private var ratios: String {
-        card.currentCentering?.label ?? (card.hasCompleteFaces ? "Check borders" : "Paused")
+        if ownershipHeld { return "Paused" }
+        return card.currentCentering?.label ?? (card.hasCompleteFaces ? "Check borders" : "Paused")
     }
 
     var body: some View {
-        let confidence = card.aiGradingPaused ? "unrated" : card.gradeReview?.level ?? "unrated"
+        let confidence = paused ? "unrated" : card.gradeReview?.level ?? "unrated"
         SectionCard(padding: 16, spacing: 9) {
             HStack {
                 Text("Condition").font(.heading)
@@ -285,7 +300,7 @@ struct ConditionOverview: View {
             }
             Text(reason)
                 .font(.reading).fixedSize(horizontal: false, vertical: true)
-            if !card.aiGradingPaused && card.gradeReview?.conflict == true && card.review.source == .owner {
+            if !paused && card.gradeReview?.conflict == true && card.review.source == .owner {
                 Text("The AI estimate exceeds the scan limit.").font(.note).foregroundStyle(AppColors.warn)
             }
             VStack(spacing: 0) {
@@ -296,12 +311,12 @@ struct ConditionOverview: View {
                 area("Surface", "Check under light") { inspect(.surface) }
             }
             HStack(spacing: 8) {
-                if card.gradeReview?.action == "verify" { secondaryAction }
+                if ownershipHeld { secondaryAction }
                 if hasScan {
                     Button { inspect(.all) } label: { Text("See findings").frame(maxWidth: .infinity) }
-                        .buttonStyle(card.gradeReview?.action == "verify" ? AppButtonStyle.tonal : .primary)
+                        .buttonStyle(ownershipHeld ? AppButtonStyle.tonal : .primary)
                 }
-                if card.gradeReview?.action != "verify" { secondaryAction }
+                if !ownershipHeld { secondaryAction }
             }
             .controlSize(.small)
             if !store.connectionStatus.isOnline {
@@ -313,16 +328,16 @@ struct ConditionOverview: View {
 
     @ViewBuilder private var secondaryAction: some View {
         let canMeasure = !card.frontFile.isEmpty && store.connectionStatus.isOnline
-        if let action = card.gradeAction(expanded: false) {
+        if let action = store.gradeAction(for: card, expanded: false) {
             GradeActionButton(action: action, isMeasuring: isMeasuring, perform: perform)
-        } else if !store.macReaderOnly && canMeasure && card.canRequestAIGrade && !card.hasAIGrade &&
+        } else if !store.macReaderOnly && canMeasure && store.canRequestAIGrade(for: card) && !card.hasAIGrade &&
                     store.state.grader != nil && store.state.grader?.reachable != false {
             let grading = store.aiGradingCardIds.contains(card.cardId)
             Button { Task { await store.aiGradeCard(card.cardId) } } label: {
                 Text(grading ? "Grading…" : "Get AI grade").frame(maxWidth: .infinity)
             }
             .buttonStyle(.tonal).disabled(grading)
-        } else if !card.aiGradingPaused {
+        } else if !paused {
             Button(action: ownGrade) { Text("Set my grade").frame(maxWidth: .infinity) }
                 .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
         }

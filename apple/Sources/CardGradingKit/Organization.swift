@@ -18,13 +18,16 @@ public struct ReviewItem: Codable, Sendable, Equatable, Identifiable {
     public let cardID, kind, reason, targetID, version: String
     public let later: Bool
     public let sharedImage: Bool?
+    public let pageDispute: Bool?
     public let sharedFaces: String?
-    public var needsSeparateImages: Bool { sharedImage == true || sharedFaces?.isEmpty == false }
+    public var needsSeparateImages: Bool {
+        sharedImage == true || pageDispute == true || sharedFaces?.isEmpty == false
+    }
     public var id: String { cardID }
     public var group: String { later ? "later" : kind }
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", targetID = "target_id", kind, reason, later, version
-        case sharedImage = "shared_image", sharedFaces = "shared_faces"
+        case sharedImage = "shared_image", pageDispute = "page_dispute", sharedFaces = "shared_faces"
     }
 
     public init(from decoder: Decoder) throws {
@@ -35,8 +38,30 @@ public struct ReviewItem: Codable, Sendable, Equatable, Identifiable {
         kind = try c.decode(String.self, forKey: .kind)
         reason = try c.decode(String.self, forKey: .reason)
         later = try c.decode(Bool.self, forKey: .later)
-        sharedImage = c.contains(.sharedImage) ? (try? c.decode(Bool.self, forKey: .sharedImage)) != false : nil
-        sharedFaces = try? c.decode(String.self, forKey: .sharedFaces)
+        pageDispute = c.contains(.pageDispute) && (try? c.decode(Bool.self, forKey: .pageDispute)) != false ? true : nil
+        let decodedFaces: String?
+        let malformedFaces: Bool
+        if c.contains(.sharedFaces) {
+            if let text = try? c.decode(String.self, forKey: .sharedFaces) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                decodedFaces = trimmed.isEmpty ? nil : trimmed
+                malformedFaces = false
+            } else {
+                decodedFaces = nil
+                malformedFaces = true
+            }
+        } else {
+            decodedFaces = nil
+            malformedFaces = false
+        }
+        sharedFaces = decodedFaces
+        let sharedFlag = try? c.decode(Bool.self, forKey: .sharedImage)
+        if pageDispute == true || decodedFaces != nil || malformedFaces ||
+            (c.contains(.sharedImage) && sharedFlag != false) {
+            sharedImage = true
+        } else {
+            sharedImage = sharedFlag
+        }
     }
 
     public var title: String {

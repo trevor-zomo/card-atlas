@@ -36,7 +36,7 @@ struct GradingList: View {
         let cards = Dictionary(uniqueKeysWithValues: store.keptCards.map { ($0.id, $0) })
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let rows = data.items.filter { item in
-            guard item.matches(filter, card: cards[item.id]) else { return false }
+            guard item.matches(filter, card: cards[item.id], ownershipHeld: store.sharedImageIssue(for: item.id) != nil) else { return false }
             guard !search.isEmpty, let card = cards[item.id] else { return true }
             return [card.player, "#" + card.cardNumber, card.year, card.brand, card.physicalLocation]
                 .joined(separator: " ").localizedCaseInsensitiveContains(search)
@@ -49,7 +49,9 @@ struct GradingList: View {
             FlowLayout(spacing: 8) {
                 Picker("Decision", selection: $filter) {
                     ForEach(GradeDecision.groups, id: \.self) { key in
-                        let count = data.items.lazy.filter { $0.matches(key, card: cards[$0.id]) }.count
+                        let count = data.items.lazy.filter {
+                            $0.matches(key, card: cards[$0.id], ownershipHeld: store.sharedImageIssue(for: $0.id) != nil)
+                        }.count
                         Text("\(GradeDecision.title(key)) (\(count.formatted()))").tag(key)
                     }
                 }.pickerStyle(.menu).labelsHidden().accessibilityLabel("Decision")
@@ -75,8 +77,16 @@ struct GradingRow: View {
     let card: Card?
     let open: (String) -> Void
 
+    private var ownershipIssue: String? {
+        card.flatMap { store.sharedImageIssue(for: $0) } ?? store.sharedImageIssue(for: item.id)
+    }
+    private var held: Bool {
+        card?.hasGradingConflict == true || ownershipIssue != nil || card?.gradeReview?.action == "verify"
+    }
+
     private var reason: String {
         if let issue = card?.gradingIssue { return issue }
+        if let ownershipIssue { return ownershipIssue }
         guard let card, card.editVersion == item.editVersion, item.group == "inspect",
               card.review.comparison?.aboveLimit == true, let detail = card.gradeReview?.limiter,
               !detail.isEmpty else { return item.reason }
@@ -96,13 +106,13 @@ struct GradingRow: View {
                         Text([card.year, CardLogic.nice(card.brand), card.boxLocation].filter { !$0.isEmpty }.joined(separator: " · "))
                             .font(.note).foregroundStyle(AppColors.muted)
                     }
-                    let group = card?.hasGradingConflict == true ? "hold" : item.group
+                    let group = held ? "hold" : item.group
                     Text(GradeDecision.title(group) + (item.queued ? " · Queued" : ""))
                         .font(.note.bold()).foregroundStyle(AppColors.accent)
                     if group != "ready" {
                         Text(FeederReview.displayAdvice(card?.currentEvidenceNote(reason) ?? reason)).font(.note).foregroundStyle(AppColors.muted).lineLimit(2)
                     }
-                    if let card, card.editVersion == item.editVersion,
+                    if !held, let card, card.editVersion == item.editVersion,
                        !["hold", "rescan", "recorded"].contains(item.group),
                        let quote = card.review.comparison, let grade = quote.grade {
                         let label = card.review.source.title + " \(grade)"
@@ -111,7 +121,7 @@ struct GradingRow: View {
                         let gain = item.supportsProceeds(for: card) && !quote.aboveLimit && quote.gain != nil ?
                             " · \(gradeCash(quote.gain, signed: true)) vs. raw after fee" : ""
                         Text(label + " · " + price + gain).font(.note.monospacedDigit())
-                    } else if let card, item.supportsProceeds(for: card), let gain = item.gain {
+                    } else if !held, let card, item.supportsProceeds(for: card), let gain = item.gain {
                         Text("\(gradeCash(gain, signed: true)) vs. raw before shipping").font(.note.monospacedDigit())
                     }
                 }
@@ -135,17 +145,21 @@ struct GradingDecisionView: View {
     let queue, leave, inspect: () -> Void
 
     private var included: Bool { data.plan.ids.contains(item.id) }
+    private var sharedIssue: String? { store.sharedImageIssue(for: card) }
+    private var ownershipHeld: Bool { sharedIssue != nil || card.gradeReview?.action == "verify" }
+    private var paused: Bool { card.aiGradingPaused || sharedIssue != nil }
 
     var body: some View {
         SectionCard(padding: 16) {
-            Text(GradeDecision.title(item.group)).font(.item.bold()).foregroundStyle(AppColors.accent)
+            Text(GradeDecision.title(ownershipHeld ? "hold" : item.group)).font(.item.bold()).foregroundStyle(AppColors.accent)
             Text(CardLogic.displayTitle(card)).font(.title2.bold())
             Text(CardLogic.displaySubtitle(card) + " · " + card.physicalLocation)
                 .font(.note).foregroundStyle(AppColors.muted)
-            NoticeBanner(text: FeederReview.displayAdvice(card.currentEvidenceNote(item.reason)), tone: .accent)
+            NoticeBanner(text: FeederReview.displayAdvice(sharedIssue ?? card.currentEvidenceNote(item.reason)),
+                         tone: ownershipHeld ? .warn : .accent)
             GradeFacts([("Your grade", card.ownGrade.isEmpty ? "—" : card.ownGrade),
-                        ("AI estimate", card.aiGradingPaused ? "Paused" : card.gradeReview?.prediction.map(String.init) ?? "—"),
-                        ("Scan limit", card.aiGradingPaused ? "—" : card.gradeReview?.ceiling.map(String.init) ?? "—"),
+                        ("AI estimate", paused ? "Paused" : card.gradeReview?.prediction.map(String.init) ?? "—"),
+                        ("Scan limit", paused ? "—" : card.gradeReview?.ceiling.map(String.init) ?? "—"),
                         ("Raw price", gradeCash(item.raw))])
             if !card.scanLimitReason.isEmpty {
                 Text(card.scanLimitReason).font(.reading).foregroundStyle(AppColors.muted)
@@ -156,18 +170,18 @@ struct GradingDecisionView: View {
         if let copies = item.copies { comparison(copies) }
         SectionCard(padding: 14) { CatalogPair(card: card, height: 230) }
         scenarios
-        if item.group != "recorded" {
+        if item.group != "recorded" && !ownershipHeld {
             GradingInspection(item: item, inputs: $inputs, dirty: dirty, request: request).id("inspection")
         }
         FlowLayout(spacing: 10) {
-            if data.plan.changed.contains(item.id) && item.canAdd {
+            if !ownershipHeld && data.plan.changed.contains(item.id) && item.canAdd {
                 Button("Accept updated copy") { request(.recheck(item.id)) }.buttonStyle(.primary)
             }
             if included {
                 Button("Remove from draft") { request(.remove(item.id)) }.buttonStyle(.tonal)
             } else if item.queued {
                 Button("PSA queue", action: queue).buttonStyle(.tonal)
-            } else if item.canAdd {
+            } else if !ownershipHeld && item.canAdd {
                 Button("Add to draft") { request(.add(item.id)) }.buttonStyle(item.group == "ready" ? .primary : .tonal)
             }
         }.disabled(dirty || !store.connectionStatus.isOnline)
@@ -175,16 +189,16 @@ struct GradingDecisionView: View {
 
     private var actions: some View {
         FlowLayout(spacing: 8) {
-            if item.group != "recorded" {
+            if item.group != "recorded" && !ownershipHeld {
                 Button("In-hand checks", action: inspect)
             }
-            if card.gradeReview?.action == "measure", item.group != "hold" {
+            if card.gradeReview?.action == "measure", item.group != "hold", store.canMeasureCard(card) {
                 Button("Measure scans") { present(.rescan(.preview(.card(card.id)))) }
             }
-            if ["rescan", "hold"].contains(item.group), card.canRepairScans {
+            if (["rescan", "hold"].contains(item.group) || ownershipHeld), card.canRepairScans {
                 Button("Check scans") { present(.repairs(cardID: card.id)) }
             }
-            if item.group == "rescan" { PrepareCopyRescan(card: card, leave: leave).disabled(dirty) }
+            if item.group == "rescan", store.canPrepareRescan(card) { PrepareCopyRescan(card: card, leave: leave).disabled(dirty) }
             if item.group == "hold" {
                 Button("Review details") { present(.inbox(.review(preferred: card.id))) }
             }
@@ -225,7 +239,7 @@ struct GradingDecisionView: View {
 
     private var scenarios: some View {
         SectionCard(padding: 16) {
-            let supported = item.supportsProceeds(for: card)
+            let supported = !ownershipHeld && item.supportsProceeds(for: card)
             Text("Grading vs. raw").font(.heading)
             Text(gradeCash(item.cost) + (included ? " including this copy’s share of shipping and insurance." :
                     " grading fee before shipping and insurance."))

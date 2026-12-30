@@ -278,7 +278,7 @@ extension AppStore {
         switch step {
         case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.isProtected && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
         case "read": return cards.filter(\.unread).count
-        case "grade": return cards.filter { $0.canBatchAIGrade && !$0.hasAIGrade }.count
+        case "grade": return cards.filter { canBatchAIGrade(for: $0) && !$0.hasAIGrade }.count
         default: return 0
         }
     }
@@ -528,14 +528,49 @@ extension AppStore {
         feederGeneration = UUID()
     }
 
+    public func rescanBlockReason(for card: Card) -> String? {
+        let current = self.card(withId: card.cardId)
+        if card.hasPositionConflict || current?.hasPositionConflict == true {
+            return "Review feeder positions in Rescan Center before preparing a rescan."
+        }
+        if let issue = sharedImageIssue(for: card) {
+            return issue
+        }
+        if card.gradeReview?.action == "verify" || current?.gradeReview?.action == "verify" {
+            return "Check the scan pair before preparing a rescan."
+        }
+        if card.isProtected || current?.isProtected == true {
+            return "Grading rescans require loose-card images."
+        }
+        if card.hasGradingConflict || current?.hasGradingConflict == true
+            || card.gradingStatus?.isEmpty == false || current?.gradingStatus?.isEmpty == false {
+            return "Submitted or graded cards can’t have a grading rescan."
+        }
+        if let current {
+            if current.batch != card.batch || current.scannedAt != card.scannedAt
+                || current.cardCode != card.cardCode || current.editVersion != card.editVersion
+                || CardLogic.isRescan(current) {
+                return "Check the card again before rescanning."
+            }
+        } else if lastSyncedAt != nil {
+            return "Check the card again before rescanning."
+        }
+        if CardLogic.isRescan(card) {
+            return "Choose the original card to prepare a rescan."
+        }
+        return CardLogic.boxNameError(card.batch)
+    }
+
+    public func canPrepareRescan(_ card: Card) -> Bool {
+        rescanBlockReason(for: card) == nil
+    }
+
     /// Prepare the next capture without touching hardware or changing the usual scan resolution.
     public func prepareRescan(for card: Card, step: String? = nil) {
-        guard !card.hasPositionConflict, self.card(withId: card.id)?.hasPositionConflict != true else {
-            showToast("Review feeder positions in Rescan Center before preparing a rescan.")
+        if let reason = rescanBlockReason(for: card) {
+            showToast(reason)
             return
         }
-        guard !card.isProtected else { showToast("Grading rescans require loose-card images."); return }
-        guard CardLogic.boxNameError(card.batch) == nil, !CardLogic.isRescan(card) else { return }
         scanBatch = card.batch
         preparedRescan = (UUID(), RescanTarget(card, library: state.library, step: step),
                           preparedRescan?.previousSingleSided ?? scanSingleSided, nil)
@@ -550,6 +585,7 @@ extension AppStore {
         if let current = state.rescanSession?.current, current.cardID == card.cardId,
            current.feederAllowed != true { return true }
         if card.feederHold?.isEmpty == false || card.hasUnconfirmedPrice || card.automaticGradingPaused
+            || card.hasSharedImage || sharedImageIssue(for: card) != nil
             || card.gradeReview?.action == "verify"
             || card.hasGradingConflict || card.gradingStatus?.isEmpty == false || !card.setAside.isEmpty
             || card.keptApart == "yes" || card.worthGrading || CardLogic.triageStatus(of: card) == .submit { return true }
@@ -724,7 +760,8 @@ extension AppStore {
             guard batch.isEmpty || card.batch == batch else { continue }
             guard seen.insert(row.id).inserted else { return nil }
             guard row.canReadLocal == true, row.status == .waiting, row.canRead, !row.read, row.checkPair != true,
-                  row.sharedImage != true,
+                  row.sharedImage != true, row.pageDispute != true,
+                  !card.hasSharedImage, sharedImageIssue(for: card) == nil,
                   !row.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !row.id.contains(".."), row.id.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil,
                   !card.hasPositionConflict, !CardLogic.isRescan(card), !card.isProtected,
@@ -782,6 +819,14 @@ extension AppStore {
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
         guard state.identityQueue?.allowsExternalReader != false else {
             throw APIError.httpError(409, "The external reader is disabled. Reload Identification.")
+        }
+        if let cardID {
+            if let issue = card(withId: cardID)?.positionIssue {
+                throw APIError.httpError(409, issue)
+            }
+            if let issue = sharedImageIssue(for: cardID) {
+                throw APIError.httpError(409, issue)
+            }
         }
         guard canDispatchReaderWork(batch: batch, cardID: cardID) else {
             throw APIError.httpError(409, "Finish the on-device pair review before starting the library reader.")
@@ -1247,6 +1292,7 @@ extension AppStore {
         if let cardID {
             return !deviceReadingCardIds.contains(cardID) && unsavedPairReviews[cardID] == nil
                 && state.identityQueue?.items.first(where: { $0.id == cardID })?.checkPair != true
+                && sharedImageIssue(for: cardID) == nil
         }
         return deviceReadingCardIds.union(unsavedPairReviews.keys).allSatisfy {
             !batch.isEmpty && card(withId: $0)?.batch != batch
@@ -1310,8 +1356,23 @@ extension AppStore {
     }
 
     public func startMeasurementPreview(_ scope: MeasurementScope) async throws -> JobStatus {
-        if case .card(let id) = scope, let issue = card(withId: id)?.positionIssue {
-            throw APIError.httpError(409, issue)
+        if case .card(let id) = scope {
+            if let card = card(withId: id) {
+                if let issue = card.positionIssue {
+                    throw APIError.httpError(409, issue)
+                }
+                if card.isProtected {
+                    throw APIError.httpError(409, "Automatic grading is paused for protected cards.")
+                }
+                if let issue = sharedImageIssue(for: card) {
+                    throw APIError.httpError(409, issue)
+                }
+                if card.gradeReview?.action == "verify" {
+                    throw APIError.httpError(409, "Compare both faces in Scan repair before measuring.")
+                }
+            } else if let issue = sharedImageIssue(for: id) {
+                throw APIError.httpError(409, issue)
+            }
         }
         guard canDispatchReaderWork(batch: scope.parameters["batch"] ?? "", cardID: scope.parameters["card_id"]) else {
             throw APIError.httpError(409, "Finish the on-device pair review before measuring.")
@@ -1360,7 +1421,7 @@ extension AppStore {
         let held = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
         guard state.cards.contains(where: {
             !held.contains($0.id) && (batch.isEmpty || $0.batch == batch)
-                && $0.canBatchAIGrade && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
+                && canBatchAIGrade(for: $0) && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
         }) else { return }
         await startTool("AI grade cards") { try await $0.startAIGrade(batch: batch, redo: redo) }
     }

@@ -91,20 +91,21 @@ struct InHandReview: View {
         }.disabled(!store.connectionStatus.isOnline || save.busy)
     }
 
-    private func controls(_ card: Card) -> some View {
-        let issue = store.sharedImageIssue(for: id)
-        return FlowLayout(spacing: 10) {
-            if item?.kind == "match" {
-                if let issue { NoticeBanner(text: issue, tone: .warn) }
+    @ViewBuilder private func controls(_ card: Card) -> some View {
+        let issue = store.sharedImageIssue(for: card)
+        let verify = card.gradeReview?.action == "verify"
+        if let issue { NoticeBanner(text: issue, tone: .warn) }
+        FlowLayout(spacing: 10) {
+            if item?.kind == "match" || CardLogic.isRescan(card) {
                 Button("Compare scans") { presented = .rescan(.pair(id)) }
-            } else {
+            } else if card.canRepairScans {
                 Button("Compare & repair") { editor = InboxEditor(id: id, repairKind: item?.kind ?? "all") }
             }
-            if issue == nil, store.state.identityQueue?.items.contains(where: { $0.id == id }) == true {
+            if issue == nil, store.reviewableIdentity(for: id) != nil {
                 Button("Verify identity") { editor = InboxEditor(id: id) }
             }
             if !CardLogic.isRescan(card) {
-                if issue == nil {
+                if issue == nil && !verify && !card.isProtected {
                     if store.state.home?.gradingCenter != nil, !card.cardCode.isEmpty {
                         Button("Inspect for grading") { presented = .grading(id) }
                     }
@@ -133,18 +134,21 @@ struct PrepareCopyRescan: View {
 
     var body: some View {
         Button("Prepare rescan") { target = card }
-            .disabled(card.hasPositionConflict || CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
+            .disabled(!store.canPrepareRescan(card) || store.isScanLaneBusy)
             .confirmationDialog("Prepare a second scan?", isPresented: Binding(
                 get: { target != nil }, set: { if !$0 { target = nil } }
             ), titleVisibility: .visible, presenting: target) { copy in
                 Button("Set up in Add cards") {
-                    guard let current = store.card(withId: copy.id), !current.hasPositionConflict, current.editVersion == copy.editVersion,
-                          !store.isScanLaneBusy else {
+                    guard !store.isScanLaneBusy else {
+                        store.showToast("Wait for the current scan to finish before preparing a rescan.")
+                        return
+                    }
+                    guard store.card(withId: copy.id) != nil else {
                         store.showToast("Check the card again before rescanning.")
                         return
                     }
                     store.prepareRescan(for: copy)
-                    leave()
+                    if store.preparedRescanID == copy.cardId { leave() }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { copy in

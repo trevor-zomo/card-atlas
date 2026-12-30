@@ -43,11 +43,16 @@ struct SessionLaunch: View {
 
     private func start(_ entries: [RescanItem]) {
         guard !starting, let client = store.client else { return }
+        let eligible = entries.filter { store.card(withId: $0.cardID).map { store.canPrepareRescan($0) } ?? false }
+        guard !eligible.isEmpty else {
+            error = "Check the selected scans before starting a guided rescan."
+            return
+        }
         starting = true
         Task {
             defer { starting = false }
             do {
-                try await client.changeSession(.start, cardIDs: entries.map(\.cardID))
+                try await client.changeSession(.start, cardIDs: eligible.map(\.cardID))
                 await store.refresh()
                 navigate(.session)
             } catch { self.error = error.localizedDescription }
@@ -137,6 +142,8 @@ struct GuidedSessionView: View {
     private func request(_ item: RescanSession.Request) -> some View {
         let original = store.card(withId: item.cardID)
         let scan = item.scanID.flatMap { store.card(withId: $0) }
+        let ownershipIssue = store.sharedImageIssue(for: item.cardID) ?? item.scanID.flatMap { store.sharedImageIssue(for: $0) }
+        let blocked = ownershipIssue != nil || original?.gradeReview?.action == "verify" || scan?.gradeReview?.action == "verify"
         return VStack(alignment: .leading, spacing: 12) {
             SectionCard(padding: 16) {
                 if let original {
@@ -161,7 +168,9 @@ struct GuidedSessionView: View {
             }
             SectionCard(padding: 16) {
                 Text(phaseTitle(item)).font(.heading)
-                if item.phase == .ready && (item.feederAllowed != true || original.map(store.requiresNonFeederCapture) == true) {
+                if blocked {
+                    NoticeBanner(text: ownershipIssue ?? "Check the scan pair before continuing this rescan.", tone: .warn)
+                } else if item.phase == .ready && (item.feederAllowed != true || original.map(store.requiresNonFeederCapture) == true) {
                     if let reason = original?.feederHold, !reason.isEmpty {
                         Text(reason).font(.reading).foregroundStyle(AppColors.warn)
                     }
@@ -186,7 +195,7 @@ struct GuidedSessionView: View {
                 if let waiting {
                     NoticeBanner(text: waiting.failure.isEmpty ? "Both photos are saved on this device and waiting to upload."
                         : waiting.failure, tone: waiting.failure.isEmpty ? .neutral : .warn)
-                } else if item.phase == .ready, let original {
+                } else if !blocked, item.phase == .ready, let original {
                     if store.connectionStatus.isOnline && store.state.scanner && !store.protectedFolder
                         && !store.needsFeederCheck && !store.requiresNonFeederCapture(original) {
                         ScannerSelection()
@@ -208,7 +217,7 @@ struct GuidedSessionView: View {
                     #endif
                 }
                 FlowLayout(spacing: 8) {
-                    if item.phase == .identify, let scan {
+                    if !blocked, item.phase == .identify, let scan {
                         Button("Read on \(store.deviceReaderName)") {
                             perform {
                                 if !(await store.readCardOnDevice(scan.cardId)) {
@@ -226,7 +235,7 @@ struct GuidedSessionView: View {
                         }
                         Button("Enter details") { edit(scan) }.buttonStyle(.tonal).disabled(!canSave)
                     }
-                    if item.ok == true {
+                    if !blocked, item.ok == true {
                         Button("Accept & continue") { decide(.accept) }.buttonStyle(.primary).disabled(!canSave)
                     }
                     if let scan {
@@ -236,7 +245,7 @@ struct GuidedSessionView: View {
                     if item.phase == .multiple {
                         Button("Check matches") { navigate(.matches) }.buttonStyle(.primary)
                     }
-                    if item.phase == .separate || (item.phase == .result && item.ok == false && item.jpegReview?.isEmpty != false) {
+                    if !blocked, item.phase == .separate || (item.phase == .result && item.ok == false && item.jpegReview?.isEmpty != false) {
                         Button("Choose another capture") { decide(.retry) }
                             .buttonStyle(item.ok == false ? AppButtonStyle.primary : .tonal).disabled(!canSave)
                     }

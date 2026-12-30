@@ -176,13 +176,16 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public var protectedCards: Bool?
 
     public var sharedImage: Bool?
+    public var pageDispute: Bool?
     public var sharedFaces: String?
     public var sharedRetake: String?
 
-    public var needsSeparateImages: Bool { sharedImage == true || sharedFaces?.isEmpty == false }
+    public var needsSeparateImages: Bool {
+        sharedImage == true || pageDispute == true || sharedFaces?.isEmpty == false
+    }
 
     public func canReplace(_ side: RepairSide) -> Bool {
-        !needsSeparateImages || (sharedImage == true && sharedRetake == side.rawValue)
+        !needsSeparateImages || (sharedImage == true && pageDispute != true && sharedRetake == side.rawValue)
     }
 
     /// An explicit empty path means this face is missing. Only earlier servers omit the paths.
@@ -197,7 +200,8 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", version, number, manual, warning, place, total
         case protectedCards = "protected"
-        case sharedImage = "shared_image", sharedFaces = "shared_faces", sharedRetake = "shared_retake"
+        case sharedImage = "shared_image", pageDispute = "page_dispute"
+        case sharedFaces = "shared_faces", sharedRetake = "shared_retake"
         case frontName = "front_name", backName = "back_name"
         case frontFile = "front_file", backFile = "back_file", imageRevision = "image_revision"
         case frontRotation = "front_rotation", backRotation = "back_rotation"
@@ -225,9 +229,26 @@ extension RepairScan {
         // A missing field is valid on earlier servers. A malformed flag or an
         // ownership conflict must never unlock either replacement button.
         let flag = try? c.decode(Bool.self, forKey: .sharedImage)
-        sharedFaces = try c.decodeIfPresent(String.self, forKey: .sharedFaces)
-        sharedImage = sharedFaces?.isEmpty == false || (c.contains(.sharedImage) && flag == nil) ? true : flag
-        sharedRetake = flag == true ? try? c.decode(String.self, forKey: .sharedRetake) : nil
+        let dispute = c.contains(.pageDispute) && (try? c.decode(Bool.self, forKey: .pageDispute)) != false ? true : nil
+        let decodedFaces: String?
+        let malformedFaces: Bool
+        if c.contains(.sharedFaces) {
+            if let text = try? c.decode(String.self, forKey: .sharedFaces) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                decodedFaces = trimmed.isEmpty ? nil : trimmed
+                malformedFaces = false
+            } else {
+                decodedFaces = nil
+                malformedFaces = true
+            }
+        } else {
+            decodedFaces = nil
+            malformedFaces = false
+        }
+        pageDispute = dispute
+        sharedFaces = decodedFaces
+        sharedImage = dispute == true || decodedFaces != nil || malformedFaces || (c.contains(.sharedImage) && flag == nil) ? true : flag
+        sharedRetake = flag == true && dispute != true && !malformedFaces ? try? c.decode(String.self, forKey: .sharedRetake) : nil
     }
 }
 
@@ -279,6 +300,19 @@ public struct RepairRequest: Sendable {
     public var suggestion: RepairSuggestion? {
         if case .suggested(let plan, _) = source { return plan }
         return nil
+    }
+
+    /// Reused images and disputed originals only permit an explicitly authorized single-side replacement.
+    public var isPermitted: Bool {
+        switch source {
+        case .replacement:
+            return card.canReplace(side)
+        case .exchange(let other):
+            return !card.needsSeparateImages && !other.needsSeparateImages
+        case .suggested(let plan, _):
+            return !card.needsSeparateImages && !plan.moves.isEmpty
+                && plan.moves.allSatisfy { !$0.target.needsSeparateImages }
+        }
     }
 
     /// A shift may be opened on a different card from the one receiving the new back.

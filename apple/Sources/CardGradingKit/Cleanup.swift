@@ -77,6 +77,12 @@ extension AppStore {
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
         guard pass.active, pass.version == state.home?.cleanup?.version, let step = pass.current, step.kind == .rescan,
               step.scan.cardID == step.cardID, state.rescanSession?.current == nil else { throw CancellationError() }
+        if step.scan.needsSeparateImages || sharedImageIssue(for: step.cardID) != nil
+            || card(withId: step.cardID)?.gradeReview?.action == "verify"
+            || card(withId: step.cardID)?.hasPositionConflict == true
+            || card(withId: step.cardID)?.isProtected == true {
+            throw APIError.httpError(409, sharedImageIssue(for: step.cardID) ?? "Check the scan pair before starting a rescan.")
+        }
         let source = collectionSource
         _ = try await client.changeSession(.start, cardIDs: [step.cardID], cleanupVersion: pass.version)
         guard source == collectionSource else { throw CancellationError() }

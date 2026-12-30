@@ -887,7 +887,7 @@ public extension Card {
 
     /// Only an exact, server-approved hand comparison may survive with no scans.
     var standaloneOwnerQuote: Bool {
-        guard (gradingStatus ?? "").isEmpty, miscut.isEmpty, !hasUnconfirmedPrice,
+        guard (gradingStatus ?? "").isEmpty, miscut.isEmpty, !hasUnconfirmedPrice, !hasSharedImage,
               priceProduct == "entered by hand", submissionEligible == true, priceUnconfirmed == false,
               let grade = Int(ownGrade), (1...10).contains(grade), exactQuote(at: grade, higher: false),
               !automaticGradingPaused, !CardLogic.isRescan(self), !backingHeld,

@@ -211,7 +211,27 @@ extension AppStore {
 
     /// Never promote another copy based on a stale or disputed leader.
     public func comparableLeaders(_ copies: PhysicalCopies) -> [String] {
-        copies.leaders.allSatisfy { card(withId: $0)?.aiGradingPaused == false } ? copies.leaders : []
+        copies.leaders.allSatisfy { id in
+            guard let card = card(withId: id) else { return false }
+            return !card.aiGradingPaused && sharedImageIssue(for: card) == nil
+        } ? copies.leaders : []
+    }
+
+    public func canMeasureCard(_ card: Card) -> Bool {
+        !card.hasPositionConflict && !card.isProtected && !card.frontFile.isEmpty
+            && sharedImageIssue(for: card) == nil && card.gradeReview?.action != "verify"
+    }
+
+    public func canRequestAIGrade(for card: Card) -> Bool {
+        card.canRequestAIGrade && !card.pendingMatch && sharedImageIssue(for: card) == nil
+    }
+
+    public func canBatchAIGrade(for card: Card) -> Bool {
+        card.canBatchAIGrade && !card.pendingMatch && sharedImageIssue(for: card) == nil
+    }
+
+    public func canTransformScan(_ card: Card) -> Bool {
+        !card.hasPositionConflict && sharedImageIssue(for: card) == nil
     }
 
     public var unreadCount: Int {
@@ -275,16 +295,16 @@ extension AppStore {
 
     /// A POST returns one row, which cannot supersede a full library received while saving.
     private func finishEdit(_ updated: Card, for edit: PendingEdit, from client: APIClient,
-                            message: String, refresh: Bool = false, rotatedSide: String? = nil) async -> Bool {
+                            message: String, refresh: Bool = false, invalidatedSides: [String] = []) async -> Bool {
         guard isCurrent(client) else { return false }
         guard updated.id == edit.card.id else {
             showToast("The server returned a different card. Refresh and check this edit.")
             return false
         }
         var current = await canPublish(edit, from: client)
-        if current, let side = rotatedSide {
+        if current, !invalidatedSides.isEmpty {
             // Cache keys come from the current scan. Never evict its replacement.
-            guard await invalidateScanImages(updated, sides: [side], client: client) else { return false }
+            guard await invalidateScanImages(updated, sides: invalidatedSides, client: client) else { return false }
             current = await canPublish(edit, from: client)
         }
         guard current else {
@@ -328,6 +348,16 @@ extension AppStore {
                 return false
             }
         }
+        if changes["own_grade"] != nil {
+            if let issue = sharedImageIssue(for: edit.card) {
+                showToast(issue)
+                return false
+            }
+            if edit.card.gradeReview?.action == "verify" {
+                showToast("Check the scan pair before setting a grade.")
+                return false
+            }
+        }
         do {
             let updated = try await client.updateCard(cardId, changes: changes,
                                                       version: version ?? edit.card.editVersion)
@@ -347,11 +377,15 @@ extension AppStore {
     public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
+        if let issue = sharedImageIssue(for: edit.card) {
+            showToast(issue)
+            return
+        }
         do {
             let updated = try await client.rotateCard(cardId, side: side, degrees: degrees,
                                                       version: edit.card.editVersion)
             _ = await finishEdit(updated, for: edit, from: client, message: "Rotated \(side)",
-                                 refresh: true, rotatedSide: side)
+                                 refresh: true, invalidatedSides: [side])
         } catch {
             showError(error, from: client)
         }
@@ -359,12 +393,15 @@ extension AppStore {
 
     public func swapCard(_ cardId: String) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
-        guard let card = card(withId: cardId), canEdit([card]) else { return }
+        guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
+        if let issue = sharedImageIssue(for: edit.card) {
+            showToast(issue)
+            return
+        }
         do {
-            let updated = try await client.swapCard(cardId, version: card.editVersion)
-            guard await invalidateScanImages(updated, sides: ["front", "back"], client: client) else { return }
-            if let id = updated.activityID { showToast("Swapped front and back", undo: id) }
-            await refresh()
+            let updated = try await client.swapCard(cardId, version: edit.card.editVersion)
+            _ = await finishEdit(updated, for: edit, from: client, message: "Swapped front and back",
+                                 refresh: true, invalidatedSides: ["front", "back"])
         } catch {
             showError(error, from: client)
         }
@@ -375,14 +412,14 @@ extension AppStore {
     public func aiGradeCard(_ cardId: String) async -> Bool {
         guard externalServiceAllowed() else { return false }
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
-        guard canDispatchReaderWork(cardID: cardId), let card = card(withId: cardId), !card.pendingMatch, card.canRequestAIGrade,
-              !aiGradingCardIds.contains(cardId) else { return false }
+        guard canDispatchReaderWork(cardID: cardId), let card = card(withId: cardId),
+              canRequestAIGrade(for: card), !aiGradingCardIds.contains(cardId) else { return false }
         aiGradingCardIds.insert(cardId)
         defer { if isCurrent(client) { aiGradingCardIds.remove(cardId) } }
         do {
             let updated = try await client.aiGradeCard(cardId)
             guard isCurrent(client), updated.cardId == cardId, canDispatchReaderWork(cardID: cardId),
-                  self.card(withId: cardId) == card else { return false }
+                  self.card(withId: cardId) == card, sharedImageIssue(for: card) == nil else { return false }
             let totalsChanged = replaceCard(updated)
             await saveEditedSnapshot(from: client, refresh: totalsChanged)
             return isCurrent(client) && updated.hasAIGrade

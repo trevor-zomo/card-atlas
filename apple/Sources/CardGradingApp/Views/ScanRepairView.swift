@@ -13,6 +13,7 @@ struct ScanRepairView: View {
     @State private var query = ""
     @State private var sequence = [String]()
     @State private var detail: RepairDetail?
+    @State private var loadedOwnershipIssues: [String: String?] = [:]
     @State private var proposal: Proposal?
     @State private var pendingPhoto: PendingPhoto?
     @State private var saved: RepairResult?
@@ -184,11 +185,14 @@ struct ScanRepairView: View {
                     }
                 }
             }
-            if let faces = current.sharedFaces {
+            if let faces = current.sharedFaces ?? (current.needsSeparateImages ? store.sharedFaces(for: current.id) : nil) {
                 Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
             }
+            if current.pageDispute == true && detail.issues.isEmpty {
+                NoticeBanner(text: "An original image may belong to more than one pair. Compare both sides and check the original files.", tone: .warn)
+            }
             CaptureIssuesView(issues: detail.issues)
-            if detail.canDismiss == true {
+            if detail.canDismiss == true && !current.needsSeparateImages {
                 Text("Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open.")
                     .font(.note).foregroundStyle(AppColors.muted)
                 Button("Dismiss quality reminder") { dismissReminder(current) }
@@ -199,7 +203,8 @@ struct ScanRepairView: View {
             }
             if !current.needsSeparateImages { reviewIdentity(current.id) }
         }.disabled(loading)
-        if let plan = detail.suggestion {
+        if let plan = detail.suggestion, !current.needsSeparateImages,
+           !plan.moves.contains(where: { $0.target.needsSeparateImages }) {
             SectionCard(tone: .accent, padding: 14) {
                 Text(plan.title).font(.heading)
                 Text(plan.reason).font(.reading)
@@ -259,7 +264,8 @@ struct ScanRepairView: View {
 
     private func stage(_ request: RepairRequest, source: String, ticket: Int) {
         guard !loading, !saving, pendingPhoto == nil, proposal == nil, saved == nil,
-              source == store.collectionSource, ticket == generation, request.card == detail?.card else { return }
+              source == store.collectionSource, ticket == generation, request.card == detail?.card,
+              canRepair(request) else { return }
         guard let target = request.photoDestination, !target.id.isEmpty, !target.version.isEmpty else {
             error = "The replacement destination is unclear. Reload the scans and check the missing side."
             return
@@ -430,6 +436,7 @@ struct ScanRepairView: View {
         message = nil
         verified = false
         detail = nil
+        loadedOwnershipIssues = [:]
         saved = nil
         proposal = nil
         pendingPhoto = nil
@@ -459,6 +466,12 @@ struct ScanRepairView: View {
             let data = try await client.repairDetail(id, around: around)
             if data.card.frontFile == nil { await store.refresh() }
             guard !Task.isCancelled, ticket == generation, source == store.collectionSource else { return }
+            var issues = [String: String?]()
+            let scans = [data.card] + data.neighbors + (data.suggestion?.moves.map(\.target) ?? [])
+            for scan in scans {
+                issues[scan.id] = store.sharedImageIssue(for: scan.id)
+            }
+            loadedOwnershipIssues = issues
             detail = data
             error = nil
         } catch {
@@ -470,6 +483,22 @@ struct ScanRepairView: View {
         if let held = request.scans.first(where: { store.card(withId: $0.id)?.hasPositionConflict == true }) {
             error = "Review the feeder positions for \(held.id) before changing any of these scans."
             return false
+        }
+        guard request.isPermitted else {
+            error = "Restore separate images before changing these scans."
+            return false
+        }
+        for scan in request.scans {
+            let currentIssue = store.sharedImageIssue(for: scan.id)
+            if let loadedIssue = loadedOwnershipIssues[scan.id] {
+                if currentIssue != loadedIssue {
+                    error = currentIssue ?? "Scan ownership changed. Reload these scans before repairing."
+                    return false
+                }
+            } else if let currentIssue {
+                error = currentIssue
+                return false
+            }
         }
         return true
     }

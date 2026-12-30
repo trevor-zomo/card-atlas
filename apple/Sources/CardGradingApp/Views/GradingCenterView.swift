@@ -143,6 +143,15 @@ struct GradingCenterView: View {
                     Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
                         .disabled(dirty || !store.connectionStatus.isOnline)
                 }
+            } else if let card = store.card(withId: focus), let issue = store.sharedImageIssue(for: card) {
+                NoticeBanner(text: issue, tone: .warn)
+                if card.canRepairScans && store.state.scanRepairs != nil {
+                    Button("Compare and repair") { present(.repairs(cardID: focus)) }.buttonStyle(.primary)
+                }
+                if data.plan.ids.contains(focus) {
+                    Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
+                        .disabled(dirty || !store.connectionStatus.isOnline)
+                }
             } else if let item = data.decision(focus), let card = store.card(withId: focus),
                card.editVersion == item.editVersion {
                 GradingDecisionView(data: data, item: item, card: card, inputs: $inputs, dirty: dirty,
@@ -220,8 +229,8 @@ struct GradingCenterView: View {
 
     private func update(_ action: GradingCenterAction) async {
         guard !saving else { return }
-        if action.blockedByGradingConflict(in: store.state.cards, proposed: data?.plan.proposed ?? []) {
-            error = "Check the original PSA submission before changing this grading plan."
+        if let reason = store.gradingBlockReason(for: action, proposed: data?.plan.proposed ?? []) {
+            error = reason
             return
         }
         guard let client = store.client else { error = "Reconnect to review grading decisions."; return }

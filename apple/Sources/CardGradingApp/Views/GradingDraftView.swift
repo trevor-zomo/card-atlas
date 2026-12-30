@@ -15,7 +15,8 @@ struct GradingDraftView: View {
 
     var body: some View {
         let selection = plan.ids.isEmpty ? plan.proposed : plan.ids
-        let disputed = GradingCenterAction.queue(selection).blockedByGradingConflict(in: store.state.cards, proposed: [])
+        let draftIssue = store.gradingBlockReason(for: .queue(selection), proposed: [])
+        let disputed = draftIssue != nil
         SectionCard(padding: 16) {
             Text("Submission draft").font(.heading)
             GradeFacts([("Budget", gradeCash(plan.budget)), ("Total cost", gradeCash(plan.total)),
@@ -23,8 +24,8 @@ struct GradingDraftView: View {
                         ("Est. vs. raw", gradeCash(disputed ? nil : plan.gain, signed: true))])
             Text("\(plan.ids.count) × \(gradeCash(data.fee)) grading fee · \(gradeCash(plan.shipping)) shipping · \(gradeCash(plan.insurance)) insurance")
                 .font(.reading).foregroundStyle(AppColors.muted)
-            if disputed {
-                NoticeBanner(text: "Check the original PSA submission before relying on this draft.", tone: .warn)
+            if let draftIssue {
+                NoticeBanner(text: draftIssue, tone: .warn)
             }
             costs
         }

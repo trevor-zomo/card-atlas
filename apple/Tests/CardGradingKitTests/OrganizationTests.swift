@@ -1124,4 +1124,136 @@ struct VerifiedPricingTests {
             }
         }
     }
+
+    @Test("Card, ReviewItem and RepairScan decode ownership flags fail-closed and preserve offline compatibility")
+    func cardOwnershipDecodingAndGating() throws {
+        let baseCard: [String: Any] = [
+            "card_id": "A1", "batch": "box01", "card_code": "1989-UD-1", "player": "KEN GRIFFEY JR",
+            "front_file": "f.jpg", "back_file": "b.jpg", "status": "ok", "sides": "checked",
+            "corners_seen": "4", "back_corners_seen": "4",
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+            "backing_sites": "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right|back bottom-left|back bottom-right",
+            "scan_grade": "9", "ai_grade": "9", "edit_version": "v1",
+            "grade_review": ["ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                             "front_corners": 4, "back_corners": 4, "ceiling": 9, "edge_status": "clear"]
+        ]
+        func decodeCard(_ extra: [String: Any]) throws -> Card {
+            let data = try JSONSerialization.data(withJSONObject: baseCard.merging(extra) { _, new in new })
+            return try JSONDecoder().decode(Card.self, from: data)
+        }
+
+        // Legacy snapshot omitting new keys and explicit clean flags remain unblocked (positive controls).
+        let legacy = try decodeCard([:])
+        let legacySaved = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(legacy))
+        let explicitClean = try decodeCard(["shared_image": false, "page_dispute": false, "shared_faces": ""])
+        for clean in [legacy, legacySaved, explicitClean] {
+            #expect(!clean.hasSharedImage && clean.sharedImageNotice == nil)
+            #expect(!clean.aiGradingPaused && clean.canRequestAIGrade && clean.canBatchAIGrade)
+            #expect(clean.gradeAction(expanded: true) == .inspect)
+            #expect(clean.measuredBackingCount == 8)
+            #expect(clean.canInspectFrontOverlay())
+        }
+        let measureReview: [String: Any] = ["ai_paused": false, "action": "measure", "level": "unrated",
+                                            "front_corners": 4, "back_corners": 4]
+        let cleanMeasure = try decodeCard(["grade_review": measureReview])
+        let reusedMeasure = try decodeCard(["grade_review": measureReview, "shared_image": true])
+        #expect(cleanMeasure.gradeAction(expanded: false) == .measure)
+        #expect(reusedMeasure.gradeAction(expanded: false) == .verify)
+
+        // Reused image flag on a confirmed card pauses grading, overlay and measurement even with no queue tile.
+        let reused = try decodeCard(["shared_image": true, "shared_faces": "A1 front · B2 back"])
+        let reusedSaved = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(reused))
+        for card in [reused, reusedSaved] {
+            #expect(card.hasSharedImage && card.sharedImage == true && card.pageDispute == nil)
+            #expect(card.sharedFaces == "A1 front · B2 back")
+            #expect(card.aiGradingPaused && !card.canRequestAIGrade && !card.canBatchAIGrade)
+            #expect(card.gradeAction(expanded: false) == .verify && card.gradeAction(expanded: true) == .verify)
+            #expect(card.review.recommendation == "Check both faces")
+            #expect(card.review.reason.contains("A1 front · B2 back"))
+            #expect(card.review.reason.contains("Restore separate images"))
+            #expect(card.measuredBackingCount == nil && card.visibleEvidenceLimit == nil)
+            #expect(card.personalGradeScenario == nil && !card.standaloneOwnerQuote)
+            #expect(!card.canInspectFrontOverlay())
+            #expect(card.inspectOverlayKey() != legacy.inspectOverlayKey())
+        }
+
+        // Disputed original page flag reports original-image guidance and stays fail-closed.
+        let disputed = try decodeCard(["page_dispute": true, "shared_faces": "A1 front · B2 front"])
+        let disputedSaved = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(disputed))
+        for card in [disputed, disputedSaved] {
+            #expect(card.hasSharedImage && card.pageDispute == true && card.sharedImage == true)
+            #expect(card.review.recommendation == "Check original pair")
+            #expect(card.sharedImageNotice?.contains("original image") == true)
+            #expect(card.sharedImageNotice?.contains("A1 front · B2 front") == true)
+            #expect(card.inspectOverlayKey() != reused.inspectOverlayKey())
+        }
+
+        // A rescan card with shared_image cannot open Scan repair (.verify -> nil).
+        let rescanHeld = try decodeCard(["duplicate": "rescan", "same_as": "orig", "shared_image": true])
+        #expect(rescanHeld.gradeAction(expanded: false) == nil && rescanHeld.gradeAction(expanded: true) == nil)
+
+        // Malformed ownership fields fail closed on Card and persist through Codable round-trips.
+        let malformedPayloads: [[String: Any]] = [
+            ["shared_image": "false"], ["shared_image": 1], ["shared_image": NSNull()],
+            ["page_dispute": "no"], ["page_dispute": 1], ["page_dispute": NSNull()],
+            ["shared_faces": 123], ["shared_faces": NSNull()], ["shared_faces": ["A1 front"]],
+            ["shared_image": false, "shared_faces": "A1 front · B2 back"],
+        ]
+        for bad in malformedPayloads {
+            let decoded = try decodeCard(bad)
+            let roundTripped = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(decoded))
+            #expect(decoded.hasSharedImage && decoded.aiGradingPaused)
+            #expect(roundTripped.hasSharedImage && roundTripped.aiGradingPaused)
+        }
+
+        // ReviewItem decodes page_dispute and malformed shared_faces fail-closed.
+        let baseReview: [String: Any] = [
+            "card_id": "A1", "target_id": "", "kind": "pair", "reason": "Check", "later": false, "version": "v1"
+        ]
+        let reviewDispute = try JSONDecoder().decode(
+            ReviewItem.self,
+            from: JSONSerialization.data(withJSONObject: baseReview.merging(["page_dispute": true, "shared_faces": "A1 front · B2 front"]) { _, v in v })
+        )
+        #expect(reviewDispute.needsSeparateImages && reviewDispute.pageDispute == true && reviewDispute.sharedFaces == "A1 front · B2 front")
+        let reviewMalformed = try JSONDecoder().decode(
+            ReviewItem.self,
+            from: JSONSerialization.data(withJSONObject: baseReview.merging(["shared_image": false, "shared_faces": 42]) { _, v in v })
+        )
+        #expect(reviewMalformed.needsSeparateImages && reviewMalformed.sharedImage == true)
+
+        // RepairScan decodes page_dispute + malformed shared_faces fail-closed while preserving permitted shared_retake.
+        let baseScan: [String: Any] = [
+            "card_id": "A1", "version": "v1", "front_name": "", "back_name": "", "number": "", "warning": "",
+            "front_file": "f.jpg", "back_file": "b.jpg", "place": 1, "total": 2,
+            "front_rotation": 0, "back_rotation": 0, "manual": false
+        ]
+        func decodeScan(_ extra: [String: Any]) throws -> RepairScan {
+            let data = try JSONSerialization.data(withJSONObject: baseScan.merging(extra) { _, v in v })
+            return try JSONDecoder().decode(RepairScan.self, from: data)
+        }
+        let cleanNeighbor = try decodeScan(["card_id": "A2"])
+        let permittedRetake = try decodeScan(["shared_image": true, "shared_faces": "A1 back · C3 front", "shared_retake": "back"])
+        #expect(permittedRetake.needsSeparateImages && permittedRetake.canReplace(.back) && !permittedRetake.canReplace(.front))
+        #expect(RepairRequest(card: permittedRetake, side: .back, source: .replacement(Data([1]))).isPermitted)
+        #expect(!RepairRequest(card: permittedRetake, side: .front, source: .replacement(Data([1]))).isPermitted)
+        #expect(!RepairRequest(card: permittedRetake, side: .back, source: .exchange(cleanNeighbor)).isPermitted)
+
+        let disputedScan = try decodeScan(["shared_image": true, "page_dispute": true, "shared_retake": "back"])
+        #expect(disputedScan.needsSeparateImages && disputedScan.pageDispute == true)
+        #expect(!disputedScan.canReplace(.front) && !disputedScan.canReplace(.back))
+        #expect(!RepairRequest(card: disputedScan, side: .back, source: .replacement(Data([1]))).isPermitted)
+
+        let malformedScan = try decodeScan(["shared_image": true, "shared_faces": 99, "shared_retake": "back"])
+        #expect(malformedScan.needsSeparateImages && !malformedScan.canReplace(.back))
+
+        // Stale GradeDecision moves to hold for shared_image, page_dispute, verify or ownershipHeld.
+        let decision = try JSONDecoder().decode(GradeDecision.self, from: Data(#"""
+        {"card_id":"A1","edit_version":"v1","group":"ready","reason":"Ready","queued":false,"in_focus":true,
+         "inspection":{"checks":{},"note":"","stale":false},"cost":2000,"gain":7500,"ladder":[]}
+        """#.utf8))
+        #expect(decision.matches("ready", card: legacy) && decision.matches("focus", card: legacy))
+        #expect(decision.matches("hold", card: reused) && !decision.matches("ready", card: reused) && !decision.matches("focus", card: reused))
+        #expect(decision.matches("hold", card: disputed) && !decision.matches("ready", card: disputed))
+        #expect(decision.matches("hold", card: legacy, ownershipHeld: true) && !decision.matches("ready", card: legacy, ownershipHeld: true))
+    }
 }

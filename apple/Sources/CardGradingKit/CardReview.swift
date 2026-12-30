@@ -205,7 +205,7 @@ public struct BackingInspection: Equatable, Sendable {
 
 public extension Card {
     internal var canCompareBacking: Bool {
-        !automaticGradingPaused && !hasGradingConflict && !pendingMatch && !incompleteScanPair &&
+        !automaticGradingPaused && !hasGradingConflict && !hasSharedImage && !pendingMatch && !incompleteScanPair &&
             status == "ok" && sides == "checked" && rescanBlocked?.isEmpty != false && !disputedEvidence &&
             measuredBackingCount != nil && gradeReview?.action != "verify"
     }
@@ -239,7 +239,7 @@ public extension Card {
 
     func originals(for side: String, in cards: [Card]) -> [Card] {
         cards.filter { scan in
-            scan.firstScanID == firstScanID && !scan.isProtected && scan.gradeReview?.action != "verify" &&
+            scan.firstScanID == firstScanID && !scan.isProtected && !scan.hasSharedImage && scan.gradeReview?.action != "verify" &&
                 (side == "front" && !scan.frontOriginal.isEmpty || side == "back" && !scan.backOriginal.isEmpty)
         }
     }
@@ -255,7 +255,7 @@ public extension Card {
     func gradeAction(expanded: Bool) -> GradeAction? {
         if hasGradingConflict || hasPositionConflict { return nil }
         let action = gradeReview?.action
-        if action == "verify" { return canRepairScans ? .verify : nil }
+        if hasSharedImage || action == "verify" { return canRepairScans ? .verify : nil }
         if isProtected { return nil }
         if hasCutFlag { return expanded ? .inspect : nil }
         if !frontFile.isEmpty && (action == "measure" || (action == nil && scanGrade.isEmpty && conditionNote.isEmpty)) {
@@ -269,6 +269,11 @@ public extension Card {
 
     /// Older snapshots can still show the original source. Never infer a probability or a price.
     var review: CardReviewSummary {
+        review(sharedIssue: nil)
+    }
+
+    /// A related scan may supply a hold even when this card predates the shared-image fields.
+    func review(sharedIssue: String?) -> CardReviewSummary {
         if let positionIssue {
             return CardReviewSummary(source: .none, grade: nil, interval: nil,
                                      recommendation: "Grading paused", reason: positionIssue)
@@ -277,17 +282,16 @@ public extension Card {
             return CardReviewSummary(source: .none, grade: nil, interval: nil,
                                      recommendation: "Check PSA history", reason: gradingIssue)
         }
-        if isProtected {
-            let owner = Int(ownGrade)
-            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
-                                     recommendation: gradeReview?.action == "verify" ? "Check both faces" : "Identification and prices",
-                                     reason: gradeReview?.action == "verify" ? "Confirm that both images show this card." :
-                                        "Use images of the loose card for automatic grading.")
-        }
         let owner = Int(ownGrade)
-        if gradeReview?.action == "verify" {
+        if sharedIssue != nil || hasSharedImage || gradeReview?.action == "verify" {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
-                                     recommendation: "Check both faces", reason: "Confirm that both images show this card.")
+                                     recommendation: pageDispute == true ? "Check original pair" : "Check both faces",
+                                     reason: sharedIssue ?? sharedImageNotice ?? "Confirm that both images show this card.")
+        }
+        if isProtected {
+            return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
+                                     recommendation: "Identification and prices",
+                                     reason: "Use images of the loose card for automatic grading.")
         }
         if hasCutFlag {
             return CardReviewSummary(source: owner == nil ? .none : .owner, grade: owner, interval: nil,
@@ -398,7 +402,7 @@ public extension Card {
 
     /// Keep an explicitly chosen personal scenario separate from a submitted grade and its totals.
     var personalGradeScenario: CardReviewSummary.Comparison? {
-        guard !hasGradingConflict, !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
+        guard !hasGradingConflict, !hasSharedImage, !hasSubmissionQuote, !hasUnconfirmedPrice, !automaticGradingPaused, !disputedEvidence,
               !CardLogic.isRescan(self), gradeReview?.action != "verify", !frontFile.isEmpty,
               !backFile.isEmpty, !incompleteScanPair,
               let owner = Int(ownGrade), (1...10).contains(owner), owner <= (priceCeiling ?? 10),
@@ -423,7 +427,7 @@ public extension Card {
     /// The server's supported sites can be fewer than the tips measured in the cropped images.
     /// Unknown evidence must stay distinct from a confirmed count of zero.
     var measuredBackingCount: Int? {
-        guard !isProtected, gradeReview?.action != "verify", let backingSites, !backingSites.isEmpty else { return nil }
+        guard !isProtected, !hasSharedImage, gradeReview?.action != "verify", let backingSites, !backingSites.isEmpty else { return nil }
         let sites = backingSites == "none" ? [] : backingSites.components(separatedBy: "|")
         let extra = backingReview ?? ""
         let uncertain = extra.isEmpty || extra == "none" ? [] : extra.components(separatedBy: "|")
@@ -451,7 +455,8 @@ public extension Card {
 
     /// Only the expanded evidence review may use this value. Keep all predictions and gains paused.
     var visibleEvidenceLimit: Int? {
-        guard !hasGradingConflict, let review = gradeReview, review.aiPaused == true, review.prediction == nil,
+        guard !hasGradingConflict, !hasSharedImage, gradeReview?.action != "verify",
+              let review = gradeReview, review.aiPaused == true, review.prediction == nil,
               let bound = review.evidenceLimit, bound == Int(scanGrade),
               !automaticGradingPaused, edgeReview.isEmpty, cornerTipReview.isEmpty,
               !disputedEvidence,
@@ -479,6 +484,7 @@ public extension Card {
     var gradeReviewAdvice: String {
         if let positionIssue { return positionIssue }
         if let gradingIssue { return gradingIssue }
+        if let sharedImageNotice { return sharedImageNotice }
         if let advice = gradeReview?.advice, !advice.isEmpty { return currentEvidenceNote(advice) }
         return "Review both images and check the saved measurements."
     }

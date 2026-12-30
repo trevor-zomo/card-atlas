@@ -530,17 +530,23 @@ struct ScanView: View {
             BoxNameHelp(name: $store.scanBatch)
 
             if let id = store.preparedRescanID {
+                let selected = store.card(withId: id)
+                let blockedReason = selected.flatMap { store.rescanBlockReason(for: $0) }
                 HStack {
-                    let selected = store.card(withId: id)
-                    let name = [selected.map(CardLogic.displayTitle) ?? "", selected?.copyLabel ?? "", id]
-                        .filter { !$0.isEmpty }.joined(separator: " · ")
-                    Text("Rescan \(name). Include both sides of this card only. Use photos or files for valuable cards.")
-                        .font(.note).fixedSize(horizontal: false, vertical: true)
+                    if let blockedReason {
+                        Text(blockedReason)
+                            .font(.note).foregroundStyle(AppColors.warn).fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let name = [selected.map(CardLogic.displayTitle) ?? "", selected?.copyLabel ?? "", id]
+                            .filter { !$0.isEmpty }.joined(separator: " · ")
+                        Text("Rescan \(name). Include both sides of this card only. Use photos or files for valuable cards.")
+                            .font(.note).fixedSize(horizontal: false, vertical: true)
+                    }
                     Spacer()
                     Button("Cancel") { store.scanSecondLook = false }.buttonStyle(.tonal)
                 }
                 .padding(12)
-                .background(AppColors.accentSoft, in: RoundedRectangle(cornerRadius: 12))
+                .background(blockedReason == nil ? AppColors.accentSoft : AppColors.warnSoft, in: RoundedRectangle(cornerRadius: 12))
             }
 
             #if os(iOS)

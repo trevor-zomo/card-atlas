@@ -30,8 +30,10 @@ struct InboxCardView: View {
     #endif
 
     private var identity: IdentityItem? { store.state.identityQueue?.items.first { $0.id == item.id } }
+    private var sharedIssue: String? { store.sharedImageIssue(for: card) }
     private var shared: Bool {
-        item.needsSeparateImages || identity?.sharedImage == true || detail?.item.sharedImage == true
+        item.needsSeparateImages || card.hasSharedImage || sharedIssue != nil
+            || identity?.sharedImage == true || detail?.item.sharedImage == true
     }
     private var match: RescanItem? { store.state.rescanCenter?.first { $0.id == item.id && $0.kind == .match } }
     private var comparing: Bool { item.kind == "duplicate" || item.kind == "match" }
@@ -90,7 +92,10 @@ struct InboxCardView: View {
         }
         .task(id: [store.collectionSource, item.id, item.version, identity?.version ?? "",
                    identity?.sharedImage == true ? "shared" : "single",
-                   identity?.pageDispute == true ? "disputed" : "ordinary"]) { await loadDetail() }
+                   identity?.pageDispute == true ? "disputed" : "ordinary",
+                   card.hasSharedImage ? "card-shared" : "card-single",
+                   card.pageDispute == true ? "card-disputed" : "card-ordinary",
+                   sharedIssue ?? ""]) { await loadDetail() }
     }
 
     @ViewBuilder private var evidence: some View {
@@ -118,11 +123,12 @@ struct InboxCardView: View {
             if available { ready.insert(side) } else { ready.remove(side) }
         }
         if shared {
-            if let faces = item.sharedFaces ?? detail?.sharedFaces {
+            if let faces = item.sharedFaces ?? card.sharedFaces ?? detail?.sharedFaces ?? store.sharedFaces(for: card.id) {
                 Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
             }
-            NoticeBanner(text: identity?.imageHoldMessage ??
-                "Restore separate images before checking the identity or grade.", tone: .warn)
+            NoticeBanner(text: identity?.imageHoldMessage ?? sharedIssue ??
+                (item.pageDispute == true ? "An original image may belong to more than one pair. Compare both sides and check the original files." :
+                 "Restore separate images before checking the identity or grade."), tone: .warn)
         } else if let error = evidenceError {
             NoticeBanner(text: error, tone: .warn)
             Button("Reload evidence") { Task { await store.refresh(); await loadDetail() } }.buttonStyle(.tonal)
@@ -165,9 +171,7 @@ struct InboxCardView: View {
 
     @ViewBuilder private var actions: some View {
         if comparing {
-            if let original, store.sharedImageIssue(for: original.id) == nil, store.state.identityQueue?.items.contains(where: {
-                $0.id == original.id && $0.sharedImage != true
-            }) == true {
+            if let original, store.reviewableIdentity(for: original.id) != nil {
                 Button("Verify earlier card") { editor = InboxEditor(id: original.id) }.buttonStyle(.primary)
             } else {
                 Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
@@ -175,19 +179,32 @@ struct InboxCardView: View {
             Button("Separate copy") { decide(other: original, approval: nil) }.buttonStyle(.tonal(.accent))
                 .disabled(original == nil && item.kind != "match")
         } else if shared {
-            Button("Compare and repair") { editor = InboxEditor(id: item.id, repairKind: "pair") }
-                .buttonStyle(.primary)
+            if card.canRepairScans {
+                Button("Compare and repair") { editor = InboxEditor(id: item.id, repairKind: "pair") }
+                    .buttonStyle(.primary)
+            } else {
+                Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
+            }
         } else if item.kind == "rescan" {
-            let active = store.state.rescanSession?.current != nil
-            Button(active ? "Resume rescan" : "Start rescan") {
-                if active { presented = .rescan(.session) }
-                else {
-                    save.perform(store) { client in
-                        try await client.changeSession(.start, cardIDs: [item.id])
-                        return ("", nil)
-                    } after: { presented = .rescan(.session) }
+            if card.gradeReview?.action == "verify" || !store.canPrepareRescan(card) {
+                if card.canRepairScans {
+                    Button("Compare and repair") { editor = InboxEditor(id: item.id, repairKind: "pair") }
+                        .buttonStyle(.primary)
+                } else {
+                    Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
                 }
-            }.buttonStyle(.primary)
+            } else {
+                let active = store.state.rescanSession?.current != nil
+                Button(active ? "Resume rescan" : "Start rescan") {
+                    if active { presented = .rescan(.session) }
+                    else {
+                        save.perform(store) { client in
+                            try await client.changeSession(.start, cardIDs: [item.id])
+                            return ("", nil)
+                        } after: { presented = .rescan(.session) }
+                    }
+                }.buttonStyle(.primary)
+            }
         } else {
             if ["pair", "quality", "missing"].contains(item.kind) {
                 Button(item.kind == "pair" ? "Compare and repair" : "Check scans") {

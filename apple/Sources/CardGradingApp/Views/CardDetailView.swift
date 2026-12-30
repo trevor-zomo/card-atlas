@@ -50,7 +50,7 @@ struct CardDetailView: View {
     private var isMeasuring: Bool { store.jobs.work?.kind == "preview" && store.jobs.work?.isRunning == true }
     @State private var saveLabel: String = ""
     @State private var showComparison = false
-    @State private var preparingRescan = false
+    @State private var preparingRescan: Card?
     @State private var findingTarget: FindingTarget?
     @State private var expandedGrade = false
     @State private var expandedPrices = false
@@ -85,9 +85,13 @@ struct CardDetailView: View {
         card?.hasLinkedScans(in: store.state.cards) ?? false
     }
 
+    private var sharedIssue: String? {
+        card.flatMap { store.sharedImageIssue(for: $0) } ?? store.sharedImageIssue(for: currentId)
+    }
+
     private var geometryKey: [String] {
         [store.collectionSource, currentId, String(store.imageVersions[currentId] ?? 0),
-         store.connectionStatus.isOnline ? "online" : "offline"]
+         store.connectionStatus.isOnline ? "online" : "offline", sharedIssue ?? ""]
             + (card?.inspectOverlayKey(hasLinkedScans: hasLinkedScans) ?? [])
     }
 
@@ -97,11 +101,13 @@ struct CardDetailView: View {
 
     /// A hold can appear while the overlay or lightbox is open, before the next task runs.
     private var inspectGeometry: CardInspectGeometry? {
-        overlaySession.verifiedOverlay(for: card, currentKey: geometryKey)
+        guard sharedIssue == nil else { return nil }
+        return overlaySession.verifiedOverlay(for: card, currentKey: geometryKey)
     }
 
     private var overlayNotice: String? {
-        overlaySession.overlayNotice(for: card, currentKey: geometryKey, hasLinkedScans: hasLinkedScans)
+        guard sharedIssue == nil else { return nil }
+        return overlaySession.overlayNotice(for: card, currentKey: geometryKey, hasLinkedScans: hasLinkedScans)
     }
 
     var body: some View {
@@ -190,36 +196,38 @@ struct CardDetailView: View {
                                     collectionPage = .repairs(cardID: card.cardId)
                                 }
                             }
-                            if !card.frontFile.isEmpty {
-                                Section("Front") {
-                                    Button("Turn the front 90\u{00b0} left") {
-                                        rotateScan(card.cardId, side: "front", degrees: 270)
-                                    }
-                                    Button("Turn the front 90\u{00b0} right") {
-                                        rotateScan(card.cardId, side: "front", degrees: 90)
-                                    }
-                                    Button("Turn the front upside down") {
-                                        rotateScan(card.cardId, side: "front", degrees: 180)
-                                    }
-                                }
-                            }
-                            if !card.backFile.isEmpty {
-                                Section("Back") {
-                                    Button("Turn the back 90\u{00b0} left") {
-                                        rotateScan(card.cardId, side: "back", degrees: 270)
-                                    }
-                                    Button("Turn the back 90\u{00b0} right") {
-                                        rotateScan(card.cardId, side: "back", degrees: 90)
-                                    }
-                                    Button("Turn the back upside down") {
-                                        rotateScan(card.cardId, side: "back", degrees: 180)
+                            if store.canTransformScan(card) {
+                                if !card.frontFile.isEmpty {
+                                    Section("Front") {
+                                        Button("Turn the front 90\u{00b0} left") {
+                                            rotateScan(card.cardId, side: "front", degrees: 270)
+                                        }
+                                        Button("Turn the front 90\u{00b0} right") {
+                                            rotateScan(card.cardId, side: "front", degrees: 90)
+                                        }
+                                        Button("Turn the front upside down") {
+                                            rotateScan(card.cardId, side: "front", degrees: 180)
+                                        }
                                     }
                                 }
-                            }
-                            if !card.frontFile.isEmpty && !card.backFile.isEmpty {
-                                Divider()
-                                Button("Swap front and back") {
-                                    swapScans(card.cardId)
+                                if !card.backFile.isEmpty {
+                                    Section("Back") {
+                                        Button("Turn the back 90\u{00b0} left") {
+                                            rotateScan(card.cardId, side: "back", degrees: 270)
+                                        }
+                                        Button("Turn the back 90\u{00b0} right") {
+                                            rotateScan(card.cardId, side: "back", degrees: 90)
+                                        }
+                                        Button("Turn the back upside down") {
+                                            rotateScan(card.cardId, side: "back", degrees: 180)
+                                        }
+                                    }
+                                }
+                                if !card.frontFile.isEmpty && !card.backFile.isEmpty {
+                                    Divider()
+                                    Button("Swap front and back") {
+                                        swapScans(card.cardId)
+                                    }
                                 }
                             }
                             Divider()
@@ -228,9 +236,9 @@ struct CardDetailView: View {
                             } label: {
                                 Label(isMeasuring ? "Measuring\u{2026}" : "Preview measurements", systemImage: "ruler")
                             }
-                            .disabled(isMeasuring || card.isProtected)
+                            .disabled(isMeasuring || !store.canMeasureCard(card))
 
-                            if card.readBy != "hand" {
+                            if card.readBy != "hand" && store.sharedImageIssue(for: card) == nil {
                                 let readingCard = store.deviceReadingCardIds.contains(card.cardId)
                                 Button {
                                     Task { _ = await store.readCardOnDevice(card.cardId) }
@@ -266,7 +274,7 @@ struct CardDetailView: View {
             }
             .onChange(of: geometryKey) { _, nextKey in
                 overlaySession.invalidate(for: nextKey)
-                if card?.currentCentering == nil && stageMode == .centering {
+                if (card?.currentCentering == nil || sharedIssue != nil) && stageMode == .centering {
                     stageMode = .card
                 }
             }
@@ -282,16 +290,18 @@ struct CardDetailView: View {
                 expandedPrices = false
                 expandedCentering = false
                 findingTarget = nil
-                preparingRescan = false
+                preparingRescan = nil
             }
             .onChange(of: store.state.cards) { _, _ in
                 if store.card(withId: currentId) == nil {
                     dismiss()
                 } else if card?.hasPositionConflict == true {
                     pendingDeletion = nil
-                    preparingRescan = false
+                    preparingRescan = nil
                     showEditSheet = false
                     showComparison = false
+                } else if let target = preparingRescan, !store.canPrepareRescan(target) {
+                    preparingRescan = nil
                 }
             }
             .overlay(alignment: .bottom) { LibraryToast().padding(.bottom, 12) }
@@ -312,17 +322,20 @@ struct CardDetailView: View {
                     ScanFindingsView(card: card, initialSide: target.side, category: target.category)
                 }
             }
-            .confirmationDialog("Prepare a second scan?", isPresented: $preparingRescan, titleVisibility: .visible) {
+            .confirmationDialog("Prepare a second scan?", isPresented: Binding(
+                get: { preparingRescan != nil }, set: { if !$0 { preparingRescan = nil } }
+            ), titleVisibility: .visible, presenting: preparingRescan) { copy in
                 Button("Set up in Add cards") {
-                    guard let card else { return }
-                    store.prepareRescan(for: card)
-                    dismiss()
+                    guard !store.isScanLaneBusy else {
+                        store.showToast("Wait for the current scan to finish before preparing a rescan.")
+                        return
+                    }
+                    store.prepareRescan(for: copy)
+                    if store.preparedRescanID == copy.cardId { dismiss() }
                 }
                 Button("Cancel", role: .cancel) {}
-            } message: {
-                if let card {
-                    Text("Find \(card.rescanTitle) · \(card.physicalLocation). Include both sides of this card only. Use photos or files for valuable or protected cards.")
-                }
+            } message: { copy in
+                Text("Find \(copy.rescanTitle) · \(copy.physicalLocation). Include both sides of this card only. Use photos or files for valuable or protected cards.")
             }
             .sheet(item: Binding(
                 get: { zoomedSide.map { ZoomTarget(side: $0) } },
@@ -421,7 +434,12 @@ struct CardDetailView: View {
             guard card.canRepairScans else { return }
             collectionPage = .repairs(cardID: card.cardId)
         case .measure: measureCard(card.cardId)
-        case .rescan: preparingRescan = true
+        case .rescan:
+            guard store.canPrepareRescan(card) else {
+                if let reason = store.rescanBlockReason(for: card) { store.showToast(reason) }
+                return
+            }
+            preparingRescan = card
         case .inspect: inspect(.all)
         }
     }
@@ -456,9 +474,13 @@ struct CardDetailView: View {
     }
 
     private func reviewContent(_ card: Card, proxy: ScrollViewProxy) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let ownershipIssue = store.sharedImageIssue(for: card)
+        return VStack(alignment: .leading, spacing: 14) {
             cardHeaderStrip(card).id("identity")
             copyActions(card)
+            if let ownershipIssue {
+                NoticeBanner(text: ownershipIssue, tone: .warn)
+            }
             #if os(macOS)
             HStack(alignment: .top, spacing: 14) {
                 VStack(spacing: 14) {
@@ -495,7 +517,7 @@ struct CardDetailView: View {
                                 }
                             }, perform: performGradeAction)
                         }
-                        if !card.aiGradingPaused && (!store.macReaderOnly || card.hasAIGrade) {
+                        if !card.aiGradingPaused && ownershipIssue == nil && (!store.macReaderOnly || card.hasAIGrade) {
                             CardAIGradeSectionView(card: card)
                         }
                     }.id(Destination.explanation)
@@ -511,6 +533,8 @@ struct CardDetailView: View {
                     DisclosureGroup("Centering measurements", isExpanded: $expandedCentering) {
                         if card.hasCutFlag {
                             Text("Centering is paused because the visible frame may include another card.").font(.note)
+                        } else if let ownershipIssue {
+                            Text(ownershipIssue).font(.note).foregroundStyle(AppColors.muted)
                         } else {
                             CardCenteringSectionView(card: card, inspectGeometry: inspectGeometry, isMeasuring: isMeasuring,
                                                      onMeasure: { measureCard(card.cardId) })
@@ -525,7 +549,8 @@ struct CardDetailView: View {
 
     private func ownGrade(_ card: Card) -> some View {
         CardQuickGradeSectionView(card: card) { saveField("own_grade", $0) }
-            .id(Destination.owner).disabled(savingGrade || card.gradeReview?.action == "verify")
+            .id(Destination.owner)
+            .disabled(savingGrade || card.gradeReview?.action == "verify" || store.sharedImageIssue(for: card) != nil)
     }
 
     private func imageStage(_ card: Card) -> some View {
@@ -569,7 +594,7 @@ struct CardDetailView: View {
                         if !card.backOriginal.isEmpty {
                             Button("Original back") { zoomedSide = "original back" }
                         }
-                        if card.gradeAction(expanded: false) == .verify {
+                        if store.gradeAction(for: card, expanded: false) == .verify {
                             Button("Verify both faces") { performGradeAction(.verify) }
                         }
                         Button("Edit protection") { showEditSheet = true }
@@ -683,11 +708,12 @@ struct CardDetailView: View {
             HStack(spacing: 8) {
                 Button { showComparison = true } label: { Text("Compare cards").frame(maxWidth: .infinity) }
                     .disabled(store.state.cards.count < 2)
-                Button { preparingRescan = true } label: { Text("Prepare rescan").frame(maxWidth: .infinity) }
-                    .disabled(card.isProtected || CardLogic.isRescan(card) || CardLogic.boxNameError(card.batch) != nil || store.isScanLaneBusy)
+                Button { preparingRescan = card } label: { Text("Prepare rescan").frame(maxWidth: .infinity) }
+                    .disabled(!store.canPrepareRescan(card) || store.isScanLaneBusy)
             }
             .buttonStyle(.tonal).controlSize(.small)
-            if store.state.home?.gradingCenter != nil, !card.isProtected, !CardLogic.isRescan(card) {
+            if store.state.home?.gradingCenter != nil, !card.isProtected, !CardLogic.isRescan(card),
+               store.sharedImageIssue(for: card) == nil, card.gradeReview?.action != "verify" {
                 OrganizerLink(symbol: "checkmark.seal", title: "Grading center",
                               subtitle: "Inspect this copy and compare grades after costs") {
                     collectionPage = .grading(card.id)
@@ -723,7 +749,7 @@ struct CardDetailView: View {
         let hasSetAside = !card.setAside.isEmpty
         let hasDup = !card.sameAs.isEmpty
         let hasIdentify = !card.identifyNote.isEmpty
-        let isUnread = card.unread && store.connectionStatus.isOnline
+        let isUnread = card.unread && store.connectionStatus.isOnline && store.sharedImageIssue(for: card) == nil
         let hasScanReview = card.status == "needs_review" && !card.note.isEmpty
         let hasPriceNote = !card.priceNote.isEmpty
         let alertText = CardLogic.watchedAlert(card)
@@ -831,16 +857,17 @@ struct CardDetailView: View {
     // MARK: - Actions
 
     private func measureCard(_ cardId: String) {
-        guard !isMeasuring, card?.isProtected != true else { return }
-        if card?.pendingMatch == true { reviewPage = .pair(cardId); return }
+        guard !isMeasuring, let current = card, current.cardId == cardId, store.canMeasureCard(current) else { return }
+        if current.pendingMatch { reviewPage = .pair(cardId); return }
         reviewPage = .preview(.card(cardId))
     }
 
     private func loadGeometry() async {
         let key = geometryKey
-        let canInspect = card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true
+        let canInspect = sharedIssue == nil
+            && card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true
             && store.connectionStatus.isOnline
-        if card?.currentCentering == nil && stageMode == .centering {
+        if (card?.currentCentering == nil || sharedIssue != nil) && stageMode == .centering {
             stageMode = .card
         }
         guard let request = overlaySession.beginLoad(cardID: currentId, key: key, canInspect: canInspect) else {
@@ -857,7 +884,8 @@ struct CardDetailView: View {
 
     private func reloadGeometry() {
         overlaySession.invalidate(for: geometryKey)
-        if (card?.currentCentering == nil
+        if (sharedIssue != nil
+            || card?.currentCentering == nil
             || card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) != true
             || !store.connectionStatus.isOnline),
            stageMode == .centering {
@@ -867,6 +895,7 @@ struct CardDetailView: View {
     }
 
     private func rotateScan(_ cardId: String, side: String, degrees: Int) {
+        guard let current = card, current.cardId == cardId, store.canTransformScan(current) else { return }
         if side == "front" {
             overlaySession.invalidate(for: geometryKey)
             if stageMode == .centering { stageMode = .card }
@@ -878,6 +907,7 @@ struct CardDetailView: View {
     }
 
     private func swapScans(_ cardId: String) {
+        guard let current = card, current.cardId == cardId, store.canTransformScan(current) else { return }
         overlaySession.invalidate(for: geometryKey)
         if stageMode == .centering { stageMode = .card }
         Task {
@@ -888,6 +918,10 @@ struct CardDetailView: View {
 
     private func saveField(_ field: String, _ newValue: String, version: String? = nil) {
         guard !savingGrade else { return }
+        if field == "own_grade", let current = card,
+           current.gradeReview?.action == "verify" || store.sharedImageIssue(for: current) != nil {
+            return
+        }
         savingGrade = true
         let id = currentId
         saveLabel = "Saving…"

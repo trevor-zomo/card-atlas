@@ -141,8 +141,10 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
         row.aboveLimit || row.grade > (card.priceCeiling ?? 10)
     }
 
-    public func matches(_ key: String, card: Card? = nil) -> Bool {
-        if card?.hasGradingConflict == true { return key == "all" || key == "hold" }
+    public func matches(_ key: String, card: Card? = nil, ownershipHeld: Bool = false) -> Bool {
+        if card?.hasGradingConflict == true || card?.hasSharedImage == true || ownershipHeld || card?.gradeReview?.action == "verify" {
+            return key == "all" || key == "hold"
+        }
         return key == "all" || (key == "focus" ? inFocus : key == group)
     }
 }
@@ -201,15 +203,37 @@ public enum GradingCenterAction: Sendable {
     case costs(budget: Int, shipping: Int, insurance: Int)
     case add(String), remove(String), recheck(String), propose, queue([String])
 
+    public func affectedIDs(proposed: [String]) -> Set<String> {
+        switch self {
+        case .add(let id), .recheck(let id), .inspect(let id, _, _): [id]
+        case .propose: Set(proposed)
+        case .queue(let selected): Set(selected)
+        case .open, .costs, .remove: []
+        }
+    }
+
     /// Recheck the current cards after a draft or confirmation has been shown.
     public func blockedByGradingConflict(in cards: [Card], proposed: [String]) -> Bool {
-        let ids: Set<String>
-        switch self {
-        case .add(let id), .recheck(let id), .inspect(let id, _, _): ids = [id]
-        case .propose: ids = Set(proposed)
-        case .queue(let selected): ids = Set(selected)
-        case .open, .costs, .remove: return false
-        }
+        let ids = affectedIDs(proposed: proposed)
+        guard !ids.isEmpty else { return false }
         return cards.contains { ids.contains($0.cardId) && $0.hasGradingConflict }
+    }
+}
+
+extension AppStore {
+    public func gradingBlockReason(for action: GradingCenterAction, proposed: [String]) -> String? {
+        let ids = action.affectedIDs(proposed: proposed)
+        guard !ids.isEmpty else { return nil }
+        if state.cards.contains(where: { ids.contains($0.cardId) && $0.hasGradingConflict }) {
+            return "Check the original PSA submission before changing this grading plan."
+        }
+        for id in ids {
+            if let issue = sharedImageIssue(for: id) { return issue }
+            if card(withId: id)?.gradeReview?.action == "verify" {
+                return "Compare both faces in Scan repair before changing this grading plan."
+            }
+            if let issue = card(withId: id)?.positionIssue { return issue }
+        }
+        return nil
     }
 }
