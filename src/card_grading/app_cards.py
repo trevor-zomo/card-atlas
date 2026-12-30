@@ -834,6 +834,13 @@ def intact_sources(library: Path, row: dict) -> bool:
             and all(scanner_evidence.intact_crop(library, row, side) for side in ("front", "back")))
 
 
+def media_guard_state(library: Path, rows: list[dict], subjects: set[str]):
+    """Keep file snapshots and the original rows needed to recheck intact archives at commit."""
+    files = reader_images.snapshot_files(library, rows, subjects)
+    intact = tuple(r.copy() for r in rows if r["card_id"] in subjects and intact_sources(library, r))
+    return files, intact
+
+
 def intact_originals(library: Path, row: dict) -> bool:
     """Check the two page files for this card and the receipt they depend on, not other cards in the load."""
     if capture.unreadable_side(row):

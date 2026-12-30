@@ -25,7 +25,6 @@ from card_grading import (
     miscut,
     prices,
     protection,
-    reader_images,
     scan_backing,
     scanner_evidence,
     specimens,
@@ -39,6 +38,7 @@ from card_grading.app_cards import (
     is_stale,
     measure_centering,
     measurement_groups,
+    media_guard_state,
 )
 from card_grading.app_settings import STEP_MEASURE, ApiError, Job, read_catalogue
 
@@ -372,7 +372,9 @@ def _load(library: Path, run_id: str) -> dict:
 
 
 def _valid_readings(values, fields) -> bool:
-    return (isinstance(values, dict) and values.keys() <= set(fields)
+    # Missing readings in either snapshot would mix the old and proposed
+    # measurements on apply or undo. Only declared migration fields may default.
+    return (isinstance(values, dict) and set(_OPTIONAL_DEFAULTS | values) == set(fields)
             and all(isinstance(value, str) for value in values.values()))
 
 
@@ -383,8 +385,7 @@ def _valid_change(change: dict) -> bool:
             and isinstance(change.get("card_id"), str)
             and _valid_readings(change.get("after"), MEASURE_COLUMNS)
             and isinstance(before, dict) and change.get("card_id") in before
-            and all(isinstance(cid, str) and _valid_readings(values, FIELDS)
-                    and set(_OPTIONAL_DEFAULTS | values) == set(FIELDS) for cid, values in before.items()))
+            and all(isinstance(cid, str) and _valid_readings(values, FIELDS) for cid, values in before.items()))
 
 
 def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
@@ -1203,15 +1204,19 @@ def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) ->
     change["state"] = "undone" if undo else "saved"
 
 
-def _save_guard(library: Path, rows: list[dict], subjects: set[str], files: dict):
+def _save_guard(library: Path, rows: list[dict], subjects: set[str], files: dict, intact: tuple):
     """A review and the link it accepts must still describe the same files at SQLite commit."""
     from card_grading import identity_review
 
+    # Keep custody checks on all owners, including excluded repeats. An
+    # already protected reuse cannot contribute to the loose measurement.
+    loose = {r["card_id"] for r in rows if r["card_id"] in subjects and not protection.held(r)}
+
     def check_protection():
-        if subjects & protection.shared(library, rows).keys():
+        if loose & protection.shared(library, rows).keys():
             raise ApiError(protection.PAUSED, HTTPStatus.CONFLICT)
 
-    return identity_review.commit_guard(library, rows, subjects, files=files, review_pages=True,
+    return identity_review.commit_guard(library, rows, subjects, files=files, intact=intact, review_pages=True,
                                         extra=check_protection if subjects else None)
 
 
@@ -1255,8 +1260,8 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 raise ApiError("The evidence changed since this review. Check both sides and the original files.",
                                HTTPStatus.CONFLICT)
             subjects = duplicates.linked_owners(rows, wanted)
-            files = reader_images.snapshot_files(app.library, rows, subjects)
-            verify = _save_guard(app.library, rows, subjects, files)
+            files, intact = media_guard_state(app.library, rows, subjects)
+            verify = _save_guard(app.library, rows, subjects, files, intact)
             groups = _groups(rows)
             records = queue_records(app.library)
             for c in chosen:
@@ -1322,7 +1327,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
     if linked:
         targets.update(wanted)
     subjects = duplicates.linked_owners(rows, targets)
-    files = reader_images.snapshot_files(app.library, rows, subjects)
+    files, intact = media_guard_state(app.library, rows, subjects)
     dpi = finest_scans(rows)
     changes, centred = [], 0
     records = queue_records(app.library)
@@ -1363,7 +1368,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             raise ApiError("The scan evidence changed while measuring. Check the saved scans.", HTTPStatus.CONFLICT)
         if subjects != duplicates.linked_owners(current, targets):
             raise ApiError("The linked scans changed while measuring. Check both sides again.", HTTPStatus.CONFLICT)
-        verify = _save_guard(app.library, current, subjects, files)
+        verify = _save_guard(app.library, current, subjects, files, intact)
         update = linked
         current_records = queue_records(app.library)
         undone_first = (_undone_first(

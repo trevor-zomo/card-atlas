@@ -73,6 +73,7 @@ from card_grading.app_cards import (
     load_places,
     measure_centering,
     measurement_group_ids,
+    media_guard_state,
     pass_issue,
     photo_groups,
     reconcile_measurement_groups,
@@ -158,15 +159,6 @@ def _withdraw_disputed(library: Path, rows: list[dict], affected: set[str], disp
             library, candidates, rows=rows, protected=protected, altered=derived)
         protection.withdraw_measurements(rows, held - kept)
     return affected - held
-
-
-def _media_guard_state(library: Path, rows: list[dict], subjects: set[str]):
-    """Snapshot file bytes and source integrity for healthy targets before remeasuring."""
-    if not subjects:
-        return None, ()
-    files = reader_images.snapshot_files(library, rows, subjects)
-    intact = tuple(r.copy() for r in rows if r["card_id"] in subjects and intact_sources(library, r))
-    return files, intact
 
 
 class CardOpsMixin:
@@ -767,7 +759,7 @@ class CardOpsMixin:
                 snapshot_targets = (
                     distinct | identity_review.linked_owners(rows, changed_ids | ({card_id} if unprotected else set()))
                 ) - shared_before
-                pre_files, intact_rows = _media_guard_state(self.library, rows, snapshot_targets)
+                pre_files, intact_rows = media_guard_state(self.library, rows, snapshot_targets)
                 if changed_ids:
                     by_id = {r["card_id"]: r for r in rows}
                     # Preserve an independent first-pass review. Never reinstate
@@ -1255,7 +1247,7 @@ class CardOpsMixin:
                     self.library, rows, to_measure, disputed_after,
                     protected=protected_after, derived=derived)
                 snapshot_targets = distinct | identity_review.linked_owners(rows, healthy_targets)
-                pre_files, intact_rows = _media_guard_state(self.library, rows, snapshot_targets)
+                pre_files, intact_rows = media_guard_state(self.library, rows, snapshot_targets)
                 measured_cards = set()
                 if healthy_targets:
                     remeasure_groups(
@@ -1455,7 +1447,7 @@ class CardOpsMixin:
                 protected=protected, derived=derived)
             distinct = before_linked - shared_before
             snapshot_targets = (distinct | identity_review.linked_owners(remaining, healthy_affected)) - shared_before
-            pre_files, intact_rows = _media_guard_state(self.library, remaining, snapshot_targets)
+            pre_files, intact_rows = media_guard_state(self.library, remaining, snapshot_targets)
             measured = set()
             if healthy_affected:
                 remeasure_groups(self.library, remaining, healthy_affected, protected=protected, altered=derived)
@@ -1576,7 +1568,7 @@ class CardOpsMixin:
                     self.library, rows, again_ids, disputed_after,
                     protected=protected_before, derived=derived)
                 snapshot_targets = (distinct | identity_review.linked_owners(rows, healthy_again)) - shared_before
-                pre_files, intact_rows = _media_guard_state(self.library, rows, snapshot_targets)
+                pre_files, intact_rows = media_guard_state(self.library, rows, snapshot_targets)
                 measured = set()
                 if healthy_again:
                     remeasure_groups(self.library, rows, healthy_again, protected=protected_before, altered=derived)

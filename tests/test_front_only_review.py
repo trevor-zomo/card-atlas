@@ -67,7 +67,8 @@ def test_matching_single_face_preview_can_still_be_reviewed_and_undone(tmp_path)
     assert review._snapshot(restored) == review._snapshot(rows[0])
 
 
-@pytest.mark.parametrize("problem", ["null", "list", "sites", "grade", "metadata", "invalid prior", "wrong prior"])
+@pytest.mark.parametrize("problem", ["null", "list", "sites", "grade", "metadata", "invalid prior", "wrong prior",
+                                     "omit scan_grade", "omit condition_grade", "omit back_corners_seen"])
 def test_malformed_review_never_applies_or_overwrites_other_fields(tmp_path, problem):
     row = _plain_passes(tmp_path, clipped=False)[0]
     row.update(status="ok")
@@ -81,6 +82,8 @@ def test_malformed_review_never_applies_or_overwrites_other_fields(tmp_path, pro
             change["before"][cid] = None
         elif problem == "wrong prior":
             change["before"][cid]["player"] = "WRONG"
+        elif problem.startswith("omit "):
+            del change["after"][problem.removeprefix("omit ")]
         else:
             change["after"].update({"sites": {"backing_sites": ["front top-left"]},
                                     "grade": {"scan_grade": 10}, "metadata": {"player": "WRONG"}}[problem])
