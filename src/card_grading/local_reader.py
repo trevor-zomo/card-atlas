@@ -12,11 +12,14 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    capture_quality,
     checklist_search,
+    copy_positions,
     dashboard,
     duplicates,
     evidence_checks,
     identify,
+    identify_media,
     identity_drafts,
     identity_review,
     match_evidence,
@@ -49,9 +52,9 @@ def _paths(library: Path, row: dict) -> tuple[Path, Path] | None:
     return None
 
 
-def _eligible(library: Path, item: dict, row: dict) -> bool:
+def _eligible(library: Path, item: dict, row: dict, *, rescan: bool = False) -> bool:
     return bool(item["status"] == "waiting" and item["can_read"] and not item["check_pair"] and not item["read"]
-                and duplicates.original(row) and not row.get("card_code") and not protection.held(row)
+                and (rescan or duplicates.original(row)) and not row.get("card_code") and not protection.held(row)
                 and not row.get("read_by") and row.get("price_product") != prices.BY_HAND
                 and _paths(library, row))
 
@@ -66,6 +69,57 @@ def annotate(app, queue: dict, rows: list[dict], settings: dict) -> None:
         waiting.difference_update(evidence_checks.holds(app.library, rows, only=waiting))
     for item in queue["items"]:
         item["can_read_local"] = item["card_id"] in waiting
+
+
+def _rescan_versions(library, rows, ids: set[str]) -> dict[str, str]:
+    """Bind a one-card read to both saved positions. Never use the target as a reading hint."""
+    from card_grading.app_cards import intact_sources
+
+    if not ids:
+        return {}
+    by_id = {r["card_id"]: r for r in rows}
+    if len(by_id) != len(rows):
+        return {}
+    saved = identity_drafts.records(library, ids=list(ids))
+    pairs = {}
+    for cid in ids:
+        row = by_id.get(cid)
+        if (not row or row.get("second_look") != duplicates.SECOND_LOOK_WAITING
+                or row.get("duplicate") or row.get("read_warning") or row.get("same_as")
+                or not (target := by_id.get(row.get("rescan_target")))
+                or not duplicates.original(target) or not target.get("card_code")
+                or not row.get("rescan_stamp") or row["rescan_stamp"] != target.get("scanned_at")
+                or row.get("rescan_code") and row["rescan_code"] != target["card_code"]
+                or identity_drafts.current(library, row, saved)
+                or not _eligible(library, identity_review._item(library, row, {}), row, rescan=True)):
+            continue
+        if any(protection.held(r) or capture_quality.pair_flagged(r) or match_evidence.pair_hold(r)
+               or not _paths(library, r) or not intact_sources(library, r) for r in (row, target)):
+            continue
+        pairs[cid] = target["card_id"]
+    if not pairs:
+        return {}
+    involved = set(pairs) | set(pairs.values())
+    blocked = (set(evidence_checks.holds(library, rows, only=involved)) | activity.shared_images(library, rows)
+               | identify_media.disputed_pages(library, rows))
+    offered = {}
+    for cid, other in pairs.items():
+        if {cid, other} & blocked:
+            continue
+        try:
+            copy_positions.check_change(library, rows, {cid, other})
+        except ApiError:
+            continue
+        offered[cid] = ".".join(token for row in (by_id[cid], by_id[other])
+                                for token in (activity.version(row), identity_drafts.signature(library, row)))
+    return offered
+
+
+def offer_rescans(library, rows: list[dict], rescans: list[dict]) -> None:
+    """Pending comparisons stay out of bulk Identification, even when a directed read is available."""
+    items = {i["card_id"]: i for i in rescans if i["kind"] == "match" and i.get("target_id")}
+    for cid, version in _rescan_versions(library, rows, set(items)).items():
+        items[cid]["local_read_version"] = version
 
 
 def _targets(body: dict) -> tuple[str, dict[str, str]]:
@@ -90,9 +144,14 @@ def _check_library(app, key: str, guide: str | None = None) -> None:
         raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
 
 
-def _current(app, batch: str, selected: dict[str, str]) -> dict[str, dict]:
+def _current(app, batch: str, selected: dict[str, str], *, rescan: bool = False) -> dict[str, dict]:
     """Require an unchanged selection at submission and recheck each pair around the slow Vision call."""
     _, rows = read_catalogue(app.library)
+    if rescan:
+        if (len(selected) != 1 or _rescan_versions(app.library, rows, set(selected)) != selected
+                or any(r["card_id"] in selected and r.get("batch") != batch for r in rows)):
+            raise ApiError("This comparison changed. Check both saved positions in Matches.", HTTPStatus.CONFLICT)
+        return {r["card_id"]: r for r in rows if r["card_id"] in selected}
     known = identity_drafts.records(app.library, ids=list(selected))
     current = {}
     for row in rows:
@@ -197,12 +256,29 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
            images: tuple[bytes, bytes], revision: str, guide: checklist_search.Index) -> tuple[str, bool]:
     """Use the same locked activity and media transactions as a read from an Apple client."""
     stamp = activity.version(row)
+    pending = duplicates.pending(row)
+    if pending:
+        from card_grading.app_cards import intact_sources
+
+        _, participants = read_catalogue(app.library)
+        target = next((r for r in participants if r["card_id"] == row.get("rescan_target")), None)
+        expected = version.split(".")[2:]
+
+    def check_source():
+        _check_library(app, key, revision)
+        if pending:
+            if (not target or [activity.version(target), identity_drafts.signature(app.library, target)] != expected
+                    or not intact_sources(app.library, target)):
+                raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+            activity.require_unshared(app.library, participants, {target["card_id"]})
 
     def observed_pair():
-        return reader_images.ReadPair(app.library, row, images, lambda: _check_library(app, key, revision))
+        return reader_images.ReadPair(app.library, row, images, check_source)
 
     observed = observed_pair()
     if decision == "repeat":
+        if pending:
+            raise ApiError("The two images appear to repeat one face. Check both originals in Scan repair.")
         reading = {"read_by": "Image check", "identify_note": match_evidence.REPEATED_FACE,
                    "evidence": {"warning": match_evidence.REPEATED_FACE}}
         identity_review.decide(app, {"card_id": cid, "version": version, "action": "stage",
@@ -233,7 +309,8 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         reading = reading | {"evidence": reading["evidence"] | {"warning": warning, "sure": False}}
     payload = payload | {"reading": reading}
     if conflict:
-        app.device_read_card(cid, payload | {"review_only": True, "_version": stamp, "version": version},
+        token = {"device_review_version": version.split(".")[1]} if pending else {"version": version}
+        app.device_read_card(cid, payload | {"review_only": True, "_version": stamp} | token,
                              library_key=key, observed=observed)
         return "review", False
     if decision == "identify" and _supported(reading, sets.load_checklist(app.library)):
@@ -242,6 +319,8 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
                 cid, reading | {"_version": stamp, "front_rotation": payload["front_rotation"],
                                 "back_rotation": payload["back_rotation"]}, library_key=key, observed=observed)
         except (prices.PriceError, pricedb.PriceDbError):
+            if pending:
+                raise ApiError("Local prices are unavailable. Check the guide before reading this rescan.") from None
             # Recheck the pre-rotation inputs after the media journal rolls back. Keep the text for review.
             observed = observed_pair()
             identity_review.decide(app, payload | {"card_id": cid, "version": version, "action": "stage"},
@@ -250,6 +329,10 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         if result.get("card_code") and not result.get("identify_note"):
             return "identified", bool(result.get("price_ungraded") and not prices.unconfirmed_price(result))
         return "review", False
+    if pending:
+        # Pending scans cannot use Identification drafts. Leave an uncertain
+        # suggestion out of both the catalogue and the list of copy matches.
+        return "manual", False
     if decision == "identify" and not reading["evidence"]["warning"] and not reading["identify_note"]:
         reason = ("Check the printed name on the back before choosing the set."
                   if not reading["evidence"]["back"] else "Confirm the name, year, maker and printed number.")
@@ -260,17 +343,18 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
     return "review", False
 
 
-def start(app, body: dict, key: str | None) -> dict:
+def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
     executable = app.mac_reader
     if executable is None:
         raise ApiError(_UNAVAILABLE, HTTPStatus.SERVICE_UNAVAILABLE)
     batch, selected = _targets(body)
     total = len(selected)
+    destination = "Matches" if rescan else "Identification"
 
     def work(job: Job) -> str:
         job.at(STEP_READ, 0, total)
         job.card_ids = []
-        counts = dict(identified=0, review=0, pricing=0, skipped=0, priced=0)
+        counts = dict(identified=0, review=0, pricing=0, skipped=0, priced=0, manual=0)
         try:
             if job.stop.is_set():
                 raise reader_pipe.Stopped
@@ -286,7 +370,7 @@ def start(app, body: dict, key: str | None) -> dict:
                     _check_library(app, key, revision)
                     try:
                         with app.lock:
-                            row = _current(app, batch, item)[cid]
+                            row = _current(app, batch, item, rescan=rescan)[cid]
                             images = _files(app.library, row)
                         repeat = _repeated(*images)
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
@@ -300,12 +384,12 @@ def start(app, body: dict, key: str | None) -> dict:
                         break
                     if payload is None:
                         counts["skipped"] += 1
-                        job.say(f"{cid} · Could not read both images. Check this card in Identification.")
+                        job.say(f"{cid} · Could not read both images. Check this card in {destination}.")
                     else:
                         with app.lock:
                             _check_library(app, key, revision)
                             try:
-                                current = _current(app, batch, item)[cid]
+                                current = _current(app, batch, item, rescan=rescan)[cid]
                                 if (activity.version(current) != activity.version(row)
                                         or _files(app.library, current) != images):
                                     raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
@@ -313,12 +397,13 @@ def start(app, body: dict, key: str | None) -> dict:
                                     break
                                 result, priced = _store(app, key, cid, version, current, decision, payload,
                                                         images, revision, index)
-                                job.card_ids.append(cid)
+                                if result != "manual":
+                                    job.card_ids.append(cid)
                                 counts[result] += 1
                                 counts["priced"] += int(priced)
                             except (ApiError, OSError, sets.SetError, pricedb.PriceDbError, prices.PriceError) as error:
                                 counts["skipped"] += 1
-                                job.say(f"{cid} · Check this card in Identification. {error}")
+                                job.say(f"{cid} · Check this card in {destination}. {error}")
                     job.at(STEP_READ, position, total)
         except (ApiError, reader_pipe.Stopped):
             if not job.stop.is_set():
@@ -326,17 +411,23 @@ def start(app, body: dict, key: str | None) -> dict:
         if job.stop.is_set():
             job.cancelled = True
         if counts["skipped"]:
-            job.went_wrong(f"{counts['skipped']} skipped. Check the images or refresh Identification.")
+            job.went_wrong(f"{counts['skipped']} skipped. Check the images or refresh {destination}.")
         if counts["pricing"]:
             job.went_wrong(f"{counts['pricing']} readings saved for review after a local pricing error.")
         prefix = f"Stopped after {job.done} of {total}. " if job.cancelled else ""
+        if rescan:
+            if counts["identified"]:
+                return "Rescan identified. Compare both faces in Matches and confirm the physical copy."
+            if counts["review"]:
+                return "Check the rescan in Matches. The reading needs review and no copy was linked."
+            return prefix + "No match saved. Check the rescan manually in Matches."
         return (f"{prefix}{counts['identified']} identified on this Mac, {counts['priced']} with raw prices. "
                 f"{counts['review'] + counts['pricing']} saved for review. {counts['skipped']} skipped.")
 
     with app.lock:
         _check_library(app, key)
         app._require_idle_writer()
-        _current(app, batch, selected)
+        _current(app, batch, selected, rescan=rescan)
         # Job numbers restart with the server. Keep this receipt outside the feeder ID alphabet.
         return app.start("Read on this Mac", work, writes_catalogue=False, kind="identities", stoppable=True,
                          request_id="mac:" + uuid.uuid4().hex)

@@ -488,6 +488,8 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._send(b'{"ok":true}', "application/json", headers={"Set-Cookie": cookie})
                 elif path == "/api/identities/local/v1":
                     self._json(local_reader.start(app, body, expected))
+                elif path == "/api/rescans/local/v1":
+                    self._json(local_reader.start(app, body, expected, rescan=True))
                 elif path == "/api/cancel":
                     lane = str(body.get("lane") or "")
                     with app.lock:

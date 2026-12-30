@@ -1056,6 +1056,10 @@ class CardOpsMixin:
                     prices.forget_prices(row)
                     if new_code:
                         prices.price_row(row, self.library)
+                if observed and duplicates.pending(row):
+                    # This was a local read of one selected second pass. Even an
+                    # identical file pair cannot confirm which copy was handled.
+                    duplicates.hold(row, "Compare both faces and wear. Confirm the physical copy before linking.")
                 duplicates.mark_same_codes(rows)
                 after = same_card(rows)
                 m_after = measurement_group_ids(self.library, rows) if after else {}
@@ -1083,7 +1087,7 @@ class CardOpsMixin:
             if rotated:
                 with self._thumbnails_lock:
                     self._thumbnails.clear()
-            if proof and duplicates.pending(row) and new_code:
+            if proof and duplicates.pending(row) and new_code and not observed:
                 rescan_center.join(self, Job("Check device read", False), only=card_id)
                 _, rows = read_catalogue(self.library)
                 row = next(r for r in rows if r["card_id"] == card_id)

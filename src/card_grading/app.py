@@ -469,6 +469,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 view["same_files_as"] = other
         if self.mac_reader is not None:
             local_reader.annotate(self, identities, rows, settings)
+            local_reader.offer_rescans(self.library, rows, rescans)
             identities["mac_reader_only"] = self.mac_reader_only
         away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
