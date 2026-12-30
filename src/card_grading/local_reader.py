@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import struct
 import uuid
 from collections.abc import Callable
 from http import HTTPStatus
@@ -15,6 +16,7 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    capture,
     capture_quality,
     checklist_search,
     copy_positions,
@@ -32,7 +34,9 @@ from card_grading import (
     reader_images,
     reader_pair,
     reader_pipe,
+    scans,
     sets,
+    strict_jpeg,
 )
 from card_grading.app_settings import READER_URL, STEP_READ, ApiError, Job, _safe_card_id, read_catalogue
 
@@ -196,6 +200,48 @@ def _files(library: Path, row: dict) -> tuple[bytes, bytes]:
         return data
 
     return read(paths[0]), read(paths[1])
+
+
+def _reader_face(library: Path, row: dict, side: str, working: bytes) -> bytes:
+    """Avoid a second JPEG generation during local recognition of an unchanged named crop.
+
+    The original must produce the exact working file with the normal encoder and no geometric
+    operation. The saved working pair remains authoritative for every edit and measurement.
+    """
+    if (row.get("capture_source") != "scanner" or row.get("scan_pairing") != "named"
+            or row.get("folder_originals") != "yes"
+            or protection.held(row) or row.get("image_revision")
+            or not (row.get(side + "_original") or "").endswith(".jpg")):
+        return working
+    path = capture.photo_source(library, row, side)
+    if not path or not path.is_file() or not 0 < path.stat().st_size <= reader_pipe.MAX_IMAGE:
+        return working
+    with path.open("rb") as stream:
+        data = stream.read(reader_pipe.MAX_IMAGE + 1)
+    if (len(data) > reader_pipe.MAX_IMAGE or hashlib.sha256(data).hexdigest() != row.get(side + "_input_sha256")
+            or hashlib.sha256(working).hexdigest() != row.get(side + "_crop_sha256")):
+        raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+    if data == working or not data.endswith(b"\xff\xd9") or data.count(b"\xff\xd9") != 1:
+        return working
+    # Never substitute camera exposures, other metadata, transformed pixels, or full scanner frames.
+    with Image.open(io.BytesIO(data)) as source:
+        if (source.format != "JPEG" or source.mode != "RGB" or source.info.get("progressive")
+                or source.width * source.height > 5_000_000 or not scans.feed_edge(source)):
+            return working
+        dpi = scans.stated_dpi(source)
+        if (dpi not in (300, 600) or dpi != scans.valid_dpi(row.get("dpi"))
+                or not capture._is_one_card(*source.size, dpi)):
+            return working
+        jfif = struct.pack(">5sBBBHHBB", b"JFIF\0", 1, 1, 1, int(dpi), int(dpi), 0, 0)
+        if source.applist != [("APP0", jfif), ("COM", source.info["comment"])]:
+            return working
+        try:
+            strict_jpeg.verify(data, source.size, required=True)
+        except (RuntimeError, OSError):
+            return working
+        encoded = io.BytesIO()
+        source.save(encoded, format="JPEG", quality=95, dpi=(dpi, dpi), comment=source.info["comment"])
+        return data if encoded.getvalue() == working else working
 
 
 def _repeated(front: bytes, back: bytes, *, saved: bool = False) -> bool:
@@ -420,13 +466,19 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                             pre_observed = reader_images.ReadPair(app.library, row, images, lambda: None)
                             reader_images.verify_files(app.library, submitted_files[cid])
                         repeat = _repeated(*images)
+                        reading = images
+                        if not repeat:
+                            reading = (_reader_face(app.library, row, "front", images[0]),
+                                       _reader_face(app.library, row, "back", images[1]))
+                            if reading != images:
+                                repeat = _repeated(*reading)
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
                         counts["skipped"] += 1
                         job.say(f"{cid} · Check both saved images and refresh the selection.")
                         job.at(STEP_READ, position, total)
                         continue
                     # The library lock is free throughout recognition. Never submit the same pair again on error.
-                    decision, payload = ("repeat", {}) if repeat else reader.read(*images)
+                    decision, payload = ("repeat", {}) if repeat else reader.read(*reading)
                     if job.stop.is_set():
                         break
                     if payload is None:
