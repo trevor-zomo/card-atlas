@@ -469,6 +469,24 @@ def _backing_mask(strip: np.ndarray) -> np.ndarray:
     return (low >= DARK_BACKING_MIN) & (low < 250) & (spread < CARD_COLOUR) & ~white
 
 
+def _continued_bed(lines: np.ndarray, band: np.ndarray) -> np.ndarray | None:
+    """A pale neutral can also be lettering. Check the margins beyond the header."""
+    width = lines.shape[1]
+    mid = band[:, 3 * width // 10:7 * width // 10]
+    if not mid.size:
+        return None
+    colour = np.median(mid.reshape(-1, 3), axis=0)
+    if not surround._scanner_backing_colour(colour):
+        return None
+    # Require the same tone along the two perpendicular outside margins.
+    # A white header or a narrow light strip alone cannot establish a bed.
+    sides = lines[lines.shape[0] // 4:3 * lines.shape[0] // 4]
+    for edge in (sides[:, :3], sides[:, -3:]):
+        if not edge.size or (np.abs(edge - colour).max(axis=2) <= 8).mean() < 0.8:
+            return None
+    return np.abs(band - colour).max(axis=2) <= 8
+
+
 def frame_backing(pixels: np.ndarray, side: str, inset: int) -> bool:
     """Distinguish backing just outside the paper from black rotation fill or edge lettering.
 
@@ -490,6 +508,8 @@ def frame_backing(pixels: np.ndarray, side: str, inset: int) -> bool:
         return False
     backing = _backing_mask(band)
     c0, c1 = 3 * width // 10, 7 * width // 10
+    if backing.size and not backing.all() and (continued := _continued_bed(lines, band)) is not None:
+        backing |= continued
     center = backing[:, c0:c1]
     if not center.size or center.mean() < 0.5:
         return False
@@ -499,8 +519,16 @@ def frame_backing(pixels: np.ndarray, side: str, inset: int) -> bool:
         return False
     low, high = band.min(axis=2), band.max(axis=2)
     card_ink = (((high - low) >= CARD_COLOUR) | (high < DARK_BORDER_MAX)) & (high >= FILL_DARK)
-    if min(card_ink[:, f0:c0].mean(), card_ink[:, c1:f1].mean()) >= 0.15:
+    flanks = card_ink[:, f0:c0].mean(), card_ink[:, c1:f1].mean()
+    if min(flanks) >= 0.15:
         return False
+    if max(flanks) >= 0.5:
+        # A tilted genuine sheet can cross one flank. It still has a
+        # continuous strip of backing above that ink. Solid rotation fill
+        # directly followed by lettering supplies no such evidence.
+        outside = _backing_mask(lines[:inset, f0:f1])
+        if not np.any(outside.mean(axis=1) >= 0.9):
+            return False
     return True
 
 

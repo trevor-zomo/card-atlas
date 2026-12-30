@@ -165,6 +165,11 @@ def measurement_source(library: Path, row: dict) -> str:
     return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
 
 
+# Linked v1 used cut v2 and stock v9. A change to the physical outline
+# advances all three receipts together. Retain older readings for review.
+_LINKED_GEOMETRY_VERSION = 6
+
+
 def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:
     """Current and earlier reviews, each bound to this exact import route, media and readings."""
     if not source:
@@ -178,17 +183,16 @@ def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool 
 
     # Older readings can include a tinted surround or an ambiguous
     # feed edge. Retain the exact historical receipts for review.
-    old_stock = tuple(f"stock-frame-v{n}:" for n in range(9, 4, -1)) + ("",)
+    current = _LINKED_GEOMETRY_VERSION
     if capture.intake_cut(row):
-        versions = tuple(f"cut-border-v{n}:" for n in range(6, 0, -1)) + old_stock
+        versions = (tuple(f"cut-border-v{n}:" for n in range(current + 1, 0, -1))
+                    + tuple(f"stock-frame-v{n}:" for n in range(9, 4, -1)) + ("",))
     else:
-        versions = tuple(f"stock-frame-v{n}:" for n in range(13, 9, -1)) + old_stock
+        versions = tuple(f"stock-frame-v{n}:" for n in range(current + 8, 4, -1)) + ("",)
     if linked or "|" in (readings.get(scan_backing.MEASURE_MEDIA) or ""):
         # A single scan has no proof of cross-pass agreement. Recognize
         # the previous linked receipt for history, never as a fresh result.
-        # Linked v1 used cut v2 or stock v9. Every subsequent linked
-        # version has advanced both corresponding single-pass versions.
-        linked_versions = tuple(f"linked-frame-v{5 - i}:" + v for i, v in enumerate(versions[:5]))
+        linked_versions = tuple(f"linked-frame-v{current - i}:" + v for i, v in enumerate(versions[:current]))
         versions = (linked_versions[0], versions[0], *linked_versions[1:], *versions[1:])
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
 
