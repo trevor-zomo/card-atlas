@@ -674,13 +674,35 @@ def feed_profile(image: Image.Image) -> FeedProfile | None:
     return None
 
 
-def _perpendicular_widths(lf: float, ff: float, lb: float, fb: float) -> bool:
+def _perpendicular_widths(lf: float, ff: float, lb: float, fb: float, *, physical: bool = True) -> bool:
     """Check physical widths even when transport clipping has reversed the apparent aspect."""
     short, long = sorted((lf, lb))
     return (not compatible_spans(short, long) and ff <= lb * _SPAN_TOLERANCE and fb <= lf * _SPAN_TOLERANCE
-            and any(compatible_spans(short, small) and compatible_spans(long, large)
-                    and compatible_spans(short * large, long * small)
+            and any(compatible_spans(short * large, long * small)
+                    and (not physical or compatible_spans(short, small) and compatible_spans(long, large))
                     for small, large in scans.CARD_SIZES_INCHES.values()))
+
+
+def _double_width_issue(front: FeedProfile, back: FeedProfile) -> str | None:
+    """Check a possible pair of same-axis crops at 1x and 2x with a lost density tag.
+
+    Only the leading span survives transport clipping. For long-edge feed
+    this is also the long side used by card_dpi. For short-edge feed the
+    apparent long dimension can stop being a usable ruler on either face.
+    This is a veto only. Never supply an inferred DPI to the grader.
+    """
+    (a, across_a, da), (b, across_b, db) = sorted((front, back), key=lambda span: span[0])
+    if not compatible_spans(2 * a, b):
+        return None
+    dpi = da or (db / 2 if db else 300)
+    for short, long in scans.CARD_SIZES_INCHES.values():
+        if (compatible_spans(a, dpi * long) and compatible_spans(b, 2 * dpi * long)
+                and across_a <= dpi * short * _SPAN_TOLERANCE and across_b <= 2 * dpi * short * _SPAN_TOLERANCE):
+            return ""
+        if (compatible_spans(a, dpi * short) and compatible_spans(b, 2 * dpi * short)
+                and (across_a <= a or across_b <= b or not compatible_spans(across_a * b, across_b * a))):
+            return "scale"
+    return None
 
 
 def feed_issue(front: FeedProfile | None, back: FeedProfile | None) -> str:
@@ -708,6 +730,12 @@ def feed_issue(front: FeedProfile | None, back: FeedProfile | None) -> str:
         if any(_perpendicular_widths(lf / a, ff / a, lb / b, fb / b)
                for a in ((fd,) if fd else (300, 600)) for b in ((bd,) if bd else (300, 600))):
             return "alignment"
+        if not fd and not bd and _perpendicular_widths(lf, ff, lb, fb, physical=False):
+            # Even without a nominal 300/600 fit, orthogonal spans at a
+            # common unknown resolution cannot confirm a duplex pairing.
+            return "alignment"
+        if (issue := _double_width_issue(front, back)) is not None:
+            return issue
         if (lf - ff) * (lb - fb) < 0 and not compatible_spans(lf, ff) and not compatible_spans(lb, fb):
             # A severely clipped 2x pass can mimic a turn. Without both
             # tags, neither a turn nor an exact scale has been established.
