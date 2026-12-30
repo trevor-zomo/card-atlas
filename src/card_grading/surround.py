@@ -10,7 +10,7 @@ invent replacement measurements.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan, cos, hypot, sin
+from math import atan, ceil, cos, hypot, sin
 
 import numpy as np
 from PIL import Image
@@ -73,14 +73,25 @@ def _surround_colour(colour: np.ndarray) -> bool:
             or _warm_bed(colour) or _cool_bed(colour))
 
 
+def _cool_scanner_backing(colour: np.ndarray) -> bool:
+    """Cool-cast scanner backing (blue > red by at least 4 levels)."""
+    lo, hi = float(colour.min()), float(colour.max())
+    return (float(colour[2] - colour[0]) >= 4.0 and float(np.ptp(colour)) <= 65.0
+            and lo >= 120.0 and hi <= 230.0)
+
+
 def _scanner_backing_colour(colour: np.ndarray) -> bool:
     """Light cool-neutral scanner backing outside a real card stock edge."""
-    lo, hi = float(colour.min()), float(colour.max())
-    spread = float(np.ptp(colour))
-    blue_cast = float(colour[2] - colour[0])
-    if blue_cast >= 4.0 and spread <= 65.0 and lo >= 120.0 and hi <= 230.0:
+    if _cool_scanner_backing(colour):
         return True
-    return spread <= 28.0 and float(colour[0] - colour[2]) <= 4.0 and lo >= 150.0 and hi <= 225.0
+    lo, hi = float(colour.min()), float(colour.max())
+    return (float(np.ptp(colour)) <= 28.0 and float(colour[0] - colour[2]) <= 4.0
+            and lo >= 150.0 and hi <= 225.0)
+
+
+def _light_surround_colour(colour: np.ndarray) -> bool:
+    """Light flatbed cover, warm backing or neutral scanner surround."""
+    return float(colour.min()) >= 150.0 and _surround_colour(colour)
 
 
 def _paper_like(colour: np.ndarray) -> bool:
@@ -244,44 +255,152 @@ def _rounded_inner_corners(pixels: np.ndarray, marks: dict[str, tuple[int, int]]
     return hits >= 3
 
 
-def _printed_photo_window(pixels: np.ndarray, marks: dict[str, tuple[int, int]], span: int) -> bool:
+def _has_graduated_shadow(outer_prof: np.ndarray, span: int) -> bool:
+    """Return True for a multi-pixel monotonic darkening in scanner backing outside the paper."""
+    if len(outer_prof) < max(6, span + 1):
+        return False
+    # Exclude the final pixel touching the paper edge where interpolation blends into bright stock.
+    shade = outer_prof[:-1].mean(axis=1)
+    edge_k = max(2, min(span, len(shade) // 3))
+    outside = np.median(outer_prof[:edge_k], axis=0)
+    if not _scanner_backing_colour(outside):
+        return False
+    drop = float(shade[:edge_k].mean() - shade[-edge_k:].mean())
+    if drop < 15.0:
+        return False
+    diffs = np.diff(shade)
+    needed = min(span, max(4, len(diffs) - 2))
+    dec = diffs < -1.0
+    if int(np.count_nonzero(dec)) < needed:
+        return False
+    # A single sharp step between two flat nested mats is not a graduated shadow.
+    return float((-diffs[dec]).sum() - (-diffs).max()) >= 10.0
+
+
+def _aligned_window_profiles(strip: np.ndarray, paper_colour: np.ndarray,
+                             start: int, width: int, span: int
+                             ) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Align scanlines to local paper boundaries so small tilt does not smear narrow rules or shadows."""
+    end = start + width
+    depth = strip.shape[1]
+    ink_len = span * 6
+    if end + ink_len > depth:
+        return None, None
+    # Stay inside the central 67% of the 0.08..0.92 strip to avoid large corner radii.
+    n = strip.shape[0]
+    mid_slice = strip[n // 6:n - n // 6]
+    is_paper = rgb.maximum(np.abs(mid_slice - paper_colour)) <= _COLOR_TOLERANCE
+    mid = start + width // 2
+    if mid <= 0 or mid >= depth - 1:
+        return None, None
+    in_rows = is_paper[:, mid]
+    min_rows = max(12, len(mid_slice) // 4)
+    if int(in_rows.sum()) < min_rows:
+        return None, None
+    sub = mid_slice[in_rows]
+    sub_paper = is_paper[in_rows]
+    out_non = ~sub_paper[:, mid::-1]
+    p_start = np.where(out_non.any(axis=1), mid - out_non.argmax(axis=1) + 1, 0)
+    in_non = ~sub_paper[:, mid:]
+    has_in = in_non.any(axis=1)
+    p_end = mid + in_non.argmax(axis=1)
+    tol = max(6, round(0.30 * width))
+    valid = has_in & (np.abs((p_end - p_start) - width) <= tol)
+    if int(valid.sum()) < min_rows:
+        return None, None
+    sub = sub[valid]
+    p_start = p_start[valid]
+    p_end = p_end[valid]
+
+    outer_prof: np.ndarray | None = None
+    s_med = int(np.median(p_start))
+    if s_med >= 2:
+        have_out = p_start >= s_med
+        if int(have_out.sum()) >= max(8, len(sub) // 4):
+            rows_out = sub[have_out]
+            starts_out = p_start[have_out]
+            idx = starts_out[:, None] - s_med + np.arange(s_med)[None, :]
+            outer_prof = np.median(rows_out[np.arange(len(rows_out))[:, None], idx], axis=0)
+
+    ink_prof: np.ndarray | None = None
+    have_in = p_end + ink_len <= depth
+    if int(have_in.sum()) >= max(8, len(sub) // 4):
+        rows_in = sub[have_in]
+        ends_in = p_end[have_in]
+        idx = ends_in[:, None] + np.arange(ink_len)[None, :]
+        ink_prof = np.median(rows_in[np.arange(len(rows_in))[:, None], idx], axis=0)
+    return outer_prof, ink_prof
+
+
+def _outlined_ink_stripe(ink: np.ndarray, span: int) -> np.ndarray | None:
+    """Find a narrow chromatic ink stripe flanked closely by two darker printed rules."""
+    chroma = np.ptp(ink, axis=1)
+    runs = np.lib.stride_tricks.sliding_window_view(chroma[:span * 4], span).min(axis=1)
+    best: tuple[float, np.ndarray] | None = None
+    for lo in range(1, len(runs)):
+        if runs[lo] < 35.0:
+            continue
+        hi = lo + span
+        colour = np.median(ink[lo:hi], axis=0)
+        limit = min(95.0, float(colour.max()) * 0.7)
+        if float(ink[:lo].max(axis=1).min()) >= limit:
+            continue
+        # Require a narrow stripe so a wide colored card border abutting a dark
+        # photograph cannot masquerade as an outlined printed photo window.
+        same = rgb.maximum(np.abs(ink[lo:] - colour)) <= _COLOR_TOLERANCE
+        ends = np.flatnonzero(~same)
+        # A JPEG transition can be both dark and chromatic. Keep searching
+        # until at least a full span agrees with the stripe colour. Otherwise
+        # the outer transition itself can be counted as the second rule.
+        if not ends.size or not span <= int(ends[0]) <= span * 3:
+            continue
+        hi_end = lo + int(ends[0])
+        inner_window = ink[hi_end:min(len(ink), hi_end + span * 2)]
+        if len(inner_window) and float(inner_window.max(axis=1).min()) < limit:
+            score = float(runs[lo])
+            if best is None or score > best[0]:
+                best = (score, colour)
+    return None if best is None else best[1]
+
+
+def _printed_photo_window(pixels: np.ndarray, paper_colour: np.ndarray,
+                          marks: dict[str, tuple[int, int]], span: int) -> bool:
     """Distinguish a rounded ink frame from a second physical perimeter.
 
-    Look for two opposed, graduated scanner shadows *outside* the
-    paper. A repeated short band of matching ink inside the paper
-    must also be separated from the picture by a distinct rule. A
-    colour, a radius or a dark line alone is never sufficient.
+    Look for a graduated scanner shadow *outside* the paper (paired with
+    scanner backing, another shadow, or a clipped edge opposite it). A
+    repeated short band of matching chromatic ink inside the paper must also
+    be separated from both the paper and the picture by darker printed rules.
+    A colour, a radius or a dark line alone is never sufficient.
     """
-    depth = max(end for _, end in marks.values()) + span * 6
-    if min(pixels.shape[:2]) < 2 * depth:
-        return False
-    shadows, stripes = set(), []
+    short = min(pixels.shape[:2])
+    tilt_pad = round(short * 0.03)
+    depth = min(short // 2, max(end for _, end in marks.values()) + span * 6 + tilt_pad)
+    if depth <= max(end for _, end in marks.values()) + span * 6:
+        depth = max(end for _, end in marks.values()) + span * 6
+        if short < 2 * depth:
+            return False
+    shadows, backing_sides, stripes = set(), set(), []
     for side, strip in zip(SIDES, boundary._strips(pixels, depth), strict=True):
         width, end = marks[side]
         start = end - width
-        profile = np.median(strip, axis=0)
-        if start >= 2 * span:
-            outside = np.median(profile[:span], axis=0)
-            shade = profile[:start - 1].mean(axis=1)
-            # A single step between two flat nested mats is not a shadow.
-            if (_scanner_backing_colour(outside) and shade[:span].mean() - shade[-span:].mean() >= 15
-                    and np.count_nonzero(np.diff(shade) < -1) >= span):
+        outer_prof, ink = _aligned_window_profiles(strip, paper_colour, start, width, span)
+        if outer_prof is not None:
+            if _has_graduated_shadow(outer_prof, span):
                 shadows.add(side)
-        ink = profile[end:end + span * 6]
-        # Look for a short colour band between darker printed outlines.
-        # A full-bleed photograph can start with a similar hue but rarely
-        # carries the same outlined stripe around three or four sides.
-        chroma = np.ptp(ink, axis=1)
-        runs = np.lib.stride_tricks.sliding_window_view(chroma[:span * 4], span).min(axis=1)
-        lo = int(np.argmax(runs))
-        hi = lo + span
-        if lo < 1 or runs[lo] < 60:
-            continue
-        colour = np.median(ink[lo:hi], axis=0)
-        limit = colour.max() * 0.7
-        if ink[:lo].max(axis=1).min() < limit and ink[hi:].max(axis=1).min() < limit:
-            stripes.append(colour)
-    if not ({"left", "right"} <= shadows or {"top", "bottom"} <= shadows):
+            edge_k = max(1, min(span, len(outer_prof)))
+            if _scanner_backing_colour(np.median(outer_prof[:edge_k], axis=0)):
+                backing_sides.add(side)
+        if ink is not None:
+            stripe = _outlined_ink_stripe(ink, span)
+            if stripe is not None:
+                stripes.append(stripe)
+    opposites = {"left": "right", "right": "left", "top": "bottom", "bottom": "top"}
+    if not any(
+        opposites[s] in shadows or opposites[s] in backing_sides
+        or (marks[opposites[s]][1] - marks[opposites[s]][0]) <= 1
+        for s in shadows
+    ):
         return False
     return any(sum(np.abs(s - ref).max() <= _COLOR_TOLERANCE for s in stripes) >= 3 for ref in stripes)
 
@@ -297,30 +416,69 @@ def _card_edge_shadow(pixels: np.ndarray, marks: dict[str, tuple[int, int]], col
     strips = dict(zip(SIDES, boundary._strips(pixels, depth), strict=True))
     hits = 0
     for side in SIDES:
-        _, line = marks[side]
+        width, line = marks[side]
         if line + max_shadow + probe > depth:
             continue
         strip = strips[side]
         shadow_band = strip[:, line:line + max_shadow]
         after = np.median(strip[:, line + max_shadow:line + max_shadow + probe].reshape(-1, 3), axis=0)
         col_med = np.median(shadow_band, axis=0)
+        col_luma = col_med.mean(axis=1)
+        colour_luma = float(colour.mean())
+        after_luma = float(after.mean())
         darker = ((col_med.max(axis=1) <= min(float(colour.max()), float(after.max())) - 20.0)
                   & (np.ptp(col_med, axis=1) <= 30.0))
         # A real card-edge shadow can also sit brighter than a dark full-bleed
-        # print: require >=2 consecutive flat neutral columns distinct from both
-        # the outer surround and the inner print so a 1-2px JPEG ramp never fires.
+        # print: require >=2 consecutive columns on a flat luma shelf (allowing
+        # 2x2 JPEG chroma bleed on the pixel touching saturated artwork) distinct
+        # from both the outer surround and the inner print so a blur/JPEG ramp never fires.
         step = ((col_med.max(axis=1) <= float(colour.max()) - 25.0)
                 & (np.ptp(col_med, axis=1) <= 30.0)
                 & (np.abs(col_med - colour).max(axis=1) >= 35.0)
                 & (np.abs(col_med - after).max(axis=1) >= 35.0))
+        step_shelf = ((col_luma <= colour_luma - 25.0)
+                      & (np.abs(col_luma - after_luma) >= 25.0)
+                      & (np.ptp(col_med, axis=1) <= 55.0)
+                      & (np.abs(col_med - colour).max(axis=1) >= 35.0)
+                      & (np.abs(col_med - after).max(axis=1) >= 35.0))
         if bright_outer:
             # Exclude a deep-black printed border rule on light/mid paper stock.
             darker &= col_med.min(axis=1) >= 65.0
             step &= col_med.min(axis=1) >= 65.0
+            step_shelf &= col_luma >= 65.0
         has_trough = bool(darker.any() and not darker[-1])
-        has_step = (len(step) >= 2 and not step[-1]
-                    and bool((step[:-1] & step[1:] & (np.abs(col_med[:-1] - col_med[1:]).max(axis=1) <= 25.0)).any()))
-        if has_trough or has_step:
+        step_pair = ((step[:-1] & step[1:] & (np.abs(col_med[:-1] - col_med[1:]).max(axis=1) <= 15.0))
+                     | (step[:-1] & step_shelf[1:] & (np.abs(col_luma[:-1] - col_luma[1:]) <= 10.0)))
+        has_step = len(step) >= 2 and not step[-1] and not step_shelf[-1] and bool(step_pair.any())
+        has_absorbed_seam = False
+        if not (has_trough or has_step) and width >= max_shadow + probe + 2 and float(colour.min()) >= 60.0:
+            # A card-edge shadow within _COLOR_TOLERANCE of a slate/cool surround can be
+            # absorbed into the final columns of marks (or straddle ``line`` under JPEG).
+            before_med = np.median(strip[:, line - max_shadow - probe:line - max_shadow].reshape(-1, 3), axis=0)
+            if float(np.abs(before_med - colour).max()) <= 8.0:
+                seam_med = np.median(strip[:, line - max_shadow:line + max_shadow], axis=0)
+                seam_luma = seam_med.mean(axis=1)
+                seam_ptp = np.ptp(seam_med, axis=1)
+                seam = ((seam_ptp <= 25.0)
+                        & (np.abs(seam_med - colour).max(axis=1) >= 16.0)
+                        & (np.abs(seam_med - after).max(axis=1) >= 35.0)
+                        & ((seam_med.max(axis=1) <= float(colour.max()) - 16.0)
+                           | (float(np.ptp(colour)) - seam_ptp >= 15.0)))
+                seam_shelf = ((seam_ptp <= 55.0)
+                              & (np.abs(seam_med - colour).max(axis=1) >= 16.0)
+                              & (np.abs(seam_med - after).max(axis=1) >= 35.0)
+                              & (np.abs(seam_luma - after_luma) >= 25.0))
+                if bright_outer:
+                    seam &= seam_med.min(axis=1) >= 65.0
+                    seam_shelf &= seam_luma >= 65.0
+                pair = ((seam[:-1] & seam[1:] & (np.abs(seam_med[:-1] - seam_med[1:]).max(axis=1) <= 18.0))
+                        | (seam[:-1] & seam_shelf[1:] & (np.abs(seam_luma[:-1] - seam_luma[1:]) <= 10.0)))
+                near_edge = pair[max(0, max_shadow - 4):min(len(pair), max_shadow + 2)]
+                has_absorbed_seam = (
+                    not bool(seam[0]) and not bool(seam[-1])
+                    and not bool(seam_shelf[-1]) and bool(near_edge.any())
+                )
+        if has_trough or has_step or has_absorbed_seam:
             hits += 1
     return hits >= 3
 
@@ -332,49 +490,110 @@ def _warm_white_handled(colour: np.ndarray, outer: np.ndarray) -> bool:
             and float((colour[0] - colour[2]) - (outer[0] - outer[2])) >= 22.0)
 
 
+def _step_outer_depth(strip: np.ndarray, end: int, outer: np.ndarray, inner: np.ndarray, span: int) -> int:
+    """Return the outer plateau width when ``strip[:, :end]`` has a sharp step from ``outer`` to ``inner``."""
+    col_med = np.median(strip[:, :end], axis=0)
+    step_mag = float(np.abs(outer - inner).max())
+    if step_mag < 6.0 or end < 2 * span:
+        return 0
+    d_outer = np.abs(col_med - outer).max(axis=1)
+    d_inner = np.abs(col_med - inner).max(axis=1)
+    closer_outer = d_outer < d_inner
+    if not closer_outer[1]:
+        return 0
+    after_run = np.flatnonzero(~closer_outer[1:])
+    if not after_run.size:
+        return 0
+    boundary_pos = 1 + int(after_run[0])
+    if boundary_pos < span + 1 or boundary_pos + span >= end:
+        return 0
+    if float(np.median(d_outer[1:boundary_pos])) > 0.35 * step_mag:
+        return 0
+    lo_idx = max(1, boundary_pos - max(2, span // 2))
+    hi_idx = min(end - 1, boundary_pos + max(2, span // 2))
+    local_jump = float(np.abs(col_med[lo_idx] - col_med[hi_idx]).max())
+    return boundary_pos if local_jump >= 0.6 * step_mag else 0
+
+
+def _consistent_shift(items: list[np.ndarray], min_mag: float, tol: float) -> bool:
+    if len(items) < 3:
+        return False
+    shift = np.median(items, axis=0)
+    return (float(np.max(np.abs(shift))) >= min_mag
+            and sum(float(np.max(np.abs(change - shift))) <= tol for change in items) >= 3)
+
+
 def _similar_backing(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, tuple[int, int]], span: int,
                      *, outer_count: int = 0, outer_colour: np.ndarray | None = None) -> bool:
     """Veto a consistent tone change inside an apparently solid border that absorbed scanner backing.
 
-    Scanner backing may differ from light cool-grey or warm-grey paper by less
-    than ``_COLOR_TOLERANCE``, causing the outer backing strip to merge into the
-    measured border. Compare two bands away from the JPEG transition into the
-    ink when the outer band matches scanner backing. These samples cannot give
-    us a physical edge location or a replacement measurement.
+    Scanner backing (cool grey, bright white flatbed lid, or warm backing) may
+    differ from light paper by less than ``_COLOR_TOLERANCE``, causing the outer
+    backing strip to merge into the measured border. Preserve thin neutral edge
+    darkening or handling grime on bare white paper while rejecting absorbed
+    cool backing, brighter exterior backing, and wide sharp-stepped darker
+    backing. These samples cannot give us a physical edge location or a
+    replacement measurement.
     """
+    short = min(pixels.shape[:2])
     depth = max(end for _, end in marks.values())
-    changes = []
-    outers = []
-    colour_shifts = []
+    wide_step_min = round(0.020 * short)
+    cool_or_grey_changes: list[np.ndarray] = []
+    cool_colour_shifts: list[np.ndarray] = []
+    brighter_changes: list[np.ndarray] = []
+    brighter_colour_shifts: list[np.ndarray] = []
+    wide_darker_changes: list[np.ndarray] = []
+    partial_candidates: list[tuple[np.ndarray, np.ndarray]] = []
     for side, strip in zip(SIDES, boundary._strips(pixels, depth), strict=True):
         width, end = marks[side]
         if end - width > 1 or width < 2 * span:
             continue
         outer = np.median(strip[:, 1:1 + span], axis=(0, 1))
-        if not _scanner_backing_colour(outer) or _warm_white_handled(colour, outer):
+        is_cool = _cool_scanner_backing(outer)
+        is_scanner = _scanner_backing_colour(outer)
+        is_light_bed = _light_surround_colour(outer)
+        if not (is_scanner or is_light_bed):
             continue
-        colour_shifts.append(outer - colour)
+        if is_scanner and _warm_white_handled(colour, outer):
+            continue
+        partial_candidates.append((outer, outer - colour))
+        if is_cool:
+            cool_colour_shifts.append(outer - colour)
+        elif is_light_bed:
+            c_shift = outer - colour
+            if float(c_shift.mean()) >= 6.0 and float(c_shift.min()) >= -2.0:
+                brighter_colour_shifts.append(c_shift)
         if width < 4 * span:
             continue
         inner = np.median(strip[:, end - 2 * span:end - span], axis=(0, 1))
-        changes.append(outer - inner)
-        outers.append(outer)
-    if outer_count in (2, 3) and outer_colour is not None and _scanner_backing_colour(outer_colour):
-        # Some sides detected the backing edge while an adjacent side absorbed
-        # the exact same backing into the border (near the colour tolerance).
-        for outer, change in zip(outers, changes, strict=True):
-            if float(np.max(np.abs(outer - outer_colour))) <= 6.0 and float(np.max(np.abs(change))) >= 4.0:
-                return True
-    if len(changes) >= 3:
-        shift = np.median(changes, axis=0)
-        if (float(np.max(np.abs(shift))) >= 4
-                and sum(float(np.max(np.abs(change - shift))) <= 2 for change in changes) >= 3):
-            return True
-    if outer_count <= 1 and len(colour_shifts) >= 3:
-        shift = np.median(colour_shifts, axis=0)
-        if (float(np.max(np.abs(shift))) >= 8.0
-                and sum(float(np.max(np.abs(change - shift))) <= 3.0 for change in colour_shifts) >= 3):
-            return True
+        change = outer - inner
+        partial_candidates.append((outer, change))
+        if is_cool or (is_scanner and _scanner_backing_colour(inner)):
+            cool_or_grey_changes.append(change)
+        elif is_light_bed:
+            if float(change.mean()) >= 6.0 and float(change.min()) >= -2.0:
+                brighter_changes.append(change)
+            elif (float(np.max(np.abs(change))) >= 6.0
+                  and _step_outer_depth(strip, end, outer, inner, span) >= wide_step_min):
+                wide_darker_changes.append(change)
+    if outer_count in (2, 3) and outer_colour is not None:
+        oc_scanner = _scanner_backing_colour(outer_colour)
+        oc_light = _light_surround_colour(outer_colour)
+        if oc_scanner or oc_light:
+            min_change = 4.0 if oc_scanner else 6.0
+            for outer, change in partial_candidates:
+                if float(np.max(np.abs(outer - outer_colour))) <= 6.0 and float(np.max(np.abs(change))) >= min_change:
+                    return True
+    if _consistent_shift(cool_or_grey_changes, 4.0, 2.0):
+        return True
+    if _consistent_shift(brighter_changes, 6.0, 3.0):
+        return True
+    if _consistent_shift(wide_darker_changes, 6.0, 3.0):
+        return True
+    if outer_count <= 1 and _consistent_shift(cool_colour_shifts, 8.0, 3.0):
+        return True
+    if outer_count <= 1 and _consistent_shift(brighter_colour_shifts, 8.0, 3.0):
+        return True
     return False
 
 
@@ -411,8 +630,8 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
         if no_outer and _similar_backing(pixels, colour, marks, span, outer_count=outer_count):
             return True
         if outer_count in (2, 3):
-            oc, scanner_outer = load_outer()
-            if scanner_outer and _similar_backing(
+            oc, _ = load_outer()
+            if oc is not None and _similar_backing(
                 pixels, colour, marks, span, outer_count=outer_count, outer_colour=oc
             ):
                 return True
@@ -425,6 +644,8 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
                     and max(width_values) - min(width_values) <= max(4, round(0.008 * short)))
     uniform_wide = (min(width_values) >= round(0.04 * short)
                     and max(width_values) - min(width_values) <= max(4, round(0.008 * short)))
+    near_centered_band = (uniform_band
+                          or (outer_worst <= 60.0 and min(width_values) >= round(0.025 * short)))
 
     top, bottom = marks["top"][1], marks["bottom"][1]
     left, right = marks["left"][1], marks["right"][1]
@@ -434,9 +655,9 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
         inner_border, sampled_plain = _inner_border(inner, colour)
         if inner_border is not None:
             oc, scanner_outer = load_outer()
-            bluer_neutral = (_neutral_bed(colour) and oc is not None
-                             and float(colour[2] - colour[0]) > float(oc[2] - oc[0]) + 4.0)
-            if (_neutral_bed(colour) or _dark_bed(colour)) and (not scanner_outer or bluer_neutral):
+            bluer_bed = ((_neutral_bed(colour) or _cool_bed(colour)) and oc is not None
+                         and float(colour[2] - colour[0]) > float(oc[2] - oc[0]) + 4.0)
+            if (_neutral_bed(colour) or _dark_bed(colour) or _cool_bed(colour)) and (not scanner_outer or bluer_bed):
                 return True
             # Preserve genuine double-bordered cards on ordinary scanner backing
             # while rejecting flatbed/bezel surrounds and nested paper frames.
@@ -449,7 +670,7 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
                     return True
             if has_outer and oc is not None and not scanner_outer:
                 return True
-            if (uniform_band and inner_border.shadow_sides >= 3
+            if (near_centered_band and inner_border.shadow_sides >= 3
                     and _card_edge_shadow(pixels, marks, colour, bright_outer=scanner_outer or _bright_bed(colour))):
                 return True
             # Three runs of colour inside the artwork can be isolated
@@ -491,9 +712,12 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
                 return True
         if uniform_wide and _scanner_backing_colour(colour):
             return True
-        if uniform_band and (_bright_bed(colour) or _warm_bed(colour) or _cool_bed(colour)):
-            if (_rounded_inner_corners(pixels, marks, colour)
-                    or _card_edge_shadow(pixels, marks, colour, bright_outer=_bright_bed(colour))):
+        if ((_bright_bed(colour) or _warm_bed(colour) or _cool_bed(colour))
+                and min(width_values) >= round(0.03 * short)
+                and (uniform_band or outer_worst <= 60.0)):
+            if (_rounded_inner_corners(pixels, marks, colour, frac=0.015 if _paper_like(colour) else 0.008)
+                    or _card_edge_shadow(pixels, marks, colour,
+                                         bright_outer=_bright_bed(colour) or _paper_like(colour))):
                 return True
         return False
 
@@ -516,9 +740,9 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
                 pixels, marks, colour, frac=0.008 if oc is not None else 0.015
             ):
                 if not (oc is None and _outer_hint is None and _paper_like(colour)
-                        and _printed_photo_window(pixels, marks, span)):
+                        and _printed_photo_window(pixels, colour, marks, span)):
                     return True
-            if uniform_band and _card_edge_shadow(
+            if near_centered_band and _card_edge_shadow(
                 pixels, marks, colour, bright_outer=_bright_bed(colour) or oc is None
             ):
                 return True
@@ -532,10 +756,10 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
         if bluer_neutral and min(width_values) >= round(0.025 * short):
             return True
         if outer_worst <= 60.0 and _rounded_inner_corners(pixels, marks, colour, frac=0.015):
-            if not (_outer_hint is None and _paper_like(colour) and _printed_photo_window(pixels, marks, span)):
+            if not (_outer_hint is None and _paper_like(colour) and _printed_photo_window(pixels, colour, marks, span)):
                 return True
-        if ((uniform_band or (_neutral_bed(colour) and min(width_values) >= round(0.025 * short)))
-                and _card_edge_shadow(pixels, marks, colour, bright_outer=True)):
+        if ((near_centered_band or (_neutral_bed(colour) and min(width_values) >= round(0.025 * short)))
+                and _card_edge_shadow(pixels, marks, colour, bright_outer=not _dark_bed(colour))):
             return True
 
     return False
@@ -598,7 +822,11 @@ def _straightened_interior(pixels: np.ndarray, edges: dict[str, dict]
         edge = edges.get(side)
         if not edge or edge.get("line") is None:
             return None
-        lines[side] = edge["line"]
+        slope, intercept = edge["line"]
+        length = h if side in ("left", "right") else w
+        if slope * (length / 2.0) + intercept < 0.0:
+            return None
+        lines[side] = (slope, intercept)
     signed = [lines["left"][0], -lines["right"][0], -lines["top"][0], lines["bottom"][0]]
     if np.ptp(signed) > 0.015:
         return None
@@ -608,15 +836,46 @@ def _straightened_interior(pixels: np.ndarray, edges: dict[str, dict]
     tl = _meet(lines["left"], lines["top"], (h, w), is_left=True, is_top=True)
     tr = _meet(lines["right"], lines["top"], (h, w), is_left=False, is_top=True)
     bl = _meet(lines["left"], lines["bottom"], (h, w), is_left=True, is_top=False)
-    br = _meet(lines["right"], lines["bottom"], (h, w), is_left=False, is_top=False)
-    if not all(0.0 <= cx <= w - 1.0 and 0.0 <= cy <= h - 1.0 for cx, cy in (tl, tr, bl, br)):
-        return None
     width = round(hypot(tr[0] - tl[0], tr[1] - tl[1]))
     height = round(hypot(bl[0] - tl[0], bl[1] - tl[1]))
-    if min(width, height) < max(boundary.MIN_SIDE, round(short * 0.5)) or width > w or height > h:
-        return None
     c, s = cos(angle), sin(angle)
     u, v = tl
+    # If diagonal corners of a skewed surround clip slightly past the raster
+    # boundary while all four edges lie inside, trim inward by the minimum
+    # integer pixels needed so every output pixel still samples real pixels.
+    max_trim = max(4, round(short * 0.02))
+    dl = dr = dt = db = 0
+    for _ in range(4):
+        w_now = width - dl - dr
+        h_now = height - dt - db
+        if min(w_now, h_now) < max(boundary.MIN_SIDE, round(short * 0.5)):
+            return None
+        u_now = u + c * dl + s * dt
+        v_now = v - s * dl + c * dt
+        pts = [(u_now + c * i + s * j, v_now - s * i + c * j)
+               for i in (0.5, w_now - 0.5) for j in (0.5, h_now - 0.5)]
+        if all(0.0 <= cx <= w - 1.0 and 0.0 <= cy <= h - 1.0 for cx, cy in pts):
+            break
+        left_min_x = min(pts[0][0], pts[1][0])
+        right_max_x = max(pts[2][0], pts[3][0])
+        top_min_y = min(pts[0][1], pts[2][1])
+        bot_max_y = max(pts[1][1], pts[3][1])
+        if left_min_x < 0.0:
+            dl += ceil(-left_min_x / c)
+        if right_max_x > w - 1.0:
+            dr += ceil((right_max_x - (w - 1.0)) / c)
+        if top_min_y < 0.0:
+            dt += ceil(-top_min_y / c)
+        if bot_max_y > h - 1.0:
+            db += ceil((bot_max_y - (h - 1.0)) / c)
+        if max(dl, dr, dt, db) > max_trim:
+            return None
+    width -= dl + dr
+    height -= dt + db
+    if min(width, height) < max(boundary.MIN_SIDE, round(short * 0.5)) or width > w or height > h:
+        return None
+    u = u + c * dl + s * dt
+    v = v - s * dl + c * dt
     # Require every output pixel centre to sample strictly inside the real source raster.
     if not all(0.0 <= u + c * i + s * j <= w - 1.0 and 0.0 <= v - s * i + c * j <= h - 1.0
                for i in (0.5, width - 0.5) for j in (0.5, height - 0.5)):

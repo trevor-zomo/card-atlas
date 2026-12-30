@@ -180,15 +180,16 @@ def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool 
     # feed edge. Retain the exact historical receipts for review.
     old_stock = tuple(f"stock-frame-v{n}:" for n in range(9, 4, -1)) + ("",)
     if capture.intake_cut(row):
-        versions = tuple(f"cut-border-v{n}:" for n in range(5, 0, -1)) + old_stock
+        versions = tuple(f"cut-border-v{n}:" for n in range(6, 0, -1)) + old_stock
     else:
-        versions = ("stock-frame-v12:", "stock-frame-v11:", "stock-frame-v10:", *old_stock)
+        versions = tuple(f"stock-frame-v{n}:" for n in range(13, 9, -1)) + old_stock
     if linked or "|" in (readings.get(scan_backing.MEASURE_MEDIA) or ""):
         # A single scan has no proof of cross-pass agreement. Recognize
         # the previous linked receipt for history, never as a fresh result.
-        versions = ("linked-frame-v4:" + versions[0], versions[0],
-                    "linked-frame-v3:" + versions[1], "linked-frame-v2:" + versions[2],
-                    "linked-frame-v1:" + versions[3], *versions[1:])
+        # Linked v1 used cut v2 or stock v9. Every subsequent linked
+        # version has advanced both corresponding single-pass versions.
+        linked_versions = tuple(f"linked-frame-v{5 - i}:" + v for i, v in enumerate(versions[:5]))
+        versions = (linked_versions[0], versions[0], *linked_versions[1:], *versions[1:])
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
 
 
