@@ -1,7 +1,7 @@
 """Across devices and reopens, inspectors and the planner must agree on the physical copy."""
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 from card_grading import (
     activity,
@@ -37,7 +37,11 @@ def api(tmp_path, monkeypatch):
                    price_psa8=str(150 - 25 * n), price_psa10="499.00")
         for side in ("front", "back"):
             rel = f"images/{cid}_{side}.jpg"
-            Image.new("RGB", (40, 50), (40 + n, 100 if side == "front" else 35, 50)).save(tmp_path / rel)
+            # The planner's archived positive controls must have observable
+            # corners on both faces when read back without a modern receipt.
+            face = Image.new("RGB", (150, 210), (245, 242, 227))
+            face.paste((40 + n, 100 if side == "front" else 35, 50), (10, 10, 140, 200))
+            ImageOps.expand(face, 2, (198, 207, 215)).save(tmp_path / rel, quality=95)
             row[side + "_file"] = rel
         row[grader.AI_MEDIA] = grader.pair_digest(tmp_path, row)
         row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
@@ -219,6 +223,24 @@ def test_checked_fields_and_library_are_validated(api, data):
     with pytest.raises(app.ApiError):
         act(api, state, "inspect", **(dict(card_id="a", checks=CLEAR) | data))
     assert state == act(api)
+
+
+def test_model_bound_to_featureless_thumbnails_cannot_propose_a_submission(api):
+    # An old model signature authenticates these bytes. It cannot prove
+    # a physical perimeter or eight intact corners in a uniform thumbnail.
+    columns, rows = app.read_catalogue(api.library)
+    row = next(r for r in rows if r["card_id"] == "a")
+    for side in ("front", "back"):
+        Image.new("RGB", (40, 50), (40, 100 if side == "front" else 35, 50)).save(api.library / row[side + "_file"])
+    row[grader.AI_MEDIA] = grader.pair_digest(api.library, row)
+    row[grader.AI_EVIDENCE] = grader._evidence(row, result=True)
+    assert row[grader.AI_MEDIA] and row["ai_grade"] == "8"
+    app.write_catalogue(api.library, columns, rows)
+    view = inspect(api, act(api))
+    offered = act(api, view, "costs", budget=6001, shipping=800, insurance=201)
+    assert not offered["plan"]["can_queue"] and "a" not in offered["plan"]["proposed"]
+    assert item(offered)["gain"] is None and item(offered)["group"] != "ready"
+    assert app.read_catalogue(api.library)[1] == rows
 
 
 def test_budget_proposal_queue_and_undo_include_exact_postage_and_preserve_previous_queue(api):
