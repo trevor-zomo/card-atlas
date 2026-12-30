@@ -211,7 +211,7 @@ function openLightbox(src, caption, boundaryKey = "", corner = "", angle = 0) {
   $("lightbox-media").dataset.key = boundaryKey;
   $("lightbox-media").dataset.corner = corner;
   mountLightboxGuides(inspectCache[boundaryKey], corner);
-  $("lightboximg").src = src;
+  $("lightboximg").src = libraryAssetUrl(src);
   $("lightboximg").style.rotate = angle + "deg";
   $("lightbox-media").classList.toggle("turn-sideways", angle % 180 !== 0);
   $("lightboximg").alt = caption || "";
@@ -312,7 +312,7 @@ async function openOriginal(card, side, page) {
   media.classList.add("guided");
   const paired = page.paired === true;
   const header = h("div", {className:"paper-heading"}, h("strong", {}, (paired ? "Incoming " : "Original ") + side),
-    h("a", {href:url, target:"_blank", rel:"noopener"}, paired ? "Open full JPEG ↗" : "Open image ↗"));
+    h("a", {href:libraryAssetUrl(url), target:"_blank", rel:"noopener"}, paired ? "Open full JPEG ↗" : "Open image ↗"));
   const size = image.naturalWidth + " × " + image.naturalHeight + " px";
   const dpi = pixelCount(page.dpi) && !page.issue ? " · " + page.dpi + " dpi" : "";
   const picker = originalPicker(card, side);

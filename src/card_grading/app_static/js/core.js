@@ -309,10 +309,29 @@ const moneyShort = amount => {
   if (abs >= 100 || Number.isInteger(n)) return sign + "$" + Math.round(abs).toLocaleString();
   return sign + "$" + abs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
-const imageUrl = (card, side, width) => "/image/" + card[side + "_file"].split("/").map(encodeURIComponent).join("/") +
-  "?" + (width ? "w=" + width + "&" : "") + "t=" + scanVersion(card);
+// Browser image loads and downloads cannot send the headers used by api().
+// Keep the pinned identity on library assets only, including while disconnected.
+function libraryAssetUrl(path) {
+  if (!macSession || typeof path !== "string" || !(path.startsWith("/image/") || path.startsWith("/api/calibration/") ||
+      path === "/api/submission.csv")) return path;
+  const pin = "mac_reader_only=1&library_key=" + encodeURIComponent(macSession.key);
+  if (path.endsWith(pin) || path.includes(pin + "&")) return path;
+  return path + (path.includes("?") ? "&" : "?") + pin;
+}
+// Lazy images and open reports can outlive the ordinary listener that rendered them.
+function pinExistingAssets() {
+  for (const node of document.querySelectorAll("img[src], a[href]")) {
+    const attr = node.tagName === "IMG" ? "src" : "href";
+    const path = node.getAttribute(attr), pinned = libraryAssetUrl(path);
+    if (pinned !== path) node.setAttribute(attr, pinned);
+  }
+}
+const imageUrl = (card, side, width) => libraryAssetUrl(
+  "/image/" + card[side + "_file"].split("/").map(encodeURIComponent).join("/") +
+  "?" + (width ? "w=" + width + "&" : "") + "t=" + scanVersion(card));
 const scanVersion = card => (turns[card.card_id] || 0) + "-" + encodeURIComponent(card.image_revision || "");
-const cornerUrl = (card, side, corner) => `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${scanVersion(card)}`;
+const cornerUrl = (card, side, corner) => libraryAssetUrl(
+  `/image/corner/${encodeURIComponent(card.card_id)}/${side}/${corner}?t=${scanVersion(card)}`);
 const STAGE_MODES = [
   { key: "card", label: "Card" },
   { key: "findings", label: "Findings" },
@@ -865,6 +884,11 @@ async function refresh(retry = false) {
   appliedRequest = request;
   const previous = state.home?.source?.key || state.library;
   const incoming = snapshot.home?.source?.key || snapshot.library;
+  // Never relabel a previous library's visible assets with a different library's key.
+  if (local && previous && (state.home?.source?.key !== key || state.library !== snapshot.library)) {
+    holdLibrary();
+    throw new Error("Reload to open a different library in Mac reader only mode.");
+  }
   const interrupted = feedRecovery || feedWatch;
   // Never switch an in-progress pass to a different library. A new tab may
   // still open another library for photos and files while the feeder is held.
@@ -881,7 +905,10 @@ async function refresh(retry = false) {
     activeSet = null;
   }
   if (previous !== incoming || state.library !== snapshot.library || snapshot.scanner !== true) resetScanners();
-  if (local && !macSession) macSession = {key, library:snapshot.library};
+  if (local && !macSession) {
+    macSession = {key, library:snapshot.library};
+    if (previous) pinExistingAssets();
+  }
   libraryChanged = false;
   state = snapshot;
   rememberVisit();

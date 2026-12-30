@@ -754,7 +754,7 @@ function renderGrid() {
         : current && unsupported.length ? ` · Review ${unsupported.length} model estimates.` : "",
       current && manual > 0 ? ` · Includes ${manual} hypothetical owner comparison${manual === 1 ? "" : "s"}` : "",
       excluded > 0 ? ` · ${excluded} awaiting evidence or prices. Only fees count for these cards. ` : " ",
-      h("a", { className: "btn primary small", href: "/api/submission.csv", download: "psa-submission.csv" }, "Export PSA CSV"));
+      h("a", { className: "btn primary small", href: libraryAssetUrl("/api/submission.csv"), download: "psa-submission.csv" }, "Export PSA CSV"));
   }
 
   $("bulk").hidden = filter !== "undecided" || !view.length;

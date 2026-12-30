@@ -198,6 +198,57 @@ function acknowledgeFeed() {
   assert.ok($("feed-recovery").hidden && !kept["cards.pendingFeeder"] && !dialog.open);
 }
 
+// These requests are made by image elements and download links, outside api().
+async function checkReaderAssets({run,$}, key) {
+  const pin = key ? "mac_reader_only=1&library_key=" + encodeURIComponent(key) : "";
+  const card = {card_id:"asset 1", front_file:"images/A & #.jpg", image_revision:"r?5&"};
+  const crop = "/image/images/A%20%26%20%23.jpg?";
+  const version = "t=0-r%3F5%26" + (pin ? "&" + pin : "");
+  const suffix = pin ? "?" + pin : "";
+  const {imageUrl,cornerUrl,openOriginal} = run("({imageUrl,cornerUrl,openOriginal})");
+  assert.equal(imageUrl(card,"front",120), crop + "w=120&" + version);
+  assert.equal(imageUrl(card,"front"), crop + version);
+  assert.equal(cornerUrl(card,"front","tl"), "/image/corner/asset%201/front/tl?" + version);
+  for (const url of ["https://example.org/image/a","//example.org/api/submission.csv","/static/app.js",
+      "/api/state","blob:sample","data:image/png;base64,AA"]) assert.equal(run("libraryAssetUrl")(url), url);
+
+  const all = node => node && typeof node === "object" ? [node,...node.children.flatMap(all)] : [];
+  const anchors = id => all($(id)).filter(n => n.tagName === "A").map(n => n.href);
+  $("filter").value = "submit";
+  $("filter").selectedOptions = [{textContent:"PSA queue"}];
+  run('state.submission = {cards:1,fees:"25"}; state.cards[0].triage = "submit"; renderGrid()');
+  assert.deepEqual(anchors("submitbar"), ["/api/submission.csv" + suffix]);
+  $("lightbox").open = true;
+  $("lightbox-media").style.setProperty = () => {};
+  run('globalThis.getComputedStyle = () => ({width:"300px",height:"400px"})');
+  const image = Object.assign($("lightboximg"), {naturalWidth:1200,naturalHeight:1600,decode:async () => {}});
+  await openOriginal(card,"back",{});
+  assert.equal(image.src,"/image/original/asset%201/back" + suffix);
+  assert.deepEqual(anchors("original-data"), [image.src]);
+
+  const base = "/api/calibration/one/pass/";
+  run(`calibrationData = {sessions:[],profiles:[{id:"600-card",dpi:600}],runs:[{id:"pass",session:"one",profile:"600-card",
+    edge:"A",feed:"short",card_count:1,dpi:600,issues:[],captured:"2026-12-28T08:00:00Z",
+    driver:{pages:[{transfer:"JPEG"}]},pages:[{number:1,flagged:true,miscut:true,raw:{mm:1},saved:{mm:1},
+      feed:"short",status:"thin",surround:{},corner_views:{}}]}]};
+    calShown = "pass"; renderCalibrationReport()`);
+  const assets = names => names.map(name => base + name + suffix);
+  const report = all($("cal-report"));
+  assert.deepEqual(anchors("cal-report"),assets(["report.json","page_0001.tif","page_0001.jpg"]));
+  assert.deepEqual(report.filter(n => n.tagName === "IMG").map(n => n.src),assets(["crop_1.jpg","raw_1.png","saved_1.png"]));
+  for (const [button,file] of [["View as scanned","source_1.png"],["View wider frame","surround_1.png"],["View crop","crop_1.jpg"]]) {
+    report.find(n => n.tagName === "BUTTON" && words(n) === button).onclick();
+    assert.equal(image.src,base + file + suffix);
+  }
+  run("globalThis.Image = class { async decode() { globalThis.cornerSource = this.src; } }");
+  const panel = report.find(n => n.tagName === "DETAILS" && words(n).includes("Inspect original corners"));
+  panel.open = true;
+  panel.isConnected = false;
+  await panel.ontoggle();
+  assert.equal(run("cornerSource"),base + "source_1.png" + suffix);
+  return report;
+}
+
 // Reuse one address for several listeners. No route in this test leaves the stand-in.
 async function checkMacSession(initial, external) {
   const bundle = require("node:zlib").gunzipSync(fs.readFileSync(path.join(staticDir,"compiled/app.js.gz"))).toString("utf8");
@@ -240,6 +291,8 @@ async function checkMacSession(initial, external) {
     assert.equal(run("state.cards[0].price_ungraded"), "2.50");
     assert.equal(run("lanes.work.state"), "running");
     assert.equal(run("state.mac_reader_only"),true);
+    assert.equal(run('imageUrl({card_id:"test",front_file:"one.jpg"},"front")'),
+      "/image/one.jpg?t=0-&mac_reader_only=1&library_key=" + encodeURIComponent(key));
     assert.ok($("review-on-mac").disabled);
     for (const id of external) assert.ok($(id).hidden,id);
   };
@@ -315,6 +368,39 @@ async function checkMacSession(initial, external) {
   assert.equal(fresh.run("state.home.source.key"),regular.home.source.key);
   assert.ok(regularCalls.some(({path}) => path.startsWith("/api/reader?")));
   assert.ok(regularCalls.every(({headers}) => !headers?.["X-Card-Mac-Reader-Only"]));
+  const pinned = copy(original);
+  pinned.home.source.key = "Mac & +/?#%";
+  const strict = newTab(async path => reply(path === "/api/state" ? pinned : {}));
+  await settled();
+  await checkReaderAssets(strict, pinned.home.source.key);
+  const report = await checkReaderAssets(fresh, null);
+  // An open ordinary report can survive a restart. Only the same library can adopt it.
+  const previousKey = regular.home.source.key, previousPath = regular.library;
+  const old = report.filter(n => n.tagName === "IMG" || n.tagName === "A");
+  for (const n of old) n.getAttribute = name => n[name];
+  fresh.run("document").querySelectorAll = selector => selector === "img[src], a[href]" ? old : [];
+  regular.mac_reader_only = regular.identity_queue.mac_reader_only = true;
+  regular.identity_queue.external_reader = false;
+  for (const [otherKey,otherPath] of [["other",previousPath],[previousKey,"/different"]]) {
+    regular.home.source.key = otherKey;
+    regular.library = otherPath;
+    await assert.rejects(fresh.run("refresh(true)"), /Reload/);
+    assert.ok(fresh.run("libraryChanged && !macSession && !state.mac_reader_only"));
+    assert.equal(fresh.run("state.home.source.key"),previousKey);
+    assert.equal(fresh.run("state.library"),previousPath);
+    assert.ok(old.every(n => !(n.tagName === "IMG" ? n.src : n.href).includes("library_key")));
+  }
+  regular.home.source.key = previousKey;
+  regular.library = previousPath;
+  await fresh.run("refresh(true)");
+  assert.ok(fresh.run("state.mac_reader_only && !disconnected()"));
+  const pin = "mac_reader_only=1&library_key=" + encodeURIComponent(previousKey);
+  assert.ok(old.every(n => (n.tagName === "IMG" ? n.src : n.href).endsWith("?" + pin)));
+  report.find(n => n.className === "cal-strip").onclick();
+  assert.equal(fresh.$("lightboximg").src, "/api/calibration/one/pass/raw_1.png?" + pin);
+  const digest = "/image/scans/file.jpg?t=0-&" + pin + "&sha256=" + "a".repeat(64);
+  fresh.run("openLightbox")(digest,"Image evidence");
+  assert.equal(fresh.$("lightboximg").src,digest);
 }
 
 // Re-evaluate the real bundle in a new tab. Only browser storage and the

@@ -159,7 +159,7 @@ function faceComparison(data, photos, names, titles, pick, order) {
     if (load) {
       render();
       const image = new Image(), info = pair.faces[other];
-      image.src = photos[other];
+      image.src = libraryAssetUrl(photos[other]);
       try {
         await image.decode();
         if (image.naturalWidth !== info.width || image.naturalHeight !== info.height) throw new Error("Scan changed");

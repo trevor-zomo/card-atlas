@@ -447,7 +447,7 @@ function calibrationCorners(base, page) {
     loading = true;
     grid.replaceChildren("Loading corners…");
     const image = new Image();
-    image.src = base + "source_" + page.number + ".png";
+    image.src = libraryAssetUrl(base + "source_" + page.number + ".png");
     try {
       await image.decode();
       if (!panel.isConnected) return;
@@ -485,6 +485,7 @@ function renderCalibrationReport() {
   box.replaceChildren();
   if (!r) return;
   const base = "/api/calibration/" + r.session + "/" + r.id + "/";
+  const asset = name => libraryAssetUrl(base + name);
   const list = h("select", { ariaLabel: "Inspect a saved pass", onchange: event => {
     calShown = event.target.value;
     calPosition = 1;
@@ -492,7 +493,7 @@ function renderCalibrationReport() {
   } }, ...[...runs].reverse().map(run => h("option", { value: run.id }, calRunLabel(run) + " · " + calDate(run.captured))));
   list.value = r.id;
   box.append(h("div", { className: "cal-head" }, h("h3", {}, "Saved pass"),
-    h("a", { href: base + "report.json" }, "Download report")), list);
+    h("a", { href: asset("report.json") }, "Download report")), list);
   if (!r.sourceFailed && r.driver?.overscan_requested) {
     const area = r.driver.verified_window_px;
     const confirmation = area ? "Epson confirmed " + calModes[r.driver.mode] + " and a " +
@@ -579,7 +580,7 @@ function renderCalibrationReport() {
       h("strong", {}, "Page " + p.number + (p.side ? " · " + p.side : "")),
       h("span", { className: "pill " + (calClear(p) ? "good" : "warn") }, calFaceLabel(p))));
     if (cut && p.flagged !== undefined) {
-      const src = base + "crop_" + p.number + ".jpg";
+      const src = asset("crop_" + p.number + ".jpg");
       const alt = "Full saved crop · Page " + p.number;
       face.append(h("button", { type: "button", className: "cal-card-view", onclick: () => openLightbox(src, alt) },
         h("img", { src, alt })));
@@ -587,7 +588,7 @@ function renderCalibrationReport() {
     if (p.raw) {
       for (const [image, measurement, label] of [["raw", p.raw, "Incoming page"], ["saved", p.saved, "Saved crop"]]) {
         if (image === "saved" && p.flagged === undefined) continue;
-        const src = base + image + "_" + p.number + ".png";
+        const src = asset(image + "_" + p.number + ".png");
         const value = measurement ? (measurement.tight_mm ?? measurement.mm).toFixed(2) + " mm" : "Unclear";
         const caption = "Page " + p.number + " · " + label + " · " + p.end + " end";
         face.append(h("div", { className: "cal-measure" }, label, h("strong", {}, value)),
@@ -653,24 +654,24 @@ function renderCalibrationReport() {
     }
     if (p.corners != null) face.append(h("strong", {}, p.corners + " of 4 corners measured"));
     if (p.corner_views) face.append(calibrationCorners(base, p));
-    const pageFile = base + "page_" + String(p.number).padStart(4, "0");
+    const pageFile = "page_" + String(p.number).padStart(4, "0");
     const links = h("div", { className: "cal-links" },
-      h("a", { href: pageFile + ".tif" }, "Raw TIFF"));
+      h("a", { href: asset(pageFile + ".tif") }, "Raw TIFF"));
     if (p.raw) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
-      openLightbox(base + "source_" + p.number + ".png", "Page " + p.number + " · As scanned · Original angle and pixels")
+      openLightbox(asset("source_" + p.number + ".png"), "Page " + p.number + " · As scanned · Original angle and pixels")
     }, "View as scanned"));
     if (p.surround) links.append(h("button", { type: "button", className: "ghost small", onclick: () =>
-      openLightbox(base + "surround_" + p.number + ".png", "Page " + p.number + " · Up to 10 mm · Original pixels")
+      openLightbox(asset("surround_" + p.number + ".png"), "Page " + p.number + " · Up to 10 mm · Original pixels")
     }, "View wider frame"));
     const transfer = r.driver?.pages?.[p.number - 1];
     if (transfer?.transfer === "JPEG") {
-      links.append(h("a", { href: pageFile + ".jpg" }, "Scanner JPEG"));
+      links.append(h("a", { href: asset(pageFile + ".jpg") }, "Scanner JPEG"));
       if ("jpeg_table_match" in transfer) face.append(h("p", { className: "hint" },
         (transfer.jpeg_table_match ? "JPEG tables match quality " + transfer.jpeg_table_match : "Unrecognized JPEG tables") +
         (transfer.jpeg_sampling ? " · " + transfer.jpeg_sampling + " color sampling" : "")));
     }
     if (p.flagged !== undefined || p.protection) links.append(h("button", { type: "button", className: "ghost small",
-      onclick: () => openLightbox(base + "crop_" + p.number + ".jpg", "Page " + p.number + " · Saved crop") }, "View crop"));
+      onclick: () => openLightbox(asset("crop_" + p.number + ".jpg"), "Page " + p.number + " · Saved crop") }, "View crop"));
     face.append(links);
     faces.append(face);
   }

@@ -616,7 +616,8 @@ async function loadFindings(card, side, figure, category = "all") {
     if (report.side !== side) throw new Error("Scan side changed");
     // Use the exact file that was inspected, including for the magnifier.
     const image = new Image();
-    image.src = imageUrl(card, side) + "&sha256=" + report.image_sha256;
+    const src = imageUrl(card, side) + "&sha256=" + report.image_sha256;
+    image.src = src;
     await image.decode();
     if (session !== activeEvidence) return;
     if (image.naturalWidth !== report.width || image.naturalHeight !== report.height)
@@ -626,7 +627,7 @@ async function loadFindings(card, side, figure, category = "all") {
     image.alt = nice(card.player) + " · " + side + " scan";
     const wrap = figure.querySelector(".scan-wrap");
     wrap.replaceChildren(image);
-    wrap.onclick = () => openLightbox(image.src, image.alt);
+    wrap.onclick = () => openLightbox(src, image.alt);
     if (typeof ResizeObserver !== "undefined") {
       session.observer = new ResizeObserver(() => positionMarkers(session));
       session.observer.observe(figure);

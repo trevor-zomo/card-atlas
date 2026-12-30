@@ -140,6 +140,62 @@ def test_library_initialization_failure_releases_reserved_port(tmp_path, monkeyp
         replacement.bind(reserved[0])
 
 
+def test_mac_assets_stay_with_the_selected_reader_and_library(tmp_path, monkeypatch, serve_library):
+    """Image, download and report links cannot attach request headers of their own."""
+    monkeypatch.setattr(reader_pipe, "installed", lambda: tmp_path / "fixture")
+    calls = []
+
+    def asset(address, resource, query="", extra=None):
+        url = urlsplit(address)
+        conn = HTTPConnection(url.hostname, url.port, timeout=5)
+        try:
+            args = ("&" if "?" in resource else "?") + query if query else ""
+            conn.request("GET", resource + args, headers=extra or {})
+            reply = conn.getresponse()
+            return reply.status, reply.read()
+        finally:
+            conn.close()
+
+    def content(*args, **kwargs):
+        calls.append((args, kwargs))
+        return b"selected file"
+
+    def fixtures(api):
+        monkeypatch.setattr(api, "image", lambda path, width: (content(path, width), "tag"))
+        monkeypatch.setattr(api, "corner_image", lambda *args: (content(*args), "tag"))
+        monkeypatch.setattr(api, "original_image", content)
+        monkeypatch.setattr(api, "submission_csv", content)
+        monkeypatch.setattr(app_http.calibration, "source_view", content)
+
+    links = ["/image/Box/front.jpg?w=100&v=1", "/image/corner/box/front/tl",
+             "/image/original/box/front", "/api/submission.csv", "/api/calibration/box/run/source_1.png"]
+    with serve_library(tmp_path / "original", mac_reader_only=True) as (api, address):
+        fixtures(api)
+        key = request(api, "/api/ping")[1]["library_key"]
+        query = "mac_reader_only=1&library_key=" + key
+        for link in links:
+            assert asset(address, link, query) == (200, b"selected file")
+        assert calls[0] == (("Box/front.jpg", 100), {})
+        assert len(calls) == len(links)
+        calls.clear()
+        for bad in ["mac_reader_only=1", "library_key=" + key, "mac_reader_only=0&library_key=" + key,
+                    query + "&library_key=", query + "&mac_reader_only=1", query + "other"]:
+            code, body = asset(address, links[0], bad, {"If-None-Match": "tag"})
+            assert code == 409 and json.loads(body)["library_changed"]
+        for headers in [{"X-Card-Library": "other"}, {"X-Card-Mac-Reader-Only": "0"}]:
+            assert asset(address, links[-1], query, headers)[0] == 409
+        assert not calls
+    for folder, reader in [("original", False), ("elsewhere", True)]:
+        with serve_library(tmp_path / folder, mac_reader_only=reader) as (api, address):
+            fixtures(api)
+            for link in links:
+                code, body = asset(address, link, query)
+                assert code == 409 and json.loads(body)["library_changed"]
+            assert not calls
+            assert asset(address, links[0]) == (200, b"selected file")
+            calls.clear()
+
+
 def test_displaced_reader_clients_cannot_touch_regular_state_or_launch_work(tmp_path, monkeypatch, serve_library):
     def blocked(*args, **kwargs):
         pytest.fail("a request reached the replacement library")

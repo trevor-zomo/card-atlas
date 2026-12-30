@@ -275,12 +275,25 @@ def make_handler(app: CardApp, check_host: bool = True,
             try:
                 if not self._allowed():
                     raise ApiError("Not allowed from here", HTTPStatus.FORBIDDEN)
-                if not self._authorized(urllib.parse.urlsplit(self.path)):
+                url = urllib.parse.urlsplit(self.path)
+                if not self._authorized(url):
                     raise ApiError("Authorization required", HTTPStatus.UNAUTHORIZED)
                 # A replacement server can have the same address, filenames and card versions.
                 # Verify the source the user saw before dispatching a request for that library.
                 expected = self.headers.get("X-Card-Library")
                 reader_only = self.headers.get("X-Card-Mac-Reader-Only")
+                # Direct links and lazy images do not send our JSON headers. Match
+                # their session before selecting a file or checking its ETag.
+                if url.path.startswith(("/image/", "/api/calibration/")) or url.path == "/api/submission.csv":
+                    query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                    if "mac_reader_only" in query or "library_key" in query:
+                        keys = query.get("library_key", [])
+                        if (query.get("mac_reader_only") != ["1"] or len(keys) != 1
+                                or reader_only not in (None, "1") or expected not in (None, keys[0])):
+                            self._json({"library_changed": True, "error": "Reopen the file from this library."},
+                                       HTTPStatus.CONFLICT)
+                            return
+                        expected, reader_only = keys[0], "1"
                 if reader_only is not None and (reader_only != "1" or not expected or not app.mac_reader_only):
                     # Even a GET for jobs or state can check a configured model.
                     # A reader-only tab must not trigger that on a replacement server.
