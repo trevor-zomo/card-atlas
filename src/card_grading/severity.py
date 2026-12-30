@@ -123,6 +123,8 @@ def explain(looks, centre, dpi, cut_off, pair, baseline):
     if dpi < condition.FINE_DPI:
         constraints.append(f"{dpi:g} dpi cannot distinguish a 10 from a 9.")
     for side, look in looks.items():
+        if look and look.provisional:
+            constraints.append(f"Possible {side} corner wear is provisional. Check the original before relying on it.")
         if look and (side == "front" or cut_off) and 0 < len(look.confirmed_corners) < len(condition.CORNERS):
             constraints.append(f"Only {len(look.confirmed_corners)} of 4 {side} corners measured.")
     sensitive = _sensitivity(looks, centre, dpi, cut_off, baseline) if baseline is not None else []

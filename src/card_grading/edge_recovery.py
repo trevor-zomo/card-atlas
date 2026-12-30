@@ -245,6 +245,8 @@ def face(image, view, outline, plan, *, controls=False):
     strips = _strips(rgb, scale, field) if usable else {}
     hidden = _strips(rgb, scale, field, hide=True) if controls and usable else {}
     result = {"edges": {}, "corners": {}, "excluded_edge": view.get("cut_edge")}
+    if len(view.get("cut_edge_candidates", ())) > 1:
+        result.update(excluded_edge=None, cut_edge_candidates=view["cut_edge_candidates"])
 
     def source(x, y):
         x, y = float(x + .5), float(y + .5)
@@ -304,18 +306,26 @@ def _sensitive(looks, baseline):
     """Could a single unseen tip just beyond the grade-7 setback limit lower this ceiling?"""
     if baseline is None:
         return []
+
+    def lowers_limit(side, original, name, source):
+        value = max(source.get(name, 0.), condition.CORNER_LIMITS[7] + .01)
+        trial = replace(original, wear=source | {name: value}, provisional=original.provisional - {name})
+        caps = condition.measurement_caps(side, trial)
+        return any(metric == "wear" and cap < baseline for (metric, _), cap in caps.items())
+
     affected = []
     for side, look in looks.items():
         missing = [name for name in condition.CORNERS if look is None or name not in look.confirmed_corners]
         if not missing:
             continue
-        # On a given face the wear allowance is invariant to location. Test a
-        # single missing location, without feeding an assumed value to grading.
-        name = missing[0]
-        trial = look or condition.Look(None, "", {}, {}, {})
-        wear = trial.wear | {name: condition.CORNER_LIMITS[7] + .01}
-        caps = condition.measurement_caps(side, replace(trial, wear=wear))
-        if min(cap for (metric, _), cap in caps.items() if metric == "wear") < baseline:
+        # Assess each location without erasing worse possible wear. Check
+        # confirmed tips separately so clean provisional sites cannot grant a
+        # one-corner allowance. These trials never become measurements.
+        original = look or condition.Look(None, "", {}, {}, {})
+        confirmed = {name: original.wear[name] for name in original.confirmed_corners}
+        sources = (confirmed, original.wear) if original.provisional else (confirmed,)
+
+        if any(lowers_limit(side, original, name, source) for name in missing for source in sources):
             affected.append(side)
     return affected
 

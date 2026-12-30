@@ -96,7 +96,10 @@ def _summarize(looks, readings, centre, dpi, cut_off):
     """Preserve marks, centering, coverage, resolution and the one-corner allowance."""
     baseline = severity.scan_ceiling(looks, centre, dpi, cut_off)
     tested = [r for r in readings if r["fits"]]
-    incomplete = any(r["wear"] is not None and not r["fits"] for r in readings)
+    # A possible tip may still cap the assessment, even if it has no
+    # independent fit. A tight interval for the other tips cannot bound it.
+    provisional = any(look and look.provisional for look in looks.values())
+    incomplete = provisional or any(r["wear"] is not None and not r["fits"] for r in readings)
     low = high = median = None
     if baseline is not None and tested:
         # A larger setback cannot loosen a wear limit. Re-score the endpoints
@@ -107,6 +110,8 @@ def _summarize(looks, readings, centre, dpi, cut_off):
         for r in tested:
             r["less"] = _trial(looks, [r], "low", centre, dpi, cut_off)
             r["more"] = _trial(looks, [r], "high", centre, dpi, cut_off)
+    if provisional:
+        low = high = median = None
     if baseline is None:
         status = "unavailable"
     elif not tested or low is None or high is None or incomplete:
