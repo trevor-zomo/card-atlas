@@ -1067,11 +1067,11 @@ extension AppStore {
 
     public func gradingHistoryKey(for card: Card) -> [String] {
         card.gradingHistoryKey(source: collectionSource, imageVersion: imageVersions[card.cardId] ?? 0,
-                               online: connectionStatus.isOnline, ownershipIssue: sharedImageIssue(for: card))
+                               online: connectionStatus.isOnline, ownershipIssue: reviewActionIssue(for: card))
     }
 
     public func gradingHistoryAccess(_ history: GradingHistory, for card: Card) -> GradingHistory.Access? {
-        history.access(for: card, ownershipIssue: sharedImageIssue(for: card))
+        history.access(for: card, ownershipIssue: reviewActionIssue(for: card))
     }
 
     /// Never promote another copy based on a stale or disputed leader.
@@ -1094,20 +1094,20 @@ extension AppStore {
     }
 
     public func canMeasureCard(_ card: Card) -> Bool {
-        !card.isProtected && !card.frontFile.isEmpty && !hasDecisionHold(for: card)
+        !card.isProtected && !card.frontFile.isEmpty && reviewActionIssue(for: card) == nil
     }
 
     public func canRequestAIGrade(for card: Card) -> Bool {
-        card.canRequestAIGrade && !card.pendingMatch && !hasDecisionHold(for: card)
+        card.canRequestAIGrade && !card.pendingMatch && reviewActionIssue(for: card) == nil
     }
 
     public func canBatchAIGrade(for card: Card) -> Bool {
-        card.canBatchAIGrade && !card.pendingMatch && !hasDecisionHold(for: card)
+        card.canBatchAIGrade && !card.pendingMatch && reviewActionIssue(for: card) == nil
     }
 
     public func canTransformScan(_ card: Card) -> Bool {
         positionConflictIssue(for: card) == nil && sharedImageIssue(for: card) == nil
-            && pendingReadIssue(for: card.cardId) == nil
+            && copyReadIssue(for: card.cardId, card: card) == nil
     }
 
     public var unreadCount: Int {
@@ -1792,12 +1792,15 @@ extension AppStore {
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
         guard canDispatchReaderWork(cardID: cardId), let card = card(withId: cardId),
               canRequestAIGrade(for: card), !aiGradingCardIds.contains(cardId) else { return false }
+        let source = collectionSource
+        let imageVersion = imageVersions[cardId] ?? 0
         aiGradingCardIds.insert(cardId)
         defer { if isCurrent(client) { aiGradingCardIds.remove(cardId) } }
         do {
             let updated = try await client.aiGradeCard(cardId)
-            guard isCurrent(client), updated.cardId == cardId, canDispatchReaderWork(cardID: cardId),
-                  self.card(withId: cardId) == card, sharedImageIssue(for: card) == nil else { return false }
+            guard isCurrent(client), collectionSource == source, (imageVersions[cardId] ?? 0) == imageVersion,
+                  updated.cardId == cardId, canDispatchReaderWork(cardID: cardId),
+                  self.card(withId: cardId) == card, canRequestAIGrade(for: card) else { return false }
             let totalsChanged = replaceCard(updated)
             await saveEditedSnapshot(from: client, refresh: totalsChanged)
             return isCurrent(client) && updated.hasAIGrade

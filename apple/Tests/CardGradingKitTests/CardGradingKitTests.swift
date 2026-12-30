@@ -3494,4 +3494,42 @@ extension CardGradingKitTests {
         #expect(linkedAccess.warning.contains("A_rescan back · Z front"))
         #expect(!linkedAccess.canSubmit && !linkedAccess.canReturn && linkedAccess.canVoid)
     }
+
+    @Test("An open PSA editor notices a pending read or a hold on a linked capture")
+    @MainActor func historyTracksDecisionsAcrossCopies() throws {
+        let suite = "CardGradingTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults)
+        let clean = try returnCard(["grading_status": "submitted", "grading_conflict": ""], omit: ["review_summary", "location"])
+        let pending = try returnedHistory(["blocked": ""], record: ["id": "pending", "card_id": "A", "status": "submitted"])
+        var peer = Card(cardId: "R", batch: "box01", sameAs: "A", duplicate: "rescan")
+        store.state.cards = [clean, peer]
+        let key = store.gradingHistoryKey(for: clean)
+        #expect(store.gradingHistoryAccess(pending, for: clean)?.canReturn == true)
+        func held() throws {
+            let access = try #require(store.gradingHistoryAccess(pending, for: clean))
+            #expect(!access.warning.isEmpty && !access.canReturn && access.canVoid)
+            #expect(store.gradingHistoryKey(for: clean) != key)
+        }
+        store.deviceReadingCardIds.insert(peer.cardId)
+        try held()
+        store.deviceReadingCardIds.removeAll()
+        peer.gradeReview = try JSONDecoder().decode(GradeReview.self, from: Data(#"{"action":"verify","ai_paused":true}"#.utf8))
+        store.state.cards = [clean, peer]
+        try held()
+        peer.gradeReview = nil
+        peer.positionConflict = true
+        store.state.cards = [clean, peer]
+        try held()
+        peer.positionConflict = nil
+        peer.gradingStatus = "conflict"
+        peer.gradingConflict = "Two submissions need review"
+        store.state.cards = [clean, peer]
+        try held()
+        peer.duplicate = ""
+        store.state.cards = [clean, peer]
+        #expect(store.gradingHistoryKey(for: clean) == key)
+        #expect(store.gradingHistoryAccess(pending, for: clean)?.canReturn == true)
+    }
 }

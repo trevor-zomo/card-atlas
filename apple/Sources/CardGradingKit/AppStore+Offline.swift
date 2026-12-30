@@ -189,15 +189,7 @@ extension AppStore {
               target == RescanTarget(card, library: state.library, step: target.step) else {
             return "The original copy is no longer available for this rescan. Check \(target.cardID) in the library."
         }
-        if let issue = sharedImageIssue(for: card) {
-            return issue
-        }
-        if card.gradeReview?.action == "verify" {
-            return "Check the scan pair before preparing a second look."
-        }
-        if card.hasGradingConflict || card.gradingStatus?.isEmpty == false {
-            return "Submitted or graded cards can’t have a grading rescan."
-        }
+        if let issue = rescanBlockReason(for: card) { return issue }
         if draft.guided || target.step != nil {
             guard let step = target.step, step == state.rescanSession?.step,
                   state.rescanSession?.current?.cardID == target.cardID, state.rescanSession?.current?.phase == .ready else {
@@ -569,9 +561,7 @@ extension AppStore {
         let items = Dictionary((state.identityQueue?.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let targets = state.cards.filter { card in
             let item = items[card.id]
-            guard !card.hasPositionConflict, !CardLogic.isRescan(card),
-                  card.gradeReview?.action != "verify", !macReadPending(for: card.id),
-                  sharedImageIssue(for: card) == nil, card.readBy != "hand",
+            guard !CardLogic.isRescan(card), deviceReadIssue(for: card) == nil, card.readBy != "hand",
                   scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
                 return false
             }
@@ -703,8 +693,8 @@ extension AppStore {
             showToast("Offline \u{2014} connect to the server to read a card")
             return false
         }
-        guard let card = card(withId: cardId), !card.hasPositionConflict else { return false }
-        if let issue = sharedImageIssue(for: card) {
+        guard let card = card(withId: cardId) else { return false }
+        if let issue = deviceReadIssue(for: card) {
             showToast(issue)
             return false
         }
@@ -714,12 +704,7 @@ extension AppStore {
             showToast("This card was edited by hand \u{2014} edit details to change it")
             return false
         }
-        if macReadPending(for: cardId) {
-            showToast("Check Jobs and refresh before starting another read.")
-            return false
-        }
-        if card.gradeReview?.action == "verify"
-            || (card.pendingMatch && card.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+        if card.pendingMatch && card.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
             showToast("Check both scans before reading this card again.")
             return false
         }
@@ -793,8 +778,7 @@ extension AppStore {
                              staging: Bool, client: APIClient) async throws -> ReadOutcome {
         @MainActor func checkSnapshot() throws {
             guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
-            guard self.card(withId: card.id) == card, !macReadPending(for: card.id),
-                  card.gradeReview?.action != "verify", sharedImageIssue(for: card) == nil,
+            guard self.card(withId: card.id) == card, deviceReadIssue(for: card) == nil,
                   state.identityQueue?.items.first(where: { $0.id == card.id }) == item else {
                 throw APIError.httpError(409, "This card changed during reading. Refresh and check both scans.")
             }
@@ -846,14 +830,21 @@ extension AppStore {
         return .identified(updated)
     }
 
+    /// Do not block the current read on its own in-flight flag or an unsaved pair warning.
+    /// The save path permits only another disagreement while that warning is outstanding.
+    private func deviceReadIssue(for card: Card) -> String? {
+        if macReadPending(for: card.id) { return "Check Jobs and refresh before starting another read." }
+        return decisionHoldReason(for: card) ?? copyReadIssue(for: card.id, card: card, excludingSelf: true)
+    }
+
     /// One-sided cards are legitimate. A missing response for one side of a known pair is not.
     func deviceReadImages(_ card: Card, client: APIClient) async -> (Data?, Data?)? {
         guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled,
-              !macReadPending(for: card.id), card.gradeReview?.action != "verify" else { return nil }
+              deviceReadIssue(for: card) == nil else { return nil }
         let front = await fetchScanBytesForReading(card.frontFile, client: client)
         let back = await fetchScanBytesForReading(card.backFile, client: client)
         guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled,
-              !macReadPending(for: card.id), card.frontFile.isEmpty || front != nil, card.backFile.isEmpty || back != nil,
+              deviceReadIssue(for: card) == nil, card.frontFile.isEmpty || front != nil, card.backFile.isEmpty || back != nil,
               front != nil || back != nil else { return nil }
         return (front, back)
     }

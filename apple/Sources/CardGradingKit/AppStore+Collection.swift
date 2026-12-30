@@ -235,17 +235,13 @@ extension AppStore {
     /// or a linked scan on hold while a measurement dialog is open.
     public func measurementDecisionIssue(_ action: MeasurementDecision, cardIDs: [String]) -> String? {
         for id in cardIDs {
-            let card = card(withId: id)
-            if card?.hasPositionConflict == true {
+            if positionConflictIssue(for: id) != nil {
                 return "Review feeder positions before changing these measurements."
             }
             // Keeping or undoing an estimate is still possible on an individual held row.
             guard action == .apply || cardIDs.count > 1 else { continue }
-            if let issue = sharedImageIssue(for: id) { return issue }
-            guard let card else { return "Reload this review to check the card before applying measurements." }
-            if card.gradeReview?.action == "verify" {
-                return "Compare both faces of \(id) in Scan repair before changing these measurements."
-            }
+            guard let card = card(withId: id) else { return "Reload this review to check the card before applying measurements." }
+            if let issue = reviewActionIssue(for: card) { return issue }
         }
         return nil
     }

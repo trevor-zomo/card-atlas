@@ -625,14 +625,14 @@ extension AppStore {
         if let issue = sharedImageIssue(for: card) {
             return issue
         }
-        if hasVerifyHold(for: card) || pendingReadIssue(for: card.id) != nil {
+        if hasVerifyHold(for: card) || copyReadIssue(for: card.id, card: card) != nil {
             return "Check the scan pair before preparing a rescan."
         }
         if card.isProtected || current?.isProtected == true {
             return "Grading rescans require loose-card images."
         }
         if activeGradingConflictIssue(for: card) != nil
-            || card.gradingStatus?.isEmpty == false || current?.gradingStatus?.isEmpty == false {
+            || linkedMembers(for: card.id, card: card).contains(where: { $0.gradingStatus?.isEmpty == false }) {
             return "Submitted or graded cards can’t have a grading rescan."
         }
         if let current {
@@ -673,14 +673,16 @@ extension AppStore {
     public func requiresNonFeederCapture(_ card: Card) -> Bool {
         if let current = state.rescanSession?.current, current.cardID == card.cardId,
            current.feederAllowed != true { return true }
-        if card.feederHold?.isEmpty == false || card.hasUnconfirmedPrice || card.automaticGradingPaused
-            || card.hasSharedImage || sharedImageIssue(for: card) != nil
-            || card.gradeReview?.action == "verify"
-            || card.hasGradingConflict || card.gradingStatus?.isEmpty == false || !card.setAside.isEmpty
-            || card.keptApart == "yes" || card.worthGrading || CardLogic.triageStatus(of: card) == .submit { return true }
+        if reviewActionIssue(for: card) != nil { return true }
         let threshold = state.settings.keepValue > 0 ? state.settings.keepValue : LibrarySettings.defaults.keepValue
-        return [card.value, card.worth, card.priceUngraded, card.priceDearest].compactMap(CardLogic.amount)
-            .contains { $0 >= threshold }
+        return linkedMembers(for: card.id, card: card).contains { member in
+            if member.feederHold?.isEmpty == false || member.hasUnconfirmedPrice || member.automaticGradingPaused
+                || member.hasSharedImage || member.hasGradingConflict || member.gradingStatus?.isEmpty == false
+                || !member.setAside.isEmpty || member.keptApart == "yes" || member.worthGrading
+                || CardLogic.triageStatus(of: member) == .submit { return true }
+            return [member.value, member.worth, member.priceUngraded, member.priceDearest].compactMap(CardLogic.amount)
+                .contains { $0 >= threshold }
+        }
     }
 
     private func feederPass(_ purpose: FeederPurpose) -> FeederPass? {
@@ -864,6 +866,20 @@ extension AppStore {
             return "Wait for the on-device read of \(id) to finish."
         }
         return nil
+    }
+
+    /// Reads and decisions concern the same physical copy. An unresolved reading on
+    /// a linked pass also holds its owner. A look-alike alone never links two copies.
+    func copyReadIssue(for id: String, card: Card? = nil, excludingSelf: Bool = false) -> String? {
+        if !excludingSelf, let issue = pendingReadIssue(for: id) { return issue }
+        for member in linkedMembers(for: id, card: card) where member.cardId != id {
+            if let issue = pendingReadIssue(for: member.cardId) { return issue }
+        }
+        return nil
+    }
+
+    func reviewActionIssue(for card: Card) -> String? {
+        decisionHoldReason(for: card) ?? copyReadIssue(for: card.id, card: card)
     }
 
     private static func directedReadSummary(for job: JobStatus, scanID: String) -> (message: String, detail: String) {
@@ -1326,7 +1342,7 @@ extension AppStore {
               pair.allSatisfy({ card in
                   !card.cardId.contains("..") && card.cardId.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil &&
                   !card.hasPositionConflict && !card.isProtected && !card.hasSharedImage &&
-                  card.gradeReview?.action != "verify" && canDispatchReaderWork(cardID: card.cardId) &&
+                  canDispatchReaderWork(cardID: card.cardId) &&
                   !card.frontFile.isEmpty && !card.backFile.isEmpty
               }), Set(pair.flatMap { [$0.frontFile, $0.backFile] }).count == 4 else { return nil }
         let stamps = version.split(separator: ".")
@@ -1364,11 +1380,11 @@ extension AppStore {
             guard seen.insert(row.id).inserted else { return nil }
             guard row.canReadLocal == true, row.status == .waiting, row.canRead, !row.read, row.checkPair != true,
                   row.sharedImage != true, row.pageDispute != true,
-                  !card.hasSharedImage, sharedImageIssue(for: card) == nil,
+                  !card.hasSharedImage, reviewActionIssue(for: card) == nil,
                   !row.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !row.id.contains(".."), row.id.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil,
                   !card.hasPositionConflict, !CardLogic.isRescan(card), !card.isProtected,
-                  card.gradeReview?.action != "verify", card.cardCode.isEmpty, card.readBy.isEmpty, card.priceProduct != "entered by hand",
+                  card.cardCode.isEmpty, card.readBy.isEmpty, card.priceProduct != "entered by hand",
                   !card.frontFile.isEmpty, !card.backFile.isEmpty, card.frontFile != card.backFile else { continue }
             if let item {
                 guard row.matchesDetail(item) else { return nil }
@@ -1488,15 +1504,7 @@ extension AppStore {
                 ? "The external reader is disabled. Reload Identification."
                 : "The external reader is disabled for this session. Refresh and use a local reader or enter details manually.")
         }
-        if let cardID {
-            if let issue = card(withId: cardID)?.positionIssue {
-                throw APIError.httpError(409, issue)
-            }
-            if let issue = sharedImageIssue(for: cardID) {
-                throw APIError.httpError(409, issue)
-            }
-        }
-        if let cardID, let issue = pendingReadIssue(for: cardID) {
+        if let cardID, let issue = decisionHoldReason(for: cardID) ?? copyReadIssue(for: cardID) {
             throw APIError.httpError(409, issue)
         }
         guard canDispatchReaderWork(batch: batch, cardID: cardID) else {
@@ -1978,9 +1986,8 @@ extension AppStore {
     func canDispatchReaderWork(batch: String = "", cardID: String? = nil) -> Bool {
         guard !isReadingOnDevice, !startingMacRead, macReadSnapshotIsCurrent else { return false }
         if let cardID {
-            return pendingReadIssue(for: cardID) == nil && card(withId: cardID)?.gradeReview?.action != "verify"
+            return copyReadIssue(for: cardID) == nil && decisionHoldReason(for: cardID) == nil
                 && state.identityQueue?.items.first(where: { $0.id == cardID })?.checkPair != true
-                && sharedImageIssue(for: cardID) == nil
         }
         var unresolved = deviceReadingCardIds.union(unsavedPairReviews.keys)
         for entry in directedMacReads.values where entry.target.source == collectionSource
@@ -2055,21 +2062,11 @@ extension AppStore {
 
     public func startMeasurementPreview(_ scope: MeasurementScope) async throws -> JobStatus {
         if case .card(let id) = scope {
-            if let card = card(withId: id) {
-                if let issue = card.positionIssue {
-                    throw APIError.httpError(409, issue)
-                }
-                if card.isProtected {
-                    throw APIError.httpError(409, "Automatic grading is paused for protected cards.")
-                }
-                if let issue = sharedImageIssue(for: card) {
-                    throw APIError.httpError(409, issue)
-                }
-                if card.gradeReview?.action == "verify" {
-                    throw APIError.httpError(409, "Compare both faces in Scan repair before measuring.")
-                }
-            } else if let issue = sharedImageIssue(for: id) {
+            if let issue = decisionHoldReason(for: id) ?? copyReadIssue(for: id) {
                 throw APIError.httpError(409, issue)
+            }
+            if card(withId: id)?.isProtected == true {
+                throw APIError.httpError(409, "Automatic grading is paused for protected cards.")
             }
         }
         guard canDispatchReaderWork(batch: scope.parameters["batch"] ?? "", cardID: scope.parameters["card_id"]) else {

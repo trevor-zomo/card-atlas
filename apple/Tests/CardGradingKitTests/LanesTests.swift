@@ -6314,6 +6314,52 @@ struct LanesTests {
         }
     }
 
+    @Test("A linked hold stops feeder offers, measurements and reads without blocking an unrelated look-alike")
+    @MainActor func linkedPassReviewActions() async throws {
+        try await withStore { store in
+            try prepareRead(store, Self.crossed())
+            let owner = store.state.cards[0]
+            var peer = Card(cardId: "R", batch: "two", sameAs: owner.id, duplicate: "")
+            peer.protection = "sleeve"
+            store.state.cards.append(peer)
+            #expect(!store.requiresNonFeederCapture(owner))
+            peer.duplicate = "rescan"
+            store.state.cards = [owner, peer]
+            #expect(store.requiresNonFeederCapture(owner))
+            #expect(store.canPrepareRescan(owner))
+            peer.protection = ""
+            peer.gradingStatus = "submitted"
+            store.state.cards = [owner, peer]
+            #expect(store.requiresNonFeederCapture(owner) && !store.canPrepareRescan(owner))
+            peer.gradingStatus = nil
+            store.state.cards = [owner, peer]
+            #expect(!store.requiresNonFeederCapture(owner))
+            #expect(store.canDispatchReaderWork(cardID: owner.id))
+            store.deviceReadingCardIds.insert(peer.id)
+            #expect(!store.canMeasureCard(owner))
+            #expect(!store.canDispatchReaderWork(cardID: owner.id))
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: [owner.id]) != nil)
+            #expect(store.measurementDecisionIssue(.dismiss, cardIDs: [owner.id]) == nil)
+            #expect(store.requiresNonFeederCapture(owner))
+            store.deviceReadingCardIds.removeAll()
+            peer.gradeReview = try JSONDecoder().decode(GradeReview.self, from: Data(#"{"action":"verify","ai_paused":true}"#.utf8))
+            store.state.cards = [owner, peer]
+            #expect(!store.canDispatchReaderWork(cardID: owner.id))
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: [owner.id]) != nil)
+            #expect(store.measurementDecisionIssue(.undo, cardIDs: [owner.id]) == nil)
+            #expect(store.requiresNonFeederCapture(owner))
+            #expect(!store.canPrepareRescan(owner))
+            await #expect(throws: APIError.self) { _ = try await store.startMeasurementPreview(.card(owner.id)) }
+            #expect(await store.readCardOnDevice(owner.id) == false)
+            peer.gradeReview = nil
+            peer.positionConflict = true
+            store.state.cards = [owner, peer]
+            #expect(store.measurementDecisionIssue(.dismiss, cardIDs: [owner.id]) != nil)
+            #expect(!store.canDispatchReaderWork(cardID: owner.id))
+            #expect(store.requiresNonFeederCapture(owner))
+        }
+    }
+
     @Test("A repair cannot write through an ownership change while loading a face or checking the reader")
     @MainActor func repairOwnershipChanges() async throws {
         try await withStore { store in
