@@ -848,24 +848,40 @@ def test_editing_a_linked_feed_note_cannot_hide_corner_wear(api, decision, capsy
     assert bool(evidence_checks.holds(library, rows, grading=True)) == (decision != "apply")
 
 
-def test_a_removed_intake_warning_cannot_supply_the_lost_tips(api):
+@pytest.mark.parametrize(("edge", "confirmed"), [("", "0"), ("top", "2"), ("bottom", "2")])
+def test_a_removed_intake_warning_cannot_supply_the_lost_tips(api, edge, confirmed):
+    from card_grading import scans
+
     library = api.library
     columns, (card,) = app.read_catalogue(library)
+    # The unmarked fixture is symmetric. Each candidate feed edge leaves two
+    # tips, but no particular tip is visible under both hypotheses. A recorded
+    # edge resolves that ambiguity and must preserve the two trailing tips.
+    if edge:
+        for side in ("front", "back"):
+            key = side + "_file"
+            with Image.open(library / card[key]) as image:
+                scans.mark_edge(image, edge)
+                card[key] = f"images/{side}.jpg"
+                image.save(library / card[key], quality=98, dpi=(600, 600), comment=image.info["comment"])
+        card[scan_backing.MEASURE_MEDIA] = grader.measurement_key(library, card)
     card["note"] = capture.NOTE_CUT_OFF
     app_cards.measure_centering(library, [card])
-    assert card["corners_seen"] == card["back_corners_seen"] == "2"
+    assert card["corners_seen"] == card["back_corners_seen"] == confirmed
     app.write_catalogue(library, columns, [card])
     for note in ("", "check original"):
         api.update_card(card["card_id"], {"note": note})
         _, (current,) = app.read_catalogue(library)
         assert capture.is_cut_off(current) and current["feed_cut_before_edit"] == "cut"
         assert not grader.batch_eligible(current)
-        assert app_cards.measured_row(library, current)["corners_seen"] == "2"
-        assert current["corners_seen"] == current["back_corners_seen"] == "2"
+        measured = app_cards.measured_row(library, current)
+        assert measured["corners_seen"] == measured["back_corners_seen"] == confirmed
+        assert current["corners_seen"] == current["back_corners_seen"] == confirmed
     api.update_card(card["card_id"], {"note": capture.NOTE_CUT_OFF})
     _, (restored,) = app.read_catalogue(library)
     assert not restored["feed_cut_before_edit"] and capture.is_cut_off(restored)
-    assert restored["corners_seen"] == restored["back_corners_seen"] == "2"
+    assert restored["corners_seen"] == restored["back_corners_seen"] == confirmed
+    assert not grader.batch_eligible(restored)
 
 
 @pytest.mark.parametrize("change", ["turn", "swap", "assess"])
