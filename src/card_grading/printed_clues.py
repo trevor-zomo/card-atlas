@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import re
 import shutil
 import subprocess
 import threading
 from functools import lru_cache
+from http import HTTPStatus
 from pathlib import Path
 
 import cv2
@@ -133,10 +135,15 @@ def _highlight(image, expected, side, series):
 
 
 @lru_cache(maxsize=16)
-def face(path, revision, side, angle, expected, series):
+def face(path, revision, side, angle, expected, series, digest):
     """Cache upright previews by content version. Never modify the stored scans."""
     try:
-        with Image.open(path) as source:
+        # The lock is released while rendering. Only decode the exact
+        # bytes reviewed, even if the file changes before the cache miss.
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ApiError("The scan changed. Reload the review group.", HTTPStatus.CONFLICT)
+        with Image.open(io.BytesIO(raw)) as source:
             source.thumbnail((1400, 1400))
             image = source.convert("RGB").rotate(-angle, expand=True)
     except (OSError, ValueError, Image.DecompressionBombError) as error:
