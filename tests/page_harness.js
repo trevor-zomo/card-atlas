@@ -3738,6 +3738,17 @@ function checkGuideTitles(run) {
     result.results = run(`["pending","saved","dismissed","undone","protected"].map(state =>
       measurementResult({state,old:9,new:9,old_front:"2",old_back:"",front:"3",back:"3",
         reason:"3 corners",previous_reason:"2 corners",level:"moderate",previous_level:"low"}))`);
+    run(`centerContent.replaceChildren();
+      drawRun({id:"mixed",label:"Measurement check",created:"2026-12-29",pending:2,
+        changes:[{card_id:state.cards[0].card_id,state:"pending",old:8,new:10,remeasure:true,reason:"Check the border"},
+                 {card_id:"Z-b",state:"pending",old:7,new:8,reason:"New measurement"}]})`);
+    const mixed = content(getElementById("center-content"));
+    assert.match(mixed, /Measure again/);
+    assert.match(mixed, /Preview saved scans/);
+    assert.match(mixed, /Check the border/);
+    assert.doesNotMatch(mixed, /Proposed 10|Apply 2 changes|Prepare rescan/);
+    assert.equal(mixed.match(/\bApply\b/g)?.length, 1);
+    assert.equal(mixed.match(/Keep current/g)?.length, 2);
     page.fetch = ordinaryFetch;
   }
   if (flags.includes("--workspace") && !errors.length) {

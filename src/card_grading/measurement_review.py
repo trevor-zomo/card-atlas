@@ -41,6 +41,8 @@ REVISION = "measurement_revision"
 FIELDS = (*MEASURE_COLUMNS, REVISION)
 ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
+REMEASURE_CUT = ("The linked preview cannot verify the printed border on a clipped pass. "
+                 "Measure again using the saved scans before applying this change.")
 SITE = re.compile(r"((?:front|back) (?:top|bottom|left|right)(?:-left|-right)? (?:corner|border)) ")
 SCOPES = {"stale": "Older measurements", "waiting": "Waiting cards", "all": "All cards", "card": "One card"}
 
@@ -242,11 +244,31 @@ def _load(library: Path, run_id: str) -> dict:
     return json.loads(summary) | {"changes": json.loads(changes)}
 
 
+def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
+    """Both halves of an old pending review may predate cut-aware centering."""
+    if len(group) < 2 or not any(capture.intake_cut(row) for row in group):
+        return False
+    # The old proposal must supply its own receipts. Never borrow an omitted
+    # column from a later measurement that is already in the catalogue.
+    proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
+    return not evidence_checks.joint_measurement(library, [row | proposed for row in group])
+
+
 def history(library: Path, run_id: str = "") -> dict:
     if not run_id:
         rows = catalogue.review_data(library, "SELECT summary FROM measurement_runs ORDER BY rowid DESC")
         return {"runs": [json.loads(row[0]) for row in rows]}
     run = _load(library, run_id)
+    groups = None
+    for change in run["changes"]:
+        if change["state"] != "pending" or len(change.get("before") or {}) < 2:
+            continue
+        if groups is None:
+            groups = _groups(read_catalogue(library)[1])
+        if _cut_preview_outdated(library, change, groups.get(change["card_id"], [])):
+            # Only project the hold. The archived proposal stays intact and
+            # dismissible, and a new measurement can be taken from the files.
+            change.update(remeasure=True, new=None, reason=REMEASURE_CUT, level="unrated", front="", back="")
     return _summary(run) | {"changes": [{k: v for k, v in c.items() if k not in ("signature", "before", "after")}
                                         for c in run["changes"]]}
 
@@ -388,6 +410,8 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                             raise ApiError("A requested area or its backing is still missing.", HTTPStatus.CONFLICT)
                     if reason := backing_issue(group[0], c["after"]):
                         raise ApiError(reason, HTTPStatus.CONFLICT)
+                    if _cut_preview_outdated(app.library, c, group):
+                        raise ApiError(REMEASURE_CUT, HTTPStatus.CONFLICT)
                 _assign(c, group, run["id"], action == "undo")
             update = columns, rows
         def persist(db):

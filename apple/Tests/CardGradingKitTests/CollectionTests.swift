@@ -7,6 +7,23 @@ import UniformTypeIdentifiers
 
 @Suite("Library work, edits and capture review")
 struct CollectionTests {
+    @Test("A pending linked result can be kept but cannot offer a stale grade")
+    func linkedMeasurementHold() throws {
+        let json = """
+        {"card_id":"A1","batch":"Box","player":"","old":8,"new":10,"reason":"Check the border",
+         "previous_reason":"Observed","level":"high","old_front":"4","old_back":"4","front":"4","back":"4",
+         "state":"pending","locations":[]}
+        """
+        let decoder = JSONDecoder()
+        let normal = try decoder.decode(MeasurementChange.self, from: Data(json.utf8))
+        #expect(normal.canApply && normal.limits.contains("Proposed 10"))
+        let text = json.dropLast() + #","remeasure":true}"#
+        let stale = try decoder.decode(MeasurementChange.self, from: Data(text.utf8))
+        #expect(!stale.canApply && stale.limits == "Measure again")
+        #expect(stale.result.reason == "Check the border")
+        #expect(stale.result.facts == "Saved measurements unchanged" && stale.result.more.isEmpty)
+    }
+
     @Test("Set search, progress and number filters agree across collection views")
     func setBrowse() throws {
         let sets = try JSONDecoder().decode([SetInventory].self, from: Data("""

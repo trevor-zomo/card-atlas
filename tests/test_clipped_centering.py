@@ -10,6 +10,7 @@ from card_grading import (
     app,
     app_cards,
     capture,
+    catalogue,
     centering,
     evidence_checks,
     grader,
@@ -227,6 +228,51 @@ def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path):
         restored = app.read_catalogue(lib)[1]
         assert all(row["centering_top_bottom"] == "59/41" for row in restored)
         assert not any(row.get("scan_grade") for row in api.state()["cards"])
+
+
+@pytest.mark.parametrize("receipt", ["old", "absent", "swapped"])
+def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt):
+    lib = linked(tmp_path, True)
+    with closing(app.CardApp(lib, "", "")) as api:
+        columns, rows = app.read_catalogue(lib)
+        first, second = rows
+        for row in rows:
+            row.update(centering_top_bottom="70/30", centering_worst="70", scan_grade="7")
+        app.write_catalogue(lib, columns, rows)
+        before = app.read_catalogue(lib)[1]
+        _, run = measurement_review.measure(api, before, {first["card_id"]}, "Old proposal", preview=True)
+        saved = measurement_review._load(lib, run["id"])
+        (change,) = saved["changes"]
+        assert change["state"] == "pending"
+        after = change["after"]
+        assert after["centering_top_bottom"] == "68/32"
+        after.update(centering_top_bottom="59/41", centering_worst="59", scan_grade="10")
+        change["new"] = 10
+        old = grader._measurement_tokens(grader.measurement_source(lib, second), second, after)[1]
+        full = grader.measurement_seal(grader.measurement_source(lib, first), first, after)
+        if receipt == "old":
+            after[scan_backing.MEASURE_MEDIA] = "|".join(sorted([old, full]))
+        elif receipt == "absent":
+            after.pop(scan_backing.MEASURE_MEDIA)
+        # The last case keeps the current seals but changes the proposed reading.
+        catalogue.commit_review(lib, lambda db: measurement_review._store(saved, db))
+    with closing(app.CardApp(lib, "", "")) as api:
+        options = dict(run_id=run["id"], card_ids=[first["card_id"]])
+        (display,) = measurement_review.history(lib, run["id"])["changes"]
+        assert display["state"] == "pending" and display["remeasure"] and display["new"] is None
+        assert "Measure again" in display["reason"]
+        with pytest.raises(app.ApiError, match="Measure again") as error:
+            measurement_review.decide(api, options | dict(action="apply"))
+        assert error.value.status == 409
+        assert app.read_catalogue(lib)[1] == before
+        assert measurement_review._load(lib, run["id"]) == saved
+        measurement_review.decide(api, options | dict(action="dismiss"))
+        assert app.read_catalogue(lib)[1] == before
+        _, repeat = measurement_review.measure(api, before, {first["card_id"]}, "New proposal", preview=True)
+        (current,) = measurement_review.history(lib, repeat["id"])["changes"]
+        assert not current.get("remeasure") and current["new"] == 8
+        measurement_review.decide(api, options | dict(action="apply", run_id=repeat["id"]))
+        assert all(row["centering_top_bottom"] == "68/32" for row in app.read_catalogue(lib)[1])
 
 
 def test_same_direction_repeats_do_not_supply_the_missing_width():

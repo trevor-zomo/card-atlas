@@ -216,7 +216,9 @@ struct MeasurementRunView: View {
             if status == nil && search.isEmpty {
                 FlowLayout(spacing: 8) {
                     if run.pending > 1 && !changes.contains(where: { $0.state == .pending && held.contains($0.id) }) {
-                        Button("Apply \(run.pending) changes") { request(.apply, changes, .pending) }.buttonStyle(.primary)
+                        if !changes.contains(where: { $0.state == .pending && !$0.canApply }) {
+                            Button("Apply \(run.pending) changes") { request(.apply, changes, .pending) }.buttonStyle(.primary)
+                        }
                         Button("Keep all current") { request(.dismiss, changes, .pending) }.buttonStyle(.tonal)
                     }
                     if run.saved > 1 && !changes.contains(where: { $0.state == .saved && held.contains($0.id) }) {
@@ -271,7 +273,11 @@ struct MeasurementRunView: View {
             } else {
                 FlowLayout(spacing: 8) {
                     if change.state == .pending {
-                        Button("Apply") { request(.apply, [change], .pending) }.buttonStyle(.primary)
+                        if change.canApply {
+                            Button("Apply") { request(.apply, [change], .pending) }.buttonStyle(.primary)
+                        } else if let card, !CardLogic.isRescan(card) {
+                            Button("Preview saved scans") { navigate(.preview(.card(card.id))) }.buttonStyle(.primary)
+                        }
                         Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
                     }
                     if change.state == .saved {

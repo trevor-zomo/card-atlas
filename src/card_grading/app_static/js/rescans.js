@@ -834,6 +834,7 @@ async function openRun(id, preserve = false) {
 }
 // History describes the decision at that time. Today's card might have been measured again.
 function measurementResult(c) {
+  if (c.remeasure) return {limits:"Measure again", reason:c.reason, facts:"Saved measurements unchanged", more:[]};
   const kept = ["undone", "dismissed", "protected"].includes(c.state);
   const before = c.old ?? "—", after = c.new ?? "—";
   const limits = c.old != null && c.old === c.new ? "Scan limit unchanged · " + before :
@@ -861,8 +862,11 @@ function drawRun(data) {
   const ids = status => data.changes.filter(c => c.state === status).map(c => c.card_id);
   const pending = ids("pending"), saved = ids("saved");
   const controls = h("div", {className:"center-actions"});
-  if (pending.length > 1) controls.append(centerButton("Apply " + pending.length + " changes", () => decide("apply", pending), "primary"),
-    centerButton("Keep all current", () => decide("dismiss", pending)));
+  if (pending.length > 1) {
+    if (!data.changes.some(c => c.state === "pending" && c.remeasure))
+      controls.append(centerButton("Apply " + pending.length + " changes", () => decide("apply", pending), "primary"));
+    controls.append(centerButton("Keep all current", () => decide("dismiss", pending)));
+  }
   if (saved.length > 1) controls.append(centerButton("Undo " + saved.length + " saved", () => decide("undo", saved)));
   const list = h("div", {className:"run-items"});
   const status = h("select", {ariaLabel:"Review status"}, h("option", {value:""}, "All results"),
@@ -876,8 +880,13 @@ function drawRun(data) {
     for (const c of matches) {
       const card = byId.get(c.card_id);
       const actions = h("div", {className:"center-actions"});
-      if (c.state === "pending") actions.append(centerButton("Apply", () => decide("apply",[c.card_id]), "primary"),
-        centerButton("Keep current", () => decide("dismiss",[c.card_id])));
+      if (c.state === "pending") {
+        if (!c.remeasure) actions.append(centerButton("Apply", () => decide("apply",[c.card_id]), "primary"));
+        else if (card && !positionConflict(card) && !isRescan(card))
+          actions.append(centerButton("Preview saved scans", () =>
+            previewMeasurements("card", {card_id:c.card_id}), "primary"));
+        actions.append(centerButton("Keep current", () => decide("dismiss",[c.card_id])));
+      }
       if (c.state === "saved") actions.append(centerButton("Undo", () => decide("undo",[c.card_id])));
       if (c.state === "protected" && card && !isRescan(card))
         actions.append(centerButton("Prepare rescan", () => showRescanSetup(card)));
