@@ -409,6 +409,11 @@ class BorderAnalysis:
         return borders
 
 
+def portrait_edge(edge: str) -> str:
+    """Map a sideways scan's feed edge through the frame readers' counterclockwise quarter turn."""
+    return {"left": "bottom", "right": "top", "top": "left", "bottom": "right", "": ""}[edge]
+
+
 def _measure_frame(face: BorderAnalysis, start: str,
                    *readers: Callable[[BorderAnalysis, str], Centering | None]) -> Centering | None:
     """Apply the same frame tests in the design's axes, then report widths in the image's axes."""
@@ -418,7 +423,7 @@ def _measure_frame(face: BorderAnalysis, start: str,
         # A counterclockwise quarter turn is a view of the original samples. Both
         # detectors already recognise either end as the header from the print.
         face = BorderAnalysis(np.rot90(face.pixels))
-        feed = {"left": "bottom", "right": "top", "top": "left", "bottom": "right", "": ""}[start]
+        feed = portrait_edge(start)
     for read in readers:
         if borders := read(face, feed):
             if not sideways:

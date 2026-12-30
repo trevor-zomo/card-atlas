@@ -12,13 +12,13 @@ MARGINS = {"black": (30, 30, 215, 35), "colour": (45, 45, 165, 85)}
 READERS = {"black": centering.measure_dark_framed, "colour": centering.measure_framed}
 
 
-def scan(style, scale=1, *, shift=(0, 0), margins=None, rule=6, ink=DARK):
+def scan(style, scale=1, *, shift=(0, 0), margins=None, rule=6, ink=DARK, split=525):
     """A 2.5 by 3.5 inch front and the visible backing around it, without orientation metadata."""
     left, right, top, bottom = margins or MARGINS[style]
     dx, dy = shift
     card = Image.new("RGB", (750, 1050), ink if style == "black" else ORANGE)
     if style == "colour":
-        card.paste((60, 120, 220), (0, 525, 750, 1050))
+        card.paste((60, 120, 220), (0, split, 750, 1050))
     x, y, x2, y2 = left + dx, top + dy, 750 - right + dx, 1050 - bottom + dy
     card.paste((250, 250, 250), (x, y, x2, y2))
     card.paste((150, 40, 40), (x + rule, y + rule, x2 - rule, y2 - rule))
@@ -191,7 +191,9 @@ def test_inspection_exposes_real_widths_and_design_corrected_ratios(tmp_path, tu
     from card_grading import app
 
     (tmp_path / "images").mkdir()
-    image = scans.rotated_card(scan(style, 2), turn)
+    # A consistent header runs through 60% of the 800-pixel picture.
+    # The mid-paper split at 525 independently indicates the opposite end.
+    image = scans.rotated_card(scan(style, 2, split=165 + 480), turn)
     image.save(tmp_path / "images/test.png", dpi=(600, 600))
     row = dict(card_id="Box-0001", batch="Box", front_file="images/test.png", dpi="600")
     app.write_catalogue(tmp_path, [], [row])

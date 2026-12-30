@@ -553,14 +553,31 @@ def check_front(image, plan, candidates, reference):
         return review(image, plan, candidates)
     if reference.landmark_conflict:
         return {"status": "unresolved", "reason": "landmark", "conflict": True}
-    if not np.isclose(abs(reference.top_share - .5), centering.FRAMED_TOP_SHARE - .5):
+    offset = centering.FRAMED_TOP_SHARE - .5
+    if np.isclose(abs(reference.top_share - .5), offset):
+        return _header_conflict(image, plan, candidates, reference.top_share)
+    if not np.isclose(abs(reference.left_share - .5), offset):
         return None
+    # Match the design axes used by _measure_frame without treating every
+    # landscape design (for example, two portraits) as an upright header.
+    aligned = plan.apply(image) if plan else image
+    portrait = aligned.transpose(Image.Transpose.ROTATE_90)
+    edges = tuple(centering.portrait_edge(edge) for edge in candidates)
+    if not _header_conflict(portrait, None, edges, 1 - reference.left_share):
+        return None
+    # The portrait check can veto a measurement. Its paths and ratios must
+    # never be displayed over the sideways source.
+    original = inspect(image, plan, candidates)
+    return original | {"status": "unresolved", "reason": "landmark", "conflict": True}
+
+
+def _header_conflict(image, plan, candidates, expected):
     check = inspect(image, plan, candidates)
     if (check.get("layout") != "color"
-            or (check.get("top_share", reference.top_share) > .5) == (reference.top_share > .5)):
+            or (check.get("top_share", expected) > .5) == (expected > .5)):
         return None
-    checked = review(image, plan, candidates)
-    if checked["status"] == "provisional" and (reference.top_share > .5) != (checked["top_share"] > .5):
+    checked = _review(image, plan, candidates, check)
+    if checked["status"] == "provisional" and (expected > .5) != (checked["top_share"] > .5):
         checked["conflict"] = True
         return checked
     return None
