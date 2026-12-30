@@ -17,9 +17,11 @@ from card_grading import (
     duplicates,
     evidence_checks,
     identify,
+    identity_drafts,
     identity_review,
     local_reader,
     measurement_review,
+    prices,
     protection,
     repairs,
     rescan_center,
@@ -103,24 +105,47 @@ def _change(api, row, route, monkeypatch):
         local_reader.start(api, body, dashboard.source(api.library)["key"])
 
 
+def _owned_paths(root, row):
+    paths = set()
+    for side in ("front", "back"):
+        if rel := row.get(side + "_file"):
+            norm = Path(os.path.normpath(rel))
+            paths.add(root / norm)
+            if norm.parts[:1] == ("images",):
+                paths.add(root / "originals" / norm.relative_to("images"))
+        if orig := row.get(side + "_original"):
+            paths.add(root / Path(os.path.normpath(orig)))
+    return paths
+
+
 def _check(api, rows, route, monkeypatch, *, independent=False):
     root = api.library
     app.write_catalogue(root, [], rows)
     first, second = app.read_catalogue(root)[1]
     assert all(app_cards.intact_sources(root, row) for row in (first, second))
     original = (root / first["front_file"]).read_bytes()
-    other = root / second["back_file"]
-    kept = root / "originals" / Path(second["back_file"]).relative_to("images")
-    owned = {other, kept} | {root / second[s + "_original"] for s in ("front", "back") if second.get(s + "_original")}
+    original_back = (root / first["back_file"]).read_bytes()
+    owned = _owned_paths(root, second)
+    if not independent:
+        owned |= _owned_paths(root, first)
     before = {path: path.read_bytes() if path.exists() else None for path in owned}
+    raised = None
     try:
         _change(api, first, route, monkeypatch)
-    except (app.ApiError, capture.CaptureError, identify.IdentifyError):
+    except (app.ApiError, capture.CaptureError, identify.IdentifyError) as err:
         if independent:
             raise
+        raised = err
     edited, untouched = app.read_catalogue(root)[1]
     if independent:
         assert (root / edited["front_file"]).read_bytes() != original
+    else:
+        if route in ("rotate", "swap", "photo", "device"):
+            assert isinstance(raised, app.ApiError) and raised.status == 409
+            assert "share a file" in str(raised)
+        assert edited == first
+        assert (root / edited["front_file"]).read_bytes() == original
+        assert (root / edited["back_file"]).read_bytes() == original_back
     changed = sorted(path.relative_to(root) for path, data in before.items()
                      if (path.read_bytes() if path.exists() else None) != data)
     assert not changed, f"Another card's files changed during {route}: {changed}"
@@ -130,7 +155,7 @@ def _check(api, rows, route, monkeypatch, *, independent=False):
 
 
 @pytest.mark.parametrize("route", ["rotate", "swap", "photo", "device", "reader", "mac", "pending", "assess"])
-@pytest.mark.parametrize("alias", ["same", "dot", "equal-bytes"])
+@pytest.mark.parametrize("alias", ["same", "dot", "parent", "hardlink", "symlink", "equal-bytes"])
 def test_legacy_edit_keeps_other_row(library, monkeypatch, route, alias):
     api, rows = library
     first, second = rows
@@ -139,8 +164,18 @@ def test_legacy_edit_keeps_other_row(library, monkeypatch, route, alias):
                      rescan_stamp="today")
     if route == "mac":
         sets.add_set(api.library, "1975", "Topps", ["Pete Rose #320|2.50|4|5"], "test")
+    first_front = api.library / first["front_file"]
+    second_back = api.library / second["back_file"]
     if alias == "equal-bytes":
-        (api.library / second["back_file"]).write_bytes((api.library / first["front_file"]).read_bytes())
+        second_back.write_bytes(first_front.read_bytes())
+    elif alias == "hardlink":
+        second_back.unlink()
+        os.link(first_front, second_back)
+    elif alias == "symlink":
+        second_back.unlink()
+        os.symlink(first_front.name, second_back)
+    elif alias == "parent":
+        second["back_file"] = "images/Box/../Box/" + first_front.name
     else:
         second["back_file"] = ("./" if alias == "dot" else "") + first["front_file"]
     if route in ("swap", "assess"):
@@ -177,13 +212,21 @@ def test_direct_original_cannot_double_as_an_edit_destination(library, monkeypat
 def test_shared_faces_are_held_without_erasing_the_saved_grade(library):
     api, rows = library
     first, second = rows
+    root = api.library
+    third = dict(card_id="Box-0003", batch="Box", position="3", scanned_at="today", status="ok",
+                 front_file="images/Box/Box-0003_front.jpg", back_file="images/Box/Box-0003_back.jpg")
+    # Independent equal-bytes card must never be caught in the ownership hold.
+    for side in ("front", "back"):
+        (root / third[side + "_file"]).write_bytes((root / first[side + "_file"]).read_bytes())
+    all_rows = [first, second, third]
     saved_name = second["back_file"]
     second["back_file"] = "./" + first["front_file"]
-    root = api.library
-    app.write_catalogue(root, [], rows)
-    both = {r["card_id"] for r in rows}
-    assert evidence_checks.holds(root, rows, grading=True) == dict.fromkeys(both, "pair")
-    assert evidence_checks.holds(root, rows, only={first["card_id"]}) == {first["card_id"]: "pair"}
+    app.write_catalogue(root, [], all_rows)
+    both = {first["card_id"], second["card_id"]}
+    assert evidence_checks.holds(root, all_rows, grading=True) == dict.fromkeys(both, "pair")
+    assert evidence_checks.holds(root, all_rows, only={first["card_id"]}) == {first["card_id"]: "pair"}
+    assert evidence_checks.holds(root, all_rows, only={second["card_id"]}) == {second["card_id"]: "pair"}
+    assert not evidence_checks.holds(root, all_rows, only={third["card_id"]})
     api.mac_reader = root / "stub"
     api.mac_reader_only = True
     state = api.state()
@@ -191,13 +234,19 @@ def test_shared_faces_are_held_without_erasing_the_saved_grade(library):
     assert {r["card_id"] for r in state["scan_repairs"] if r["reason"] == activity.SHARED_SCAN} == both
     flagged = next(i for i in state["identity_queue"]["items"] if i["card_id"] == first["card_id"])
     assert flagged["check_pair"] and not flagged["can_read"] and not flagged["can_read_local"]
+    clear_item = next(i for i in state["identity_queue"]["items"] if i["card_id"] == third["card_id"])
+    assert not clear_item["check_pair"] and clear_item["can_read_local"]
     held = next(i for i in state["cards"] if i["card_id"] == second["card_id"])
     assert not held.get("grade") and not held.get("scan_grade")
     assert app.read_catalogue(root)[1][1]["condition_grade"] == "5"
     second["back_file"] = saved_name
-    app.write_catalogue(root, [], rows)
-    assert not activity.shared_images(root, rows)
-    assert not evidence_checks.holds(root, rows, grading=True)
+    app.write_catalogue(root, [], all_rows)
+    assert not activity.shared_images(root, all_rows)
+    assert not evidence_checks.holds(root, all_rows, grading=True)
+    recovered = api.state()
+    assert not [r for r in recovered["scan_repairs"] if r["reason"] == activity.SHARED_SCAN]
+    assert next(i for i in recovered["cards"] if i["card_id"] == second["card_id"])["scan_grade"] == "5"
+    assert next(i for i in recovered["identity_queue"]["items"] if i["card_id"] == first["card_id"])["can_read_local"]
 
 
 def test_late_alias_cannot_be_overwritten_by_undo(library):
@@ -227,16 +276,16 @@ def test_repeated_catalogue_name_does_not_compare_every_pair(library, monkeypatc
     api, rows = library
     copies = [dict(rows[0], card_id=f"Duplicate-{i}") for i in range(500)]
     count = 0
-    original = scanner_evidence.file_stamp
+    original = activity._file_identity
 
-    def record(path):
+    def record(root, name):
         nonlocal count
         count += 1
-        return original(path)
+        return original(root, name)
 
-    monkeypatch.setattr(scanner_evidence, "file_stamp", record)
+    monkeypatch.setattr(activity, "_file_identity", record)
     assert activity.shared_images(api.library, copies) == {row["card_id"] for row in copies}
-    assert count <= 4 * len(copies)
+    assert count == 4  # Two working paths and their two potential pre-edit copies.
 
 
 @pytest.mark.parametrize("present", [False, True])
@@ -284,17 +333,145 @@ def test_protected_legacy_owner_is_preserved_across_folder_spellings(library, fi
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes((root / first["front_file"]).read_bytes())
     before = path.read_bytes()
+    first_before = (root / first["front_file"]).read_bytes()
+    kept_path = root / "originals" / Path(first["front_file"]).relative_to("images")
+    kept_before = kept_path.read_bytes()
     other["protection"] = protection.MANUAL
     other["back_" + field] = str(relative)
     app.write_catalogue(root, [], rows)
-    try:
+    if exists and operation != "delete":
+        with pytest.raises(app.ApiError, match="share a file") as caught:
+            if operation == "rotate":
+                api.rotate_card(first["card_id"], "front", 90)
+            else:
+                api.swap_card(first["card_id"])
+        assert caught.value.status == 409
+        assert (root / first["front_file"]).read_bytes() == first_before
+    else:
         if operation == "delete":
             api.delete_card(first["card_id"])
+            remaining = app.read_catalogue(root)[1]
+            assert [r["card_id"] for r in remaining] == [other["card_id"]]
+            assert app_cards.intact_sources(root, remaining[0])
+            if exists and (field == "file" or folder == "Originals"):
+                assert kept_path.read_bytes() == kept_before
         elif operation == "rotate":
             api.rotate_card(first["card_id"], "front", 90)
         else:
             api.swap_card(first["card_id"])
-    except app.ApiError as error:
-        assert exists and error.status == 409 and operation != "delete"
     assert path.read_bytes() == before
     assert not catalogue.review_data(root, "SELECT files FROM image_recovery")
+
+
+@pytest.mark.parametrize("alias", ["symlink", "hardlink"])
+def test_delete_preserves_symlinked_and_hardlinked_second_owner(library, alias):
+    api, rows = library
+    first, other = rows
+    root = api.library
+    target = root / first["front_file"]
+    other_back = root / other["back_file"]
+    before = target.read_bytes()
+    other_back.unlink()
+    if alias == "symlink":
+        os.symlink(target.name, other_back)
+    else:
+        os.link(target, other_back)
+    app.write_catalogue(root, [], rows)
+    api.delete_card(first["card_id"])
+    remaining = app.read_catalogue(root)[1]
+    assert [r["card_id"] for r in remaining] == [other["card_id"]]
+    assert other_back.exists() and other_back.read_bytes() == before
+    assert app_cards.intact_sources(root, remaining[0])
+
+
+def test_shared_images_empty_missing_and_distinct_path_spellings(library, monkeypatch):
+    api, rows = library
+    root = api.library
+    # Empty filenames across multiple cards must not false-positive.
+    blanks = [dict(card_id=f"Blank-{i}", batch="Box", status="ok") for i in range(5)]
+    assert not activity.shared_images(root, blanks)
+    # Missing file referenced via normalized alias must still flag both owners.
+    first, second = rows
+    (root / first["front_file"]).unlink()
+    second["back_file"] = "./" + first["front_file"]
+    assert activity.shared_images(root, [first, second]) == {first["card_id"], second["card_id"]}
+    # Each distinct spelling should require only one filesystem lookup.
+    varied = [
+        dict(rows[0], card_id=f"Spell-{i}", front_file=f"images/Box/missing_{i}_front.jpg",
+             back_file=f"images/Box/missing_{i}_back.jpg")
+        for i in range(500)
+    ]
+    count = 0
+    original = activity._file_identity
+
+    def record(library, name):
+        nonlocal count
+        count += 1
+        return original(library, name)
+
+    monkeypatch.setattr(activity, "_file_identity", record)
+    assert not activity.shared_images(root, varied)
+    assert count == 4 * len(varied)
+
+
+@pytest.mark.parametrize("alias", ["dot", "symlink", "hardlink"])
+def test_swap_undo_rejects_late_back_or_symlink_alias(library, alias):
+    api, rows = library
+    root = api.library
+    app.write_catalogue(root, [], rows)
+    first, second = app.read_catalogue(root)[1]
+    front_path, back_path = root / first["front_file"], root / first["back_file"]
+    front_orig, back_orig = front_path.read_bytes(), back_path.read_bytes()
+    receipt = api.swap_card(first["card_id"])
+    columns, current = app.read_catalogue(root)
+    front_swapped, back_swapped = front_path.read_bytes(), back_path.read_bytes()
+    assert (front_swapped, back_swapped) != (front_orig, back_orig)
+    second_back = root / current[1]["back_file"]
+    if alias == "dot":
+        current[1]["back_file"] = "./" + first["back_file"]
+    elif alias == "symlink":
+        second_back.unlink()
+        os.symlink(back_path.name, second_back)
+    else:
+        second_back.unlink()
+        os.link(back_path, second_back)
+    app.write_catalogue(root, columns, current)
+    with pytest.raises(app.ApiError, match="share a file") as caught:
+        activity.undo(api, {"id": receipt["activity_id"]})
+    assert caught.value.status == 409
+    assert (front_path.read_bytes(), back_path.read_bytes()) == (front_swapped, back_swapped)
+    assert not catalogue.review_data(root, "SELECT files FROM image_recovery")
+
+
+def test_shared_faces_block_review_detail_quick_confirm_and_bulk_pricing(library):
+    """Adversarial check: detail quick-confirm, checked_pair confirm, and price_library on shared files."""
+    api, rows = library
+    first, second = rows
+    root = api.library
+    sets.add_set(root, "1975", "Topps", ["Pete Rose #320|30|999"], "test")
+    card_fields = dict(year="1975", brand="TOPPS", card_number="320", player="PETE ROSE")
+    second.update(card_fields | dict(read_by="", read_source="reader", read_front="PETE ROSE",
+                                     read_back="PETE ROSE", read_number="320", card_code="1975-TOPPS-320-ROSE"))
+    app.write_catalogue(root, [], rows)
+    proof = dict(front="PETE ROSE", back="PETE ROSE", number="320", warning="", sure=True, twin=False)
+    identity_review.decide(api, dict(action="stage", card_id=first["card_id"],
+                                     reading=card_fields | dict(evidence=proof), suggestions=[card_fields],
+                                     version=identity_drafts.version(root, first, {})))
+    assert identity_review.detail(api, first["card_id"])["quick"]
+    second["back_file"] = "./" + first["front_file"]
+    app.write_catalogue(root, [], rows)
+    detail = identity_review.detail(api, first["card_id"])
+    assert detail["check_pair"] and not detail["quick"]
+    assert detail["warning"] == activity.SHARED_SCAN and not detail["can_read"]
+    with pytest.raises(app.ApiError, match="share a file"):
+        identity_review.decide(api, dict(action="stage", card_id=first["card_id"],
+                                         reading=card_fields | dict(evidence=proof), version=detail["version"]))
+    with pytest.raises(app.ApiError) as caught:
+        identity_review.decide(api, dict(action="confirm", card_id=first["card_id"], fields=card_fields,
+                                         checked_pair=True, version=detail["version"]))
+    assert caught.value.status == 409
+    single = dict(second)
+    prices.price_row(single, root, redo=True)
+    assert not single.get("price_ungraded")
+    assert prices.price_library(root, redo=True)[1] == 0
+    assert not app.read_catalogue(root)[1][1].get("price_ungraded")

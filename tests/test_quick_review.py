@@ -51,6 +51,25 @@ def request(api, action, previous=None, **kw):
                                          library_key=key) | kw)
 
 
+def test_new_shared_image_blocks_the_entire_marked_group_and_preserves_manual_price(api):
+    session = request(api, "start", size=25)
+    choices = {"0": "confirm", "1": "confirm"}
+    for cid, choice in choices.items():
+        session = request(api, "mark", session, card_id=cid, choice=choice)
+    columns, rows = app.read_catalogue(api.library)
+    # A different row now depends on the same pixels. Neither marked row has changed.
+    rows[3].update(FIELDS, back_file="./" + rows[1]["front_file"])
+    app.write_catalogue(api.library, columns, rows)
+    snapshot = app.read_catalogue(api.library)
+    with pytest.raises(app.ApiError, match="No decisions were applied") as caught:
+        request(api, "finish", session, choices=choices)
+    assert caught.value.status == 409 and app.read_catalogue(api.library) == snapshot
+    prices.price_library(api.library, redo=True)
+    saved = app.read_catalogue(api.library)[1]
+    assert not saved[0].get("player") and not saved[1].get("player")
+    assert saved[3]["price_product"] == prices.BY_HAND and saved[3]["price_ungraded"] == "99.00"
+
+
 def test_individual_marks_survive_relaunch_and_one_undo_restores_all(api):
     state = api.state()
     before = state["cards"]

@@ -92,87 +92,77 @@ SHARED_SCAN = "These scans share a file. Check both cards and restore separate i
 
 @lru_cache(maxsize=32768)
 def _names(image: str, original: str):
-    """Only cache the spelling of a path. Ownership and file identity can change."""
+    """Only cache path spellings. The file behind a name can change without a catalogue edit."""
     names = []
-    # Legacy references can use another spelling of the containing folder, or
-    # even point an original at a working image. Count the reference without
-    # granting permission to read or replace it through the normal edit API.
-    roots = ("images", "originals")
-    if image and (name := Path(image)).parts and name.parts[0].casefold() in roots and ".." not in name.parts:
-        names.append((name, "image"))
-        if name.parts[0].casefold() == "images":
-            names.append((Path("originals", *name.parts[1:]), "kept"))
-    if (original and (name := Path(original)).parts and name.parts[0].casefold() in roots
-            and ".." not in name.parts):
-        names.append((name, "original"))
-    return tuple((unicodedata.normalize("NFD", str(name)).casefold(), name, role) for name, role in names)
+    # A legacy path may include a redundant subfolder or an atypical root.
+    # Account for that reference without ever authorizing edits through it.
+    for raw, role in ((image, "image"), (original, "original")):
+        if raw:
+            name = Path(os.path.normpath(raw))
+            if name.parts and name.parts[0].casefold() in ("images", "originals"):
+                names.append((name, role))
+                if role == "image" and name.parts[0].casefold() == "images":
+                    names.append((Path("originals", *name.parts[1:]), "kept"))
+    return tuple(names)
 
 
-def _references(rows):
+def _file_identity(library: Path, name: Path):
+    """Identify existing files by volume and inode. Reserve missing names too.
+
+    A symlink may point at a working file whose own name gives no clue that
+    another row depends on it. Its target matters for ownership only. _path
+    still refuses to replace or restore a file through the link itself.
+    """
+    path = library / name
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            path = path.resolve()
+            name = path.relative_to(library)
+            info = path.lstat()
+        if stat.S_ISREG(info.st_mode):
+            return info.st_dev, info.st_ino
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None, unicodedata.normalize("NFD", str(name)).casefold()
+
+
+def _references(library: Path, rows: list[dict]):
+    # Reuse only within one check. Look up each distinct spelling once,
+    # including an absent pre-edit copy that could be created on the next edit.
+    identities = {}
     for row in rows:
         for side in ("front", "back"):
-            for key, name, role in _names(row.get(side + "_file") or "", row.get(side + "_original") or ""):
-                yield key, name, (row["card_id"], side, role)
-
-
-def _same_name(library: Path, name: Path, candidate: Path) -> bool:
-    if name == candidate:
-        return True
-    try:
-        return (library / candidate).samefile(library / name)
-    except FileNotFoundError:
-        # Reserve an absent companion until both names can be checked.
-        return (library / name).exists() == (library / candidate).exists()
+            image, original = row.get(side + "_file"), row.get(side + "_original")
+            for name, role in _names(image or "", original or ""):
+                if name not in identities:
+                    identities[name] = _file_identity(library, name)
+                yield identities[name], (row["card_id"], side, role)
 
 
 def shared_images(library: Path, rows: list[dict]) -> set[str]:
     """A working image or its pre-edit copy cannot establish two independent faces."""
-    from card_grading import scanner_evidence
-
-    seen, possible = {}, {}
-    for key, name, owner in _references(rows):
-        if key in seen:
-            possible.setdefault(key, [seen[key]]).append((name, owner))
-        else:
-            seen[key] = name, owner
-    # Stat only candidate collisions. Group by volume and file number so a
-    # repeated filename on hundreds of rows needs no pairwise comparison.
-    held = set()
-    for aliases in possible.values():
-        by_file = {}
-        for name, owner in aliases:
-            stamp = scanner_evidence.file_stamp(library / name)
-            by_file.setdefault(stamp[:2], set()).add(owner)
-        for identity, owners in by_file.items():
-            # An absent original is still reserved. Never manufacture its
-            # replacement by creating the pre-edit copy of an unrelated JPEG.
-            if not identity and not any(role == "original" for _, _, role in owners):
-                continue
-            if len(owners) > 1 and any(role != "original" for _, _, role in owners):
-                held.update(cid for cid, _, _ in owners)
-    return held
+    seen, repeated = {}, {}
+    for key, owner in _references(library.resolve(), rows):
+        first = seen.setdefault(key, owner)
+        if first != owner:
+            repeated.setdefault(key, {first}).add(owner)
+    return {cid for group in repeated.values() if any(role != "original" for _, _, role in group)
+            for cid, _, _ in group}
 
 
 def media_references(library: Path, paths, rows: list[dict]) -> dict[str, set[tuple[str, str, str]]]:
-    """Find the faces using each path, including implicit pre-edit copies.
-
-    An original uploaded for one row may also be a working image's kept copy.
-    Compare likely aliases on the actual volume. Equal bytes alone say nothing
-    about file ownership. Avoid walking every file on a network library.
-    """
+    """Find all surviving faces that depend on a particular file, independent of content hashes."""
     if not paths or not rows:
         return {}
-
-    candidates = {}
+    root = library.resolve()
+    targets = {}
     for rel in paths:
-        name = Path(rel)
-        key = unicodedata.normalize("NFD", str(name)).casefold()
-        candidates.setdefault(key, []).append((name, rel))
+        targets.setdefault(_file_identity(root, Path(rel)), []).append(rel)
     owners = {}
-    for key, name, owner in _references(rows):
-        for candidate, rel in candidates.get(key, ()):
-            if _same_name(library, name, candidate):
-                owners.setdefault(rel, set()).add(owner)
+    for key, owner in _references(root, rows):
+        for rel in targets.get(key, ()):
+            owners.setdefault(rel, set()).add(owner)
     return owners
 
 

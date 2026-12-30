@@ -260,7 +260,7 @@ def detail(app, card_id: str, query: str = "") -> dict:
     return describe(app, rows, row, record, query)
 
 
-def describe(app, rows, row, record, query: str = "") -> dict:
+def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None = None) -> dict:
     """Rank one reading using the caller's snapshot of the whole library."""
     cid = row["card_id"]
     reading = _reading(row, record)
@@ -277,6 +277,9 @@ def describe(app, rows, row, record, query: str = "") -> dict:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
     item = _item(app.library, row, record, size)
+    if cid in (activity.shared_images(app.library, rows) if shared is None else shared):
+        item.update(status="review", check_pair=True, pair_hint=activity.SHARED_SCAN, can_read=False)
+        warning = activity.SHARED_SCAN
     if warning.startswith(prices.NOTE_PRODUCT) and item["status"] == "suggested":
         item["status"] = "review"
     quick = None
@@ -303,7 +306,8 @@ def describe(app, rows, row, record, query: str = "") -> dict:
             for option in options:
                 option["ungraded"] = ""
     clue = None
-    if not query and not warning.startswith(prices.NOTE_PRODUCT) and (item["check_pair"] or item["status"] == "review"):
+    if (not query and warning != activity.SHARED_SCAN and not warning.startswith(prices.NOTE_PRODUCT)
+            and (item["check_pair"] or item["status"] == "review")):
         clue = cleanup_clue(app, rows, row, {cid: record})
     return item | {"quick": quick, "clue": clue,
         "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
@@ -551,6 +555,8 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
         row, record = _find(app, rows, cid, version=options.get("version") or "")
+        if action in ("stage", "confirm") and cid in activity.shared_images(app.library, rows):
+            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         update = None
         if action == "stage":
             record = _stage(app, options, row, record)

@@ -267,13 +267,20 @@ def test_new_and_saved_grades_use_current_files_and_the_same_linked_group(api, m
     elif fault == "duplicate":
         path.write_bytes((api.library / row["front_file"]).read_bytes())
     elif fault == "linked_photo":
-        rows.append(row | dict(card_id="A-0002", capture_source="photo", duplicate="rescan",
-                               same_as=row["card_id"], triage=""))
+        photo = row | dict(card_id="A-0002", capture_source="photo", duplicate="rescan",
+                           same_as=row["card_id"], triage="")
+        assert evidence_checks.problem(api.library, [row, photo], row["card_id"]) == "pair"
+        photo = independent_faces(api.library, photo)
+        keys = sorted(grader.measurement_key(api.library, r) for r in (row, photo))
+        row[scan_backing.MEASURE_MEDIA] = photo[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+        rows.append(photo)
     elif fault == "cut":
         row["note"] = capture.NOTE_CUT_OFF
     else:
         row["capture_checks"] = '[{"code":"blur","side":"back"}]'
     app.write_catalogue(api.library, columns, rows)
+    if fault == "linked_photo":
+        assert not evidence_checks.problem(api.library, rows, row["card_id"])
     verify_api_hold(api)
     restored = app.read_catalogue(api.library)[1]
     assert restored[0]["ai_grade"] == "10"
@@ -281,6 +288,13 @@ def test_new_and_saved_grades_use_current_files_and_the_same_linked_group(api, m
         grader.clear_grade_from_row(entry)
     app.write_catalogue(api.library, columns, restored)
     verify_api_hold(api)
+    if fault == "linked_photo":
+        restored[1]["capture_source"] = "scanner"
+        keys = sorted(grader.measurement_key(api.library, r) for r in restored)
+        for entry in restored:
+            entry[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+        app.write_catalogue(api.library, columns, restored)
+        assert api.waiting(restored)["grade"]
 
 
 @pytest.mark.parametrize("batch", [False, True])
@@ -497,12 +511,14 @@ def test_a_linked_warning_also_pauses_the_original(api, signal):
     columns, (row,) = app.read_catalogue(api.library)
     other = row | dict(card_id="A-0002", duplicate="rescan", same_as=row["card_id"], triage="")
     assert evidence_checks.problem(api.library, [row, other], row["card_id"]) == "pair"
+    assert evidence_checks.problem(api.library, [row, other], other["card_id"]) == "pair"
     other = independent_faces(api.library, other)
     # Both rows carry the approved measurement for this exact pair of passes.
     keys = sorted(grader.measurement_key(api.library, r) for r in (row, other))
     row[scan_backing.MEASURE_MEDIA] = other[scan_backing.MEASURE_MEDIA] = "|".join(keys)
     other[signal] = "front"
     app.write_catalogue(api.library, columns, [row, other])
+    assert not evidence_checks.problem(api.library, [row, other], row["card_id"])
     verify_api_hold(api)
     other[signal] = ""
     app.write_catalogue(api.library, columns, [row, other])
@@ -530,7 +546,7 @@ def recheck(api, monkeypatch, **update):
         return api.measure_card(CID)
 
 
-@pytest.mark.parametrize("fault", ["missing", "protected_recheck", "replaced", "linked_photo"])
+@pytest.mark.parametrize("fault", ["missing", "protected_recheck", "replaced", "linked_photo", "shared_image"])
 def test_cli_uses_the_same_grade_gate_as_state(api, monkeypatch, capsys, fault):
     before = estimate(api, monkeypatch)
     api.update_card(CID, {"price_ungraded": "4", "price_psa9": "100", "price_psa10": "200"})
@@ -541,8 +557,16 @@ def test_cli_uses_the_same_grade_gate_as_state(api, monkeypatch, capsys, fault):
     elif fault == "linked_photo":
         cols, (row,) = app.read_catalogue(api.library)
         photo = row | dict(card_id="A-0002", capture_source="photo", duplicate="rescan", same_as=CID, triage="")
-        photo[scan_backing.MEASURE_MEDIA] = grader.measurement_key(api.library, photo)
+        assert evidence_checks.problem(api.library, [row, photo], CID) == "pair"
+        photo = independent_faces(api.library, photo)
+        keys = sorted(grader.measurement_key(api.library, r) for r in (row, photo))
+        row[scan_backing.MEASURE_MEDIA] = photo[scan_backing.MEASURE_MEDIA] = "|".join(keys)
+        assert not evidence_checks.problem(api.library, [row, photo], CID)
         app.write_catalogue(api.library, cols, [row, photo])
+    elif fault == "shared_image":
+        cols, (row,) = app.read_catalogue(api.library)
+        other = row | dict(card_id="A-0002", triage="")
+        app.write_catalogue(api.library, cols, [row, other])
     else:
         assert recheck(api, monkeypatch, edge_review="front", scan_grade="")["measurement_run"]["protected"] == 1
     assert api.state()["submission"]["net"] == "-25.00"

@@ -54,9 +54,10 @@ def _item_version(library, row, saved):
     return hashlib.sha256(key.encode()).hexdigest()
 
 
-def _candidate(app, rows, row, records):
+def _candidate(app, rows, row, records, shared):
     cid = row["card_id"]
-    if (not records.get(cid, {}).get("suggestions") or not identity_review._eligible(app.library, row) or
+    if (cid in shared or not records.get(cid, {}).get("suggestions") or
+            not identity_review._eligible(app.library, row) or
             row.get("read_by") == identify.BY_HAND or row.get("price_product") == prices.BY_HAND or
             any(c["code"] != "duplicate" for c in capture_quality.recorded(row))):
         return None
@@ -69,7 +70,7 @@ def _candidate(app, rows, row, records):
                 image.verify()
         except (ApiError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
             return None
-    info = identity_review.describe(app, rows, row, saved)
+    info = identity_review.describe(app, rows, row, saved, shared=shared)
     if not (fields := info["quick"]):
         return None
     reading = saved["reading"]
@@ -93,8 +94,9 @@ def _items(app, rows, scope, size, previous=None):
         by_id = {r["card_id"]: r for r in selected}
         selected = [by_id[cid] for cid in previous if cid in by_id]
     results = []
+    shared = activity.shared_images(app.library, rows)
     for row in selected:
-        if item := _candidate(app, rows, row, records):
+        if item := _candidate(app, rows, row, records, shared):
             if previous and (old := previous.get(item["card_id"])) and item == old | {"choice": ""}:
                 item["choice"] = old["choice"]
             results.append(item)

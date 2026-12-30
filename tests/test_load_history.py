@@ -28,8 +28,7 @@ from independent_faces import independent_faces
 @pytest.fixture
 def library(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
-    common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok",
-                  front_file="images/a.jpg", back_file="images/b.jpg")
+    common = dict(batch="Box", scanned_at="2026-11-01T12:00:00", status="ok")
     rows = [
         dict(card_id="early", position=1, card_code="old", price_product=prices.BY_HAND, price_ungraded="20"),
         dict(card_id="other", position=2, card_code="other"),
@@ -41,6 +40,12 @@ def library(tmp_path, monkeypatch):
              value="200"),
         dict(card_id="five", position=7, load_id="second", second_look="review"),
     ]
+    # Keep unavailable scans independent. Reusing the same missing names would
+    # require the collector to resolve ownership before either job could run.
+    for row in rows:
+        for side in ("front", "back"):
+            row[side + "_file"] = f"images/{row['card_id']}-{side}.jpg"
+    assert not activity.shared_images(tmp_path, rows)
     app.write_catalogue(tmp_path, [], [common | row for row in rows])
     _, stored = app.read_catalogue(tmp_path)
     activity.added(tmp_path, stored[2:4])

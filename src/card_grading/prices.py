@@ -1246,6 +1246,12 @@ def _set_multiples(library: Path, signature: tuple) -> dict:
     return {}
 
 
+def _disputed_pairs(library: Path, rows: list[dict]) -> set[str]:
+    from card_grading import activity, page_identity
+
+    return page_identity.disputed(library, rows) | activity.shared_images(library, rows)
+
+
 def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | None = None,
                  replacements: dict[str, dict] | None = None) -> dict[str, str]:
     """Recheck saved automatic quotes against the current local lists, independent of when they were restored.
@@ -1254,14 +1260,14 @@ def price_issues(library: Path, rows: list[dict], *, holds: dict[str, str] | Non
     can each leave a perfectly bound price for a series the current evidence no longer establishes.
     Undo can request exact replacements. Never publish one until the guide revision has been checked again.
     """
-    from card_grading import offline, page_identity, sets
+    from card_grading import offline, sets
 
     quoted = [r for r in rows if r.get("card_id") and r.get("price_product") and r["price_product"] != BY_HAND]
     if not quoted:
         return {}
     # Only an explicit selection settles the edition. An automatically sourced amount
     # still depends on having the correct physical front and back.
-    disputed = (page_identity.disputed(library, rows) if holds is None
+    disputed = (_disputed_pairs(library, rows) if holds is None
                 else {cid for cid, reason in holds.items() if reason == "pair"})
     withheld = {r["card_id"]: PAIR_QUOTE for r in quoted if r["card_id"] in disputed or _disputed_pair(r)}
     candidates = [r for r in quoted if r.get("card_code") and r["card_id"] not in withheld
@@ -1334,12 +1340,11 @@ def disputed_reading(record: dict) -> bool:
 def _review_hold(library: Path, row: dict, drafts: dict | None = None,
                  *, disputed_pages: set[str] | None = None) -> bool:
     """Preserve ordinary pending prices, but retire guide amounts for a disputed pair."""
-    from card_grading import page_identity
-
-    if row.get("front_input_sha256") and row.get("back_input_sha256"):
+    if (row.get("front_input_sha256") and row.get("back_input_sha256")
+            or row.get("front_file") or row.get("back_file")):
         if disputed_pages is None:
             # Single-card repricing can be invoked independently of a full refresh.
-            disputed_pages = page_identity.disputed(library, read_catalogue(library / CATALOGUE_FILE)[1])
+            disputed_pages = _disputed_pairs(library, read_catalogue(library / CATALOGUE_FILE)[1])
         if row.get("card_id") in disputed_pages:
             if row.get("price_product"):
                 forget_prices(row)
@@ -1423,12 +1428,10 @@ def price_library(library: Path, redo: bool = False, say=lambda line: None, *,
     except pricedb.PriceDbError as error:
         raise PriceError(str(error)) from error
     with guide, checklist, catalogue_lock(library):
-        from card_grading import page_identity
-
         columns, rows = read_catalogue(catalogue_path)
         before = [dict(row) for row in rows]
         drafts = identity_drafts.records(library)
-        disputed_pages = page_identity.disputed(library, rows)
+        disputed_pages = _disputed_pairs(library, rows)
         looked_up, found, uncovered = set(), set(), set()
         for row in rows:
             # A previous, disputed number can still be a valid key for a different player.

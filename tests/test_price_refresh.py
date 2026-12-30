@@ -4,6 +4,7 @@ import pytest
 from PIL import Image
 
 from card_grading import (
+    activity,
     app,
     capture,
     cleanup,
@@ -47,7 +48,9 @@ def studio(tmp_path, monkeypatch):
         rows.append(blank | BASE | dict(card_id=str(i), card_number=str(i), player="OTHER PLAYER",
                                         read_by=identify.BY_HAND, card_code=f"1996-TOPPSBASKETBALL-{i}-PLAYER"))
     # The seven checklist peers are different cards in the same batch.
-    app.write_catalogue(tmp_path, [], [rows[0], *(independent_faces(tmp_path, r) for r in rows[1:])])
+    catalogue = [rows[0], *(independent_faces(tmp_path, r) for r in rows[1:])]
+    assert not activity.shared_images(tmp_path, catalogue)
+    app.write_catalogue(tmp_path, [], catalogue)
     api = app.CardApp(tmp_path)
     yield api
     api.close()
@@ -73,7 +76,7 @@ def test_reread_preserves_a_known_series(studio, monkeypatch, source):
     if source == "device":
         with pytest.raises(app.ApiError) as err:
             api.device_read_card("a", BARE | dict(evidence=PROOF))
-        assert err.value.status == 409
+        assert err.value.status == 409 and "share a file" not in str(err.value)
     else:
         def local_result(row, *args, **kwargs):
             assert source == "library" and row["card_id"] == "a"
@@ -96,9 +99,9 @@ def test_cleanup_does_not_choose_a_product_from_box_context(studio):
     api = studio
     with pytest.raises(app.ApiError) as err:
         api.device_read_card("a", BARE | dict(evidence=PROOF))
-    assert err.value.status == 409
+    assert err.value.status == 409 and "share a file" not in str(err.value)
     detail = identity_review.detail(api, "a")
-    assert detail["status"] == "review" and not detail["clue"] and not detail["quick"]
+    assert detail["status"] == "review" and not detail["clue"] and not detail["quick"] and not detail["check_pair"]
     assert len(detail["candidates"]) == 2 and detail["box_hint"]["count"] == 7
     rows = app.read_catalogue(api.library)[1]
     records = identity_drafts.records(api.library)
@@ -121,7 +124,7 @@ def test_a_bare_reread_cannot_remove_a_specific_printing(studio, monkeypatch, so
     if source == "device":
         with pytest.raises(app.ApiError) as err:
             api.device_read_card("a", CHROME | dict(evidence=PROOF, front_rotation=90))
-        assert err.value.status == 409
+        assert err.value.status == 409 and "share a file" not in str(err.value)
     else:
         result = CHROME | dict(read_by="mocked", read_source="reader", identify_note="", read_front=CHROME["player"],
                                read_back=CHROME["player"], read_number="138",
@@ -271,4 +274,4 @@ def test_a_known_series_is_preserved_when_the_checklist_is_incomplete(studio):
     before = saved(api)
     with pytest.raises(app.ApiError) as err:
         api.device_read_card("a", BARE | dict(evidence=PROOF))
-    assert err.value.status == 409 and saved(api) == before
+    assert err.value.status == 409 and "share a file" not in str(err.value) and saved(api) == before

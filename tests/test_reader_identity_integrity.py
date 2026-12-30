@@ -229,10 +229,16 @@ def test_mixed_pair_reviews_and_manual_prices_survive_resets_and_confirmations(l
     root = local.library
     _, (blank,) = read_catalogue(root)
     proposed = blank | CARD | dict(identify_note="uncertain")
-    rows = [proposed, proposed | dict(card_id="B", miscut="review"),
-            proposed | dict(card_id="C", price_product=prices.BY_HAND, price_ungraded="7.25", own_grade="6"),
-            proposed | dict(card_id="D", second_look=duplicates.SECOND_LOOK_WAITING),
-            proposed | dict(card_id="E", read_by=identify.BY_HAND, card_code="1975-TOPPS-320-ROSE")]
+    rows = [
+        proposed,
+        independent_faces(root, proposed | dict(card_id="B", miscut="review")),
+        independent_faces(root, proposed | dict(card_id="C", price_product=prices.BY_HAND,
+                                                price_ungraded="7.25", own_grade="6")),
+        independent_faces(root, proposed | dict(card_id="D", second_look=duplicates.SECOND_LOOK_WAITING)),
+        independent_faces(root, proposed | dict(card_id="E", read_by=identify.BY_HAND,
+                                                card_code="1975-TOPPS-320-ROSE")),
+    ]
+    assert not activity.shared_images(root, rows)
     write_catalogue(root, [], rows)
     prices.price_library(root)
     before = read_catalogue(root)[1]
@@ -306,7 +312,7 @@ def test_a_distinct_publisher_or_name_does_not_block_a_unique_price_only_match(l
 def test_a_new_price_only_collision_disables_quick_and_bulk_pricing(local):
     root = local.library
     _, (blank,) = read_catalogue(root)
-    automatic = blank | read() | dict(card_id="B")
+    automatic = independent_faces(root, blank | read() | dict(card_id="B"))
     write_catalogue(root, [], [blank, automatic])
     identity_review.decide(local, dict(action="stage", card_id="A", reading=CARD | dict(evidence=PROOF),
                                        suggestions=[CARD], version=identity_drafts.version(root, blank, {})))
@@ -329,10 +335,12 @@ def test_a_checklist_disagreement_cannot_be_resolved_by_a_stale_price(local, dis
         local.device_read_card("A", CARD | dict(evidence=PROOF))
     assert not read_catalogue(root)[1][0].get("card_code")
     # A previously saved quote also fails on single and bulk refresh.
-    before = blank | read() | dict(card_id="B", price_product="price guide", price_ungraded="30.00")
+    before = independent_faces(root, blank | read() | dict(card_id="B", price_product="price guide",
+                                                           price_ungraded="30.00"))
     write_catalogue(root, [], [blank, before])
-    prices.price_row(before, root, redo=True)
-    assert not before.get("price_product")
+    single = before.copy()
+    prices.price_row(single, root, redo=True)
+    assert not single.get("price_product")
     assert prices.price_library(root, redo=True) == (1, 0)
     assert not read_catalogue(root)[1][1].get("price_ungraded")
 
@@ -448,7 +456,8 @@ def test_price_only_size_alternative_can_veto_but_not_confirm_a_printing(local, 
     else:
         with pytest.raises(ApiError, match="size"):
             local.device_read_card("A", reading)
-        assert not identity_review.detail(local, "A")["quick"]
+        detail = identity_review.detail(local, "A")
+        assert not detail["quick"] and detail.get("pair_hint") != activity.SHARED_SCAN
     columns, rows = read_catalogue(root)
     sets.check_rows(rows, sets.load_checklist(root), library=root)
     write_catalogue(root, columns, rows)
@@ -485,7 +494,8 @@ def test_size_twins_with_different_checklist_spellings_still_need_measurements(l
     write_catalogue(root, [], [blank, independent_faces(root, blank | dict(card_id="B"))])
     identity_review.decide(local, dict(action="stage", card_id="A", reading=reading, suggestions=[card],
                                        version=identity_drafts.version(root, blank, {})))
-    assert not identity_review.detail(local, "A")["quick"]
+    detail = identity_review.detail(local, "A")
+    assert not detail["quick"] and detail.get("pair_hint") != activity.SHARED_SCAN
     with pytest.raises(ApiError, match="size"):
         local.device_read_card("B", reading)
     assert prices.price_library(root, redo=True) == (0, 0)
@@ -526,17 +536,18 @@ def test_an_incomplete_guide_cannot_overrule_an_independently_measured_size(loca
     columns, (blank,) = read_catalogue(root)
     blank.update(capture_source="scanner", dpi="300", card_size=saved)
     code = identify.card_code(*(card[field] for field in identify.CODE_FIELDS))
-    prior = blank | read(brand=edition, card_code=code) | dict(price_product="price guide", price_ungraded="30.00")
-    owner = prior | dict(card_id="C", price_product=prices.BY_HAND, price_ungraded="7.25")
-    write_catalogue(root, columns, [blank, independent_faces(root, prior | dict(card_id="B")),
-                                    independent_faces(root, owner)])
+    prior_base = blank | read(brand=edition, card_code=code) | dict(price_product="price guide", price_ungraded="30.00")
+    prior = independent_faces(root, prior_base | dict(card_id="B"))
+    owner = independent_faces(root, prior_base | dict(card_id="C", price_product=prices.BY_HAND, price_ungraded="7.25"))
+    write_catalogue(root, columns, [blank, prior, owner])
     if expected:
         assert local.device_read_card("A", card | dict(evidence=PROOF))["price_ungraded"] == "30.00"
     else:
         with pytest.raises(ApiError, match="size|measurements"):
             local.device_read_card("A", card | dict(evidence=PROOF))
-    prices.price_row(prior, root, redo=True)
-    assert bool(prior.get("price_ungraded")) == expected
+    single = prior.copy()
+    prices.price_row(single, root, redo=True)
+    assert bool(single.get("price_ungraded")) == expected
     prices.price_library(root)
     columns, rows = read_catalogue(root)
     assert bool(rows[1].get("price_ungraded")) == expected
@@ -582,4 +593,5 @@ def test_explicit_mini_cannot_select_an_unlisted_edition_on_a_measured_standard_
         local.device_read_card("A", CARD | dict(brand="TOPPS MINI", evidence=PROOF))
     stored = read_catalogue(root)[1][0]
     assert not stored.get("card_code") and not stored.get("price_product")
-    assert not identity_review.detail(local, "A")["quick"]
+    detail = identity_review.detail(local, "A")
+    assert not detail["quick"] and detail.get("pair_hint") != activity.SHARED_SCAN

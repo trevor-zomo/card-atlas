@@ -498,7 +498,7 @@ def _destinations(library: Path, rows, selected, side):
             if activity._path(library, rel).exists():
                 raise ApiError("An image already occupies this position. Check the library.", HTTPStatus.CONFLICT)
         if any(r.get(s + "_file") == rel for r in rows for s in SIDES if r is not row or s != side):
-            raise ApiError("These scans share a file. Separate the files before replacing the image.")
+            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         if not rel.startswith("images/") or not rel.lower().endswith(".jpg"):
             raise ApiError("Choose a JPEG scan in this library.")
         paths[cid] = rel
