@@ -203,8 +203,9 @@ def verify_api_hold(api):
 def test_independent_measurements_do_not_authorize_a_grade_on_a_new_link(api, decision):
     library = api.library
     _, (first,) = app.read_catalogue(library)
-    other = first | dict(card_id="A-0002", position="2", front_file="images/second_front.png",
-                         back_file="images/second_back.png", second_look="review", triage="")
+    other = (first | dict.fromkeys(app_cards.MEASURE_COLUMNS, "")
+             | dict(card_id="A-0002", position="2", front_file="images/second_front.png",
+                    back_file="images/second_back.png", second_look="review", triage=""))
     for row in (first, other):
         for side, color in (("front", "crimson"), ("back", "navy")):
             face = Image.new("RGB", (1556, 2156), (198, 207, 215))
@@ -214,8 +215,8 @@ def test_independent_measurements_do_not_authorize_a_grade_on_a_new_link(api, de
             face.paste("lime", (390, 583, 904, 1320))
             face.paste("black", (544, 800, 779, 1200))
             face.save(library / row[side + "_file"], dpi=(600, 600))
-        app_cards.measure_centering(library, [row])
-    assert first["scan_grade"] == "10" and int(other["condition_grade"]) < 10
+    app_cards.measure_centering(library, [first])
+    assert first["scan_grade"] == "10"
     grader.apply_grade_to_row(first, answer(), media=grader.pair_digest(library, first))
     app.write_catalogue(library, list(first), [first, other])
     link = rescan_center.resolve(api, dict(card_id=other["card_id"], target_id=first["card_id"],
@@ -234,13 +235,6 @@ def test_independent_measurements_do_not_authorize_a_grade_on_a_new_link(api, de
     verify_api_hold(api)
     row, peer = app.read_catalogue(library)[1]
     assert peer["same_as"] == row["card_id"] and row["ai_grade"] == "10"
-    # Edits that force new measurements still require approval of a combined ceiling.
-    field, value = ("protection", "manual") if decision == "dismiss" else ("note", capture.NOTE_CUT_OFF)
-    api.update_card(peer["card_id"], {field: value})
-    api.update_card(peer["card_id"], {field: ""})
-    verify_api_hold(api)
-    api.rotate_card(peer["card_id"], "front", 180)
-    verify_api_hold(api)
     assert app.read_catalogue(library)[1][0]["scan_grade"] == "10"
     # A fresh measurement can still be approved and maintained as a group.
     fresh = api.measure_card(row["card_id"])["measurement_run"]
@@ -251,6 +245,43 @@ def test_independent_measurements_do_not_authorize_a_grade_on_a_new_link(api, de
     assert not evidence_checks.holds(library, rows, grading=True)
     assert 0 < int(rows[0]["scan_grade"]) < 10
     assert not api._card_result(rows[0], rows)["ai_grade"]
+
+
+@pytest.mark.parametrize("field,value", [("protection", "manual"), ("note", capture.NOTE_CUT_OFF)])
+def test_conflicting_independent_wear_stays_protected_and_holds_ai_grade_on_link(api, field, value):
+    library = api.library
+    _, (first,) = app.read_catalogue(library)
+    other = (first | dict.fromkeys(app_cards.MEASURE_COLUMNS, "")
+             | dict(card_id="A-0002", position="2", front_file="images/second_front.png",
+                    back_file="images/second_back.png", second_look="review", triage=""))
+    for row in (first, other):
+        for side, color in (("front", "crimson"), ("back", "navy")):
+            face = Image.new("RGB", (1556, 2156), (198, 207, 215))
+            radius = 20 if row is other and side == "front" else 0
+            ImageDraw.Draw(face).rounded_rectangle((28, 28, 1527, 2127), radius, (245, 245, 238))
+            face.paste(color, (108, 108, 1448, 2048))
+            face.paste("lime", (390, 583, 904, 1320))
+            face.paste("black", (544, 800, 779, 1200))
+            face.save(library / row[side + "_file"], dpi=(600, 600))
+        app_cards.measure_centering(library, [row])
+    assert first["scan_grade"] == "10" and int(other["condition_grade"]) < 10
+    grader.apply_grade_to_row(first, answer(), media=grader.pair_digest(library, first))
+    app.write_catalogue(library, list(first), [first, other])
+    link = rescan_center.resolve(api, dict(card_id=other["card_id"], target_id=first["card_id"],
+                                        decision="link", stamp=other["scanned_at"],
+                                        target_stamp=first["scanned_at"], code=other["card_code"]))
+    run = measurement_review.history(library, link["run_id"])
+    assert run["protected"] == 1 and not run["pending"] and not run["saved"]
+    verify_api_hold(api)
+    api.update_card(other["card_id"], {field: value})
+    api.update_card(other["card_id"], {field: ""})
+    verify_api_hold(api)
+    api.rotate_card(other["card_id"], "front", 180)
+    verify_api_hold(api)
+    assert app.read_catalogue(library)[1][0]["scan_grade"] == "10"
+    fresh = api.measure_card(first["card_id"])["measurement_run"]
+    assert fresh["protected"] == 1 and not fresh["pending"]
+    verify_api_hold(api)
 
 
 @pytest.mark.parametrize("fault", ["missing", "duplicate", "linked_photo", "cut", "quality"])
@@ -853,6 +884,9 @@ def test_editing_a_linked_feed_note_cannot_hide_corner_wear(api, decision, capsy
                 row["note"] = capture.NOTE_CUT_OFF
                 if row is other:
                     face = face.rotate(180)
+                face = face.crop((0, 28, *face.size))
+            elif row is first:
+                row["note"] = capture.NOTE_CUT_OFF
                 face = face.crop((0, 28, *face.size))
             elif row is other and side == "front":
                 for x, step in ((28, 28), (1527, -28)):

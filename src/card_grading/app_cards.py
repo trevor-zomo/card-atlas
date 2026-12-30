@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from contextlib import ExitStack, contextmanager
@@ -844,6 +845,32 @@ def _intact_legacy_ai_media(library: Path, row: dict) -> bool:
     """A mismatching legacy model receipt without a measurement seal cannot treat changed files as intact."""
     return not (not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
                 and row[grader.AI_MEDIA] != grader.pair_digest(library, row))
+
+
+def intact_measure_media(library: Path, row: dict) -> bool:
+    """True unless a stored measurement or model media seal disagrees with the current working files."""
+    if protection.held(row):
+        return True
+    if row.get(grader.AI_MEDIA) and row[grader.AI_MEDIA] != grader.pair_digest(library, row):
+        return False
+    seal = row.get(scan_backing.MEASURE_MEDIA)
+    if not seal:
+        return True
+    if not isinstance(seal, str):
+        return False
+    parts = scan_backing.receipt_parts(seal)
+    if not parts:
+        return False
+    key, _, _ = grader.measurement_receipt(library, row)
+    if key and key in parts:
+        return True
+    if row.get("scan_pairing") == "direct":
+        source = grader.measurement_source(library, row)
+        if source:
+            legacy_key = scan_backing.assessment_key(row, row | {scan_backing.MEASURE_MEDIA: ""})
+            if hashlib.sha256((source + legacy_key).encode()).hexdigest() in parts:
+                return True
+    return False
 
 
 def intact_sources(library: Path, row: dict) -> bool:

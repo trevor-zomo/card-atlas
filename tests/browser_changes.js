@@ -507,7 +507,11 @@ async function checkLibraryChanges(expectedLibrary, repeatedSample) {
       const table = () => $("center-content").querySelector(".scan-readings");
       await until(() => table()?.querySelectorAll("td").length === 8 &&
         !table().innerText.includes("…"), "Missing per-scan corner checks");
-      check($("center-tabs").hidden && $("center-content").querySelector(".saved-pair").innerText.includes("Saved result") &&
+      const savedPair = $("center-content").querySelector(".saved-pair").innerText;
+      check($("center-tabs").hidden &&
+        card(id).measurement_hold === "yes" && card(repeat).measurement_hold === "yes" &&
+        savedPair.includes("Previous measurement · Measure again from saved scans") &&
+        !savedPair.includes("Saved result") &&
         [...$("center-content").querySelectorAll(".match-art img")].every(img => img.alt.includes("back")) &&
         !table().innerText.includes("Retry"), "Comparison switched face, misplaced saved results or lost a reading");
       table().querySelector("button").click();

@@ -252,7 +252,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
         pre_original = original
         if state == "pending":
             measurement_review._check(library, change, group, records=records, listing=cached)
-            if measurement_review._cut_preview_outdated(library, change, group):
+            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
                 # None of the requested areas can be cleared by an obsolete
                 # or altered proposal. Don't expose its grades or site claims.
                 return unavailable | {"message": measurement_review.REMEASURE_CUT,
@@ -261,7 +261,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
                 return changed_request
         elif state == "saved":
             measurement_review._check(library, change, group, run["id"], records=records, listing=cached)
-            if measurement_review._cut_preview_outdated(library, change, group):
+            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
                 return unavailable | {"message": measurement_review.REMEASURE_CUT}
             pre_original = original | (measurement_review._OPTIONAL_DEFAULTS | before[cid])
             if not _request_snapshot_matches(library, base_rows, pre_original, request,
@@ -270,7 +270,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
         elif state == "protected":
             if not _check_change_snapshot(library, change, group, cached=cached):
                 return unavailable
-            if measurement_review._cut_preview_outdated(library, change, group):
+            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
                 return unavailable | {"message": measurement_review.REMEASURE_CUT}
             record = records.get(cid, {})
             current_hold = measurement_review._hold_id(
@@ -295,7 +295,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
             )
             if current_hold != change.get("hold_run", ""):
                 return unavailable
-            if measurement_review._cut_preview_outdated(library, change, group):
+            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
                 return unavailable | {"message": measurement_review.REMEASURE_CUT}
             if not _request_snapshot_matches(library, base_rows, original, request,
                                              check_signature=True, cached=cached):

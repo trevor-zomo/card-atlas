@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import stat
 from http import HTTPStatus
 from pathlib import Path
 from typing import NamedTuple
@@ -35,6 +36,7 @@ from card_grading.app_cards import (
     CODE_FIELDS,
     _library_file,
     clean_field,
+    intact_measure_media,
     intact_sources,
     measure_centering,
     measurement_groups,
@@ -183,6 +185,8 @@ def _row_reader_broken(library: Path, row: dict, *, allow_repeat: bool = False,
                        allow_imageless: bool = False) -> bool:
     """True when ``row`` cannot supply intact, decodable working images for a reader baseline."""
     if not _kept_originals_valid(library, row):
+        return True
+    if not intact_measure_media(library, row):
         return True
     if reader_images.managed_pair(row):
         issue = reader_images.working_pair_issue(library, row)
@@ -340,7 +344,67 @@ def _effective_later(record: dict, linked_key: str = "") -> bool:
     return bool(record.get("later")) and (record.get("linked_shared") or "") == linked_key
 
 
-def _item(library, row: dict, record: dict, size: str | None = None, *, linked_key: str = "") -> dict:
+def _cached_file_state(root: Path, rel: str) -> tuple[str, str]:
+    """Match ``reader_images.file_state`` using the stat-keyed digest cache for intact regular files."""
+    if not rel:
+        return "empty", ""
+    raw = Path(rel)
+    if raw.is_absolute() or not raw.parts or ".." in raw.parts:
+        return reader_images.file_state(root, rel)
+    path = root / raw
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing", ""
+    except OSError:
+        return reader_images.file_state(root, rel)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        return reader_images.file_state(root, rel)
+    try:
+        if path.resolve() != path:
+            return reader_images.file_state(root, rel)
+    except (OSError, RuntimeError, ValueError):
+        return reader_images.file_state(root, rel)
+    stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    digest = scanner_evidence._digest_at(path, stamp)
+    return ("file", digest) if digest else reader_images.file_state(root, rel)
+
+
+def _media_states(library: Path, rows: list[dict], card_ids: set[str], *,
+                  exact: bool = False) -> dict[str, tuple[str, str]]:
+    if exact:
+        return reader_images.snapshot_files(library, rows, card_ids)
+    root = library.resolve()
+    states: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if row.get("card_id") not in card_ids:
+            continue
+        for rel in reader_images._row_media_paths(row):
+            if rel not in states:
+                states[rel] = _cached_file_state(root, rel)
+    return states
+
+
+def item_version(library: Path, rows: list[dict] | None, row: dict, record: dict, *,
+                 signature: str | None = None, exact: bool = False) -> str:
+    """Bind an identity queue item to its working pair, linked passes, and kept/archived originals."""
+    sig = identity_drafts.signature(library, row) if signature is None else signature
+    base = identity_drafts.version_for(sig, record)
+    if rows is None:
+        return base
+    cid = row["card_id"]
+    peer_ids = linked_owners(rows, {cid}) - {cid}
+    peers = {r["card_id"]: activity.version(r) for r in rows if r["card_id"] in peer_ids}
+    files = _media_states(library, rows if peers else [row], {cid, *peers}, exact=exact)
+    working = {row.get(side + "_file") or "" for side in ("front", "back") if row.get(side + "_file")}
+    if not peers and all(state == "missing" for rel, (state, _) in files.items() if rel not in working):
+        return base
+    context = hashlib.sha256(json.dumps((peers, files), sort_keys=True).encode()).hexdigest()
+    return f"{base}.{context}"
+
+
+def _item(library, row: dict, record: dict, size: str | None = None, *, linked_key: str = "",
+          rows: list[dict] | None = None) -> dict:
     reading = _reading(row, record)
     # Staged readings already carry the size check. A collector can also search
     # and confirm a card manually before a reader has ever seen it.
@@ -355,7 +419,7 @@ def _item(library, row: dict, record: dict, size: str | None = None, *, linked_k
     check = _saved_conflict(library, row)
     if check and status == "waiting":
         status = "review"
-    return {"card_id": row["card_id"], "status": status, "version": identity_drafts.version(library, row, record),
+    return {"card_id": row["card_id"], "status": status, "version": item_version(library, rows, row, record),
             "check_pair": bool(check or _pair_problem(reading, size or "")),
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
@@ -501,6 +565,8 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
     saved = identity_drafts.records(library)
     items, confirmed = [], 0
     checklist = None
+    graph = (catalogue_rows if catalogue_rows is not None
+             else _catalogue_for_links(library, rows, shared or set()))
     for row, view in zip(rows, views, strict=True):
         # A later checklist can reveal a rival series even after a successful price lookup.
         if checklist is None and row.get("inherited_set") and row.get("card_code"):
@@ -513,10 +579,8 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
             continue
         cid = row["card_id"]
         record = identity_drafts.current(library, row, saved)
-        item = _item(library, row, record)
+        item = _item(library, row, record, rows=graph)
         if notices is None:
-            graph = (catalogue_rows if catalogue_rows is not None
-                     else _catalogue_for_links(library, rows, shared or set()))
             notices = review_notices(library, graph)
         if cid in notices:
             notices[cid].hold(item, record)
@@ -538,7 +602,8 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
     return {"confirmed": confirmed, "items": items}
 
 
-def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tuple[dict, dict, str]:
+def _find(app, rows: list[dict], cid: str, *, version: str | None = None,
+          strict_version: bool = False) -> tuple[dict, dict, str]:
     row = next((r for r in rows if r["card_id"] == cid and _eligible(app.library, r)), None)
     if not row:
         raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
@@ -546,8 +611,17 @@ def _find(app, rows: list[dict], cid: str, *, version: str | None = None) -> tup
     signature = identity_drafts.signature(app.library, row)
     if record.get("signature") != signature:
         record = {}
-    if version is not None and version != identity_drafts.version_for(signature, record):
-        raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+    if version is not None:
+        expected = item_version(app.library, rows, row, record, signature=signature, exact=True)
+        if version != expected:
+            base = identity_drafts.version_for(signature, record)
+            kept_missing = all(
+                not (rel := identify_media.kept_original_rel(row.get(side + "_file") or ""))
+                or reader_images.file_state(app.library.resolve(), rel)[0] == "missing"
+                for side in ("front", "back")
+            )
+            if strict_version or version != base or linked_owners(rows, {cid}) != {cid} or not kept_missing:
+                raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
     return row, record, signature
 
 
@@ -679,7 +753,7 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
-    item = _item(app.library, row, record, size, linked_key=notice.key if notice else "")
+    item = _item(app.library, row, record, size, linked_key=notice.key if notice else "", rows=graph_rows)
     if notice:
         notice.hold(item, record)
         if notice.links:
@@ -873,8 +947,10 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
         if pending:
             fresh = "version" not in options and options.get("device_review_version") == checked_sig
         else:
-            fresh = "device_review_version" not in options and options.get("version") == identity_drafts.version_for(
-                checked_sig, {})
+            expected_ver = item_version(app.library, rows, row, {}, signature=checked_sig, exact=True)
+            base_ver = identity_drafts.version_for(checked_sig, {})
+            valid = (expected_ver,) if observed is not None else (expected_ver, base_ver)
+            fresh = "device_review_version" not in options and options.get("version") in valid
         root = app.library.resolve()
         images = [root / (row.get(side + "_file") or "") for side in ("front", "back")]
         if (not fresh or not intact_sources(app.library, row)
@@ -1024,7 +1100,8 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         pre_owners = linked_owners(rows, {cid})
         guarded_ids = pre_owners if action in ("stage", "confirm") else {cid}
         pre_files = reader_images.snapshot_files(app.library, rows, guarded_ids)
-        row, record, signature = _find(app, rows, cid, version=options.get("version") or "")
+        row, record, signature = _find(app, rows, cid, version=options.get("version") or "",
+                                       strict_version=observed is not None)
         pre_row = row.copy()
         reviewed = ((pre_row, signature),)
         extra = None

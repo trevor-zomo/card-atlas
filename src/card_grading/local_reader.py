@@ -176,8 +176,9 @@ def _current(app, batch: str, selected: dict[str, str], *, rescan: bool = False,
         if cid not in selected or (batch and row.get("batch") != batch):
             continue
         record = identity_drafts.current(app.library, row, known)
-        item = identity_review._item(app.library, row, record)
-        if cid in current or item["version"] != selected[cid] or not _eligible(app.library, item, row):
+        item = identity_review._item(app.library, row, record, rows=rows)
+        expected = identity_review.item_version(app.library, rows, row, record, exact=True)
+        if cid in current or expected != selected[cid] or not _eligible(app.library, item, row):
             raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
         current[cid] = row
     if (selected.keys() != current.keys() or evidence_checks.holds(app.library, rows, only=set(selected))

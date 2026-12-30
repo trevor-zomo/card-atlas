@@ -69,6 +69,7 @@ from card_grading.app_cards import (
     clean_field,
     finest_scans,
     for_review,
+    intact_measure_media,
     intact_originals,
     intact_sources,
     load_places,
@@ -1097,7 +1098,7 @@ class CardOpsMixin:
             if identity_review.broken_reader_groups(self.library, rows, scope, allow_repeat={card_id}):
                 raise ApiError("Check the images and originals for every linked scan before saving this reading.",
                                HTTPStatus.CONFLICT)
-            if not intact_sources(self.library, row):
+            if not intact_sources(self.library, row) or not intact_measure_media(self.library, row):
                 raise ApiError("Restore both original images before saving this reading.", HTTPStatus.CONFLICT)
             if card_id in identity_drafts.held_ids(self.library, [row]):
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
@@ -1185,11 +1186,9 @@ class CardOpsMixin:
                 raise ApiError(conflict + " Review this card in Identify cards.", HTTPStatus.CONFLICT)
             # Pair warnings above can still be recorded. Never adopt a reading,
             # rotate a face or price a directed scan against a different original.
-            if duplicates.pending(row) and (target := row.get("rescan_target")):
-                selected = next((other for other in rows if other["card_id"] == target), None)
-                if not identity_review.current_reader_target(row, selected):
-                    raise ApiError("The selected original changed. Review both scans in Matches before reading.",
-                                   HTTPStatus.CONFLICT)
+            if duplicates.pending(row) and not identity_review._pending_target_valid(row, rows):
+                raise ApiError("The selected original changed. Review both scans in Matches before reading.",
+                               HTTPStatus.CONFLICT)
             if sets.weaker_printing(row, row | cleaned):
                 retire_unsupported_quote()
                 raise ApiError("This reading omits the saved series or printing. Correct the card by hand if needed.",
@@ -1313,7 +1312,7 @@ class CardOpsMixin:
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
             files, intact = media_guard_state(self.library, rows, guarded)
-            if not any(r["card_id"] == card_id for r in intact):
+            if not any(r["card_id"] == card_id for r in intact) or not intact_measure_media(self.library, row):
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             approvals = approved_turns(self.library, rows, {card_id})
@@ -1347,7 +1346,8 @@ class CardOpsMixin:
             copy_positions.check_change(self.library, rows, {card_id})
             before_owners = identity_review.linked_owners(rows, {card_id})
             activity.require_unshared(self.library, rows, before_owners)
-            if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
+            if (not intact_sources(self.library, row) or not intact_measure_media(self.library, row)
+                    or not grader.pair_digest(self.library, row)):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             before = same_card(rows)

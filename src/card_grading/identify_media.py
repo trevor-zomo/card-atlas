@@ -156,7 +156,7 @@ def sources_intact(library: Path, row: dict) -> bool:
     """Verify source provenance plus uncached working-crop SHA-256 digests."""
     from card_grading import app_cards
 
-    if not app_cards.intact_sources(library, row):
+    if not app_cards.intact_sources(library, row) or not app_cards.intact_measure_media(library, row):
         return False
     for side in ("front", "back"):
         crop_sha = row.get(f"{side}_crop_sha256")

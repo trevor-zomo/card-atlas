@@ -317,7 +317,8 @@ def test_measure_waiting_leaves_empty_revision_and_rotate_invalidates_protected_
         }
         # Simulate earlier legacy 4-corner score on that scan (revision='') then protected preview.
         rows[0].update(corners_seen="4", back_corners_seen="4", scan_grade="9",
-                       condition_grade="9", measured_sites="", measurement_revision="")
+                       condition_grade="9", measured_sites="", measurement_revision="",
+                       measurement_media_sha256="")
         app.write_catalogue(tmp_path, columns, rows)
         run = _preview(api, scope="card", card_id="m1")
         assert run["protected"] == 1

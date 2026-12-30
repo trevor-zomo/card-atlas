@@ -1132,14 +1132,15 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     row = by_id[cid]
                     if not identify_media.sources_intact(library, row):
                         raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
-                    if duplicates.pending(row) and (target_id := (row.get("rescan_target") or "").strip()):
-                        identity_review.check_reader_positions(library, current, row)
+                    if duplicates.pending(row):
                         if not identity_review._pending_target_valid(row, current):
                             raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
-                        if issue := identity_review.reader_group_issue(library, current, row):
-                            raise ApiError(issue, HTTPStatus.CONFLICT)
-                        if identity_review.broken_reader_groups(library, current, {target_id}):
-                            raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+                        if target_id := (row.get("rescan_target") or "").strip():
+                            identity_review.check_reader_positions(library, current, row)
+                            if issue := identity_review.reader_group_issue(library, current, row):
+                                raise ApiError(issue, HTTPStatus.CONFLICT)
+                            if identity_review.broken_reader_groups(library, current, {target_id}):
+                                raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
                     for rel, (exp_state, exp_digest) in expected_by_path.items():
                         if rel in turned_digests:
                             continue

@@ -123,6 +123,7 @@ def _setup_protected_peer_group(
         )
 
     peer = dict(owner)
+    grader.clear_grade_from_row(peer)
     peer.update(card_id="Box1-0002", same_as="Box1-0001", duplicate=duplicates.RESCAN, triage="", own_grade="", note="")
     (lib / "images/Box1").mkdir(parents=True, exist_ok=True)
     p_front = lib / "images/Box1/Box1-0002_front.jpg"
