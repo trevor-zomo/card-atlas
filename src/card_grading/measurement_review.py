@@ -230,6 +230,18 @@ def backing_issue(before: dict, after: dict) -> str:
     return ""
 
 
+def _lost_corners(old: dict, new: dict) -> bool:
+    return any((confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
+               for k in ("corners_seen", "back_corners_seen"))
+
+
+def _replayed_receipt(old: dict, new: dict) -> bool:
+    # The files reproduce the receipt but the earlier counts disagree. Such
+    # a discrepancy is not a missing receipt from an unrelated former peer.
+    prior = old.get(scan_backing.MEASURE_MEDIA)
+    return bool(prior and prior == new.get(scan_backing.MEASURE_MEDIA))
+
+
 def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
              unverified_prior: bool = False) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
@@ -255,9 +267,7 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
     # damage locations above, backing checks below and the old limit still stand.
     if before and unverified_prior and after > before:
         return KEEP_EARLIER, lost
-    if before and not unverified_prior and any(
-            (confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
-            for k in ("corners_seen", "back_corners_seen")):
+    if before and _lost_corners(old, new) and (not unverified_prior or _replayed_receipt(old, new)):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
     # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
     if (not receipt_only and review["action"] == "rescan"
@@ -437,6 +447,8 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
+    if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
+        return True
     # The grade limit is derived and is not one of the sealed physical
     # readings. Check it before displaying or copying a saved proposal.
     if proposed["scan_grade"] != str(prices.scan_grade(group[0] | proposed) or ""):

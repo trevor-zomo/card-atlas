@@ -1345,3 +1345,31 @@ def test_reused_protected_face_withdraws_its_contribution_to_an_approved_pair(tm
         restored = app.read_catalogue(tmp_path)[1]
         assert restored[0]["corners_seen"] == "4" and not restored[1].get("protection")
         assert measurement_review.queue_records(tmp_path)["mr1"] == warning
+
+
+@pytest.mark.parametrize("face", ["front", "back"])
+def test_replayed_receipt_cannot_authorize_fewer_corners_in_an_old_preview(tmp_path, monkeypatch, face):
+    row = _make_card_row(tmp_path, "m1", **{face + "_clip": "bottom"})
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        assert api._measure_waiting(app.Job("Measure", False)) == 1
+        columns, rows = app.read_catalogue(tmp_path)
+        old = rows[0]
+        field = "corners_seen" if face == "front" else "back_corners_seen"
+        assert old[field] == "2" and old[scan_backing.MEASURE_MEDIA]
+        old.update({field: "4", "measured_sites": "", "condition_grade": "9", "scan_grade": "9"})
+        app.write_catalogue(tmp_path, columns, rows)
+        run = _preview(api, scope="card", card_id="m1")
+        saved = measurement_review._load(tmp_path, run["id"])
+        change, = saved["changes"]
+        assert change["after"][scan_backing.MEASURE_MEDIA] == old[scan_backing.MEASURE_MEDIA]
+        assert change["after"][field] == "2"
+        # A previous version could leave this proposal pending. Recheck the
+        # underlying counts even when no protection marker was recorded.
+        change.update(state="pending", hold_run="")
+        catalogue.commit_review(tmp_path, lambda db: measurement_review._store(saved, db))
+        held, = measurement_review.history(tmp_path, run["id"])["changes"]
+        assert held.get("remeasure") and held["new"] is None
+        with pytest.raises(app.ApiError):
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=["m1"]))
+        assert app.read_catalogue(tmp_path)[1] == rows
