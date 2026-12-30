@@ -415,6 +415,7 @@ struct ZoomableImageSheet: View {
     let geometry: CardInspectGeometry?
     let initialShowOverlay: Bool
     let rotation: Int
+    let requireCurrent: Bool
 
     @State private var scale: CGFloat = 1.0
     @State private var baseScale: CGFloat = 1.0
@@ -426,7 +427,8 @@ struct ZoomableImageSheet: View {
         version: Int,
         geometry: CardInspectGeometry?,
         initialShowOverlay: Bool,
-        rotation: Int = 0
+        rotation: Int = 0,
+        requireCurrent: Bool = false
     ) {
         self.relativePath = relativePath
         self.title = title
@@ -434,6 +436,7 @@ struct ZoomableImageSheet: View {
         self.geometry = geometry
         self.initialShowOverlay = initialShowOverlay
         self.rotation = rotation
+        self.requireCurrent = requireCurrent
         _showOverlay = State(initialValue: initialShowOverlay)
     }
 
@@ -449,7 +452,8 @@ struct ZoomableImageSheet: View {
                             width: nil,
                             version: version,
                             contentMode: .fit,
-                            darkStage: true
+                            darkStage: true,
+                            requireCurrent: requireCurrent
                         )
                         .aspectRatio(CGFloat(g.width) / CGFloat(g.height), contentMode: .fit)
                         .overlay { CenteringOverlayShape(geometry: g) }
@@ -459,7 +463,8 @@ struct ZoomableImageSheet: View {
                             width: nil,
                             version: version,
                             contentMode: .fit,
-                            darkStage: true
+                            darkStage: true,
+                            requireCurrent: requireCurrent
                         )
                     }
                 }

@@ -1223,61 +1223,268 @@ extension AppStore {
         return nil
     }
 
+    /// Current connection identity for views that require live revalidation when a client changes.
+    public var currentClientID: UUID? { client?.instanceID }
+
+    /// Exact load-time snapshot binding scan findings evidence to the loaded library, client,
+    /// card record, files, stamps, image revision/version and edit version.
+    public struct FindingSnapshot: Equatable, Sendable {
+        public let cardID: String
+        public let side: String
+        public let source: String
+        public let clientID: UUID
+        public let imageVersion: Int
+        public let frontFile: String
+        public let backFile: String
+        public let scannedAt: String
+        public let imageRevision: String
+        public let imageStamp: String
+        public let editVersion: String?
+        public let card: Card
+    }
+
+    public func findingSnapshot(for cardID: String, side: String) -> FindingSnapshot? {
+        guard let client,
+              side == "front" || side == "back",
+              state.cards.filter({ $0.cardId == cardID }).count == 1,
+              let card = card(withId: cardID) else { return nil }
+        return FindingSnapshot(
+            cardID: card.cardId,
+            side: side,
+            source: collectionSource,
+            clientID: client.instanceID,
+            imageVersion: imageVersions[cardID] ?? 0,
+            frontFile: card.frontFile,
+            backFile: card.backFile,
+            scannedAt: card.scannedAt,
+            imageRevision: card.imageRevision ?? "",
+            imageStamp: card.imageStamp,
+            editVersion: card.editVersion,
+            card: card
+        )
+    }
+
+    public func findingSnapshotIsCurrent(_ snapshot: FindingSnapshot) -> Bool {
+        guard let current = findingSnapshot(for: snapshot.cardID, side: snapshot.side) else { return false }
+        return current == snapshot
+    }
+
     public func findingSaveIssue(for cardID: String) -> String? {
-        guard let current = card(withId: cardID) else {
+        guard state.cards.filter({ $0.cardId == cardID }).count == 1,
+              let current = card(withId: cardID) else {
             return "This card is no longer available. Reload before saving findings."
         }
-        if let issue = current.positionIssue { return issue }
+        if let issue = activePositionConflictIssue(for: current) { return issue }
         if let issue = pendingReadIssue(for: cardID) { return issue }
         if current.isProtected { return "Automatic grading and scan findings are paused for protected cards." }
         if let issue = sharedImageIssue(for: current) { return issue }
-        if current.gradeReview?.action == "verify" {
+        if hasVerifyHold(for: current) {
             return "Check both faces in Scan repair before saving scan findings."
         }
         return nil
     }
 
-    /// Save a scan finding decision only while the card remains unheld on the current connection.
+    /// Save a scan finding decision only while the card and its load-time snapshot remain
+    /// unchanged and unheld on the current connection.
     public func saveFinding(_ cardId: String, report: ScanEvidence, findingID: String,
-                            decision: FindingDecision) async throws -> FindingReviews {
+                            decision: FindingDecision, snapshot: FindingSnapshot? = nil) async throws -> FindingReviews {
         guard let client, connectionStatus.isOnline else {
             throw APIError.networkError("Connect to the library before saving scan findings.")
         }
+        if let snapshot {
+            guard snapshot.cardID == cardId, snapshot.side == report.side,
+                  snapshot.clientID == client.instanceID, snapshot.source == collectionSource,
+                  findingSnapshotIsCurrent(snapshot) else {
+                throw APIError.httpError(409, "The scan or card changed. Reload the findings before saving.")
+            }
+        }
         if let issue = findingSaveIssue(for: cardId) {
             throw APIError.httpError(409, issue)
         }
-        let source = collectionSource
-        guard let before = card(withId: cardId) else {
+        guard let expected = snapshot ?? findingSnapshot(for: cardId, side: report.side) else {
             throw APIError.httpError(409, "Reload the card before saving findings.")
         }
-        let beforeImage = imageVersions[cardId] ?? 0
+        let expectedFile = report.side == "front" ? expected.frontFile : report.side == "back" ? expected.backFile : ""
+        guard !expectedFile.isEmpty else {
+            throw APIError.httpError(409, "The scan image is unavailable. Reload the findings before saving.")
+        }
         let updates = try await client.saveFinding(cardId, report: report, findingID: findingID, decision: decision)
-        guard isCurrent(client), source == collectionSource else { throw CancellationError() }
+        guard isCurrent(client), expected.source == collectionSource, expected.clientID == client.instanceID else {
+            throw CancellationError()
+        }
         if let issue = findingSaveIssue(for: cardId) {
             throw APIError.httpError(409, issue)
         }
-        guard let current = card(withId: cardId), current.imageStamp == before.imageStamp,
-              current.frontFile == before.frontFile, current.backFile == before.backFile,
-              (imageVersions[cardId] ?? 0) == beforeImage else {
+        guard findingSnapshotIsCurrent(expected) else {
             throw APIError.httpError(409, "The scan changed. Reload the findings.")
         }
         return updates
     }
 
+    /// Binds an Inbox quick identity confirmation to the exact live card, inbox item,
+    /// identity queue item, detail payload, library source, client and media versions.
+    public struct QuickIdentityConfirmation: Equatable, Sendable {
+        /// Exact media identity for the two displayed live scan images.
+        public struct MediaBinding: Equatable, Sendable {
+            public let cardID: String
+            public let source: String
+            public let clientID: UUID
+            public let frontFile: String
+            public let backFile: String
+            public let scannedAt: String
+            public let imageRevision: String
+            public let imageVersion: Int
+            public let editVersion: String?
+        }
+
+        public let cardID: String
+        public let item: IdentityItem
+        public let reviewItem: ReviewItem
+        public let card: Card
+        public let fields: IdentityFields
+        public let source: String
+        public let clientID: UUID
+        public let imageVersion: Int
+        public let frontRotation: Int
+        public let backRotation: Int
+
+        public var media: MediaBinding {
+            MediaBinding(
+                cardID: cardID,
+                source: source,
+                clientID: clientID,
+                frontFile: card.frontFile,
+                backFile: card.backFile,
+                scannedAt: card.scannedAt,
+                imageRevision: card.imageRevision ?? "",
+                imageVersion: imageVersion,
+                editVersion: card.editVersion
+            )
+        }
+
+        /// Tracks current live-image readiness for both faces of this exact quick confirmation.
+        /// Late or cross-snapshot callbacks are ignored; any unavailable face revokes readiness.
+        public struct Faces: Equatable, Sendable {
+            private var displayed: MediaBinding?
+            private var ready = Set<RepairSide>()
+
+            public init() {}
+
+            public mutating func show(_ media: MediaBinding, side: RepairSide, available: Bool) {
+                if displayed != media {
+                    displayed = media
+                    ready.removeAll()
+                }
+                if available { ready.insert(side) }
+                else { ready.remove(side) }
+            }
+
+            public mutating func show(_ confirmation: QuickIdentityConfirmation, side: RepairSide, available: Bool) {
+                show(confirmation.media, side: side, available: available)
+            }
+
+            public mutating func reset() {
+                displayed = nil
+                ready.removeAll()
+            }
+
+            public func canConfirm(_ confirmation: QuickIdentityConfirmation) -> Bool {
+                displayed == confirmation.media && ready == Set(RepairSide.allCases)
+            }
+
+            public func approval(for confirmation: QuickIdentityConfirmation) -> Approval? {
+                guard canConfirm(confirmation) else { return nil }
+                return Approval(confirmation: confirmation)
+            }
+        }
+
+        public struct Approval: Equatable, Sendable {
+            public let confirmation: QuickIdentityConfirmation
+            fileprivate init(confirmation: QuickIdentityConfirmation) {
+                self.confirmation = confirmation
+            }
+        }
+    }
+
+    public func quickMediaBinding(for card: Card) -> QuickIdentityConfirmation.MediaBinding? {
+        guard let client, connectionStatus.isOnline,
+              state.cards.filter({ $0.cardId == card.cardId }).count == 1,
+              self.card(withId: card.cardId) == card else { return nil }
+        let front = card.frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let back = card.backFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !front.isEmpty, !back.isEmpty, front != back,
+              front == card.frontFile, back == card.backFile else { return nil }
+        return QuickIdentityConfirmation.MediaBinding(
+            cardID: card.cardId,
+            source: collectionSource,
+            clientID: client.instanceID,
+            frontFile: card.frontFile,
+            backFile: card.backFile,
+            scannedAt: card.scannedAt,
+            imageRevision: card.imageRevision ?? "",
+            imageVersion: imageVersions[card.cardId] ?? 0,
+            editVersion: card.editVersion
+        )
+    }
+
+    public func quickIdentityConfirmation(
+        for reviewItem: ReviewItem,
+        displayedCard: Card,
+        detail: IdentityDetail,
+        loadedMedia: QuickIdentityConfirmation.MediaBinding?
+    ) -> QuickIdentityConfirmation? {
+        // Image generation can change without a card edit. Bind the evidence request
+        // to the pair the operator saw before the asynchronous detail load.
+        guard let loadedMedia, quickMediaBinding(for: displayedCard) == loadedMedia else { return nil }
+        guard reviewItem.kind == "suggested", !reviewItem.needsSeparateImages,
+              !reviewItem.version.isEmpty, reviewItem.id == displayedCard.id,
+              detail.item.id == reviewItem.id,
+              detail.item.sharedImage != true, detail.item.pageDispute != true,
+              detail.item.checkPair != true, detail.warning.isEmpty,
+              let quick = detail.quick else { return nil }
+        guard let inboxItems = state.home?.inbox?.items,
+              inboxItems.filter({ $0.id == reviewItem.id }).count == 1,
+              inboxItems.first(where: { $0.id == reviewItem.id }) == reviewItem else { return nil }
+        guard let queueItems = state.identityQueue?.items,
+              queueItems.filter({ $0.id == reviewItem.id }).count == 1,
+              let liveIdentity = queueItems.first(where: { $0.id == reviewItem.id }),
+              liveIdentity.canEdit(detail.item),
+              identityConfirmationIssue(for: detail.item) == nil else { return nil }
+        return QuickIdentityConfirmation(
+            cardID: displayedCard.cardId,
+            item: detail.item,
+            reviewItem: reviewItem,
+            card: displayedCard,
+            fields: quick,
+            source: loadedMedia.source,
+            clientID: loadedMedia.clientID,
+            imageVersion: loadedMedia.imageVersion,
+            frontRotation: detail.frontRotation,
+            backRotation: detail.backRotation
+        )
+    }
+
     /// Recheck the displayed item at dispatch. Only the full comparison
     /// screen can supply an explicit check of a persisted pair warning.
     public func identityConfirmationIssue(for item: IdentityItem, checkedPair: Bool = false) -> String? {
-        guard let card = card(withId: item.id), let items = state.identityQueue?.items,
+        guard state.cards.filter({ $0.cardId == item.id }).count == 1,
+              let card = card(withId: item.id), let items = state.identityQueue?.items,
               items.filter({ $0.id == item.id }).count == 1,
               items.first(where: { $0.id == item.id })?.matchesDetail(item) == true,
               !item.version.isEmpty else {
             return "This reading changed. Reload Identify cards before confirming."
         }
-        if let issue = card.positionIssue ?? sharedImageIssue(for: card) ?? pendingReadIssue(for: item.id) {
+        if let issue = activePositionConflictIssue(for: card) ?? sharedImageIssue(for: card)
+            ?? pendingReadIssue(for: item.id) {
             return issue
         }
         if item.sharedImage == true || item.pageDispute == true {
             return item.imageHoldMessage ?? "Check who owns both images before confirming."
+        }
+        let linkedVerify = linkedMembers(for: card.cardId, card: card)
+            .contains { $0.cardId != card.cardId && $0.gradeReview?.action == "verify" }
+        if linkedVerify {
+            return "Compare both faces on the linked scan before confirming this identity."
         }
         if (item.checkPair == true || card.gradeReview?.action == "verify")
             && !(item.checkPair == true && checkedPair) {
@@ -1295,6 +1502,36 @@ extension AppStore {
         let source = collectionSource
         let reply = try await client.decideIdentity(item, decision: .confirm(fields), checkedPair: checkedPair)
         guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
+        return reply
+    }
+
+    public func confirmQuickIdentity(
+        _ approval: QuickIdentityConfirmation.Approval,
+        using client: APIClient
+    ) async throws -> IdentityResult {
+        let expected = approval.confirmation
+        guard isCurrent(client), connectionStatus.isOnline, !Task.isCancelled else { throw CancellationError() }
+        guard client.instanceID == expected.clientID, collectionSource == expected.source else {
+            throw APIError.httpError(409, "The library connection changed. Reload and check both images again.")
+        }
+        guard state.cards.filter({ $0.cardId == expected.cardID }).count == 1,
+              let liveCard = card(withId: expected.cardID), liveCard == expected.card,
+              (imageVersions[expected.cardID] ?? 0) == expected.imageVersion else {
+            throw APIError.httpError(409, "The card or scan changed. Check both images again before confirming.")
+        }
+        guard let inboxItems = state.home?.inbox?.items,
+              inboxItems.filter({ $0.id == expected.cardID }).count == 1,
+              inboxItems.first(where: { $0.id == expected.cardID }) == expected.reviewItem else {
+            throw APIError.httpError(409, "This inbox item changed. Reload before confirming.")
+        }
+        if let issue = identityConfirmationIssue(for: expected.item) {
+            throw APIError.httpError(409, issue)
+        }
+        let reply = try await client.decideIdentity(expected.item, decision: .confirm(expected.fields), checkedPair: false)
+        guard isCurrent(client), collectionSource == expected.source, client.instanceID == expected.clientID,
+              !Task.isCancelled else {
+            throw CancellationError()
+        }
         return reply
     }
 

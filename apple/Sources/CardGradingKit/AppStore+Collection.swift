@@ -98,14 +98,55 @@ extension AppStore {
     }
 
     public struct QualityReminder: Equatable, Sendable {
+        public let cardID: String
+        public let requiredSides: Set<RepairSide>
         fileprivate let scan: RepairScan
         fileprivate let card: Card
         fileprivate let source: String
         fileprivate let clientID: UUID
+        fileprivate let imageVersion: Int
+
+        /// Tracks which required supplied faces have loaded live current images for this exact reminder.
+        /// Any mismatch with the active reminder immediately drops prior readiness.
+        public struct Faces: Equatable, Sendable {
+            private var displayed: QualityReminder?
+            private var ready = Set<RepairSide>()
+
+            public init() {}
+
+            public mutating func show(_ reminder: QualityReminder, side: RepairSide, available: Bool) {
+                guard reminder.requiredSides.contains(side) else { return }
+                if displayed != reminder {
+                    displayed = reminder
+                    ready.removeAll()
+                }
+                if available { ready.insert(side) }
+                else { ready.remove(side) }
+            }
+
+            public mutating func reset() {
+                displayed = nil
+                ready.removeAll()
+            }
+
+            public func canDismiss(_ reminder: QualityReminder) -> Bool {
+                displayed == reminder && !reminder.requiredSides.isEmpty && reminder.requiredSides.isSubset(of: ready)
+            }
+
+            public func approval(for reminder: QualityReminder) -> Approval? {
+                guard canDismiss(reminder) else { return nil }
+                return Approval(reminder: reminder)
+            }
+        }
+
+        public struct Approval: Equatable, Sendable {
+            public let reminder: QualityReminder
+            fileprivate init(reminder: QualityReminder) { self.reminder = reminder }
+        }
     }
 
-    /// A detail that arrived while ownership was disputed must be loaded again.
-    /// A later dispute on a linked capture also invalidates an earlier dismissal.
+    /// A detail that arrived while ownership or linked pair/position checks were held must be loaded again.
+    /// A later dispute on a linked capture or image/version change also invalidates an earlier dismissal.
     public func qualityReminder(for detail: RepairDetail) -> QualityReminder? {
         guard detail.canDismiss == true else { return nil }
         return availableReminder(for: detail.card)
@@ -113,20 +154,55 @@ extension AppStore {
 
     private func availableReminder(for scan: RepairScan) -> QualityReminder? {
         guard let client, connectionStatus.isOnline, !scan.version.isEmpty, !scan.needsSeparateImages,
-              let card = card(withId: scan.id), !card.hasPositionConflict,
-              sharedImageIssue(for: card) == nil, pendingReadIssue(for: card.id) == nil,
-              scan.path(.front, fallback: card) == card.frontFile,
-              scan.path(.back, fallback: card) == card.backFile,
+              state.cards.filter({ $0.cardId == scan.id }).count == 1,
+              let card = card(withId: scan.id),
+              activePositionConflictIssue(for: card) == nil,
+              sharedImageIssue(for: card) == nil,
+              !hasVerifyHold(for: card),
+              pendingReadIssue(for: card.id) == nil else { return nil }
+        let frontPath = scan.path(.front, fallback: card)
+        let backPath = scan.path(.back, fallback: card)
+        guard frontPath == card.frontFile, backPath == card.backFile,
               scan.imageRevision == nil || scan.imageRevision == (card.imageRevision ?? "") else { return nil }
-        return QualityReminder(scan: scan, card: card, source: collectionSource, clientID: client.instanceID)
+        let front = frontPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let back = backPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard front.isEmpty == frontPath.isEmpty, back.isEmpty == backPath.isEmpty,
+              front.isEmpty || front != back else { return nil }
+        var required = Set<RepairSide>()
+        if !front.isEmpty { required.insert(.front) }
+        if !back.isEmpty { required.insert(.back) }
+        guard !required.isEmpty else { return nil }
+        return QualityReminder(
+            cardID: card.id,
+            requiredSides: required,
+            scan: scan,
+            card: card,
+            source: collectionSource,
+            clientID: client.instanceID,
+            imageVersion: imageVersions[card.id] ?? 0
+        )
+    }
+
+    public func dismissQualityReminder(_ approval: QualityReminder.Approval) async throws -> RepairResult {
+        try await dismissQualityReminder(approval.reminder)
+    }
+
+    public func dismissQualityReminder(_ review: QualityReminder, faces: QualityReminder.Faces) async throws -> RepairResult {
+        guard let approval = faces.approval(for: review) else {
+            throw APIError.httpError(409, "Wait for all current scan photos to load before dismissing the quality reminder.")
+        }
+        return try await dismissQualityReminder(approval)
     }
 
     public func dismissQualityReminder(_ review: QualityReminder) async throws -> RepairResult {
-        guard let client, !Task.isCancelled, availableReminder(for: review.scan) == review else {
+        guard let client, !Task.isCancelled, isCurrent(client),
+              client.instanceID == review.clientID, collectionSource == review.source,
+              availableReminder(for: review.scan) == review else {
             throw APIError.httpError(409, "Scan ownership or the photos changed. Reload before dismissing the reminder.")
         }
         let result = try await client.dismissQualityReminder(review.scan)
-        guard isCurrent(client), collectionSource == review.source, !Task.isCancelled else { throw CancellationError() }
+        guard isCurrent(client), client.instanceID == review.clientID,
+              collectionSource == review.source, !Task.isCancelled else { throw CancellationError() }
         guard availableReminder(for: review.scan) == review else {
             throw APIError.httpError(409, "The card changed while saving. Refresh to check the quality reminder.")
         }
@@ -159,8 +235,9 @@ extension AppStore {
         guard request.isPermitted else {
             throw APIError.httpError(409, "Restore separate images before changing these scans.")
         }
-        if let held = request.scans.first(where: { card(withId: $0.id)?.hasPositionConflict == true }) {
-            throw APIError.httpError(409, "Review the feeder positions for \(held.id) before changing any of these scans.")
+        if let held = request.scans.first(where: { activePositionConflictIssue(for: $0.id) != nil }) {
+            throw APIError.httpError(409, activePositionConflictIssue(for: held.id)
+                ?? "Review the feeder positions for \(held.id) before changing any of these scans.")
         }
         guard verified, request.suggestion == nil || Set(request.scans.map(\.id)) == checkedIDs else {
             throw APIError.decodeError("Check the physical cards first.")
@@ -213,8 +290,8 @@ extension AppStore {
         guard source == collectionSource, isCurrent(client) else { throw CancellationError() }
         for review in reviewed {
             let current = card(withId: review.id)
-            if current?.hasPositionConflict == true {
-                throw APIError.httpError(409, "Review the feeder positions for \(review.id) before changing any of these scans.")
+            if let issue = activePositionConflictIssue(for: review.id) {
+                throw APIError.httpError(409, issue)
             }
             guard review.card == current, review.image == imageVersions[review.id],
                   review.issue == sharedImageIssue(for: review.id) else {

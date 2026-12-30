@@ -7183,6 +7183,522 @@ struct LanesTests {
             #expect(LaneServer.requests(to: macRescanRoute).count == 2)
         }
     }
+
+    @MainActor @Test("Scan findings bind load-time snapshots across files, stamps, revisions, editVersion, client/source and linked verify/position holds")
+    func findingSnapshotAndLinkedHoldsGuardSaveFinding() async throws {
+        try await withStore { store in
+            let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            let fid1 = "0123456789abcdef01234567"
+            let fid2 = "fedcba9876543210fedcba98"
+            let baseSnapshot = #"""
+            {"library":"/cards",
+             "home":{"source":{"key":"lib-a","name":"Cards","host":"mac","label":"Mac"},
+                     "tasks":[],"boxes":[],"batch":"box01","recent":[]},
+             "cards":[
+               {"card_id":"clean","batch":"box01","front_file":"f1.jpg","back_file":"b1.jpg",
+                "scanned_at":"2026-12-29T10:00:00Z","image_revision":"img-1","edit_version":"ev-1","note":"ok"}
+             ]}
+            """#
+            let evidenceJSON = """
+            {"side":"front","width":400,"height":600,"image_sha256":"\(sha)","corners_seen":4,"edges_seen":2,
+             "other_limited":false,"centering_limited":false,"revision":"r1","decisions":{},"findings":[
+              {"id":"\(fid1)","category":"corners","point":[10,10],"path":[],"title":"Top-left corner",
+               "confidence":"high","limited":true,"detail":"Wear","impact":"Limits grade"},
+              {"id":"\(fid2)","category":"edges","point":[20,100],"path":[],"title":"Left edge",
+               "confidence":"medium","limited":false,"detail":"Marks","impact":"Review only"}
+             ]}
+            """
+            let evidencePath = "/api/card/clean/evidence"
+            let baseState = try JSONDecoder().decode(AppState.self, from: Data(baseSnapshot.utf8))
+            var report = try JSONDecoder().decode(ScanEvidence.self, from: Data(evidenceJSON.utf8))
+            let backReport = try JSONDecoder().decode(
+                ScanEvidence.self,
+                from: Data(evidenceJSON.replacingOccurrences(of: #""side":"front""#, with: #""side":"back""#).utf8)
+            )
+            store.state = baseState
+            store.connectionStatus = .online
+            let loaded = try #require(store.findingSnapshot(for: "clean", side: "front"))
+            #expect(store.findingSnapshotIsCurrent(loaded))
+            #expect(store.findingSaveIssue(for: "clean") == nil)
+
+            // 1. Pre-POST stale-snapshot mutations reject before any network call.
+            let mutations: [(String, @MainActor () throws -> Void)] = [
+                ("scannedAt", { store.state.cards[0].scannedAt = "2026-12-29T11:00:00Z" }),
+                ("editVersion", { store.state.cards[0].editVersion = "ev-2" }),
+                ("oppositeFile", { store.state.cards[0].backFile = "b2.jpg" }),
+                ("sameFile", { store.state.cards[0].frontFile = "f2.jpg" }),
+                ("imageRevision", { store.state.cards[0].imageRevision = "img-2" }),
+                ("imageVersions", { store.imageVersions["clean"] = 1 }),
+                ("metadata", { store.state.cards[0].note = "edited" }),
+                ("sourceKey", {
+                    let other = baseSnapshot.replacingOccurrences(of: #""key":"lib-a""#, with: #""key":"lib-b""#)
+                    store.state = try JSONDecoder().decode(AppState.self, from: Data(other.utf8))
+                }),
+                ("clientChange", {
+                    store.authToken = "rotated-token"
+                    _ = store.client
+                }),
+            ]
+            for (_, mutate) in mutations {
+                store.authToken = ""
+                store.imageVersions = [:]
+                store.state = baseState
+                store.connectionStatus = .online
+                let snap = try #require(store.findingSnapshot(for: "clean", side: "front"))
+                try mutate()
+                #expect(!store.findingSnapshotIsCurrent(snap))
+                await #expect(throws: APIError.self) {
+                    _ = try await store.saveFinding("clean", report: report, findingID: fid1,
+                                                    decision: .wear, snapshot: snap)
+                }
+            }
+            // Side mismatch on load-time snapshot rejects before posting.
+            store.authToken = ""
+            store.imageVersions = [:]
+            store.state = baseState
+            store.connectionStatus = .online
+            let frontSnap = try #require(store.findingSnapshot(for: "clean", side: "front"))
+            await #expect(throws: APIError.self) {
+                _ = try await store.saveFinding("clean", report: backReport, findingID: fid1,
+                                                decision: .wear, snapshot: frontSnap)
+            }
+            #expect(LaneServer.requests(to: evidencePath).isEmpty)
+
+            // 2. Linked verify hold and linked position conflict block before posting, while an
+            // unrelated possible duplicate does not falsely hold the card.
+            let linkedVerifyCard = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"rescan_v","batch":"box01","duplicate":"rescan","same_as":"clean",
+             "front_file":"rf.jpg","back_file":"rb.jpg","grade_review":{"ai_paused":true,"action":"verify"}}
+            """#.utf8))
+            store.state.cards.append(linkedVerifyCard)
+            #expect(store.findingSaveIssue(for: "clean") != nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.saveFinding("clean", report: report, findingID: fid1,
+                                                decision: .wear, snapshot: frontSnap)
+            }
+            store.state = baseState
+
+            let linkedPosCard = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"rescan_p","batch":"box01","duplicate":"rescan","same_as":"clean",
+             "front_file":"rf.jpg","back_file":"rb.jpg","position_conflict":true}
+            """#.utf8))
+            var projected = Card(cardId: "remote", batch: "box01")
+            projected.positionReview = PositionReview(members: ["clean", "remote"], counted: ["clean"], unassigned: [])
+            store.state.cards.append(projected)
+            #expect(store.findingSaveIssue(for: "clean") != nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.saveFinding("clean", report: report, findingID: fid1,
+                                                decision: .wear, snapshot: frontSnap)
+            }
+            store.state = baseState
+            store.state.cards.append(linkedPosCard)
+            #expect(store.findingSaveIssue(for: "clean") != nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.saveFinding("clean", report: report, findingID: fid1,
+                                                decision: .wear, snapshot: frontSnap)
+            }
+            store.state = baseState
+
+            let possibleDup = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"dup_other","batch":"box01","duplicate":"","same_as":"clean",
+             "front_file":"df.jpg","back_file":"db.jpg","grade_review":{"ai_paused":true,"action":"verify"}}
+            """#.utf8))
+            store.state.cards.append(possibleDup)
+            #expect(store.findingSaveIssue(for: "clean") == nil)
+            store.state = baseState
+            #expect(LaneServer.requests(to: evidencePath).isEmpty)
+
+            // 3. In-flight editVersion, scannedAt, imageVersions and linked verify/position changes reject reply.
+            let inFlightMutations: [@MainActor () -> Void] = [
+                { store.state.cards[0].editVersion = "ev-9" },
+                { store.state.cards[0].scannedAt = "2026-12-29T12:00:00Z" },
+                { store.imageVersions["clean"] = 2 },
+                { store.state.cards.append(linkedVerifyCard) },
+                { store.state.cards.append(linkedPosCard) },
+            ]
+            for mutate in inFlightMutations {
+                store.imageVersions = [:]
+                store.state = baseState
+                let snap = try #require(store.findingSnapshot(for: "clean", side: "front"))
+                var delayed = LaneServer.delayNext(evidencePath).makeAsyncIterator()
+                let write = Task {
+                    try await store.saveFinding("clean", report: report, findingID: fid1,
+                                                decision: .print, snapshot: snap)
+                }
+                let respond = try #require(await delayed.next())
+                mutate()
+                respond(200, #"{"revision":"r2","decisions":{"\#(fid1)":"print"}}"#)
+                await #expect(throws: APIError.self) { _ = try await write.value }
+            }
+
+            // 4. Positive: clean load-time snapshot saves sequential opaque 24-hex findings cleanly.
+            LaneServer.forget()
+            store.imageVersions = [:]
+            store.state = baseState
+            let cleanSnap = try #require(store.findingSnapshot(for: "clean", side: "front"))
+            LaneServer.handler = { _, path, body in
+                guard path == evidencePath else { return (404, "{}") }
+                if body["finding_id"] as? String == fid1 {
+                    return (200, #"{"revision":"r2","decisions":{"\#(fid1)":"wear"}}"#)
+                }
+                return (200, #"{"revision":"r3","decisions":{"\#(fid1)":"wear","\#(fid2)":"scan"}}"#)
+            }
+            let first = try await store.saveFinding("clean", report: report, findingID: fid1,
+                                                    decision: .wear, snapshot: cleanSnap)
+            report.apply(first)
+            let second = try await store.saveFinding("clean", report: report, findingID: fid2,
+                                                     decision: .scan, snapshot: cleanSnap)
+            report.apply(second)
+            #expect(report.revision == "r3" && report.decisions[fid1] == .wear && report.decisions[fid2] == .scan)
+            #expect(LaneServer.requests(to: evidencePath).count == 2)
+        }
+    }
+
+    @MainActor @Test("QualityReminder requires all supplied current faces, live media versions and no direct or linked verify/position holds")
+    func qualityReminderRequiresCurrentFacesAndLinkedHolds() async throws {
+        try await withStore { store in
+            let snapshot = #"""
+            {"library":"/test",
+             "cards":[{"card_id":"A1","batch":"one","position":1,"edit_version":"card-v1",
+                       "scanned_at":"2026-12-29T10:00:00Z","front_file":"f.jpg","back_file":"b.jpg"}],
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """#
+            let repair = #"""
+            {"card":{"card_id":"A1","version":"repair-v1","front_name":"","back_name":"","number":"","warning":"",
+              "front_file":"f.jpg","back_file":"b.jpg","place":1,"total":1,"front_rotation":0,"back_rotation":0,
+              "manual":false},"neighbors":[],"issues":[],"previous":"","next":"","can_dismiss":true}
+            """#
+            let dismissPath = "/api/repairs/dismiss"
+            let dismissReply = #"{"card_ids":["A1"],"manual":[],"needs_read":[],"activity_id":"act1","reviewed":true}"#
+            let baseState = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            let detail = try JSONDecoder().decode(RepairDetail.self, from: Data(repair.utf8))
+            store.state = baseState
+            store.connectionStatus = .online
+
+            // 1. Cached preview fallback is rejected when requireCurrent is true on fetch error.
+            let cachedBytes = Data("cached-preview".utf8)
+            let freshBytes = Data("fresh-preview".utf8)
+            await store.cache.saveImage(cachedBytes, etag: "e1",
+                                        relativePath: store.imageCacheKey("f.jpg"), width: 960)
+            LaneServer.handler = { _, path, _ in
+                if path == "/image/f.jpg" { return (500, "{}") }
+                return (404, "{}")
+            }
+            #expect(await store.loadImageData(relativePath: "f.jpg", width: 960, forceRefresh: true,
+                                              requireCurrent: false) == cachedBytes)
+            #expect(await store.loadImageData(relativePath: "f.jpg", width: 960, forceRefresh: false,
+                                              requireCurrent: true) == nil)
+            LaneServer.handler = { _, path, _ in
+                if path == "/image/f.jpg" { return (200, "fresh-preview") }
+                if path == dismissPath { return (200, dismissReply) }
+                return (404, "{}")
+            }
+            #expect(await store.loadImageData(relativePath: "f.jpg", width: 960, forceRefresh: false,
+                                              requireCurrent: true) == freshBytes)
+
+            // 2. Both supplied faces must be currently available before dismissal.
+            let reminder = try #require(store.qualityReminder(for: detail))
+            #expect(reminder.requiredSides == Set([.front, .back]))
+            var faces = AppStore.QualityReminder.Faces()
+            #expect(!faces.canDismiss(reminder) && faces.approval(for: reminder) == nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.dismissQualityReminder(reminder, faces: faces)
+            }
+            faces.show(reminder, side: .front, available: true)
+            #expect(!faces.canDismiss(reminder) && faces.approval(for: reminder) == nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.dismissQualityReminder(reminder, faces: faces)
+            }
+            faces.show(reminder, side: .back, available: true)
+            #expect(faces.canDismiss(reminder))
+            let approval = try #require(faces.approval(for: reminder))
+
+            // Availability drop immediately revokes readiness.
+            faces.show(reminder, side: .back, available: false)
+            #expect(!faces.canDismiss(reminder) && faces.approval(for: reminder) == nil)
+            faces.show(reminder, side: .back, available: true)
+
+            // 3. Direct verify, linked verify, linked positionConflict and imageVersions bump all block dismissal.
+            let linkedVerify = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"A2","batch":"one","duplicate":"rescan","same_as":"A1",
+             "front_file":"f2.jpg","back_file":"b2.jpg","grade_review":{"ai_paused":true,"action":"verify"}}
+            """#.utf8))
+            let linkedPosition = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"A3","batch":"one","duplicate":"rescan","same_as":"A1",
+             "front_file":"f3.jpg","back_file":"b3.jpg","position_conflict":true}
+            """#.utf8))
+            let directVerify = try JSONDecoder().decode(
+                GradeReview.self, from: Data(#"{"action":"verify","ai_paused":true}"#.utf8)
+            )
+
+            store.state.cards[0].gradeReview = directVerify
+            #expect(store.qualityReminder(for: detail) == nil)
+            await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(approval) }
+            store.state = baseState
+
+            store.state.cards.append(linkedVerify)
+            #expect(store.qualityReminder(for: detail) == nil)
+            await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(approval) }
+            store.state = baseState
+
+            var projected = Card(cardId: "remote", batch: "one")
+            projected.positionReview = PositionReview(members: ["A1", "remote"], counted: ["A1"], unassigned: ["remote"])
+            store.state.cards.append(projected)
+            #expect(store.qualityReminder(for: detail) == nil)
+            await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(approval) }
+            store.state = baseState
+
+            store.state.cards.append(linkedPosition)
+            #expect(store.qualityReminder(for: detail) == nil)
+            await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(approval) }
+            store.state = baseState
+
+            store.imageVersions["A1"] = 1
+            let bumpedReminder = try #require(store.qualityReminder(for: detail))
+            #expect(bumpedReminder != reminder)
+            #expect(!faces.canDismiss(bumpedReminder))
+            await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(approval) }
+            store.imageVersions = [:]
+            #expect(LaneServer.requests(to: dismissPath).isEmpty)
+
+            // 4. In-flight linked verify hold and imageVersions increment reject reply.
+            let inFlightReminderMutations: [@MainActor () -> Void] = [
+                { store.state.cards.append(linkedVerify) },
+                { store.imageVersions["A1"] = 2 },
+            ]
+            for mutate in inFlightReminderMutations {
+                store.imageVersions = [:]
+                store.state = baseState
+                var delayed = LaneServer.delayNext(dismissPath).makeAsyncIterator()
+                let attempt = Task { try await store.dismissQualityReminder(approval) }
+                let reply = try #require(await delayed.next())
+                mutate()
+                reply(200, dismissReply)
+                await #expect(throws: APIError.self) { _ = try await attempt.value }
+            }
+
+            // 5. Positive two-sided dismissal succeeds when both live faces are ready.
+            LaneServer.forget()
+            store.imageVersions = [:]
+            store.state = baseState
+            #expect(try await store.dismissQualityReminder(approval).reviewed == true)
+            #expect(LaneServer.requests(to: dismissPath).count == 1)
+
+            // 6. Single-sided (missing back) requires only the supplied front face; zero supplied faces never dismiss.
+            let frontOnlyState = try JSONDecoder().decode(
+                AppState.self,
+                from: Data(snapshot.replacingOccurrences(of: #""back_file":"b.jpg""#, with: #""back_file":"""#).utf8)
+            )
+            let frontOnlyDetail = try JSONDecoder().decode(
+                RepairDetail.self,
+                from: Data(repair.replacingOccurrences(of: #""back_file":"b.jpg""#, with: #""back_file":"""#).utf8)
+            )
+            store.state = frontOnlyState
+            let singleReminder = try #require(store.qualityReminder(for: frontOnlyDetail))
+            #expect(singleReminder.requiredSides == Set([.front]))
+            var singleFaces = AppStore.QualityReminder.Faces()
+            #expect(!singleFaces.canDismiss(singleReminder))
+            singleFaces.show(singleReminder, side: .front, available: true)
+            #expect(singleFaces.canDismiss(singleReminder))
+            #expect(try await store.dismissQualityReminder(singleReminder, faces: singleFaces).reviewed == true)
+
+            let noImagesState = try JSONDecoder().decode(
+                AppState.self,
+                from: Data(snapshot
+                    .replacingOccurrences(of: #""front_file":"f.jpg""#, with: #""front_file":"""#)
+                    .replacingOccurrences(of: #""back_file":"b.jpg""#, with: #""back_file":"""#).utf8)
+            )
+            let noImagesDetail = try JSONDecoder().decode(
+                RepairDetail.self,
+                from: Data(repair
+                    .replacingOccurrences(of: #""front_file":"f.jpg""#, with: #""front_file":"""#)
+                    .replacingOccurrences(of: #""back_file":"b.jpg""#, with: #""back_file":"""#).utf8)
+            )
+            store.state = noImagesState
+            #expect(store.qualityReminder(for: noImagesDetail) == nil)
+        }
+    }
+
+    @MainActor @Test("Inbox quick identity confirmation binds live current pair, card, inbox item, media versions and blocks linked holds and same-ID changes")
+    func inboxQuickIdentityConfirmationGuardsLivePairAndSnapshotChanges() async throws {
+        try await withStore { store in
+            let snapshot = #"""
+            {"library":"/test",
+             "cards":[{"card_id":"A1","batch":"one","position":1,"edit_version":"ev-1",
+                       "device_review_version":"pair-v1","scanned_at":"2026-12-29T10:00:00Z",
+                       "image_revision":"img-1","front_file":"f.jpg","back_file":"b.jpg"}],
+             "identity_queue":{"confirmed":0,"items":[{"card_id":"A1","version":"draft-v1",
+               "can_read":false,"read":true,"status":"suggested","check_pair":false}]},
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[],
+                     "inbox":{"items":[{"card_id":"A1","target_id":"","version":"inbox-v1",
+                       "kind":"suggested","reason":"Checklist match","later":false}],
+                       "identified":0,"opportunities":[],"resume":"","resume_version":"r1"}}}
+            """#
+            let detailJSON = #"""
+            {"card_id":"A1","version":"draft-v1","status":"suggested","read":true,"can_read":false,"check_pair":false,
+             "fields":{"year":"1975","brand":"Topps","card_number":"320","player":"Pete Rose"},
+             "quick":{"year":"1975","brand":"Topps","card_number":"320","player":"Pete Rose"},
+             "candidates":[],"size":"standard","source":"Mac","warning":"","facts":[],
+             "front_rotation":0,"back_rotation":0}
+            """#
+            let decidePath = "/api/identities/decide"
+            let baseState = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            let detail = try JSONDecoder().decode(IdentityDetail.self, from: Data(detailJSON.utf8))
+            store.state = baseState
+            store.connectionStatus = .online
+            let client = try #require(store.client)
+            let reviewItem = try #require(store.state.home?.inbox?.items.first)
+            let card = try #require(store.card(withId: "A1"))
+
+            // 1. Live pair readiness works regardless of image vs detail load order and revokes on unavailable face.
+            let media = try #require(store.quickMediaBinding(for: card))
+            var faces = AppStore.QuickIdentityConfirmation.Faces()
+            faces.show(media, side: .front, available: true)
+            let quick = try #require(store.quickIdentityConfirmation(
+                    for: reviewItem, displayedCard: card, detail: detail, loadedMedia: media
+                ))
+            #expect(quick.media == media)
+            #expect(!faces.canConfirm(quick) && faces.approval(for: quick) == nil)
+            faces.show(media, side: .back, available: true)
+            #expect(faces.canConfirm(quick))
+            let approval = try #require(faces.approval(for: quick))
+            faces.show(media, side: .front, available: false)
+            #expect(!faces.canConfirm(quick) && faces.approval(for: quick) == nil)
+            faces.show(media, side: .front, available: true)
+
+            LaneServer.handler = { _, path, _ in
+                if path == decidePath { return (200, #"{"confirmed":true,"price":"10.00","price_note":"","activity_id":"id1"}"#) }
+                return (500, "{}")
+            }
+
+            // 2. Same-ID snapshot changes, inbox/identity version changes, media version bump and client switch all block before POST.
+            let snapshotChanges: [@MainActor () throws -> Void] = [
+                { store.state.cards[0].editVersion = "ev-2" },
+                { store.state.cards[0].scannedAt = "2026-12-29T12:00:00Z" },
+                { store.state.cards[0].imageRevision = "img-2" },
+                { store.state.cards[0].backFile = "b2.jpg" },
+                { store.imageVersions["A1"] = 1 },
+                {
+                    let changedInbox = snapshot.replacingOccurrences(of: #""version":"inbox-v1""#, with: #""version":"inbox-v2""#)
+                    store.state = try JSONDecoder().decode(AppState.self, from: Data(changedInbox.utf8))
+                },
+                {
+                    let changedKind = snapshot.replacingOccurrences(of: #""kind":"suggested""#, with: #""kind":"pair""#)
+                    store.state = try JSONDecoder().decode(AppState.self, from: Data(changedKind.utf8))
+                },
+                {
+                    let changedQueue = snapshot.replacingOccurrences(of: #""version":"draft-v1""#, with: #""version":"draft-v2""#)
+                    store.state = try JSONDecoder().decode(AppState.self, from: Data(changedQueue.utf8))
+                },
+                { store.state.home?.inbox = nil },
+            ]
+            for mutate in snapshotChanges {
+                store.imageVersions = [:]
+                store.state = baseState
+                try mutate()
+                #expect(store.quickIdentityConfirmation(
+                    for: reviewItem, displayedCard: card, detail: detail, loadedMedia: media
+                ) == nil)
+                await #expect(throws: APIError.self) {
+                    _ = try await store.confirmQuickIdentity(approval, using: client)
+                }
+            }
+            // Client switch throws CancellationError / rejects with zero POSTs.
+            store.imageVersions = [:]
+            store.state = baseState
+            store.authToken = "new-token"
+            let newClient = try #require(store.client)
+            await #expect(throws: CancellationError.self) {
+                _ = try await store.confirmQuickIdentity(approval, using: client)
+            }
+            await #expect(throws: APIError.self) {
+                _ = try await store.confirmQuickIdentity(approval, using: newClient)
+            }
+            store.authToken = ""
+            store.imageVersions = [:]
+            store.state = baseState
+            let activeClient = try #require(store.client)
+            let activeMedia = try #require(store.quickMediaBinding(for: card))
+            #expect(store.quickIdentityConfirmation(
+                for: reviewItem, displayedCard: card, detail: detail, loadedMedia: nil
+            ) == nil)
+            let activeQuick = try #require(store.quickIdentityConfirmation(
+                    for: reviewItem, displayedCard: card, detail: detail, loadedMedia: activeMedia
+                ))
+            var activeFaces = AppStore.QuickIdentityConfirmation.Faces()
+            activeFaces.show(activeQuick, side: .front, available: true)
+            activeFaces.show(activeQuick, side: .back, available: true)
+            let activeApproval = try #require(activeFaces.approval(for: activeQuick))
+
+            // 3. Linked verify, linked positionConflict, linked sharedImage and A47 unsaved pair review all block before POST.
+            let linkedVerify = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"A2","batch":"one","duplicate":"rescan","same_as":"A1",
+             "front_file":"f2.jpg","back_file":"b2.jpg","grade_review":{"ai_paused":true,"action":"verify"}}
+            """#.utf8))
+            let linkedPosition = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"A3","batch":"one","duplicate":"rescan","same_as":"A1",
+             "front_file":"f3.jpg","back_file":"b3.jpg","position_conflict":true}
+            """#.utf8))
+            let linkedShared = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"A4","batch":"one","duplicate":"rescan","same_as":"A1",
+             "front_file":"f4.jpg","back_file":"b4.jpg","shared_image":true,"shared_faces":"A4 front · Z back"}
+            """#.utf8))
+            var projected = Card(cardId: "remote", batch: "one")
+            projected.positionReview = PositionReview(members: ["A1", "remote"], counted: ["A1"], unassigned: ["remote"])
+            for linked in [linkedVerify, linkedPosition, linkedShared, projected] {
+                store.state = baseState
+                store.state.cards.append(linked)
+                #expect(store.identityConfirmationIssue(for: detail.item) != nil)
+                #expect(store.identityConfirmationIssue(for: detail.item, checkedPair: true) != nil)
+                #expect(store.quickIdentityConfirmation(
+                    for: reviewItem, displayedCard: card, detail: detail, loadedMedia: activeMedia
+                ) == nil)
+                await #expect(throws: APIError.self) {
+                    _ = try await store.confirmQuickIdentity(activeApproval, using: activeClient)
+                }
+            }
+            // A47 unsaved pair review also blocks quick identity confirmation.
+            store.state = baseState
+            store.unsavedPairReviews["A1"] = AppStore.UnsavedPairReview(
+                imageStamp: card.imageStamp, frontFile: card.frontFile, backFile: card.backFile,
+                pending: false, editVersion: card.editVersion, deviceReviewVersion: card.deviceReviewVersion, readBy: "Mac"
+            )
+            #expect(store.quickIdentityConfirmation(
+                    for: reviewItem, displayedCard: card, detail: detail, loadedMedia: activeMedia
+                ) == nil)
+            await #expect(throws: APIError.self) {
+                _ = try await store.confirmQuickIdentity(activeApproval, using: activeClient)
+            }
+            store.unsavedPairReviews.removeAll()
+            #expect(LaneServer.requests(to: decidePath).isEmpty)
+
+            // 4. Unrelated possible duplicate does not falsely hold quick confirm, and fallback offline viewing still works.
+            let cachedFallback = Data("offline-front".utf8)
+            await store.cache.saveImage(cachedFallback, etag: "e1",
+                                        relativePath: store.imageCacheKey("f.jpg"), width: 1080)
+            store.connectionStatus = .offline("Offline")
+            #expect(await store.loadImageData(relativePath: "f.jpg", width: 1080, requireCurrent: false) == cachedFallback)
+            #expect(await store.loadImageData(relativePath: "f.jpg", width: 1080, requireCurrent: true) == nil)
+            store.connectionStatus = .online
+
+            let possibleDup = try JSONDecoder().decode(Card.self, from: Data(#"""
+            {"card_id":"D1","batch":"one","duplicate":"","same_as":"A1",
+             "front_file":"df.jpg","back_file":"db.jpg","grade_review":{"ai_paused":true,"action":"verify"}}
+            """#.utf8))
+            store.state = baseState
+            store.state.cards.append(possibleDup)
+            #expect(store.quickIdentityConfirmation(
+                    for: reviewItem, displayedCard: card, detail: detail, loadedMedia: activeMedia
+                ) == activeQuick)
+
+            // 5. Positive: clean quick confirmation dispatches once and succeeds.
+            let reply = try await store.confirmQuickIdentity(activeApproval, using: activeClient)
+            #expect(reply.confirmed && reply.price == "10.00")
+            #expect(LaneServer.requests(to: decidePath).count == 1)
+        }
+    }
 }
 
 /// A count that the mock server's answers go by.

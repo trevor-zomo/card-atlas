@@ -14,6 +14,8 @@ struct ScanRepairView: View {
     @State private var sequence = [String]()
     @State private var detail: RepairDetail?
     @State private var reminder: AppStore.QualityReminder?
+    @State private var reminderFaces = AppStore.QualityReminder.Faces()
+    @State private var reminderEpoch = 0
     @State private var loadedOwnershipIssues: [String: String?] = [:]
     @State private var proposal: Proposal?
     @State private var pendingPhoto: PendingPhoto?
@@ -58,6 +60,11 @@ struct ScanRepairView: View {
         }.map(\.cardId)
     }
 
+    private var activeReminder: AppStore.QualityReminder? {
+        guard let detail, let reminder, store.qualityReminder(for: detail) == reminder else { return nil }
+        return reminder
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             CollectionHeader(title: proposal == nil ? "Scan repair" : "Preview repair",
@@ -76,10 +83,12 @@ struct ScanRepairView: View {
                         }
                         if let message { NoticeBanner(text: message, tone: .accent) }
                         if let saved { finished(saved) }
-                        else if let focus, let issue = store.card(withId: focus)?.positionIssue {
+                        else if let focus, let card = store.card(withId: focus),
+                                let issue = store.activePositionConflictIssue(for: card) {
                             if cleanup == nil { navigation }
                             NoticeBanner(text: issue, tone: .warn)
-                            Button("Review feeder positions") { page = .rescan(.pair(focus)) }.buttonStyle(.tonal)
+                            let targetID = store.activePositionConflictTargetID(for: card) ?? focus
+                            Button("Review feeder positions") { page = .rescan(.pair(targetID)) }.buttonStyle(.tonal)
                         } else if let proposal { preview(proposal) }
                         else if let pendingPhoto { confirmPhoto(pendingPhoto) }
                         else if focus != nil {
@@ -109,6 +118,15 @@ struct ScanRepairView: View {
             if let focus, detail == nil { await load(focus) }
         }
         .sheet(item: $page, onDismiss: { if saved == nil, let focus { select(focus) } }) { $0 }
+        .onChange(of: activeReminder) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            if newValue == nil {
+                reminderFaces.reset()
+                if !saving && store.connectionStatus.isOnline && reminder != nil {
+                    reminder = nil
+                }
+            }
+        }
         .onChange(of: store.collectionSource) { _, _ in dismiss() }
         #if os(macOS)
         .frame(minWidth: 680, idealWidth: 860, minHeight: 590, idealHeight: 840)
@@ -133,7 +151,7 @@ struct ScanRepairView: View {
                         select(id)
                     } label: {
                         HStack(spacing: 12) {
-                            CachedCardImage(relativePath: card.frontFile, width: 180, version: 0)
+                            CachedCardImage(relativePath: card.frontFile, width: 180, version: store.imageVersions[id] ?? 0)
                                 .frame(width: 46, height: 64).clipShape(RoundedRectangle(cornerRadius: 4))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(card.player.isEmpty ? id : CardLogic.nice(card.player)).font(.heading)
@@ -166,6 +184,8 @@ struct ScanRepairView: View {
     @ViewBuilder private func comparison(_ detail: RepairDetail, proxy: ScrollViewProxy) -> some View {
         let current = detail.card
         let source = store.collectionSource, ticket = generation
+        let liveReminder = activeReminder
+        let liveVersion = store.imageVersions[current.id] ?? 0
         SectionCard(padding: 14) {
             HStack {
                 Text(current.id).font(.heading)
@@ -176,7 +196,23 @@ struct ScanRepairView: View {
             HStack(alignment: .top, spacing: 10) {
                 ForEach(RepairSide.allCases, id: \.self) { side in
                     VStack(spacing: 9) {
-                        RepairFaceView(scan: current, side: side, height: 255, showReadAs: true)
+                        RepairFaceView(
+                            scan: current,
+                            side: side,
+                            height: 255,
+                            showReadAs: true,
+                            requireCurrent: true,
+                            availability: { ready in
+                                guard let bound = liveReminder,
+                                      self.reminder == bound,
+                                      store.qualityReminder(for: detail) == bound else {
+                                    if !ready { reminderFaces.reset() }
+                                    return
+                                }
+                                reminderFaces.show(bound, side: side, available: ready)
+                            }
+                        )
+                        .id("\(reminderEpoch)|\(current.id)|\(current.version)|\(current.imageRevision ?? "")|\(liveVersion)|\(side.rawValue)")
                         if current.canReplace(side) {
                             ReplaceOneFace(side: side, hasPhoto: hasPhoto(current, side)) { data in
                                 stage(RepairRequest(card: current, side: side, source: .replacement(data)),
@@ -193,11 +229,15 @@ struct ScanRepairView: View {
                 NoticeBanner(text: "An original image may belong to more than one pair. Compare both sides and check the original files.", tone: .warn)
             }
             CaptureIssuesView(issues: detail.issues)
-            if let reminder, store.qualityReminder(for: detail) == reminder {
-                Text("Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open.")
+            if let liveReminder {
+                let imagesReady = reminderFaces.canDismiss(liveReminder)
+                Text(imagesReady
+                     ? "Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open."
+                     : "Wait for all current scan photos to load before dismissing the quality reminder.")
                     .font(.note).foregroundStyle(AppColors.muted)
-                Button("Dismiss quality reminder") { dismissReminder(reminder) }
-                    .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
+                Button("Dismiss quality reminder") { dismissReminder(liveReminder) }
+                    .buttonStyle(.tonal)
+                    .disabled(!imagesReady || !store.connectionStatus.isOnline || saving || loading)
             }
             if current.manual {
                 Text("Your manually saved identity will be kept.").font(.note).foregroundStyle(AppColors.muted)
@@ -439,6 +479,8 @@ struct ScanRepairView: View {
         detail = nil
         loadedOwnershipIssues = [:]
         reminder = nil
+        reminderFaces.reset()
+        reminderEpoch += 1
         saved = nil
         proposal = nil
         pendingPhoto = nil
@@ -475,7 +517,12 @@ struct ScanRepairView: View {
                 issues[scan.id] = store.sharedImageIssue(for: scan.id)
             }
             loadedOwnershipIssues = issues
-            reminder = store.qualityReminder(for: data)
+            let nextReminder = store.qualityReminder(for: data)
+            if nextReminder != reminder {
+                reminderFaces.reset()
+                reminderEpoch += 1
+            }
+            reminder = nextReminder
             detail = data
             error = nil
         } catch {
@@ -484,8 +531,9 @@ struct ScanRepairView: View {
     }
 
     private func canRepair(_ request: RepairRequest) -> Bool {
-        if let held = request.scans.first(where: { store.card(withId: $0.id)?.hasPositionConflict == true }) {
-            error = "Review the feeder positions for \(held.id) before changing any of these scans."
+        if let held = request.scans.first(where: { store.activePositionConflictIssue(for: $0.id) != nil }) {
+            error = store.activePositionConflictIssue(for: held.id)
+                ?? "Review the feeder positions for \(held.id) before changing any of these scans."
             return false
         }
         guard request.isPermitted else {
@@ -537,21 +585,28 @@ struct ScanRepairView: View {
     }
 
     private func dismissReminder(_ review: AppStore.QualityReminder) {
-        guard !saving, !loading, let detail, reminder == review,
-              store.qualityReminder(for: detail) == review else { return }
+        guard !saving, !loading, let detail, let client = store.client,
+              reminder == review, store.qualityReminder(for: detail) == review,
+              let approval = reminderFaces.approval(for: review) else { return }
         saving = true
         error = nil
         let source = store.collectionSource
+        let ticket = generation
         Task {
             defer { saving = false }
             do {
-                guard self.reminder == review else { return }
-                let result = try await store.dismissQualityReminder(review)
-                guard source == store.collectionSource, self.reminder == review else { return }
+                guard ticket == generation, store.isCurrent(client),
+                      self.reminder == review,
+                      let currentDetail = self.detail, store.qualityReminder(for: currentDetail) == review,
+                      reminderFaces.canDismiss(review) else { return }
+                let result = try await store.dismissQualityReminder(approval)
+                guard ticket == generation, store.isCurrent(client), source == store.collectionSource else { return }
                 await store.refresh()
-                guard source == store.collectionSource, self.reminder == review else { return }
+                guard ticket == generation, store.isCurrent(client), source == store.collectionSource else { return }
                 finish(result)
-            } catch { self.error = error.localizedDescription }
+            } catch {
+                if ticket == generation, store.isCurrent(client) { self.error = error.localizedDescription }
+            }
         }
     }
 
@@ -608,10 +663,20 @@ struct RepairFaceView: View {
     var highlighted = false
     var showReadAs = false
     var labeledAbove = false
+    var requireCurrent = true
     var availability: ((Bool) -> Void)?
     @State private var zoom = false
+    private var liveCard: Card? {
+        store.card(withId: scan.id)
+    }
     private var path: String {
-        scan.path(side, fallback: store.card(withId: scan.id))
+        scan.path(side, fallback: liveCard)
+    }
+    private var version: Int {
+        store.imageVersions[scan.id] ?? 0
+    }
+    private var imageIdentity: String {
+        "\(path)|\(scan.version)|\(scan.imageRevision ?? "")|\(liveCard?.editVersion ?? "")|\(liveCard?.scannedAt ?? "")|\(version)"
     }
     private var angle: Int { photo == nil ? (side == .front ? scan.frontRotation : scan.backRotation) : 0 }
     private var label: String { side == .front ? "Front" : "Back" }
@@ -651,7 +716,8 @@ struct RepairFaceView: View {
                 #endif
             } else {
                 ZoomableImageSheet(relativePath: path, title: "\(label) · \(scan.id)",
-                    version: 1, geometry: nil, initialShowOverlay: false, rotation: angle)
+                    version: version, geometry: nil, initialShowOverlay: false, rotation: angle,
+                    requireCurrent: requireCurrent)
             }
         }
     }
@@ -666,8 +732,9 @@ struct RepairFaceView: View {
         } else if path.isEmpty {
             Text("No \(side.rawValue)").font(.note).foregroundStyle(AppColors.muted)
         } else {
-            CachedCardImage(relativePath: path, width: labeledAbove ? 520 : (height < 180 ? 360 : 960), version: 1, onAvailability: availability)
-                .id(scan.version)
+            CachedCardImage(relativePath: path, width: labeledAbove ? 520 : (height < 180 ? 360 : 960),
+                            version: version, requireCurrent: requireCurrent, onAvailability: availability)
+                .id(imageIdentity)
         }
     }
 }

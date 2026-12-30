@@ -18,11 +18,37 @@ struct InboxCardView: View {
     @Binding var editor: InboxEditor?
     let showSummary: () -> Void
 
-    @State private var detail: IdentityDetail?
-    @State private var detailSource: String?
-    @State private var ready = Set<RepairSide>()
+    private struct DetailKey: Equatable {
+        let source: String
+        let clientID: UUID?
+        let online: Bool
+        let item: ReviewItem
+        let card: Card
+        let identity: IdentityItem?
+        let imageVersion: Int
+        let sharedIssue: String?
+        let positionIssue: String?
+        let hasVerifyHold: Bool
+        let pendingReadIssue: String?
+        let reloadAttempt: Int
+    }
+
+    private struct LoadedEvidence {
+        let detail: IdentityDetail
+        let key: DetailKey
+        let quick: AppStore.QuickIdentityConfirmation?
+    }
+
+    private struct EvidenceFailure: Equatable {
+        let key: DetailKey
+        let message: String
+    }
+
+    @State private var loadedEvidence: LoadedEvidence?
+    @State private var quickFaces = AppStore.QuickIdentityConfirmation.Faces()
     @State private var chosen = ""
-    @State private var evidenceError: String?
+    @State private var evidenceFailure: EvidenceFailure?
+    @State private var reloadAttempt = 0
 
     #if os(macOS)
     static let evidenceHeight: CGFloat = 326
@@ -32,20 +58,72 @@ struct InboxCardView: View {
 
     private var identity: IdentityItem? { store.state.identityQueue?.items.first { $0.id == item.id } }
     private var sharedIssue: String? { store.sharedImageIssue(for: card) }
+    private var positionIssue: String? { store.activePositionConflictIssue(for: card) }
+    private var linkedPositionIssue: String? { card.hasPositionConflict ? nil : positionIssue }
+    private var hasVerifyHold: Bool { store.hasVerifyHold(for: card) }
+    private var pendingReadIssue: String? { store.pendingReadIssue(for: card.id) }
+
+    private var detailKey: DetailKey {
+        DetailKey(
+            source: store.collectionSource,
+            clientID: store.currentClientID,
+            online: store.connectionStatus.isOnline,
+            item: item,
+            card: card,
+            identity: identity,
+            imageVersion: store.imageVersions[card.id] ?? 0,
+            sharedIssue: sharedIssue,
+            positionIssue: positionIssue,
+            hasVerifyHold: hasVerifyHold,
+            pendingReadIssue: pendingReadIssue,
+            reloadAttempt: reloadAttempt
+        )
+    }
+
+    private var currentDetail: IdentityDetail? {
+        guard let loadedEvidence, loadedEvidence.key == detailKey else { return nil }
+        return loadedEvidence.detail
+    }
+
+    private var currentEvidenceError: String? {
+        guard let evidenceFailure, evidenceFailure.key == detailKey else { return nil }
+        return evidenceFailure.message
+    }
+
     private var shared: Bool {
         item.needsSeparateImages || card.hasSharedImage || sharedIssue != nil
-            || identity?.sharedImage == true || detail?.item.sharedImage == true
+            || identity?.sharedImage == true || identity?.pageDispute == true
+            || currentDetail?.item.sharedImage == true || currentDetail?.item.pageDispute == true
     }
     private var match: RescanItem? { store.state.rescanCenter?.first { $0.id == item.id && $0.kind == .match } }
     private var comparing: Bool { item.kind == "duplicate" || item.kind == "match" }
 
-    private var quick: IdentityFields? {
-        guard !shared, item.kind == "suggested", let detail, detailSource == store.collectionSource,
-              detail.item.id == item.id, store.card(withId: item.id) == card,
-              store.identityConfirmationIssue(for: detail.item) == nil, identity?.canEdit(detail.item) == true,
-              detail.item.checkPair != true, detail.warning.isEmpty, !card.frontFile.isEmpty,
-              !card.backFile.isEmpty else { return nil }
-        return detail.quick
+    private var requiresCurrentPair: Bool {
+        item.kind == "suggested" && !shared && positionIssue == nil && !hasVerifyHold
+            && pendingReadIssue == nil && store.connectionStatus.isOnline
+    }
+
+    private var mediaBinding: AppStore.QuickIdentityConfirmation.MediaBinding? {
+        guard requiresCurrentPair else { return nil }
+        return store.quickMediaBinding(for: card)
+    }
+
+    private var pairIdentity: String {
+        if let boundMedia = mediaBinding, requiresCurrentPair {
+            return "live|\(boundMedia.cardID)|\(boundMedia.source)|\(boundMedia.clientID.uuidString)|\(boundMedia.frontFile)|\(boundMedia.backFile)|\(boundMedia.scannedAt)|\(boundMedia.imageRevision)|\(boundMedia.imageVersion)|\(boundMedia.editVersion ?? "")|\(reloadAttempt)"
+        }
+        return "fallback|\(card.id)|\(card.frontFile)|\(card.backFile)|\(store.imageVersions[card.id] ?? 0)"
+    }
+
+    private var activeQuick: AppStore.QuickIdentityConfirmation? {
+        guard !shared,
+              let loadedEvidence, loadedEvidence.key == detailKey,
+              let captured = loadedEvidence.quick,
+              let live = store.quickIdentityConfirmation(
+                  for: item, displayedCard: card, detail: loadedEvidence.detail, loadedMedia: captured.media
+              ),
+              live == captured else { return nil }
+        return live
     }
 
     private var choices: [Card] {
@@ -93,12 +171,10 @@ struct InboxCardView: View {
                 .frame(maxWidth: .infinity).padding(14).background(AppColors.panelBackground)
             }
         }
-        .task(id: [store.collectionSource, item.id, item.version, identity?.version ?? "",
-                   identity?.sharedImage == true ? "shared" : "single",
-                   identity?.pageDispute == true ? "disputed" : "ordinary",
-                   card.hasSharedImage ? "card-shared" : "card-single",
-                   card.pageDispute == true ? "card-disputed" : "card-ordinary",
-                   sharedIssue ?? ""]) { await loadDetail() }
+        .task(id: detailKey) { await loadDetail(for: detailKey) }
+        .onChange(of: mediaBinding) { oldValue, newValue in
+            if oldValue != newValue { quickFaces.reset() }
+        }
     }
 
     @ViewBuilder private var evidence: some View {
@@ -114,31 +190,63 @@ struct InboxCardView: View {
                     .buttonStyle(.tonal).controlSize(.small)
             }
         }
-        if !shared, let clue = detail?.quick ?? detail?.clue {
+        if !shared, linkedPositionIssue == nil, pendingReadIssue == nil, !hasVerifyHold,
+           let clue = currentDetail?.quick ?? currentDetail?.clue {
             VStack(alignment: .leading, spacing: 4) {
-                Text(quick != nil ? "Checklist match" : "Compare with the checklist")
+                Text(activeQuick != nil ? "Checklist match" : "Compare with the checklist")
                     .font(.note).foregroundStyle(AppColors.muted)
                 Text("\(CardLogic.nice(clue.player)) · \(clue.setAndNumber)").font(.item.bold())
             }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
                 .background(AppColors.chipBackground, in: RoundedRectangle(cornerRadius: 12))
         }
-        CatalogPair(card: card, detail: detail, height: Self.evidenceHeight) { side, available in
-            if available { ready.insert(side) } else { ready.remove(side) }
+        let boundMedia = mediaBinding
+        let requireCurrent = requiresCurrentPair && boundMedia != nil
+        CatalogPair(card: card, detail: currentDetail, height: Self.evidenceHeight,
+                    requireCurrent: requireCurrent) { side, available in
+            guard let boundMedia, requireCurrent,
+                  requiresCurrentPair, store.quickMediaBinding(for: card) == boundMedia else {
+                if !available { quickFaces.reset() }
+                return
+            }
+            quickFaces.show(boundMedia, side: side, available: available)
         }
+        .id(pairIdentity)
         if shared {
-            if let faces = item.sharedFaces ?? card.sharedFaces ?? detail?.sharedFaces ?? store.sharedFaces(for: card.id) {
+            if let faces = item.sharedFaces ?? card.sharedFaces ?? currentDetail?.sharedFaces ?? store.sharedFaces(for: card.id) {
                 Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
             }
             NoticeBanner(text: identity?.imageHoldMessage ?? sharedIssue ??
                 (item.pageDispute == true ? "An original image may belong to more than one pair. Compare both sides and check the original files." :
                  "Restore separate images before checking the identity or grade."), tone: .warn)
-        } else if let error = evidenceError {
+        } else if let linkedPositionIssue {
+            NoticeBanner(text: linkedPositionIssue, tone: .warn)
+            Button("Review feeder positions") {
+                presented = .rescan(.pair(store.activePositionConflictTargetID(for: card) ?? card.id))
+            }.buttonStyle(.tonal)
+        } else if let pendingReadIssue {
+            NoticeBanner(text: pendingReadIssue, tone: .warn)
+        } else if let error = currentEvidenceError {
             NoticeBanner(text: error, tone: .warn)
-            Button("Reload evidence") { Task { await store.refresh(); await loadDetail() } }.buttonStyle(.tonal)
-        } else if let warning = detail?.warning, !warning.isEmpty {
+            Button("Reload evidence") {
+                Task {
+                    let before = detailKey
+                    await store.refresh()
+                    if detailKey == before { reloadAttempt += 1 }
+                }
+            }.buttonStyle(.tonal)
+        } else if let warning = currentDetail?.warning, !warning.isEmpty {
             Text(warning).font(.reading.weight(.medium))
+        } else if hasVerifyHold {
+            NoticeBanner(text: "Compare both faces before confirming this identity.", tone: .warn)
+        } else if let activeQuick, !quickFaces.canConfirm(activeQuick) {
+            Text("Both current scan images must load before confirming. Open Check details to inspect this card manually.")
+                .font(.reading)
+            Button("Reload scans") {
+                quickFaces.reset()
+                reloadAttempt += 1
+            }.buttonStyle(.tonal)
         } else {
-            Text(quick != nil ? "The printed name and number match the local checklist." : FeederReview.displayAdvice(item.reason))
+            Text(activeQuick != nil ? "The printed name and number match the local checklist." : FeederReview.displayAdvice(item.reason))
                 .font(.reading)
         }
         if !shared, item.kind == "pair" {
@@ -271,44 +379,71 @@ struct InboxCardView: View {
                 Button(item.kind == "pair" ? "Compare and repair" : "Check scans") {
                     editor = InboxEditor(id: item.id, repairKind: item.kind)
                 }.buttonStyle(.primary)
+            } else if hasVerifyHold && card.canRepairScans {
+                Button("Compare and repair") {
+                    editor = InboxEditor(id: item.id, repairKind: "pair")
+                }.buttonStyle(.tonal)
             }
-            if let quick, let detail {
-                Button("Confirm \(CardLogic.nice(quick.player))") {
+            if let activeQuick {
+                let approval = quickFaces.approval(for: activeQuick)
+                Button("Confirm \(CardLogic.nice(activeQuick.fields.player))") {
+                    guard let approval,
+                          loadedEvidence?.key == detailKey,
+                          loadedEvidence?.quick == activeQuick else {
+                        save.problem = "The card or images changed. Check both images again."
+                        return
+                    }
                     save.perform(store) { client in
-                        guard detailSource == store.collectionSource, store.card(withId: item.id) == card else {
+                        guard store.isCurrent(client),
+                              loadedEvidence?.key == detailKey,
+                              loadedEvidence?.quick == activeQuick,
+                              quickFaces.canConfirm(activeQuick) else {
                             throw APIError.httpError(409, "The card changed. Check both images again.")
                         }
-                        let reply = try await store.confirmIdentity(detail.item, fields: quick, using: client)
+                        let reply = try await store.confirmQuickIdentity(approval, using: client)
                         let price = Double(reply.price).map(CardLogic.formatMoney) ?? "No local price"
-                        return ("\(CardLogic.nice(quick.player)) confirmed · \(price)", reply.activityID)
+                        return ("\(CardLogic.nice(activeQuick.fields.player)) confirmed · \(price)", reply.activityID)
                     }
-                }.buttonStyle(.primary).disabled(ready.count < 2)
+                }.buttonStyle(.primary).disabled(approval == nil || save.busy)
             }
             if identity != nil {
                 Button(item.kind == "pair" ? "Verify identity" : "Check details") { editor = InboxEditor(id: item.id) }
-                    .buttonStyle(quick != nil || item.kind == "pair" ? .tonal : .primary)
+                    .buttonStyle(activeQuick != nil || item.kind == "pair" ? .tonal : .primary)
             }
         }
     }
 
-    private func loadDetail() async {
-        let source = store.collectionSource
-        detailSource = nil
-        detail = nil
-        evidenceError = nil
-        guard !card.hasPositionConflict, !comparing, let identity, store.connectionStatus.isOnline, let client = store.client else { return }
+    private func loadDetail(for key: DetailKey) async {
+        loadedEvidence = nil
+        evidenceFailure = nil
+        guard !key.card.hasPositionConflict, key.item.kind != "duplicate", key.item.kind != "match",
+              let identity = key.identity, key.online, let client = store.client, store.isCurrent(client),
+              key.clientID == store.currentClientID else { return }
+        guard key == detailKey else { return }
+        let requestedMedia = mediaBinding
         do {
-            let result = try await client.identityDetail(item.id)
-            guard !Task.isCancelled, store.isCurrent(client), source == store.collectionSource else { return }
-            guard result.item.id == item.id, identity.matchesDetail(result.item) else {
-                if result.item.id == item.id, result.item.sharedImage == true { detail = result }
-                evidenceError = "This reading changed. Reload before checking the identity."
+            let result = try await client.identityDetail(key.item.id)
+            guard !Task.isCancelled, store.isCurrent(client), detailKey == key,
+                  store.card(withId: key.item.id) == key.card else { return }
+            guard result.item.id == key.item.id, identity.matchesDetail(result.item) else {
+                if result.item.id == key.item.id,
+                   result.item.sharedImage == true || result.item.pageDispute == true {
+                    loadedEvidence = LoadedEvidence(detail: result, key: key, quick: nil)
+                }
+                evidenceFailure = EvidenceFailure(
+                    key: key,
+                    message: "This reading changed. Reload before checking the identity."
+                )
                 return
             }
-            detail = result
-            detailSource = source
+            let quick = store.quickIdentityConfirmation(
+                for: key.item, displayedCard: key.card, detail: result, loadedMedia: requestedMedia
+            )
+            loadedEvidence = LoadedEvidence(detail: result, key: key, quick: quick)
         } catch {
-            if !Task.isCancelled, store.isCurrent(client) { evidenceError = error.localizedDescription }
+            if !Task.isCancelled, store.isCurrent(client), detailKey == key {
+                evidenceFailure = EvidenceFailure(key: key, message: error.localizedDescription)
+            }
         }
     }
 

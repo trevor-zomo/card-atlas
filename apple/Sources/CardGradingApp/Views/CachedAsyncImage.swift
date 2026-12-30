@@ -25,7 +25,10 @@ struct CachedCardImage: View {
     @State private var isLoading: Bool = false
 
     private var taskKey: String {
-        "\(store.imageCacheKey(relativePath))|\(width ?? 0)|\(version)|\(requireCurrent)"
+        let base = "\(store.imageCacheKey(relativePath))|\(width ?? 0)|\(version)|\(requireCurrent)"
+        guard requireCurrent else { return base }
+        let clientKey = store.currentClientID?.uuidString ?? "none"
+        return "\(base)|\(clientKey)|\(store.connectionStatus.isOnline)"
     }
 
     var body: some View {
