@@ -145,6 +145,28 @@ extension AppStore {
         }
     }
 
+    public func loadRepairDetail(_ id: String, around: String? = nil, using client: APIClient) async throws -> RepairDetail {
+        guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
+        let source = collectionSource, prior = state.cards, versions = imageVersions
+        let data = try await client.repairDetail(id, around: around)
+        guard !Task.isCancelled, isCurrent(client), source == collectionSource else { throw CancellationError() }
+        guard data.card.id == id else {
+            throw APIError.decodeError("The repair preview belongs to a different scan. Refresh the list.")
+        }
+        if data.card.frontFile == nil { await refresh() }
+        guard !Task.isCancelled, isCurrent(client), source == collectionSource else { throw CancellationError() }
+        // Apply only the revisions observed before the request. Loading an unrelated
+        // card must not invalidate this preview, but an exchange can involve neighbors.
+        let scans = [data.card] + data.neighbors + (data.suggestion?.moves.map(\.target) ?? [])
+        let ids = Set(scans.map(\.id))
+        let before = prior.filter { ids.contains($0.id) }
+        let now = state.cards.filter { ids.contains($0.id) }
+        guard before == now, ids.allSatisfy({ versions[$0] == imageVersions[$0] }) else {
+            throw APIError.httpError(409, "These scans changed while loading. Reload them before reviewing either face.")
+        }
+        return data
+    }
+
     /// A detail that arrived while ownership or linked pair/position checks were held must be loaded again.
     /// A later dispute on a linked capture or image/version change also invalidates an earlier dismissal.
     public func qualityReminder(for detail: RepairDetail) -> QualityReminder? {

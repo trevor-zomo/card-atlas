@@ -7428,6 +7428,29 @@ struct LanesTests {
             store.state = baseState
             store.connectionStatus = .online
 
+            // The receipt must describe the version on screen before the request started.
+            let repairClient = try #require(store.client)
+            for change in ["version", "card", "unrelated"] {
+                store.state = baseState
+                store.imageVersions = [:]
+                var pending = LaneServer.delayNext("/api/repairs").makeAsyncIterator()
+                let load = Task { try await store.loadRepairDetail("A1", using: repairClient) }
+                let reply = try #require(await pending.next())
+                if change == "card" { store.state.cards[0].backFile = "new.jpg" }
+                if change == "version" { store.imageVersions["A1"] = 1 }
+                if change == "unrelated" { store.imageVersions["B1"] = 1 }
+                reply(200, repair)
+                if change == "unrelated" {
+                    let current = try await load.value
+                    #expect(store.qualityReminder(for: current) != nil)
+                } else {
+                    await #expect(throws: APIError.self) { _ = try await load.value }
+                }
+            }
+            store.imageVersions = [:]
+            store.state = baseState
+            LaneServer.forget()
+
             // 1. Cached preview fallback is rejected when requireCurrent is true on fetch error.
             let cachedBytes = Data("cached-preview".utf8)
             let freshBytes = Data("fresh-preview".utf8)
@@ -7745,7 +7768,39 @@ struct LanesTests {
                     for: reviewItem, displayedCard: card, detail: detail, loadedMedia: activeMedia
                 ) == activeQuick)
 
-            // 5. Positive: clean quick confirmation dispatches once and succeeds.
+            // A 200 response alone does not prove this identity was committed.
+            for response in [
+                #"{"confirmed":true,"price":"10.00","price_note":"","activity_id":"id1"}"#,
+                #"{"card_id":"A1","confirmed":false,"price":"10.00","price_note":"","activity_id":"id1"}"#,
+                #"{"card_id":"A1","confirmed":true,"price":"10.00","price_note":"","activity_id":" "}"#,
+                #"{"card_id":"A1","confirmed":true,"price":"10.00","price_note":""}"#,
+                #"{"card_id":"B2","confirmed":true,"price":"10.00","price_note":"","activity_id":"id1"}"#,
+            ] {
+                LaneServer.forget()
+                LaneServer.handler = { _, path, _ in path == decidePath ? (200, response) : (404, "{}") }
+                await #expect(throws: APIError.self) {
+                    _ = try await store.confirmQuickIdentity(activeApproval, using: activeClient)
+                }
+                #expect(LaneServer.requests(to: decidePath).count == 1)
+            }
+            LaneServer.forget()
+            var pending = LaneServer.delayNext(decidePath).makeAsyncIterator()
+            let sent = Task { try await store.confirmQuickIdentity(activeApproval, using: activeClient) }
+            let received = try #require(await pending.next())
+            let priorVersion = store.imageVersions["A1"]
+            store.imageVersions["A1", default: 0] += 1
+            received(200, #"{"card_id":"A1","confirmed":true,"price":"10.00","price_note":"","activity_id":"id1"}"#)
+            await #expect(throws: APIError.self) { _ = try await sent.value }
+            #expect(LaneServer.requests(to: decidePath).count == 1)
+            store.imageVersions["A1"] = priorVersion
+            LaneServer.forget()
+            LaneServer.handler = { _, path, _ in
+                if path == decidePath {
+                    return (200, #"{"card_id":"A1","confirmed":true,"price":"10.00","price_note":"","activity_id":"id1"}"#)
+                }
+                return (404, "{}")
+            }
+            // 5. A valid quick confirmation dispatches once and succeeds.
             let reply = try await store.confirmQuickIdentity(activeApproval, using: activeClient)
             #expect(reply.confirmed && reply.price == "10.00")
             #expect(LaneServer.requests(to: decidePath).count == 1)

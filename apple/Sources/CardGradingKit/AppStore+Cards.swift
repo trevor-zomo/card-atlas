@@ -1507,6 +1507,16 @@ extension AppStore {
               !Task.isCancelled else {
             throw CancellationError()
         }
+        guard reply.confirmed, reply.cardID == expected.cardID,
+              reply.activityID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            throw APIError.decodeError("The library did not confirm this card. Refresh its identity before trying again.")
+        }
+        guard let current = card(withId: expected.cardID),
+              current.frontFile == expected.card.frontFile, current.backFile == expected.card.backFile,
+              current.imageStamp == expected.card.imageStamp,
+              (imageVersions[expected.cardID] ?? 0) == expected.imageVersion else {
+            throw APIError.httpError(409, "The images changed while confirming. Refresh the card to verify the result.")
+        }
         return reply
     }
 

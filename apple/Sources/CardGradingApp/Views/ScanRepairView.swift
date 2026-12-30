@@ -507,8 +507,7 @@ struct ScanRepairView: View {
         loading = true
         defer { if ticket == generation { loading = false } }
         do {
-            let data = try await client.repairDetail(id, around: around)
-            if data.card.frontFile == nil { await store.refresh() }
+            let data = try await store.loadRepairDetail(id, around: around, using: client)
             guard !Task.isCancelled, ticket == generation, source == store.collectionSource,
                   store.isCurrent(client), data.card.id == id else { return }
             var issues = [String: String?]()
@@ -526,7 +525,14 @@ struct ScanRepairView: View {
             detail = data
             error = nil
         } catch {
-            if !Task.isCancelled && ticket == generation { self.error = error.localizedDescription }
+            guard !Task.isCancelled, ticket == generation, source == store.collectionSource,
+                  store.isCurrent(client) else { return }
+            reminder = nil
+            reminderFaces.reset()
+            reminderEpoch += 1
+            loadedOwnershipIssues = [:]
+            detail = nil
+            self.error = error.localizedDescription
         }
     }
 
