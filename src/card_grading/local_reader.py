@@ -69,6 +69,9 @@ def annotate(app, queue: dict, rows: list[dict], settings: dict) -> None:
     if waiting:
         waiting.difference_update(evidence_checks.holds(app.library, rows, only=waiting))
         waiting.difference_update(identity_review.broken_reader_groups(app.library, rows, waiting))
+        waiting.difference_update(
+            [cid for cid in waiting if identity_review.reader_group_issue(app.library, rows, by_id[cid])]
+        )
     for item in queue["items"]:
         item["can_read_local"] = item["card_id"] in waiting
 
@@ -105,10 +108,10 @@ def _rescan_versions(library, rows, ids: set[str]) -> dict[str, str]:
                | identity_review.broken_reader_groups(library, rows, involved, allow_repeat=set(pairs)))
     offered = {}
     for cid, other in pairs.items():
-        if {cid, other} & blocked:
+        if {cid, other} & blocked or identity_review.reader_group_issue(library, rows, by_id[cid]):
             continue
         try:
-            copy_positions.check_change(library, rows, {cid, other})
+            copy_positions.require(library, rows, {cid, other}, proposed=[(cid, other)])
         except ApiError:
             continue
         offered[cid] = ".".join(token for row in (by_id[cid], by_id[other])
@@ -167,7 +170,8 @@ def _current(app, batch: str, selected: dict[str, str], *, rescan: bool = False,
             raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
         current[cid] = row
     if (selected.keys() != current.keys() or evidence_checks.holds(app.library, rows, only=set(selected))
-            or identity_review.broken_reader_groups(app.library, rows, set(selected))):
+            or identity_review.broken_reader_groups(app.library, rows, set(selected))
+            or any(identity_review.reader_group_issue(app.library, rows, row) for row in current.values())):
         raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
     return current
 

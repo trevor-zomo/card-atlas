@@ -452,15 +452,46 @@ def disputed_pages(library: Path, rows: list[dict]) -> set[str]:
 
 def holds(library: Path, rows: list[dict]) -> tuple[set[str], set[str]]:
     """Return shared owners and all holds, including disputed pages, drafts and linked peers."""
-    from card_grading import activity, copy_positions
+    from card_grading import activity, copy_positions, identity_review
+    from card_grading.app_settings import ApiError
 
     direct_shared = activity.shared_images(library, rows)
     shared_peers = duplicates.linked_owners(rows, direct_shared)
     counts = Counter((row.get("card_id") or "").strip() for row in rows)
     dup_ids = duplicates.linked_owners(rows, {cid for cid, count in counts.items() if cid and count > 1})
     draft_held = duplicates.linked_owners(rows, identity_drafts.held_ids(library, rows))
+    groups = duplicates.copy_groups(rows)
     position_held: set[str] = set()
-    if any(row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN or row.get(duplicates.MOVED_COLUMN)
-           for row in rows):
+    broken_linked: set[str] = set()
+    pair_linked: set[str] = set()
+    if groups:
         position_held = duplicates.linked_owners(rows, set(copy_positions.Positions(library, rows).blocked))
-    return shared_peers, shared_peers | dup_ids | draft_held | position_held | disputed_pages(library, rows)
+        broken_linked = identity_review.broken_reader_groups(library, rows, set(groups))
+        group_rows = [row for row in rows if row["card_id"] in groups]
+        saved_drafts = identity_drafts.records(library, ids=[row["card_id"] for row in group_rows])
+        pair_linked = duplicates.linked_owners(
+            rows,
+            {row["card_id"] for row in group_rows
+             if identity_review._peer_pair_conflict(library, row, records=saved_drafts)},
+        )
+    held = (shared_peers | dup_ids | draft_held | position_held | broken_linked | pair_linked
+            | disputed_pages(library, rows))
+    # Pending directed rescans depend on an unchanged, unconflicted, loose target from a compatible load.
+    for row in rows:
+        cid = row["card_id"]
+        target_id = (row.get("rescan_target") or "").strip()
+        if cid in held or not duplicates.pending(row) or not (
+                target_id or row.get("rescan_stamp") or row.get("rescan_code")):
+            continue
+        scope = identity_review.reader_scope(rows, row)
+        owners = duplicates.linked_owners(rows, scope)
+        if (owners & held or not identity_review._pending_target_valid(row, rows)
+                or identity_review.reader_group_issue(library, rows, row)
+                or (target_id and bool(identity_review.broken_reader_groups(library, rows, {target_id})))):
+            held.add(cid)
+            continue
+        try:
+            identity_review.check_reader_positions(library, rows, row)
+        except ApiError:
+            held.add(cid)
+    return shared_peers, held

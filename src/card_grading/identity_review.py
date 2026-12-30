@@ -106,6 +106,8 @@ def reader_scope(rows: list[dict], row: dict) -> set[str]:
 def current_reader_target(row: dict, target: dict | None) -> bool:
     """Only the original selected at capture can support a directed reading."""
     return bool(target and target["card_id"] == row.get("rescan_target") and duplicates.original(target)
+                and not protection.held(target) and not capture.pair_flagged(target)
+                and not match_evidence.pair_hold(target)
                 and row.get("rescan_stamp") and row["rescan_stamp"] == target.get("scanned_at")
                 and (not row.get("rescan_code") or row["rescan_code"] == target.get("card_code")))
 
@@ -117,6 +119,53 @@ def _pending_target_valid(row: dict, rows: list[dict]) -> bool:
         return not (row.get("rescan_stamp") or row.get("rescan_code"))
     target = next((other for other in rows if other["card_id"] == target_id), None)
     return bool(target_id.strip()) and current_reader_target(row, target)
+
+
+def _reader_proposed_links(rows: list[dict], row: dict) -> tuple[tuple[str, str], ...]:
+    """Return the proposed link for a pending directed rescan whose target exists in ``rows``."""
+    if duplicates.pending(row) and (target := (row.get("rescan_target") or "").strip()):
+        if target != row["card_id"] and any(other["card_id"] == target for other in rows):
+            return ((row["card_id"], target),)
+    return ()
+
+
+def check_reader_positions(library: Path, rows: list[dict], row: dict) -> None:
+    """Reject existing feeder-position conflicts and proposed same-load directed rescans."""
+    from card_grading import copy_positions
+
+    scope = reader_scope(rows, row)
+    proposed = _reader_proposed_links(rows, row)
+    if proposed:
+        copy_positions.require(library, rows, scope, proposed=proposed)
+    else:
+        copy_positions.check_change(library, rows, scope)
+
+
+def _peer_pair_conflict(library: Path, row: dict, *, records: dict | None = None) -> bool:
+    """True when a linked peer or comparison target carries an unresolved pair dispute."""
+    if capture.pair_flagged(row) or match_evidence.pair_hold(row) or needs_pair_check(library, row, records=records):
+        return True
+    record = identity_drafts.current(library, row, identity_drafts.records(library) if records is None else records)
+    return bool(_pair_problem(_reading(row, record)))
+
+
+def reader_group_issue(library: Path, rows: list[dict], row: dict, *, records: dict | None = None) -> str:
+    """Block identity and reader actions when a linked peer or directed target is conflicted or protected."""
+    cid = row["card_id"]
+    scope = reader_scope(rows, row)
+    owners = linked_owners(rows, scope)
+    target_id = (row.get("rescan_target") or "").strip() if duplicates.pending(row) else ""
+    peers = [other for other in rows if other["card_id"] in owners and other["card_id"] != cid]
+    if not peers:
+        return ""
+    if records is None:
+        records = identity_drafts.records(library, ids=[other["card_id"] for other in peers])
+    for other in peers:
+        if _peer_pair_conflict(library, other, records=records):
+            return "Check the linked scan pair in Identify cards before saving this reading."
+        if target_id and other["card_id"] == target_id and protection.check_image(library, rows, other):
+            return "The selected original has protected images. Review both scans in Matches before reading."
+    return ""
 
 
 def _kept_originals_valid(library: Path, row: dict) -> bool:
@@ -805,12 +854,12 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
             raise ApiError("The selected original changed. Review both scans in Matches before reading.",
                            HTTPStatus.CONFLICT)
         scope = reader_scope(rows, row)
-        from card_grading import copy_positions
-
-        copy_positions.check_change(app.library, rows, scope)
+        check_reader_positions(app.library, rows, row)
         guarded = linked_owners(rows, scope)
         activity.require_unshared(app.library, rows, guarded)
         require_reader_pages(app.library, rows, guarded)
+        if issue := reader_group_issue(app.library, rows, row):
+            raise ApiError(issue, HTTPStatus.CONFLICT)
         if broken_reader_groups(app.library, rows, scope, allow_repeat={cid}):
             raise ApiError("Check the images and originals for every linked scan before review.",
                            HTTPStatus.CONFLICT)
@@ -861,13 +910,20 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
             update = columns, rows
         elif _retire_disputed_quote(row, record):
             update = columns, rows
+        def verify_stage() -> None:
+            check_reader_positions(app.library, rows, pre_row)
+            if pending and not _pending_target_valid(pre_row, rows):
+                raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+            if issue := reader_group_issue(app.library, rows, pre_row):
+                raise ApiError(issue, HTTPStatus.CONFLICT)
+
         change = activity.commit(app.library, "Check the scan pair", update, kind="identity", subjects=[cid],
                                  focus=cid, review=lambda db: identity_drafts.store(db, cid, record),
                                  before_commit=commit_guard(
                                      app.library, rows, guarded, review_pages=True, observed=observed,
                                      reviewed=((pre_row, checked_sig),),
                                      files=pre_files, intact=intact_rows,
-                                     extra=lambda: copy_positions.check_change(app.library, rows, scope)),
+                                     extra=verify_stage),
                                  after_record=observed.committed_images if observed else None)
         return {"card_id": cid, "review_only": True, "check_pair": True, "confirmed": False, "activity_id": change}
 
@@ -898,12 +954,18 @@ def hold_device_read(app, row: dict, reading: dict, rotations: dict, conflict: s
     if pair or record["reading"]["read_warning"].startswith(prices.NOTE_PRODUCT):
         title = "Check the scan pair" if pair else "Check the set"
         update = snapshot if _retire_disputed_quote(row, record) else None
+        def verify_hold() -> None:
+            check_reader_positions(app.library, rows, pre_row)
+            if issue := reader_group_issue(app.library, rows, pre_row):
+                raise ApiError(issue, HTTPStatus.CONFLICT)
+
         activity.commit(app.library, title, update, kind="identity", subjects=[cid], focus=cid,
                         review=lambda db: identity_drafts.store(db, cid, record),
                         before_commit=commit_guard(
                             app.library, rows, guarded, review_pages=True, observed=observed,
                             reviewed=((pre_row, checked_sig),),
-                            files=pre_files, intact=intact_rows),
+                            files=pre_files, intact=intact_rows,
+                            extra=verify_hold),
                         after_record=observed.committed_images if observed else None)
 
 
@@ -973,6 +1035,8 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
             activity.require_unshared(app.library, rows, guarded)
             require_reader_pages(app.library, rows, guarded)
             copy_positions.check_change(app.library, rows, {cid})
+            if issue := reader_group_issue(app.library, rows, row):
+                raise ApiError(issue, HTTPStatus.CONFLICT)
             if observed is not None:
                 observed.check()
             allow_repeat = {cid} if action == "stage" else set()
@@ -987,6 +1051,8 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
 
             def check_positions() -> None:
                 copy_positions.check_change(app.library, rows, guarded)
+                if issue := reader_group_issue(app.library, rows, pre_row):
+                    raise ApiError(issue, HTTPStatus.CONFLICT)
 
             extra = check_positions
         elif action in ("later", "resume"):
@@ -1046,8 +1112,6 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
 
 def read_missing(app, options: dict) -> dict:
     """Generate drafts only. Recheck each identity, both scans and the collector's latest decision at commit."""
-    from card_grading import copy_positions
-
     app.require_external_services()
     batch = str(options.get("batch") or "").strip()
     cid = _safe_card_id(options["card_id"]) if options.get("card_id") else ""
@@ -1063,18 +1127,20 @@ def read_missing(app, options: dict) -> dict:
             if (selected and selected.get("read_by") != identify.BY_HAND and not selected.get("card_code")
                     and (_eligible(app.library, selected)
                          or (duplicates.pending(selected) and not match_evidence.pair_hold(selected)))):
-                copy_positions.check_change(app.library, current_rows, scope)
+                check_reader_positions(app.library, current_rows, selected)
                 if duplicates.pending(selected) and not _pending_target_valid(selected, current_rows):
                     raise ApiError("The selected original changed. Review both scans in Matches before reading.",
                                    HTTPStatus.CONFLICT)
+                if issue := reader_group_issue(app.library, current_rows, selected):
+                    raise ApiError(issue, HTTPStatus.CONFLICT)
                 if (broken_reader_groups(app.library, current_rows, scope, allow_repeat={cid})
                         or not intact_sources(app.library, selected)):
                     raise ApiError("Check the images and originals for every linked scan before reading.",
                                    HTTPStatus.CONFLICT)
 
-    def _positions_ok(rows: list[dict], scope: set[str]) -> bool:
+    def _positions_ok(rows: list[dict], row: dict) -> bool:
         try:
-            copy_positions.check_change(app.library, rows, scope)
+            check_reader_positions(app.library, rows, row)
             return True
         except ApiError:
             return False
@@ -1108,7 +1174,8 @@ def read_missing(app, options: dict) -> dict:
                     continue
                 if duplicates.pending(row) and not _pending_target_valid(row, rows):
                     continue
-                if (not _positions_ok(rows, scope)
+                if (not _positions_ok(rows, row)
+                        or reader_group_issue(app.library, rows, row, records=saved)
                         or broken_reader_groups(app.library, rows, scope, allow_repeat={key})
                         or not intact_sources(app.library, row)):
                     continue
@@ -1146,7 +1213,8 @@ def read_missing(app, options: dict) -> dict:
                         or bool(cur_owners & activity.shared_images(app.library, cur_rows))
                         or bool(cur_owners & identify_media.disputed_pages(app.library, cur_rows))
                         or (duplicates.pending(cur) and not _pending_target_valid(cur, cur_rows))
-                        or not _positions_ok(cur_rows, cur_scope)
+                        or not _positions_ok(cur_rows, cur)
+                        or bool(reader_group_issue(app.library, cur_rows, cur))
                         or bool(broken_reader_groups(app.library, cur_rows, cur_scope, allow_repeat={key}))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, cur, cur_draft) != version
@@ -1184,7 +1252,8 @@ def read_missing(app, options: dict) -> dict:
                         or bool(guarded & activity.shared_images(app.library, latest))
                         or bool(guarded & identify_media.disputed_pages(app.library, latest))
                         or (duplicates.pending(now) and not _pending_target_valid(now, latest))
-                        or not _positions_ok(latest, now_scope)
+                        or not _positions_ok(latest, now)
+                        or bool(reader_group_issue(app.library, latest, now))
                         or bool(broken_reader_groups(app.library, latest, now_scope, allow_repeat={key}))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, now, current) != version
@@ -1243,10 +1312,12 @@ def read_missing(app, options: dict) -> dict:
                         intact_rows = ((now,) if key in pre_intact_ids else ()) + intact_peers
                         reviewed = () if angles else ((pre_now, pre_sig),)
 
-                        def verify_pending(rows_now=latest, scope_now=now_scope, row_now=now) -> None:
-                            copy_positions.check_change(app.library, rows_now, scope_now)
+                        def verify_pending(rows_now=latest, row_now=now) -> None:
+                            check_reader_positions(app.library, rows_now, row_now)
                             if not _pending_target_valid(row_now, rows_now):
                                 raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+                            if issue := reader_group_issue(app.library, rows_now, row_now):
+                                raise ApiError(issue, HTTPStatus.CONFLICT)
 
                         catalogue.commit_review(
                             app.library, lambda db: db.execute("DELETE FROM image_recovery"), (columns, latest),
@@ -1268,14 +1339,18 @@ def read_missing(app, options: dict) -> dict:
                     if draft["signature"] != pre_sig:
                         raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
                     update = (columns, latest) if _retire_disputed_quote(now, draft) else None
+                    def verify_draft(rows_now=latest, row_now=pre_now) -> None:
+                        check_reader_positions(app.library, rows_now, row_now)
+                        if issue := reader_group_issue(app.library, rows_now, row_now):
+                            raise ApiError(issue, HTTPStatus.CONFLICT)
+
                     activity.commit(app.library, "Read scans", update, kind="identity", subjects=[key],
                                     review=lambda db, k=key, d=draft: identity_drafts.store(db, k, d),
                                     before_commit=commit_guard(
                                         app.library, latest, guarded, review_pages=True,
                                         reviewed=((pre_now, pre_sig),),
                                         files=pre_files, intact=intact_rows,
-                                        extra=lambda rows_now=latest, scope_now=now_scope: copy_positions.check_change(
-                                            app.library, rows_now, scope_now)))
+                                        extra=verify_draft))
                     kept += 1
             job.at(STEP_READ, index + 1, len(todo))
         prefix = "Stopped. " if job.stop.is_set() else ""

@@ -840,9 +840,16 @@ def open_comparison(files: tuple):
             raise ApiError("A scan changed while comparing. Check both images again.", HTTPStatus.CONFLICT)
 
 
+def _intact_legacy_ai_media(library: Path, row: dict) -> bool:
+    """A mismatching legacy model receipt without a measurement seal cannot treat changed files as intact."""
+    return not (not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
+                and row[grader.AI_MEDIA] != grader.pair_digest(library, row))
+
+
 def intact_sources(library: Path, row: dict) -> bool:
     """Verify the working images as well as the original pages backing those images."""
     return (reader_images.current(library, row)
+            and _intact_legacy_ai_media(library, row)
             and all(scan_backing.intact_reading(row, side) for side in ("front", "back"))
             and intact_originals(library, row)
             and all(scanner_evidence.intact_crop(library, row, side) for side in ("front", "back")))

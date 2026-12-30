@@ -307,11 +307,6 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             present.setdefault(root, set()).add(scan_backing.assessment_key(row, row))
         if not app_cards.intact_sources(library, row):
             blocked.setdefault(root, "missing")
-        # A legacy estimate may be the last record of this image pair.
-        # A reader turn would clear it before the next grading check.
-        elif (not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
-              and row[grader.AI_MEDIA] != grader.pair_digest(library, row)):
-            blocked.setdefault(root, "missing")
         elif (not row.get("source_digest") and not row.get("folder_originals")
               and row.get("front_file") and row.get("back_file")
               and (row.get("corners_seen") or row.get("ai_grade"))

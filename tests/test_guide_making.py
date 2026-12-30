@@ -4,6 +4,7 @@ import subprocess
 import threading
 
 import pytest
+from PIL import Image
 
 pytest.importorskip("cv2")
 
@@ -97,6 +98,9 @@ def test_a_card_that_waits_for_a_decision_does_not_make_the_library_wait(library
                   front_file=f"front-{n}.jpg", back_file=f"back-{n}.jpg") for n in range(1, 9)]
     for card in cards[:-1]:
         card.update(ROSE, card_code="1975-TOPPS-320-ROSE")
+    # The draft is tied to the exact pair on disk even while the set lists are loading.
+    for side, color in (("front", "blue"), ("back", "orange")):
+        Image.new("RGB", (450, 630), color).save(api.library / cards[-1][side + "_file"])
     app.write_catalogue(api.library, [], cards)
     printed = dict(front="PETE ROSE", back="TOTAL BASES", number="320")
     assert api.state()["home"]["cleanup"]["current"] is None

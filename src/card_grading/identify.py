@@ -949,7 +949,12 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
 
                 # The recovery journal itself commits before any rotation. A peer
                 # can change during that write, before we begin remeasurement.
-                related = duplicates.linked_owners(current, set(expected_media)) - set(expected_media)
+                by_id_now = {r["card_id"]: r for r in current}
+                scopes = set(expected_media)
+                for cid in expected_media:
+                    if cur_row := by_id_now.get(cid):
+                        scopes.update(identity_review.reader_scope(current, cur_row))
+                related = duplicates.linked_owners(current, scopes) - set(expected_media)
                 linked = [r for r in current if r["card_id"] in related]
                 linked_versions = activity.image_versions(library, linked)
                 linked_files = reader_images.snapshot_files(library, current, related)
@@ -1061,8 +1066,13 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         # are used. Include both groupings, even when a peer was not a read target.
         measured = identity_review.measured_targets(current, to_measure, shared_before)
         updates = set(turns) | set(applied) | to_measure
-        affected = duplicates.linked_owners(before, updates)
-        affected.update(duplicates.linked_owners(current, updates | measured))
+        by_id_cur = {row["card_id"]: row for row in current}
+        scopes = set(updates)
+        for cid in updates:
+            if cur_row := by_id_cur.get(cid):
+                scopes.update(identity_review.reader_scope(current, cur_row))
+        affected = duplicates.linked_owners(before, scopes)
+        affected.update(duplicates.linked_owners(current, scopes | measured))
         peers = [row for row in current if row["card_id"] in affected and row["card_id"] not in expected_media]
         archives += tuple(r.copy() for r in peers if r["card_id"] not in linked_versions
                           and app_cards.intact_sources(library, r))
@@ -1090,12 +1100,16 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 added.extend(app_cards.MEASURE_COLUMNS)
             columns = columns + [column for column in added if column not in columns]
             touched = changed_ids | set(turns) | set(applied)
-            guarded = duplicates.linked_owners(before, touched)
-            guarded.update(duplicates.linked_owners(current, touched | measured))
+            by_id = {row["card_id"]: row for row in current}
+            touched_scopes = set(touched)
+            for cid in touched:
+                if cur_row := by_id.get(cid):
+                    touched_scopes.update(identity_review.reader_scope(current, cur_row))
+            guarded = duplicates.linked_owners(before, touched_scopes)
+            guarded.update(duplicates.linked_owners(current, touched_scopes | measured))
             base_guard = identity_review.commit_guard(
                 library, current, guarded, edited=saved, files=peer_files, intact=archives,
             )
-            by_id = {row["card_id"]: row for row in current}
 
             def verify_commit() -> None:
                 if catalogue._mirror_hash(catalogue_path) != mirror:
@@ -1107,6 +1121,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     base_guard()
                 if activity.image_versions(library, peers) != peer_photos:
                     raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+                linked_groups = duplicates.copy_groups(current)
+                linked_touched = guarded & set(linked_groups)
+                if linked_touched and identity_review.broken_reader_groups(library, current, linked_touched):
+                    raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
                 reader_images.verify_files(library, {rel: ("file", digest) for rel, digest in turned_digests.items()})
                 if expected_originals:
                     reader_images.verify_files(library, expected_originals)
@@ -1114,6 +1132,14 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     row = by_id[cid]
                     if not identify_media.sources_intact(library, row):
                         raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+                    if duplicates.pending(row) and (target_id := (row.get("rescan_target") or "").strip()):
+                        identity_review.check_reader_positions(library, current, row)
+                        if not identity_review._pending_target_valid(row, current):
+                            raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+                        if issue := identity_review.reader_group_issue(library, current, row):
+                            raise ApiError(issue, HTTPStatus.CONFLICT)
+                        if identity_review.broken_reader_groups(library, current, {target_id}):
+                            raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
                     for rel, (exp_state, exp_digest) in expected_by_path.items():
                         if rel in turned_digests:
                             continue

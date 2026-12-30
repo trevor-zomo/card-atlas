@@ -1082,7 +1082,7 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
             scope = identity_review.reader_scope(rows, row)
-            copy_positions.check_change(self.library, rows, scope)
+            identity_review.check_reader_positions(self.library, rows, row)
             owners = identity_review.linked_owners(rows, scope)
             activity.require_unshared(self.library, rows, owners)
             identity_review.require_reader_pages(self.library, rows, owners)
@@ -1092,6 +1092,8 @@ class CardOpsMixin:
                 return self._card_result(row, rows)
             if capture.pair_flagged(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
+            if issue := identity_review.reader_group_issue(self.library, rows, row):
+                raise ApiError(issue, HTTPStatus.CONFLICT)
             if identity_review.broken_reader_groups(self.library, rows, scope, allow_repeat={card_id}):
                 raise ApiError("Check the images and originals for every linked scan before saving this reading.",
                                HTTPStatus.CONFLICT)
@@ -1108,6 +1110,11 @@ class CardOpsMixin:
             if card_id in guarded_files and not any(r["card_id"] == card_id for r in peer_archives):
                 raise ApiError("Restore the saved scan before reading it.", HTTPStatus.CONFLICT)
 
+            def verify_device_group() -> None:
+                identity_review.check_reader_positions(self.library, rows, row)
+                if issue := identity_review.reader_group_issue(self.library, rows, row):
+                    raise ApiError(issue, HTTPStatus.CONFLICT)
+
             def retire_unsupported_quote() -> None:
                 # A repeat cannot validate an old quote when the guide has gained a competing edition.
                 # Check the saved evidence independently of the incoming suggestion.
@@ -1120,7 +1127,7 @@ class CardOpsMixin:
                             self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id,
                             before_commit=identity_review.commit_guard(
                                 self.library, rows, guarded, review_pages=True, observed=observed,
-                                files=peer_files, intact=peer_archives),
+                                files=peer_files, intact=peer_archives, extra=verify_device_group),
                             after_record=observed.committed_images if observed else None)
 
             # Work on a copy until both faces and any local checklist agree with the proposed identity.
@@ -1167,7 +1174,7 @@ class CardOpsMixin:
                         self.library, "Check the scan pair", (columns, rows), focus=card_id,
                         before_commit=identity_review.commit_guard(
                             self.library, rows, guarded, review_pages=True, observed=observed,
-                            files=peer_files, intact=peer_archives),
+                            files=peer_files, intact=peer_archives, extra=verify_device_group),
                         after_record=observed.committed_images if observed else None)
                     return self._card_result(row, rows) | {"activity_id": change}
                 if row.get("card_code"):
@@ -1238,8 +1245,6 @@ class CardOpsMixin:
                     observed.record(row)
                 elif row.get(reader_images.MEDIA) and rotated:
                     reader_images.bind(self.library, row)
-                if rotated and not observed:
-                    peer_archives = _turned_sources(peer_archives, row)
                 missing_msg = "year, maker, card number or player is missing"
                 row["identify_note"] = note if note else ("" if new_code else missing_msg)
                 row[identify.ALERT_COLUMN] = (identify.alert_for(row, identify.load_watchlist(self.library))
@@ -1258,6 +1263,8 @@ class CardOpsMixin:
                     m_after = measurement_group_ids(self.library, rows)
                     row["image_revision"] = uuid.uuid4().hex
                     grader.clear_grade_from_row(row)
+                    if not observed:
+                        peer_archives = _turned_sources(peer_archives, row)
                     to_measure.update(m_after.get(card_id, [card_id]) if not protection.held(row) else (card_id,))
                 measured = set()
                 if to_measure:
@@ -1274,7 +1281,7 @@ class CardOpsMixin:
                                 subjects=[card_id], images=saved,
                                 before_commit=identity_review.commit_guard(
                                     self.library, rows, guarded, review_pages=True, observed=observed, edited=saved,
-                                    files=peer_files, intact=peer_archives),
+                                    files=peer_files, intact=peer_archives, extra=verify_device_group),
                                 after_record=observed.committed_images if observed else None)
             if rotated:
                 with self._thumbnails_lock:
@@ -1316,10 +1323,10 @@ class CardOpsMixin:
                 scanner_evidence.record_crop(self.library, row, side)
                 if row.get(reader_images.MEDIA):
                     reader_images.bind(self.library, row)
-                intact = _turned_sources(intact, row)
                 # re-measure the card together with any rescans of it
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
+                intact = _turned_sources(intact, row)
                 measured = _remeasure_after_turn(self.library, rows, {card_id}, guarded, turned_groups=approvals)
                 receipt = activity.commit(
                     self.library, f"Rotated {side}", (columns, rows), focus=card_id, subjects=[card_id], images=saved,
