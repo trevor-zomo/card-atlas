@@ -211,6 +211,11 @@ def detail(app, card_id, around="") -> dict:
         focus = describe(app, row, records, places)
         hold = evidence_checks.problem(app.library, rows, row["card_id"])
         conflicts = activity.image_conflicts(app.library, rows)
+        notices = identity_review.review_notices(app.library, rows)
+        notice = notices.get(row["card_id"])
+        if notice:
+            focus.update(notice.detail())
+            focus["warning"] = notice.warning
         focus.update(activity.shared_detail(
             conflicts, row["card_id"], can_replace=lambda side: _can_replace(app.library, rows, row, side)))
         shared = focus.get("shared_image", False)
@@ -223,7 +228,9 @@ def detail(app, card_id, around="") -> dict:
         start, end = max(0, center - 2), min(len(load), center + 3)
         neighbors = [describe(app, r, records, places) for r in load[start:end] if r is not row]
         for neighbor in neighbors:
-            neighbor.update(activity.shared_detail(conflicts, neighbor["card_id"]))
+            if problem := notices.get(neighbor["card_id"]):
+                neighbor.update(problem.detail())
+                neighbor["warning"] = problem.warning
         # File ownership must be restored before a new pair inspection. Some
         # older albums can be compared but cannot safely be edited in place.
         issues = []
@@ -237,7 +244,8 @@ def detail(app, card_id, around="") -> dict:
             issues.append(capture_quality.issue("edge", advice="Check the edge that entered the scanner first."))
         if shared:
             issues = [i for i in issues if i["code"] != "pair"]
-            issues.insert(0, capture_quality.issue("pair", advice=activity.SHARED_SCAN))
+            advice = notice.warning if notice else activity.SHARED_SCAN
+            issues.insert(0, capture_quality.issue("pair", advice=advice))
         elif focus["warning"]:
             issues = [i for i in issues if i["code"] != "pair"]
             issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))

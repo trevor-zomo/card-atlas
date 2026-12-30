@@ -409,7 +409,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                   self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
 
-    def review_cards(self, rows, settings, places, *, holds=None, price_issues=None, copies=None, shared=None):
+    def review_cards(self, rows, settings, places, *, holds=None, price_issues=None, copies=None, shared=None,
+                     notices=None):
         """Use the same scan and identity safeguards in Home and the grading planner."""
         copies = copies or copy_positions.Inventory(self.library, rows)
         finest = finest_scans(copies.rows)
@@ -423,7 +424,13 @@ class CardApp(CardOpsMixin, PipelineMixin):
                            hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in copies.rows]
         specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
         records = measurement_review.queue_records(self.library)
-        identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand, shared=shared)
+        if notices is None:
+            notices = identity_review.review_notices(self.library, rows)
+        identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand, shared=shared,
+                                           notices=notices)
+        for view in cards:
+            if notice := notices.get(view["card_id"]):
+                view.update(notice.detail())
         rescans = rescan_center.center(rows, cards, records, library=self.library)
         for saved, view in zip(rows, cards, strict=True):
             copies.explain(view, saved)
@@ -446,6 +453,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         kept = [row for row in copies.rows if duplicates.original(row)]
         shared_keys = activity.shared_issues(self.library, rows)
         shared = set(shared_keys)
+        notices = identity_review.review_notices(self.library, rows, direct=shared_keys)
         holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared)
         price_issues = prices.price_issues(self.library, rows, holds=holds)
         inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
@@ -460,7 +468,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
         cards, records, identities, rescans, checks = self.review_cards(
-            rows, settings, places, holds=holds, price_issues=price_issues, copies=copies, shared=shared)
+            rows, settings, places, holds=holds, price_issues=price_issues, copies=copies, shared=shared,
+            notices=notices)
         # A repeated file pair is a clue for inspection only. Keep it outside
         # the catalogue, match candidates, action payloads and selection state.
         comparisons = duplicates.file_comparisons(rows, holds=holds)
@@ -475,11 +484,11 @@ class CardApp(CardOpsMixin, PipelineMixin):
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=shared_keys)
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=notices)
         waiting = self.waiting(rows, holds=holds)
         home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
         home["inbox"] = inbox.view(
-            self.library, rows, cards, identities, checks, requests, home["loads"], shared_keys=shared_keys)
+            self.library, rows, cards, identities, checks, requests, home["loads"], shared_keys=notices)
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)

@@ -38,7 +38,8 @@ def _plan(rows, identities, checks, records, *, shared_keys):
 
     def add(cid, kind, reason):
         item = pending.get(cid, {})
-        if cid not in originals or cid in plan or (cid not in shared_keys and item.get("status") == "later"):
+        notice = shared_keys.get(cid)
+        if cid not in originals or cid in plan or (item.get("status") == "later" and not (notice and notice.direct)):
             return
         row = originals[cid]
         key = (cid, row.get("scanned_at") or "")
@@ -88,8 +89,7 @@ def _progress(app, rows, session, plan, places=None, *, shared_keys):
         current = step | {"scan": scan}
         if step["card_id"] in shared_keys:
             scan.update(shared_keys[step["card_id"]].detail())
-            current["reason"] = activity.SHARED_SCAN
-            scan["warning"] = activity.SHARED_SCAN
+            current["reason"] = scan["warning"] = shared_keys[step["card_id"]].warning
         else:
             if step["kind"] in ("pair", "identity"):
                 if clue := identity_review.cleanup_clue(app, rows, row, records, shared=set(shared_keys)):
@@ -111,15 +111,17 @@ def _progress(app, rows, session, plan, places=None, *, shared_keys):
 
 
 def view(app, rows, identities, checks, records, places, *, shared_keys=None):
-    shared_keys = activity.shared_issues(app.library, rows) if shared_keys is None else shared_keys
+    shared_keys = identity_review.review_notices(app.library, rows) if shared_keys is None else shared_keys
     return _progress(app, rows, _load(app.library), _plan(rows, identities, checks, records, shared_keys=shared_keys),
                      places, shared_keys=shared_keys)
 
 
 def _snapshot(app, rows):
-    shared_keys = activity.shared_issues(app.library, rows)
-    shared = set(shared_keys)
-    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand, shared=shared)
+    direct = activity.shared_issues(app.library, rows)
+    shared = set(direct)
+    shared_keys = identity_review.review_notices(app.library, rows, direct=direct)
+    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand,
+                                       shared=shared, notices=shared_keys)
     holds = evidence_checks.holds(app.library, rows, shared_images=shared)
     checks = repairs.queue(rows, identities, holds=holds, shared=shared)
     plan = _plan(rows, identities, checks, measurement_review.requests(app.library, rows), shared_keys=shared_keys)
@@ -172,7 +174,7 @@ def update(app, options: dict) -> dict:
 
         def verify():
             # A new conflict can add a previously complete card to the plan.
-            if activity.shared_issues(app.library, rows) != shared_keys:
+            if identity_review.review_notices(app.library, rows) != shared_keys:
                 raise ApiError(CHANGED, HTTPStatus.CONFLICT)
 
         catalogue.commit_review(app.library, write, before_commit=verify)

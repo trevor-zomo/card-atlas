@@ -6,6 +6,7 @@ import hashlib
 import json
 from http import HTTPStatus
 from pathlib import Path
+from typing import NamedTuple
 
 from card_grading import (
     activity,
@@ -213,28 +214,33 @@ def _page_hold_key(library: Path, disputed: set[str]) -> str:
     return "pages:" + hashlib.sha256(json.dumps([media, sorted(disputed)]).encode()).hexdigest()
 
 
+class ReviewNotice(NamedTuple):
+    """A shared-file or original-page warning, bound to all its contributing evidence."""
+
+    key: str
+    warning: str
+    direct: bool
+    page_dispute: bool
+    faces: str
+    links: tuple[dict, ...]
+
+    def detail(self) -> dict:
+        fields = {"shared_image": True}
+        if self.faces:
+            fields["shared_faces"] = self.faces
+        if self.page_dispute:
+            fields["page_dispute"] = True
+        return fields
+
+    def hold(self, item: dict, record: dict) -> None:
+        later = not self.direct and _effective_later(record, self.key)
+        item.update(self.detail(), status="later" if later else "review", check_pair=True,
+                    pair_hint=self.warning, can_read=False)
+
+
 def _later_key(library: Path, rows: list[dict], cid: str) -> str:
-    linked = _linked_shared_key(library, rows, cid)
-    if linked:
-        return linked
-    disputed = identify_media.disputed_pages(library, rows)
-    return _page_hold_key(library, disputed) if cid in disputed else ""
-
-
-def _hold_pages(item: dict, *, keep_later: bool = False) -> None:
-    # Existing clients already disable adoption of a shared image. The page flag
-    # distinguishes conflicting originals from two references to one file.
-    item.update(status="later" if keep_later else "review", check_pair=True, pair_hint=PAGE_DISPUTE, can_read=False,
-                shared_image=True, page_dispute=True)
-
-
-def _hold_shared(item: dict) -> None:
-    item.update(status="review", check_pair=True, pair_hint=activity.SHARED_SCAN, can_read=False, shared_image=True)
-
-
-def _hold_linked_shared(item: dict, info: dict, *, keep_later: bool = False) -> None:
-    item.update(status="later" if keep_later else "review", check_pair=True, pair_hint=info["warning"],
-                can_read=False, shared_image=True)
+    notice = review_notices(library, rows).get(cid)
+    return notice.key if notice else ""
 
 
 def _catalogue_for_links(library: Path, rows: list[dict], shared: set[str]) -> list[dict]:
@@ -251,23 +257,6 @@ def _catalogue_for_links(library: Path, rows: list[dict], shared: set[str]) -> l
     if full and row_ids <= {cid for row in full if (cid := (row.get("card_id") or "").strip())}:
         return full
     return rows
-
-
-def _linked_shared_key(library: Path, rows: list[dict], cid: str, *,
-                       groups: dict[str, set[str]] | None = None,
-                       issues: dict[str, activity.SharedIssue] | None = None) -> str:
-    """Bind a Later decision on an indirectly shared card to the exact shared peer issues."""
-    groups = duplicates.copy_groups(rows) if groups is None else groups
-    group = groups.get(cid)
-    if not group:
-        return ""
-    issues = activity.shared_issues(library, rows) if issues is None else issues
-    if cid in issues:
-        return ""
-    peers = sorted((group - {cid}) & issues.keys())
-    if not peers:
-        return ""
-    return hashlib.sha256(json.dumps([(p, issues[p].key) for p in peers]).encode()).hexdigest()
 
 
 def _linked_shared_detail(rows: list[dict], cid: str, conflicts: list[set[tuple[str, str, str]]],
@@ -319,18 +308,43 @@ def _linked_shared_detail(rows: list[dict], cid: str, conflicts: list[set[tuple[
     return result
 
 
-def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: set[str] | None = None,
-          catalogue_rows: list[dict] | None = None) -> dict:
-    saved = identity_drafts.records(library)
-    shared_in = activity.shared_images(library, rows) if shared is None else set(shared)
-    graph_rows = catalogue_rows if catalogue_rows is not None else _catalogue_for_links(library, rows, shared_in)
-    disputed = None
-    page_key = None
-    groups = duplicates.copy_groups(graph_rows) if shared_in else {}
-    linked_shared = linked_owners(graph_rows, shared_in) if shared_in else set()
+def review_notices(library: Path, rows: list[dict], *,
+                   direct: dict[str, activity.SharedIssue] | None = None) -> dict[str, ReviewNotice]:
+    """Use the full copy graph for display and deferrals. Editing still checks actual file owners."""
+    direct = activity.shared_issues(library, rows) if direct is None else direct
+    disputed = identify_media.disputed_pages(library, rows)
+    if not direct and not disputed:
+        return {}
+    page_key = _page_hold_key(library, disputed) if disputed else ""
+    groups = duplicates.copy_groups(rows) if direct else {}
+    affected = linked_owners(rows, set(direct)) | disputed
     conflicts = None
-    actual_shared = None
-    issues = None
+    notices = {}
+    for cid in affected:
+        issue = direct.get(cid)
+        peers = sorted((groups.get(cid, set()) - {cid}) & direct.keys())
+        info = {}
+        keys = [issue.key] if issue else []
+        if peers:
+            peer_keys = [(other, direct[other].key) for other in peers]
+            keys.append(hashlib.sha256(json.dumps(peer_keys).encode()).hexdigest())
+            if not issue:
+                if conflicts is None:
+                    conflicts = activity.image_conflicts(library, rows)
+                info = _linked_shared_detail(rows, cid, conflicts, set(direct), groups)
+        if cid in disputed:
+            keys.append(page_key)
+        key = keys[0] if len(keys) == 1 else hashlib.sha256(json.dumps(keys).encode()).hexdigest()
+        warning = PAGE_DISPUTE if cid in disputed and not issue else info.get("warning", activity.SHARED_SCAN)
+        notices[cid] = ReviewNotice(key, warning, bool(issue), cid in disputed,
+                                    issue.faces if issue else info.get("shared_faces", ""),
+                                    tuple(info.get("shared_links", ())))
+    return notices
+
+
+def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: set[str] | None = None,
+          catalogue_rows: list[dict] | None = None, notices: dict[str, ReviewNotice] | None = None) -> dict:
+    saved = identity_drafts.records(library)
     items, confirmed = [], 0
     checklist = None
     for row, view in zip(rows, views, strict=True):
@@ -346,27 +360,12 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: s
         cid = row["card_id"]
         record = identity_drafts.current(library, row, saved)
         item = _item(library, row, record)
-        if disputed is None:
-            disputed = identify_media.disputed_pages(library, graph_rows)
-        if cid in linked_shared:
-            if conflicts is None:
-                conflicts = activity.image_conflicts(library, graph_rows)
-                actual_shared = {owner for group in conflicts for owner, _, _ in group} if conflicts else shared_in
-            if cid in actual_shared:
-                _hold_shared(item)
-            else:
-                linked_info = _linked_shared_detail(graph_rows, cid, conflicts, actual_shared, groups)
-                if linked_info:
-                    if issues is None:
-                        issues = activity.shared_issues(library, graph_rows)
-                    linked_key = _linked_shared_key(library, graph_rows, cid, groups=groups, issues=issues)
-                    _hold_linked_shared(item, linked_info, keep_later=_effective_later(record, linked_key))
-                else:
-                    _hold_shared(item)
-        elif cid in disputed:
-            if record.get("later") and page_key is None:
-                page_key = _page_hold_key(library, disputed)
-            _hold_pages(item, keep_later=_effective_later(record, page_key or ""))
+        if notices is None:
+            graph = (catalogue_rows if catalogue_rows is not None
+                     else _catalogue_for_links(library, rows, shared or set()))
+            notices = review_notices(library, graph)
+        if cid in notices:
+            notices[cid].hold(item, record)
         else:
             if item["status"] == "suggested":
                 if checklist is None:
@@ -510,33 +509,15 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     reading = _reading(row, record)
     shared_in = activity.shared_images(app.library, rows) if shared is None else set(shared)
     graph_rows = _catalogue_for_links(app.library, rows, shared_in)
-    groups = duplicates.copy_groups(graph_rows) if shared_in else {}
-    linked_shared = linked_owners(graph_rows, shared_in) if shared_in else set()
-    is_shared = cid in linked_shared
-    page_issues = set() if is_shared else identify_media.disputed_pages(app.library, graph_rows)
-    disputed = cid in page_issues
-    direct_shared_flag = False
-    linked_info = {}
-    linked_key = ""
-    conflicts = None
-    if is_shared:
-        conflicts = activity.image_conflicts(app.library, graph_rows)
-        actual_shared = {owner for group in conflicts for owner, _, _ in group} if conflicts else shared_in
-        if cid in actual_shared:
-            direct_shared_flag = True
-        else:
-            linked_info = _linked_shared_detail(graph_rows, cid, conflicts, actual_shared, groups)
-            if linked_info:
-                linked_key = _linked_shared_key(app.library, graph_rows, cid, groups=groups)
-            else:
-                direct_shared_flag = True
+    notice = review_notices(app.library, graph_rows).get(cid)
+    is_shared = notice is not None
+    disputed = bool(notice and notice.page_dispute)
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
     options = ([] if disputed or (is_shared and not query) else checklist_search.candidates(
         checklist_search.index(app.guide()[0]), row, record, hint, size, query.strip()[:120]))
-    warning = (activity.SHARED_SCAN if direct_shared_flag else
-               linked_info["warning"] if linked_info else (
-                   reader_images.previous_pair_issue(app.library, row)
-                   or checklist_conflict(app.guide, reading) or _warning(reading)))
+    warning = (notice.warning if notice else
+               reader_images.previous_pair_issue(app.library, row)
+               or checklist_conflict(app.guide, reading) or _warning(reading))
     if not warning and (record.get("reading") or row.get("inherited_set")):
         warning = sets.product_warning(row | reading, sets.load_checklist(app.library))
     if not is_shared and size == "conflict":
@@ -544,19 +525,11 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
-    item = _item(app.library, row, record, size, linked_key=linked_key)
-    if disputed:
-        _hold_pages(item, keep_later=bool(record.get("later") and
-                                          _effective_later(record, _page_hold_key(app.library, page_issues))))
-        warning = PAGE_DISPUTE
-    elif direct_shared_flag:
-        _hold_shared(item)
-        item.update(activity.shared_detail(conflicts, cid))
-    elif linked_info:
-        _hold_linked_shared(item, linked_info, keep_later=_effective_later(record, linked_key))
-        if "shared_faces" in linked_info:
-            item["shared_faces"] = linked_info["shared_faces"]
-        item["shared_links"] = linked_info["shared_links"]
+    item = _item(app.library, row, record, size, linked_key=notice.key if notice else "")
+    if notice:
+        notice.hold(item, record)
+        if notice.links:
+            item["shared_links"] = list(notice.links)
     if warning.startswith(prices.NOTE_PRODUCT) and item["status"] == "suggested":
         item["status"] = "review"
     quick = None
