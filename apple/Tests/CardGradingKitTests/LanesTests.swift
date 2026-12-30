@@ -6550,6 +6550,45 @@ struct LanesTests {
             #expect(try await store.dismissQualityReminder(review).reviewed == true)
             #expect(try await store.confirmIdentity(item, fields: fields, using: client).confirmed)
             #expect(LaneServer.requests(to: dismiss).count == 2 && LaneServer.requests(to: decide).count == 1)
+
+            for receipt in [
+                #"{"card_ids":["A1"],"manual":[],"needs_read":[],"activity_id":"event","reviewed":false}"#,
+                #"{"card_ids":["B"],"manual":[],"needs_read":[],"activity_id":"event","reviewed":true}"#,
+                #"{"card_ids":["A1"],"manual":[],"needs_read":[],"activity_id":" ","reviewed":true}"#,
+            ] {
+                LaneServer.handler = { _, _, _ in (200, receipt) }
+                await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(review) }
+            }
+            for receipt in [
+                #"{"confirmed":false,"price":"","price_note":""}"#,
+                #"{"confirmed":true,"card_id":"B","activity_id":"event","price":"","price_note":""}"#,
+                #"{"confirmed":true,"card_id":"A1","activity_id":" ","price":"","price_note":""}"#,
+            ] {
+                LaneServer.handler = { _, _, _ in (200, receipt) }
+                await #expect(throws: APIError.self) { _ = try await store.confirmIdentity(item, fields: fields, using: client) }
+            }
+            let ok = #"{"confirmed":true,"card_id":"A1","activity_id":"event","price":"","price_note":""}"#
+            for change in ["peer", "cache", "photo", "unrelated"] {
+                store.state = data
+                store.imageVersions = [:]
+                var delay = LaneServer.delayNext(decide).makeAsyncIterator()
+                let work = Task { try await store.confirmIdentity(item, fields: fields, using: client) }
+                let finish = try #require(await delay.next())
+                switch change {
+                case "peer":
+                    store.state.cards.append(Card(cardId: "R", batch: "two", sameAs: "A1", duplicate: "rescan",
+                                                  sharedImage: true, sharedFaces: "R front · B back"))
+                case "cache": store.imageVersions["A1"] = 1
+                case "photo": store.state.cards[0].imageRevision = "changed"
+                default: store.imageVersions["B"] = 1
+                }
+                finish(200, ok)
+                if change == "unrelated" {
+                    #expect(try await work.value.confirmed)
+                } else {
+                    await #expect(throws: APIError.self) { _ = try await work.value }
+                }
+            }
         }
     }
 
@@ -6789,6 +6828,31 @@ struct LanesTests {
             }
             let finished = try await store.quickReview(.finish, session: cleanSession)
             #expect(finished.confirmed == ["A"] && LaneServer.requests(to: "/api/quick-review").count == 1)
+
+            for bad in [
+                receiptJSON.replacingOccurrences(of: "qr1", with: " "),
+                receiptJSON.replacingOccurrences(of: #"["A"]"#, with: #"["B"]"#),
+                receiptJSON.replacingOccurrences(of: #"["A"]"#, with: #"["A","A"]"#),
+                receiptJSON.replacingOccurrences(of: "first", with: "other"),
+                receiptJSON.replacingOccurrences(of: #""later":1"#, with: #""later":0"#),
+                receiptJSON.replacingOccurrences(of: #""priced":1"#, with: #""priced":2"#),
+                cleanSessionJSON,
+            ] {
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, initialState) : (200, bad) }
+                await #expect(throws: APIError.self) { _ = try await store.quickReview(.finish, session: cleanSession) }
+            }
+            let marked = cleanSessionJSON.replacingOccurrences(of: "g2", with: "g3")
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, initialState) : (200, marked) }
+            #expect(try await store.quickReview(.mark("A", .confirm), session: cleanSession).version == "g3")
+            for action in [QuickAction.finish, .mark("A", .confirm)] {
+                store.imageVersions = [:]
+                var delayed = LaneServer.delayNext("/api/quick-review").makeAsyncIterator()
+                let work = Task { try await store.quickReview(action, session: cleanSession) }
+                let finish = try #require(await delayed.next())
+                store.imageVersions["A"] = 1
+                if case .finish = action { finish(200, receiptJSON) } else { finish(200, marked) }
+                await #expect(throws: APIError.self) { _ = try await work.value }
+            }
         }
     }
 
@@ -7956,6 +8020,28 @@ struct LanesTests {
 
             // The receipt must describe the version on screen before the request started.
             let repairClient = try #require(store.client)
+            for wrong in [
+                repair.replacingOccurrences(of: "f.jpg", with: "stranger.jpg"),
+                repair.replacingOccurrences(of: #""manual":false"#, with: #""manual":false,"image_revision":"other""#),
+            ] {
+                LaneServer.handler = { _, _, _ in (200, wrong) }
+                await #expect(throws: APIError.self) { _ = try await store.loadRepairDetail("A1", using: repairClient) }
+            }
+            let legacy = repair.replacingOccurrences(of: #""front_file":"f.jpg","back_file":"b.jpg","#, with: "")
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, snapshot) : (200, legacy) }
+            store.state.cards[0].frontFile = "stale.jpg"
+            let currentLegacy = try await store.loadRepairDetail("A1", using: repairClient)
+            #expect(currentLegacy.card.frontFile == nil && store.state.cards.first?.frontFile == "f.jpg")
+            store.state = baseState
+            var linked = Card(cardId: "R", batch: "two", sameAs: "A1", duplicate: "rescan")
+            store.state.cards.append(linked)
+            var delayed = LaneServer.delayNext("/api/repairs").makeAsyncIterator()
+            let request = Task { try await store.loadRepairDetail("A1", using: repairClient) }
+            let complete = try #require(await delayed.next())
+            linked.positionConflict = true
+            store.state.cards[1] = linked
+            complete(200, repair)
+            await #expect(throws: APIError.self) { _ = try await request.value }
             for change in ["version", "card", "unrelated"] {
                 store.state = baseState
                 store.imageVersions = [:]

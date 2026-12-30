@@ -357,6 +357,7 @@ struct QuickReviewView: View {
 
     private func loadImages(_ session: QuickSession, _ item: QuickCandidate) async {
         guard let client = store.client, current?.version == item.version else { return }
+        let source = store.collectionSource
         checkVersion = item.version
         let wanted = Array(session.items[index...].prefix(4))
         let keep = Set(wanted.map(\.version))
@@ -372,10 +373,10 @@ struct QuickReviewView: View {
         do {
             let loaded = try await cache[item.version]?.value
             guard !Task.isCancelled, current?.version == item.version, checkVersion == item.version,
-                  store.isCurrent(client) else { return }
+                  store.isCurrent(client), source == store.collectionSource else { return }
             images = loaded
         } catch {
-            guard !Task.isCancelled, current?.version == item.version, store.isCurrent(client) else { return }
+            guard !Task.isCancelled, current?.version == item.version, store.isCurrent(client), source == store.collectionSource else { return }
             cache[item.version] = nil
             problem = error.localizedDescription
         }
@@ -400,13 +401,14 @@ struct QuickReviewView: View {
             problem = "Reconnect to the library to continue."
             return
         }
+        let source = store.collectionSource
         saving = true
         problem = nil
         notice = nil
         defer { saving = false }
         do {
             let result = try await store.quickReview(action, session: session)
-            guard store.isCurrent(client) else { return }
+            guard store.isCurrent(client), source == store.collectionSource else { return }
             session = result
             switch action {
             case .open, .start:
@@ -437,24 +439,25 @@ struct QuickReviewView: View {
         } catch is CancellationError {
             return
         } catch {
-            if store.isCurrent(client) { problem = error.localizedDescription }
+            if store.isCurrent(client), source == store.collectionSource { problem = error.localizedDescription }
         }
     }
 
     private func undo(_ id: String) {
         guard !saving, let client = store.client else { return }
+        let source = store.collectionSource
         saving = true
         Task {
             defer { saving = false }
             do {
                 _ = try await client.undoChange(id)
-                guard store.isCurrent(client) else { return }
+                guard store.isCurrent(client), source == store.collectionSource else { return }
                 session = nil
                 page = .start
                 notice = "Group undone. The previous suggestions are back."
                 await store.refresh()
             } catch {
-                if store.isCurrent(client) { problem = error.localizedDescription }
+                if store.isCurrent(client), source == store.collectionSource { problem = error.localizedDescription }
             }
         }
     }

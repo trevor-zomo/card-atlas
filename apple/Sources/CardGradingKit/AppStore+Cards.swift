@@ -1560,8 +1560,8 @@ extension AppStore {
               !item.version.isEmpty else {
             return "This reading changed. Reload Identify cards before confirming."
         }
-        if let issue = activePositionConflictIssue(for: card) ?? sharedImageIssue(for: card)
-            ?? pendingReadIssue(for: item.id) {
+        if let issue = activePositionConflictIssue(for: card) ?? activeGradingConflictIssue(for: card)
+            ?? sharedImageIssue(for: card) ?? copyReadIssue(for: item.id, card: card) {
             return issue
         }
         if item.sharedImage == true || item.pageDispute == true {
@@ -1585,9 +1585,20 @@ extension AppStore {
         if let issue = identityConfirmationIssue(for: item, checkedPair: checkedPair) {
             throw APIError.httpError(409, issue)
         }
-        let source = collectionSource
+        let source = collectionSource, prior = reviewState
         let reply = try await client.decideIdentity(item, decision: .confirm(fields), checkedPair: checkedPair)
         guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
+        // Legacy servers omit both receipt identifiers. Never accept a negative result,
+        // a different card or a partially populated modern receipt.
+        let legacy = reply.cardID == nil && reply.activityID == nil
+        guard reply.confirmed, legacy || (reply.cardID == item.id
+                && reply.activityID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) else {
+            throw APIError.decodeError("The library did not confirm this card. Refresh its identity before trying again.")
+        }
+        guard prior.matches(reviewState, for: [item.id]),
+              identityConfirmationIssue(for: item, checkedPair: checkedPair) == nil else {
+            throw APIError.httpError(409, "The scans changed while confirming. Refresh to check the saved result.")
+        }
         return reply
     }
 
@@ -1613,6 +1624,7 @@ extension AppStore {
         if let issue = identityConfirmationIssue(for: expected.item) {
             throw APIError.httpError(409, issue)
         }
+        let prior = reviewState
         let reply = try await client.decideIdentity(expected.item, decision: .confirm(expected.fields), checkedPair: false)
         guard isCurrent(client), collectionSource == expected.source, client.instanceID == expected.clientID,
               !Task.isCancelled else {
@@ -1622,10 +1634,8 @@ extension AppStore {
               reply.activityID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
             throw APIError.decodeError("The library did not confirm this card. Refresh its identity before trying again.")
         }
-        guard let current = card(withId: expected.cardID),
-              current.frontFile == expected.card.frontFile, current.backFile == expected.card.backFile,
-              current.imageStamp == expected.card.imageStamp,
-              (imageVersions[expected.cardID] ?? 0) == expected.imageVersion else {
+        guard prior.matches(reviewState, for: [expected.cardID]),
+              identityConfirmationIssue(for: expected.item) == nil else {
             throw APIError.httpError(409, "The images changed while confirming. Refresh the card to verify the result.")
         }
         return reply
@@ -1637,12 +1647,7 @@ extension AppStore {
         guard let card = card(withId: cardID) else {
             return "Reload Quick Review to check the latest cards before confirming."
         }
-        if let issue = pendingReadIssue(for: cardID) { return issue }
-        if let issue = positionConflictIssue(for: card) { return issue }
-        if let issue = sharedImageIssue(for: card) { return issue }
-        if hasVerifyHold(for: card) {
-            return "Check both faces of \(cardID) before confirming this match."
-        }
+        if let issue = reviewActionIssue(for: card) { return issue }
         if let item = state.identityQueue?.items.first(where: { $0.cardID == cardID && $0.checkPair == true }) {
             return item.imageHoldMessage ?? "Check both faces of \(cardID) in Identify cards before confirming."
         }
@@ -1662,32 +1667,63 @@ extension AppStore {
         guard connectionStatus.isOnline, let client else {
             throw APIError.networkError("Reconnect to the library to continue.")
         }
+        let source = collectionSource, prior = reviewState
+        let accepting: Set<String>
         switch action {
         case .mark(let id, .confirm):
-            if let issue = quickReviewConfirmIssue(for: id) {
-                throw APIError.httpError(409, issue)
+            if let issue = quickReviewConfirmIssue(for: id) { throw APIError.httpError(409, issue) }
+            guard session?.items.filter({ $0.id == id }).count == 1 else {
+                throw APIError.httpError(409, "Reload Quick Review to check this suggestion.")
             }
+            accepting = [id]
         case .finish:
-            guard let session else {
-                throw APIError.decodeError("Review at least one suggestion first.")
+            guard let session, !session.marked.isEmpty, Set(session.items.map(\.id)).count == session.items.count else {
+                throw APIError.decodeError("Reload the group and review at least one suggestion first.")
             }
-            if let issue = quickReviewFinishIssue(for: session) {
-                throw APIError.httpError(409, issue)
-            }
-            let source = collectionSource
+            if let issue = quickReviewFinishIssue(for: session) { throw APIError.httpError(409, issue) }
+            accepting = Set(session.marked.filter { $0.choice == .confirm }.map(\.id))
             let beforeGen = snapshotGeneration
             await refresh()
-            guard isCurrent(client), source == collectionSource else { throw CancellationError() }
+            guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
             guard connectionStatus.isOnline, snapshotGeneration != beforeGen else {
                 throw APIError.networkError("Reconnect and reload Quick Review before confirming.")
             }
-            if let issue = quickReviewFinishIssue(for: session) {
-                throw APIError.httpError(409, issue)
+            if let issue = quickReviewFinishIssue(for: session) { throw APIError.httpError(409, issue) }
+            guard prior.matches(reviewState, for: accepting) else {
+                throw APIError.httpError(409, "The scans changed. Check the images again before confirming the group.")
             }
         default:
-            break
+            accepting = []
         }
-        return try await client.quickReview(action, session: session)
+        guard !Task.isCancelled else { throw CancellationError() }
+        let result = try await client.quickReview(action, session: session)
+        guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
+        guard prior.matches(reviewState, for: accepting),
+              accepting.allSatisfy({ quickReviewConfirmIssue(for: $0) == nil }) else {
+            throw APIError.httpError(409, "These scans changed while saving. Refresh Quick Review to check the result.")
+        }
+        switch action {
+        case .finish:
+            guard let session, result.loadID == session.loadID, !result.version.isEmpty, result.version != session.version,
+                  result.items.isEmpty, result.activityID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+                  let confirmed = result.confirmed, confirmed.count == accepting.count, Set(confirmed) == accepting,
+                  result.later == session.marked.count - accepting.count,
+                  result.remaining == session.items.count - session.marked.count,
+                  let priced = result.priced, (0...accepting.count).contains(priced) else {
+                throw APIError.decodeError("The receipt doesn’t match this group. Refresh before reviewing it again.")
+            }
+        case .mark(let id, .confirm):
+            guard let session, result.loadID == session.loadID, !result.version.isEmpty, result.version != session.version,
+                  result.items.count == session.items.count,
+                  zip(result.items, session.items).allSatisfy({ updated, prior in
+                      updated.id == prior.id && updated.version == prior.version
+                          && updated.choice == (updated.id == id ? .confirm : prior.choice)
+                  }) else {
+                throw APIError.decodeError("The group changed. Reload Quick Review to check the saved mark.")
+            }
+        default: break
+        }
+        return result
     }
 
     public func updateCard(_ cardId: String, changes: [String: String], version: String? = nil) async -> Bool {

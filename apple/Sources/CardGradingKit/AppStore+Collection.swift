@@ -145,23 +145,79 @@ extension AppStore {
         }
     }
 
+    /// Bind a response to every displayed copy, including peers that appeared or
+    /// disappeared during the request. Unrelated rows can continue to change.
+    struct ReviewState {
+        let cards: [Card]
+        let versions: [String: Int]
+
+        private func related(to selected: Set<String>) -> Set<String> {
+            var ids = selected
+            var size: Int
+            repeat {
+                size = ids.count
+                for row in cards {
+                    if row.duplicate == "rescan", !row.sameAs.isEmpty,
+                       ids.contains(row.id) || ids.contains(row.sameAs) {
+                        ids.insert(row.id)
+                        ids.insert(row.sameAs)
+                    }
+                    if row.hasPositionConflict, let plan = row.positionReview,
+                       plan.members.contains(where: { ids.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) }) {
+                        ids.insert(row.id)
+                    }
+                }
+            } while ids.count != size
+            return ids
+        }
+
+        func matches(_ other: ReviewState, for selected: Set<String>) -> Bool {
+            if selected.isEmpty { return true }
+            let ids = related(to: selected).union(other.related(to: selected))
+            let previous = Dictionary(grouping: cards.filter { ids.contains($0.id) }, by: \.id)
+            let current = Dictionary(grouping: other.cards.filter { ids.contains($0.id) }, by: \.id)
+            return previous == current && selected.allSatisfy { previous[$0]?.count == 1 }
+                && ids.allSatisfy { (versions[$0] ?? 0) == (other.versions[$0] ?? 0) }
+        }
+    }
+
+    var reviewState: ReviewState { ReviewState(cards: state.cards, versions: imageVersions) }
+
     public func loadRepairDetail(_ id: String, around: String? = nil, using client: APIClient) async throws -> RepairDetail {
         guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
-        let source = collectionSource, prior = state.cards, versions = imageVersions
-        let data = try await client.repairDetail(id, around: around)
+        let source = collectionSource
+        var prior = reviewState
+        var data = try await client.repairDetail(id, around: around)
         guard !Task.isCancelled, isCurrent(client), source == collectionSource else { throw CancellationError() }
         guard data.card.id == id else {
             throw APIError.decodeError("The repair preview belongs to a different scan. Refresh the list.")
         }
-        if data.card.frontFile == nil { await refresh() }
-        guard !Task.isCancelled, isCurrent(client), source == collectionSource else { throw CancellationError() }
-        // Apply only the revisions observed before the request. Loading an unrelated
-        // card must not invalidate this preview, but an exchange can involve neighbors.
-        let scans = [data.card] + data.neighbors + (data.suggestion?.moves.map(\.target) ?? [])
-        let ids = Set(scans.map(\.id))
-        let before = prior.filter { ids.contains($0.id) }
-        let now = state.cards.filter { ids.contains($0.id) }
-        guard before == now, ids.allSatisfy({ versions[$0] == imageVersions[$0] }) else {
+        if data.card.frontFile == nil {
+            // Legacy replies omit paths. Use a fresh card snapshot as their baseline
+            // and fetch this read-only preview again if the refresh changed the cards.
+            let generation = snapshotGeneration
+            await refresh()
+            guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
+            guard connectionStatus.isOnline, snapshotGeneration != generation else {
+                throw APIError.httpError(409, "Reload the library to check the images before repairing this scan.")
+            }
+            if prior.cards != state.cards || prior.versions != imageVersions {
+                prior = reviewState
+                data = try await client.repairDetail(id, around: around)
+                guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
+            }
+        }
+        let moves = data.suggestion?.moves ?? []
+        let scans = [data.card] + data.neighbors + moves.map(\.target)
+        let ids = Set(scans.map(\.id)).union(moves.map(\.sourceID).filter { !$0.isEmpty })
+        guard data.card.id == id, prior.matches(reviewState, for: ids),
+              moves.allSatisfy({ $0.targetID == nil || $0.targetID == $0.target.id }),
+              scans.allSatisfy({ scan in
+                  guard !scan.version.isEmpty, let card = card(withId: scan.id) else { return false }
+                  return scan.path(.front, fallback: card) == card.frontFile
+                      && scan.path(.back, fallback: card) == card.backFile
+                      && (scan.imageRevision == nil || scan.imageRevision == (card.imageRevision ?? ""))
+              }) else {
             throw APIError.httpError(409, "These scans changed while loading. Reload them before reviewing either face.")
         }
         return data
@@ -178,10 +234,7 @@ extension AppStore {
         guard let client, connectionStatus.isOnline, !scan.version.isEmpty, !scan.needsSeparateImages,
               state.cards.filter({ $0.cardId == scan.id }).count == 1,
               let card = card(withId: scan.id),
-              activePositionConflictIssue(for: card) == nil,
-              sharedImageIssue(for: card) == nil,
-              !hasVerifyHold(for: card),
-              pendingReadIssue(for: card.id) == nil else { return nil }
+              reviewActionIssue(for: card) == nil else { return nil }
         let frontPath = scan.path(.front, fallback: card)
         let backPath = scan.path(.back, fallback: card)
         guard frontPath == card.frontFile, backPath == card.backFile,
@@ -222,10 +275,15 @@ extension AppStore {
               availableReminder(for: review.scan) == review else {
             throw APIError.httpError(409, "Scan ownership or the photos changed. Reload before dismissing the reminder.")
         }
+        let prior = reviewState
         let result = try await client.dismissQualityReminder(review.scan)
         guard isCurrent(client), client.instanceID == review.clientID,
               collectionSource == review.source, !Task.isCancelled else { throw CancellationError() }
-        guard availableReminder(for: review.scan) == review else {
+        guard result.reviewed == true, result.cardIDs == [review.cardID],
+              !result.activityID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw APIError.decodeError("The library did not confirm this reminder. Refresh the card before trying again.")
+        }
+        guard prior.matches(reviewState, for: [review.cardID]), availableReminder(for: review.scan) == review else {
             throw APIError.httpError(409, "The card changed while saving. Refresh to check the quality reminder.")
         }
         return result
