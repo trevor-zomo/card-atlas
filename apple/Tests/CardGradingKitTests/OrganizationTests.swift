@@ -1906,6 +1906,91 @@ struct VerifiedPricingTests {
         #expect(store.cardEditBlockReason(for: "psa_owner", changes: ["own_grade": "9"]) != nil)
         #expect(store.cardEditBlockReason(for: "psa_owner", changes: ["triage": "submit"]) != nil)
     }
+    @Test("Disputed cards cannot revive a cached price or hide a verified personal set value")
+    @MainActor func libraryTotalsAndSetManualValueConsistency() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Case A: Held manual-value card with empty worth (or stale server total of $250 from prior guide quote) must not surface $250.
+        let heldPersonal = try reviewCard("held_personal", extra: [
+            "value": "18.00", "worth": "", "price_ungraded": "250.00",
+        ])
+        let verifyPeer = try reviewCard("verify_peer", extra: [
+            "duplicate": "rescan", "same_as": "held_personal",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [heldPersonal, verifyPeer]
+        store.state.totals = LibraryTotals(cards: 1, value: "250.00")
+        #expect(store.libraryValue == nil)
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+
+        store.state.totals = LibraryTotals(cards: 1, value: "18.00")
+        #expect(store.libraryValue == 18)
+        store.state.totals = LibraryTotals(cards: 2, value: "18.00")
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+
+        let hand = try reviewCard("held_personal", extra: [
+            "price_product": "entered by hand", "value": "", "worth": "250.00", "price_ungraded": "12.00",
+        ])
+        store.state.cards = [hand, verifyPeer]
+        store.state.totals = LibraryTotals(cards: 1, value: "250.00")
+        #expect(store.libraryValue == nil)
+        store.state.totals = LibraryTotals(cards: 1, value: "12.00")
+        #expect(store.libraryValueSummary == .amount(12))
+
+        // No displayed price supports a non-zero library total here.
+        let unconfirmed = try reviewCard("unconf", extra: [
+            "price_unconfirmed": true, "worth": "", "value": "", "price_ungraded": "",
+        ])
+        store.state.cards = [unconfirmed]
+        store.state.totals = LibraryTotals(cards: 1, value: "250.00")
+        #expect(store.libraryValue == nil)
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 0, held: true))
+
+        // Case C: Manual-valued card in a set whose server-projected positionReview includes an unassigned scan (not counted in sets.inventory).
+        var manualCounted = try reviewCard("manual_a", extra: [
+            "year": "1982", "brand": "TOPPS", "card_number": "20",
+            "price_product": "entered by hand", "value": "18.00", "worth": "18.00", "price_ungraded": "18.00",
+            "position_conflict": true,
+        ])
+        var manualUnassigned = try reviewCard("manual_u", extra: [
+            "year": "1982", "brand": "TOPPS", "card_number": "20",
+            "price_product": "", "value": "", "worth": "", "price_ungraded": "",
+            "position_conflict": true, "second_look": "review",
+        ])
+        let plan = PositionReview(
+            members: ["manual_a", "manual_b", "manual_u"],
+            counted: ["manual_a", "manual_b"],
+            unassigned: ["manual_u"]
+        )
+        let manualSecond = try reviewCard("manual_b", extra: [
+            "year": "1982", "brand": "TOPPS", "card_number": "20",
+            "price_product": "entered by hand", "value": "20.00", "worth": "20.00", "price_ungraded": "20.00",
+            "position_conflict": true,
+        ])
+        manualCounted.positionReview = plan
+        manualUnassigned.positionReview = plan
+        var manualSecondWithPlan = manualSecond
+        manualSecondWithPlan.positionReview = plan
+        let manualSet = SetInventory(
+            year: "1982", brand: "TOPPS", cardsCount: 100, have: 1, copies: 2, value: 38.0,
+            doubles: ["20": 2], unknown: [], missing: []
+        )
+        store.state.cards = [manualCounted, manualSecondWithPlan, manualUnassigned]
+        store.state.sets = [manualSet]
+        // Server sets.inventory counts only counted originals (copies == 2, value == 38.0).
+        // Owner's independent manual values must remain visible.
+        #expect(store.setValueSummary(for: manualSet) == .amount(38))
+        #expect(store.setsValueSummary == .amount(38))
+        store.state.totals = LibraryTotals(cards: 2, value: "38")
+        #expect(store.libraryValueSummary == .amount(38))
+        store.state.totals = LibraryTotals(cards: 3, value: "38")
+        #expect(store.libraryValue == nil)
+    }
+
     @MainActor private func makeOfflineStore() throws -> (AppStore, URL, String) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "OrganizationTests.\(UUID().uuidString)"

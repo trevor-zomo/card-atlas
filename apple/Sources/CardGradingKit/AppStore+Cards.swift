@@ -241,33 +241,37 @@ extension AppStore {
         return (personal, withheld)
     }
 
-    private func hasWithheldLibraryValue(holds: CardLogic.LinkedCardHolds) -> Bool {
-        keptCards.contains { checkedValue($0, holds: holds).held }
-            || state.cards.contains {
-                $0.hasPositionConflict && $0.positionReview?.complete == false
-                    && checkedValue($0, holds: holds).held
-            }
-    }
-
-    /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        let holds = linkedHolds
-        guard !hasWithheldLibraryValue(holds: holds),
-              let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
-        return value == 0 && valuedCardCount == 0 ? nil : value
+        if case let .amount(value) = libraryValueSummary { return value }
+        return nil
     }
 
-    /// Distinguishes clean unpriced collections, clean zero/positive totals, and unavailable totals.
+    /// An old cached total may still include a guide quote that is now on hold.
+    /// Compare the contributing records in cents without substituting an estimate
+    /// for a missing server total. An explicitly priced zero is still a price.
     public var libraryValueSummary: CollectionValueSummary {
         let holds = linkedHolds
-        let valued = keptCards.filter { checkedValue($0, holds: holds).amount != nil }.count
-        if hasWithheldLibraryValue(holds: holds) {
+        let members = keptCards
+        let valued = members.filter { checkedValue($0, holds: holds).amount != nil }.count
+        let disputed = members.contains { isValueOrGradeHeld($0, holds: holds) || $0.hasUnconfirmedPrice }
+        if state.cards.contains(where: {
+            $0.hasPositionConflict && $0.positionReview?.complete == false && checkedValue($0, holds: holds).held
+        }) {
             return .unavailable(valuedCount: valued, held: true)
         }
-        if let value = state.totals.flatMap({ CardLogic.amount($0.value) }) {
-            return value == 0 && valued == 0 ? .none : .amount(value)
+        guard let totals = state.totals, let total = CardLogic.amount(totals.value),
+              let cents = CardLogic.cents(total), cents >= 0 else {
+            let held = members.contains { checkedValue($0, holds: holds).held }
+            return held || valued > 0 ? .unavailable(valuedCount: valued, held: held) : .none
         }
-        return valued > 0 ? .unavailable(valuedCount: valued, held: false) : .none
+        // Older servers can send a subset of a clean collection with a library-wide
+        // total. A disputed amount always requires the entire counted collection.
+        if disputed || totals.cards <= members.count {
+            if case .unavailable = checkedAggregate(members, count: totals.cards, total: total, holds: holds) {
+                return .unavailable(valuedCount: valued, held: true)
+            }
+        }
+        return cents == 0 && valued == 0 ? .none : .amount(total)
     }
 
     /// Value summary for CardsView: uses the verified server total for the whole library,
@@ -288,7 +292,10 @@ extension AppStore {
 
     private var inventoryMembers: [String: [Card]] {
         Dictionary(grouping: state.cards.filter {
-            !GuideSet.numberKey($0.cardNumber).isEmpty && (!CardLogic.isRescan($0) || $0.hasPositionConflict)
+            // Completed plans distinguish counted copies from unassigned passes.
+            // A malformed or incomplete plan still needs to hold a disputed quote.
+            !GuideSet.numberKey($0.cardNumber).isEmpty &&
+                (!CardLogic.isRescan($0) || ($0.hasPositionConflict && $0.positionReview?.complete != true))
         }) { GuideSet.id(year: $0.year, brand: $0.brand) }
     }
 
@@ -330,7 +337,7 @@ extension AppStore {
     private func setValueSummary(
         for set: SetInventory, members: [Card], holds: CardLogic.LinkedCardHolds
     ) -> CollectionValueSummary {
-        checkedAggregate(members, count: set.copies, total: set.value, holds: holds)
+        checkedAggregate(members, count: set.copies, total: set.value, excludingRepeats: true, holds: holds)
     }
 
     /// Aggregate value across sets, withheld if any set includes an untrusted guide value.
