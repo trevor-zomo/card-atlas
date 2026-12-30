@@ -100,13 +100,18 @@ def inconsistent_scale(library: Path, row: dict) -> bool:
     return _geometry_issue(library, row, check_feed=False) == "scale"
 
 
-def _geometry_issue(library: Path, row: dict, *, check_feed: bool) -> str:
+def inconsistent_feed(library: Path, row: dict) -> bool:
+    """Contradictory duplex feed geometry on one pair, including before first measurement."""
+    return _geometry_issue(library, row, check_feed=True, check_scale=False) == "alignment"
+
+
+def _geometry_issue(library: Path, row: dict, *, check_feed: bool, check_scale: bool = True) -> str:
     from card_grading import app_cards
 
     photo = row.get("capture_source") == "photo"
     if photo and not check_feed:
         return ""
-    if scans.scale_conflict(row):
+    if check_scale and scans.scale_conflict(row):
         return "scale"
     size = ""
     profiles = []
@@ -117,12 +122,12 @@ def _geometry_issue(library: Path, row: dict, *, check_feed: bool) -> str:
             path = root / relative
             conflict, observed, feed = _scale_reading(path, scanner_evidence.file_stamp(path), row.get("dpi"),
                                                       row.get("card_size"))
-            if not photo and (conflict or (size and observed and size != observed)):
+            if check_scale and not photo and (conflict or (size and observed and size != observed)):
                 return "scale"
             size = observed
             profiles.append(feed)
-    if check_feed and len(profiles) == 2 and app_cards.contradictory_feeds(*profiles):
-        return "alignment"
+    if check_feed and len(profiles) == 2:
+        return app_cards.feed_issue(*profiles)
     return ""
 
 
@@ -306,8 +311,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         elif row.get(scan_backing.COLUMN) == "scale":
             blocked.setdefault(root, "scale")
         elif issue := _geometry_issue(library, row, check_feed=grading and bool(
-                row.get(scan_backing.MEASURE_MEDIA) or row.get(grader.AI_MEDIA) or row.get("ai_grade")
-                or any(row.get(name) for name in app_cards.MEASURE_COLUMNS))):
+                row.get(scan_backing.MEASURE_MEDIA) or row.get(grader.AI_MEDIA)
+                or any(row.get(name) for name in (*app_cards.MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS)))):
             blocked.setdefault(root, issue)
     joined = {root for root, group in all_captures.items() if len(group) > 1}
     conflicts = copy_positions.Positions(library, rows, joined).blocked if joined else {}

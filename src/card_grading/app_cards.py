@@ -640,10 +640,13 @@ def _checked_face(previous: list[Image.Image], image: Image.Image) -> Image.Imag
     return aligned
 
 
+_SPAN_TOLERANCE = 1.15
+
+
 def compatible_spans(first: float, second: float) -> bool:
     """Retain the feeder's existing tolerance for differing working crops."""
     low, high = sorted((first, second))
-    return low > 0 and high / low <= 1.15
+    return low > 0 and high / low <= _SPAN_TOLERANCE
 
 
 def feed_dimensions(image: Image.Image, edge: str) -> tuple[int, int]:
@@ -661,28 +664,60 @@ def feed_profile(image: Image.Image) -> FeedProfile | None:
     return None
 
 
-def contradictory_feeds(front: FeedProfile | None, back: FeedProfile | None) -> bool:
-    """Veto conflicting leading edges without treating an isotropic resize as a turn."""
+def _perpendicular_widths(lf: float, ff: float, lb: float, fb: float) -> bool:
+    """Check physical widths even when transport clipping has reversed the apparent aspect."""
+    short, long = sorted((lf, lb))
+    return (not compatible_spans(short, long) and ff <= lb * _SPAN_TOLERANCE and fb <= lf * _SPAN_TOLERANCE
+            and any(compatible_spans(short, small) and compatible_spans(long, large)
+                    and compatible_spans(short * large, long * small)
+                    for small, large in scans.CARD_SIZES_INCHES.values()))
+
+
+def feed_issue(front: FeedProfile | None, back: FeedProfile | None) -> str:
+    """Veto conflicting feed markers separately from unresolved image scale."""
     if not front or not back:
-        return False
+        return ""
     lf, ff, fd = front
     lb, fb, bd = back
+    if min(lf, ff, lb, fb) <= 0:
+        return ""
     if fd and bd:
         lf, ff, lb, fb = lf / fd, ff / fd, lb / bd, fb / bd
         # Transport clipping can shorten both faces beyond the usual crop
-        # tolerance. A wider leading edge paired with a shorter transport
-        # is incompatible even if neither length matches the opposite width.
-        if ((lf - lb) * (ff - fb) < 0 and not compatible_spans(lf, lb)
-                and not compatible_spans(ff, fb)):
-            return True
-    elif ((lf - ff) * (lb - fb) < 0 and not compatible_spans(lf, ff) and not compatible_spans(lb, fb)
-          and compatible_spans(lf * lb, ff * fb)):
-        # Strong reciprocal aspect ratios survive independent scaling. Near
-        # square or ambiguous crops still need the original span comparison.
-        return True
+        # tolerance. A wider leading edge paired with a shorter transport or
+        # similarly clipped spans bounded by the perpendicular widths is
+        # incompatible even if neither length matches the opposite width.
+        if _perpendicular_widths(lf, ff, lb, fb) or not compatible_spans(lf, lb) and (
+            ((lf - lb) * (ff - fb) < 0 and not compatible_spans(ff, fb))
+            or (compatible_spans(ff, fb) and ff <= lb * _SPAN_TOLERANCE and fb <= lf * _SPAN_TOLERANCE)
+        ):
+            return "alignment"
+    else:
+        # Native 300/600 dpi geometries can expose a contradiction when
+        # a JPEG has lost a tag. These hypotheses never calibrate a face.
+        if any(_perpendicular_widths(lf / a, ff / a, lb / b, fb / b)
+               for a in ((fd,) if fd else (300, 600)) for b in ((bd,) if bd else (300, 600))):
+            return "alignment"
+        if (lf - ff) * (lb - fb) < 0 and not compatible_spans(lf, ff) and not compatible_spans(lb, fb):
+            # A severely clipped 2x pass can mimic a turn. Without both
+            # tags, neither a turn nor an exact scale has been established.
+            if (compatible_spans(min(lf, lb) * 2, max(lf, lb))
+                    and ff * fb <= lf * lb * _SPAN_TOLERANCE):
+                return "scale"
+            if (compatible_spans(lf * lb, ff * fb)
+                    or not compatible_spans(lf, lb) and ff * fb <= lf * lb * _SPAN_TOLERANCE):
+                return "alignment"
     if compatible_spans(lf, lb):
-        return False
-    return compatible_spans(lf, fb) or compatible_spans(ff, lb)
+        return ""
+    return "alignment" if compatible_spans(lf, fb) or compatible_spans(ff, lb) else ""
+
+
+def contradictory_feeds(front: FeedProfile | None, back: FeedProfile | None) -> bool:
+    return feed_issue(front, back) == "alignment"
+
+
+def pass_issue(front: Image.Image, back: Image.Image) -> str:
+    return feed_issue(feed_profile(front), feed_profile(back))
 
 
 def contradictory_pass(front: Image.Image, back: Image.Image) -> bool:
@@ -918,8 +953,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             resolution, known = card_dpi(scan, front, back)
             fine = {"front"} if known and resolution >= condition.FINE_DPI else set()
             if back is not None:
-                if contradictory_pass(front, back):
-                    raise _Unaligned
+                if issue := pass_issue(front, back):
+                    return {scan_backing.COLUMN: issue}
                 duplex.append((front, back))
                 back_dpi, stated = card_dpi(scan, back, front)
                 if stated and min(resolution, back_dpi) >= condition.FINE_DPI:

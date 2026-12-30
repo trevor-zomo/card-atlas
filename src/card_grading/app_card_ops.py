@@ -70,6 +70,7 @@ from card_grading.app_cards import (
     intact_sources,
     load_places,
     measure_centering,
+    pass_issue,
     photo_groups,
     remeasure_groups,
     same_card,
@@ -312,7 +313,7 @@ class CardOpsMixin:
             problem = ""
             if with_defects:
                 paired = bool(row.get(f"{opposite}_file"))
-                other = None
+                other = candidate = None
                 with ExitStack() as stack:
                     if paired:
                         with suppress(ApiError, OSError):
@@ -328,12 +329,18 @@ class CardOpsMixin:
                             if abs((scale := dpi / resolution) - 1) > .03:
                                 other = candidate.resize([round(length * scale) for length in candidate.size])
                     problem = evidence_checks.problem(self.library, rows, card_id, grading=True)
-                    suspect = (problem in ("pair", scan_backing.POSITIONS) or capture.pair_flagged(row)
-                               or "may be of different cards" in (row.get("note") or ""))
+                    # Check native feed metadata before resampling so an unmeasured
+                    # conflicting pair cannot emit a review limit or cross-side pairing.
+                    feed_problem = pass_issue(image, candidate) if other is not None else ""
+                    problem = problem or feed_problem
+                    feed_conflict = bool(feed_problem)
+                    provisional = provisional or feed_problem == "scale"
+                    suspect = (feed_conflict or problem in ("pair", "alignment", scan_backing.POSITIONS)
+                               or capture.pair_flagged(row) or "may be of different cards" in (row.get("note") or ""))
                     if other is not None:
                         suspect = suspect or source == other_source
                     at_front = None
-                    if side == "back" and other is not None and other is not candidate:
+                    if side == "back" and other is not None and other is not candidate and not suspect:
                         # (the saved limit has the back at the scale of the front, whichever is on screen)
                         at_front = defects.inspect(
                             image.resize([round(length * (resolution / dpi)) for length in image.size]), resolution,
@@ -345,9 +352,11 @@ class CardOpsMixin:
                     if (group and not suspect and row.get("status") == capture.STATUS_OK
                             and any(r.get("duplicate") != duplicates.RESCAN for r in group)):
                         peers = [r for r in group if not protection.held(r)]
-                        if rescan_center.group_disagreement(self.library, peers):
+                        if disagreement := rescan_center.group_disagreement(self.library, peers):
                             rescans = [None] * (len(peers) - 1)
-                            problem = problem or "print"
+                            problem = problem or disagreement
+                            if disagreement == "alignment":
+                                suspect = True
                         else:
                             rescans = self._rescan_images(group, row, side)
                     profile = None
@@ -390,6 +399,8 @@ class CardOpsMixin:
                 note = scan_backing.held_edge_note(row, side, scans.feed_edge(image), result)
                 if note and not with_defects:
                     problem = evidence_checks.problem(self.library, rows, card_id, grading=True)
+                    if not problem and beside is not None:
+                        problem = pass_issue(image, beside)
                 if note and not problem:
                     result["feed_review"] = note
             review = boundary_reviews.load(self.library, card_id, side, digest, image.size)
