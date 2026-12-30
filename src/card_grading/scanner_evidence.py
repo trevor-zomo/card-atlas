@@ -816,6 +816,14 @@ def _pages(folder: Path) -> tuple[list[str], list[str]]:
         name = path.name
         if name.lower().endswith((".part", ".raw", ".tmp")):
             raise CaptureError("Incomplete scanner data. Keep the saved transfer for review.")
+        # A diagnostic replay may retain the initial receipt and shorter TIFFs.
+        # Neither version is an extra feed. Even a lone prior receipt precludes
+        # accepting the directory as an ordinary receipt-free duplex transfer.
+        label = name.lower().lstrip(".")
+        if (label == "sane.json.original"
+                or label.endswith(".original") and PAGE.fullmatch(label.removesuffix(".original"))):
+            raise CaptureError("This folder includes earlier scanner files. Keep every version together "
+                               "and check the calibration history. This pass cannot be imported as a new load.")
         if name.startswith("."):
             continue
         if match := PAGE.fullmatch(name):

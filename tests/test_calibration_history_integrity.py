@@ -400,6 +400,33 @@ def test_legacy_trial_requires_matching_request_and_restoration_without_counting
     assert not calibration.review_edges(*args)
 
 
+@pytest.mark.parametrize("original", [
+    "page_0001.tif.original", "PAGE_0002.TIFF.ORIGINAL", "sane.json.original",
+    ".sane.json.original", ".page_0001.tif.original", "page_0001.jpg.original",
+])
+def test_saved_pass_with_earlier_versions_stays_diagnostic(tmp_path, original):
+    folder = tmp_path / "saved"
+    folder.mkdir()
+    for n in (1, 2):
+        page(folder / f"page_{n:04d}.tif", seed=100 + n)
+    (folder / original).write_bytes(b"earlier version")
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    library = tmp_path / "catalogue"
+    library.mkdir()
+    with pytest.raises(capture.CaptureError, match="Keep every version together") as error:
+        capture.import_folder(folder, library, "audit")
+    assert "calibration" in str(error.value).lower()
+    assert {p.name: p.read_bytes() for p in folder.iterdir()} == before
+    assert not capture.read_catalogue(library / "cards.csv")[1]
+    assert not (library / "images").exists()
+
+
+def test_an_ordinary_unknown_page_does_not_claim_calibration_history(tmp_path):
+    (tmp_path / "page_0002.backup").write_bytes(b"unknown")
+    with pytest.raises(capture.CaptureError, match="Unexpected or incomplete scanner file"):
+        scanner_evidence._pages(tmp_path)
+
+
 @pytest.mark.parametrize("survivor", ["", ".jpg", ".tif.part", ".jpg.part"])
 def test_trial_missing_current_tiff_does_not_create_a_third_side(tmp_path, survivor):
     for name in ("page_0001.tif.original", "page_0002.tif", "page_0002.jpg"):
