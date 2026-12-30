@@ -970,7 +970,7 @@ async function verifyFeeder(html) {
   await expectNoPass(guided);
   selectDevice(net);
   const currentStep = run("state.rescan_session.current");
-  // A pending second look has no local-reader action. The model may be explicitly disabled.
+  // An unassigned second look has no directed read. The model may be explicitly disabled.
   const queue = run("state.identity_queue"), controls = () => $("center-content").children
     .find(n => n.className?.includes("session-options")).children;
   const originalCards = run("state.cards");
@@ -4116,6 +4116,9 @@ function checkGuideTitles(run) {
     await confirmFeed();
     result.photo = run('prepareRescan("photos", state.cards[0], state.rescan_session.step); rescanFields(true)');
     result.folder = run('prepareRescan("folder", state.cards[0], state.rescan_session.step); rescanFields(true)');
+    // Finish this fixture before a later scene simulates a different library.
+    run("clearPreparedRescan()");
+    assert.equal(run("preparedRescan"), null);
     page.fetch = ordinaryFetch;
   }
   if (flags.includes("--edits") && !errors.length) {
@@ -5302,6 +5305,10 @@ function checkGuideTitles(run) {
     delete page.beforeHoldFixture;
     page.fetch = ordinary;
     report.positionReview = {held:refused.length,aborted:7,requests:moves.length};
+  }
+  if ((flags.includes("--local-reader") || flags.includes("--workspace")) && !errors.length) {
+    await require("./local_rescan_reader.js")({page, getElementById, words, settled,
+      run:script => vm.runInContext(script, page)});
   }
   if (flags.includes("--local-reader") && !errors.length) {
     const run = script => vm.runInContext(script, page), $ = getElementById;

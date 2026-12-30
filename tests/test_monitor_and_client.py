@@ -97,8 +97,13 @@ def test_pricing_display_without_exact_prices(js_runtime):
     gate = rim.replace("row?: RimChecks): boolean", "row)") + inspection[
         inspection.index("function disputedReturn("):inspection.index("// Row counts mark")]
     gate = gate.replace("card: InspectionCard): boolean", "card)")
-    subprocess.run([js_runtime, "-"], input=gate + quotes + panel + """
+    identities = (ROOT / "src/card_grading/app_static/js/identities.js").read_text()
+    copies = (ROOT / "src/card_grading/app_static/js/copy-review.js").read_text()
+    shared = (identities[identities.index("const sharedScan ="):identities.index("function currentIdentity(")]
+              + copies[copies.index("function linkedCardIds("):copies.index("function sharedScanNotice(")])
+    subprocess.run([js_runtime, "-"], input=gate + shared + quotes + panel + """
 const assert = require("node:assert/strict");
+const centerCards = () => new Map(), identityQueue = () => ({items:[]});
 const aiGradingCard = false, aiGradeCurrentCard = () => {}, money = String, moneyShort = String;
 const backingCoverage = () => null;
 let result;
@@ -143,7 +148,8 @@ card.front_file = "front.jpg";
 card.back_file = "back.jpg";
 renderAiPanel(card);
 assert.ok(result.includes("Expected gain vs. raw"));
-for (const dispute of [{grading_status:"conflict"}, {grading_conflict:"Check original"},
+for (const dispute of [{shared_image:true}, {page_dispute:true},
+                       {grading_status:"conflict"}, {grading_conflict:"Check original"},
                        {grading_status:"returned", specimen_id:"copy1"}]) {
   renderAiPanel({...card, ...dispute});
   assert.equal(aiPanel.hidden, true);

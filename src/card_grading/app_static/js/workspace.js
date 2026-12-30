@@ -93,6 +93,66 @@ function scanSession(card, step) {
   reviewFeed(() => scannerPass("guided", target));
 }
 
+function directedRead(scan, guided = false) {
+  if (!scan || identityQueue().local_reader !== true || !awaitingMatch(scan) || scan.card_code ||
+      scan.protection || scan.rescan_blocked || hasSharedScan(scan)) return null;
+  const id = scan.card_id, card = centerCards(), original = card.get(scan.rescan_target);
+  if (!original || original.protection || !original.card_code || hasSharedScan(original) ||
+      positionConflict(original) || positionConflict(scan)) return null;
+  const rows = centerMatches().filter(m => m.card_id === id);
+  const current = state.rescan_session?.current;
+  if (rows.length !== 1 || rows[0].target_id !== original.card_id ||
+      (guided && (current?.phase !== "identify" || current.scan_id !== id || current.card_id !== original.card_id)))
+    return null;
+  const version = rows[0].local_read_version;
+  if (typeof version !== "string" || !/^[a-f0-9]{64}(?:\.[a-f0-9]{64}){3}$/.test(version) ||
+      typeof scan.batch !== "string") return null;
+  return {batch:scan.batch, targets:[{card_id:id, version}]};
+}
+function localRescanButton(scan, guided = false) {
+  const plan = directedRead(scan, guided);
+  if (!plan) return null;
+  const ids = [scan.card_id, scan.rescan_target], selected = freezeCards(ids);
+  const page = centerState.version;
+  let sent = false;
+  const button = centerButton("Read rescan on Mac", async () => {
+    if (sent || secondClick || centerState.busy || busy("work") || busy("scan") || disconnected() ||
+        !centerDialog.open || centerState.version !== page) return;
+    const live = directedRead(centerCards().get(ids[0]), guided);
+    if (!sameSelection(selected, ids) || ids.some(id => cardEdits.has(id)) ||
+        JSON.stringify(plan) !== JSON.stringify(live)) return centerMessage(copyChanged);
+    const before = lanes.work;
+    sent = button.disabled = centerState.busy = true;
+    centerMessage("Reading the two saved faces on the library Mac. Confirm the copy separately.");
+    try {
+      const receipt = await requestJSON("/api/rescans/local/v1", {method:"POST", redirect:"error",
+        headers:{"Content-Type":"application/json"}, body:JSON.stringify(plan),
+        signal:window.AbortSignal?.timeout?.(30000)});
+      if (selected.library_key !== state.home?.source?.key || libraryChanged) throw new Error(copyChanged);
+      const job = localReadReceipt(receipt, before, true);
+      polling = null;
+      trackJob(job);
+      if (guided) {
+        followGuidedJob(job);
+        if (guidedJob) guidedJob.scanID = ids[0];
+      } else if (centerDialog.open && centerState.version === page) {
+        openCenter("matches");
+        centerMessage(job.state === "running" ? "Reading the rescan. Check Jobs before confirming a copy." : jobMessage(job));
+      }
+    } catch {
+      // A lost response might follow a successful read. Refresh the queue only.
+      waitForLocalCards();
+      if (centerDialog.open && centerState.version === page)
+        centerMessage("Read status unknown. Check Jobs and reopen Matches before trying again.");
+    } finally {
+      centerState.busy = false;
+    }
+  }, "primary");
+  button.dataset.read = "rescan";
+  if (guided) button.dataset.sessionAction = "1";
+  return button;
+}
+
 async function readSessionScan(scan) {
   const current = state.rescan_session?.current;
   if (centerState.busy || busy("work") || identityQueue().external_reader === false ||
@@ -183,9 +243,14 @@ function drawSession() {
       if (!protectedImport(source)) actions.append(button(label, () => prepareRescan(source, card, session.step), !scanner && source === "photos"));
   } else if (item.phase === "identify" && scan) {
     const model = identityQueue().external_reader !== false;
+    const local = localRescanButton(scan, true);
+    if (local) {
+      actions.append(local);
+      instructions.append(centerText("Read only this saved pair. Compare both faces before confirming the copy."));
+    }
     if (model) actions.append(button(identityQueue().local_reader === true ? "Identify with model" : "Identify this scan",
-      () => readSessionScan(scan), true));
-    actions.append(button("Enter details", () => centerDetail(scan, true), !model));
+      () => readSessionScan(scan), !local));
+    actions.append(button("Enter details", () => centerDetail(scan, true), !model && !local));
   } else if (item.phase === "multiple") actions.append(centerButton("Check matches", () => openCenter("matches"), "primary"));
   if (item.ok) actions.append(commit("Accept & continue", "accept", true));
   if (scan) actions.append(centerButton("Compare scans", () => showPair(scan), item.phase === "compare" ? "primary" : ""));

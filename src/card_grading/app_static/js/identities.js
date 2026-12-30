@@ -1,6 +1,6 @@
 // Loading and searching never change a card. Local reading explicitly opts into saving clear matches.
 const identityDialog = $("identity-review");
-const idReview = {box:"", filter:"active", card:"", serial:0, data:null, writing:false, editing:false,
+const idReview = {box:"", filter:"active", card:"", serial:0, search:0, data:null, writing:false, editing:false,
   choices:[], timer:null, readJob:null, localJob:null, stopping:null, readAfter:-1, actions:null, library:null, pair:null, source:null, only:""};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + (state.home?.source?.key || state.library);
@@ -75,6 +75,19 @@ function sameWorkJob(a, b) {
   return !!a && !!b && a.lane === b.lane && a.kind === b.kind && a.number === b.number && a.request_id === b.request_id;
 }
 
+function localReadReceipt(job, before, requireId = false) {
+  if (!validEnvelope(job) || job.kind !== "identities" || job.lane !== "work" ||
+      !Number.isSafeInteger(job.number) || job.number <= 0 || !Array.isArray(job.log) ||
+      !["running","done","failed"].includes(job.state) ||
+      ((requireId || job.request_id !== undefined) &&
+        (typeof job.request_id !== "string" || !/^mac:[a-f0-9]{32}$/.test(job.request_id))) ||
+      sameWorkJob(job, before) || (lanes.work !== before && !sameWorkJob(lanes.work, before) &&
+        !sameWorkJob(lanes.work, job)))
+    throw new Error("Unexpected read receipt.");
+  // A jobs poll can overtake this reply, including the final result.
+  return sameWorkJob(lanes.work, job) && (!busy("work") || job.state === "running") ? lanes.work : job;
+}
+
 async function readLocalIdentities(plan, data) {
   if (!identityDialog.open || idReview.writing || secondClick || busy("work") || disconnected() ||
       idReview.readAfter >= appliedRequest) return;
@@ -89,15 +102,7 @@ async function readLocalIdentities(plan, data) {
     let job = await requestJSON("/api/identities/local/v1", {method:"POST", redirect:"error",
       headers:{"Content-Type":"application/json"}, body:JSON.stringify(plan.body),
       signal:window.AbortSignal?.timeout?.(30000)});
-    if (!validEnvelope(job) || job.kind !== "identities" || job.lane !== "work" ||
-        !Number.isSafeInteger(job.number) || job.number <= 0 || !Array.isArray(job.log) ||
-        !["running","done","failed"].includes(job.state) ||
-        (job.request_id !== undefined && (typeof job.request_id !== "string" || !/^mac:[a-f0-9]{32}$/.test(job.request_id))) ||
-        sameWorkJob(job, before) || (lanes.work !== before && !sameWorkJob(lanes.work, before) &&
-          !sameWorkJob(lanes.work, job)))
-      throw new Error("Unexpected read receipt.");
-    // A jobs poll can overtake this reply, including the final result.
-    if (sameWorkJob(lanes.work, job) && (!busy("work") || job.state === "running")) job = lanes.work;
+    job = localReadReceipt(job, before);
     idReview.readJob = job;
     idReview.localJob = job.state === "running";
     identityMessage("Reading on the library Mac. Clear matches will be saved and priced.");
@@ -215,8 +220,7 @@ function identityFilters() {
   const local = identityQueue().local_reader === true;
   if (idReview.box && !batches.includes(idReview.box)) {
     // Finishing the selected box must not silently select all remaining boxes.
-    if (local) batches.unshift(idReview.box);
-    else idReview.box = "";
+    batches.unshift(idReview.box);
   }
   const select = (label, key, options) => {
     const el = h("select", {ariaLabel:label}, options.map(([value,name]) => h("option", {value}, name)));
@@ -301,8 +305,7 @@ function openIdentities(filter = "", preferred = "", scope = "") {
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity(),
       readJob:null, localJob:null, stopping:null, readAfter:-1});
   if (filter) Object.assign(idReview, {box:scope, filter, card:preferred});
-  if (!identityItems().length && identityQueue().items.length && !(identityQueue().local_reader === true && idReview.box)) {
-    idReview.box = "";
+  if (!idReview.box && !identityItems().length && identityQueue().items.length) {
     idReview.filter = identityQueue().items.every(i => i.status === "later") ? "later" : "active";
   }
   identityMessage();
@@ -507,7 +510,11 @@ function renderCandidates(host, candidates) {
 }
 async function searchIdentities(query, host, data = idReview.data) {
   if (data !== idReview.data || !identityDialog.open) return;
-  const serial = ++idReview.serial;
+  // A query supersedes older search results without cancelling the actions
+  // for this selection. Changing cards still invalidates both.
+  const serial = idReview.serial, search = ++idReview.search;
+  const current = () => serial === idReview.serial && search === idReview.search &&
+    data === idReview.data && identityDialog.open;
   clearTimeout(idReview.timer);
   if (!query) return renderCandidates(host, data.candidates);
   idReview.choices = [];
@@ -515,7 +522,7 @@ async function searchIdentities(query, host, data = idReview.data) {
   idReview.timer = setTimeout(async () => {
     try {
       const result = await api("/api/identities?card_id=" + encodeURIComponent(data.card_id) + "&q=" + encodeURIComponent(query));
-      if (serial !== idReview.serial || !identityDialog.open) return;
+      if (!current()) return;
       if (result.version !== data.version || !currentIdentity(result) || !currentIdentity(data)) {
         idReview.source = null;
         idReview.pair?.sync();
@@ -523,7 +530,7 @@ async function searchIdentities(query, host, data = idReview.data) {
       }
       renderCandidates(host, result.candidates);
     } catch (error) {
-      if (serial !== idReview.serial || !identityDialog.open) return;
+      if (!current()) return;
       if (error.status === 409) {
         idReview.source = null;
         idReview.pair?.sync();

@@ -56,6 +56,7 @@ def test_neutral_band_is_not_a_guide_or_a_clean_corner(tmp_path):
     with closing(app.CardApp(tmp_path, "", "")) as api:
         geometry = api.inspect_card("one")
     assert not geometry["measured"] and "left_ratio" not in geometry
+    assert geometry["print_frame"] == {"conflict": True, "status": "unresolved", "reason": "landmark"}
     result = condition.assess_scans([(image, None, False, None)], 300)
     assert not result.corners_seen and result.grade is None
 

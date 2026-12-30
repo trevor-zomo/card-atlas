@@ -500,7 +500,9 @@ class CardOpsMixin:
                             and alt_check.get("conflict")):
                         check = alt_check
                         break
-            extra = {"print_frame": check} if check and check.get("paths") else {}
+            # An unresolved landmark can invalidate a saved ratio even when
+            # there is no trustworthy outline to draw over the image.
+            extra = {"print_frame": check} if check and (check.get("paths") or check.get("conflict")) else {}
             if len(candidates) > 1 and measured and measured.made_up:
                 result = {"measured": False, "width": width, "height": height, "uncertain_edge": True}
                 return result | extra if check and check.get("conflict") else result

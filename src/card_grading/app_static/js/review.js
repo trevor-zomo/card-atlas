@@ -215,9 +215,13 @@ function originalButtons(card, evidence = null) {
 // Only confirmed rescans share axes. A possible duplicate can also have a
 // same_as value and must keep its own measurements and original pages.
 const primaryScanId = card => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id;
+function backingUnderReview(card) {
+  return !!(card?.measurement_hold || card?.repeated_margin_review || card?.backing_clearance_review ||
+    card?.submission_evidence_review || card?.feed_cut_before_edit);
+}
 function linkedBacking(card, first) {
   if (!card || !first || isRescan(first) || primaryScanId(card) !== first.card_id ||
-      card.measurement_hold || first.measurement_hold || hasSharedScan(card) ||
+      backingUnderReview(card) || backingUnderReview(first) || hasSharedScan(card) ||
       card.protection || awaitingMatch(card) || cardEdits.has(card.card_id) || card.capture_source === "photo" ||
       card.rescan_blocked || positionConflict(card) || !card.grade_review?.action ||
       card.backing_sites !== first.backing_sites || card.backing_review !== first.backing_review) return null;

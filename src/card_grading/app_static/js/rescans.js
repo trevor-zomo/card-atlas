@@ -376,7 +376,7 @@ function drawMatches() {
     ...linked.map(c => row(c, "Original · " + centerCardLabel(byId.get(c.same_as)), "Compare scans")));
 }
 function pairSummary(card, side, includeCopy = true) {
-  if (card.measurement_hold) return "Previous measurement · Measure again from saved scans";
+  if (backingUnderReview(card)) return "Previous measurement · Measure again from saved scans";
   const seen = side === "back" ? card.back_corners_seen : card.corners_seen;
   const count = seen === "" || seen == null ? card.grade_review?.[side + "_corners"] : seen;
   const limit = aiGradingPaused(card) ? "AI grading paused" : card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
@@ -603,7 +603,7 @@ function showPair(scan, otherCopies, initialFace = "") {
     placement.hidden = !hint;
     placement.replaceChildren(...(hint ? [hint] : []));
     if (linked) {
-      const pending = original?.measurement_hold || scan.measurement_hold;
+      const pending = backingUnderReview(original) || backingUnderReview(scan);
       const shared = sharedScanNotice(scan);
       const evidence = pending || shared ? null : linkedBacking(scan, original) && linkedBacking(original, original);
       const count = evidence ? " · " + evidence.supported.length + "/8 supported" : "";
@@ -653,6 +653,8 @@ function showPair(scan, otherCopies, initialFace = "") {
           return centerMessage(copyChanged);
         return resolveMatch(scan,null,{library_key:selection.library_key,_versions:selection._versions});
       });
+      const local = localRescanButton(scan);
+      if (local) foot.append(local);
       foot.append(prompt,confirm,keep);
       if (!original || plan?.issue || printConflict) foot.append(centerButton("Edit new scan", () => centerDetail(scan,true)));
       if (original && ready && !printConflict && !region.value && !plan.issue)
