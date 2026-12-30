@@ -37,7 +37,14 @@ from card_grading import (
     scans,
     specimens,
 )
-from card_grading.app_cards import MEASURE_COLUMNS, intact_originals, intact_sources, load_places, remeasure_groups
+from card_grading.app_cards import (
+    MEASURE_COLUMNS,
+    intact_originals,
+    intact_sources,
+    load_places,
+    remeasure_groups,
+    same_card,
+)
 from card_grading.app_settings import READER_MODEL, READER_URL, ApiError, _safe_card_id, read_catalogue
 from card_grading.loads import load_key
 
@@ -616,14 +623,25 @@ def _repair_sources(library, selected, proposal):
                 row[digest] = donor.get(digest, "")
             if row.get(key) or donor.get(key):
                 row[key] = donor.get(key) or ""
-            if protection.held(donor) and not protection.held(row):
-                row["protection"] = donor["protection"]
+            if protection.held(donor):
+                if not protection.held(row) or donor["protection"] == protection.MANUAL:
+                    row["protection"] = donor["protection"]
+                if row.get("protected_input_sha256") and (
+                        row["protection"] == protection.MANUAL
+                        or row["protected_input_sha256"] not in (
+                            row.get("front_input_sha256"), row.get("back_input_sha256"))):
+                    row["protected_input_sha256"] = ""
         else:
             # A retake belongs to this library even if the original load did
             # not archive its pages. Keep the exact upload apart from the crop.
             row[digest] = hashlib.sha256(proposal.replacement).hexdigest()
             if proposal.protected or protection.held(row):
                 row["protection"] = row.get("protection") or protection.DETECTED
+                if row.get("protected_input_sha256") and (
+                        proposal.protected or row["protection"] == protection.MANUAL
+                        or row["protected_input_sha256"] not in (
+                            row.get("front_input_sha256"), row.get("back_input_sha256"))):
+                    row["protected_input_sha256"] = ""
             with Image.open(io.BytesIO(proposal.replacement)) as image:
                 suffix = capture.SOURCE_EXTENSIONS[image.format]
                 row[proposal.side + "_page_pixels"] = row[digest] + ":" + page_identity.raster(image)
@@ -746,6 +764,9 @@ def apply(app, options) -> dict:
             if not current[row["card_id"]]:
                 page_history.remember(app.library, row, retiring=(side,))
             row[side + "_file"] = destinations[row["card_id"]]
+        before_groups = same_card(rows)
+        was_protected = {r["card_id"] for r in selected if protection.held(r)}
+        before_rows = {r["card_id"]: dict(r) for r in rows}
         drafts, retained = {}, []
         ids = list(destinations)
         sources = _repair_sources(app.library, selected, proposal)
@@ -799,9 +820,13 @@ def apply(app, options) -> dict:
                 drafts[cid] = draft
             # Never measure against a linked scan that may now be of a different physical copy.
             affected = set(ids)
-            repeated = protection.mark_repeats(app.library, rows, affected)
-            protection.withdraw_measurements(rows, repeated)
-            affected.update(repeated)
+            repeated = protection.mark_repeats(app.library, rows, affected) or set()
+            newly_protected = repeated | {r["card_id"] for r in selected
+                                          if protection.held(r) and r["card_id"] not in was_protected}
+            derived = protection.derived_peers(app.library, rows, newly_protected,
+                                               groups=before_groups, prior=before_rows)
+            protection.withdraw_measurements(rows, newly_protected | derived)
+            affected.update(derived)
             for row in rows:
                 if row.get("duplicate") == duplicates.RESCAN and row.get("same_as") in destinations:
                     row["rescan_target"] = row["same_as"]

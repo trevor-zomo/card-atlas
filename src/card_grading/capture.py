@@ -2597,7 +2597,20 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
         # that other commands have added columns to keeps those
         flush(rows)
         catalogue = existing + rows
-        protection.mark_repeats(library, catalogue, {r["card_id"] for r in rows})
+        fresh_ids = {r["card_id"] for r in rows}
+        repeated = protection.mark_repeats(library, catalogue, fresh_ids) or set()
+        existing_protected = repeated - fresh_ids
+        withdraw = None
+        if existing_protected:
+            from card_grading.app_cards import same_card
+
+            groups = same_card(existing)
+            derived = protection.derived_peers(library, catalogue, existing_protected, groups=groups)
+            protection.withdraw_measurements(existing, existing_protected | derived)
+
+            def withdraw(db):
+                protection.clear_stale_requests(library, db, groups, existing_protected, derived)
+
         duplicates.mark_look_alikes(library, catalogue, prepared=fingerprints)
         columns = columns or list(CATALOGUE_COLUMNS)
         columns += [column for column in (*CATALOGUE_COLUMNS, SIDES_COLUMN, SIZE_COLUMN, "load_id",
@@ -2615,7 +2628,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
             recovery.check(existing, final=True)
             recovery.commit(columns, catalogue, rows)
         elif upload_id:
-            catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows, publishing=True)
+            catalogue_store.commit_upload(catalogue_path, columns, catalogue, upload_id, rows,
+                                          publishing=True, review=withdraw)
+        elif withdraw:
+            def publish_import(db):
+                catalogue_store.mark_import(db, catalogue_path, rows=catalogue)
+                withdraw(db)
+
+            catalogue_store.commit_review(library, publish_import, (columns, catalogue), publishing=True)
         else:
             write_catalogue(catalogue_path, columns, catalogue, True)
     return rows

@@ -947,14 +947,17 @@ def measurement_groups(rows: list[dict]) -> dict[str, list[dict]]:
 
 
 def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | None = None,
-                      stop=None, on_progress=None, *, shared: set[str] | None = None) -> int:
+                      stop=None, on_progress=None, *, shared: set[str] | None = None,
+                      protected: set[str] | None = None) -> int:
     """Fill in the centring and the condition of the rows from their images. Returns how many could be centred.
 
     With the ``catalogue`` that the rows are of, a card that was scanned more than once is
     measured on all its scans together (see ``same_card``).
     """
-    groups = measurement_groups(catalogue) if catalogue else {}
-    shared = activity.shared_images(library, catalogue or rows) if shared is None else shared
+    source_rows = catalogue or rows
+    protected = set(protection.shared(library, source_rows)) if protected is None else protected
+    groups = measurement_groups([r for r in catalogue if r["card_id"] not in protected]) if catalogue else {}
+    shared = activity.shared_images(library, source_rows) if shared is None else shared
     together: dict[tuple, dict] = {}   # what the scans of a card show together is the same for each of them
     measured = 0
     total = len(rows)
@@ -967,7 +970,8 @@ def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | N
             continue
         grader.bind_legacy_estimate(row)
         row.update(dict.fromkeys(MEASURE_COLUMNS, ""))
-        if row.get("front_file") and not protection.held(row) and not capture.pair_flagged(row):
+        if (row.get("front_file") and not protection.held(row) and row["card_id"] not in protected
+                and not capture.pair_flagged(row)):
             others = tuple(other for other in groups.get(row["card_id"], []) if other["card_id"] != row["card_id"])
             fn = _app_attr("measured_row", measured_row)
             if others:
@@ -1010,10 +1014,11 @@ def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
     groups = same_card(rows)
     affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
     selected = [r for r in rows if r["card_id"] in affected and r["card_id"] not in preserve]
+    protected_shared = set(protection.shared(library, rows))
     # An edit may refresh an approved assessment. For a pending, dismissed or
     # undone proposal, measure each scan separately until the collector accepts
     # the combined result in Measurement history.
-    together = measurement_groups(selected)
+    together = measurement_groups([r for r in selected if r["card_id"] not in protected_shared])
     approved = []
     for row in selected:
         group = together.get(row["card_id"])
@@ -1022,7 +1027,8 @@ def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
         if (frozenset(member["card_id"] for member in group) in turned_groups
                 or evidence_checks.joint_measurement(library, group)):
             approved.extend(group)
-    measure_centering(library, selected, approved, shared=activity.shared_images(library, rows))
+    measure_centering(library, selected, approved, shared=activity.shared_images(library, rows),
+                      protected=protected_shared)
 
 
 def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:

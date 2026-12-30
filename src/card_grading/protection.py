@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import cv2
 import numpy as np
 
@@ -42,7 +44,7 @@ def mark_repeats(library, rows: list[dict], changed: set[str]) -> set[str]:
             return set()
     from card_grading.page_identity import protected_copies
     marked = set()
-    copies = protected_copies(library, rows, include_repeats=True)
+    copies = protected_copies(library, rows, include_repeats=True, prefer=changed)
     for row in rows:
         cid = row["card_id"]
         matches = copies.get(cid)
@@ -63,10 +65,212 @@ def withdraw_measurements(rows: list[dict], changed: set[str]) -> None:
     from card_grading import grader
     from card_grading.app_cards import MEASURE_COLUMNS
 
+    fields = (*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS, "measurement_revision")
     for row in rows:
         if row["card_id"] in changed:
-            grader.clear_grade_from_row(row)
-            row.update(dict.fromkeys((*MEASURE_COLUMNS, "measurement_revision"), ""))
+            for col in fields:
+                if col in row:
+                    row[col] = ""
+
+
+def _has_measurement_or_grade(row: dict) -> bool:
+    from card_grading import grader
+    from card_grading.app_cards import MEASURE_COLUMNS
+
+    return any(row.get(k) for k in (*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS, "measurement_revision"))
+
+
+def _measurement_tokens_for(library, scan: dict, readings: dict, *, linked: bool) -> set[str]:
+    from card_grading import grader
+
+    source = grader.measurement_source(library, scan)
+    if not source:
+        return set()
+    return {tok for tok in grader._measurement_tokens(source, scan, readings, linked=linked) if tok}
+
+
+def _run_members(library, run_id: str, member: dict) -> tuple[set[str] | None, bool]:
+    if not library or not run_id:
+        return None, False
+    from card_grading import catalogue, measurement_review
+
+    found = catalogue.review_data(library, "SELECT changes FROM measurement_runs WHERE id=?", (run_id,))
+    if not found:
+        return None, False
+    try:
+        changes = json.loads(found[0][0])
+    except (ValueError, TypeError, RecursionError):
+        return None, False
+    if not isinstance(changes, list):
+        return None, False
+    cid = member.get("card_id") or ""
+    for change in changes:
+        if not isinstance(change, dict):
+            continue
+        before = change.get("before")
+        if isinstance(before, dict) and (change.get("card_id") == cid or cid in before):
+            members = {key for key in before if isinstance(key, str)}
+            after = change.get("after")
+            matches_saved = (
+                change.get("state") == "saved" and isinstance(after, dict)
+                and measurement_review._snapshot(member)
+                == (measurement_review._OPTIONAL_DEFAULTS | after | {measurement_review.REVISION: run_id})
+            )
+            return members, matches_saved
+    return None, False
+
+
+def _has_independent_legacy_hold(library, member: dict, blocked_ids: set[str]) -> bool:
+    if not library:
+        return False
+    from card_grading import measurement_review
+
+    cid = member.get("card_id") or ""
+    if not cid:
+        return False
+    rec = measurement_review.queue_records(library).get(cid)
+    if not rec or not rec.get("reason"):
+        return False
+    ctx = getattr(rec, "_context", None)
+    if ctx is None:
+        return False
+    entry = measurement_review._request_run(ctx, cid, rec)
+    if entry is None:
+        return False
+    _, change = entry
+    before = change.get("before")
+    if not isinstance(before, dict) or cid not in before or not blocked_ids.isdisjoint(before):
+        return False
+    expected = before.get(cid)
+    return (isinstance(expected, dict)
+            and measurement_review._snapshot(member) == (measurement_review._OPTIONAL_DEFAULTS | expected))
+
+
+def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
+                          surviving: list[dict], blocked_ids: set[str]) -> bool:
+    from card_grading import scan_backing
+
+    rev = member.get("measurement_revision") or ""
+    rev_excludes_blocked = False
+    if rev:
+        if any((s.get("measurement_revision") or "") == rev for s in blocked_prior):
+            return True
+        run_before, matches_saved = _run_members(library, rev, member)
+        if run_before is not None:
+            if blocked_ids & run_before:
+                return True
+            rev_excludes_blocked = matches_saved
+
+    media = [x for x in (member.get(scan_backing.MEASURE_MEDIA) or "").split("|") if x]
+    media_proves_independent = False
+    if media:
+        linked = len(media) > 1
+        if any(tok in media for s in blocked_prior
+               for tok in _measurement_tokens_for(library, s, member, linked=linked)):
+            return True
+        if any(s.get(scan_backing.MEASURE_MEDIA) == member.get(scan_backing.MEASURE_MEDIA) for s in blocked_prior):
+            return True
+        if linked:
+            surviving_tokens = {tok for r in surviving
+                                for tok in _measurement_tokens_for(library, r, member, linked=True)}
+            if not set(media).issubset(surviving_tokens):
+                return True
+            media_proves_independent = True
+        elif media[0] in _measurement_tokens_for(library, member, member, linked=False):
+            media_proves_independent = True
+
+    backing = [x for x in (member.get(scan_backing.ASSESSMENT) or "").split("|") if x]
+    backing_proves_independent = False
+    if backing:
+        if any(scan_backing.assessment_key(s, member) in backing for s in blocked_prior):
+            return True
+        if any(s.get(scan_backing.ASSESSMENT) == member.get(scan_backing.ASSESSMENT) for s in blocked_prior):
+            return True
+        if len(backing) > 1:
+            if not set(backing).issubset({scan_backing.assessment_key(r, member) for r in surviving}):
+                return True
+            backing_proves_independent = True
+        elif backing[0] == scan_backing.assessment_key(member, member):
+            backing_proves_independent = True
+
+    if member.get(scan_backing.MERGED_TIPS) or member.get(scan_backing.UNVERIFIED_TIPS):
+        if not ((media_proves_independent and len(media) >= 2) or (backing_proves_independent and len(backing) >= 2)):
+            return True
+
+    if media_proves_independent or backing_proves_independent or rev_excludes_blocked:
+        return False
+    if any(_has_measurement_or_grade(s) for s in blocked_prior):
+        return True
+    return not _has_independent_legacy_hold(library, member, blocked_ids)
+
+
+def derived_peers(library, rows: list[dict], newly_protected: set[str], *,
+                  groups: dict[str, list[dict]] | None = None,
+                  prior: dict[str, dict] | None = None) -> set[str]:
+    """Find surviving linked scans whose saved measurements or grades may derive from a newly protected pass."""
+    if not newly_protected:
+        return set()
+    from card_grading.app_cards import same_card
+
+    by_id = {r["card_id"]: r for r in rows}
+    all_groups = same_card(rows) if groups is None else groups
+    seen_groups: set[tuple[str, ...]] = set()
+    derived: set[str] = set()
+    for pid in newly_protected:
+        group = all_groups.get(pid)
+        if not group:
+            continue
+        key = tuple(sorted(s["card_id"] for s in group if s["card_id"] in by_id))
+        if not key or key in seen_groups:
+            continue
+        seen_groups.add(key)
+        members = [by_id[cid] for cid in key]
+        blocked = [r for r in members if r["card_id"] in newly_protected]
+        surviving = [r for r in members if r["card_id"] not in newly_protected and not held(r)]
+        if not blocked or not surviving:
+            continue
+        blocked_prior = [prior.get(r["card_id"], r) if prior else r for r in blocked]
+        blocked_ids = {r["card_id"] for r in blocked}
+        for member in surviving:
+            if not _has_measurement_or_grade(member):
+                continue
+            if _derived_from_blocked(library, member, blocked_prior, surviving, blocked_ids):
+                derived.add(member["card_id"])
+    return derived
+
+
+_DERIVED_REQUEST_FIELDS = ("grading_hold", "hold_run", "group", "binding", "signature", "revision", "image")
+
+
+def clear_stale_requests(library, db, groups, newly_protected: set[str], derived: set[str]) -> None:
+    """Retire dependent reviews in the same transaction as the protected import."""
+    from card_grading import measurement_review
+
+    touched = newly_protected | derived
+    for cid in newly_protected:
+        touched.update(member["card_id"] for member in groups.get(cid, ()))
+    queued = {cid: measurement_review._decision_data(raw, dict)
+              for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue") if cid in touched}
+    if not queued:
+        return
+    ctx = measurement_review._queue_context(library, queued, db=db)
+    for cid, rec in queued.items():
+        if not rec.get("reason"):
+            continue
+        if cid in newly_protected:
+            measurement_review.clear_requests(db, [cid])
+            continue
+        members = measurement_review._request_members(ctx, cid, rec)
+        if cid not in derived and (not isinstance(members, list) or
+                                   not any(isinstance(x, str) and x in newly_protected for x in members)):
+            continue
+        if rec.get("manual"):
+            # A collector's own request remains useful without a grade binding.
+            updated = {k: v for k, v in rec.items() if k not in _DERIVED_REQUEST_FIELDS}
+            if updated != rec:
+                measurement_review.save_record(db, cid, updated)
+        else:
+            measurement_review.clear_requests(db, [cid])
 
 
 def check_image(library, rows: list[dict], row: dict) -> bool:

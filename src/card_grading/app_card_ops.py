@@ -69,6 +69,7 @@ from card_grading.app_cards import (
     intact_originals,
     intact_sources,
     load_places,
+    measure_centering,
     photo_groups,
     remeasure_groups,
     same_card,
@@ -596,16 +597,21 @@ class CardOpsMixin:
                 rescan_center.check_separate(self.library, row, rows)
             change(row)
             protection_changed = was_protected != protection.held(row)
+            protection_updated = protection.held(row) and row["protection"] != previous_protection
+            if ((protection_changed or row.get("protection") == protection.MANUAL)
+                    and row.get("protected_input_sha256")):
+                row["protected_input_sha256"] = ""
             repeated = set()
-            if protection.held(row) and row["protection"] != previous_protection:
-                repeated = protection.mark_repeats(self.library, rows, {card_id})
+            if protection_updated:
+                repeated = protection.mark_repeats(self.library, rows, {card_id}) or set()
             elif previous_protection == protection.REUSED and not protection.held(row):
                 if owner := protection.shared(self.library, rows).get(card_id):
                     raise ApiError(f"Check the protected image on {owner} before marking this copy loose.",
                                    HTTPStatus.CONFLICT)
-            if protection_changed and row.get("protected_input_sha256"):
-                row["protected_input_sha256"] = ""
-            protection.withdraw_measurements(rows, repeated | ({card_id} if protection_changed else set()))
+            newly_protected = repeated | ({card_id} if protection_changed and protection.held(row) else set())
+            derived = protection.derived_peers(self.library, rows, newly_protected, groups=before)
+            protection.withdraw_measurements(
+                rows, newly_protected | derived | ({card_id} if protection_changed or protection_updated else set()))
             queued = row.get(TRIAGE_COLUMN) == "submit" != was_triage
             duplicates.take_back(rows)
             if new_code:
@@ -620,25 +626,35 @@ class CardOpsMixin:
                 if joined:
                     run = rescan_center.commit_links(self, columns, rows, joined)
                     return self._card_result(row, rows) | {"measurement_run": run, "activity_id": run["activity_id"]}
-            recheck = set(repeated)
-            if (protection_changed or was_cut != capture.is_cut_off(row)
-                    or (was_disputed != capture.pair_flagged(row) and card_id in after)):
+            recheck = set(derived)
+            unprotected = protection_changed and not protection.held(row)
+            if (not protection.held(row) and (was_cut != capture.is_cut_off(row)
+                    or (was_disputed != capture.pair_flagged(row) and card_id in after))):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
             changed_groups = [other for other in rows
                               if other["card_id"] in recheck
                               or [scan["card_id"] for scan in before.get(other["card_id"], [])]
                               != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             measured = set()
-            if changed_groups:
-                changed_ids = {r["card_id"] for r in changed_groups}
+            if changed_groups or unprotected:
                 shared_before = activity.shared_images(self.library, rows)
-                # Keep the original's active single-scan check when the changed
-                # peer never supplied it. Never restore withdrawn measurements.
-                keep = {r["card_id"] for r in changed_groups
-                        if (old := prior.get(r["card_id"])) and r["card_id"] not in shared_before
-                        and measurement_review.independent_review(self.library, old, r)}
-                remeasure_groups(self.library, rows, changed_ids, preserve=keep)
-                measured = identity_review.measured_targets(rows, changed_ids, shared_before)
+                changed_ids = {r["card_id"] for r in changed_groups}
+                if changed_ids:
+                    # Preserve an independent first-pass review. Never reinstate
+                    # measurements that used a newly protected face.
+                    keep = {r["card_id"] for r in changed_groups
+                            if (old := prior.get(r["card_id"])) and r["card_id"] not in shared_before
+                            and r["card_id"] not in derived
+                            and measurement_review.independent_review(self.library, old, r)}
+                    remeasure_groups(self.library, rows, changed_ids, preserve=keep)
+                    measured = identity_review.measured_targets(rows, changed_ids, shared_before)
+                if unprotected and card_id not in measured and card_id not in changed_ids:
+                    protected_shared = set(protection.shared(self.library, rows))
+                    if card_id not in protected_shared:
+                        measure_centering(self.library, [row], [], shared=shared_before, protected=protected_shared)
+                        if (card_id not in shared_before and row.get("front_file")
+                                and not capture.pair_flagged(row) and not match_evidence.pair_hold(row)):
+                            measured.add(card_id)
             repriced = {
                 other["card_id"] for other in after.get(card_id, [row])
                 if (quote := _guide_quote(other)) and quote != before_quotes.get(other["card_id"], ())

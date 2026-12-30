@@ -795,15 +795,21 @@ def refresh_mirror(library: Path) -> None:
 
 
 def commit_upload(path: Path, columns: list[str], rows: list[dict], upload_id: str, added: list[dict],
-                  *, publishing: bool = False) -> None:
-    """Caller holds the library lock. Publish the CSV mirror only after the receipt and rows commit."""
+                  *, publishing: bool = False, review: Callable[[sqlite3.Connection], None] | None = None) -> None:
+    """Publish the mirror after receipt, optional review changes and new rows commit together."""
+    def publish(db):
+        if publishing:
+            mark_import(db, path, upload_id, rows=added)
+        if review:
+            review(db)
+
     columns = list(dict.fromkeys([*columns, *(k for row in rows for k in row if k)]))
     receipt = (upload_id, added[0]["batch"], [row["card_id"] for row in added], added[0]["scanned_at"])
     with contextlib.closing(_connect(db_path_for(path))) as conn:
         _require_seen(conn, path)
         previous = _seen_sha256(_get_meta(conn)) if publishing else None
         _replace_db_contents(conn, columns, rows, _csv_signature(path), receipt=receipt,
-                             review=(lambda db: mark_import(db, path, upload_id, rows=added)) if publishing else None)
+                             review=publish if publishing or review else None)
     if _csv_sync_enabled(None):
         export_csv(path.parent, previous)
 

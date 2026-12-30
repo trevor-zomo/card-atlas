@@ -280,14 +280,26 @@ class _Index:
 
 
 def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
-                     index: _Index | None = None) -> dict[str, dict[str, str]]:
+                     index: _Index | None = None, prefer: set[str] | None = None) -> dict[str, dict[str, str]]:
     """Map reused input digests to their owners. Compare exact files or full rasters, never similar artwork."""
     from card_grading import protection
 
     index = index or _Index(library, rows)
-    owners = {}
-    for row in (*rows, *index.earlier.deleted.values()):
-        if protection.held(row) and (include_repeats or row["protection"] != protection.REUSED):
+    owners: dict[str, list[str]] = {}
+
+    def record_owner(key: str, owner: str) -> None:
+        if not key:
+            return
+        bucket = owners.setdefault(key, [])
+        if owner not in bucket:
+            bucket.append(owner)
+
+    all_rows = (*rows, *index.earlier.deleted.values())
+    tiers = ([row for row in all_rows if protection.held(row) and row["protection"] != protection.REUSED],)
+    if include_repeats:
+        tiers = (*tiers, [row for row in all_rows if row.get("protection") == protection.REUSED])
+    for tier in tiers:
+        for row in tier:
             cid = row["card_id"]
             marked = row.get("protected_input_sha256") if row["protection"] != protection.MANUAL else ""
             raw = [row.get(side + "_input_sha256") for side in SIDES]
@@ -295,20 +307,24 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
                 if marked and raw[i] != marked:
                     continue
                 for key in (index.sources.get(cid, ("", ""))[i], index.crops.get(cid, ("", ""))[i]):
-                    if key:
-                        owners.setdefault(key, cid)
+                    record_owner(key, cid)
             for face in index.earlier.owners.get(cid, ()):
                 if not marked or marked == face.raw:
                     for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
-                        if key:
-                            owners.setdefault(key, cid)
+                        record_owner(key, cid)
     copies = {}
     for row in rows:
         cid = row["card_id"]
         if not protection.held(row) or row["protection"] == protection.REUSED:
             for side, key in zip(SIDES, index.sources[cid], strict=True):
-                if key in owners and owners[key] != cid:
-                    copies.setdefault(cid, {})[row[side + "_input_sha256"]] = owners[key]
+                candidates = owners.get(key)
+                if not candidates:
+                    continue
+                owner = next((o for o in candidates if o != cid and o in prefer), None) if prefer else None
+                if owner is None:
+                    owner = next((o for o in candidates if o != cid), None)
+                if owner is not None:
+                    copies.setdefault(cid, {})[row[side + "_input_sha256"]] = owner
     return copies
 
 
