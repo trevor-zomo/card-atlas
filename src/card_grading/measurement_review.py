@@ -21,6 +21,7 @@ from card_grading import (
     duplicates,
     evidence_checks,
     grader,
+    miscut,
     prices,
     protection,
     scan_backing,
@@ -53,7 +54,8 @@ _REQUEST_FIELDS = (
     "reason", "locations", "priority", "limit", "revision", "manual",
     "grading_hold", "hold_run", "image", "binding", "signature", "group",
 )
-_HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request", "_retired_record", "_restored_request")
+_HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request", "_retired_record", "_restored_request",
+                         "_restrictions")
 ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
 REMEASURE_CUT = ("The linked preview cannot verify the printed border on a clipped pass. "
@@ -137,9 +139,15 @@ def _groups(rows: list[dict]) -> dict[str, list[dict]]:
             if r.get("duplicate") != duplicates.RESCAN and not protection.held(r) and not capture.pair_flagged(r)}
 
 
+def restrictions(scans: list[dict]) -> dict:
+    """Bind approvals to review flags on every contributing pass, without retiring a warning."""
+    return {r["card_id"]: [r.get("status") == capture.STATUS_REVIEW, r.get("miscut") or ""] for r in scans
+            if r.get("status") == capture.STATUS_REVIEW or miscut.held(r)}
+
+
 def initial_sources(library: Path, rows: list[dict], ids: set[str]) -> dict[str, tuple]:
     """Bind background work to the same scan group and measurement revision it started with."""
-    return {cid: (_signature(library, scans), [_snapshot(r) for r in scans])
+    return {cid: (_signature(library, scans), [_snapshot(r) for r in scans], restrictions(scans))
             for cid, scans in _groups(rows).items() if cid in ids}
 
 
@@ -286,7 +294,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
             "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
             "front": new.get("corners_seen") or "", "back": new.get("back_corners_seen") or "",
             "level": review["level"], "locations": sites, "state": "protected" if blocked else "pending",
-            "before": {s["card_id"]: _snapshot(s) for s in scans}, "after": after, "signature": signature}
+            "before": {s["card_id"]: _snapshot(s) for s in scans}, "after": after, "signature": signature,
+            "_restrictions": restrictions(scans)}
 
 
 def _new_run(label: str, total: int, changes: list[dict]) -> dict:
@@ -546,10 +555,13 @@ def grading_hold(row: dict, record: dict, *, library: Path | None = None,
 
 def _hold_id(row: dict, records: dict, *, library: Path | None = None,
              group: list[dict] | None = None, cached: bool = True) -> str:
+    """A protected check can supersede a preview even when no grade existed to pause."""
     record = records.get(row["card_id"], {})
-    if not grading_hold(row, record, library=library, group=group, cached=cached):
+    if not active(row, record, library=library, group=group, cached=cached):
         return ""
-    return record.get("hold_run") or "legacy"
+    if record.get("hold_run"):
+        return record["hold_run"]
+    return "legacy" if record.get("grading_hold") or not record.get("manual") else ""
 
 
 def queue_records(library: Path) -> dict[str, dict]:
@@ -765,7 +777,8 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *,
                        != change.get("hold_run", ""))
         if changed:
             raise ApiError("A newer measurement check changed this review. Preview it again.", HTTPStatus.CONFLICT)
-    if ({r["card_id"]: _snapshot(r) for r in group} != expected
+    if (restrictions(group) != change.get("_restrictions", {})
+            or {r["card_id"]: _snapshot(r) for r in group} != expected
             or _signature(library, group, cached=listing) != change["signature"]):
         raise ApiError(f"{change['card_id']} changed since this review. No changes applied. Preview it again.",
                        HTTPStatus.CONFLICT)

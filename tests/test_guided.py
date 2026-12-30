@@ -327,10 +327,22 @@ def test_guided_pending_update_is_atomic(library, monkeypatch):
             act(api, shown, "accept")
     assert current(api) == shown
     assert (api.library / "cards.csv").read_bytes() == before
-    with (api.library / "images/2.png").open("ab") as file:
+    front = api.library / "images/2.png"
+    original = front.read_bytes()
+    with front.open("ab") as file:
         file.write(b"changed")
-    with pytest.raises(app.ApiError, match="changed since"):
-        act(api, shown, "accept")
+    for decision in ("accept", "retry"):
+        with pytest.raises(app.ApiError, match="session changed") as conflict:
+            act(api, shown, decision)
+        assert conflict.value.status == 409
+    changed = current(api)
+    assert changed["version"] != shown["version"]
+    assert changed["current"]["phase"] == "changed" and not changed["current"].get("ok")
+    assert measurement_review.history(api.library, shown["current"]["run_id"])["pending"] == 1
+    assert (api.library / "cards.csv").read_bytes() == before
+    # A changed source is never a retry authorization. Restore the exact fixture
+    # before testing the original retry and dismissal path.
+    front.write_bytes(original)
     assert current(api) == shown
     assert act(api, shown, "retry")["retries"] == 1
     assert measurement_review.history(api.library, shown["current"]["run_id"])["dismissed"] == 1
