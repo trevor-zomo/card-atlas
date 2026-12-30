@@ -1,5 +1,6 @@
 """Older local Mac checks are observational unless the operator requests a reversible dispute hold."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -13,6 +14,7 @@ from card_grading import (
     catalogue,
     identity_review,
     match_evidence,
+    page_identity,
     pricedb,
     prices,
     reader_audit,
@@ -300,3 +302,88 @@ def test_unreconciled_library_is_never_automatically_imported_or_recovered(saved
     assert {p: p.read_bytes() for p in root.glob("*.csv")} == before
     if which == "missing":
         assert not (root / pricedb.DB_FILE).exists()
+
+
+def _source_pair(root, row, *, same_path=False, pending=False):
+    rows = []
+    originals = root / "originals/box"
+    originals.mkdir(parents=True, exist_ok=True)
+    for index, back in enumerate(("blue", "green"), 1):
+        cid = f"box-{index:04d}"
+        item = row | dict(card_id=cid, folder_originals="yes", scan_pairing="named", capture_source="photo")
+        for number, (side, color) in enumerate((("front", "red"), ("back", back)), 1):
+            working = root / f"images/box/{cid}_{side}.jpg"
+            owner = "box-0001" if same_path and side == "front" else cid
+            source = originals / f"{owner}_source_{number}.jpg"
+            raw = jpeg(color)
+            # The second front is an independent path with the same raster.
+            if pending and side == "front" and index == 2:
+                raw += b"second wrapper"
+            crop = jpeg("orange") if pending and side == "front" and index == 2 else raw
+            working.write_bytes(crop)
+            source.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            item.update({side + "_file": str(working.relative_to(root)),
+                         side + "_original": str(source.relative_to(root)),
+                         side + "_crop_sha256": hashlib.sha256(crop).hexdigest(), side + "_input_sha256": digest})
+        rows.append(item)
+    app.write_catalogue(root, [], rows)
+    return app.read_catalogue(root)[1]
+
+
+@pytest.mark.parametrize("same_path", [True, False])
+@pytest.mark.parametrize("flag", [True, False])
+def test_archived_face_with_different_partners_never_reaches_reader(saved, same_path, flag):
+    root, row, helper, log, responses = saved
+    prior = _source_pair(root, row, same_path=same_path)
+    assert page_identity.disputed(root, prior) == {"box-0001", "box-0002"}
+    before = catalogue.revision(root)
+    responses.append(reply(verified_number="321"))
+    result = audit_review.run(root, helper, card_ids=("box-0001",), flag_disputes=flag)
+    assert result["counts"] == {"excluded": 1}
+    assert not log and not result["activity_id"] and not history(root)
+    assert app.read_catalogue(root)[1] == prior and catalogue.revision(root) == before
+
+
+@pytest.mark.parametrize("when", ["during", "commit"])
+def test_archived_face_recognized_mid_audit_prevents_flag(saved, monkeypatch, when):
+    root, row, helper, log, responses = saved
+    prior = _source_pair(root, row, pending=True)
+    second = root / prior[1]["front_original"]
+    raw = second.read_bytes()
+    second.unlink()
+    assert "box-0001" not in page_identity.disputed(root, prior)
+    before = catalogue.revision(root)
+
+    def restore():
+        second.write_bytes(raw)
+        return reply(verified_number="321")
+
+    if when == "commit":
+        add = activity._event
+
+        def event(*args, **kwargs):
+            add(*args, **kwargs)
+            restore()
+
+        monkeypatch.setattr(activity, "_event", event)
+    responses.append(restore if when == "during" else reply(verified_number="321"))
+    with pytest.raises(ApiError, match="changed"):
+        audit_review.run(root, helper, card_ids=("box-0001",), flag_disputes=True)
+    assert log == ["open", (prior[0]["front_crop_sha256"], prior[0]["back_crop_sha256"])]
+    assert page_identity.disputed(root, prior) == {"box-0001", "box-0002"}
+    assert not history(root) and app.read_catalogue(root)[1] == prior and catalogue.revision(root) == before
+
+
+def test_ownership_snapshot_does_not_open_a_writable_catalogue(saved, monkeypatch):
+    root, row, helper, log, responses = saved
+    prior = _source_pair(root, row)
+
+    def no_writer(*args, **kwargs):
+        pytest.fail("An audit must not migrate or repair history to inspect original pages")
+
+    with monkeypatch.context() as readonly:
+        readonly.setattr(catalogue, "_connect", no_writer)
+        result = audit_review.run(root, helper)
+    assert result["counts"] == {"excluded": 2} and not log
+    assert app.read_catalogue(root)[1] == prior and not history(root)

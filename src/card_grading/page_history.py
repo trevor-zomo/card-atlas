@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import OrderedDict, defaultdict
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import Lock
 from typing import NamedTuple
@@ -134,7 +134,7 @@ def _saved_raster(digest: str, image) -> str:
     return key
 
 
-def _saved_pixels(library, digest, cache):
+def _saved_pixels(library, digest, cache, *, db=None):
     """An old edit names its exact outgoing file. Never search nearby images for a likely card."""
     import hashlib
     import io
@@ -145,7 +145,8 @@ def _saved_pixels(library, digest, cache):
         return ""
     if digest not in cache:
         cache[digest] = ""
-        for body, in catalogue.review_data(library, "SELECT body FROM activity_images WHERE digest=?", (digest,)):
+        query = "SELECT body FROM activity_images WHERE digest=?"
+        for body, in _query(library, db, query, (digest,)):
             if not isinstance(body, bytes) or hashlib.sha256(body).hexdigest() != digest:
                 continue
             try:
@@ -157,10 +158,11 @@ def _saved_pixels(library, digest, cache):
     return cache[digest]
 
 
-def _previous(library, row, files, retired, cache):
+def _previous(library, row, files, retired, cache, *, db=None):
     """Read only authenticated source bytes, recorded full-page receipts and journaled working copies."""
     from card_grading import capture
 
+    pixels = partial(_saved_pixels, db=db) if db is not None else _saved_pixels
     raw = [row.get(s + "_input_sha256") or "" for s in pages.SIDES]
     sources = []
     for side, digest in zip(pages.SIDES, raw, strict=True):
@@ -168,24 +170,31 @@ def _previous(library, row, files, retired, cache):
         if not key and DIGEST.fullmatch(digest):
             key = pages.pixels(pages._source(library, row, side))
             if not key and files.get(row.get(side + "_original")) == digest:
-                key = _saved_pixels(library, digest, cache)
+                key = pixels(library, digest, cache)
         sources.append(key or digest)
     for i, side in enumerate(pages.SIDES):
         if not DIGEST.fullmatch(raw[i]):
             continue
         receipt = row.get(side + "_crop_sha256")
         saved = files.get(row.get(side + "_file"))
-        crop = _saved_pixels(library, saved, cache) if saved and (not receipt or saved == receipt) else ""
+        crop = pixels(library, saved, cache) if saved and (not receipt or saved == receipt) else ""
         partner = sources[1 - i] if not capture.pair_flagged(row) else ""
         yield Face(raw[i], sources[i], crop, partner, raw[i] in retired)
 
 
-def _edits(library: Path, extra, retained):
+def _query(library, db, query, args=()):
+    """An audit must stay on its read-only snapshot, even for archived images."""
+    if db is not None:
+        return db.execute(query, args)
+    return catalogue.review_data(library, query, args)
+
+
+def _edits(library: Path, extra, retained, *, db=None):
     """Undo has its own point in time. Walk both sides of each image edit in reverse order."""
     query = """SELECT a.seq,u.seq,a.kind,a.payload FROM activity a LEFT JOIN activity u ON u.id=a.undone_by
                WHERE a.kind IN ('undo','delete') OR instr(a.payload,'"images/')"""
     changes = []
-    for seq, undo, kind, raw in catalogue.review_data(library, query):
+    for seq, undo, kind, raw in _query(library, db, query):
         try:
             event = json.loads(raw)
             if kind == "undo":
@@ -215,16 +224,20 @@ def _edits(library: Path, extra, retained):
 
 @lru_cache(maxsize=16)
 def _read(library: Path, stamps: tuple):
+    return snapshot(library)
+
+
+def snapshot(library: Path, *, db=None):
     """Rebuild older identities without editing old cards, media, review events or their Undo guards."""
     extra, deleted, cache = defaultdict(list), {}, {}
     retained = {}
-    changes = _edits(library, extra, retained)
+    changes = _edits(library, extra, retained, db=db)
     ids = sorted({cid for _, _, cards, _, _ in changes for cid in cards})
     current = {}
     for start in range(0, len(ids), 400):
         group = ids[start:start + 400]
         query = "SELECT card_id,data_json FROM cards WHERE card_id IN (" + ",".join("?" for _ in group) + ")"
-        for cid, raw in catalogue.review_data(library, query, tuple(group)):
+        for cid, raw in _query(library, db, query, tuple(group)):
             current[cid] = json.loads(raw)
     # A correction can release an existing intact pair that previously shared
     # one of these pages. Record the most recent change to either input and
@@ -262,12 +275,12 @@ def _read(library: Path, stamps: tuple):
                 continue
             if not row.get("card_id"):
                 continue
-            extra[_binding(row)].extend(_previous(library, row, files, retired, cache))
+            extra[_binding(row)].extend(_previous(library, row, files, retired, cache, db=db))
     seen = {}
     if first_retired:
         query = """SELECT c.card_id,MAX(c.seq) FROM activity_cards c JOIN activity a ON c.seq=a.seq
                    WHERE a.kind='add' GROUP BY c.card_id"""
-        for cid, seq in catalogue.review_data(library, query):
+        for cid, seq in _query(library, db, query):
             seen[cid] = max(seq, last_change.get(cid, 0))
     for pair, seq in retained.items():
         retained[pair] = max(seq, last_change.get(pair[0], 0))
@@ -282,13 +295,13 @@ class Earlier:
     pair, or let a rejected incoming pair discredit a genuine original.
     """
 
-    def __init__(self, library, rows, index):
+    def __init__(self, library, rows, index, *, journal=None):
         self.owners = {}
         self.crops = set()
         self.partners = defaultdict(set)
         self.retired = {}
         self.invalid = set()
-        undo, self.deleted, removed, seen, retained = _journal(library)
+        undo, self.deleted, removed, seen, retained = _journal(library) if journal is None else journal
         self.seen = seen.copy()
         for row in rows:
             cid = row["card_id"]

@@ -26,6 +26,8 @@ from card_grading import (
     identity_review,
     match_evidence,
     offline,
+    page_history,
+    page_identity,
     pricedb,
     prices,
     reader_audit,
@@ -76,6 +78,13 @@ class _Snapshot:
     columns: list[str]
     rows: list[dict]
     reserved: set[str]
+    journal: tuple
+
+
+def _conflicts(library: Path, rows: list[dict], journal: tuple) -> set[str]:
+    """A reused page can have a new filename or a different JPEG wrapper."""
+    disputed, protected = page_identity.review(library, rows, journal=journal)
+    return activity.shared_images(library, rows) | disputed | set(protected)
 
 
 def _snapshot(library: Path) -> _Snapshot:
@@ -89,6 +98,7 @@ def _snapshot(library: Path) -> _Snapshot:
                 or db.execute("SELECT 1 FROM import_publications UNION ALL SELECT 1 FROM image_recovery").fetchone()):
             raise ApiError(UNREADY)
         columns, rows = catalogue._read_db_rows(db, meta)
+        journal = page_history.snapshot(library, db=db)
         drafts = {cid for cid, in db.execute("SELECT card_id FROM identity_reviews")}
         sent = set(db.execute("""SELECT c.card_id,c.scanned_at FROM capture_identities c
                                  JOIN grading_submissions s ON c.specimen_id=s.specimen_id
@@ -97,13 +107,13 @@ def _snapshot(library: Path) -> _Snapshot:
         raise ApiError(UNREADY)
     # Inspect all owners before selecting a batch. A shared image could be the
     # reason two readings disagree, even if only one owner is being checked.
-    reserved = drafts | capture.saved_targets(library, rows) | activity.shared_images(library, rows)
+    reserved = drafts | capture.saved_targets(library, rows) | _conflicts(library, rows, journal)
     for row in rows:
         if (row["card_id"], row.get("scanned_at") or "") in sent:
             reserved.add(row["card_id"])
         if row.get("duplicate") == duplicates.RESCAN:
             reserved.update((row["card_id"], row.get("same_as") or ""))
-    return _Snapshot(meta["revision"], mirror, columns, rows, reserved)
+    return _Snapshot(meta["revision"], mirror, columns, rows, reserved, journal)
 
 
 def _eligible(library: Path, row: dict, reserved: set[str]) -> bool:
@@ -168,7 +178,7 @@ def run(library: Path, helper: Path, *, batch="", card_ids=(), flag_disputes=Fal
             def check(ids):
                 # Another file can become an alias without changing the chosen
                 # row's bytes, its reader binding or the catalogue revision.
-                if set(ids) & activity.shared_images(root, current.rows):
+                if set(ids) & _conflicts(root, current.rows, current.journal):
                     raise ApiError(CHANGED)
                 for cid in ids:
                     if observed[cid].binding and not audit.current(root, rows[cid], observed[cid]):

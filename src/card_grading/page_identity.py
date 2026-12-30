@@ -221,7 +221,7 @@ class _Index:
     """
 
     def __init__(self, library: Path, rows: list[dict], decoded: dict[str, str] | None = None, *,
-                 review_only: bool = False):
+                 review_only: bool = False, journal=None):
         from card_grading.page_history import Earlier
 
         root = library.resolve()
@@ -267,7 +267,7 @@ class _Index:
             cid = row["card_id"]
             if cid in self.verified:
                 self.crops[cid] = tuple(_crop(root, row, side, sizes) for side in SIDES)
-        self.earlier = Earlier(library, rows, self)
+        self.earlier = Earlier(library, rows, self, journal=journal)
 
     def resolve(self, pair):
         return tuple(self.aliases.get(key) or key for key in pair)
@@ -371,13 +371,13 @@ def conflicting_repair(library: Path, rows: list[dict], selected: list[dict], so
     return any(page in copies for cid in sources for page in proposed[cid])
 
 
-def review(library: Path, rows: list[dict]) -> tuple[set[str], dict[str, str]]:
+def review(library: Path, rows: list[dict], *, journal=None) -> tuple[set[str], dict[str, str]]:
     """Build one snapshot for both reviews. No verdict or membership survives this call."""
     from card_grading import protection
 
     if not rows:
         return set(), {}
-    index = _Index(library, rows, review_only=True)
+    index = _Index(library, rows, review_only=True, journal=journal)
     return disputed(library, rows, index=index), protection.shared(library, rows, index=index)
 
 
