@@ -927,6 +927,110 @@ async function testGuidedCompletionAndRotation() {
   }
 }
 
+function readingState() {
+  const s = baseState();
+  s.identity_queue.items.push({card_id:"A", version:"id-A", status:"waiting", can_read_local:true, can_read:true});
+  s.cards.push({card_id:"A", edit_version:"vA", batch:"Box1", scanned_at:"A", card_code:"",
+    front_file:"images/A-front.jpg", back_file:"images/A-back.jpg"});
+  return s;
+}
+
+async function openMacRead(env, panel) {
+  if (panel === "identity") {
+    await env.run('openIdentities("active", "A")');
+    await settle();
+    return () => env.findButton(env.$("identity-filters"), "Read & price 1 unread on Mac");
+  }
+  env.run('openCenter("' + panel + '")');
+  if (panel === "matches") await env.findButton(env.$("center-content"), "Compare scans").onclick();
+  return () => env.findButton(env.$("center-content"), "Read rescan on Mac");
+}
+
+async function testUnconfirmedRead() {
+  const running = {number:7, lane:"work", kind:"identities", state:"running", step:"read",
+    done:0, total:1, log:[], request_id:"mac:" + "a".repeat(32)};
+  for (const panel of ["session", "identity", "matches"]) {
+    const initial = readingState();
+    const env = createEnv(initial);
+    await settle();
+    const button = await openMacRead(env, panel);
+    env.setPostHandler(async () => { throw new Error("lost read response"); });
+    await button().onclick();
+    assert.equal(env.posts.length, 1);
+    const busy = readingState();
+    busy.jobs.work = running;
+    env.setState(busy);
+    await env.run("tick()");
+    await settle();
+    const ended = {...running, state:"done", done:1, card_ids:[],
+      message:"No match saved.", problem:"1 skipped. Check both images."};
+    env.setJobs({...busy.jobs, work:ended, revision:"rev-2", queue:busy.queue});
+    env.setStateHandler(async () => { throw new Error("card refresh failed"); });
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter >= appliedRequest"), true, panel + " needs a current list");
+    assert.equal(button().disabled, true);
+    await button().onclick();
+    assert.equal(env.posts.length, 1, "Do not post a second time on a stale card list");
+    if (panel === "session") assert.match(env.$("center-message").textContent, /skipped/);
+    env.setStateHandler(null);
+    env.setState({...initial, jobs:{...busy.jobs, work:ended, revision:"rev-2"}});
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter >= appliedRequest"), false);
+    assert.equal(env.posts.length, 1);
+  }
+}
+
+async function testSupersededRead() {
+  for (const panel of ["session", "matches", "identity"]) {
+    const env = createEnv(readingState());
+    await settle();
+    const button = await openMacRead(env, panel);
+    env.setPostHandler(async () => ({number:7, lane:"work", kind:"identities", state:"running",
+      total:1, done:0, log:[], request_id:"mac:" + "a".repeat(32)}));
+    await button().onclick();
+    const changed = readingState();
+    changed.jobs.work = {number:8, lane:"work", kind:"tool", state:"done", log:[], message:"Other work done"};
+    changed.jobs.revision = "rev-2";
+    env.setState(changed);
+    env.setJobs({...changed.jobs, queue:changed.queue});
+    await env.run("refresh()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter < appliedRequest || refreshPending"), true);
+    await env.run("tick()");
+    await settle();
+    assert.equal(env.run("idReview.readAfter < appliedRequest"), true, "No permanent wait after a different job");
+    assert.equal(env.posts.length, 1);
+  }
+}
+
+async function testNewLibraryPendingRead() {
+  const env = createEnv(readingState());
+  await settle();
+  await env.run('openIdentities("active", "A")');
+  await settle();
+  env.$("identity-review").close();
+  const next = readingState();
+  next.library += "-2";
+  next.home.source.key = "lib-key-2";
+  env.setState(next);
+  await env.run("refresh()");
+  await settle();
+  const button = await openMacRead(env, "session");
+  env.setPostHandler(async () => { throw new Error("lost response"); });
+  await button().onclick();
+  assert.equal(env.run("idReview.readAfter >= appliedRequest"), true);
+  await env.run("openIdentities()");
+  await settle();
+  env.$("identity-review").close();
+  assert.equal(env.run("idReview.readAfter >= appliedRequest"), true, "A new library's own hold must survive");
+  const again = await openMacRead(env, "session");
+  assert.equal(again().disabled, true);
+  await again().onclick();
+  assert.equal(env.posts.length, 1);
+}
+
 async function testPreservedGuardsAndControls() {
   // F71 non-local box preservation, backingUnderReview holds, same-library/stale-scope rejection, no model button when external_reader=false.
   const s = baseState();
@@ -969,6 +1073,9 @@ async function testPreservedGuardsAndControls() {
   await testIdentificationSharedFacesAndPairHint();
   await testGuidedCompletionAndRotation();
   await testPreservedGuardsAndControls();
+  await testUnconfirmedRead();
+  await testSupersededRead();
+  await testNewLibraryPendingRead();
   console.log(JSON.stringify({ ok: true, suite: "web_rescan_reader_regressions" }));
 })().catch(error => {
   console.error(error);

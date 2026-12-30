@@ -926,8 +926,9 @@ async function refresh(retry = false) {
   $("notifyrow").hidden = !state.can_notify;
   render();
   renderGrader();
-  adopt({ ...state.jobs, queue: state.queue });
   refreshPending = false;
+  // Adopting a superseding job can require its own, newer card list.
+  adopt({ ...state.jobs, queue: state.queue });
   if (state.reader && state.reader.reachable === null) checkReader(false);
   if (state.grader && state.grader.reachable === null) checkGrader(false);
 }

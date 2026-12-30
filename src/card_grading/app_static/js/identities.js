@@ -67,8 +67,45 @@ function localReadButton(data) {
 
 function waitForLocalCards() {
   // An older state reply cannot confirm this read or clear the pending refresh.
+  idReview.readLibrary = identityKey();
   idReview.readAfter = appliedRequest = ++stateRequest;
   refreshPending = true;
+}
+
+// A dropped response is not a receipt. Observe the work lane without assigning
+// the next job to this request or claiming its results belong to a specific card.
+let unknownMacRead = null;
+function checkMacReadAfterLoss(before, panel, scanID = "") {
+  waitForLocalCards();
+  unknownMacRead = {before, panel, scanID, library:identityKey(), job:null};
+}
+function observeUnknownMacRead(work) {
+  const pending = unknownMacRead;
+  if (!pending) return;
+  if (pending.library !== identityKey()) {
+    unknownMacRead = null;
+    return;
+  }
+  if (!pending.job) {
+    if (work?.kind !== "identities" || sameWorkJob(work, pending.before)) {
+      if (appliedRequest > idReview.readAfter) unknownMacRead = null;
+      return;
+    }
+    pending.job = work;
+  }
+  const match = sameWorkJob(work, pending.job);
+  if (match && work.state === "running") return;
+  unknownMacRead = null;
+  // A refresh while the read was running still contains the old selection.
+  if (!match || !sameWorkJob(state.jobs?.work, work) || state.jobs.work.state !== work.state)
+    waitForLocalCards();
+  if (pending.scanID) turns[pending.scanID] = (turns[pending.scanID] || 0) + 1;
+  const warning = "Read receipt unavailable. Check Jobs and the refreshed cards." +
+    (match && work.problem ? " Last job reported " + work.problem : "");
+  return () => {
+    if (pending.panel === "identity" && identityDialog.open) identityMessage(warning);
+    if (centerDialog.open && centerState.page === pending.panel) centerMessage(warning);
+  };
 }
 // The same number can identify a different read after a restart. Older servers omit request_id.
 function sameWorkJob(a, b) {
@@ -84,6 +121,7 @@ function localReadReceipt(job, before, requireId = false) {
       sameWorkJob(job, before) || (lanes.work !== before && !sameWorkJob(lanes.work, before) &&
         !sameWorkJob(lanes.work, job)))
     throw new Error("Unexpected read receipt.");
+  unknownMacRead = null;
   // A jobs poll can overtake this reply, including the final result.
   return sameWorkJob(lanes.work, job) && (!busy("work") || job.state === "running") ? lanes.work : job;
 }
@@ -112,7 +150,8 @@ async function readLocalIdentities(plan, data) {
     trackJob(job);
   } catch (error) {
     // The Mac may have accepted the work. Only retry the state read.
-    waitForLocalCards();
+    if (plan.library !== state.home?.source?.key || libraryChanged) return waitForLocalCards();
+    checkMacReadAfterLoss(before, "identity");
     identityMessage(error?.status === 401 ? "Sign in again, then check the list before reading." :
       error?.status >= 400 && error.status < 500 && error.message ? error.message :
       "Couldn’t confirm the Mac read. Check Jobs and the refreshed list before starting another read.");
@@ -313,7 +352,7 @@ function openIdentities(filter = "", preferred = "", scope = "") {
   if (idReview.library !== identityKey())
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity(),
       readJob:null, localJob:null, stopping:null,
-      readAfter:idReview.library ? -1 : idReview.readAfter});
+      readAfter:idReview.readLibrary === identityKey() ? idReview.readAfter : -1});
   if (filter) Object.assign(idReview, {box:scope, filter, card:preferred});
   if (!idReview.box && !identityItems().length && identityQueue().items.length) {
     idReview.filter = identityQueue().items.every(i => i.status === "later") ? "later" : "active";

@@ -210,7 +210,8 @@ function localRescanButton(scan, guided = false) {
       }
     } catch {
       // A lost response might follow a successful read. Refresh the queue only.
-      waitForLocalCards();
+      if (selected.library_key !== state.home?.source?.key || libraryChanged) return waitForLocalCards();
+      checkMacReadAfterLoss(before, guided ? "session" : "matches", ids[0]);
       if (centerDialog.open && centerState.version === page)
         centerMessage("Read status unknown. Check Jobs and reopen Matches before trying again.");
     } finally {

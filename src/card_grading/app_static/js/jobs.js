@@ -186,7 +186,9 @@ function adopt(jobs) {
   finishPhotos(lanes.scan);
   finishPreparedScan(lanes.scan);
   reviewProgress(lanes.work);
+  const readNotice = observeUnknownMacRead(lanes.work);
   workspaceProgress();
+  readNotice?.();
   watchLoadCheck(lanes.scan);
   renderActivity();
   gate();
