@@ -636,10 +636,7 @@ class CardOpsMixin:
                 # peer never supplied it. Never restore withdrawn measurements.
                 keep = {r["card_id"] for r in changed_groups
                         if (old := prior.get(r["card_id"])) and r["card_id"] not in shared_before
-                        and not protection.held(r) and not capture.pair_flagged(r)
-                        and "|" not in (r.get(scan_backing.MEASURE_MEDIA) or "")
-                        and measurement_review.row_binding(old) == measurement_review.row_binding(r)
-                        and measurement_review.independent_review(self.library, old)}
+                        and measurement_review.independent_review(self.library, old, r)}
                 remeasure_groups(self.library, rows, changed_ids, preserve=keep)
                 measured = identity_review.measured_targets(rows, changed_ids, shared_before)
             repriced = {

@@ -672,8 +672,13 @@ def _request_members(ctx: _QueueContext, cid: str, record: dict):
     return None
 
 
-def independent_review(library: Path, row: dict) -> bool:
+def independent_review(library: Path, row: dict, current: dict | None = None) -> bool:
     """A peer edit cannot approve a pending check on the untouched original."""
+    if current is not None and (
+        not duplicates.original(current) or protection.held(current) or capture.pair_flagged(current)
+        or "|" in (current.get(scan_backing.MEASURE_MEDIA) or "") or row_binding(row) != row_binding(current)
+    ):
+        return False
     cid = row["card_id"]
     record = queue_records(library).get(cid)
     return bool(record and record.get("reason") and not record.get("manual")
