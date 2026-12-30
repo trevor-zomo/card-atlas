@@ -947,9 +947,12 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 related = duplicates.linked_owners(current, set(expected_media)) - set(expected_media)
                 linked = [r for r in current if r["card_id"] in related]
                 linked_versions = activity.image_versions(library, linked)
+                # Image versions cover the pages themselves. Check their
+                # load receipts separately, before writing any recovery data.
+                archives = tuple(r.copy() for r in linked if app_cards.intact_sources(library, r))
                 with activity.media(library, images, keep=False, editing=current) as saved:
                     updated = add_to(
-                        columns, current, applied, turns, turn_seen, expected_media, linked_versions,
+                        columns, current, applied, turns, turn_seen, expected_media, linked_versions, archives,
                         saved, immutable, changed_media | new_changed_media, mirror, last,
                     )
                 read.difference_update(dropped_read)
@@ -976,6 +979,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         turn_seen: dict[str, dict[str, str]],
         expected_media: dict[str, dict[str, tuple[str, str]]],
         linked_versions: dict[str, str],
+        archives: tuple[dict, ...],
         saved: dict[str, str],
         immutable: set[str],
         changed_media_now: set[str],
@@ -1041,6 +1045,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         affected = duplicates.linked_owners(before, updates)
         affected.update(duplicates.linked_owners(current, updates | measured))
         peers = [row for row in current if row["card_id"] in affected and row["card_id"] not in expected_media]
+        archives += tuple(r.copy() for r in peers if r["card_id"] not in linked_versions
+                          and app_cards.intact_sources(library, r))
         peer_photos = activity.image_versions(library, peers)
         if any(peer_photos.get(cid) != digest for cid, digest in linked_versions.items()):
             raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
@@ -1062,7 +1068,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
             touched = changed_ids | set(turns) | set(applied)
             guarded = duplicates.linked_owners(before, touched)
             guarded.update(duplicates.linked_owners(current, touched | measured))
-            base_guard = identity_review.commit_guard(library, current, guarded, edited=saved)
+            base_guard = identity_review.commit_guard(library, current, guarded, edited=saved, intact=archives)
             by_id = {row["card_id"]: row for row in current}
 
             def verify_commit() -> None:

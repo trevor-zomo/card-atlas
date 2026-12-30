@@ -11,6 +11,7 @@ from PIL import Image
 
 from card_grading import (
     activity,
+    app_cards,
     capture_quality,
     catalogue,
     dashboard,
@@ -119,6 +120,9 @@ def _commit(app, session, options):
     by_id = {r["card_id"]: r for r in rows}
     saved = identity_drafts.records(app.library)
     guarded = identity_review.linked_owners(rows, set(choices))
+    # The marked card can lose a repeat when its number is confirmed.
+    # Snapshot both the original and that repeat before changing the link.
+    files, intact = app_cards.media_guard_state(app.library, rows, guarded)
     reviewed = tuple((by_id[cid].copy(), saved[cid]["signature"]) for cid in choices)
     confirmed, records = [], {}
     for item in selected:
@@ -139,7 +143,12 @@ def _commit(app, session, options):
         shared_before = activity.shared_images(app.library, rows)
         detached = identity_review.refresh_links(app.library, rows)
         affected = identity_review.measured_targets(rows, detached, shared_before)
-        guarded |= identity_review.linked_owners(rows, set(confirmed) | affected)
+        additional = identity_review.linked_owners(rows, set(confirmed) | affected) - guarded
+        if additional:
+            new_files, new_intact = app_cards.media_guard_state(app.library, rows, additional)
+            files = new_files | files
+            intact += new_intact
+            guarded |= additional
 
     def save(db):
         for cid, record in records.items():
@@ -158,7 +167,7 @@ def _commit(app, session, options):
                     (columns, rows) if confirmed else None, kind="identity", subjects=list(choices),
                     focus=selected[0]["card_id"], review=save, after_record=finish,
                     before_commit=identity_review.commit_guard(app.library, rows, guarded, reviewed=reviewed,
-                                                             review_pages=True))
+                                                             review_pages=True, files=files, intact=intact))
     return receipt
 
 
