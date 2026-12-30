@@ -166,8 +166,35 @@ def test_review_and_clear_are_reversible_without_losing_manual_fields(tmp_path):
     assert not unheld["price_psa8"]
 
 
+def _saved_copy(root, index):
+    """Supply readable duplex evidence for a link, including distinct captures of each side."""
+    row = sample(index)
+    row.update(dpi="300", front_file=f"images/front{index}.jpg", back_file=f"images/back{index}.jpg")
+    (root / "images").mkdir(exist_ok=True)
+    for side, color in (("front", (130, 40, 60)), ("back", (40, 80, 130))):
+        face = Image.new("RGB", (750, 1050), (245, 245, 238))
+        face.paste(color, (40, 40, 710, 1010))
+        face.paste((39, 148, 80), (144 + index, 220, 350, 375))
+        face.save(root / row[side + "_file"], quality=95, dpi=(300, 300))
+    return row
+
+
+def test_absent_images_cannot_transfer_a_miscut_or_modify_the_original(tmp_path):
+    original, repeat = sample(1), sample(2)
+    repeat.update(miscut="review", duplicate="rescan", same_as=original["card_id"])
+    capture.write_catalogue(tmp_path / "cards.csv", list(original), [original, repeat])
+    before = app.read_catalogue(tmp_path)
+    service = app.CardApp(tmp_path)
+    try:
+        with pytest.raises(ApiError, match="original files"):
+            rescan_center.commit_links(service, list(original), [original, repeat], {repeat["card_id"]})
+        assert app.read_catalogue(tmp_path) == before
+    finally:
+        service.close()
+
+
 def test_only_a_linked_opposite_edge_scan_prompts_review_of_the_original(tmp_path):
-    original, repeat, separate = (sample(i) for i in (1, 2, 3))
+    original, repeat, separate = (_saved_copy(tmp_path, i) for i in (1, 2, 3))
     repeat.update(miscut="review", duplicate="rescan", same_as=original["card_id"])
     rows = [original, repeat, separate]
     capture.write_catalogue(tmp_path / "cards.csv", list(original), rows)
@@ -182,7 +209,7 @@ def test_only_a_linked_opposite_edge_scan_prompts_review_of_the_original(tmp_pat
     # A later pass with no band cannot remove the collector's decision.
     service.update_card(first["card_id"], {"miscut": "marked"})
     columns, rows = capture.read_catalogue(tmp_path / "cards.csv")
-    new = sample(4) | {"duplicate": "rescan", "same_as": first["card_id"]}
+    new = _saved_copy(tmp_path, 4) | {"duplicate": "rescan", "same_as": first["card_id"]}
     rows.append(new)
     capture.write_catalogue(tmp_path / "cards.csv", columns, rows)
     rescan_center.commit_links(service, columns, rows, {new["card_id"]})
