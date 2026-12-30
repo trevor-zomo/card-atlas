@@ -689,6 +689,116 @@ struct LanesTests {
 
     private let macReadRoute = "/api/identities/local/v1"
 
+    private let macRescanRoute = "/api/rescans/local/v1"
+
+    private func directedLibrary(guided: Bool = false) -> String {
+        let parts = ["a", "b", "c", "d"].map { String(repeating: $0, count: 64) }
+        let session = guided ? """
+        {"step":"one","version":"box-1","total":1,"done":0,"accepted":0,"skipped":0,"aside":0,"retries":0,
+         "outcomes":[],"current":{"card_id":"first","scan_id":"repeat","phase":"identify","reason":"",
+         "message":"","old_front":"2","old_back":"2","locations":[]}}
+        """ : "null"
+        return """
+        {"library":"cards","home":{"source":{"key":"K","name":"C","host":"M","label":"Mac"},
+         "batch":"box","tasks":[],"boxes":[],"recent":[]},"cards":[
+         {"card_id":"first","batch":"box","front_file":"1f","back_file":"1b","card_code":"1975-X-1",
+          "edit_version":"\(parts[2])","same_as":"another"},
+         {"card_id":"repeat","batch":"retakes","front_file":"2f","back_file":"2b","second_look":"yes",
+          "rescan_target":"first","edit_version":"\(parts[0])"}],
+         "rescan_center":[{"card_id":"repeat","kind":"match","pulled":false,"requested":true,"priority":1,
+          "locations":[],"reason":"","target_id":"first","candidates":[],"local_read_version":"\(parts.joined(separator: "."))"}],
+         "rescan_session":\(session),"identity_queue":{"local_reader":true,"external_reader":false,"items":[],"confirmed":0},
+         "jobs":{"scan":null,"work":null}}
+        """
+    }
+
+    @MainActor @Test("Only one pending pair goes to the library Mac. Neither reading nor retry links it.")
+    func directedMacRead() async throws {
+        for guided in [true, false] {
+            try await withStore { store in
+                let data = directedLibrary(guided: guided)
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+                store.connectionStatus = .online
+                #expect(store.macIdentityRead() == nil)
+                let offered = try #require(store.state.rescanCenter?.first?.localReadVersion)
+                let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: guided))
+                #expect(plan.single && plan.label == "Read rescan on Mac")
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "another") == nil)
+                #expect(store.macRescanRead(scanID: "first", originalID: "repeat") == nil)
+                if !guided { #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil) }
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan, batch: "box") }
+                #expect(LaneServer.routes.isEmpty)
+                let rid = "mac:" + String(repeating: "a", count: 32)
+                let reply = job(8, "Read on this Mac", lane: "work", kind: "identities")
+                    .replacingOccurrences(of: "{", with: #"{"request_id":"\#(rid)","#)
+                LaneServer.handler = { _, _, _ in (200, reply) }
+                try await store.readOnMac(plan)
+                #expect(store.readingSavedIdentities)
+                #expect(store.jobs.work?.requestID == rid)
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+                #expect(LaneServer.routes == ["POST \(macRescanRoute)"])
+                #expect(LaneServer.destinations(for: macRescanRoute) == ["K"])
+                let body = try #require(LaneServer.requests(to: macRescanRoute).first)
+                #expect(body.count == 2 && body["batch"] as? String == "retakes")
+                #expect(body["targets"] as? [[String: String]] == [["card_id": "repeat", "version": offered]])
+                #expect(store.card(withId: "repeat")?.pendingMatch == true)
+            }
+        }
+    }
+
+    @MainActor @Test("Both positions, reader capability, current session and image ownership must still agree")
+    func directedMacReadHolds() async throws {
+        try await withStore { store in
+            let data = directedLibrary(guided: true)
+            store.connectionStatus = .online
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            let changes = [
+                (#""local_reader":true"#, #""local_reader":false"#),
+                (#""local_read_version":"a"#, #""local_read_version":"Q"#),
+                (#""edit_version":"a"#, #""edit_version":"f"#),
+                (#""edit_version":"c"#, #""edit_version":"f"#),
+                (#""rescan_target":"first""#, #""rescan_target":"sibling""#),
+                (#""second_look":"yes""#, #""second_look":"review""#),
+                (#""front_file":"2f""#, #""front_file":"1f""#),
+                (#""front_file":"2f""#, #""front_file":"2f","page_dispute":true"#),
+                (#""back_file":"1b""#, #""back_file":"1b","shared_image":true"#),
+                (#""back_file":"1b""#, #""back_file":"1b","protection":"manual""#),
+                (#""back_file":"2b""#, #""back_file":"2b","read_warning":"check""#),
+                (#""phase":"identify""#, #""phase":"compare""#),
+                (#""scan_id":"repeat""#, #""scan_id":"sibling""#)
+            ]
+            for (old, replacement) in changes {
+                let changed = data.replacingOccurrences(of: old, with: replacement)
+                #expect(changed != data)
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(changed.utf8))
+                #expect(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true) == nil, "\(old)")
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            }
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            let repeated = try #require(store.state.rescanCenter?.first)
+            store.state.rescanCenter?.append(repeated)
+            #expect(store.macRescanRead(scanID: "repeat", originalID: "first") == nil)
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
+    @MainActor @Test("An unbound local rescan response refreshes once and cannot restart the read")
+    func directedMacReadNeedsReceipt() async throws {
+        try await withStore { store in
+            let data = directedLibrary()
+            store.connectionStatus = .online
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first"))
+            let reply = job(8, "Read on this Mac", lane: "work", kind: "identities")
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : (200, reply) }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            #expect(LaneServer.routes == ["POST \(macRescanRoute)", "GET /api/state"])
+            #expect(!store.startingMacRead)
+        }
+    }
+
     private func macLibrary(_ ids: [String] = ["B", "away", "A"], work: String = "null",
                             flags: String = #""local_reader":true,"external_reader":false,"#) -> String {
         let cards = ids.reversed().map {

@@ -101,8 +101,14 @@ public struct MacIdentityRead: Equatable, Sendable {
     let targets: [Target]
     let more: Bool
     public let single: Bool
+    struct Rescan: Equatable, Sendable {
+        let originalID: String
+        let step: String?
+    }
+    var rescan: Rescan? = nil
 
     public var label: String {
+        if rescan != nil { return "Read rescan on Mac" }
         let count = more ? "first 500" : String(targets.count)
         return single ? "Read & price this card on Mac" : "Read & price \(count) unread on Mac"
     }

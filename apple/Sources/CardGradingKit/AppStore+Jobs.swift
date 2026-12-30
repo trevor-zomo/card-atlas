@@ -150,6 +150,10 @@ extension AppStore {
         startingMacRead || (hasLanes ? jobs.work?.isRunning == true : isAnyJobRunning)
     }
 
+    public var readingSavedIdentities: Bool {
+        startingMacRead || (jobs.work?.isRunning == true && jobs.work?.kind == "identities")
+    }
+
     public func isBusy(_ lane: JobLane) -> Bool {
         lane == .scan ? isScanLaneBusy : isWorkLaneBusy
     }
@@ -736,16 +740,56 @@ extension AppStore {
         }
     }
 
+    private var macReadSnapshotIsCurrent: Bool {
+        // A terminal poll can arrive before the snapshot carrying the saved results.
+        guard let last = jobs.work, last.kind == "identities", !last.isRunning else { return true }
+        let saved = state.jobs?.work ?? state.job
+        return saved?.sameRun(as: last) == true && saved?.state == last.state
+    }
+
+    /// A pending rescan lives outside the unread queue. Only the offered position
+    /// goes to the reader. The original remains a comparison for the operator.
+    public func macRescanRead(scanID: String, originalID: String, guided: Bool = false) -> MacIdentityRead? {
+        guard canRunTools, !changingServerWouldInterruptCapture, !pollDisconnected, macReadSnapshotIsCurrent,
+              state.identityQueue?.localReader == true, let client, let key = client.libraryKey,
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, scanID != originalID,
+              let matches = state.rescanCenter?.filter({ $0.cardID == scanID }), matches.count == 1,
+              let offer = matches.first, offer.kind == .match, offer.targetID == originalID,
+              let version = offer.localReadVersion,
+              version.wholeMatch(of: /[a-f0-9]{64}(?:\.[a-f0-9]{64}){3}/) != nil else { return nil }
+        let pair = state.cards.filter { $0.cardId == scanID || $0.cardId == originalID }
+        guard pair.count == 2, let scan = pair.first(where: { $0.cardId == scanID }),
+              let original = pair.first(where: { $0.cardId == originalID }),
+              scan.secondLook == "yes", scan.rescanTargetID == originalID, scan.sameAs.isEmpty,
+              scan.duplicate.isEmpty, scan.cardCode.isEmpty, scan.readBy.isEmpty,
+              scan.readWarning?.isEmpty != false, scan.rescanBlocked?.isEmpty != false,
+              !original.cardCode.isEmpty, !CardLogic.isRescan(original), !original.pendingMatch,
+              pair.allSatisfy({ card in
+                  !card.cardId.contains("..") && card.cardId.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil &&
+                  !card.hasPositionConflict && !card.isProtected && !card.hasSharedImage &&
+                  card.gradeReview?.action != "verify" && canDispatchReaderWork(cardID: card.cardId) &&
+                  !card.frontFile.isEmpty && !card.backFile.isEmpty
+              }), Set(pair.flatMap { [$0.frontFile, $0.backFile] }).count == 4 else { return nil }
+        let stamps = version.split(separator: ".")
+        guard scan.editVersion == String(stamps[0]), original.editVersion == String(stamps[2]) else { return nil }
+        let session = state.rescanSession
+        let inSession = session?.current?.scanID == scanID
+        if guided || inSession {
+            guard inSession, session?.current?.phase == .identify, session?.current?.cardID == originalID,
+                  session?.step.isEmpty == false else { return nil }
+        }
+        return MacIdentityRead(clientID: client.instanceID, snapshot: snapshotGeneration, scope: "", batch: scan.batch,
+                               targets: [.init(cardID: scanID, version: version)], more: false, single: true,
+                               rescan: .init(originalID: originalID, step: inSession ? session?.step : nil))
+    }
+
     /// The batch button covers unread cards in the selected box, independent of the review filter.
     /// A detail button can only select that one saved card and sends its own box.
     public func macIdentityRead(batch: String = "", item: IdentityItem? = nil) -> MacIdentityRead? {
         guard let queue = state.identityQueue, queue.localReader == true, item?.canReadLocal != false,
               let client, let key = client.libraryKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               canDispatchReaderWork(batch: batch, cardID: item?.id) else { return nil }
-        // A terminal poll can arrive before the queue containing the saved results.
-        let saved = state.jobs?.work ?? state.job
-        if let last = jobs.work, last.kind == "identities", !last.isRunning,
-           saved?.sameRun(as: last) != true || saved?.state != last.state { return nil }
+        guard macReadSnapshotIsCurrent else { return nil }
         let cards = state.cards
         let byID = Dictionary(grouping: cards.indices, by: { cards[$0].id })
         var seen = Set<String>()
@@ -780,7 +824,15 @@ extension AppStore {
     }
 
     public func readOnMac(_ plan: MacIdentityRead, batch: String = "", item: IdentityItem? = nil) async throws {
-        guard canRunTools, !pollDisconnected, let client, plan == macIdentityRead(batch: batch, item: item) else {
+        let current: MacIdentityRead?
+        if let rescan = plan.rescan {
+            current = batch.isEmpty && item == nil && plan.targets.count == 1
+                ? macRescanRead(scanID: plan.targets[0].cardID, originalID: rescan.originalID, guided: rescan.step != nil)
+                : nil
+        } else {
+            current = macIdentityRead(batch: batch, item: item)
+        }
+        guard canRunTools, !pollDisconnected, let client, plan == current else {
             throw APIError.httpError(409, "Check Jobs and reload the selected box before reading on the Mac.")
         }
         let before = jobs.work
@@ -789,6 +841,9 @@ extension AppStore {
         do {
             var job = try await client.readOnMac(plan)
             guard isCurrent(client) else { throw CancellationError() }
+            if plan.rescan != nil && job.requestID == before?.requestID {
+                throw APIError.decodeError("Old rescan read receipt.")
+            }
             guard job.number != before?.number || (job.requestID != nil && job.requestID != before?.requestID) else {
                 throw APIError.decodeError("Old job receipt.")
             }

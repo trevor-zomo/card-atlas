@@ -34,10 +34,12 @@ public struct RescanItem: Codable, Sendable, Equatable, Identifiable {
     public let targetID: String
     public let candidates: [String]
     public var facts: [String]?
+    public var localReadVersion: String?
 
     enum CodingKeys: String, CodingKey {
         case kind, pulled, requested, priority, locations, reason, candidates, facts
         case cardID = "card_id", targetID = "target_id"
+        case localReadVersion = "local_read_version"
     }
 
     public var group: String {

@@ -218,6 +218,15 @@ struct GuidedSessionView: View {
                 }
                 FlowLayout(spacing: 8) {
                     if !blocked, item.phase == .identify, let scan {
+                        if let read = store.macRescanRead(scanID: scan.cardId, originalID: item.cardID, guided: true) {
+                            Button(read.label) {
+                                perform {
+                                    try await store.readOnMac(read)
+                                    startedJob = store.jobs.work
+                                }
+                            }.buttonStyle(.tonal).disabled(!canSave)
+                            .accessibilityHint("Reads this saved pair. You confirm the physical copy separately.")
+                        }
                         Button("Read on \(store.deviceReaderName)") {
                             perform {
                                 if !(await store.readCardOnDevice(scan.cardId)) {

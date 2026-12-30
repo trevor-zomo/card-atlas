@@ -473,6 +473,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     /// Display-only file reuse clue. The suggested physical match stays independent.
     public var sameFilesAs: String?
     public var rescanBlocked: String?
+    public var rescanTargetID: String?
     public var positionConflict: Bool?
     public var positionReview: PositionReview?
     public var sharedImage: Bool?
@@ -668,6 +669,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case scannedAt = "scanned_at"
         case sameAs = "same_as"
         case sameFilesAs = "same_files_as", rescanBlocked = "rescan_blocked"
+        case rescanTargetID = "rescan_target"
         case positionConflict = "position_conflict", positionReview = "position_review"
         case sharedImage = "shared_image", pageDispute = "page_dispute", sharedFaces = "shared_faces"
         case secondLook = "second_look"
@@ -1017,6 +1019,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         scannedAt = c.decodeFlexibleString(.scannedAt)
         sides = c.decodeFlexibleString(.sides)
         sameAs = c.decodeFlexibleString(.sameAs)
+        rescanTargetID = try? c.decode(String.self, forKey: .rescanTargetID)
         sameFilesAs = try? c.decode(String.self, forKey: .sameFilesAs)
         if c.contains(.rescanBlocked) {
             rescanBlocked = (try? c.decode(String.self, forKey: .rescanBlocked)) ?? "Review the original scans before linking."

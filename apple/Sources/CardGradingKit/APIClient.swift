@@ -1261,13 +1261,20 @@ public struct APIClient: Sendable {
         guard plan.clientID == instanceID, (1...500).contains(plan.targets.count) else {
             throw APIError.httpError(409, "Reload Identification and check the selected cards.")
         }
+        let directed = plan.rescan != nil
+        if directed && (!plan.single || plan.targets.count != 1 || plan.more) {
+            throw APIError.httpError(409, "Choose one pending rescan and check the original.")
+        }
         _ = try checkedLibrary()
         let targets = plan.targets.map { ["card_id": $0.cardID, "version": $0.version] }
         try Task.checkCancellation()
         let reply: MacReadReceipt = try await sendJSON(
-            path: "/api/identities/local/v1", method: "POST",
+            path: directed ? "/api/rescans/local/v1" : "/api/identities/local/v1", method: "POST",
             bodyDict: ["batch": plan.batch, "targets": targets], timeout: 30, rejectRedirects: true
         )
+        if directed && reply.job.requestID == nil {
+            throw APIError.decodeError("Check the rescan read in Jobs.")
+        }
         return reply.job
     }
 

@@ -124,16 +124,26 @@ struct RescanPairView: View {
                         InboxComparison(earlier: original, scan: scan) { approval in
                             Task { await resolve(approval) }
                         }.padding(.top, 10)
-                    }.disabled(saving).id(pair)
+                    }.disabled(saving || reading).id(pair)
                 }
                 FlowLayout(spacing: 10) {
+                    if let original, store.card(withId: scan.id) == scan,
+                       let read = store.macRescanRead(scanID: scan.id, originalID: original.id) {
+                        Button(read.label) { Task { await readRescan(read) } }
+                            .buttonStyle(.tonal)
+                            .accessibilityHint("Reads only the saved rescan. Check all four images before linking.")
+                    }
                     if !eligible || printWarning != nil {
                         Button("Edit new scan") { edit(scan) }.buttonStyle(.tonal)
                     }
                     Button("Keep separate") { Task { await resolve(nil) } }.buttonStyle(.tonal)
                     if saving { ProgressView().controlSize(.small) }
                 }
-                .disabled(!store.connectionStatus.isOnline || saving)
+                .disabled(!store.connectionStatus.isOnline || saving || reading)
+                if reading {
+                    Text("Reading saved images. Check Jobs before confirming the copy.")
+                        .font(.note).foregroundStyle(AppColors.muted)
+                }
                 Text("Keep separate counts this scan as its own card. Confirming a match preserves both scans and opens a measurement review.")
                     .font(.note).foregroundStyle(AppColors.muted)
             }
@@ -251,8 +261,26 @@ struct RescanPairView: View {
         }.font(.note).foregroundStyle(AppColors.muted).monospacedDigit()
     }
 
+    private var reading: Bool {
+        store.readingSavedIdentities
+    }
+
+    private func readRescan(_ plan: MacIdentityRead) async {
+        guard !saving, !reading else { return }
+        saving = true
+        errorMessage = nil
+        defer { saving = false }
+        do {
+            try await store.readOnMac(plan)
+        } catch is CancellationError {
+            return
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
     private func resolve(_ approval: CopyReview.Approval?) async {
-        guard !saving, let client = store.client else { return }
+        guard !saving, !reading, let client = store.client else { return }
         saving = true
         let fromSession = inSession
         defer { saving = false }
