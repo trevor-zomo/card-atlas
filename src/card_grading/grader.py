@@ -172,10 +172,11 @@ def measurement_source(library: Path, row: dict) -> str:
 _LINKED_GEOMETRY_VERSION = 11
 
 
-def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:
+def _measurement_receipts(source: str, row: dict, readings: dict, *,
+                          linked: bool = False) -> tuple[tuple[str, str], ...]:
     """Current and earlier reviews, each bound to this exact import route, media and readings."""
     if not source:
-        return ("",)
+        return (("", ""),)
     key = scan_backing.assessment_key(row, readings | {scan_backing.MEASURE_MEDIA: ""})
     if edge_review.newly_checked_pair(row):
         key = "loose-perimeter-v3:" + key
@@ -196,7 +197,14 @@ def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool 
         # the previous linked receipt for history, never as a fresh result.
         linked_versions = tuple(f"linked-frame-v{current - i}:" + v for i, v in enumerate(versions[:current]))
         versions = (linked_versions[0], versions[0], *linked_versions[1:], *versions[1:])
-    return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
+    # A single linked release can legitimately use a cut boundary on one
+    # pass and a stock outline on the other. The outer version must agree.
+    return tuple((hashlib.sha256((source + version + key).encode()).hexdigest(), version.partition(":")[0])
+                 for version in versions)
+
+
+def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:
+    return tuple(token for token, _ in _measurement_receipts(source, row, readings, linked=linked))
 
 
 def measurement_seal(source: str, row: dict, readings: dict, *, linked: bool = False) -> str:
@@ -204,20 +212,26 @@ def measurement_seal(source: str, row: dict, readings: dict, *, linked: bool = F
     return _measurement_tokens(source, row, readings, linked=linked)[0]
 
 
-def measurement_binding(library: Path, row: dict) -> tuple[str, bool]:
-    """Return the expected stamp and whether the images still need a local review."""
+def measurement_receipt(library: Path, row: dict) -> tuple[str, bool, str]:
+    """Return the expected stamp, whether review is due and the algorithm that produced the stamp."""
     receipt = row.get(scan_backing.MEASURE_MEDIA, "")
     if not isinstance(receipt, str):
-        return "", True
+        return "", True, ""
     stored = receipt.split("|")
     if len(stored) > 1 and (not stored[0] or stored != sorted(set(stored))):
-        return "", True
-    current, *earlier = _measurement_tokens(measurement_source(library, row), row, row)
-    for prior in earlier:
+        return "", True, ""
+    (current, version), *earlier = _measurement_receipts(measurement_source(library, row), row, row)
+    for prior, previous_version in earlier:
         if prior in stored:
-            return prior, True
+            return prior, True, previous_version
     # A recheck can veto a disputed ratio, never authenticate a damaged receipt.
-    return current, not current or current not in stored
+    return current, not current or current not in stored, version
+
+
+def measurement_binding(library: Path, row: dict) -> tuple[str, bool]:
+    """Return the expected stamp and whether the images still need a local review."""
+    key, legacy, _ = measurement_receipt(library, row)
+    return key, legacy
 
 
 def measurement_key(library: Path, row: dict) -> str:

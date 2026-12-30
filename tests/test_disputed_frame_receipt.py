@@ -126,11 +126,13 @@ def test_only_bound_measurements_on_the_other_face_can_reach_catalogue_and_expor
 
 
 @pytest.mark.parametrize("disputed", ["front", "back"])
-@pytest.mark.parametrize("conflict", ["corner_count", "centering", "damage", "intact"])
+@pytest.mark.parametrize("conflict", [
+    "corner_count", "centering", "damage", "linked_and_solo", "two_versions", "intact",
+])
 def test_joint_legacy_receipts_require_one_consistent_reading(tmp_path, disputed, conflict):
     owner = _capture(tmp_path, disputed)
     other = "back" if disputed == "front" else "front"
-    if conflict == "corner_count":
+    if conflict in ("corner_count", "linked_and_solo", "two_versions"):
         Image.new("RGB", (750, 1050), (30, 30, 30)).save(tmp_path / owner[other + "_file"], dpi=(300, 300))
     peer = dict(owner, card_id=PEER, position="2", same_as=OWNER, duplicate=duplicates.RESCAN,
                 scanned_at="2026-12-28T13:00:00")
@@ -146,7 +148,10 @@ def test_joint_legacy_receipts_require_one_consistent_reading(tmp_path, disputed
     elif conflict == "damage":
         peer.update(corner_wear="0.35", condition_note="front bottom-left corner worn back 0.35 mm")
     media = scan_backing.MEASURE_MEDIA
-    seal = "|".join(sorted(prior_receipt(tmp_path, r, "stock-frame-v13:") for r in (owner, peer)))
+    first = (grader.measurement_seal(grader.measurement_source(tmp_path, owner), owner, owner, linked=True)
+             if conflict == "linked_and_solo" else prior_receipt(tmp_path, owner, "stock-frame-v13:"))
+    version = "stock-frame-v14:" if conflict == "two_versions" else "stock-frame-v13:"
+    seal = "|".join(sorted((first, prior_receipt(tmp_path, peer, version))))
     owner[media] = peer[media] = seal
     app.write_catalogue(tmp_path, [], [peer, owner])
     rows = app.read_catalogue(tmp_path)[1]

@@ -307,7 +307,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             present.setdefault(root, set()).add(scan_backing.assessment_key(row, row))
         if not app_cards.intact_sources(library, row):
             blocked.setdefault(root, "missing")
-        elif (grading and not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
+        # A legacy estimate may be the last record of this image pair.
+        # A reader turn would clear it before the next grading check.
+        elif (not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
               and row[grader.AI_MEDIA] != grader.pair_digest(library, row)):
             blocked.setdefault(root, "missing")
         elif (not row.get("source_digest") and not row.get("folder_originals")
@@ -354,6 +356,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         # All captures count for custody. Only the loose passes below can
         # contribute to a joint measurement, even if more photos are linked.
         participants = Counter(groups.values())
+        versions = {}
         measured, actual, linked, disputed = {}, {}, {}, {}
         pending_single: set[str] = set()
         unverified: set[str] = set()
@@ -388,7 +391,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                     unverified.add(root)
                     blocked.setdefault(root, scan_backing.RECHECK)
                 measured.setdefault(root, set()).update(parts)
-                key, legacy = grader.measurement_binding(library, row)
+                key, legacy, version = grader.measurement_receipt(library, row)
+                versions.setdefault(root, set()).add(version)
                 # A current one-pass receipt still describes this scan
                 # after a new peer joins. Keep the group on hold above,
                 # without re-running its individual measurement as legacy.
@@ -443,7 +447,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         for root, keys in measured.items():
             # Two older seals may each match their own image pair while
             # contradicting one another about the readings they share.
-            if keys != actual[root] or not _one_reading(linked[root]):
+            # A combined pass cannot have used two different generations.
+            # Keep both faces on hold even if the saved numbers coincide.
+            if keys != actual[root] or len(versions[root]) != 1 or not _one_reading(linked[root]):
                 unverified.add(root)
                 blocked.setdefault(root, scan_backing.RECHECK)
         # The receipt binds both faces. Narrow a hold to just the disputed

@@ -108,6 +108,7 @@ def test_old_model_pair_disagreement_cannot_be_cleared_by_measuring(tmp_path, pe
             service.delete_card(PEER)
         before = app.read_catalogue(tmp_path)[1]
         assert evidence_checks.problem(tmp_path, before, OWNER, grading=True) == "missing"
+        assert evidence_checks.problem(tmp_path, before, OWNER) == "missing"
         run = service.measure_card(OWNER)["measurement_run"]
         assert run["protected"] == 1 and not run["pending"] and not run["saved"]
         with pytest.raises(app.ApiError):
