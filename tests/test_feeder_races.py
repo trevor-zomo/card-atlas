@@ -381,6 +381,22 @@ def test_versioned_inspection_and_discovery_only_dispatch_the_reviewed_action(ap
     assert recorded == ["discover", {"device": SCAN["device"]}]
 
 
+@pytest.mark.parametrize("old", [{}, {"lane": "work"}])
+def test_delayed_legacy_stop_does_not_select_new_work(api, old):
+    def running():
+        job = Job("Label and score", False, lane="work", kind="pipeline")
+        job.stoppable = True
+        api.jobs["work"] = job
+        return job
+
+    first = running()
+    assert post(api, "/api/cancel", old, running)[0] == 409
+    second = api.jobs["work"]
+    assert second is not first and not first.cancelled and not second.cancelled
+    assert post(api, "/api/cancel", old)[0] == 200
+    assert second.cancelled
+
+
 @pytest.mark.parametrize("identified", [False, True])
 def test_delayed_stop_never_interrupts_a_different_pass(api, identified):
     def running(key):

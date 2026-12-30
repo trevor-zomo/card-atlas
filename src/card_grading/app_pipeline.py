@@ -8,6 +8,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 from functools import partial
 from http import HTTPStatus
 from pathlib import Path
@@ -97,6 +98,9 @@ class PipelineMixin:
             running = self.running(lane)
             if running is not None:
                 raise ApiError(f"'{running.name}' is still running", HTTPStatus.CONFLICT)
+            if lane == WORK_LANE and not request_id:
+                # Job numbers can repeat after a restart. Preserve caller receipts (e.g. Mac reads).
+                request_id = "work:" + uuid.uuid4().hex
             job = Job(name, writes_catalogue, upload_id, lane, kind, automatic, request_id, recovery_id=recovery_id)
             # An immediate Stop must work before the worker gets its first time slice.
             job.stoppable = stoppable or (lane == SCAN_LANE and kind in ("scan", "calibration"))
@@ -134,9 +138,12 @@ class PipelineMixin:
             raise ApiError("Nothing is running that can be stopped")
         # A stale tab may still show the same job number after restarting this library.
         # Only in-process cancellation has no displayed payload. Even an empty POST is a payload.
-        if (displayed is not None and job.lane == WORK_LANE and job.kind == "identities" and job.request_id
-                and (lane != WORK_LANE or "request_id" not in displayed or "number" not in displayed)):
-            raise ApiError("This read changed. Check Jobs before stopping it.", HTTPStatus.CONFLICT)
+        if displayed is not None and job.lane == WORK_LANE and job.request_id:
+            # Legacy Stop targets the current lane without naming a job. A Stop
+            # naming a particular job must always identify the same run.
+            specific = job.kind in ("identities", "preview") or "number" in displayed or "request_id" in displayed
+            if specific and (lane != WORK_LANE or "request_id" not in displayed or "number" not in displayed):
+                raise ApiError("This job changed. Check Jobs before stopping it.", HTTPStatus.CONFLICT)
         if displayed and (displayed.get("request_id", job.request_id) != job.request_id
                           or type(displayed.get("number", job.number)) is not int
                           or displayed.get("number", job.number) != job.number):

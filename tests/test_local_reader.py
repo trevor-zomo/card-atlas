@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 import time
 
 import pytest
@@ -388,6 +389,33 @@ def test_mac_stop_requires_the_displayed_read_even_when_job_numbers_restart(enab
         assert seen[-1].items() <= receipt.items() and seen[-1].items() <= job.as_dict().items()
         assert snapshot(enabled) == original
     assert len(seen) == 2
+
+
+@pytest.mark.parametrize("kind", ["preview", "identities", "pipeline", "tool"])
+def test_displayed_work_stop_survives_restart_and_reused_number(enabled, monkeypatch, kind):
+    monkeypatch.setattr(app.Job, "_numbers", iter([1, 1]))
+    receipts = []
+    for run in range(2):
+        finish = threading.Event()
+        try:
+            receipt = enabled.start("Same", lambda _, done=finish: done.wait(8) and "Finished",
+                                    writes_catalogue=False, kind=kind, stoppable=True)
+            active = enabled.jobs["work"]
+            assert receipt["number"] == 1
+            current = {key: receipt[key] for key in ("lane", "number", "request_id") if key in receipt}
+            assert current.items() <= request(enabled, "/api/jobs")[1]["work"].items()
+            if run:
+                for stale in (receipts[0], {"lane": "work", "number": 1}, dict(current, number=True),
+                              dict(current, request_id="mac:" + "a" * 32)):
+                    assert request(enabled, "/api/cancel", stale)[0] == 409
+                    assert not active.stop.is_set()
+                assert current["request_id"] != receipts[0]["request_id"]
+                assert request(enabled, "/api/cancel", current)[0] == 200
+                assert active.stop.is_set()
+            receipts.append(current)
+        finally:
+            finish.set()
+            wait(enabled)
 
 
 def test_read_stop_does_not_change_legacy_or_scan_lane_cancellation(enabled):

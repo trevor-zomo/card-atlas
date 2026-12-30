@@ -427,6 +427,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                 file_action = route in _PROTECTED_POSTS or route in _SAVED_POSTS
                 path = route.removesuffix("/v1") if file_action else _FEEDER_POSTS.get(route, route)
                 stopping = app.running("scan") if path == "/api/cancel" else None
+                stopping_work = app.running("work") if path == "/api/cancel" else None
                 images = ("/api/upload", "/api/upload/scans", "/api/capture/check",
                           "/api/repairs/preview", "/api/repairs/apply")
                 limit = MAX_UPLOAD_BYTES if path in images else MAX_REQUEST_BYTES
@@ -482,6 +483,9 @@ def make_handler(app: CardApp, check_host: bool = True,
                         if lane in ("", "scan") and app.running("scan") is not stopping:
                             raise ApiError("The scanner job changed. Check Jobs before stopping another pass.",
                                            HTTPStatus.CONFLICT)
+                        if ((lane == "work" or (not lane and stopping is None))
+                                and app.running("work") is not stopping_work):
+                            raise ApiError("This job changed. Check Jobs before stopping it.", HTTPStatus.CONFLICT)
                         result = app.cancel(lane, displayed=body)
                     self._json(result)
                 elif card and card.group(2) == "/evidence":
