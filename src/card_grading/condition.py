@@ -37,7 +37,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import boundary, edge_review, rgb, scans
+from card_grading import boundary, edge_review, rgb, scans, surround
 from card_grading.centering import (
     COLOR_TOLERANCE,
     BorderAnalysis,
@@ -649,7 +649,7 @@ class _Outline:
 
 def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | None, start: str) -> _Outline | None:
     """Locate the stock and measure the tips in the same coordinates as the printed border."""
-    if min(face.pixels.shape[:2]) < 100:
+    if min(face.pixels.shape[:2]) < 100 or face._surround is True:
         return None
     border, plain = face.border(start)
     # (two colours that are much alike pass for one plain border: the design says which it is;
@@ -677,6 +677,10 @@ def _outline(face: BorderAnalysis, dpi: float, side: str, centring: Centering | 
     if field is None:
         return None   # the card cannot be told from what lies behind it
     edges = _edges(field, dpi, face.pixels, coloured=coloured)
+    if face._surround is None and not (centring and centring.framed) and surround.fitted_edges_on_surround(
+        face.pixels, edges
+    ):
+        return None
     if border_kind == "plain" and stock is not field:
         # A long stain touching the edge can pull the colour crossing into the
         # paper. Register just the mark strip to the retained stock in that case.
