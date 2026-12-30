@@ -81,6 +81,8 @@ class Centering:
     A printed header offsets just one of these axes, depending on the way the card lies.
     ``made_up`` names the side whose border the scan did not show whole (the scan begins there):
     its width is what the design leaves for it beside the other three.
+    ``cropped`` marks a visible plain strip cut short at the feed edge. Its
+    width is useful for inspection but cannot replace a complete observation.
     """
 
     left: float
@@ -92,6 +94,7 @@ class Centering:
     left_share: float = 0.5
     # Retain the raw widths for inspecting wear. Conflicting landmarks cannot supply a ratio.
     landmark_conflict: bool = False
+    cropped: str = ""
 
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
@@ -146,22 +149,27 @@ class Centering:
 def combined(centrings: list[Centering], *, support: list[set[str]] | None = None) -> Centering | None:
     """The borders of a card from several scans of it, the same way up and at one resolution (see ``Centering.scaled``).
 
-    Every border is the mean of the scans that showed it; a border that a scan made up, as its
-    scan began there, only counts when no scan showed it. When recorded scanner
-    backing is available, prefer the passes that supported both ends of that edge.
+    Average only complete observations of each edge, preferring those with
+    recorded backing at both ends. Retain an incomplete width for inspection
+    only when no scan supplies that edge. Keep its uncertainty attached.
     """
     if not centrings:
         return None
-    borders, made_up = {}, ""
+    borders, made_up, cropped = {}, "", ""
     for side in ("left", "right", "top", "bottom"):
-        seen = [getattr(centring, side) for centring in centrings if centring.made_up != side]
+        seen = [getattr(c, side) for c in centrings if side not in (c.made_up, c.cropped)]
         if support:
             seen = [getattr(c, side) for c, sites in zip(centrings, support, strict=True)
-                    if c.made_up != side and side in sites] or seen
-        if not seen:
+                    if side not in (c.made_up, c.cropped) and side in sites] or seen
+        if seen:
+            borders[side] = float(np.mean(seen))
+        elif any(c.cropped == side for c in centrings):
+            cropped = side
+            borders[side] = next(getattr(c, side) for c in centrings if c.cropped == side)
+        else:
             made_up = side
-        borders[side] = float(np.mean(seen or [getattr(centring, side) for centring in centrings]))
-    return replace(centrings[0], **borders, made_up=made_up,
+            borders[side] = float(np.mean([getattr(c, side) for c in centrings]))
+    return replace(centrings[0], **borders, made_up=made_up, cropped=cropped,
                    landmark_conflict=any(c.landmark_conflict for c in centrings))
 
 
@@ -605,7 +613,7 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
             return None
 
     # Recovering one narrow strip says nothing about backing or print on the other sides.
-    result = Centering(**{side: mark[0] for side, mark in marks.items()})
+    result = Centering(**{side: mark[0] for side, mark in marks.items()}, cropped=start)
     if _backing_counted(pixels, border_color, marks):
         return replace(result, landmark_conflict=True)
     # On light stock, skip the full frame check unless the picture gives

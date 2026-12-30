@@ -1,0 +1,234 @@
+"""A fragment of a printed border is not its full width, even after alignment."""
+
+from contextlib import closing
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from card_grading import (
+    app,
+    app_cards,
+    capture,
+    centering,
+    evidence_checks,
+    grader,
+    measurement_review,
+    prices,
+    repairs,
+    rescan_center,
+    scan_backing,
+    scans,
+)
+
+
+def paper(top=100, bottom=100, *, clip="", amount=0, reverse=False):
+    margin = 14
+    card = Image.new("RGB", (1500, 2100), (244, 241, 226))
+    card.paste((128, 30, 32) if not reverse else (33, 95, 125), (100, top, 1400, 2100 - bottom))
+    card.paste((17, 77, 28), (400, 301, 805, 509))
+    img = Image.new("RGB", (1500 + 2 * margin, 2100 + 2 * margin), (198, 207, 215))
+    img.paste(card, (margin, margin))
+    if clip:
+        crop = margin + amount
+        img = img.crop((0, crop if clip == "top" else 0, img.width, img.height - (crop if clip == "bottom" else 0)))
+        scans.mark_edge(img, clip)
+    return img
+
+
+@pytest.mark.parametrize("rotate", range(4))
+def test_complete_plain_edge_wins_over_a_fragment_in_every_orientation(rotate):
+    readings = []
+    for direction, pixels in (("", 0), ("top", 84)):
+        image = paper(136, 64, clip=direction, amount=pixels).rotate(-90 * rotate, expand=True)
+        loss = scan_backing.AXES[rotate] if direction else ""
+        readings.append(centering.measure_centering(image, loss))
+    a, b = readings
+    assert a and b and not b.made_up
+    assert a.worst == pytest.approx(68)
+    for values in ([a, b], [b, a]):
+        for support in (None, [set(), set()]):
+            result = centering.combined(values, support=support)
+            assert result.worst == pytest.approx(68)
+            assert result.top_bottom == a.top_bottom and result.left_right == a.left_right
+
+
+def test_plain_border_opposite_rescans_use_each_genuine_edge_exactly_once():
+    first = paper(140, 60, clip="top", amount=60)
+    second = paper(140, 60, clip="bottom", amount=15)
+    raw = app_cards.measure_images([(first, None, True, 600), (second, None, True, 600)], 600)
+    assert raw["centering_top_bottom"] == "70/30"
+    assert not raw.get("centering_cropped") and not raw.get("centering_inferred")
+    assert prices.centring_grade(raw) == 8
+
+
+@pytest.mark.parametrize("face", ["front", "back"])
+def test_a_clipped_rescan_cannot_promote_the_estimate_on_either_face(face):
+    def pair(lost):
+        front = (136, 64) if face == "front" else (100, 100)
+        back = (160, 40) if face == "back" else (100, 100)
+        side = "top" if lost else ""
+        return (
+            paper(*front, clip=side, amount=84 if face == "front" else 30),
+            paper(*back, clip=side, amount=90 if face == "back" else 30, reverse=True),
+            lost,
+            600,
+        )
+
+    a, b = pair(False), pair(True)
+    expected = 8 if face == "front" else 9
+    baseline = app_cards.measure_images([a], 600)
+    assert prices.scan_grade(baseline) == expected
+    for images in ([a, b], [b, a]):
+        result = app_cards.measure_images(images, 600)
+        assert result["corners_seen"] == result["back_corners_seen"] == "4"
+        assert result["centering_top_bottom"] == baseline["centering_top_bottom"]
+        assert result["condition_grade"] == baseline["condition_grade"]
+        assert prices.scan_grade(result) == expected
+
+
+def input_folder(parent, second=False):
+    folder = parent / ("again" if second else "first")
+    folder.mkdir()
+    for s, amount in enumerate((84, 30), 1):
+        img = paper(*((136, 64) if s == 1 else (100, 100)), reverse=s == 2)
+        # Give the two simulated faces distinct, asymmetric artwork for registration.
+        for j in range(7):
+            x, y = 270 + (217 * j + s * 143) % 740, 340 + j * 194
+            colors = ("gold", "blue", "lime", "magenta", "darkorange", "teal", "skyblue")
+            img.paste(colors[j] if s == 1 else "gold", (x, y, x + 282, y + 125))
+            img.paste((35, 28, 9), (x + 33, y + 22, x + 88, y + 88))
+        rng = np.random.default_rng(s + 2 * second)
+        texture = rng.integers(0, 10, size=(3200, 2400, 1), dtype=np.uint8)
+        image = Image.fromarray(texture + np.array([180, 194, 211], dtype=np.uint8))
+        image.paste(img.crop((14, 14, 1514, 2114)), (450, -amount if second else 480))
+        image.save(folder / f"page_{s:04d}.tif", dpi=(600, 600))
+    return folder
+
+
+def linked(parent, measure_before):
+    lib = parent / "Library"
+    lib.mkdir()
+    app.save_settings(lib, {"auto": False, "notify": False})
+    (first,) = capture.import_folder(input_folder(parent), lib, "Box")
+    code = dict(player="NOLAN RYAN", brand="FLEER", year="1981", card_number="533")
+    cid = first["card_id"]
+    with closing(app.CardApp(lib, "", "")) as api:
+        api.update_card(cid, code)
+        if measure_before:
+            api.measure_card(cid)
+        (first,) = app.read_catalogue(lib)[1]
+        assert first["front_original"].endswith("page_0001.tif")
+        assert not capture.is_cut_off(first)
+        if measure_before:
+            assert first["centering_top_bottom"] == "68/32" and prices.scan_grade(first) == 8
+        delivery = rescan_center.prepare(
+            lib,
+            dict(
+                batch="Box",
+                second_look=True,
+                rescan_target=cid,
+                rescan_stamp=first["scanned_at"],
+                rescan_code=first["card_code"],
+            ),
+        )
+        capture.import_folder(input_folder(parent, True), lib, "Box")
+        columns, rows = app.read_catalogue(lib)
+        first, second = rows
+        assert capture.is_cut_off(second), second.get("note")
+        assert second["front_original"].endswith("page_0001.tif")
+        # Simulate checking the saved edge reminders in Scan repair. The
+        # independent physical cut marker must survive this acknowledgement.
+        if second.get("capture_checks"):
+            detail = repairs.detail(api, second["card_id"])
+            repairs.dismiss_quality(api, dict(card_id=second["card_id"], version=detail["card"]["version"]))
+            columns, rows = app.read_catalogue(lib)
+            first, second = rows
+            assert capture.is_cut_off(second)
+        second.update(delivery)
+        app.write_catalogue(lib, columns, rows)
+        api.update_card(second["card_id"], code)
+        first, second = app.read_catalogue(lib)[1]
+        result = rescan_center.resolve(
+            api,
+            dict(
+                card_id=second["card_id"],
+                target_id=cid,
+                decision="link",
+                stamp=second["scanned_at"],
+                target_stamp=first["scanned_at"],
+                code=second["card_code"],
+            ),
+        )
+        assert result["linked"]
+        if result.get("run_id"):
+            spec = measurement_review.history(lib, result["run_id"])
+            (change,) = spec["changes"]
+            if change["state"] == "pending":
+                measurement_review.decide(api, dict(action="apply", run_id=result["run_id"], card_ids=[cid]))
+    return lib
+
+
+@pytest.mark.parametrize("measure_before", [False, True])
+def test_accepted_second_look_keeps_the_complete_border_on_reopen(tmp_path, measure_before):
+    lib = linked(tmp_path, measure_before)
+    with closing(app.CardApp(lib, "", "")) as api:
+        rows = app.read_catalogue(lib)[1]
+        assert evidence_checks.joint_measurement(lib, rows)
+        assert all(r.get("centering_top_bottom") == "68/32" for r in rows)
+        row = next(r for r in api.state()["cards"] if r["card_id"] == rows[0]["card_id"])
+        assert str(row["scan_grade"]) == "8"
+
+
+def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path):
+    lib = linked(tmp_path, True)
+    columns, rows = app.read_catalogue(lib)
+    first, second = rows
+    assert evidence_checks.joint_measurement(lib, rows)
+    assert capture.is_cut_off(second)
+    source = grader.measurement_source(lib, second)
+    assert grader.measurement_seal(source, second, second) in second[scan_backing.MEASURE_MEDIA]
+    for row in rows:
+        row.update(centering_top_bottom="59/41", centering_worst="59", scan_grade="10")
+    old = grader._measurement_tokens(source, second, second)[1]
+    replacement = "|".join(sorted([grader.measurement_key(lib, first), old]))
+    for row in rows:
+        row[scan_backing.MEASURE_MEDIA] = replacement
+    app.write_catalogue(lib, columns, rows)
+    before = app.read_catalogue(lib)[1]
+    with closing(app.CardApp(lib, "", "")) as api:
+        assert not evidence_checks.joint_measurement(lib, rows)
+        assert set(evidence_checks.holds(lib, rows, grading=True).values()) == {scan_backing.RECHECK}
+        assert not any(r.get("scan_grade") for r in api.state()["cards"])
+        assert app.read_catalogue(lib)[1] == before
+        assert not api.waiting(rows)["grade"]
+        run = api.measure_card(first["card_id"])["measurement_run"]
+        assert run["pending"] == 1
+        assert app.read_catalogue(lib)[1] == before
+        decision = dict(run_id=run["id"], card_ids=[first["card_id"]])
+        measurement_review.decide(api, decision | dict(action="apply"))
+        current = app.read_catalogue(lib)[1]
+        assert evidence_checks.joint_measurement(lib, current)
+        assert all(row["centering_top_bottom"] == "68/32" for row in current)
+        assert not evidence_checks.holds(lib, current, grading=True)
+        measurement_review.decide(api, decision | dict(action="undo"))
+        restored = app.read_catalogue(lib)[1]
+        assert all(row["centering_top_bottom"] == "59/41" for row in restored)
+        assert not any(row.get("scan_grade") for row in api.state()["cards"])
+
+
+def test_same_direction_repeats_do_not_supply_the_missing_width():
+    a = centering.measure_centering(paper(136, 64, clip="top", amount=84), "top")
+    b = centering.measure_centering(paper(136, 64, clip="top", amount=27), "top")
+    assert a.cropped == b.cropped == "top"
+    assert a.top != b.top
+    for x, y in [(a, b), (b, a)]:
+        result = centering.combined([x, y])
+        assert result.top == x.top and result.cropped == "top" and not result.made_up
+
+
+def test_a_clipped_strip_cannot_win_by_having_a_backing_label_or_higher_dpi():
+    full = centering.Centering(50, 50, 68, 32)
+    fragment = centering.measure_centering(paper(136, 64, clip="top", amount=84), "top")
+    combined = centering.combined([full, fragment.scaled(0.5)], support=[set(), set(scan_backing.AXES)])
+    assert combined == full

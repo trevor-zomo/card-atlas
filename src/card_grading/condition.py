@@ -728,6 +728,8 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
     if plan or centring is None:
         # An older centring supplied by a caller may have been in the source grid.
         centring = face.measure(start)
+    elif start and not centring.framed and not centring.made_up:
+        centring = replace(centring, cropped=start)
     return _Face(face.pixels, centring, _outline(face, dpi, side, centring, start), plan, tilt)
 
 

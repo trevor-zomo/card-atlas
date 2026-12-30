@@ -432,7 +432,7 @@ def test_white_stock_beside_a_printed_rule_uses_the_paper_not_the_ink(scale):
     dpi = 300 * scale
     view, outline, _, look = condition.measure_boundary(scan, dpi, "front", True)
     assert outline.border_kind == "plain"
-    assert look.centring == centering.Centering(22 * scale, 30 * scale, 17 * scale, 28 * scale)
+    assert look.centring == centering.Centering(22 * scale, 30 * scale, 17 * scale, 28 * scale, cropped="top")
     assert centering.measure_centering(scan, "top") == look.centring
     assert view["corners_seen"] == 2
     for name in ("tl", "tr"):
