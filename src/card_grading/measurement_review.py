@@ -268,7 +268,7 @@ def _replayed_receipt(old: dict, new: dict) -> bool:
 
 
 def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
-             unverified_prior: bool = False) -> tuple[str, list[str]]:
+             unverified_prior: bool = False, verified_archive: bool = False) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
     lost = list(dict.fromkeys(site for site, _ in _site_findings(old) if site not in coverage))
@@ -304,7 +304,7 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
         # the stored result, never approval of the capture or another feed.
         if not (unverified_prior and _lost_corners(old, new) and review["ai_paused"]
                 and grader.archived_pair(new) and new.get(scan_backing.ASSESSMENT)
-                and not new.get(scan_backing.MEASURE_MEDIA) and not new.get(scan_backing.CONFLICT)
+                and verified_archive and not new.get(scan_backing.CONFLICT)
                 and all((confidence._count(new.get(k)) or 0) >= 2 for k in ("corners_seen", "back_corners_seen"))
                 and scan_backing.advice(new) == ("rescan", review["advice"])):
             return review["advice"], lost
@@ -385,6 +385,16 @@ def _corrective_measurement(library: Path, group: list[dict], after: dict) -> bo
                 and (new.get("front_backing") or new.get("back_backing"))
                 and intact_sources(library, new) and not scan_backing.issue(new)
                 and after.get(scan_backing.ASSESSMENT) == scan_backing.assessment_key(new, new))
+
+
+def _verified_archive(library: Path, scans: list[dict], after: dict) -> bool:
+    """Every page and side must reproduce the proposed backing and media receipts."""
+    if not after.get(scan_backing.ASSESSMENT):
+        return False
+    members = [scan | after for scan in scans]
+    return bool(all(grader.archived_pair(row) and intact_sources(library, row)
+                    and not scan_backing.issue(row) for row in members)
+                and evidence_checks.joint_measurement(library, members))
 
 
 def _loses_prior_evidence(group: list[dict], after: dict) -> bool:
@@ -477,7 +487,13 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         and all((row.get(k) or "") == v for k, v in after.items()
                 if k not in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
     )
-    blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior)
+    # A cut page and every linked result carry a media receipt in addition to
+    # the backing assessment. Require the exact participating archives, not an
+    # absent receipt, before offering a lower, still incomplete count.
+    verified_archive = (unverified_prior and review["action"] == "rescan"
+                        and _verified_archive(library, scans, after))
+    blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior,
+                             verified_archive=verified_archive)
     if not blocked and unverified_prior and _loses_prior_evidence(scans[1:], after):
         blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
     sites = lost or missing_sites(new)
@@ -1502,6 +1518,53 @@ def _save_guard(library: Path, rows: list[dict], subjects: set[str], files: dict
                                         extra=check_protection if subjects else None)
 
 
+def _excluded_archive(library: Path, rows: list[dict], group: list[dict], change: dict) -> bool:
+    """A protected repeat may explain a missing member of an earlier, intact backing record.
+
+    Prove that exact group from the original receipts. Recheck the new loose-only
+    assessment separately, without clearing any hold or restoring the old contribution.
+    """
+    if not group or not change.get("unverified_prior"):
+        return False
+    first = group[0]
+    excluded = [r for r in rows if r.get("same_as") == first["card_id"]
+                and r.get("duplicate") == duplicates.RESCAN and protection.held(r)]
+    previous = group + excluded
+    if not excluded or not _verified_archive(library, group, change["after"]):
+        return False
+    for field in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT):
+        receipt = first.get(field) or ""
+        if len(scan_backing.receipt_parts(receipt)) != len(previous) or any(
+                row.get(field) != receipt for row in previous):
+            return False
+    # A private scanner archive cannot also declare a folder pairing route.
+    return all(not (row.get("source_digest") and row.get("scan_pairing"))
+               and grader.archived_pair(row) and intact_sources(library, row) and not scan_backing.issue(row)
+               and protection.receipts_within_group(library, row, previous, check_individual=True)
+               for row in previous)
+
+
+def _evidence_changed(library: Path, rows: list[dict], restoring: set[str], groups: dict,
+                      chosen: list[dict], action: str) -> bool:
+    held = evidence_checks.holds(library, rows, restoring)
+    if not held:
+        return False
+    if action != "apply" or set(held.values()) != {"missing"}:
+        return True
+    proposed = {}
+    for change in chosen:
+        cid = change["card_id"]
+        if cid in held:
+            group = groups.get(cid, [])
+            if not _excluded_archive(library, rows, group, change):
+                return True
+            proposed.update(dict.fromkeys((r["card_id"] for r in group), change["after"]))
+    if held.keys() - proposed.keys():
+        return True
+    reviewed = [r | proposed.get(r["card_id"], {}) for r in rows]
+    return bool(evidence_checks.holds(library, reviewed, restoring))
+
+
 def decide(app, options: dict, *, on_commit=None) -> dict:
     """All selected changes succeed together. The client cannot supply grades, findings or undo values."""
     action, ids = options.get("action"), options.get("card_ids")
@@ -1538,13 +1601,13 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 c["card_id"] for c in chosen
                 if any(record.get(k) for record in c["before"].values() for k in MEASURE_COLUMNS)
             }
-            if restoring and evidence_checks.holds(app.library, rows, restoring):
+            groups = _groups(rows)
+            if restoring and _evidence_changed(app.library, rows, restoring, groups, chosen, action):
                 raise ApiError("The evidence changed since this review. Check both sides and the original files.",
                                HTTPStatus.CONFLICT)
             subjects = duplicates.linked_owners(rows, wanted)
             files, intact = media_guard_state(app.library, rows, subjects)
             verify = _save_guard(app.library, rows, subjects, files, intact)
-            groups = _groups(rows)
             records = queue_records(app.library)
             for c in chosen:
                 group = groups.get(c["card_id"], [])
