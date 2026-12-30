@@ -6,7 +6,7 @@ import threading
 import pytest
 from PIL import Image
 
-from card_grading import app, capture, catalogue, condition, scan_backing
+from card_grading import app, capture, catalogue, condition, grader, scan_backing
 from card_grading import measurement_review as review
 from independent_faces import linked_reading
 
@@ -105,12 +105,38 @@ def duplex_link(library, rows):
             row[f"{side}_file"] = path
 
 
+def seal_duplex(library, rows):
+    # The intended positive controls start with two authenticated, separate readings.
+    for row in rows[:2]:
+        row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(library, row)
+        assert row[scan_backing.MEASURE_MEDIA]
+
+
+@pytest.mark.parametrize("lost", [0, 1])
+def test_missing_individual_evidence_cannot_lift_a_lower_prior_limit(collection, lost):
+    api = collection
+    columns, rows = app.read_catalogue(api.library)
+    duplex_link(api.library, rows)
+    rows[1].update(same_as="0", duplicate="rescan", card_code="code-0")
+    seal_duplex(api.library, rows)
+    rows[lost][scan_backing.MEASURE_MEDIA] = ""
+    app.write_catalogue(api.library, columns, rows)
+    data = run_review(api, scope="card", card_id="0")
+    change, = data["changes"]
+    assert change["keep_only"] and change["remeasure"] and change["new"] is None
+    assert change["level"] == "unrated"
+    with pytest.raises(app.ApiError, match="earlier limit"):
+        act(api, data, ["0"])
+    assert all(r["scan_grade"] == "6" for r in app.read_catalogue(api.library)[1])
+
+
 def test_mixed_photos_cannot_claim_measured_distances_or_high_confidence_in_history(collection):
     api = collection
     columns, rows = app.read_catalogue(api.library)
     duplex_link(api.library, rows)
     rows[0].update(dpi="600", condition_note="front top-left corner worn back 0.14 mm")
     rows[1].update(same_as="0", duplicate="rescan", card_code="code-0", capture_source="photo")
+    seal_duplex(api.library, rows)
     app.write_catalogue(api.library, columns, rows)
     run = run_review(api, scope="card", card_id="0")
     change, = run["changes"]
@@ -135,6 +161,7 @@ def test_batch_undo_stale_image_and_other_copy_link(collection):
     cols, rows = app.read_catalogue(api.library)
     duplex_link(api.library, rows)
     rows[1].update(same_as="0", duplicate="rescan", card_code="code-0")
+    seal_duplex(api.library, rows)
     app.write_catalogue(api.library, cols, rows)
     linked = run_review(api, scope="card", card_id="1")
     assert linked["total"] == 1 and linked["changes"][0]["card_id"] == "0"

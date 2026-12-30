@@ -16,6 +16,7 @@ from card_grading import (
     capture,
     catalogue,
     evidence_checks,
+    grader,
     guided,
     measurement_review,
     prices,
@@ -106,6 +107,8 @@ def test_link_rescan_with_unmeasured_scan_stays_undoable_after_apply_and_undo(tm
     if orig_measured:
         app_cards.measure_centering(tmp_path, [orig])
         orig.update(condition_grade="6", scan_grade="6")
+        # Bind the synthetic grade to its own measured pair for the positive undo case.
+        orig[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, orig)
     scan = _make_card_row(
         tmp_path, "lk2", front_clip="bottom", back_clip="", upside_down=False, shade=2,
         scanned_at="2026-02-02T12:00:00", second_look="review", rescan_target="lk1",
@@ -238,6 +241,8 @@ def test_negative_controls_intervening_edits_and_applied_measurements_still_bloc
     )
     app_cards.measure_centering(tmp_path, [orig])
     orig.update(condition_grade="6", scan_grade="6")
+    # Bind the synthetic grade to its own measured pair for the positive undo case.
+    orig[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, orig)
     scan = _make_card_row(
         tmp_path, "lk2", front_clip="bottom", back_clip="", upside_down=False, shade=2,
         scanned_at="2026-02-02T12:00:00", second_look="review", rescan_target="lk1",

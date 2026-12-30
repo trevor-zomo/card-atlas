@@ -346,25 +346,35 @@ def _unchanged_direct_replay(library: Path, row: dict, after: dict) -> bool:
     return row.get(stamp) == hashlib.sha256((source + key).encode()).hexdigest()
 
 
-def _corrective_measurement(library: Path, group: list[dict], after: dict) -> bool:
-    """Distinguish a disputed prior count from evidence that a recheck has lost a real corner."""
-    row = group[0]
-    prior = row.get(scan_backing.MEASURE_MEDIA)
-    updated = after.get(scan_backing.MEASURE_MEDIA)
-    if not _lost_corners(row, after) and (not prior or len(group) != 1 or not updated):
+def _changed_legacy_pair(library: Path, group: list[dict]) -> bool:
+    """A mismatching model receipt may be the only remaining record of the earlier images."""
+    return any(not row.get(scan_backing.MEASURE_MEDIA) and row.get(grader.AI_MEDIA)
+               and row[grader.AI_MEDIA] != grader.pair_digest(library, row) for row in group)
+
+
+def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) -> bool:
+    """Check each contributor's previous evidence independently of the new corner count."""
+    if scan.get(scan_backing.MEASURE_MEDIA):
+        if protection.receipts_within_group(library, scan, group, check_individual=True):
+            return False
+        return len(group) != 1 or not _unchanged_direct_replay(library, scan, after)
+    if (scan.get(scan_backing.ASSESSMENT) or scan.get("source_digest") or scan.get("folder_originals")
+            or any(scan.get(side + suffix) for side in ("front", "back") for suffix in (
+                "_input_sha256", "_crop_sha256", "_original"))):
+        # Independent archive references still protect requested sites.
         return False
-    if prior:
-        # A surviving participant's own stamp is insufficient if its result
-        # also used a missing or now protected pass.
-        if protection.receipts_within_group(library, row, group, check_individual=True):
-            return False
-        if len(group) == 1 and _unchanged_direct_replay(library, row, after):
-            return False
-    elif (row.get(scan_backing.ASSESSMENT) or row.get("source_digest") or row.get("folder_originals")
-          or any(row.get(side + suffix) for side in ("front", "back") for suffix in (
-              "_input_sha256", "_crop_sha256", "_original"))):
-        # A legacy record with original page references has independent
-        # evidence. Never retire its requested sites on a count alone.
+    # A first assessment on an unmeasured scan needs no corrective approval.
+    return bool(scan.get("front_file") and scan.get("back_file")
+                and any(scan.get(k) for k in ("corners_seen", "back_corners_seen", "condition_grade",
+                                               "corner_wear", "border_marks", "condition_note", "scan_grade",
+                                               "centering_worst", "measured_sites")))
+
+
+def _corrective_measurement(library: Path, group: list[dict], after: dict) -> bool:
+    """Require review of an unverified prior even when coverage and the overall grade look unchanged."""
+    row = group[0]
+    updated = after.get(scan_backing.MEASURE_MEDIA)
+    if not any(_unbound_prior(library, scan, group, after) for scan in group):
         return False
     if len(group) > 1:
         return evidence_checks.joint_measurement(library, [scan | after for scan in group])
@@ -492,6 +502,9 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
                 blocked = blocked or "There is still too little evidence for a scan limit."
     if repair:
         blocked = REPAIR_LINK
+    if _changed_legacy_pair(library, scans):
+        blocked = ("The saved images no longer match the earlier grading record. "
+                   "Check both original files in Scan repair before measuring again.")
     reason = linked_issue.advice if linked_issue else review["limiter"]
     if retained:
         reason = retained + " " + reason
@@ -558,6 +571,8 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
         return True
     if not group or _protected_hold(change):
         return False
+    if change.get("state") == "pending" and _changed_legacy_pair(library, group):
+        return True
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
