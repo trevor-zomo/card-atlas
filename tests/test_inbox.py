@@ -1,6 +1,7 @@
 """The same card is never counted twice, even when several tools could act on it."""
 
 import pytest
+from PIL import Image
 
 from card_grading import activity, app, capture, catalogue, inbox, measurement_review, specimens
 
@@ -20,9 +21,12 @@ def api(tmp_path, monkeypatch):
         dict(card_id="urgent", card_code="C"),
         dict(card_id="waiting", batch="Two"),
     ]
-    for row in rows:
-        for side in ("front", "back"):
-            row.setdefault(side + "_file", f"{row['card_id']}-{side}.jpg")
+    (tmp_path / "images").mkdir()
+    for position, row in enumerate(rows):
+        for face, side in enumerate(("front", "back")):
+            path = row.setdefault(side + "_file", f"images/{row['card_id']}-{side}.png")
+            if path:
+                Image.new("RGB", (130, 180), (30 + 12 * position, 80 + face * 50, 150)).save(tmp_path / path)
     assert not activity.shared_images(tmp_path, rows)
     app.write_catalogue(tmp_path, [], [common | row for row in rows])
 

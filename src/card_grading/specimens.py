@@ -492,7 +492,10 @@ def _context(library, rows, cid):
     elif len(hashes) != 2:
         block = "Both scans are needed to identify this copy."
     elif sources is None or evidence_checks.problem(library, rows, cid):
-        block = "Check the scan pair and original files before recording a submission."
+        if any(entry["status"] == "submitted" for entry in entries):
+            block = "Check the scan pair and original files against the original submission in Card history."
+        else:
+            block = "Check the scan pair and original files before recording a submission."
     else:
         for cap, snapshot in catalogue.review_data(
                 library, "SELECT capture_id,snapshot FROM grading_submissions "

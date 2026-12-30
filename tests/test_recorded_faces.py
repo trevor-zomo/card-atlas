@@ -3,6 +3,7 @@
 from contextlib import closing
 
 import pytest
+from PIL import Image
 
 from card_grading import app, app_cards, evidence_checks, grader, scan_backing
 from test_clipped_centering import _plain_passes
@@ -10,7 +11,7 @@ from test_set_page_review import _open_app
 
 
 @pytest.mark.parametrize("face", ["front", "back"])
-@pytest.mark.parametrize("damage", ["missing", "alias", "parent_alias", "empty"])
+@pytest.mark.parametrize("damage", ["missing", "alias", "parent_alias", "empty", "corrupt", "truncated", "multipage"])
 def test_unavailable_declared_face_blocks_measurement_and_recovers_on_restore(tmp_path, face, damage):
     row = _plain_passes(tmp_path, clipped=False)[0]
     row["status"] = "ok"
@@ -29,6 +30,15 @@ def test_unavailable_declared_face_blocks_measurement_and_recovers_on_restore(tm
             path.symlink_to(target)
         if damage == "empty":
             path.touch()
+        if damage == "corrupt":
+            path.write_bytes(b"corrupt jpeg data")
+        if damage == "truncated":
+            path.write_bytes(original[:len(original) // 2])
+            with Image.open(path) as header:
+                assert header.width > 1000  # Header-only checks cannot identify this failure.
+        if damage == "multipage":
+            first = Image.new("RGB", (600, 840), "green")
+            first.save(path, format="TIFF", save_all=True, append_images=[Image.new("RGB", first.size, "blue")])
 
     app.write_catalogue(tmp_path, [], [row])
     rows = app.read_catalogue(tmp_path)[1]
@@ -38,6 +48,8 @@ def test_unavailable_declared_face_blocks_measurement_and_recovers_on_restore(tm
     with closing(_open_app(tmp_path)) as api:
         result = api.measure_card(cid)
         assert not result.get("scan_grade")
+        assert result["measurement_run"]["protected"] == 1
+        assert any(r["card_id"] == cid for r in api.state()["scan_repairs"])
         fresh = app.read_catalogue(tmp_path)[1][0]
         assert not any(fresh.get(k) for k in ("scan_grade", "condition_grade", "centering_worst",
                                              "corners_seen", scan_backing.MEASURE_MEDIA))

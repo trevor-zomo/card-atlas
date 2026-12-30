@@ -860,7 +860,7 @@ def _library_file(library: Path, relative: str | None) -> Path | None:
 
 
 def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> dict:
-    """The centring and condition columns of a card, from its images. Empty when they cannot be opened.
+    """Measure a card from its images. A declared but unreadable face requires repair.
 
     A card whose scans may not show the edge that went into the scanner first (see
     ``capture.NOTE_CUT_OFF``) is measured without that edge: its border is made up from the
@@ -906,6 +906,13 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             if back_path:
                 back = Image.open(back_path)
                 opened.append(back)
+            # One filename must represent one fully decodable face. A
+            # truncated JPEG can still supply apparently valid dimensions.
+            for face in (front, back):
+                if face is not None:
+                    if getattr(face, "n_frames", 1) != 1:
+                        return {scan_backing.COLUMN: "missing"}
+                    face.load()
             if scans.scale_conflict(scan, front, back):
                 return {scan_backing.COLUMN: "scale"}
             resolution, known = card_dpi(scan, front, back)
@@ -952,8 +959,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
         return {scan_backing.COLUMN: "print"}
     except _Unaligned:
         return {scan_backing.COLUMN: "alignment"}
-    except (OSError, ValueError, Image.DecompressionBombError):
-        return {scan_backing.COLUMN: "missing"} if peers else {}
+    except (OSError, ValueError, OverflowError, SyntaxError, Image.DecompressionBombError):
+        return {scan_backing.COLUMN: "missing"}
     finally:
         for image in opened:
             image.close()

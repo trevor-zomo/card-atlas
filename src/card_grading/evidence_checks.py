@@ -110,10 +110,11 @@ def _geometry_issue(library: Path, row: dict, *, check_feed: bool) -> str:
         return "scale"
     size = ""
     profiles = []
+    root = library.resolve()
     for side in ("front", "back"):
         relative = Path(row.get(side + "_file") or "")
         if relative.is_relative_to("images") and ".." not in relative.parts:
-            path = library / relative
+            path = root / relative
             conflict, observed, feed = _scale_reading(path, scanner_evidence.file_stamp(path), row.get("dpi"),
                                                       row.get("card_size"))
             if not photo and (conflict or (size and observed and size != observed)):
@@ -288,12 +289,14 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
               and not grader.pair_digest(library, row)):
             blocked.setdefault(root, "missing")
         # An unmeasured pair may need the reader to detect a repeated face.
-        # Check file availability separately. Guided capture can still record
-        # its protected repair result, never a grade, for a missing extra pass.
+        # Verify a complete decode, including before the first measurement.
+        # Reuse the stamped pixel cache. Guided capture can still record a
+        # repair result, never a grade, for a missing extra pass.
         elif (row.get("front_file") and row.get("back_file")
               and not row.get("source_digest") and not row.get("folder_originals")
               and (grading or not row.get("rescan_step"))
-              and not all(app_cards._library_file(library, row[side + "_file"]) for side in ("front", "back"))):
+              and not all(page_identity.pixels(app_cards._library_file(library, row[side + "_file"]))
+                          for side in ("front", "back"))):
             blocked.setdefault(root, "missing")
         elif scan_backing.issue(row):
             blocked.setdefault(root, "missing")

@@ -73,6 +73,10 @@ def test_reopened_single_measurement_cannot_grade_a_conflict(tmp_path, legacy):
     assert app_cards.measured_row(tmp_path, rows[0]) == {scan_backing.COLUMN: "alignment"}
     assert not evidence_checks.holds(tmp_path, rows)
     assert evidence_checks.holds(tmp_path, rows, grading=True) == {"s1": "alignment"}
+    alias = tmp_path / "linked-root"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    assert evidence_checks.holds(alias, rows, grading=True) == {"s1": "alignment"}
+    assert evidence_checks.holds(alias / "images" / "..", rows, grading=True) == {"s1": "alignment"}
     with closing(app.CardApp(tmp_path, "", "")) as api:
         assert not api.state()["cards"][0].get("scan_grade")
     assert app.read_catalogue(tmp_path)[1][0]["scan_grade"] == "9"
