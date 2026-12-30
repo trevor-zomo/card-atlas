@@ -14,6 +14,7 @@ from http import HTTPStatus
 from pathlib import Path
 
 from card_grading import (
+    activity,
     catalogue,
     dashboard,
     duplicates,
@@ -29,20 +30,22 @@ from card_grading.app_settings import ApiError, read_catalogue
 CHANGED = "Cleanup changed on another screen. Check the current card and try again."
 
 
-def _plan(rows, identities, checks, records):
+def _plan(rows, identities, checks, records, *, shared=None):
     """A physical copy gets a single place, even when it needs several checks."""
     originals = {r["card_id"]: r for r in rows if duplicates.original(r)}
     pending = {i["card_id"]: i for i in identities["items"]}
+    shared = shared or set()
     plan = {}
 
     def add(cid, kind, reason):
         item = pending.get(cid, {})
-        if cid not in originals or cid in plan or item.get("status") == "later":
+        if cid not in originals or cid in plan or (cid not in shared and item.get("status") == "later"):
             return
         row = originals[cid]
         key = (cid, row.get("scanned_at") or "")
         step = {"card_id": cid, "kind": kind, "reason": reason}
-        version = (item.get("version", ""), row.get("measurement_revision") or "", row.get("image_revision") or "")
+        version = (item.get("version", ""), row.get("measurement_revision") or "", row.get("image_revision") or "",
+                   cid in shared)
         plan[cid] = (key, step, version)
 
     for check in checks:
@@ -63,7 +66,7 @@ def _load(library: Path):
     return json.loads(saved[0][0]) if saved else None
 
 
-def _progress(app, rows, session, plan, places=None):
+def _progress(app, rows, session, plan, places=None, *, shared=None):
     library = app.library
     order = [tuple(key) for key in session["order"]] if session else list(plan)
     skipped = set(session["skipped"]) if session else set()
@@ -78,11 +81,16 @@ def _progress(app, rows, session, plan, places=None):
         records = identity_drafts.records(library)
         scan = repairs.describe(app, row, records, places or load_places(rows, library))
         current = step | {"scan": scan}
-        if step["kind"] in ("pair", "identity"):
-            if clue := identity_review.cleanup_clue(app, rows, row, records):
-                current["clue"] = clue
-        if step["kind"] == "pair" and scan["warning"]:
-            current["reason"] = scan["warning"]
+        shared = activity.shared_images(library, rows) if shared is None else shared
+        if step["card_id"] in shared:
+            current["reason"] = activity.SHARED_SCAN
+            scan["warning"] = activity.SHARED_SCAN
+        else:
+            if step["kind"] in ("pair", "identity"):
+                if clue := identity_review.cleanup_clue(app, rows, row, records, shared=shared):
+                    current["clue"] = clue
+            if step["kind"] == "pair" and scan["warning"]:
+                current["reason"] = scan["warning"]
     # Include the library, the pass and the evidence of its cards. A stale Skip must
     # never act on a new copy, a different problem or a later pass with the same IDs.
     # What the set lists say of a card (its clue, its place in a pass that has not begun)
@@ -97,16 +105,20 @@ def _progress(app, rows, session, plan, places=None):
             "version": hashlib.sha256(json.dumps(revision, sort_keys=True).encode()).hexdigest()}
 
 
-def view(app, rows, identities, checks, records, places):
-    return _progress(app, rows, _load(app.library), _plan(rows, identities, checks, records), places)
+def view(app, rows, identities, checks, records, places, *, shared=None):
+    shared = activity.shared_images(app.library, rows) if shared is None else shared
+    return _progress(app, rows, _load(app.library), _plan(rows, identities, checks, records, shared=shared),
+                     places, shared=shared)
 
 
 def _snapshot(app, rows):
-    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand)
-    checks = repairs.queue(rows, identities, holds=evidence_checks.holds(app.library, rows))
-    plan = _plan(rows, identities, checks, measurement_review.requests(app.library, rows))
+    shared = activity.shared_images(app.library, rows)
+    identities = identity_review.queue(app.library, rows, [{} for _ in rows], guide=app.guide_at_hand, shared=shared)
+    holds = evidence_checks.holds(app.library, rows, shared_images=shared)
+    checks = repairs.queue(rows, identities, holds=holds, shared=shared)
+    plan = _plan(rows, identities, checks, measurement_review.requests(app.library, rows), shared=shared)
     session = _load(app.library)
-    return session, plan, _progress(app, rows, session, plan)
+    return session, plan, _progress(app, rows, session, plan, shared=shared)
 
 
 def require_rescan(app, rows, version, ids):

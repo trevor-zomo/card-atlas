@@ -59,7 +59,7 @@ def _hold_reason(row, hold):
     return ""
 
 
-def queue(rows, identities, *, holds=None):
+def queue(rows, identities, *, holds=None, shared=()):
     """Existing scans participate without reprocessing or changing any card to open Home."""
     conflicts = {item["card_id"]: item.get("pair_hint") for item in identities["items"] if item["check_pair"]}
     items = []
@@ -68,7 +68,9 @@ def queue(rows, identities, *, holds=None):
             continue
         cid = row["card_id"]
         checks = [i for i in capture_quality.recorded(row) if i["code"] != "duplicate"]
-        if cid in conflicts or capture_quality.pair_flagged(row):
+        if cid in shared:
+            kind, reason = "pair", activity.SHARED_SCAN
+        elif cid in conflicts or capture_quality.pair_flagged(row):
             kind, reason = "pair", conflicts.get(cid) or "Check both sides"
         elif reason := _hold_reason(row, (holds or {}).get(cid)):
             kind = "pair" if (holds or {}).get(cid) == "pair" else "quality"
@@ -146,8 +148,9 @@ def _image(data: bytes) -> Image.Image | None:
 def _suggest(app, rows, load, cid, records, places):
     if not all(load_key(next(r for r in load if r["card_id"] == cid))):
         return None
-    # Never propose redistributing evidence for a card already sent to PSA.
-    protected = specimens.sent_in(app.library, rows) & {r["card_id"] for r in load}
+    # Never propose redistributing evidence for a card already sent to PSA or sharing a file.
+    protected = (specimens.sent_in(app.library, rows) | activity.shared_images(app.library, rows)) & {
+        r["card_id"] for r in load}
     result = pairing.suggest(app, load, cid, records, places, protected)
     if result and result["moves"]:
         lookup = {r["card_id"]: r for r in load}
@@ -165,6 +168,7 @@ def detail(app, card_id, around="") -> dict:
         records = identity_drafts.records(app.library)
         focus = describe(app, row, records, places)
         hold = evidence_checks.problem(app.library, rows, row["card_id"])
+        shared = hold == "pair" and row["card_id"] in activity.shared_images(app.library, rows)
         reason = _hold_reason(row, hold)
         load = [r for r in rows if load_key(r) == load_key(row) and duplicates.original(r)]
         load.sort(key=lambda r: places[r["card_id"]][0])
@@ -180,7 +184,10 @@ def detail(app, card_id, around="") -> dict:
         _merge_warnings(issues, saved)
         if capture.is_cut_off(row) and not any(i["code"] == "edge" for i in issues):
             issues.append(capture_quality.issue("edge", advice="Check the edge that entered the scanner first."))
-        if focus["warning"]:
+        if shared:
+            issues = [i for i in issues if i["code"] != "pair"]
+            issues.insert(0, capture_quality.issue("pair", advice=activity.SHARED_SCAN))
+        elif focus["warning"]:
             issues = [i for i in issues if i["code"] != "pair"]
             issues.insert(0, capture_quality.issue("pair", advice=focus["warning"]))
         elif reason:
@@ -188,8 +195,8 @@ def detail(app, card_id, around="") -> dict:
         elif scan_backing.moved_pair(row):
             issues.insert(0, capture_quality.issue("pair", advice=scan_backing.POSITION_ADVICE))
         suggestion = None
-    if hold != "missing" and (focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues)
-                              or not focus["back_file"]):
+    if not shared and hold != "missing" and (focus["warning"] or any(i["code"] in ("pair", "missing") for i in issues)
+                                             or not focus["back_file"]):
         # (without the lock: this may wait until the lists are made)
         suggestion = _suggest(app, rows, load, row["card_id"], records, places)
     return {"card": focus, "neighbors": neighbors, "issues": issues, "suggestion": suggestion,
@@ -353,6 +360,11 @@ def _prepare(app, options) -> Proposal:
         if any(source and not scanner_evidence.intact_crop(app.library, source, side)
                for source in sources.values()):
             raise ApiError("A saved crop changed. Restore it before exchanging scans.", HTTPStatus.CONFLICT)
+        if any(source and not source.get(side + "_file") for source in sources.values()):
+            raise ApiError("Both cards need this side to exchange scans. Replace the missing photo first.")
+        _check_direct_exchange(app.library, selected, sources, side)
+        destinations = _destinations(app.library, rows, selected, side)
+        _check_ownership(app.library, rows, selected, sources, side, destinations)
         photos = {r["card_id"]: {s: _bytes(app.library, r, s) for s in SIDES} for r in selected}
     if options.get("photo"):
         # A multi-card repair may replace just one missing face. Use that
@@ -505,6 +517,33 @@ def _destinations(library: Path, rows, selected, side):
     return paths
 
 
+def _check_ownership(library: Path, rows: list[dict], selected: list[dict],
+                     sources: dict[str, dict | None], side: str, destinations: dict[str, str]) -> None:
+    """Reject repairs that touch another owner's file or leave a selected card sharing a file."""
+    involved = {row["card_id"] for row in selected}
+    involved.update(donor["card_id"] for donor in sources.values() if donor)
+    key = side + "_original"
+    projected = []
+    for row in rows:
+        cid = row["card_id"]
+        if cid not in destinations:
+            projected.append(row)
+            continue
+        updated = dict(row)
+        updated[side + "_file"] = destinations[cid]
+        donor = sources[cid]
+        if donor:
+            if updated.get(key) or donor.get(key):
+                updated[key] = donor.get(key) or ""
+        else:
+            # A retake stores its upload at a new unique path under originals/ (or clears it).
+            updated[key] = ""
+        projected.append(updated)
+    paths = activity.image_paths([row for row in projected if row["card_id"] in destinations], [side])
+    activity.require_editable(library, paths, rows, subjects=involved)
+    activity.require_unshared(library, projected, involved)
+
+
 def _repair_sources(library, selected, proposal):
     """Move the source reference with an exchanged face. Never silently opt a card back into grading."""
     writes = {}
@@ -647,6 +686,7 @@ def apply(app, options) -> dict:
         selected, current, _ = _selection(app, options, rows, identity_drafts.records(app.library))
         _check_partners(app.library, rows, selected, current, side, proposal.replacement)
         destinations = _destinations(app.library, rows, selected, side)
+        _check_ownership(app.library, rows, selected, current, side, destinations)
         neighbors = page_history.surviving_pairs(app.library, rows, selected, current, side)
         for row in selected:
             if not current[row["card_id"]]:
@@ -713,6 +753,8 @@ def apply(app, options) -> dict:
                     affected.add(row["card_id"])
             duplicates.mark_look_alikes(app.library, rows)
             affected.update(duplicates.mark_same_codes(rows))
+            if affected - set(ids):
+                affected -= activity.shared_images(app.library, rows)
             remeasure_groups(app.library, rows, affected)
 
             quotes = _quotes(app, rows, selected, drafts)
@@ -725,6 +767,7 @@ def apply(app, options) -> dict:
                 _check_direct_exchange(app.library, selected, proposal.sources, side, previewed=proposal.pictures)
                 for rel, digest in expected.items():
                     _verify_file(app.library, rel, digest)
+                activity.require_unshared(app.library, rows, set(ids))
 
             title = f"Exchanged {side} scans" if len(ids) > 1 else f"Replaced {side} scan"
             if proposal.suggestions:

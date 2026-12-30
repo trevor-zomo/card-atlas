@@ -568,8 +568,8 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
-            if identity_edit and card_id in activity.shared_images(self.library, rows):
-                raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+            if identity_edit:
+                activity.require_unshared(self.library, rows, {card_id})
             if not mark_protected:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
@@ -775,8 +775,7 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, reading.get("_version"), lambda: self._card_result(row, rows))
             copy_positions.check_change(self.library, rows, {card_id})
-            if card_id in activity.shared_images(self.library, rows):
-                raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+            activity.require_unshared(self.library, rows, {card_id})
             if observed:
                 observed.check()
             if row.get(identify.READ_BY_COLUMN) == identify.BY_HAND:
@@ -947,6 +946,8 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
             copy_positions.check_change(self.library, rows, {card_id})
+            # A turn rebinds the reader and remeasures both faces.
+            activity.require_unshared(self.library, rows, {card_id})
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
             if not intact_sources(self.library, row):
@@ -965,8 +966,9 @@ class CardOpsMixin:
                 row["image_revision"] = uuid.uuid4().hex
                 grader.clear_grade_from_row(row)
                 remeasure_groups(self.library, rows, {card_id}, turned_groups=approvals)
-                receipt = activity.commit(self.library, f"Rotated {side}", (columns, rows), focus=card_id,
-                                          subjects=[card_id], images=saved)
+                receipt = activity.commit(
+                    self.library, f"Rotated {side}", (columns, rows), focus=card_id, subjects=[card_id], images=saved,
+                    before_commit=lambda: activity.require_unshared(self.library, rows, {card_id}))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def swap_card(self, card_id: str, version=None) -> dict:
@@ -979,6 +981,7 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
             copy_positions.check_change(self.library, rows, {card_id})
+            activity.require_unshared(self.library, rows, {card_id})
             if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
@@ -1000,8 +1003,10 @@ class CardOpsMixin:
                 for group in (before.get(card_id, []), after.get(card_id, [])):
                     to_measure.update(scan["card_id"] for scan in group)
                 remeasure_groups(self.library, rows, to_measure)
-                receipt = activity.commit(self.library, "Swapped front and back", (columns, rows), focus=card_id,
-                                          subjects=[card_id], images=saved)
+                receipt = activity.commit(
+                    self.library, "Swapped front and back", (columns, rows), focus=card_id,
+                    subjects=[card_id], images=saved,
+                    before_commit=lambda: activity.require_unshared(self.library, rows, {card_id}))
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def measure_card(self, card_id: str) -> dict:

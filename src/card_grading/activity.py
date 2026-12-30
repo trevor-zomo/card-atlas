@@ -159,6 +159,12 @@ def shared_images(library: Path, rows: list[dict]) -> set[str]:
             for cid, _, _ in group}
 
 
+def require_unshared(library: Path, rows: list[dict], subjects: set[str]) -> None:
+    """An operation on one face may still depend on both images and their originals."""
+    if subjects & shared_images(library, rows):
+        raise ApiError(SHARED_SCAN, HTTPStatus.CONFLICT)
+
+
 def media_references(library: Path, paths, rows: list[dict]) -> dict[str, set[tuple[str, str, str]]]:
     """Find all surviving faces that depend on a particular file, independent of content hashes."""
     if not paths or not rows:

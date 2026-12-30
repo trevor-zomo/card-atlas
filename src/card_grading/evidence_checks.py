@@ -221,7 +221,8 @@ def reused_photos(library: Path, rows: list[dict]) -> set[tuple[str, str]]:
     return copied | historical_copies(library, pending, existing=True)
 
 
-def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False) -> dict[str, str]:
+def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False,
+          shared_images: set[str] | None = None) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
     The returned map is for this operation only. In particular, do not write its projection back
@@ -235,7 +236,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
     copied = {cid for cid, _ in reused_photos(library, rows)}
-    copied.update(activity.shared_images(library, rows))
+    copied.update(activity.shared_images(library, rows) if shared_images is None else shared_images)
     disputed_pages, shared = page_identity.review(library, rows)
     copied.update(disputed_pages)
     groups, blocked = {}, {}

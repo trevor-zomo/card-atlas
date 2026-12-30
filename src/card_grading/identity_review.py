@@ -116,8 +116,13 @@ def _item(library, row: dict, record: dict, size: str | None = None) -> dict:
             "read": bool(record.get("reading")), "can_read": row.get("read_by") != identify.BY_HAND}
 
 
-def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
+def _hold_shared(item: dict) -> None:
+    item.update(status="review", check_pair=True, pair_hint=activity.SHARED_SCAN, can_read=False, shared_image=True)
+
+
+def queue(library, rows: list[dict], views: list[dict], *, guide=None, shared: set[str] | None = None) -> dict:
     saved = identity_drafts.records(library)
+    shared = activity.shared_images(library, rows) if shared is None else shared
     items, confirmed = [], 0
     checklist = None
     for row, view in zip(rows, views, strict=True):
@@ -132,17 +137,20 @@ def queue(library, rows: list[dict], views: list[dict], *, guide=None) -> dict:
             continue
         record = identity_drafts.current(library, row, saved)
         item = _item(library, row, record)
-        if item["status"] == "suggested":
-            if checklist is None:
-                checklist = sets.load_checklist(library)
-            if sets.product_warning(row | _reading(row, record), checklist):
-                item["status"] = "review"
-        if guide and item["check_pair"]:
-            if clue := checklist_conflict(guide, _reading(row, record)):
-                item["pair_hint"] = clue
-        if issue := reader_images.previous_pair_issue(library, row):
-            item["pair_hint"] = issue
-            view["identify_note"] = issue
+        if row["card_id"] in shared:
+            _hold_shared(item)
+        else:
+            if item["status"] == "suggested":
+                if checklist is None:
+                    checklist = sets.load_checklist(library)
+                if sets.product_warning(row | _reading(row, record), checklist):
+                    item["status"] = "review"
+            if guide and item["check_pair"]:
+                if clue := checklist_conflict(guide, _reading(row, record)):
+                    item["pair_hint"] = clue
+            if issue := reader_images.previous_pair_issue(library, row):
+                item["pair_hint"] = issue
+                view["identify_note"] = issue
         items.append(item)
         if record or item["check_pair"]:
             view.update(unread=False, needs_look=True)
@@ -199,12 +207,14 @@ def _reader_suggestions(app, reading: dict, size: str) -> list[dict]:
     return [{field: match[field] for field in CODE_FIELDS}] if match else []
 
 
-def cleanup_clue(app, rows: list[dict], row: dict, records: dict) -> dict | None:
+def cleanup_clue(app, rows: list[dict], row: dict, records: dict, *, shared: set[str] | None = None) -> dict | None:
     """Preview the same first option as Identify, only with a unique printed clue in the box's set.
 
     A misread statistic or team can trigger a pair check. Give the collector a number to look for,
     without favoring one side of a real conflict or preselecting anything for confirmation.
     """
+    if row["card_id"] in (activity.shared_images(app.library, rows) if shared is None else shared):
+        return None
     draft = identity_drafts.current(app.library, row, records)
     if not draft.get("reading") or capture_quality.pair_flagged(row):
         return None
@@ -264,22 +274,24 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
     """Rank one reading using the caller's snapshot of the whole library."""
     cid = row["card_id"]
     reading = _reading(row, record)
+    shared = activity.shared_images(app.library, rows) if shared is None else shared
+    is_shared = cid in shared
     hint, size = match_evidence.box_hint(rows, row), match_evidence.scan_size(app.library, row)
-    index = checklist_search.index(app.guide()[0])
-    options = checklist_search.candidates(index, row, record, hint, size, query.strip()[:120])
-    warning = (reader_images.previous_pair_issue(app.library, row)
-               or checklist_conflict(app.guide, reading) or _warning(reading))
+    options = ([] if is_shared and not query else checklist_search.candidates(
+        checklist_search.index(app.guide()[0]), row, record, hint, size, query.strip()[:120]))
+    warning = activity.SHARED_SCAN if is_shared else (
+        reader_images.previous_pair_issue(app.library, row)
+        or checklist_conflict(app.guide, reading) or _warning(reading))
     if not warning and (record.get("reading") or row.get("inherited_set")):
         warning = sets.product_warning(row | reading, sets.load_checklist(app.library))
-    if size == "conflict":
+    if not is_shared and size == "conflict":
         warning = SIZE_WARNING
     if not warning and not options and not query:
         warning = "No checklist match yet. Search by player or #number, or enter the identity."
     fields = {k: reading.get(k) or row.get(k) or "" for k in CODE_FIELDS}
     item = _item(app.library, row, record, size)
-    if cid in (activity.shared_images(app.library, rows) if shared is None else shared):
-        item.update(status="review", check_pair=True, pair_hint=activity.SHARED_SCAN, can_read=False)
-        warning = activity.SHARED_SCAN
+    if is_shared:
+        _hold_shared(item)
     if warning.startswith(prices.NOTE_PRODUCT) and item["status"] == "suggested":
         item["status"] = "review"
     quick = None
@@ -306,9 +318,9 @@ def describe(app, rows, row, record, query: str = "", *, shared: set[str] | None
             for option in options:
                 option["ungraded"] = ""
     clue = None
-    if (not query and warning != activity.SHARED_SCAN and not warning.startswith(prices.NOTE_PRODUCT)
+    if (not query and not is_shared and not warning.startswith(prices.NOTE_PRODUCT)
             and (item["check_pair"] or item["status"] == "review")):
-        clue = cleanup_clue(app, rows, row, {cid: record})
+        clue = cleanup_clue(app, rows, row, {cid: record}, shared=shared)
     return item | {"quick": quick, "clue": clue,
         "fields": fields, "candidates": options, "box_hint": hint or None, "size": size,
         "warning": warning or "", "source": record.get("source", ""), "facts": match_evidence.facts(reading),
@@ -557,7 +569,7 @@ def decide(app, options: dict, *, observed: reader_images.ReadPair | None = None
         app._require_idle_writer()
         columns, rows = read_catalogue(app.library)
         row, record = _find(app, rows, cid, version=options.get("version") or "")
-        if action in ("stage", "confirm") and cid in activity.shared_images(app.library, rows):
+        if action in ("stage", "confirm", "later", "resume") and cid in activity.shared_images(app.library, rows):
             raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         update = None
         if action == "stage":

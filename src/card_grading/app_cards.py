@@ -852,20 +852,21 @@ def measurement_groups(rows: list[dict]) -> dict[str, list[dict]]:
 
 
 def measure_centering(library: Path, rows: list[dict], catalogue: list[dict] | None = None,
-                      stop=None, on_progress=None) -> int:
+                      stop=None, on_progress=None, *, shared: set[str] | None = None) -> int:
     """Fill in the centring and the condition of the rows from their images. Returns how many could be centred.
 
     With the ``catalogue`` that the rows are of, a card that was scanned more than once is
     measured on all its scans together (see ``same_card``).
     """
     groups = measurement_groups(catalogue) if catalogue else {}
+    shared = activity.shared_images(library, catalogue or rows) if shared is None else shared
     together: dict[tuple, dict] = {}   # what the scans of a card show together is the same for each of them
     measured = 0
     total = len(rows)
     for index, row in enumerate(rows, start=1):
         if stop is not None and stop():
             break
-        if any(match_evidence.pair_hold(s) for s in groups.get(row["card_id"], (row,))):
+        if any(s["card_id"] in shared or match_evidence.pair_hold(s) for s in groups.get(row["card_id"], (row,))):
             if on_progress is not None:
                 on_progress(index, total)
             continue
@@ -926,7 +927,7 @@ def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
         if (frozenset(member["card_id"] for member in group) in turned_groups
                 or evidence_checks.joint_measurement(library, group)):
             approved.extend(group)
-    measure_centering(library, selected, approved)
+    measure_centering(library, selected, approved, shared=activity.shared_images(library, rows))
 
 
 def borders_apart(library: Path, row: dict, earlier: dict) -> float | None:
