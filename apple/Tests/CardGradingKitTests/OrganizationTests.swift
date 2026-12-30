@@ -19,6 +19,32 @@ struct OrganizationTests {
         let original = try read(IdentityItem.self, [:])
         #expect(original.canEdit(original))
         #expect(!original.canEdit(nil))
+        let current = try read(IdentityItem.self, ["page_dispute": false])
+        #expect(current.canEdit(original) && current.imageHoldMessage == nil)
+        for flag: Any in [true, NSNull(), 1, "false"] {
+            let conflict = try read(IdentityItem.self, ["page_dispute": flag, "shared_image": false])
+            #expect(conflict.sharedImage == true && conflict.pageDispute == true)
+            #expect(!conflict.canEdit(conflict) && !original.canEdit(conflict))
+            #expect(conflict.imageHoldMessage?.contains("original image") == true)
+            let restored = try JSONDecoder().decode(IdentityItem.self, from: JSONEncoder().encode(conflict))
+            #expect(conflict == restored && !restored.canEdit(restored))
+        }
+        let disputed: [String: Any] = [
+            "page_dispute": true, "shared_image": true, "facts": [], "candidates": [],
+            "fields": ["year": "", "brand": "", "card_number": "", "player": ""]
+        ]
+        let originalPair = try read(IdentityDetail.self, disputed)
+        let duplicate = try read(IdentityItem.self, ["shared_image": true])
+        #expect(!duplicate.matchesDetail(originalPair.item))
+        #expect(originalPair.imageHoldMessage?.contains("original image") == true)
+        let warning = "Compare both sides. This original is part of a different pair."
+        let explained = try read(IdentityDetail.self, disputed.merging(["warning": warning]) { _, new in new })
+        #expect(explained.imageHoldMessage == warning)
+        #expect(duplicate.imageHoldMessage?.contains("share a file") == true)
+        for unexpected: Any in [NSNull(), [], 1] {
+            let malformed = try read(IdentityItem.self, ["shared_faces": unexpected])
+            #expect(!malformed.canEdit(malformed))
+        }
         let prior = try read(ReviewItem.self, [:])
         #expect(!prior.needsSeparateImages)
         let names = "Box-1 front · Box-2 back"

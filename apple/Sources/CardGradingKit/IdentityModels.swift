@@ -39,9 +39,19 @@ public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
     public let checkPair: Bool?
     public internal(set) var canReadLocal: Bool?
     public internal(set) var sharedImage: Bool?
+    public internal(set) var pageDispute: Bool?
+
+    public var imageHoldMessage: String? {
+        if pageDispute == true {
+            return "An original image may belong to more than one pair. Compare both sides and check the original files."
+        }
+        return sharedImage == true
+            ? "These scans share a file. Check both cards and restore separate images before editing."
+            : nil
+    }
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", canRead = "can_read", checkPair = "check_pair", version, status, read
-        case canReadLocal = "can_read_local", sharedImage = "shared_image"
+        case canReadLocal = "can_read_local", sharedImage = "shared_image", pageDispute = "page_dispute"
     }
 
     /// The queue can advertise a Mac read even when the detail view omits that flag.
@@ -69,7 +79,9 @@ extension IdentityItem {
         checkPair = try c.decodeIfPresent(Bool.self, forKey: .checkPair)
         // Earlier servers omit this flag. A malformed ownership claim must stay on hold.
         let faces = try decoder.container(keyedBy: Ownership.self)
-        if faces.contains(.faces), (try? faces.decode(String.self, forKey: .faces))?.isEmpty == false {
+        pageDispute = c.contains(.pageDispute) && (try? c.decode(Bool.self, forKey: .pageDispute)) != false ? true : nil
+        if pageDispute == true ||
+            (faces.contains(.faces) && (try? faces.decode(String.self, forKey: .faces))?.isEmpty != true) {
             sharedImage = true
         } else {
             sharedImage = c.contains(.sharedImage) ? (try? c.decode(Bool.self, forKey: .sharedImage)) != false : nil
@@ -143,6 +155,10 @@ public struct IdentityDetail: Decodable, Sendable {
     public let boxHint: BoxHint?
     public let size, source, warning: String
     public let sharedFaces: String?
+    public var imageHoldMessage: String? {
+        guard let fallback = item.imageHoldMessage else { return nil }
+        return warning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : warning
+    }
     public let facts: [String]
     public let frontRotation, backRotation: Int
 

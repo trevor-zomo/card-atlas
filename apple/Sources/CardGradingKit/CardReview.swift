@@ -441,7 +441,8 @@ public extension Card {
     })
 
     private var disputedEvidence: Bool {
-        [backingConflicts, centeringConflict, measurementHold].contains { ($0 ?? "") != "" }
+        [backingConflicts, centeringConflict, measurementHold,
+         repeatedMarginReview, backingClearanceReview, submissionEvidenceReview].contains { ($0 ?? "") != "" }
     }
 
     internal var backingHeld: Bool {

@@ -89,7 +89,8 @@ struct InboxCardView: View {
             }
         }
         .task(id: [store.collectionSource, item.id, item.version, identity?.version ?? "",
-                   identity?.sharedImage == true ? "shared" : "single"]) { await loadDetail() }
+                   identity?.sharedImage == true ? "shared" : "single",
+                   identity?.pageDispute == true ? "disputed" : "ordinary"]) { await loadDetail() }
     }
 
     @ViewBuilder private var evidence: some View {
@@ -120,7 +121,8 @@ struct InboxCardView: View {
             if let faces = item.sharedFaces ?? detail?.sharedFaces {
                 Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
             }
-            NoticeBanner(text: "Restore separate images before checking the identity or grade.", tone: .warn)
+            NoticeBanner(text: identity?.imageHoldMessage ??
+                "Restore separate images before checking the identity or grade.", tone: .warn)
         } else if let error = evidenceError {
             NoticeBanner(text: error, tone: .warn)
             Button("Reload evidence") { Task { await store.refresh(); await loadDetail() } }.buttonStyle(.tonal)

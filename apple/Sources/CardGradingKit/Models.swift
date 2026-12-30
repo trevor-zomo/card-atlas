@@ -611,6 +611,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var mergedCornerSites: String?
     public var unverifiedCornerSites: String?
     public var measurementHold: String?
+    var repeatedMarginReview, backingClearanceReview, submissionEvidenceReview: String?
+    var feedCutBeforeEdit, captureSource: String?
     public var closerLook: String
     public var ladder: [LadderRow]
 
@@ -714,6 +716,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case centeringInferred = "centering_inferred", centeringCropped = "centering_cropped"
         case mergedCornerSites = "merged_corner_sites", unverifiedCornerSites = "corner_sites_unverified"
         case measurementHold = "measurement_hold"
+        case repeatedMarginReview = "repeated_margin_review"
+        case backingClearanceReview = "backing_clearance_review"
+        case submissionEvidenceReview = "submission_evidence_review"
+        case feedCutBeforeEdit = "feed_cut_before_edit"
+        case captureSource = "capture_source"
         case closerLook = "closer_look"
     }
 
@@ -1114,6 +1121,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         mergedCornerSites = optionalHold(.mergedCornerSites)
         unverifiedCornerSites = optionalHold(.unverifiedCornerSites)
         measurementHold = optionalHold(.measurementHold)
+        repeatedMarginReview = optionalHold(.repeatedMarginReview)
+        backingClearanceReview = optionalHold(.backingClearanceReview)
+        submissionEvidenceReview = optionalHold(.submissionEvidenceReview)
+        feedCutBeforeEdit = optionalHold(.feedCutBeforeEdit, fallback: "cut")
+        captureSource = try? c.decode(String.self, forKey: .captureSource)
         closerLook = c.decodeFlexibleString(.closerLook)
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
         aiGrade = c.decodeFlexibleString(.aiGrade)

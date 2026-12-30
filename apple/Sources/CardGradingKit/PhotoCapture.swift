@@ -200,16 +200,29 @@ public struct CenteringReadout: Equatable, Sendable {
             guard matchesSaved(lSplit, leftRight, left), matchesSaved(tSplit, topBottom, top) else { return nil }
             return g
         }
-        func agrees(_ pct: Double, _ saved: Double) -> Bool {
-            abs(pct - 100 * saved) <= 0.5 && pct.rounded() == (100 * saved).rounded()
+        func matchesLegacy(_ pct: Double, split: Int, savedText: String, savedShare: Double) -> Bool {
+            if let saved = CardInspectGeometry.canonicalSplit(savedText) {
+                return split == saved.0 && abs(pct - Double(saved.0)) <= 0.5 + 1e-9
+            }
+            let savedPct = 100 * savedShare
+            return abs(pct - savedPct) <= 0.5 + 1e-9 && split == CardInspectGeometry.roundHalfEven(savedPct)
         }
-        if agrees(g.leftRatio, left), agrees(g.topRatio, top) { return g }
-        guard g.leftRatio <= 1, g.topRatio <= 1,
-              agrees(g.leftRatio * 100, left), agrees(g.topRatio * 100, top),
-              agrees(100 * Double(g.left) / Double(g.left + g.right), left),
-              agrees(100 * Double(g.top) / Double(g.top + g.bottom), top) else { return nil }
-        g.leftRatio *= 100
-        g.topRatio *= 100
+        if g.framed == true {
+            let lSplit = CardInspectGeometry.roundHalfEven(g.leftRatio)
+            let tSplit = CardInspectGeometry.roundHalfEven(g.topRatio)
+            guard matchesLegacy(g.leftRatio, split: lSplit, savedText: leftRight, savedShare: left),
+                  matchesLegacy(g.topRatio, split: tSplit, savedText: topBottom, savedShare: top) else { return nil }
+            return g
+        }
+        guard let legacy = g.resolvedLegacyPlain,
+              matchesLegacy(legacy.leftPct, split: legacy.leftSplit, savedText: leftRight, savedShare: left),
+              matchesLegacy(legacy.topPct, split: legacy.topSplit, savedText: topBottom, savedShare: top) else {
+            return nil
+        }
+        if legacy.isFraction {
+            g.leftRatio = legacy.leftPct
+            g.topRatio = legacy.topPct
+        }
         return g
     }
 
@@ -234,22 +247,40 @@ public struct CenteringReadout: Equatable, Sendable {
 }
 
 extension Card {
-    private struct BackingCutFlag: Decodable {
+    private struct BackingPageRecord: Decodable {
+        let paired: Bool?
+        let dpi: Int?
+        let issue: String?
         let cut: Bool?
     }
 
     private var hasBackingCut: Bool {
         [frontBacking, backBacking].compactMap { $0 }.contains { raw in
             guard !raw.isEmpty,
-                  let decoded = try? JSONDecoder().decode(BackingCutFlag.self, from: Data(raw.utf8)) else {
+                  let decoded = try? JSONDecoder().decode(BackingPageRecord.self, from: Data(raw.utf8)) else {
                 return false
             }
             return decoded.cut == true
         }
     }
 
+    private var hasInvalidBackingPage: Bool {
+        [frontBacking, backBacking].compactMap { $0 }.contains { raw in
+            guard !raw.isEmpty else { return false }
+            guard let page = try? JSONDecoder().decode(BackingPageRecord.self, from: Data(raw.utf8)),
+                  page.paired == true,
+                  page.issue?.isEmpty != false,
+                  let pageDpi = page.dpi, [300, 600].contains(pageDpi),
+                  dpi.isEmpty || String(pageDpi) == dpi else {
+                return true
+            }
+            return false
+        }
+    }
+
     private var unheldFaces: Bool {
-        !aiGradingPaused && !incompleteScanPair && !frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !aiGradingPaused && !incompleteScanPair && !hasInvalidBackingPage
+            && !frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && gradeReview?.action != "measure"
             && gradeReview?.edgeStatus != "sensitive" && gradeReview?.edgeStatus != "incomplete"
             && centeringInferred?.isEmpty != false && centeringCropped?.isEmpty != false
@@ -284,6 +315,9 @@ extension Card {
               !pendingMatch, !incompleteScanPair,
               gradeReview?.action != "verify", gradeReview?.action != "measure",
               measurementHold?.isEmpty != false,
+              repeatedMarginReview?.isEmpty != false,
+              backingClearanceReview?.isEmpty != false,
+              submissionEvidenceReview?.isEmpty != false,
               backingConflicts?.isEmpty != false,
               centeringConflict?.isEmpty != false else {
             return false
@@ -291,32 +325,70 @@ extension Card {
         let hasLinkedEvidence = hasLinkedScans || duplicate == "rescan" || hasMergedCornerSites || hasUnverifiedCornerSites
         let hasBorderHold = centeringCropped?.isEmpty == false || centeringInferred?.isEmpty == false
             || gradeReview?.edgeStatus == "sensitive" || gradeReview?.edgeStatus == "incomplete"
-            || note.localizedCaseInsensitiveContains("cut off") || hasBackingCut
+            || note.localizedCaseInsensitiveContains("cut off") || feedCutBeforeEdit == "cut" || hasBackingCut
         let hasHeldCentering = (!centeringLeftRight.isEmpty || !centeringTopBottom.isEmpty) && aiGradingPaused
         return hasLinkedEvidence || hasBorderHold || hasHeldCentering
     }
 
-    /// Invalidates cached `/inspect` responses when the card, scan images, or border/hold state changes.
+    /// Invalidates cached `/inspect` responses when the card, scan images, scale,
+    /// backing, centering, or border/hold state changes.
     public func inspectOverlayKey(hasLinkedScans: Bool = false) -> [String] {
         [
             cardId,
             captureID ?? "",
+            loadID ?? "",
             imageRevision ?? "",
             frontFile,
             backFile,
+            frontOriginal,
+            backOriginal,
+            dpi,
+            cardSize,
+            captureSource ?? "",
+            status,
+            sides,
+            duplicate,
+            sameAs,
+            secondLook,
+            protection,
+            miscut,
+            rescanBlocked ?? "",
+            hasPositionConflict ? "position_conflict" : "",
+            gradingStatus ?? "",
+            gradingConflict ?? "",
+            centeringLeftRight,
+            centeringTopBottom,
+            centeringWorst,
+            centringGrade,
+            cornersSeen,
+            backCornersSeen,
             currentCentering?.label ?? "",
             canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) ? "inspect" : "skip",
             hasLinkedScans ? "linked" : "",
             note,
+            feedCutBeforeEdit ?? "",
             centeringCropped ?? "",
             centeringInferred ?? "",
+            centeringConflict ?? "",
+            measurementHold ?? "",
+            repeatedMarginReview ?? "",
+            backingClearanceReview ?? "",
+            submissionEvidenceReview ?? "",
+            edgeReview,
+            cornerTipReview,
             mergedCornerSites ?? "",
             unverifiedCornerSites ?? "",
+            backingSites ?? "",
+            backingReview ?? "",
+            backingConflicts ?? "",
             frontBacking ?? "",
             backBacking ?? "",
             gradeReview?.action ?? "",
             gradeReview?.edgeStatus ?? "",
             gradeReview?.aiPaused.map(String.init) ?? "",
+            gradeReview?.frontCorners.map(String.init) ?? "",
+            gradeReview?.backCorners.map(String.init) ?? "",
+            gradeReview?.dpi.map { String($0) } ?? "",
         ]
     }
 
@@ -369,6 +441,95 @@ extension Card {
         guard unheldFaces, cornersSeen.isEmpty, backCornersSeen.isEmpty,
               gradeReview == nil, backingSites?.isEmpty != false else { return nil }
         return CenteringReadout(self)?.label
+    }
+}
+
+/// Tracks the latest front `/inspect` load for one detail view so card changes,
+/// sheet reloads, and out-of-order or failed fetches never restore stale geometry.
+public struct InspectOverlaySession: Sendable, Equatable {
+    public struct Request: Sendable, Equatable {
+        public let cardID: String
+        public let key: [String]
+        public let generation: UInt64
+    }
+
+    public struct Sample: Sendable, Equatable {
+        public let key: [String]
+        public let generation: UInt64
+        public let geometry: CardInspectGeometry
+    }
+
+    public enum Completion: Sendable, Equatable {
+        case ignored
+        case approved(CardInspectGeometry)
+        case unavailable
+    }
+
+    public private(set) var generation: UInt64 = 0
+    public private(set) var activeKey: [String] = []
+    public private(set) var sample: Sample?
+
+    public init() {}
+
+    /// Immediately clears any cached geometry and invalidates all earlier in-flight requests.
+    public mutating func invalidate(for key: [String] = []) {
+        generation &+= 1
+        activeKey = key
+        sample = nil
+    }
+
+    /// Starts a new load for `cardID` and `key`, immediately clearing prior geometry and
+    /// superseding any earlier in-flight request (even for the same `key`).
+    /// Returns `nil` when inspection should be skipped (offline or ineligible card).
+    public mutating func beginLoad(cardID: String, key: [String], canInspect: Bool) -> Request? {
+        invalidate(for: key)
+        guard canInspect, !cardID.isEmpty else { return nil }
+        return Request(cardID: cardID, key: key, generation: generation)
+    }
+
+    /// Applies the result of `request` only if it is still the latest active request and
+    /// `currentKey` has not changed. On failure (`geometry == nil`), keeps cached geometry
+    /// cleared and never restores any older sample.
+    @discardableResult
+    public mutating func finish(
+        _ request: Request,
+        geometry: CardInspectGeometry?,
+        currentKey: [String],
+        card: Card?
+    ) -> Completion {
+        guard request.generation == generation,
+              request.key == activeKey,
+              request.key == currentKey,
+              card?.cardId == request.cardID else {
+            return .ignored
+        }
+        guard let geometry else {
+            sample = nil
+            return .unavailable
+        }
+        sample = Sample(key: request.key, generation: request.generation, geometry: geometry)
+        if let verified = card?.checkedOverlay(geometry) {
+            return .approved(verified)
+        }
+        return .unavailable
+    }
+
+    /// Returns the raw geometry sample only when both generation and `currentKey` still match.
+    public func currentSample(for currentKey: [String]) -> CardInspectGeometry? {
+        guard let sample, sample.generation == generation, sample.key == currentKey else { return nil }
+        return sample.geometry
+    }
+
+    /// Returns verified overlay geometry for `card` only when both generation and `currentKey` match.
+    public func verifiedOverlay(for card: Card?, currentKey: [String]) -> CardInspectGeometry? {
+        guard let card, let geometry = currentSample(for: currentKey) else { return nil }
+        return card.checkedOverlay(geometry)
+    }
+
+    /// Returns the overlay notice for `card`, using cached geometry only when generation and key match.
+    public func overlayNotice(for card: Card?, currentKey: [String], hasLinkedScans: Bool) -> String? {
+        guard let card else { return nil }
+        return card.overlayNotice(for: currentSample(for: currentKey), hasLinkedScans: hasLinkedScans)
     }
 }
 

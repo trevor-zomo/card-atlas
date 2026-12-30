@@ -231,12 +231,68 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
         return (a, b)
     }
 
+    public static func roundHalfEven(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let floored = floor(value)
+        let frac = value - floored
+        if abs(frac - 0.5) < 1e-9 {
+            let n = Int(floored)
+            return n.isMultiple(of: 2) ? n : n + 1
+        }
+        return Int(value.rounded(.toNearestOrEven))
+    }
+
+    private var exactPixelRatios: (left: Double, top: Double)? {
+        guard left >= 0, right >= 0, top >= 0, bottom >= 0,
+              left > 0 || right > 0, top > 0 || bottom > 0 else { return nil }
+        let lrSum = Double(left) + Double(right)
+        let tbSum = Double(top) + Double(bottom)
+        guard lrSum > 0, tbSum > 0 else { return nil }
+        return (100.0 * Double(left) / lrSum, 100.0 * Double(top) / tbSum)
+    }
+
+    private static func legacyPlainAxisMatches(_ pct: Double, exact: Double, allowHalf: Bool) -> Bool {
+        let diff = abs(pct - exact)
+        let limit = allowHalf ? 0.5 + 1e-9 : 0.5 - 1e-9
+        guard diff <= limit else { return false }
+        return diff <= 0.050001 || roundHalfEven(pct) == roundHalfEven(exact)
+    }
+
+    /// Resolves a legacy plain payload's ratio convention (0...100 percentage vs 0...1 fraction)
+    /// against its visible pixel borders, using exact pixel banker's rounding on 1-decimal near-ties.
+    internal var resolvedLegacyPlain: (leftPct: Double, topPct: Double, leftSplit: Int, topSplit: Int, isFraction: Bool)? {
+        guard leftRatio.isFinite, topRatio.isFinite,
+              (0...100).contains(leftRatio), (0...100).contains(topRatio),
+              let exact = exactPixelRatios else { return nil }
+        let pctMatches = Self.legacyPlainAxisMatches(leftRatio, exact: exact.left, allowHalf: false)
+            && Self.legacyPlainAxisMatches(topRatio, exact: exact.top, allowHalf: false)
+        let lScaled = leftRatio * 100
+        let tScaled = topRatio * 100
+        let fracMatches = leftRatio <= 1 && topRatio <= 1
+            && Self.legacyPlainAxisMatches(lScaled, exact: exact.left, allowHalf: true)
+            && Self.legacyPlainAxisMatches(tScaled, exact: exact.top, allowHalf: true)
+        if pctMatches && (!fracMatches || max(abs(leftRatio - exact.left), abs(topRatio - exact.top)) <=
+                          max(abs(lScaled - exact.left), abs(tScaled - exact.top)) + 1e-9) {
+            let lFirst = Self.roundHalfEven(abs(leftRatio - exact.left) <= 0.050001 ? exact.left : leftRatio)
+            let tFirst = Self.roundHalfEven(abs(topRatio - exact.top) <= 0.050001 ? exact.top : topRatio)
+            return (leftRatio, topRatio, lFirst, tFirst, false)
+        }
+        guard fracMatches else { return nil }
+        let lFirst = Self.roundHalfEven(abs(lScaled - exact.left) <= 0.050001 ? exact.left : lScaled)
+        let tFirst = Self.roundHalfEven(abs(tScaled - exact.top) <= 0.050001 ? exact.top : tScaled)
+        return (lScaled, tScaled, lFirst, tFirst, true)
+    }
+
     public var displayLeftRight: String {
         if let split = Self.canonicalSplit(leftRight) {
             return "\(split.0)/\(split.1)"
         }
+        if observedBorders != true, framed != true, normalizedInferredEdge == nil,
+           let legacy = resolvedLegacyPlain {
+            return "\(legacy.leftSplit)/\(100 - legacy.leftSplit)"
+        }
         guard leftRatio.isFinite, (0...100).contains(leftRatio) else { return "" }
-        let first = Int(leftRatio.rounded(.toNearestOrEven))
+        let first = Self.roundHalfEven(leftRatio)
         return "\(first)/\(100 - first)"
     }
 
@@ -244,8 +300,12 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
         if let split = Self.canonicalSplit(topBottom) {
             return "\(split.0)/\(split.1)"
         }
+        if observedBorders != true, framed != true, normalizedInferredEdge == nil,
+           let legacy = resolvedLegacyPlain {
+            return "\(legacy.topSplit)/\(100 - legacy.topSplit)"
+        }
         guard topRatio.isFinite, (0...100).contains(topRatio) else { return "" }
-        let first = Int(topRatio.rounded(.toNearestOrEven))
+        let first = Self.roundHalfEven(topRatio)
         return "\(first)/\(100 - first)"
     }
 
@@ -278,53 +338,57 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
               observedBorders != false else {
             return false
         }
-        for edge in [normalizedInferredEdge, normalizedCroppedEdge, normalizedFeedEdge].compactMap({ $0 }) {
+        let inferred = normalizedInferredEdge
+        let cropped = normalizedCroppedEdge
+        let feed = normalizedFeedEdge
+        for edge in [inferred, cropped, feed].compactMap({ $0 }) {
             guard Self.borderEdges.contains(edge) else { return false }
         }
-        if normalizedInferredEdge != nil && normalizedCroppedEdge != nil { return false }
-        if uncertainEdge == true && (normalizedFeedEdge != nil || normalizedInferredEdge != nil || normalizedCroppedEdge != nil) {
+        if inferred != nil && cropped != nil { return false }
+        if uncertainEdge == true && (feed != nil || inferred != nil || cropped != nil) {
             return false
         }
-        if let feed = normalizedFeedEdge {
-            if let inferred = normalizedInferredEdge, inferred != feed { return false }
-            if let cropped = normalizedCroppedEdge, cropped != feed { return false }
+        if let feed {
+            if let inferred, inferred != feed { return false }
+            if let cropped, cropped != feed { return false }
         }
         let hasSplit = leftRight != nil || topBottom != nil
-        if observedBorders == true || hasSplit {
+        let isModern = observedBorders == true || hasSplit
+        if let inferred {
+            if framed == false { return false }
+            if isModern || feed != nil {
+                guard framed == true, feed == inferred else { return false }
+            }
+        }
+        if let cropped {
+            if framed == true { return false }
+            if isModern {
+                guard feed == cropped else { return false }
+            }
+        }
+        if feed != nil && inferred == nil && cropped == nil {
+            guard framed == true else { return false }
+        }
+        if isModern {
             guard let lSplit = Self.canonicalSplit(leftRight),
                   let tSplit = Self.canonicalSplit(topBottom),
-                  abs(leftRatio - Double(lSplit.0)) <= 0.5,
-                  abs(topRatio - Double(tSplit.0)) <= 0.5 else {
+                  abs((leftRatio * 10).rounded() - leftRatio * 10) < 1e-6,
+                  abs((topRatio * 10).rounded() - topRatio * 10) < 1e-6,
+                  abs(leftRatio - Double(lSplit.0)) <= 0.5 + 1e-9,
+                  abs(topRatio - Double(tSplit.0)) <= 0.5 + 1e-9 else {
                 return false
             }
-            if observedBorders == true {
-                if let inferred = normalizedInferredEdge {
-                    guard framed == true, normalizedFeedEdge == inferred else { return false }
-                }
-                if let cropped = normalizedCroppedEdge {
-                    guard framed != true, normalizedFeedEdge == cropped else { return false }
-                }
-                if normalizedFeedEdge != nil && normalizedInferredEdge == nil && normalizedCroppedEdge == nil {
-                    guard framed == true else { return false }
-                }
-                if framed != true {
-                    let exactLeft = 100.0 * Double(left) / Double(left + right)
-                    let exactTop = 100.0 * Double(top) / Double(top + bottom)
-                    guard abs((leftRatio * 10).rounded() - leftRatio * 10) < 1e-6,
-                          abs((topRatio * 10).rounded() - topRatio * 10) < 1e-6,
-                          abs(leftRatio - exactLeft) <= 0.050001,
-                          abs(topRatio - exactTop) <= 0.050001,
-                          Int(exactLeft.rounded(.toNearestOrEven)) == lSplit.0,
-                          Int(exactTop.rounded(.toNearestOrEven)) == tSplit.0 else {
-                        return false
-                    }
-                } else {
-                    guard abs((leftRatio * 10).rounded() - leftRatio * 10) < 1e-6,
-                          abs((topRatio * 10).rounded() - topRatio * 10) < 1e-6 else {
-                        return false
-                    }
+            if framed != true {
+                guard let exact = exactPixelRatios,
+                      abs(leftRatio - exact.left) <= 0.050001,
+                      abs(topRatio - exact.top) <= 0.050001,
+                      Self.roundHalfEven(exact.left) == lSplit.0,
+                      Self.roundHalfEven(exact.top) == tSplit.0 else {
+                    return false
                 }
             }
+        } else if framed != true && inferred == nil {
+            guard resolvedLegacyPlain != nil else { return false }
         }
         return true
     }

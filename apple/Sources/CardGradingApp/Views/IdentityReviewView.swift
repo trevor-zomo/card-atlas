@@ -46,6 +46,7 @@ private enum ReviewList: String, CaseIterable {
 private struct IdentityLookup: Equatable {
     let library, cardID, version, query: String
     let sharedImage: Bool
+    let pageDispute: Bool
     let attempt: Int
 }
 
@@ -115,7 +116,8 @@ struct IdentityReviewView: View {
         let row = current
         return IdentityLookup(library: store.collectionSource, cardID: row?.cardID ?? "", version: row?.version ?? "",
                               query: search.trimmingCharacters(in: .whitespacesAndNewlines),
-                              sharedImage: row?.sharedImage == true, attempt: attempt)
+                              sharedImage: row?.sharedImage == true, pageDispute: row?.pageDispute == true,
+                              attempt: attempt)
     }
     private var editable: Bool {
         current?.canEdit(detail?.item) == true
@@ -278,9 +280,8 @@ struct IdentityReviewView: View {
             ScrollView {
                 SectionCard(padding: 14) {
                     Text("Unsaved details").font(.heading)
-                    NoticeBanner(text: current?.sharedImage == true
-                        ? "Another card now shares this scan. Restore separate images before confirming."
-                        : "The scan changed. Check both sides again before confirming.", tone: .warn)
+                    NoticeBanner(text: current?.imageHoldMessage ??
+                        "The scan changed. Check both sides again before confirming.", tone: .warn)
                     Text([correction.year, correction.brand, correction.number, correction.player]
                         .filter { !$0.isEmpty }.joined(separator: " · "))
                         .font(.item).textSelection(.enabled)
@@ -333,12 +334,14 @@ struct IdentityReviewView: View {
     @ViewBuilder private func controls(_ info: IdentityDetail) -> some View {
         if info.item.sharedImage == true || current?.sharedImage == true {
             SectionCard(padding: 14) {
-                Text("Shared scan").font(.heading)
+                Text(info.item.pageDispute == true || current?.pageDispute == true
+                     ? "Check the original pair" : "Shared scan").font(.heading)
                 if let faces = info.sharedFaces {
                     Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
                 }
-                NoticeBanner(text: "These scans share a file. Check both cards and restore separate images before editing.",
-                             tone: .warn)
+                NoticeBanner(text: current?.matchesDetail(info.item) == true
+                    ? info.imageHoldMessage ?? "Check the original images before editing."
+                    : current?.imageHoldMessage ?? "Reload the current scan before editing.", tone: .warn)
                 if store.state.scanRepairs != nil {
                     Button("Compare scans", systemImage: "viewfinder") {
                         page = .repairs(cardID: info.item.cardID)
@@ -546,7 +549,8 @@ struct IdentityReviewView: View {
             let result = try await client.identityDetail(requested.cardID, query: requested.query)
             guard !Task.isCancelled && lookup == requested else { return }
             guard requested.cardID == result.item.cardID, requested.version == result.item.version,
-                  requested.sharedImage == (result.item.sharedImage == true) else {
+                  requested.sharedImage == (result.item.sharedImage == true),
+                  requested.pageDispute == (result.item.pageDispute == true) else {
                 problem = "The card changed. Reload it before confirming."
                 return
             }
@@ -554,7 +558,8 @@ struct IdentityReviewView: View {
             if !requested.sharedImage, detail == nil, let draft, draft.card.id == result.item.cardID {
                 correction = draft.identity(over: result.fields)
             }
-            if requested.query.isEmpty || detail == nil || requested.sharedImage != (detail?.item.sharedImage == true) {
+            if requested.query.isEmpty || detail == nil || requested.sharedImage != (detail?.item.sharedImage == true)
+                || requested.pageDispute != (detail?.item.pageDispute == true) {
                 checkedVersion = nil
                 detail = result
             }

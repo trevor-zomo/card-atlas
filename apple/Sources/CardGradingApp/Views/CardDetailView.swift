@@ -38,7 +38,8 @@ struct CardDetailView: View {
     // Inspector UI state
     @State private var activeStageSide: String = "front"
     @State private var stageMode: StageOverlayMode = .card
-    @State private var geometrySample: (key: [String], value: CardInspectGeometry)?
+    @State private var overlaySession = InspectOverlaySession()
+    @State private var geometryReloadRevision: UInt64 = 0
     @State private var loupeSide: String = "front"
     @State private var zoomedSide: String?
     @State private var zoomedCorner: CornerPosition?
@@ -84,22 +85,23 @@ struct CardDetailView: View {
         card?.hasLinkedScans(in: store.state.cards) ?? false
     }
 
-    private var geometryTaskKey: [String] {
+    private var geometryKey: [String] {
         [store.collectionSource, currentId, String(store.imageVersions[currentId] ?? 0),
          store.connectionStatus.isOnline ? "online" : "offline"]
             + (card?.inspectOverlayKey(hasLinkedScans: hasLinkedScans) ?? [])
     }
 
+    private var geometryTaskKey: [String] {
+        geometryKey + [String(geometryReloadRevision)]
+    }
+
     /// A hold can appear while the overlay or lightbox is open, before the next task runs.
     private var inspectGeometry: CardInspectGeometry? {
-        guard let sample = geometrySample, sample.key == geometryTaskKey else { return nil }
-        return card?.checkedOverlay(sample.value)
+        overlaySession.verifiedOverlay(for: card, currentKey: geometryKey)
     }
 
     private var overlayNotice: String? {
-        guard let card else { return nil }
-        let sample = geometrySample.flatMap { $0.key == geometryTaskKey ? $0.value : nil }
-        return card.overlayNotice(for: sample, hasLinkedScans: hasLinkedScans)
+        overlaySession.overlayNotice(for: card, currentKey: geometryKey, hasLinkedScans: hasLinkedScans)
     }
 
     var body: some View {
@@ -191,33 +193,33 @@ struct CardDetailView: View {
                             if !card.frontFile.isEmpty {
                                 Section("Front") {
                                     Button("Turn the front 90\u{00b0} left") {
-                                        Task { await store.rotateCard(card.cardId, side: "front", degrees: 270) }
+                                        rotateScan(card.cardId, side: "front", degrees: 270)
                                     }
                                     Button("Turn the front 90\u{00b0} right") {
-                                        Task { await store.rotateCard(card.cardId, side: "front", degrees: 90) }
+                                        rotateScan(card.cardId, side: "front", degrees: 90)
                                     }
                                     Button("Turn the front upside down") {
-                                        Task { await store.rotateCard(card.cardId, side: "front", degrees: 180) }
+                                        rotateScan(card.cardId, side: "front", degrees: 180)
                                     }
                                 }
                             }
                             if !card.backFile.isEmpty {
                                 Section("Back") {
                                     Button("Turn the back 90\u{00b0} left") {
-                                        Task { await store.rotateCard(card.cardId, side: "back", degrees: 270) }
+                                        rotateScan(card.cardId, side: "back", degrees: 270)
                                     }
                                     Button("Turn the back 90\u{00b0} right") {
-                                        Task { await store.rotateCard(card.cardId, side: "back", degrees: 90) }
+                                        rotateScan(card.cardId, side: "back", degrees: 90)
                                     }
                                     Button("Turn the back upside down") {
-                                        Task { await store.rotateCard(card.cardId, side: "back", degrees: 180) }
+                                        rotateScan(card.cardId, side: "back", degrees: 180)
                                     }
                                 }
                             }
                             if !card.frontFile.isEmpty && !card.backFile.isEmpty {
                                 Divider()
                                 Button("Swap front and back") {
-                                    Task { await store.swapCard(card.cardId) }
+                                    swapScans(card.cardId)
                                 }
                             }
                             Divider()
@@ -260,27 +262,17 @@ struct CardDetailView: View {
                 }
             }
             .task(id: geometryTaskKey) {
-                let key = geometryTaskKey
-                geometrySample = nil
-                if card?.currentCentering == nil, card?.isProtected == true || stageMode == .centering {
-                    stageMode = .card
-                }
-                guard card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true,
-                      store.connectionStatus.isOnline else { return }
-                let geometry = await store.loadInspectGeometry(cardId: currentId)
-                guard !Task.isCancelled, key == geometryTaskKey else { return }
-                if let geometry {
-                    geometrySample = (key, geometry)
-                    if card?.checkedOverlay(geometry) == nil && stageMode == .centering {
-                        stageMode = .card
-                    }
-                } else if stageMode == .centering {
+                await loadGeometry()
+            }
+            .onChange(of: geometryKey) { _, nextKey in
+                overlaySession.invalidate(for: nextKey)
+                if card?.currentCentering == nil && stageMode == .centering {
                     stageMode = .card
                 }
             }
             .onChange(of: store.collectionSource) { _, _ in dismiss() }
             .onChange(of: currentId) { _, _ in
-                geometrySample = nil
+                overlaySession.invalidate()
                 pendingDeletion = nil
                 activeStageSide = "front"
                 stageMode = .card
@@ -844,19 +836,53 @@ struct CardDetailView: View {
         reviewPage = .preview(.card(cardId))
     }
 
+    private func loadGeometry() async {
+        let key = geometryKey
+        let canInspect = card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true
+            && store.connectionStatus.isOnline
+        if card?.currentCentering == nil && stageMode == .centering {
+            stageMode = .card
+        }
+        guard let request = overlaySession.beginLoad(cardID: currentId, key: key, canInspect: canInspect) else {
+            if stageMode == .centering { stageMode = .card }
+            return
+        }
+        let geometry = await store.loadInspectGeometry(cardId: request.cardID)
+        guard !Task.isCancelled else { return }
+        if case .unavailable = overlaySession.finish(request, geometry: geometry, currentKey: geometryKey, card: card),
+           stageMode == .centering {
+            stageMode = .card
+        }
+    }
+
     private func reloadGeometry() {
-        geometrySample = nil
-        if card?.currentCentering == nil && stageMode == .centering { stageMode = .card }
-        guard card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true,
-              store.connectionStatus.isOnline else { return }
-        let cardId = currentId, key = geometryTaskKey
+        overlaySession.invalidate(for: geometryKey)
+        if (card?.currentCentering == nil
+            || card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) != true
+            || !store.connectionStatus.isOnline),
+           stageMode == .centering {
+            stageMode = .card
+        }
+        geometryReloadRevision &+= 1
+    }
+
+    private func rotateScan(_ cardId: String, side: String, degrees: Int) {
+        if side == "front" {
+            overlaySession.invalidate(for: geometryKey)
+            if stageMode == .centering { stageMode = .card }
+        }
         Task {
-            guard let geometry = await store.loadInspectGeometry(cardId: cardId),
-                  currentId == cardId, key == geometryTaskKey else { return }
-            geometrySample = (key, geometry)
-            if card?.checkedOverlay(geometry) == nil && stageMode == .centering {
-                stageMode = .card
-            }
+            await store.rotateCard(cardId, side: side, degrees: degrees)
+            if side == "front" && currentId == cardId { reloadGeometry() }
+        }
+    }
+
+    private func swapScans(_ cardId: String) {
+        overlaySession.invalidate(for: geometryKey)
+        if stageMode == .centering { stageMode = .card }
+        Task {
+            await store.swapCard(cardId)
+            if currentId == cardId { reloadGeometry() }
         }
     }
 

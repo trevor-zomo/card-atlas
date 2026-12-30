@@ -237,9 +237,11 @@ extension AppStore {
     /// A queue refresh can change ownership without changing either card record.
     public func sharedImageIssue(for id: String) -> String? {
         let item = state.home?.inbox?.items.first { $0.id == id && $0.needsSeparateImages }
-        guard item != nil || state.identityQueue?.items.contains(where: {
+        let held = state.identityQueue?.items.first {
             $0.id == id && $0.sharedImage == true
-        }) == true else { return nil }
+        }
+        guard item != nil || held != nil else { return nil }
+        if held?.pageDispute == true, let message = held?.imageHoldMessage { return "\(id) · \(message)" }
         let label = item?.sharedFaces.flatMap { $0.isEmpty ? nil : $0 } ?? id
         return "\(label) · Restore separate images before confirming the identity or linking scans."
     }

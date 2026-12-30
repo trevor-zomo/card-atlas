@@ -188,7 +188,7 @@ struct CardCenteringSectionView: View {
         let tbSplit = evidence.flatMap { CardLogic.parseCenteringSplit($0.topBottom) }
         // The gauges only show the split; the grade the centring allows is the server's.
         let gaugeTint: Color = {
-            guard let g = Int(card.centringGrade) else { return AppColors.muted }
+            guard let g = Int(card.centringGrade), (1...10).contains(g) else { return AppColors.muted }
             return g >= 10 ? AppColors.goodFill : (g >= 9 ? AppColors.goldFill : AppColors.warnFill)
         }()
 
@@ -286,6 +286,8 @@ private struct CenteringGaugeBar: View {
 
     var body: some View {
         let clampedPos = min(0.95, max(0.05, firstPercent / 100.0))
+        let firstRounded = CardInspectGeometry.roundHalfEven(firstPercent)
+        let secondRounded = 100 - firstRounded
 
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline) {
@@ -293,7 +295,7 @@ private struct CenteringGaugeBar: View {
                     .font(.note.weight(.semibold))
                     .foregroundStyle(AppColors.muted)
                 Spacer()
-                Text("\(Int(firstPercent.rounded())) / \(Int(secondPercent.rounded()))")
+                Text("\(firstRounded) / \(secondRounded)")
                     .font(.item.weight(.bold).monospacedDigit())
                     .foregroundStyle(AppColors.ink)
             }
@@ -329,11 +331,11 @@ private struct CenteringGaugeBar: View {
             .frame(height: 18)
 
             HStack {
-                Text("\(leadingTag) \(Int(firstPercent.rounded()))%")
+                Text("\(leadingTag) \(firstRounded)%")
                     .font(.fine.monospacedDigit())
                     .foregroundStyle(AppColors.muted)
                 Spacer()
-                Text("\(trailingTag) \(Int(secondPercent.rounded()))%")
+                Text("\(trailingTag) \(secondRounded)%")
                     .font(.fine.monospacedDigit())
                     .foregroundStyle(AppColors.muted)
             }

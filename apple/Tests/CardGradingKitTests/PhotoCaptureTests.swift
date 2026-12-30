@@ -499,6 +499,10 @@ struct CurrentCenteringTests {
         let tiny = try card(["centering_left_right": "1/99", "centering_worst": "99"])
         var measured = fresh
         measured.leftRatio = 0.8
+        // Mismatched pixels (46/54 vs 0.8%) must be rejected; authentic 0.8% pixels (1/124) stay in 0..<1% without *100 scaling.
+        #expect(tiny.currentCentering?.checkedOverlay(measured) == nil)
+        measured.left = 1
+        measured.right = 124
         #expect(tiny.currentCentering?.checkedOverlay(measured)?.leftRatio == 0.8)
         let missing = try JSONDecoder().decode(CardInspectGeometry.self, from: Data("""
         {"measured":true,"width":750,"height":1050,"left":3,"right":97,"top":51,"bottom":49,"top_ratio":51}
@@ -850,13 +854,425 @@ struct CurrentCenteringTests {
             ["centering_cropped": true], ["centering_cropped": NSNull()], ["centering_inferred": 1], ["centering_inferred": NSNull()],
             ["merged_corner_sites": true], ["merged_corner_sites": NSNull()], ["corner_sites_unverified": 1], ["corner_sites_unverified": NSNull()],
             ["measurement_hold": true], ["measurement_hold": NSNull()], ["centering_conflict": 1], ["backing_conflicts": true],
+            ["repeated_margin_review": true], ["repeated_margin_review": NSNull()],
+            ["backing_clearance_review": 1], ["backing_clearance_review": NSNull()],
+            ["submission_evidence_review": true], ["submission_evidence_review": NSNull()],
         ] {
             let item = try card(bad)
             #expect(item.currentCentering == nil)
             if bad["merged_corner_sites"] != nil || bad["corner_sites_unverified"] != nil ||
-                bad["measurement_hold"] != nil || bad["centering_conflict"] != nil || bad["backing_conflicts"] != nil {
+                bad["measurement_hold"] != nil || bad["centering_conflict"] != nil || bad["backing_conflicts"] != nil ||
+                bad["repeated_margin_review"] != nil || bad["backing_clearance_review"] != nil ||
+                bad["submission_evidence_review"] != nil {
                 #expect(item.aiGradingPaused)
             }
         }
+    }
+
+    @Test("Legacy half-percent ties, near-ties, and authentic 0..<1 ratios agree with server banker rounding without split-brain")
+    func legacyBankerRoundingAndSubOneRatios() throws {
+        // Exact half-percent ties (both percentage and 0..<1 fraction conventions) including IEEE-754 tricky values
+        // (0.545 * 100 = 54.50000000000001 -> 54, 0.575 * 100 = 57.49999999999999 -> 58, 58/42 & 56/44, 0.5% -> 0/100).
+        let tieCases: [(l: Int, r: Int, t: Int, b: Int, lrPct: Double, tbPct: Double, lrFrac: Double, tbFrac: Double,
+                        okLR: String, okTB: String, badLR: String, badTB: String)] = [
+            (105, 95, 121, 79, 52.5, 60.5, 0.525, 0.605, "52/48", "60/40", "53/47", "61/39"),
+            (109, 91, 115, 85, 54.5, 57.5, 0.545, 0.575, "54/46", "58/42", "55/45", "57/43"),
+            (117, 83, 111, 89, 58.5, 55.5, 0.585, 0.555, "58/42", "56/44", "59/41", "55/45"),
+            (123, 77, 105, 95, 61.5, 52.5, 0.615, 0.525, "62/38", "52/48", "61/39", "53/47"),
+            (1, 199, 100, 100, 0.5, 50.0, 0.005, 0.50, "0/100", "50/50", "1/99", "50/50"),
+            (3, 197, 100, 100, 1.5, 50.0, 0.015, 0.50, "2/98", "50/50", "1/99", "50/50"),
+        ]
+        for entry in tieCases {
+            let okWorst = String(max(
+                CardInspectGeometry.canonicalSplit(entry.okLR)!.0,
+                CardInspectGeometry.canonicalSplit(entry.okLR)!.1,
+                CardInspectGeometry.canonicalSplit(entry.okTB)!.0,
+                CardInspectGeometry.canonicalSplit(entry.okTB)!.1
+            ))
+            let badWorst = String(max(
+                CardInspectGeometry.canonicalSplit(entry.badLR)!.0,
+                CardInspectGeometry.canonicalSplit(entry.badLR)!.1,
+                CardInspectGeometry.canonicalSplit(entry.badTB)!.0,
+                CardInspectGeometry.canonicalSplit(entry.badTB)!.1
+            ))
+            let matching = try card([
+                "centering_left_right": entry.okLR, "centering_top_bottom": entry.okTB, "centering_worst": okWorst,
+            ])
+            let mismatched = try card([
+                "centering_left_right": entry.badLR, "centering_top_bottom": entry.badTB, "centering_worst": badWorst,
+            ])
+
+            for (lr, tb) in [(entry.lrPct, entry.tbPct), (entry.lrFrac, entry.tbFrac)] {
+                let geom = try decodeInspect([
+                    "measured": true, "width": 1528, "height": 2128,
+                    "left": entry.l, "right": entry.r, "top": entry.t, "bottom": entry.b,
+                    "left_ratio": lr, "top_ratio": tb,
+                ])
+                #expect(geom.measured && geom.canProjectGuides)
+                #expect(geom.displayLeftRight == entry.okLR && geom.displayTopBottom == entry.okTB)
+
+                let approved = try #require(matching.checkedOverlay(geom))
+                #expect(approved.displayLeftRight == entry.okLR && approved.displayTopBottom == entry.okTB)
+                #expect(matching.overlayNotice(for: geom) == nil)
+
+                #expect(mismatched.checkedOverlay(geom) == nil)
+                #expect(mismatched.overlayNotice(for: geom)?.contains("cannot verify") == true)
+            }
+        }
+
+        // Authentic 0..<1 percentage on BOTH axes (0.5% / 0.5%) stays percentage, while 0.005 / 0.005 scales to 0.5%.
+        let bothSubOnePct = try decodeInspect([
+            "measured": true, "width": 1528, "height": 2128,
+            "left": 1, "right": 199, "top": 1, "bottom": 199,
+            "left_ratio": 0.5, "top_ratio": 0.5,
+        ])
+        let bothSubOneFrac = try decodeInspect([
+            "measured": true, "width": 1528, "height": 2128,
+            "left": 1, "right": 199, "top": 1, "bottom": 199,
+            "left_ratio": 0.005, "top_ratio": 0.005,
+        ])
+        let zeroCard = try card(["centering_left_right": "0/100", "centering_top_bottom": "0/100", "centering_worst": "100"])
+        let fiftyCard = try card(["centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50"])
+        let approvedPct = try #require(zeroCard.checkedOverlay(bothSubOnePct))
+        #expect(approvedPct.leftRatio == 0.5 && approvedPct.topRatio == 0.5)
+        #expect(approvedPct.displayLeftRight == "0/100" && approvedPct.displayTopBottom == "0/100")
+        let approvedFrac = try #require(zeroCard.checkedOverlay(bothSubOneFrac))
+        #expect(abs(approvedFrac.leftRatio - 0.5) < 1e-9 && abs(approvedFrac.topRatio - 0.5) < 1e-9)
+        #expect(fiftyCard.checkedOverlay(bothSubOnePct) == nil && fiftyCard.checkedOverlay(bothSubOneFrac) == nil)
+
+        // Legacy plain near-ties (1-decimal ratio 60.5 / 0.605) resolve via exact pixel banker's rounding.
+        for (top, bottom, okTB, badTB) in [
+            (1210, 789, "61/39", "60/40"),
+            (1209, 790, "60/40", "61/39"),
+            (104, 94, "53/47", "52/48"),
+        ] {
+            let ratio = top == 104 ? 52.5 : 60.5
+            let okCard = try card([
+                "centering_left_right": "50/50", "centering_top_bottom": okTB,
+                "centering_worst": String(okTB.split(separator: "/")[0]),
+            ])
+            let badCard = try card([
+                "centering_left_right": "50/50", "centering_top_bottom": badTB,
+                "centering_worst": String(badTB.split(separator: "/")[0]),
+            ])
+            for (lr, tb) in [(50.0, ratio), (0.5, ratio / 100.0)] {
+                let geom = try decodeInspect([
+                    "measured": true, "width": 1528, "height": max(2128, top + bottom + 400),
+                    "left": 100, "right": 100, "top": top, "bottom": bottom,
+                    "left_ratio": lr, "top_ratio": tb,
+                ])
+                #expect(geom.measured && geom.canProjectGuides && geom.displayTopBottom == okTB)
+                #expect(okCard.checkedOverlay(geom)?.displayTopBottom == okTB)
+                #expect(badCard.checkedOverlay(geom) == nil)
+            }
+        }
+
+        // Legacy framed card (no observed_borders, framed: true) also agrees on banker's rounding and rejects mismatches.
+        let legacyFramed = try decodeInspect([
+            "measured": true, "width": 770, "height": 1062,
+            "framed": true,
+            "left": 30, "right": 30, "top": 215, "bottom": 35,
+            "left_ratio": 52.5, "top_ratio": 60.5,
+        ])
+        #expect(legacyFramed.measured && legacyFramed.canProjectGuides)
+        #expect(legacyFramed.displayLeftRight == "52/48" && legacyFramed.displayTopBottom == "60/40")
+        let framedMatch = try card(["centering_left_right": "52/48", "centering_top_bottom": "60/40", "centering_worst": "60"])
+        let framedWrong = try card(["centering_left_right": "53/47", "centering_top_bottom": "61/39", "centering_worst": "61"])
+        #expect(framedMatch.checkedOverlay(legacyFramed) == legacyFramed)
+        #expect(framedWrong.checkedOverlay(legacyFramed) == nil)
+    }
+
+    @Test("Payloads omitting observed_borders enforce pixel-vs-ratio and edge conflict validation while keeping supported legacy notices")
+    func missingObservedBordersValidation() throws {
+        let saved66 = try card(["centering_left_right": "50/50", "centering_top_bottom": "66/34", "centering_worst": "66"])
+        let saved60 = try card(["centering_left_right": "50/50", "centering_top_bottom": "60/40", "centering_worst": "60"])
+        let saved50 = try card(["centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50"])
+
+        let rejectedPayloads: [[String: Any]] = [
+            // Explicit framed:false + canonical splits contradicting 100/100 pixels (F63 A2)
+            [
+                "measured": true, "width": 1528, "height": 2128, "framed": false,
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_right": "50/50", "top_bottom": "66/34", "left_ratio": 50.0, "top_ratio": 66.0,
+            ],
+            // Omitted framed + canonical splits contradicting 100/100 pixels
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_right": "50/50", "top_bottom": "66/34", "left_ratio": 50.0, "top_ratio": 66.0,
+            ],
+            // Plain without observed_borders or canonical splits contradicting pixels
+            [
+                "measured": true, "width": 1528, "height": 2128, "framed": false,
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_ratio": 50.0, "top_ratio": 66.0,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_ratio": 50.0, "top_ratio": 66.0,
+            ],
+            // Wrong canonical tie-break / near-tie when observed_borders omitted
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "left": 100, "right": 100, "top": 105, "bottom": 95,
+                "left_right": "50/50", "top_bottom": "53/47", "left_ratio": 50.0, "top_ratio": 52.5,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2400,
+                "left": 100, "right": 100, "top": 1210, "bottom": 789,
+                "left_right": "50/50", "top_bottom": "60/40", "left_ratio": 50.0, "top_ratio": 60.5,
+            ],
+            // PSA 9 pixels (122/78 = 61.0%) claiming PSA 10 ratio (60.5 -> 60/40)
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "left": 100, "right": 100, "top": 122, "bottom": 78,
+                "left_ratio": 50.0, "top_ratio": 60.5,
+            ],
+            // Boundary flip on tie pixels (121/79 = 60.5% claiming 60.6 -> 61/39)
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "left": 100, "right": 100, "top": 121, "bottom": 79,
+                "left_ratio": 50.0, "top_ratio": 60.6,
+            ],
+            // Contradictory edge combinations without observed_borders (F63 A2)
+            [
+                "measured": true, "width": 770, "height": 1062,
+                "framed": true, "feed_edge": "top", "cropped_edge": "top",
+                "left": 30, "right": 30, "top": 215, "bottom": 35,
+                "left_ratio": 50.0, "top_ratio": 50.0,
+            ],
+            [
+                "measured": true, "width": 770, "height": 1062,
+                "framed": true, "cropped_edge": "top",
+                "left": 30, "right": 30, "top": 215, "bottom": 35,
+                "left_ratio": 50.0, "top_ratio": 50.0,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "framed": false, "feed_edge": "top", "inferred_edge": "top",
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_ratio": 50.0, "top_ratio": 50.0,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "framed": false, "inferred_edge": "top",
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_ratio": 50.0, "top_ratio": 50.0,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "feed_edge": "top", "inferred_edge": "top",
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_ratio": 50.0, "top_ratio": 50.0,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "feed_edge": "top",
+                "left": 100, "right": 100, "top": 100, "bottom": 100,
+                "left_ratio": 50.0, "top_ratio": 50.0,
+            ],
+            [
+                "measured": true, "width": 1528, "height": 2128,
+                "left": 100, "right": 100, "top": 52, "bottom": 64,
+                "left_right": "50/50", "top_bottom": "45/55",
+                "left_ratio": 50.0, "top_ratio": 44.8,
+                "cropped_edge": "top",
+            ],
+        ]
+        for payload in rejectedPayloads {
+            let geom = try decodeInspect(payload)
+            #expect(!geom.measured && !geom.canProjectGuides)
+            #expect(saved66.checkedOverlay(geom) == nil)
+            #expect(saved60.checkedOverlay(geom) == nil)
+            #expect(saved50.checkedOverlay(geom) == nil)
+        }
+
+        // Supported legacy cropped_edge plain scan and legacy framed inferred_edge scan still preserve non-projectable notices.
+        let legacyCropped = try decodeInspect([
+            "measured": true, "width": 1528, "height": 2030,
+            "left": 100, "right": 100, "top": 52, "bottom": 64,
+            "left_ratio": 50.0, "top_ratio": 44.8, "cropped_edge": "top",
+        ])
+        #expect(legacyCropped.measured && !legacyCropped.canProjectGuides)
+        #expect(saved66.checkedOverlay(legacyCropped) == nil)
+        #expect(saved66.overlayNotice(for: legacyCropped)?.contains("clipped on the top edge") == true)
+
+        let legacyFramedInferred = try decodeInspect([
+            "measured": true, "width": 770, "height": 880,
+            "framed": true, "inferred_edge": "top",
+            "left": 30, "right": 30, "top": 215, "bottom": 35,
+            "left_ratio": 50.0, "top_ratio": 50.0,
+        ])
+        #expect(legacyFramedInferred.measured && legacyFramedInferred.hasFabricatedBorders && !legacyFramedInferred.canProjectGuides)
+        #expect(saved50.checkedOverlay(legacyFramedInferred) == nil)
+        #expect(saved50.overlayNotice(for: legacyFramedInferred)?.contains("estimated") == true)
+    }
+
+    @Test("inspectOverlayKey invalidates on scale, backing, and mutable hold fields; same-pass rescan_blocked keeps genuine centering")
+    func inspectOverlayKeyScaleBackingAndHoldInvalidation() throws {
+        let baseFields: [String: Any] = [
+            "card_id": "F63-1", "front_file": "images/f.jpg", "back_file": "images/b.jpg",
+            "dpi": "300", "card_size": "standard", "capture_source": "scanner",
+            "backing_sites": "missing", "merged_corner_sites": "front top-left",
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+            "centring_grade": "10", "corners_seen": "4", "back_corners_seen": "4",
+            "grade_review": ["ai_paused": true, "action": "inspect", "front_corners": 4, "back_corners": 4, "dpi": 300],
+        ]
+        let base = try card(baseFields)
+        #expect(base.currentCentering == nil && base.canInspectFrontOverlay(hasLinkedScans: true))
+        let baseKey = base.inspectOverlayKey(hasLinkedScans: true)
+
+        // Every mutable scale, backing, centering, original-page, link, or hold field must invalidate inspectOverlayKey.
+        let allSites = "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right|back bottom-left|back bottom-right"
+        let mutations: [[String: Any]] = [
+            ["dpi": "600"],
+            ["card_size": "mini"],
+            ["capture_source": "photo"],
+            ["backing_sites": allSites],
+            ["backing_review": "back bottom-left"],
+            ["backing_conflicts": "front centering"],
+            ["front_original": "orig/front.tif"],
+            ["back_original": "orig/back.tif"],
+            ["load_id": "load-2"],
+            ["duplicate": "rescan"],
+            ["same_as": "F63-0"],
+            ["edge_review": "front top edge"],
+            ["corner_tip_review": "front top-left corner"],
+            ["centering_left_right": "52/48"],
+            ["centering_top_bottom": "60/40"],
+            ["centering_worst": "60"],
+            ["centring_grade": "9"],
+            ["corners_seen": "3"],
+            ["back_corners_seen": "3"],
+            ["feed_cut_before_edit": "cut"],
+            ["repeated_margin_review": "yes"],
+            ["backing_clearance_review": "yes"],
+            ["submission_evidence_review": "yes"],
+            ["grade_review": ["ai_paused": true, "action": "inspect", "front_corners": 3, "back_corners": 4, "dpi": 300]],
+            ["grade_review": ["ai_paused": true, "action": "inspect", "front_corners": 4, "back_corners": 4, "dpi": 600]],
+        ]
+        for change in mutations {
+            var updated = baseFields
+            updated.merge(change) { _, new in new }
+            let mutated = try card(updated)
+            #expect(mutated.inspectOverlayKey(hasLinkedScans: true) != baseKey)
+        }
+
+        // Unrelated metadata edits still preserve the key.
+        var unrelated = base
+        unrelated.triage = "submit"
+        unrelated.player = "WILLIE MAYS"
+        unrelated.ownGrade = "8"
+        #expect(unrelated.inspectOverlayKey(hasLinkedScans: true) == baseKey)
+
+        // Projection holds and invalid backing pages withhold centering; genuine same-pass rescan_blocked copies preserve it.
+        for holdKey in ["repeated_margin_review", "backing_clearance_review", "submission_evidence_review"] {
+            let held = try card([holdKey: "yes", "centring_grade": "10"])
+            #expect(held.aiGradingPaused && held.currentCentering == nil && !held.canInspectFrontOverlay())
+        }
+        for badBacking in [#"{"paired":false,"dpi":600}"#, #"{"paired":true,"dpi":300}"#,
+                           #"{"paired":true,"dpi":600,"issue":"padding"}"#, "{"] {
+            let held = try card(["dpi": "600", "front_backing": badBacking, "centring_grade": "10"])
+            #expect(held.currentCentering == nil)
+        }
+        let validBacked = try card([
+            "dpi": "600", "front_backing": #"{"paired":true,"dpi":600,"cut":false}"#,
+            "backing_sites": allSites, "centring_grade": "10",
+            "rescan_blocked": "Same feeder pass. Keep separate.",
+        ])
+        #expect(!validBacked.aiGradingPaused && validBacked.currentCentering?.label == "46/54 · 51/49")
+    }
+
+    @Test("InspectOverlaySession clears geometry during change/reload and never restores stale results after success or failure")
+    func overlaySessionClearsAndRejectsStaleResults() throws {
+        let cardA = try card([
+            "card_id": "A", "dpi": "300", "card_size": "standard",
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+        ])
+        let cardAChanged = try card([
+            "card_id": "A", "dpi": "600", "card_size": "mini",
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+        ])
+        let cardB = try card([
+            "card_id": "B", "dpi": "300",
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+        ])
+        let geom1 = try decodeInspect([
+            "measured": true, "observed_borders": true, "width": 1528, "height": 2128,
+            "left": 100, "right": 100, "top": 100, "bottom": 100,
+            "left_right": "50/50", "top_bottom": "50/50", "left_ratio": 50.0, "top_ratio": 50.0,
+        ])
+        let geom2 = try decodeInspect([
+            "measured": true, "observed_borders": true, "width": 1528, "height": 2128,
+            "left": 110, "right": 110, "top": 110, "bottom": 110,
+            "left_right": "50/50", "top_bottom": "50/50", "left_ratio": 50.0, "top_ratio": 50.0,
+        ])
+
+        var session = InspectOverlaySession()
+        func begin(_ id: String, _ key: [String], canInspect: Bool = true) throws -> InspectOverlaySession.Request {
+            let pending = session.beginLoad(cardID: id, key: key, canInspect: canInspect)
+            return try #require(pending)
+        }
+        func finish(
+            _ request: InspectOverlaySession.Request,
+            _ geometry: CardInspectGeometry?,
+            _ key: [String],
+            _ card: Card?
+        ) -> InspectOverlaySession.Completion {
+            session.finish(request, geometry: geometry, currentKey: key, card: card)
+        }
+
+        let keyA1 = cardA.inspectOverlayKey(hasLinkedScans: false)
+        let req1 = try begin("A", keyA1)
+        #expect(session.verifiedOverlay(for: cardA, currentKey: keyA1) == nil)
+        #expect(finish(req1, geom1, keyA1, cardA) == .approved(geom1))
+        #expect(session.verifiedOverlay(for: cardA, currentKey: keyA1) == geom1)
+
+        // 1. Key change (e.g. dpi/card_size updated) immediately hides old geometry even before invalidate().
+        let keyA2 = cardAChanged.inspectOverlayKey(hasLinkedScans: false)
+        #expect(keyA2 != keyA1)
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == nil)
+        let req2 = try begin("A", keyA2)
+        // Stale response for old key cannot overwrite active load.
+        #expect(finish(req1, geom1, keyA2, cardAChanged) == .ignored)
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == nil)
+
+        // 2. reloadGeometry on same key clears old geometry synchronously, supersedes in-flight request,
+        //    and on failure (nil) never restores prior geometry — even when an older request finishes late.
+        #expect(finish(req2, geom2, keyA2, cardAChanged) == .approved(geom2))
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == geom2)
+        let slowReload = try begin("A", keyA2)
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == nil)
+        let newerReload = try begin("A", keyA2)
+        #expect(finish(newerReload, nil, keyA2, cardAChanged) == .unavailable)
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == nil)
+        // Late success from superseded request MUST be ignored and MUST NOT restore geom1/geom2!
+        #expect(finish(slowReload, geom1, keyA2, cardAChanged) == .ignored)
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == nil)
+
+        // 3. Newer reload succeeds, then late superseded request completes (success or failure) -> ignored, newer stays intact!
+        let slowReload2 = try begin("A", keyA2)
+        let newerReload2 = try begin("A", keyA2)
+        #expect(finish(newerReload2, geom2, keyA2, cardAChanged) == .approved(geom2))
+        #expect(finish(slowReload2, geom1, keyA2, cardAChanged) == .ignored)
+        #expect(finish(slowReload2, nil, keyA2, cardAChanged) == .ignored)
+        #expect(session.verifiedOverlay(for: cardAChanged, currentKey: keyA2) == geom2)
+
+        // 4. Navigating A -> B -> A (same keyA1!) still rejects late response from visit 1.
+        let visit1 = try begin("A", keyA1)
+        let keyB = cardB.inspectOverlayKey(hasLinkedScans: false)
+        _ = try begin("B", keyB)
+        let visit2 = try begin("A", keyA1)
+        #expect(finish(visit1, geom1, keyA1, cardA) == .ignored)
+        #expect(session.verifiedOverlay(for: cardA, currentKey: keyA1) == nil)
+        #expect(finish(visit2, geom2, keyA1, cardA) == .approved(geom2))
+        #expect(session.verifiedOverlay(for: cardA, currentKey: keyA1) == geom2)
+
+        // 5. Synchronous invalidate during change clears geometry immediately and invalidates active requests.
+        let duringChange = try begin("A", keyA1)
+        session.invalidate(for: keyA1)
+        #expect(finish(duringChange, geom1, keyA1, cardA) == .ignored)
+        #expect(session.verifiedOverlay(for: cardA, currentKey: keyA1) == nil)
     }
 }
