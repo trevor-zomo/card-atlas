@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
 import uuid
 from collections.abc import Callable
 from http import HTTPStatus
@@ -114,8 +116,14 @@ def _rescan_versions(library, rows, ids: set[str]) -> dict[str, str]:
             copy_positions.require(library, rows, {cid, other}, proposed=[(cid, other)])
         except ApiError:
             continue
-        offered[cid] = ".".join(token for row in (by_id[cid], by_id[other])
-                                for token in (activity.version(row), identity_drafts.signature(library, row)))
+        # Keep the device review signature and the two primary row versions. Also bind
+        # every linked pass and the retained originals that are absent from that signature.
+        peers = _peer_versions(rows, by_id[cid])
+        files = reader_images.snapshot_files(library, rows, {cid, *peers})
+        evidence = hashlib.sha256(json.dumps((peers, files), sort_keys=True).encode()).hexdigest()
+        primary = [token for row in (by_id[cid], by_id[other])
+                   for token in (activity.version(row), identity_drafts.signature(library, row))]
+        offered[cid] = ".".join((*primary, evidence))
     return offered
 
 
@@ -285,7 +293,7 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
 
         _, participants = read_catalogue(app.library)
         target = next((r for r in participants if r["card_id"] == row.get("rescan_target")), None)
-        expected = version.split(".")[2:]
+        expected = version.split(".")[2:4]
 
     def check_source():
         _check_library(app, key, revision)
@@ -400,13 +408,15 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                         with app.lock:
                             _, rows = read_catalogue(app.library)
                             row = _current(app, batch, item, rescan=rescan, rows=rows)[cid]
-                            reader_images.verify_files(app.library, submitted_files[cid])
                             # Keep the card's own kept/archived originals and all comparison
                             # sources stable while the library lock is free, and again at commit.
                             peers = _peer_versions(rows, row)
+                            if peers != submitted_peers[cid]:
+                                raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
                             files, intact = media_guard_state(app.library, rows, set(peers)) if peers else ({}, ())
                             images = _files(app.library, row)
                             pre_observed = reader_images.ReadPair(app.library, row, images, lambda: None)
+                            reader_images.verify_files(app.library, submitted_files[cid])
                         repeat = _repeated(*images)
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
                         counts["skipped"] += 1
@@ -474,10 +484,14 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
     with app.lock:
         _check_library(app, key)
         app._require_idle_writer()
-        submitted = _current(app, batch, selected, rescan=rescan)
+        _, rows = read_catalogue(app.library)
+        submitted = _current(app, batch, selected, rescan=rescan, rows=rows)
+        # Guide preparation and starting the Mac reader can take time. A file or
+        # position changed during setup must not become the baseline for adoption.
+        submitted_peers = {cid: _peer_versions(rows, row) for cid, row in submitted.items()}
         submitted_files = {
-            cid: reader_images.snapshot_files(app.library, [row], {cid})
-            for cid, row in submitted.items()
+            cid: reader_images.snapshot_files(app.library, rows if peers else [submitted[cid]], {cid, *peers})
+            for cid, peers in submitted_peers.items()
         }
         # Job numbers restart with the server. Keep this receipt outside the feeder ID alphabet.
         return app.start("Read on this Mac", work, writes_catalogue=False, kind="identities", stoppable=True,

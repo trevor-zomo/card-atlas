@@ -3,6 +3,7 @@
 import copy
 import io
 import threading
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -153,6 +154,70 @@ def test_reader_keeps_the_whole_reviewed_copy_stable_through_commit(prepared, mo
         assert reviewed() == before
         assert not (root / "originals/A-front.jpg").exists()
         assert path.read_bytes() == replacement
+
+
+@pytest.mark.parametrize("change", ["target-kept", "peer-kept", "peer-face", "peer-record", "unrelated"])
+@pytest.mark.parametrize("stage", ["comparison", "directed-start", "bulk-start"])
+def test_local_read_preserves_the_displayed_comparison_and_queued_owners(prepared, monkeypatch, stage, change):
+    api, root = prepared, prepared.library
+    pending = stage != "bulk-start"
+    columns, cards = app.read_catalogue(root)
+    owner = cards[1 if pending else 0]
+    peer = dict(owner, card_id="R", batch="R", scanned_at="R", duplicate=duplicates.RESCAN, note="",
+                same_as=owner["card_id"], front_file="images/R-front.jpg", back_file="images/R-back.jpg")
+    Image.new("RGB", (180, 280), "maroon").save(root / peer["front_file"])
+    Image.new("RGB", (180, 280), "aqua").save(root / peer["back_file"])
+    app.write_catalogue(root, columns, [*cards, peer])
+    path = root / peer["front_file"]
+    if change in {"target-kept", "peer-kept", "unrelated"}:
+        other = cards[0 if pending else 1]
+        subject = {"target-kept": owner, "peer-kept": peer, "unrelated": other}[change]
+        path = root / "originals" / Path(subject["front_file"]).name
+        path.parent.mkdir(exist_ok=True)
+        Image.new("RGB", (180, 280), "steelblue").save(path)
+
+    def change_source():
+        if change == "peer-record":
+            cols, now = app.read_catalogue(root)
+            next(r for r in now if r["card_id"] == "R")["note"] = "Check this scan in person"
+            app.write_catalogue(root, cols, now)
+        else:
+            Image.new("RGB", (180, 280), "red").save(path)
+
+    readings = []
+    remeasured = []
+    monkeypatch.setattr(app_card_ops, "remeasure_groups", lambda *a, **kw: remeasured.append(True))
+    proposal = body(api) if pending else plan(api)
+    cid = "C" if pending else "A"
+    assert [i["card_id"] for i in proposal["targets"]] == [cid]
+    answer(monkeypatch, payload=PAIR | {"front_rotation": 0}, callback=lambda: readings.append(cid))
+    if stage == "comparison":
+        change_source()
+        if change != "unrelated":
+            assert body(api) != proposal
+            assert send(api, proposal)[0] == 409
+            assert not readings
+            return
+        assert body(api) == proposal
+    else:
+        original = reader_pipe.session
+
+        def start_reader(*args, **kwargs):
+            # Selection is already accepted. Simulate an outside edit before the first read.
+            change_source()
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(reader_pipe, "session", start_reader)
+
+    prior = next(r for r in rows(api) if r["card_id"] == cid)
+    assert (send(api, proposal) if pending else post(api, body=proposal))[0] == 200
+    job = wait(api)
+    if change == "unrelated":
+        assert readings == job.card_ids == [cid]
+    else:
+        assert not readings and not job.card_ids and not remeasured
+        assert next(r for r in rows(api) if r["card_id"] == cid) == prior
+        assert not identity_drafts.records(root)
 
 
 def test_directed_rescan_gets_its_own_local_read_but_never_links(prepared, monkeypatch):
