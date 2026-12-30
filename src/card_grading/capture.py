@@ -571,10 +571,43 @@ class PageAnalysis:
 
     @cached_property
     def protected(self) -> bool:
-        if self.declared or _is_one_card(*self.image.size, self.dpi):
-            return self.declared
-        return self._candidates[2] or (
-            self.light_feeder and protection.suspect_layer(self.pixels, self.feeder_mask, self.dpi))
+        if self.declared:
+            return True
+        if not _is_one_card(*self.image.size, self.dpi) and (
+                self._candidates[2] or (self.light_feeder and protection.suspect_layer(
+                    self.pixels, self.feeder_mask, self.dpi))):
+            return True
+        return self._possible_feeder_layer()
+
+    def _possible_feeder_layer(self) -> bool:
+        """A stripped or contradictory export may still show two independent boundaries.
+
+        Test only frames that fit the 110 by 100 mm scanner window, allowing a cropped
+        side margin. A nominal scale can veto grading. Never give it to the crop, the
+        page metadata, a measured dimension, or the backing assessment.
+        """
+        short, long = sorted(self.image.size)
+        for nominal in (300, 600):
+            if self.dpi and abs(self.dpi - nominal) <= 1:
+                continue
+            if not (scans.CARD_LONG_INCHES * nominal * (1 - CARD_SIZE_TOLERANCE)
+                    <= long <= (round(110 * nominal / 25.4) & ~7)
+                    and scans.CARD_SHORT_INCHES * nominal <= short <= round(100 * nominal / 25.4)):
+                continue
+            # A rotated page may have unobstructed strips on only one axis.
+            # No deskew, fill or interpolation is needed to inspect both.
+            for pixels in (self.pixels, self.pixels.transpose(1, 0, 2)):
+                backing = self.backing if pixels is self.pixels else _backing(pixels)
+                if backing is None or backing.colour.min() < FEEDER_BACKING_MIN:
+                    continue
+                mask = self.feeder_mask if pixels is self.pixels else feeder_card_mask(pixels, backing)
+                if protection.suspect_layer(pixels, mask, nominal):
+                    return True
+                rectangles, skipped = scans.find_cards(pixels, nominal, size_tolerance=CARD_SIZE_TOLERANCE)
+                if (len(rectangles) == 1 and not skipped
+                        and protection.nested(pixels, mask, rectangles[0], nominal, backing)):
+                    return True
+        return False
 
     def _enclosed(self, inner: tuple) -> bool:
         if not self.dpi and not self.declared:
