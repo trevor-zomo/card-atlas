@@ -1,13 +1,18 @@
 """Only the selected second pass can be read. Reading it never authorizes a copy decision."""
 
 import copy
+import io
 import threading
 
 import pytest
+from PIL import Image
 
 from card_grading import (
     activity,
     app,
+    app_card_ops,
+    app_cards,
+    capture,
     dashboard,
     duplicates,
     identity_drafts,
@@ -17,7 +22,8 @@ from card_grading import (
 )
 from test_device_review import READING, request, rows, snapshot
 from test_device_review import api as fixture_api
-from test_local_reader import PAIR, answer, plan, wait
+from test_local_reader import KEEP_ORIGINAL, PAIR, answer, plan, post, wait
+from test_review_archive_guards import _archive
 
 service = fixture_api
 JOIN = rescan_center.join
@@ -82,6 +88,71 @@ def test_finishing_a_mac_read_does_not_unlock_an_old_card_list(prepared, monkeyp
     assert later["jobs"]["work"]["card_ids"] == later["job"]["card_ids"] == ["C"]
     assert earlier["jobs"]["revision"] != later["jobs"]["revision"]
     assert after["candidates"] == ["B"] and not after.get("local_read_version")
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("change", ["working", "archive", "read-working", "read-archive", "none"])
+def test_reader_keeps_the_whole_reviewed_copy_stable_through_commit(prepared, monkeypatch, pending, change):
+    api, root = prepared, prepared.library
+    columns, cards = app.read_catalogue(root)
+    owner = cards[1 if pending else 0]
+    if change.endswith("archive"):
+        manifest, _ = _archive(root)
+        peer = rows(api)[0]
+        peer.update(card_code=owner.get("card_code", ""), player=owner.get("player", ""))
+        assert app_cards.intact_sources(root, peer)
+        path = manifest
+    else:
+        peer = dict(owner, card_id="R", batch="R", scanned_at="R",
+                    front_file="images/R-front.jpg", back_file="images/R-back.jpg")
+        path = root / peer["front_file"]
+        Image.new("RGB", (180, 280), "maroon").save(path)
+        Image.new("RGB", (180, 280), "aqua").save(root / peer["back_file"])
+    peer.update(duplicate=duplicates.RESCAN, same_as=owner["card_id"])
+    app.write_catalogue(root, columns, [*cards, peer])
+    called = []
+    event = activity._event
+    image = io.BytesIO()
+    Image.new("RGB", (180, 280), "teal").save(image, "JPEG")
+    replacement = b"{}" if change.endswith("archive") else image.getvalue()
+
+    def replace_peer(*args, **kwargs):
+        event(*args, **kwargs)
+        if not called:
+            called.append(True)
+            if change != "none":
+                path.write_bytes(replacement)
+
+    monkeypatch.setattr(capture, "keep_original", KEEP_ORIGINAL)
+    monkeypatch.setattr(app_card_ops, "remeasure_groups", lambda *a, **kw: None)
+    def replace_during_read():
+        called.append(True)
+        path.write_bytes(replacement)
+
+    reading = change.startswith("read-")
+    if not reading:
+        monkeypatch.setattr(activity, "_event", replace_peer)
+    answer(monkeypatch, payload=PAIR | {"front_rotation": 0 if pending else 90},
+           callback=replace_during_read if reading else None)
+    selected = body(api) if pending else plan(api)
+    assert [t["card_id"] for t in selected["targets"]] == (["C"] if pending else ["A"])
+
+    def reviewed():
+        return (rows(api), identity_drafts.records(root), activity.recent(root),
+                tuple((root / "images" / f"{cid}-{side}.jpg").read_bytes()
+                      for cid in ("A", "B", "C") for side in ("front", "back")))
+
+    before = reviewed()
+    assert (send(api, selected) if pending else post(api, body=selected))[0] == 200
+    job = wait(api)
+    assert called
+    if change == "none":
+        assert job.card_ids == (["C"] if pending else ["A"])
+    else:
+        assert not job.card_ids
+        assert reviewed() == before
+        assert not (root / "originals/A-front.jpg").exists()
+        assert path.read_bytes() == replacement
 
 
 def test_directed_rescan_gets_its_own_local_read_but_never_links(prepared, monkeypatch):

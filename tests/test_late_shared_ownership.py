@@ -467,6 +467,34 @@ def test_late_shared_owner_on_linked_rescan_rejects_and_rolls_back(env, monkeypa
     assert not [p for p in (root / "originals").rglob("*") if p.is_file() or p.is_symlink()]
 
 
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_edited_identity_must_not_drop_the_previous_rescan_check(env, monkeypatch, rotation):
+    api, rows = env
+    root = api.library
+    first, second = rows[:2]
+    first.update(ROSE, card_code="1975-TOPPS-320-ROSE", read_by="Mac")
+    second.update(ROSE, card_code=first["card_code"], same_as=first["card_id"], duplicate=duplicates.RESCAN)
+    app.write_catalogue(root, [], rows)
+    prior = _snapshot(root)
+    event, changed = activity._event, []
+
+    def replace(*args, **kwargs):
+        event(*args, **kwargs)
+        if not changed:
+            card(99).save(root / second["front_file"], quality=95)
+            changed.append(True)
+
+    monkeypatch.setattr(activity, "_event", replace)
+    with pytest.raises(app.ApiError) as error:
+        api.device_read_card(first["card_id"], AARON | dict(
+            read_by="Mac", front_rotation=rotation,
+            evidence=dict(front="HANK AARON", back="HANK AARON", number="1", warning="", sure=True, twin=False)))
+    assert changed and error.value.status == 409
+    assert _snapshot(root)[:4] == prior[:4]
+    assert (root / first["front_file"]).read_bytes() == prior[4][Path(first["front_file"])]
+    assert (root / second["front_file"]).read_bytes() != prior[4][Path(second["front_file"])]
+
+
 def test_upfront_shared_linked_rescan_blocks_identity_and_preserves_notes_inbox_separation_and_repairs(env):
     api, rows = env
     root = api.library

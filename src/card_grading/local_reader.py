@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import uuid
+from collections.abc import Callable
 from http import HTTPStatus
 from pathlib import Path
 
@@ -144,9 +145,11 @@ def _check_library(app, key: str, guide: str | None = None) -> None:
         raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
 
 
-def _current(app, batch: str, selected: dict[str, str], *, rescan: bool = False) -> dict[str, dict]:
+def _current(app, batch: str, selected: dict[str, str], *, rescan: bool = False,
+             rows: list[dict] | None = None) -> dict[str, dict]:
     """Require an unchanged selection at submission and recheck each pair around the slow Vision call."""
-    _, rows = read_catalogue(app.library)
+    if rows is None:
+        _, rows = read_catalogue(app.library)
     if rescan:
         if (len(selected) != 1 or _rescan_versions(app.library, rows, set(selected)) != selected
                 or any(r["card_id"] in selected and r.get("batch") != batch for r in rows)):
@@ -252,8 +255,21 @@ def _other_year(reading: dict, guide: checklist_search.Index) -> bool:
     return False
 
 
+def _peer_versions(rows: list[dict], row: dict) -> dict[str, str]:
+    """An identification may change the link to a pass that the reader never sees."""
+    cid = row["card_id"]
+    scope = {cid}
+    if duplicates.pending(row):
+        scope.add(row["rescan_target"])
+    peers = duplicates.linked_owners(rows, scope) - {cid}
+    if not peers:
+        return {}
+    return {r["card_id"]: activity.version(r) for r in rows if r["card_id"] in peers}
+
+
 def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payload: dict,
-           images: tuple[bytes, bytes], revision: str, guide: checklist_search.Index) -> tuple[str, bool]:
+           images: tuple[bytes, bytes], revision: str, guide: checklist_search.Index,
+           verify_peers: Callable[[], None] | None) -> tuple[str, bool]:
     """Use the same locked activity and media transactions as a read from an Apple client."""
     stamp = activity.version(row)
     pending = duplicates.pending(row)
@@ -263,21 +279,16 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         _, participants = read_catalogue(app.library)
         target = next((r for r in participants if r["card_id"] == row.get("rescan_target")), None)
         expected = version.split(".")[2:]
-        owners = duplicates.linked_owners(participants, {row["rescan_target"]})
-        files = reader_images.snapshot_files(app.library, participants, owners)
 
     def check_source():
         _check_library(app, key, revision)
+        if verify_peers is not None:
+            verify_peers()
         if pending:
             if (not target or not _paths(app.library, target)
                     or [activity.version(target), identity_drafts.signature(app.library, target)] != expected
                     or not intact_sources(app.library, target)):
                 raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
-            # The comparison can depend on a previous pass. Keep checking its
-            # owners even though this read only writes to the new pass.
-            activity.require_unshared(app.library, participants, owners)
-            identity_review.require_reader_pages(app.library, participants, owners)
-            reader_images.verify_files(app.library, files)
 
     def observed_pair():
         return reader_images.ReadPair(app.library, row, images, check_source)
@@ -359,6 +370,8 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
     destination = "Matches" if rescan else "Identification"
 
     def work(job: Job) -> str:
+        from card_grading.app_cards import media_guard_state
+
         job.at(STEP_READ, 0, total)
         job.card_ids = []
         counts = dict(identified=0, review=0, pricing=0, skipped=0, priced=0, manual=0)
@@ -377,7 +390,16 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                     _check_library(app, key, revision)
                     try:
                         with app.lock:
-                            row = _current(app, batch, item, rescan=rescan)[cid]
+                            _, rows = read_catalogue(app.library)
+                            row = _current(app, batch, item, rescan=rescan, rows=rows)[cid]
+                            # Keep the comparison sources stable while the library lock
+                            # is free, and again as the final evidence is committed.
+                            peers = _peer_versions(rows, row)
+                            verify_peers = None
+                            if peers:
+                                files, intact = media_guard_state(app.library, rows, set(peers))
+                                verify_peers = identity_review.commit_guard(
+                                    app.library, rows, set(peers), review_pages=True, files=files, intact=intact)
                             images = _files(app.library, row)
                         repeat = _repeated(*images)
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
@@ -396,14 +418,18 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                         with app.lock:
                             _check_library(app, key, revision)
                             try:
-                                current = _current(app, batch, item, rescan=rescan)[cid]
+                                _, rows = read_catalogue(app.library)
+                                current = _current(app, batch, item, rescan=rescan, rows=rows)[cid]
                                 if (activity.version(current) != activity.version(row)
+                                        or _peer_versions(rows, current) != peers
                                         or _files(app.library, current) != images):
                                     raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+                                if verify_peers is not None:
+                                    verify_peers()
                                 if job.stop.is_set():
                                     break
                                 result, priced = _store(app, key, cid, version, current, decision, payload,
-                                                        images, revision, index)
+                                                        images, revision, index, verify_peers)
                                 if result != "manual":
                                     job.card_ids.append(cid)
                                 counts[result] += 1

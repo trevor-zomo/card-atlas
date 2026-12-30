@@ -1009,6 +1009,10 @@ class CardOpsMixin:
                 raise ApiError("This card is in Identification. Confirm or edit the suggestion there.",
                                HTTPStatus.CONFLICT)
 
+            # The selected pair can turn in this transaction. Other passes
+            # must stay byte-for-byte intact, even if the new identity unlinks them.
+            peer_files, peer_archives = media_guard_state(self.library, rows, owners - {card_id})
+
             def retire_unsupported_quote() -> None:
                 # A repeat cannot validate an old quote when the guide has gained a competing edition.
                 # Check the saved evidence independently of the incoming suggestion.
@@ -1020,7 +1024,8 @@ class CardOpsMixin:
                         activity.commit(
                             self.library, "Updated prices", (columns, rows), kind="prices", focus=card_id,
                             before_commit=identity_review.commit_guard(
-                                self.library, rows, guarded, review_pages=True, observed=observed),
+                                self.library, rows, guarded, review_pages=True, observed=observed,
+                                files=peer_files, intact=peer_archives),
                             after_record=observed.committed_images if observed else None)
 
             # Work on a copy until both faces and any local checklist agree with the proposed identity.
@@ -1066,7 +1071,8 @@ class CardOpsMixin:
                     change = activity.commit(
                         self.library, "Check the scan pair", (columns, rows), focus=card_id,
                         before_commit=identity_review.commit_guard(
-                            self.library, rows, guarded, review_pages=True, observed=observed),
+                            self.library, rows, guarded, review_pages=True, observed=observed,
+                            files=peer_files, intact=peer_archives),
                         after_record=observed.committed_images if observed else None)
                     return self._card_result(row, rows) | {"activity_id": change}
                 if row.get("card_code"):
@@ -1153,13 +1159,19 @@ class CardOpsMixin:
                 measured = set()
                 if to_measure:
                     shared_before = activity.shared_images(self.library, rows)
+                    additional = identity_review.measured_targets(rows, to_measure, shared_before) - owners
+                    if additional:
+                        extra_files, intact = media_guard_state(self.library, rows, additional)
+                        peer_files.update(extra_files)
+                        peer_archives += intact
                     remeasure_groups(self.library, rows, to_measure, turned_groups=approvals, prior=before_rows)
                     measured = identity_review.measured_targets(rows, to_measure, shared_before)
-                guarded = identity_review.linked_owners(rows, {card_id} | measured)
+                guarded = owners | identity_review.linked_owners(rows, {card_id} | measured)
                 activity.commit(self.library, "Read card on device", (columns, rows), focus=card_id,
                                 subjects=[card_id], images=saved,
                                 before_commit=identity_review.commit_guard(
-                                    self.library, rows, guarded, review_pages=True, observed=observed, edited=saved),
+                                    self.library, rows, guarded, review_pages=True, observed=observed, edited=saved,
+                                    files=peer_files, intact=peer_archives),
                                 after_record=observed.committed_images if observed else None)
             if rotated:
                 with self._thumbnails_lock:
