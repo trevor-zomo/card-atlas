@@ -460,12 +460,33 @@ def measure_framed(image: Image.Image, start: str = "") -> Centering | None:
     return None if borders and borders.landmark_conflict else borders
 
 
+def frame_backing(pixels: np.ndarray, side: str, inset: int) -> bool:
+    """Distinguish backing just outside the paper from black rotation fill.
+
+    This check only determines whether a clipped width needs to be marked
+    inferred. It does not award a corner, a margin or a scanner receipt.
+    """
+    if inset <= 0:
+        return False
+    # Use the central part of the same edge as the print profiles. There
+    # may be fill further out, followed by a real band of scanner backing.
+    lines = pixels if side in ("top", "bottom") else pixels.transpose(1, 0, 2)
+    if side in ("right", "bottom"):
+        lines = lines[::-1]
+    width = lines.shape[1]
+    strip = lines[max(0, inset - 3):inset, 3 * width // 10:7 * width // 10]
+    low, high = strip.min(axis=2), strip.max(axis=2)
+    visible = (low >= DARK_BACKING_MIN) & (low < 250) & (high - low < CARD_COLOUR)
+    return bool(visible.size and visible.mean() >= .5)
+
+
 def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
     height, width = frame.brightest.shape
     white = frame.white(WHITE_BLUE)
     card = ((frame.spread > CARD_COLOUR) | (frame.brightest < CARD_DARK)) & (frame.brightest >= FILL_DARK)
     across, down = slice(int(width * 0.3), int(width * 0.7)), slice(int(height * 0.25), int(height * 0.75))
     borders, marks = {}, {}
+    made_up = ""
     for side, (white_share, card_share) in _profiles(down, across, white, card):
         surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * FRAME_SEARCH_FRACTION)
         edge = next((at for at in range(surround) if card_share[at] >= 0.5), None)
@@ -473,16 +494,15 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
             (at for at in range(edge, limit) if white_share[at] >= WHITE_LINE_FRACTION), None)
         # (the border at which the scan began may be all but gone, on a card that is off centre that way:
         # what the scan did not show of it is made up below)
-        clipped = side == start and edge == 0
+        clipped = side == start and edge is not None and not frame_backing(frame.pixels, side, edge)
+        if clipped:
+            made_up = side
         narrowest = 0 if clipped else max(MIN_BORDER_LINES, round(len(card_share) * MIN_BORDER_FRACTION))
         if line is None or line - edge < narrowest:
             return None
         marks[side] = (line - edge, line)
         borders[side] = float(line - edge)
 
-    # A duplex cutoff can concern only the back. Never replace a visible
-    # paper boundary with the design's nominal border, even on the feed side.
-    made_up = start if start and marks[start][0] == marks[start][1] else ""
     sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
     if made_up in ("left", "right"):
         borders[made_up] += max(0.0, FRAMED_SIDES_TO_ENDS * ends - sides)
@@ -573,7 +593,8 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
         if line is None and side in ("top", "bottom"):
             step = 1 if side == "top" else -1
             line = _sloping_frame(white[::step, across], dark[::step, across], edge, limit)
-        narrowest = 0 if side == start else max(MIN_BORDER_LINES, round(len(dark_share) * MIN_BORDER_FRACTION))
+        clipped = side == start and edge == 0
+        narrowest = 0 if clipped else max(MIN_BORDER_LINES, round(len(dark_share) * MIN_BORDER_FRACTION))
         if line is None or line - edge < narrowest:
             return None
         if side in ("left", "right") and line > edge and dark_share[max(edge, line - 10):line].mean() < 0.4:

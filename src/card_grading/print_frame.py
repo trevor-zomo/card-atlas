@@ -289,7 +289,7 @@ def _inspect(rgb, plan, candidates, *, stock=False):
     if len(candidates) > 1:
         return result | {"reason": "feed"}
     start = candidates[0] if candidates else ""
-    if layout in ("black", "color") and start and edges[start] > 0:
+    if layout in ("black", "color") and start and centering.frame_backing(rgb, start, edges[start]):
         start = ""
     estimate = _estimate(widths, layout, share, start)
     result.update(status="provisional", reason=None, inferred=estimate.made_up or None,
@@ -572,12 +572,18 @@ def check_front(image, plan, candidates, reference):
 
 
 def _header_conflict(image, plan, candidates, expected):
-    check = inspect(image, plan, candidates)
+    # A feed tie prevents inferring an edge. It does not prevent checking
+    # which end of the printed frame contains the header. Use the latter
+    # only to veto a conflicting reading, never to supply a replacement.
+    trial = () if len(candidates) > 1 else candidates
+    check = inspect(image, plan, trial)
     if (check.get("layout") != "color"
             or (check.get("top_share", expected) > .5) == (expected > .5)):
         return None
-    checked = _review(image, plan, candidates, check)
+    checked = _review(image, plan, trial, check)
     if checked["status"] == "provisional" and (expected > .5) != (checked["top_share"] > .5):
+        if len(candidates) > 1:
+            return inspect(image, plan, candidates) | {"status": "unresolved", "reason": "landmark", "conflict": True}
         checked["conflict"] = True
         return checked
     return None

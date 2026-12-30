@@ -726,7 +726,8 @@ class _Face:
     tilt: float | None
 
 
-def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str) -> _Face:
+def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering | None, start: str,
+                  *, ambiguous: bool = False) -> _Face:
     """Align once and share the same RGB pixels between centring and condition."""
     tilt, plan = boundary.measurement_plan(image, bool(start))
     face = BorderAnalysis(rgb.pixels(plan.apply(image) if plan else image))
@@ -736,7 +737,14 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
     elif start and not centring.framed and not centring.made_up:
         centring = replace(centring, cropped=start,
                            cropped_min=centring.cropped_min if centring.cropped == start else 0.0)
-    return _Face(face.pixels, centring, _outline(face, dpi, side, centring, start), plan, tilt)
+    outline = _outline(face, dpi, side, centring, start)
+    if ambiguous and centring and centring.made_up and not centring.landmark_conflict:
+        # Preserve the physical fits and wear. A design width from one
+        # hypothetical feed direction cannot support a condition estimate.
+        centring = None
+        if outline:
+            outline.centring = None
+    return _Face(face.pixels, centring, outline, plan, tilt)
 
 
 def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None, cut_off: bool = False,
@@ -749,7 +757,7 @@ def _look(image: Image.Image, dpi: float, side: str, centring: Centering | None,
         minimum = 50 if side == "front" else 100
         candidates = scan_start_candidates(image) if cut_off and min(image.size) >= minimum else ()
         start = candidates[0] if candidates else ""
-    face = _measure_face(image, dpi, side, centring, start)
+    face = _measure_face(image, dpi, side, centring, start, ambiguous=len(candidates) > 1)
     if review is not None:
         review.observe(image, side, dpi, face, candidates)
     outline = face.outline
@@ -833,7 +841,7 @@ def measure_boundary(image: Image.Image, dpi: float, side: str, cut_off: bool,
     """Return the view and its underlying measurements together so diagnostic overlays never refit the edges."""
     candidates = scan_start_candidates(image) if cut_off and min(image.size) >= 100 else ()
     start = candidates[0] if candidates else ""
-    face = _measure_face(image, dpi, side, None, start)
+    face = _measure_face(image, dpi, side, None, start, ambiguous=len(candidates) > 1)
     if review is not None:
         review.observe(image, side, dpi, face, candidates)
     outline, plan, tilt = face.outline, face.plan, face.tilt
