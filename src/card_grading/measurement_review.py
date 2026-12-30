@@ -769,6 +769,35 @@ def _prior_by_id(library: Path, prior: list[dict] | dict[str, dict] | None) -> d
     return {row["card_id"]: row for row in prior if row.get("card_id")}
 
 
+def unverified_separations(library, candidates: list[dict], rows: list[dict], prior) -> set[str]:
+    """A split is not confirmation of a working image that no longer matches its receipt."""
+    if not any(r.get(scan_backing.MEASURE_MEDIA) for r in candidates):
+        return set()
+    previous = _prior_by_id(library, prior)
+    earlier_groups = same_card(list(previous.values()))
+    current_groups = same_card(rows)
+    held = set()
+    for row in candidates:
+        cid = row["card_id"]
+        old = previous.get(cid)
+        if not old or cid not in earlier_groups:
+            continue
+        seal = old.get(scan_backing.MEASURE_MEDIA)
+        if not seal or seal != row.get(scan_backing.MEASURE_MEDIA):
+            continue
+        # A deliberate change of face, rotation or scale can require a new
+        # measurement. Keep the normal alignment checks for intact groups.
+        if any((row.get(k) or "") != (old.get(k) or "")
+               for k in ("front_file", "back_file", "dpi", "image_revision")):
+            continue
+        staying = {peer["card_id"] for peer in current_groups.get(cid, (row,))}
+        if all(peer["card_id"] in staying for peer in earlier_groups[cid]):
+            continue
+        if grader.measurement_key(library, old) not in scan_backing.receipt_parts(seal):
+            held.add(cid)
+    return held
+
+
 def _independent_review_members(library: Path, row: dict, current: dict | None = None, *, records=None,
                                 group: list[dict] | None = None, current_group: list[dict] | None = None,
                                 protected: set[str] | None = None) -> list[str]:

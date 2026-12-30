@@ -289,6 +289,15 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
         if any(scan_backing.assessment_key(s, member) in backing for s in blocked_prior):
             return True
 
+    valid = receipts_within_group(library, member, surviving, check_individual=True)
+    # A broken receipt is not authority to measure the file now on disk.
+    # When the loose scans could account for the recorded passes but their
+    # bytes no longer match, retain the old evidence for explicit review.
+    # The source and history checks above still retire a proven contributor.
+    if (preserve_tampered_own and not valid and media
+            and max(len(media), len(backing)) <= len(surviving)):
+        return False
+
     # An unresolved history entry cannot disambiguate a shared receipt.
     if rev and not rev_excludes_blocked and any(
         (media and s.get(scan_backing.MEASURE_MEDIA) == raw_media)
@@ -303,15 +312,12 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
     # Match the actual remaining participants, not a pool of every
     # historical stamp each of them could have earned. The backing and
     # working receipts must describe the same set of contributors.
-    if not receipts_within_group(library, member, surviving, check_individual=True):
+    if not valid:
         # When a protected peer departs, do not mistake a tampered working file
         # on an independently sealed scan for a grade derived from that peer;
         # withdrawing and remeasuring it would silently reaffirm the altered file.
-        if preserve_tampered_own and (
-            (rev_excludes_blocked and (not media or len(media) == len(run_before))
-             and (not backing or len(backing) == len(run_before)))
-            or (len(media) == 1 and len(backing) <= 1 and not rev)
-        ):
+        if (preserve_tampered_own and rev_excludes_blocked and (not media or len(media) == len(run_before))
+                and (not backing or len(backing) == len(run_before))):
             return False
         return True
 

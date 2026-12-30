@@ -253,6 +253,10 @@ def for_review(row: dict, hold: str = "") -> dict:
         # cannot supply the current inventory, price, or submission decision.
         row = row | {"card_code": "", "identify_note": reader_images.REVIEW,
                      "status": "needs_review", "price_unconfirmed": True}
+    if hold == scan_backing.RECHECK and row.get(scan_backing.MEASURE_MEDIA):
+        # An unconfirmed receipt is not current evidence of four intact
+        # corners. Keep measurements in history and out of active estimates.
+        return row | dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "") | {hold: "yes"}
     if hold == scan_backing.PROTECTED_PEER:
         # The loose pass can be measured again. Do not label its paper
         # protected or reuse readings that may come from a holder.
@@ -1179,6 +1183,7 @@ def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
     kept = measurement_review.preserved_decisions(
         library, candidates, rows=rows, prior=prior, protected=protected_shared, altered=altered,
     )
+    kept.update(measurement_review.unverified_separations(library, candidates, rows, prior))
     selected = [r for r in candidates if r["card_id"] not in preserve and r["card_id"] not in kept]
     if not selected:
         return
