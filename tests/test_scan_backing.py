@@ -395,7 +395,9 @@ def test_backed_wear_survives_a_lighter_reading_in_scanner_shadow(monkeypatch):
     by_image = {id(frame[0]): look for frame, look in zip(frames, readings, strict=True)}
 
     def look(scan, *_):
-        return {"front": (centre, clean), "back": (centre, by_image[id(scan[0])])}
+        back = by_image[id(scan[0])]
+        return {"front": (centre, clean, {scans.feed_edge(scan[0]): clean}),
+                "back": (centre, back, {scans.feed_edge(scan[1]): back})}
 
     monkeypatch.setattr(condition, "_look_pair", look)
     for order in (slice(None), slice(None, None, -1)):

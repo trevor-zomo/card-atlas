@@ -369,7 +369,7 @@ def _registered_frame(library, row, side, crop, turn):
     x, y = crop.width // 2, crop.height // 2
     h = round(1.375 * dpi)
     centre = crop.crop((x - dpi, y - h, x + dpi, y + h))
-    if defect_evidence.artwork_turns(Image.fromarray(frame.picture), centre) != turn:
+    if defect_evidence.artwork_turns(Image.fromarray(frame.picture), centre, fragments=False) != turn:
         return None
     return frame
 
@@ -386,7 +386,7 @@ def _face(library, pair, side, half_turn):
                 return None
         # An absent half-turn alone is inconclusive on blank or weakly printed faces.
         turns = 2 if half_turn else 0
-        if (defect_evidence.artwork_turns(a, b) != turns
+        if (defect_evidence.artwork_turns(a, b, fragments=False) != turns
                 or rescan_print.print_disagreement(a, scans.rotated_card(b, 180) if turns else b) is not False):
             return None
         first, second = (scan_backing.AXES.index(edge) for edge in markers)

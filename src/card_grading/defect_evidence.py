@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from card_grading import duplex, scans
+from card_grading import duplex, partial_artwork, scans
 
 COLOR = {"chipping", "discoloration", "scanner_shadow", "unclassified_marks"}
 WEAR = {"tip_wear", "rounding"}
@@ -31,16 +31,17 @@ def pixel_id(image: Image.Image) -> bytes:
     return hashlib.sha256(image.convert("RGB").tobytes()).digest()
 
 
-def artwork_turns(reference: Image.Image, candidate: Image.Image) -> int | None:
+def artwork_turns(reference: Image.Image, candidate: Image.Image, *, fragments: bool = True) -> int | None:
     """Counterclockwise quarter turns that put the print of a face the same way up as in another scan of it.
 
     None when that is not clear. Never evidence of the same copy. No two passes of a card are cut
     and tilted alike, so the middle of the print is looked for around its place, not only at it.
     """
-    return artwork_registration(reference, candidate)[0]
+    return artwork_registration(reference, candidate, fragments=fragments)[0]
 
 
-def artwork_registration(reference: Image.Image, candidate: Image.Image) -> tuple[int | None, bool]:
+def artwork_registration(reference: Image.Image, candidate: Image.Image, *,
+                         fragments: bool = True) -> tuple[int | None, bool]:
     """Return the turn, or distinguish a failed print match from insufficient interior detail."""
     size = tuple(max(1, round(side * ARTWORK_LONG / max(reference.size))) for side in reference.size)
     lies = [width > height for width, height in (reference.size, candidate.size)]
@@ -63,6 +64,10 @@ def artwork_registration(reference: Image.Image, candidate: Image.Image) -> tupl
         return turns, False
     # A uniform centre with a contrasting border cannot contradict a different scan.
     detailed = whole[y:size[1] - y, x:size[0] - x].std() >= 4
+    if detailed and fragments:
+        # A severe cut can cross the square aspect ratio without a turn.
+        if (turn := partial_artwork.fragment_turns(reference, candidate)) is not None:
+            return turn, False
     return None, bool(detailed)
 
 
@@ -71,7 +76,7 @@ def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi:
     """Only for already confirmed same-card rescans. Resolve turns without using defects."""
     if not (150 <= other_dpi <= 4800 and 150 <= dpi <= 4800):
         return None
-    turns = artwork_turns(reference, candidate)
+    turns = artwork_turns(reference, candidate, fragments=False)
     if turns is None:
         return None
     size = candidate.size[::-1] if turns % 2 else candidate.size
