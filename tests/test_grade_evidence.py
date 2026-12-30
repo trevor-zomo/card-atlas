@@ -94,7 +94,16 @@ def test_a_concentrated_estimate_cannot_fill_missing_tips(side, count):
     row = sample(**{field: count})
     review = check_provisional(row)
     assert review["ai_paused"] and review["prediction"] is review["within_one"] is None
-    assert review["ceiling"] == 9
+    if side == "front" and count not in ("1", "2", "3"):
+        # A historical result may still say nine. Suppress it on every
+        # current surface if it has no count of observed front corners.
+        assert review["ceiling"] is None and not review.get("evidence_limit")
+        assert row["condition_grade"] == "9"
+        view = app_cards.card_view(row)
+        assert not view["scan_grade"] and not view["condition_grade"]
+        assert view["centring_grade"] == "10"
+    else:
+        assert review["ceiling"] == 9
     assert review["level"] == "low"
     if count in ("0", "1", "2", "3"):
         assert review[side + "_corners"] == int(count)

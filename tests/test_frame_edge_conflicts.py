@@ -276,9 +276,24 @@ def test_tied_clipped_inverted_header_keeps_conflict_across_measurement_defects_
 def test_legitimate_upside_down_framed_card_controls_remain_unflagged(tmp_path, turn):
     upside_down = scans.rotated_card(card(), (180 + turn) % 360)
     back_intact = scans.rotated_card(paper(100, 100, reverse=True).resize(upside_down.size), turn)
-    intact = app_cards.measure_images([(upside_down, back_intact, True, 600)], 600)
+    intact = app_cards.measure_images([(upside_down, back_intact, False, 600)], 600)
     assert not intact.get(scan_backing.PRINT_CONFLICT)
-    assert prices.scan_grade(intact) == 9
+    assert intact["corners_seen"] == "4" and intact["back_corners_seen"] == "4"
+    assert prices.scan_grade(intact) == 10
+
+    edge = ("top", "right", "bottom", "left")[turn // 90]
+    marked_front, marked_back = upside_down.copy(), back_intact.copy()
+    scans.mark_edge(marked_front, edge)
+    scans.mark_edge(marked_back, edge)
+    single_cut = app_cards.measure_images([(marked_front, marked_back, True, 600)], 600)
+    assert not single_cut.get(scan_backing.PRINT_CONFLICT)
+    assert single_cut["corners_seen"] == "2" and prices.scan_grade(single_cut) == 9
+
+    tied_all = app_cards.measure_images([(upside_down, back_intact, True, 600)], 600)
+    assert not tied_all.get(scan_backing.PRINT_CONFLICT)
+    assert tied_all["corners_seen"] == "0" and tied_all["centering_worst"] == "58"
+    assert tied_all["condition_grade"] == "" and prices.scan_grade(tied_all) is None
+    assert tied_all[confidence.EDGE_COLUMN] == "[null,9]"
 
     two_tied = _tied_clipped_variants(upside_down)["two_tied_clipped"]
     back_tied = paper(100, 100, reverse=True).resize(two_tied.size)

@@ -743,9 +743,15 @@ def recorded_condition(row: dict) -> int | None:
 
 def condition_grade(row: dict) -> int | None:
     """Keep visible damage. An unsupported clean reading cannot establish a perfect condition."""
-    from card_grading import confidence
+    from card_grading import condition, confidence
 
     grade = recorded_condition(row)
+    # A legacy summary can predate confirmation across tied feed edges.
+    # Keep its stored observations and separate centering measurement, but
+    # do not project a high condition limit without an observed front tip.
+    if (grade and grade > condition.MAX_GRADE_FRONT_UNSEEN and "corners_seen" in row
+            and not confidence._count(row.get("corners_seen"))):
+        return None
     if grade == 10 and confidence.scan_record(row) and confidence.ai_issue(row):
         return None
     return grade

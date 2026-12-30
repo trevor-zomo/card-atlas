@@ -202,6 +202,11 @@ def _closer_look(outlook: prices.GradingOutlook, min_gain: float, finest_dpi: fl
         # An owner's grade can justify inspecting missing evidence, never credit a payout for it.
         own = prices.own_grade(row)
         cap = prices.scan_grade(row) or own
+        if (not cap and not (row.get("corners_seen") or "").strip()
+                and (prior := prices.recorded_condition(row)) and (center := prices.centring_grade(row))):
+            # A historical limit can prioritize missing measurements, but
+            # cannot supply a current condition estimate or grading gain.
+            cap = min(center, prior)
         if (not outlook.raw or not cap or row.get("ai_grade") or confidence.capture_issue(row)
                 or not any(grade <= min(cap, prices.ruled_out_above(row)) and (not own or grade == own)
                            and prices._price(row, column) >= outlook.raw + outlook.fee + min_gain

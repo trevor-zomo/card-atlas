@@ -107,11 +107,30 @@ def test_an_intact_frame_is_a_provisional_limit_only_when_no_tip_is_certain():
     front = card()
     back = paper(100, 100, reverse=True).resize(front.size)
     measured = app_cards.measure_images([(front, back, True, 600)], 600)
-    assert prices.scan_grade(measured) == 9
-    assert measured["corners_seen"] == "0" and "provisional limit only" in measured["condition_note"]
+    assert measured["corners_seen"] == "0" and measured["condition_grade"] == ""
+    assert prices.scan_grade(measured) is None and prices.centring_grade(measured) == 10
+    assert measured[confidence.EDGE_COLUMN] == "[null,9]"
     row = dict(measured, card_id="test", front_file="images/f", back_file="images/b", dpi="600",
                price_psa9="200", price_ungraded="1", note=capture.NOTE_CUT_OFF)
     assert not grader.batch_eligible(row)
-    assert confidence.review(row, 600, None)["ai_paused"]
+    rev = confidence.review(row, 600, None)
+    assert rev["ai_paused"] and rev["edge_status"] == "sensitive" and rev["ceiling"] is None
     view = app_cards.card_view(row)
     assert not view["submission_eligible"] and not view["worth_grading"] and not view["judged_grade"]
+
+    # A provisional defect at or below MAX_GRADE_FRONT_UNSEEN still caps the card provisionally.
+    worn_body = _wear_corner(front.crop((12, 12, front.width - 12, front.height - 12)), "top-left", 48,
+                             front.getpixel((0, 0)))
+    worn_front = ImageOps.expand(worn_body, 28, front.getpixel((0, 0)))
+    worn_back = paper(100, 100, reverse=True).resize(worn_front.size)
+    scans.mark_edge(worn_back, "top")
+    measured_worn = app_cards.measure_images([(worn_front, worn_back, True, 600)], 600)
+    assert measured_worn["corners_seen"] == "0" and measured_worn["condition_grade"] == "5"
+    assert prices.scan_grade(measured_worn) == 5
+    assert "provisional limit only" in measured_worn["condition_note"]
+    worn_row = dict(measured_worn, card_id="test-worn", front_file="images/f", back_file="images/b", dpi="600",
+                    price_psa9="200", price_ungraded="1", note=capture.NOTE_CUT_OFF)
+    assert not grader.batch_eligible(worn_row)
+    assert confidence.review(worn_row, 600, None)["ai_paused"]
+    worn_view = app_cards.card_view(worn_row)
+    assert not worn_view["submission_eligible"] and not worn_view["worth_grading"] and not worn_view["judged_grade"]

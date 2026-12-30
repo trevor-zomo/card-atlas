@@ -1429,11 +1429,13 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
         front_count = sum(site.startswith("front ") for site in sites)
         back_count = sum(site.startswith("back ") for site in sites) if "back" in bases else None
         grade = result.grade
-        # A full interior frame independently observed under every hypothesis
-        # can still set a provisional ceiling. A plain clipped border cannot.
-        fixed_frame = any(_fixed_frame(c) for c in fronts)
-        if not front_count and not fixed_frame and grade and grade > MAX_GRADE_FRONT_UNSEEN:
+        notes = tuple(n for n in result.notes if n != NOTE_CUT_OFF)
+        # Confirmed front centering does not confirm front corners. Without a
+        # confirmed front tip, only a measured defect at or below
+        # MAX_GRADE_FRONT_UNSEEN can set a condition ceiling.
+        if not front_count and grade and grade > MAX_GRADE_FRONT_UNSEEN:
             grade = None
+            notes = tuple(n for n in notes if not n.startswith("nothing found"))
         if grade == 10 and (front_count < 4 or back_count != 4):
             grade = 9
         actual = borders | {f"{site} corner" for site in sites}
@@ -1441,7 +1443,6 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
                 "orientation count. Check possible wear against the original.")
         if not front_count and grade:
             note += " This is a provisional limit only. No front tip is confirmed."
-        notes = tuple(n for n in result.notes if n != NOTE_CUT_OFF)
         if any(_too_many_choices(entries) for entries in side_entries.values()):
             grade = None
             notes = tuple(n for n in notes if not n.startswith("nothing found"))
@@ -1457,11 +1458,6 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     return replace(result, front_centrings=tuple(fronts), pass_corners=tuple(pass_corners),
                    landmark_conflicts=frozenset(landmark_conflicts),
                    conflicts=tuple(sorted(conflicts)), reviews=edge_review.columns(reviews))
-
-
-def _fixed_frame(centre: Centering | None) -> bool:
-    """The print frame itself must be independent of every feed hypothesis."""
-    return bool(centre and centre.framed and not (centre.made_up or centre.landmark_conflict or centre.tied_edges))
 
 
 def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_off: bool) -> Condition:
@@ -1483,10 +1479,10 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
               for side, look in looked.items() if look is None]
     grade: int | None
     front = seen.get("front")
-    frame_limit = front and front.provisional and _fixed_frame(front.centring)
-    if not front or front.centring is None or (not corners_seen and not frame_limit):
-        # With no measurable picture border, corner shape can still rule out
-        # high grades. Missing border evidence cannot support a high estimate.
+    if not front or front.centring is None or not corners_seen:
+        # With no confirmed front corners or no measurable picture border,
+        # measured defects can still rule out high grades, but missing front
+        # evidence cannot support a ceiling above MAX_GRADE_FRONT_UNSEEN.
         if corners_seen:
             notes.append("front corner shape only, the printed border could not be measured")
         grade = limits[0][0] if limits and limits[0][0] <= MAX_GRADE_FRONT_UNSEEN else None

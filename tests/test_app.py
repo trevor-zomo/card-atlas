@@ -2737,7 +2737,13 @@ def test_legacy_assess_protects_measurements_when_evidence_disappears(server, li
     state = call(server + "/api/state")[1]
     assert state["stale_measurements"] == 3
     assert state["stale_by_batch"] == {"box01": 3}
-    assert [(card["scan_grade"], card["corners_seen"]) for card in state["cards"]] == [("9", "")] * 3
+    # Preserve the old 9 for review, but never present it as a measured
+    # limit while the front observation count is unknown.
+    assert [(row["scan_grade"], row.get("corners_seen", "")) for row in app.read_catalogue(library)[1]] == [
+        ("9", "")] * 3
+    assert [(card["scan_grade"], card["corners_seen"]) for card in state["cards"]] == [("", "")] * 3
+    assert all(not card["condition_grade"] and not card["grading_gain"] and not card["worth_grading"]
+               and card["grade_review"]["ai_paused"] for card in state["cards"])
 
     # Blank new findings (or a missing front file) never erase an earlier limit, even on older clients.
     (library / "images/box01/box01-0003_front.jpg").unlink()
@@ -2861,6 +2867,12 @@ def test_the_closer_look_list_names_the_cards_whose_grade_is_open_and_unproven(s
     assert app.closer_look(unseen | {"own_grade": "9"}, settings, 300) == (
         "no corner of the front seen; scanned at 300 dpi only")
     assert app.closer_look(card | {"corners_seen": ""}, settings, 600) == "not measured yet"
+    assert not app.closer_look(card | {"corners_seen": "", "condition_grade": "7"}, settings, 600)
+    assert not app.closer_look(card | {"corners_seen": "", "price_psa9": "40.00"}, settings, 600)
+    for unsupported in ("", "0", "none", "5"):
+        probe = card | {"corners_seen": unsupported}
+        assert prices.condition_grade(probe) is None and prices.scan_grade(probe) is None
+        assert prices.GradingOutlook(probe, settings["fee"]).gain is None
     assert app.closer_look(card | {"corners_seen": "4"}, settings, 300) == "scanned at 300 dpi only"
     # all four corners at 600 dpi: what the scans can say has been said
     assert app.closer_look(card | {"corners_seen": "4"}, settings, 600) == ""
