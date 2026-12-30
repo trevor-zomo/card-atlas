@@ -1,6 +1,6 @@
 // A card's assigned location and its scan history are different coordinates.
 const storageDialog = $("storage-dialog");
-const storageFlow = {name:"storage", busy:false, displayed:"", page:"", stack:[], refresh:refreshStorage};
+const storageFlow = {name:"storage", busy:false, displayed:"", page:"", stack:[], serial:0, refresh:refreshStorage};
 const pullKinds = {review:"Review", aside:"Set aside", rescan:"Rescan", submit:"PSA queue", personal:"My picks"};
 const pullStates = {waiting:"To pull",pulled:"Pulled",returned:"Returned"};
 const storageOrder = () => new Map((state.home?.storage?.containers || []).flatMap(c => c.card_ids).map((id,i) => [id,i]));
@@ -43,7 +43,15 @@ function refreshStorage() {
   if (!storageDialog.open || flow.busy) return;
   if (!data) return storageDialog.close();
   recoveredReceipt(flow);
-  const key = [state.jobs?.revision,disconnected()].join("|");
+  const hand = (flow.page === "hand" || flow.page === "card") ? flow.options?.cid : "";
+  const handItem = hand && state.home?.inbox?.items?.find(i => i.card_id === hand);
+  const handIdentity = hand && identityQueue().items.find(i => i.card_id === hand);
+  const key = JSON.stringify([state.jobs?.revision, disconnected(),
+    hand && [sharedScanEntries(hand), handItem?.kind, handItem?.version,
+      handIdentity?.status, handIdentity?.version,
+      handItem?.target_id && [centerCards().get(handItem.target_id)?.edit_version,
+        sharedScanEntries(handItem.target_id),
+        identityQueue().items.some(i => i.card_id === handItem.target_id)]]]);
   if (flow.displayed && (flow.displayed === key || flow.page === "move")) {
     if (flow.page === "move") gateStorage();
     return;
@@ -53,6 +61,7 @@ function refreshStorage() {
   const search = document.activeElement?.id === "storage-search";
   const fresh = !flow.displayed;
   flow.displayed = key;
+  ++flow.serial;
   body.replaceChildren();
   actions.replaceChildren();
   $("storage-title").textContent = {boxes:"Boxes & binders",find:"Find a card",card:"Find this card",
@@ -156,13 +165,14 @@ function storageCard(body,actions,data,{cid}) {
   const index = box.card_ids.indexOf(cid);
   const copies = data.copies.find(g => g.card_ids.includes(cid));
   const pull = data.pulls.find(p => p.card_id === cid);
-  const item = state.home.inbox.items.find(i => i.card_id === cid);
+  const item = state.home?.inbox?.items?.find(i => i.card_id === cid);
+  const shared = (item && sharedScan(item)) || hasSharedScan(card);
   body.append(physicalHeading(card),
     h("div", {className:"shelf-label"},cardLocation(card),
       !card.location?.custom && h("small", {}, "Based on the original scan order.")),
     scanPair(card),
     h("div", {className:"continue-links"}, centerButton("Open card", () => showPhysicalCard(card)),
-      state.home.grading_center && centerButton("Inspect & compare grades", () => openGradingCenter(cid)),
+      state.home.grading_center && !shared && !isRescan(card) && centerButton("Inspect & compare grades", () => openGradingCenter(cid)),
       item && centerButton(reviewName(item.kind), () => {
         storageDialog.close();
         if (item.kind === "match") return showPair(card);
@@ -354,7 +364,7 @@ function storageWalk(body,actions,data,options) {
 }
 function storageHand(body,actions,data,{cid,returning}) {
   const card = centerCards().get(cid), held = data.pulls.find(p => p.card_id === cid && p.state === "pulled");
-  const item = state.home.inbox.items.find(i => i.card_id === cid);
+  const item = state.home?.inbox?.items?.find(i => i.card_id === cid);
   const next = centerButton(returning ? "Back to returns" : "Next card", storageBack, "primary");
   if (!card || !held) {
     body.append(centerText("This copy is no longer marked as pulled. Continue with the next card."));
@@ -370,8 +380,8 @@ function storageHand(body,actions,data,{cid,returning}) {
     body.append(scanPair(card),centerText(item?.reason || "Compare the scans with the card you’re holding."));
   }
   const controls = h("div",{className:"hand-tools"});
-  const shared = (item && sharedScan(item)) || (identity && sharedScan(identity));
-  if (item?.kind === "match") {
+  const shared = (item && sharedScan(item)) || (identity && sharedScan(identity)) || hasSharedScan(card);
+  if (item?.kind === "match" || isRescan(card)) {
     controls.append(centerButton("Compare scans", () => showPair(card)));
   } else {
     controls.append(centerButton("Compare & repair",() => openRepairs(cid,shared ? "pair" : item?.kind)));
@@ -379,9 +389,10 @@ function storageHand(body,actions,data,{cid,returning}) {
       controls.append(centerButton("Prepare rescan", () => showRescanSetup(card)));
       if (identity) controls.append(centerButton("Verify identity",() =>
         openIdentities(identity.status === "later" ? "later" : "active",cid)));
+      if (state.home.grading_center && card.card_code)
+        controls.append(centerButton("Inspect for grading",() => openGradingCenter(cid)));
     }
   }
-  if (state.home.grading_center && card.card_code) controls.append(centerButton("Inspect for grading",() => openGradingCenter(cid)));
   if (item && !item.later) controls.append(storageCommand("Review later",async () => {
     let saved = false;
     await saveFlow(storageFlow,() => api("/api/inbox",{library_key:state.home.source.key,card_id:cid,
@@ -438,4 +449,4 @@ $("storage-close").onclick = () => {
   else storageDialog.close();
 };
 storageDialog.oncancel = event => { if (storageFlow.busy) event.preventDefault(); };
-storageDialog.onclose = () => { if (!storageDialog.open) storageFlow.stack = []; };
+storageDialog.onclose = () => { if (!storageDialog.open) { storageFlow.stack = []; ++storageFlow.serial; } };

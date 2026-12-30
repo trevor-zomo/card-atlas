@@ -376,6 +376,7 @@ function drawMatches() {
     ...linked.map(c => row(c, "Original · " + centerCardLabel(byId.get(c.same_as)), "Compare scans")));
 }
 function pairSummary(card, side, includeCopy = true) {
+  if (card.measurement_hold) return "Previous measurement · Measure again from saved scans";
   const seen = side === "back" ? card.back_corners_seen : card.corners_seen;
   const count = seen === "" || seen == null ? card.grade_review?.[side + "_corners"] : seen;
   const limit = aiGradingPaused(card) ? "AI grading paused" : card.scan_grade ? "Scan limit " + card.scan_grade : count == null ? "Not measured yet" : "No scan limit";
@@ -554,7 +555,7 @@ function showPair(scan, otherCopies, initialFace = "") {
   // Retire every callback and the old readings before showing a new decision.
   const choice = () => {
     const match = deciding && centerMatches().find(m => m.card_id === scan.card_id);
-    return JSON.stringify([match?.target_id,match?.candidates]);
+    return JSON.stringify([match?.target_id, match?.candidates, sharedScanEntries(scan)]);
   };
   const initial = choice();
   const retire = () => {
@@ -602,10 +603,13 @@ function showPair(scan, otherCopies, initialFace = "") {
     placement.hidden = !hint;
     placement.replaceChildren(...(hint ? [hint] : []));
     if (linked) {
-      const evidence = linkedBacking(scan, original) && linkedBacking(original, original);
+      const pending = original?.measurement_hold || scan.measurement_hold;
+      const shared = sharedScanNotice(scan);
+      const evidence = pending || shared ? null : linkedBacking(scan, original) && linkedBacking(original, original);
       const count = evidence ? " · " + evidence.supported.length + "/8 supported" : "";
       saved.replaceChildren(h("strong", {}, cardTitle(original || scan)),
-        original ? "Saved result across linked scans · " + pairSummary(original, side, false) + count : "Original unavailable");
+        shared || (pending ? "Previous measurement · Measure again from saved scans" :
+          original ? "Saved result across linked scans · " + pairSummary(original, side, false) + count : "Original unavailable"));
       const alignedPair = hint && evidence && !manual.has(side);
       const note = centerText(alignedPair ? "This table shows only the two selected scans." :
         "Rows follow the displayed images. Match the artwork before comparing physical corners.");

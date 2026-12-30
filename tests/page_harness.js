@@ -4,7 +4,7 @@
 //
 //   bun tests/page_harness.js                  (temporary sample library, no server required)
 //   bun page_harness.js <app_static folder> <state.json> [--fail-first] [--first-card] [--library] [--edits] [--sync] [--bulk]
-//       [--local-reader] [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--identity-faces] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
+//       [--local-reader] [--cleanup] [--desk] [--review] [--grade-holds] [--protection] [--rescan] [--center] [--workspace] [--identity-faces] [--shared-review] [--collection] [--loads] [--feeder] [--paper] [--boundary <responses.json>] [--inspection <history.json>]
 //
 // The stand-in keeps what the scripts set on an element (hidden, value, textContent ...) and lets every
 // other thing they do to the page pass. ``--fail-first`` has the first request fail, as when the server
@@ -2183,7 +2183,8 @@ async function verifyPaperGuides() {
       {...linkedPass, repeated_margin_review:"yes"},
       {...linkedPass, backing_clearance_review:"yes"},
       {...linkedPass, backing_conflicts:"front centering"},
-      {...linkedPass, rescan_blocked:"Check feeder positions"},
+      {...linkedPass, position_conflict:true, rescan_blocked:"Check feeder positions"},
+      {...linkedPass, duplicate:"rescan", same_as:"orig-1", rescan_blocked:"Check feeder positions"},
       {...linkedPass, second_look:"review"},
     ]) {
       page.clipTest.heldCard = heldCard;
@@ -2191,6 +2192,34 @@ async function verifyPaperGuides() {
       assert.doesNotMatch(words($("centering-panel")), /PSA 10 ok|PSA 9 max|PSA 8 max|Centering allows/);
       assert.match(words($("centering-panel")), heldCard.protection ? /paused for protected cards/ : /Under review/);
     }
+    // Unlinked separate copy with rescan_blocked (same-pass copy) keeps its valid centering.
+    page.clipTest.samePassCopy = {...linkedPass, card_id:"same-pass-1", same_as:"orig-1", duplicate:"", second_look:"",
+      rescan_blocked:"orig-1 was in position 1 and same-pass-1 in position 2 of the same feeder pass. Keep those cards separate.",
+      centering_left_right:"50/50", centering_top_bottom:"50/50", centering_worst:"50", centring_grade:"10",
+      grade_review:{action:"inspect", edge_status:"clear", ai_paused:false}};
+    run('renderCenteringBars(clipTest.samePassCopy)');
+    assert.match(words($("centering-panel")), /Centering allows a 10.*50\s*\/\s*50.*PSA 10 ok/);
+    assert.doesNotMatch(words($("centering-panel")), /Under review/);
+
+    // Cached inspect protection, miscut, and print_frame.conflict suppress grade bands on unrefreshed cards.
+    for (const [payload, expectRe] of [
+      [{measured:false, width:1528, height:2128, protection:"reused"}, /Centering paused.*protected cards/],
+      [{measured:false, width:1528, height:2128, miscut:"review"}, /Centering paused.*miscut/],
+      [page.clipTest.conflictInspect, /Under review.*Saved centering is disputed.*Check orientation/],
+    ]) {
+      page.clipTest.inspectHold = payload;
+      run('inspectCache[inspectCacheKey(clipTest.samePassCopy)] = clipTest.inspectHold');
+      run('drawOverlay(clipTest.inspectHold, clipTest.samePassCopy); renderCenteringBars(clipTest.samePassCopy)');
+      assert.match(words($("centering-panel")), expectRe);
+      assert.doesNotMatch(words($("centering-panel")), /Centering allows|PSA 10 ok|PSA 9 max|PSA 8 max/);
+    }
+    run('delete inspectCache[inspectCacheKey(clipTest.samePassCopy)]');
+
+    // Partial axis preserves its measured split while showing the missing axis as Not measured.
+    page.clipTest.partialAxis = {...page.clipTest.samePassCopy, card_id:"partial-1", rescan_blocked:"",
+      centering_left_right:"50/50", centering_top_bottom:"", centering_worst:"50", centring_grade:"10"};
+    run('renderCenteringBars(clipTest.partialAxis)');
+    assert.match(words($("centering-panel")), /Left \/ Right.*50\s*\/\s*50.*PSA 10 ok.*Top \/ Bottom.*Not measured/);
     // Validate canonical splits, observed widths, feed markers and uncertain edges.
     {
       const tieCard = {card_id:"tie-525", front_file:"images/f.jpg", back_file:"images/b.jpg",
@@ -2266,8 +2295,13 @@ async function verifyPaperGuides() {
         {...tieInspect, left_right:"53/47"},
         {...tieInspect, uncertain_edge:true, feed_edge:"top"},
         {...tieInspect, feed_edge:"top"},
+        {...tieInspect, left:100, right:100, top:52, bottom:64, left_ratio:50.0, top_ratio:44.8,
+          left_right:"50/50", top_bottom:"45/55", cropped_edge:"top"},
+        {...page.clipTest.modernInferred, feed_edge:undefined},
         {...page.clipTest.modernInferred, cropped_edge:"top"},
         {...page.clipTest.modernInferred, feed_edge:"bottom"},
+        {measured:true, width:770, height:1062, framed:true, feed_edge:"top", cropped_edge:"top",
+          left:30, right:30, top:215, bottom:35, left_ratio:50.0, top_ratio:50.0},
       ]) {
         page.clipTest.badModern = badModern;
         run('drawOverlay(clipTest.badModern, clipTest.tieCard)');
@@ -2279,6 +2313,54 @@ async function verifyPaperGuides() {
       run('inspectCacheKey({...clipTest.clippedSingle, note:"edited"})'));
     assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
       run('inspectCacheKey({...clipTest.clippedSingle, centering_cropped:""})'));
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, centring_grade:""})'));
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, edge_review:"front top edge"})'));
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, dpi:"300"})'));
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, backing_sites:"missing"})'));
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, grade_review:{action:"inspect", ai_paused:true}})'));
+
+    // Stale in-flight loadOverlay must not overwrite newly arrived holds or poison inspectCache.
+    {
+      const savedCards = run('state.cards'), savedSelected = run('selected'), savedOverlay = run('overlayOn');
+      const savedFetch = page.fetch;
+      let releaseOverlay;
+      page.fetch = async (url, opts) => {
+        if (String(url).includes("/api/card/race-1/inspect"))
+          return {ok:true, status:200, json:async () => new Promise(resolve => { releaseOverlay = resolve; })};
+        return savedFetch(url, opts);
+      };
+      try {
+        page.clipTest.raceInitial = {card_id:"race-1", front_file:"images/f.jpg", back_file:"images/b.jpg",
+          centering_left_right:"50/50", centering_top_bottom:"50/50", centering_worst:"50", centring_grade:"10",
+          grade_review:{action:"none", edge_status:"clear", ai_paused:false}};
+        page.clipTest.raceHeld = {...page.clipTest.raceInitial, centring_grade:"",
+          edge_review:"front top edge at 50% from left",
+          grade_review:{action:"inspect", edge_status:"clear", ai_paused:true}};
+        run('state.cards = [clipTest.raceInitial]; selected = "race-1"; overlayOn = true');
+        const oldKey = run('inspectCacheKey(clipTest.raceInitial)');
+        const inflight = run('loadOverlay(clipTest.raceInitial)');
+        await settled();
+        run('state.cards = [clipTest.raceHeld]; renderCenteringBars(clipTest.raceHeld)');
+        assert.match(words($("centering-panel")), /Under review/);
+        releaseOverlay({measured:true, observed_borders:true, width:1528, height:2128,
+          left:100, right:100, top:100, bottom:100, left_ratio:50.0, top_ratio:50.0,
+          left_right:"50/50", top_bottom:"50/50"});
+        await inflight;
+        assert.match(words($("centering-panel")), /Under review/);
+        assert.doesNotMatch(words($("centering-panel")), /Centering allows|PSA 10 ok/);
+        assert.equal(run('inspectCache[' + JSON.stringify(oldKey) + ']'), undefined);
+      } finally {
+        page.fetch = savedFetch;
+        page.clipTest.savedCards = savedCards;
+        run('state.cards = clipTest.savedCards; selected = ' + JSON.stringify(savedSelected) +
+          '; overlayOn = ' + JSON.stringify(savedOverlay));
+      }
+    }
     delete page.clipTest;
   }
   assert.match(summary({backing_sites:"unverified"}), /Support unknown.*original Epson/);
@@ -2432,6 +2514,14 @@ async function verifyPaperGuides() {
       assert.equal(pageButtons(host).length, 2);
       assert.match(words(pageButtons(host)[0]), /one.*211 unverified rows/);
       assert.match(words(pageButtons(host)[1]), /two.*214 unverified rows/);
+      for (const held of [first, repeat]) {
+        held.measurement_hold = "yes";
+        const old = await show(1);
+        assert.match(old, /Previous measurement.*Measure again from saved scans/);
+        assert.doesNotMatch(old, /Saved result across linked scans|6\/8 supported|Selected pair ·/);
+        assert.equal(pageButtons(host).length, 0);
+        delete held.measurement_hold;
+      }
       const rotated = await show(2);
       assert.match(rotated, /Selected pair · 4\/4 back corners measured · 2 backed/);
       const complementary = ["","Backed","","Backed","JPEG review","","JPEG review",""];
@@ -5273,6 +5363,7 @@ function checkGuideTitles(run) {
     assert.equal(button(), undefined);
     assert.equal(button(body), undefined);
     assert.match(words(filters), /Read [0-9]+ missing/);
+    assert.match(words(button(filters,"batch")), /across all boxes/);
     assert.equal(words(button(body,"single")), "Read this card");
     queue.local_reader = true;
     await run("refresh()");
@@ -5280,10 +5371,15 @@ function checkGuideTitles(run) {
     assert.match(words(filters), /Apple Vision.*both sides.*library Mac.*stay there.*saved and priced automatically.*local guide.*review.*No AI grading or scanning/);
     assert.match(words(button(filters,"batch")), /with model/);
     assert.match(words(button(body,"single")), /with model/);
-    const oldBox = button();
+    const oldBox = button(), oldModelBox = button(filters, "batch"), oldSingle = button(body, "single");
     filters.children[0].value = "A";
     filters.children[0].onchange();
     await settled();
+    const beforeSelection = posts.length;
+    await oldModelBox.onclick();
+    await oldSingle.onclick();
+    assert.equal(posts.length, beforeSelection);
+    assert.match(words(button(filters, "batch")), /in this box/);
     await oldBox.onclick();
     assert.match(message(), /changed/);
     assert.match(words(button()), /2 unread/);
@@ -5570,6 +5666,10 @@ function checkGuideTitles(run) {
   }
   if ((flags.includes("--identity-faces") || flags.includes("--workspace")) && !errors.length) {
     await require("./identity_faces.js")({page, getElementById, words, timers, settled,
+      run:script => vm.runInContext(script, page)});
+  }
+  if ((flags.includes("--shared-review") || flags.includes("--identity-faces") || flags.includes("--workspace")) && !errors.length) {
+    await require("./shared_review_states.js")({page, getElementById, words, timers, settled,
       run:script => vm.runInContext(script, page)});
   }
   if (flags.length && feedRequests.length) report.feedRequests = feedRequests;

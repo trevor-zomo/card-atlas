@@ -116,8 +116,11 @@ function inspectCondition(area, side) {
 // Keep the compact condition panel and the full explanation on the same next step.
 function gradeActionButton(card, expanded = false) {
   const action = card.grade_review?.action;
-  if (action === "verify") return reviewButton("Check pair", () => openRepairs(card.card_id), "small primary");
-  if (card.protection) return null;
+  if (action === "verify") {
+    if (isRescan(card) || positionConflict(card)) return null;
+    return reviewButton("Check pair", () => openRepairs(card.card_id), "small primary");
+  }
+  if (card.protection || hasSharedScan(card)) return null;
   if (card.front_file && (action === "measure" || (!action && !card.scan_grade && !card.condition_note))) {
     return reviewButton("Measure scans", remeasureCard, "small primary");
   }
@@ -214,6 +217,7 @@ function originalButtons(card, evidence = null) {
 const primaryScanId = card => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id;
 function linkedBacking(card, first) {
   if (!card || !first || isRescan(first) || primaryScanId(card) !== first.card_id ||
+      card.measurement_hold || first.measurement_hold || hasSharedScan(card) ||
       card.protection || awaitingMatch(card) || cardEdits.has(card.card_id) || card.capture_source === "photo" ||
       card.rescan_blocked || positionConflict(card) || !card.grade_review?.action ||
       card.backing_sites !== first.backing_sites || card.backing_review !== first.backing_review) return null;
@@ -349,7 +353,7 @@ function scanBacking(card, includeRescan = false) {
 
 function renderCardReview(card) {
   const summary = gradeSummary(card), r = card.grade_review || {};
-  const needsPair = r.action === "verify", paused = aiGradingPaused(card);
+  const needsPair = r.action === "verify", paused = aiGradingPaused(card), shared = hasSharedScan(card);
   const {source, interval} = summary;
   const grade = needsPair ? null : summary.grade;
   const score = (label, value) => h("div", {className:"grade-reading"},
@@ -378,19 +382,20 @@ function renderCardReview(card) {
   const next = gradeActionButton(card);
   const paper = backingCoverage(card);
   const immediate = h("div", {className:"review-actions"});
-  if (needsPair && next) immediate.append(next);
-  else if (card.miscut) {
+  if (needsPair) {
+    if (next) immediate.append(next);
+  } else if (card.miscut) {
     if (card.miscut === "review") immediate.append(reviewButton("Mark as miscut", () => save({miscut:"marked"})));
     immediate.append(reviewButton("Clear flag", () => save({miscut:""})));
   } else if (card.protection) {
     const item = identityQueue().items.find(item => item.card_id === card.card_id);
-    if (item) immediate.append(reviewButton("Review identity",
+    if (item && !shared) immediate.append(reviewButton("Review identity",
       () => openIdentities(item.status === "later" ? "later" : "active", card.card_id), "small primary"));
     immediate.append(...originalButtons(card));
   } else if (next) {
     // Check the originals before deciding whether another pass is needed.
     if (!paper || r.action !== "rescan") immediate.append(next);
-  } else if (!paused && !card.ai_grade && card.front_file && state.grader?.reachable !== false) {
+  } else if (!paused && !shared && !card.ai_grade && card.front_file && state.grader?.reachable !== false) {
     const button = reviewButton(aiGradingCard ? "Grading…" : "Get AI grade", aiGradeCurrentCard);
     button.disabled = aiGradingCard;
     immediate.append(button);
@@ -441,7 +446,7 @@ function renderCardReview(card) {
           $("change-protection").focus();
         })));
   }
-  $("rescan-card").disabled = !card.batch || isRescan(card) || !!card.protection || !!card.grading_status;
+  $("rescan-card").disabled = !card.batch || isRescan(card) || !!card.protection || !!card.grading_status || shared;
   $("copy-links").replaceChildren();
   renderCopyLinks(card, $("copy-links"));
 }
@@ -511,7 +516,7 @@ function showRescanSetup(card) {
   if (!card || isRescan(card)) return;
   setupCard = card;
   setupLibrary = state.home?.source?.key;
-  const blocked = targetProblem(rescanTarget(card));
+  const blocked = targetProblem(rescanTarget(card)) || sharedScanNotice(card);
   const filesOnly = requiresNonFeeder(card);
   $("rescan-copy").textContent = "Find " + cardTitle(card) + " · " + locateCard(card) + ".";
   $("rescan-feeder").hidden = !state.scanner || filesOnly;
@@ -533,7 +538,9 @@ function prepareRescan(source, sessionCard, step) {
   if (!card || !sources.includes(source) || submitting || feedPosting || feedReview || preparedRescan?.job) return;
   const target = {...rescanTarget(card, step), source};
   if (!sessionCard && setupCard) target.library = setupLibrary;
-  const reason = targetProblem(target) || ((card.protection || card.grading_status) && fileAdvice) ||
+  const reason = targetProblem(target) ||
+    sharedScanNotice(card) ||
+    ((card.protection || card.grading_status) && fileAdvice) ||
     (source === "feeder" && (!state.scanner || requiresNonFeeder(card) || protectedDraft() || feedRecovery) && fileAdvice) ||
     (protectedImport(source) && "Import protected cards separately from second looks.") ||
     (photos.length && "Finish or clear your photo selection first.");

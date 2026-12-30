@@ -63,7 +63,7 @@ function makeElement(tag, id = "") {
   });
 }
 
-function createHarness() {
+function createHarness(apiImpl) {
   const byId = new Map();
   const $ = id => {
     if (!byId.has(id)) byId.set(id, makeElement("div", id));
@@ -75,6 +75,8 @@ function createHarness() {
       if (k === "className") {
         el.className = v;
         String(v).split(/\s+/).filter(Boolean).forEach(cls => el.classList.add(cls));
+      } else if (k === "disabled" || k === "hidden" || k === "checked" || k === "open") {
+        el[k] = !!v;
       } else {
         el.setAttribute(k, v);
       }
@@ -90,6 +92,13 @@ function createHarness() {
 
   const ctx = {
     $, h, svgEl, console,
+    api: apiImpl || (async () => { throw new Error("unexpected api call"); }),
+    toast: () => {},
+    canShowStage: (card, mode) => {
+      if (card?.protection && mode !== "card") return false;
+      if (mode === "centering") return !!card?.front_file && !card?.miscut;
+      return !!(card?.front_file || card?.back_file);
+    },
     PRICE_FIELDS: [],
     TRIAGE_OPTIONS: [],
     STAGE_MODES: [{ key: "card", label: "Card" }, { key: "centering", label: "Centering" }],
@@ -116,7 +125,7 @@ function createHarness() {
     stateRequest: 0,
     appliedRequest: 0,
     turns: {},
-    centerCards: () => new Map(),
+    centerCards: () => new Map(ctx.state.cards.map(c => [c.card_id, c])),
     nice: s => s ? s[0].toUpperCase() + s.slice(1) : "",
     allows: g => Number(g) >= 10 ? "a 10" : "a PSA " + g,
     scanVersion: c => c?.image_revision || "v1",
@@ -150,9 +159,9 @@ function findTag(node, tag) {
   ];
 }
 
-function runTest(name, fn) {
+async function runTest(name, fn) {
   try {
-    fn();
+    await fn();
     return { name, ok: true };
   } catch (err) {
     return { name, ok: false, error: err };
@@ -535,11 +544,13 @@ const tests = [
       ["dpi mismatch front_backing", { dpi: "600", front_backing: JSON.stringify({ paired: true, dpi: 300 }) }],
       ["padded back_backing", { back_backing: JSON.stringify({ paired: true, issue: "padding", dpi: 600 }) }],
       ["malformed front_backing JSON", { front_backing: "{" }],
-      ["rescan_blocked", { rescan_blocked: "Check feeder positions" }],
+      ["linked rescan with rescan_blocked", { duplicate: "rescan", same_as: "H-orig", rescan_blocked: "Check feeder positions" }],
+      ["position_conflict with rescan_blocked", { position_conflict: true, rescan_blocked: "Check feeder positions" }],
       ["position_conflict", { position_conflict: "yes" }],
       ["position_review", { position_review: "yes" }],
       ["pending second_look yes", { second_look: "yes" }],
       ["pending second_look review", { second_look: "review" }],
+      ["malformed centering_top_bottom", { centering_top_bottom: "60/60" }],
       ["repeated front/back file", { back_file: "images/f.jpg" }],
       ["disputed return conflict", { grading_status: "conflict" }],
       ["disputed return grading_conflict", { grading_conflict: "Check original" }],
@@ -644,10 +655,39 @@ const tests = [
       ["feed_edge null", { ...goodFramed, feed_edge: null, inferred_edge: undefined }],
       ["feed_edge mismatch inferred_edge", { ...goodFramed, feed_edge: "bottom", inferred_edge: "top" }],
       ["feed_edge mismatch cropped_edge", { ...goodPlain, feed_edge: "bottom", cropped_edge: "top" }],
+      ["modern cropped_edge missing feed_edge", {
+        ...goodPlain, left: 100, right: 100, top: 52, bottom: 64,
+        left_ratio: 50.0, top_ratio: 44.8, left_right: "50/50", top_bottom: "45/55",
+        cropped_edge: "top",
+      }],
+      ["modern cropped_edge empty feed_edge", {
+        ...goodPlain, left: 100, right: 100, top: 52, bottom: 64,
+        left_ratio: 50.0, top_ratio: 44.8, left_right: "50/50", top_bottom: "45/55",
+        feed_edge: "", cropped_edge: "top",
+      }],
+      ["modern inferred_edge missing feed_edge", { ...goodFramed, feed_edge: undefined }],
+      ["modern inferred_edge empty feed_edge", { ...goodFramed, feed_edge: "" }],
+      ["modern ratio more than 1 decimal place", { ...goodPlain, left_ratio: 52.55 }],
+      ["modern plain ratio outside 0.05 tolerance", {
+        ...goodPlain, left: 100, right: 100, left_ratio: 50.1, left_right: "50/50",
+      }],
       ["feed_edge on plain without cropped_edge", { ...goodPlain, feed_edge: "top" }],
       ["both inferred_edge and cropped_edge", { ...goodFramed, cropped_edge: "top" }],
       ["inferred_edge on plain", { ...goodPlain, inferred_edge: "top" }],
       ["modern framed with cropped_edge", { ...goodFramed, inferred_edge: undefined, cropped_edge: "top" }],
+      ["legacy omitting observed_borders with feed_edge", {
+        measured: true, width: 770, height: 1062, framed: true, feed_edge: "top", cropped_edge: "top",
+        left: 30, right: 30, top: 215, bottom: 35, left_ratio: 50.0, top_ratio: 50.0,
+      }],
+      ["legacy omitting observed_borders with uncertain_edge", {
+        measured: true, width: 1528, height: 2128, uncertain_edge: true,
+        left: 100, right: 100, top: 100, bottom: 100, left_ratio: 50.0, top_ratio: 50.0,
+      }],
+      ["legacy omitting observed_borders with fabricated plain split", {
+        measured: true, width: 1528, height: 2128, framed: false,
+        left: 100, right: 100, top: 100, bottom: 100,
+        left_right: "50/50", top_bottom: "66/34", left_ratio: 50.0, top_ratio: 66.0,
+      }],
       ["legacy partial left_right without top_bottom", {
         measured: true, width: 1528, height: 2128, left: 100, right: 100, top: 100, bottom: 100,
         left_ratio: 50.0, top_ratio: 50.0, left_right: "50/50",
@@ -660,6 +700,340 @@ const tests = [
       assert.equal($("center-svg").children.length, 0, `${label}: must draw no SVG guides`);
       assert.match($("overlay-hud").textContent, /invalid geometry/i, `${label}: HUD must report invalid geometry`);
     }
+
+    // Valid modern clipped plain border WITH matching feed_edge MUST be accepted.
+    const validModernCropped = {
+      measured: true, observed_borders: true,
+      width: 1528, height: 2128, left: 100, right: 100, top: 52, bottom: 64,
+      left_ratio: 50.0, top_ratio: 44.8, left_right: "50/50", top_bottom: "45/55",
+      feed_edge: "top", cropped_edge: "top",
+    };
+    const gCropped = ctx.validatedInspect(validModernCropped, card);
+    assert.ok(gCropped && gCropped.feed === "top" && gCropped.cropped === "top");
+
+    // Modern unmeasured uncertain_edge payload (ambiguous feed on framed card) renders amber HUD without guides.
+    ctx.drawOverlay({ measured: false, width: 770, height: 880, uncertain_edge: true }, card);
+    assert.equal($("center-svg").children.length, 0);
+    assert.match($("overlay-hud").textContent, /Feed edge uncertain/);
+    assert.equal($("overlay-hud").classList.contains("warn"), true);
+  }],
+
+  // ---- F63 (1): Blocked link attempt vs true measurement hold ----
+  ["unlinked_rescan_blocked_preserves_valid_original_centering", () => {
+    const { ctx, $ } = createHarness();
+    const validSamePassCopy = {
+      card_id: "Box-0017",
+      front_file: "images/Box-0017_front.jpg",
+      back_file: "images/Box-0017_back.jpg",
+      same_as: "Box-0003",
+      duplicate: "",
+      second_look: "",
+      rescan_blocked: "Box-0003 was in position 3 and Box-0017 in position 17 of the same feeder pass. Keep those cards separate.",
+      centering_left_right: "50/50",
+      centering_top_bottom: "50/50",
+      centering_worst: "50",
+      centring_grade: "10",
+      scan_grade: "10",
+      corners_seen: "4",
+      back_corners_seen: "4",
+      submission_eligible: true,
+      grade_review: { level: "high", ai_paused: false, action: "inspect", edge_status: "clear", front_corners: 4, back_corners: 4 },
+    };
+    const inspectOk = {
+      measured: true, observed_borders: true,
+      width: 1528, height: 2128, left: 100, right: 100, top: 100, bottom: 100,
+      left_ratio: 50.0, top_ratio: 50.0, left_right: "50/50", top_bottom: "50/50",
+    };
+
+    for (const unlinked of [validSamePassCopy, { ...validSamePassCopy, duplicate: "copy" }]) {
+      const savedState = ctx.savedCenteringState(unlinked);
+      assert.equal(savedState.held, false, "Blocked attempt to link separate copy must not hold original centering");
+      ctx.inspectCache[ctx.inspectCacheKey(unlinked)] = inspectOk;
+      ctx.drawOverlay(inspectOk, unlinked);
+      ctx.renderCenteringBars(unlinked);
+      const panelText = words($("centering-panel"));
+      assert.match(panelText, /Centering allows a 10.*50 \/ 50.*PSA 10 ok/);
+      assert.doesNotMatch(panelText, /Under review/);
+      assert.doesNotMatch($("overlay-hud").textContent, /Saved centering under review/);
+      assert.equal($("overlay-hud").classList.contains("warn"), false);
+    }
+
+    // True holds remain held even with valid-looking centering ratios.
+    for (const [label, heldCopy] of [
+      ["position_conflict", { ...validSamePassCopy, position_conflict: true }],
+      ["position_review", { ...validSamePassCopy, position_review: { members: ["Box-0003", "Box-0017"], counted: ["Box-0003", "Box-0017"], unassigned: [] } }],
+      ["linked_rescan_blocked", { ...validSamePassCopy, duplicate: "rescan" }],
+      ["pending_second_look", { ...validSamePassCopy, second_look: "review" }],
+      ["backing_positions", { ...validSamePassCopy, backing_sites: "positions" }],
+    ]) {
+      assert.equal(ctx.savedCenteringState(heldCopy).held, true, `${label} must remain held`);
+      ctx.renderCenteringBars(heldCopy);
+      assert.match(words($("centering-panel")), /Under review/, label);
+      assert.doesNotMatch(words($("centering-panel")), /PSA 10 ok|Centering allows/, label);
+    }
+  }],
+
+  // ---- F63 (2): inspectCacheKey mutable fields + loadOverlay race safety ----
+  ["inspect_cache_key_and_load_overlay_stale_response_guards", async () => {
+    const base = {
+      card_id: "C-race",
+      front_file: "images/f.jpg",
+      back_file: "images/b.jpg",
+      dpi: "600",
+      card_size: "standard",
+      edit_version: "v1",
+      centering_left_right: "50/50",
+      centering_top_bottom: "50/50",
+      centering_worst: "50",
+      centring_grade: "10",
+      backing_sites: "",
+      grade_review: { action: "none", edge_status: "clear", ai_paused: false },
+    };
+
+    // Mutable server/hold/scale/backing fields must each invalidate inspectCacheKey.
+    {
+      const { ctx } = createHarness();
+      const k0 = ctx.inspectCacheKey(base);
+      assert.ok(k0.startsWith("C-race|"));
+      assert.equal(ctx.inspectCacheKey(null), "");
+      for (const [label, patch] of [
+        ["centring_grade empty", { centring_grade: "" }],
+        ["centring_grade null", { centring_grade: null }],
+        ["centring_grade omitted", (() => { const c = { ...base }; delete c.centring_grade; return c; })()],
+        ["edge_review", { edge_review: "front top edge at 50% from left" }],
+        ["corner_tip_review", { corner_tip_review: "front top-left corner" }],
+        ["grade_review ai_paused", { grade_review: { ...base.grade_review, ai_paused: true } }],
+        ["grade_review action", { grade_review: { ...base.grade_review, action: "verify" } }],
+        ["grade_review edge_status", { grade_review: { ...base.grade_review, edge_status: "sensitive" } }],
+        ["grade_review null", { grade_review: null }],
+        ["dpi", { dpi: "300" }],
+        ["card_size", { card_size: "mini" }],
+        ["backing_sites", { backing_sites: "missing" }],
+        ["front_backing", { front_backing: JSON.stringify({ paired: true, dpi: 600 }) }],
+        ["back_backing", { back_backing: JSON.stringify({ paired: false, dpi: 600 }) }],
+        ["backing_conflicts", { backing_conflicts: "front centering" }],
+        ["back_file", { back_file: "images/b2.jpg" }],
+        ["edit_version", { edit_version: "v2" }],
+        ["position_conflict", { position_conflict: true }],
+        ["shared_image", { shared_image: true }],
+        ["duplicate", { duplicate: "rescan" }],
+        ["second_look", { second_look: "review" }],
+        ["grading_status", { grading_status: "conflict" }],
+      ]) {
+        const mutated = patch.card_id ? patch : { ...base, ...patch };
+        assert.notEqual(ctx.inspectCacheKey(mutated), k0, `inspectCacheKey must change for ${label}`);
+      }
+      // Distinguish absent vs null for centring_grade and grade_review.
+      const withoutGrade = { ...base }; delete withoutGrade.centring_grade;
+      assert.notEqual(ctx.inspectCacheKey(withoutGrade), ctx.inspectCacheKey({ ...base, centring_grade: null }));
+      const withoutReview = { ...base }; delete withoutReview.grade_review;
+      assert.notEqual(ctx.inspectCacheKey(withoutReview), ctx.inspectCacheKey({ ...base, grade_review: null }));
+    }
+
+    // Race 1 (F63 W2): background refresh delivers a hold while loadOverlay is in flight.
+    {
+      let resolveInspect;
+      const { ctx, $ } = createHarness(() => new Promise(resolve => { resolveInspect = resolve; }));
+      ctx.state.cards = [base];
+      ctx.selected = "C-race";
+      ctx.overlayOn = true;
+
+      const oldKey = ctx.inspectCacheKey(base);
+      const inflight = ctx.loadOverlay(base);
+
+      const heldUpdate = {
+        ...base,
+        centring_grade: "",
+        edge_review: "front top edge at 50% from left",
+        grade_review: { action: "inspect", edge_status: "clear", ai_paused: true },
+      };
+      ctx.state.cards = [heldUpdate];
+      ctx.renderCenteringBars(heldUpdate);
+      assert.match(words($("centering-panel")), /Under review/);
+
+      resolveInspect({
+        measured: true, observed_borders: true,
+        width: 1528, height: 2128, left: 100, right: 100, top: 100, bottom: 100,
+        left_ratio: 50.0, top_ratio: 50.0, left_right: "50/50", top_bottom: "50/50",
+      });
+      await inflight;
+
+      const panelAfter = words($("centering-panel"));
+      assert.match(panelAfter, /Under review/, "Stale loadOverlay must not overwrite held centering panel");
+      assert.doesNotMatch(panelAfter, /Centering allows|PSA 10 ok/);
+      assert.equal(ctx.inspectCache[oldKey], undefined, "Stale response must not be cached under superseded key");
+    }
+
+    // Race 2: out-of-order responses after cache reset / card switch never clobber newer response or new cache.
+    {
+      const resolvers = [];
+      const { ctx, $ } = createHarness(() => new Promise(resolve => { resolvers.push(resolve); }));
+      ctx.state.cards = [base];
+      ctx.selected = "C-race";
+      ctx.overlayOn = true;
+
+      const p1 = ctx.loadOverlay(base);
+      // Simulate undo / repair clearing inspectCache and reopening detail
+      ctx.inspectCache = {};
+      const p2 = ctx.loadOverlay(base);
+      assert.equal(resolvers.length, 2);
+
+      // Newer request resolves first with protection:reused
+      resolvers[1]({ measured: false, width: 1528, height: 2128, protection: "reused" });
+      await p2;
+      assert.match(words($("centering-panel")), /Centering paused.*protected cards/);
+
+      // Older request resolves second with measured:true — MUST be ignored!
+      resolvers[0]({
+        measured: true, observed_borders: true,
+        width: 1528, height: 2128, left: 100, right: 100, top: 100, bottom: 100,
+        left_ratio: 50.0, top_ratio: 50.0, left_right: "50/50", top_bottom: "50/50",
+      });
+      await p1;
+      assert.match(words($("centering-panel")), /Centering paused.*protected cards/);
+      assert.equal(ctx.inspectCache[ctx.inspectCacheKey(base)].protection, "reused");
+    }
+
+    // Race 3: card deleted during in-flight loadOverlay does not throw or corrupt cache.
+    {
+      let resolveInspect;
+      const { ctx } = createHarness(() => new Promise(resolve => { resolveInspect = resolve; }));
+      ctx.state.cards = [base];
+      ctx.selected = "C-race";
+      ctx.overlayOn = true;
+      const key = ctx.inspectCacheKey(base);
+      const p = ctx.loadOverlay(base);
+      ctx.state.cards = [];
+      resolveInspect({ measured: true, observed_borders: true, width: 1528, height: 2128,
+        left: 100, right: 100, top: 100, bottom: 100, left_ratio: 50.0, top_ratio: 50.0,
+        left_right: "50/50", top_bottom: "50/50" });
+      await p;
+      assert.equal(ctx.inspectCache[key], undefined);
+    }
+  }],
+
+  // ---- F63 (3): renderCenteringBars handles protection, miscut, print_frame.conflict from inspect results ----
+  ["render_centering_bars_handles_protection_miscut_and_print_frame_conflict", async () => {
+    const unrefreshedCard = {
+      card_id: "C-prot",
+      front_file: "images/f.jpg",
+      back_file: "images/b.jpg",
+      centering_left_right: "50/50",
+      centering_top_bottom: "50/50",
+      centering_worst: "50",
+      centring_grade: "10",
+      grade_review: { action: "none", edge_status: "clear", ai_paused: false },
+    };
+
+    const cases = [
+      ["reused_protection", { measured: false, width: 1528, height: 2128, protection: "reused" },
+        /Centering paused.*protected cards/, /paused for protected card/, true],
+      ["miscut_from_inspect", { measured: false, width: 1528, height: 2128, miscut: "review" },
+        /Centering paused.*miscut/, /paused for miscut review/, true],
+      ["print_frame_conflict", {
+        measured: false, width: 770, height: 1062,
+        print_frame: { conflict: true, status: "provisional", left_right: "42/58", top_bottom: "58/42",
+          margins: { left: 34, right: 46, top: 82, bottom: 141 }, top_share: 0.66, uncertain: [],
+          paths: { top: [[[34, 82], [704, 82]]] } },
+      }, /Under review.*Saved centering is disputed.*Check orientation/, /Check orientation · Centering disputed/, false],
+      ["print_frame_landmark_conflict_without_paths", {
+        measured: false, width: 770, height: 1062,
+        print_frame: { status: "unresolved", reason: "landmark", conflict: true },
+      }, /Under review.*Saved centering is disputed.*Check orientation/, /Check orientation · Centering disputed/, false],
+      ["measured_with_print_frame_conflict", {
+        measured: true, width: 770, height: 1062, left: 34, right: 46, top: 82, bottom: 141,
+        left_ratio: 42, top_ratio: 58, framed: true,
+        print_frame: { conflict: true, status: "provisional", left_right: "42/58", top_bottom: "58/42",
+          margins: { left: 34, right: 46, top: 82, bottom: 141 }, top_share: 0.66, uncertain: [],
+          paths: { top: [[[34, 82], [704, 82]]] } },
+      }, /Under review.*Saved centering is disputed.*Check orientation/, /Check orientation · Centering disputed/, false],
+    ];
+
+    for (const [name, payload, panelRe, hudRe, disablesCentering] of cases) {
+      // Path A: direct cache + drawOverlay + renderCenteringBars
+      {
+        const { ctx, $ } = createHarness();
+        ctx.inspectCache[ctx.inspectCacheKey(unrefreshedCard)] = payload;
+        ctx.drawOverlay(payload, unrefreshedCard);
+        ctx.renderCenteringBars(unrefreshedCard);
+        const panelText = words($("centering-panel"));
+        assert.match($("overlay-hud").textContent, hudRe, `${name} direct HUD`);
+        assert.match(panelText, panelRe, `${name} direct panel`);
+        assert.doesNotMatch(panelText, /Centering allows|PSA 10 ok|PSA 9 max|PSA 8 max/, `${name} direct leaked band`);
+      }
+      // Path B: full async loadOverlay -> drawOverlay + renderStageSwitcher + renderCenteringBars
+      {
+        const { ctx, $ } = createHarness(async () => payload);
+        ctx.state.cards = [unrefreshedCard];
+        ctx.selected = unrefreshedCard.card_id;
+        ctx.overlayOn = true;
+        await ctx.loadOverlay(unrefreshedCard);
+        const panelText = words($("centering-panel"));
+        assert.match($("overlay-hud").textContent, hudRe, `${name} loadOverlay HUD`);
+        assert.match(panelText, panelRe, `${name} loadOverlay panel`);
+        assert.doesNotMatch(panelText, /Centering allows|PSA 10 ok|PSA 9 max|PSA 8 max/, `${name} loadOverlay leaked band`);
+        const pills = findTag($("stage-bar"), "button");
+        const centeringBtn = pills.find(b => b.id === "stage-centering");
+        assert.ok(centeringBtn);
+        assert.equal(centeringBtn.disabled, disablesCentering, `${name} stage-centering disabled mismatch`);
+      }
+    }
+
+    // Unresolved non-conflict print_frame without paths/margins must not render NaN% or crash.
+    {
+      const { ctx, $ } = createHarness();
+      ctx.inspectCache[ctx.inspectCacheKey(unrefreshedCard)] = {
+        measured: false, width: 770, height: 1062,
+        print_frame: { status: "unresolved", reason: "incomplete" },
+      };
+      ctx.renderCenteringBars(unrefreshedCard);
+      const panelText = words($("centering-panel"));
+      assert.doesNotMatch(panelText, /NaN/);
+      assert.match(panelText, /Centering allows a 10.*PSA 10 ok/);
+    }
+  }],
+
+  // ---- Partial axes & legacy fraction half-percent ties ----
+  ["preserves_partial_axes_and_legacy_fraction_bankers_rounding", () => {
+    const { ctx, $ } = createHarness();
+
+    // Valid partial axis (L/R only) preserves measurement while showing T/B as Not measured.
+    const partialLR = {
+      card_id: "P-lr", front_file: "images/f.jpg",
+      centering_left_right: "50/50", centering_top_bottom: "", centering_worst: "50",
+      centring_grade: "10", grade_review: { action: "none", edge_status: "clear", ai_paused: false },
+    };
+    assert.equal(ctx.savedCenteringState(partialLR).held, false);
+    ctx.renderCenteringBars(partialLR);
+    const partialText = words($("centering-panel"));
+    assert.match(partialText, /Left \/ Right.*50 \/ 50.*PSA 10 ok/);
+    assert.match(partialText, /Top \/ Bottom.*Not measured/);
+
+    // Partial axis with paused AI keeps the visible ratio without PSA band.
+    const partialPaused = { ...partialLR, grade_review: { action: "inspect", edge_status: "clear", ai_paused: true } };
+    ctx.renderCenteringBars(partialPaused);
+    const pausedText = words($("centering-panel"));
+    assert.match(pausedText, /Grading paused.*Left \/ Right.*50 \/ 50.*Top \/ Bottom.*Not measured/);
+    assert.doesNotMatch(pausedText, /PSA 10 ok|Centering allows/);
+
+    // Partial axis with empty centring_grade is held (no favorable band).
+    const partialHeld = { ...partialLR, centring_grade: "" };
+    assert.equal(ctx.savedCenteringState(partialHeld).held, true);
+    ctx.renderCenteringBars(partialHeld);
+    assert.match(words($("centering-panel")), /Under review/);
+    assert.doesNotMatch(words($("centering-panel")), /PSA 10 ok|Centering allows/);
+
+    // Legacy 0..1 fraction payload with exact half-percent ties (105/95 -> 52/48, 121/79 -> 60/40).
+    const legacyFracTie = {
+      measured: true, width: 1528, height: 2128, left: 105, right: 95, top: 121, bottom: 79,
+      left_ratio: 0.525, top_ratio: 0.605,
+    };
+    const matchTie = { card_id: "L-tie", front_file: "images/f.jpg", centering_left_right: "52/48", centering_top_bottom: "60/40" };
+    const mismatchTie = { card_id: "L-mis", front_file: "images/f.jpg", centering_left_right: "53/47", centering_top_bottom: "61/39" };
+    const gMatch = ctx.validatedInspect(legacyFracTie, matchTie);
+    assert.ok(gMatch && gMatch.lrText === "52/48" && gMatch.tbText === "60/40");
+    assert.equal(ctx.inspectComparison(gMatch, matchTie).differs, false);
+    assert.equal(ctx.inspectComparison(gMatch, mismatchTie).differs, true);
   }],
 
   // ---- Legacy controls from page_harness.js ----
@@ -716,16 +1090,18 @@ const tests = [
   }],
 ];
 
-let failed = 0;
-for (const [name, fn] of tests) {
-  const res = runTest(name, fn);
-  if (res.ok) {
-    console.log("PASS", name);
-  } else {
-    failed++;
-    console.error("FAIL", name);
-    console.error(" ", res.error.message);
+(async () => {
+  let failed = 0;
+  for (const [name, fn] of tests) {
+    const res = await runTest(name, fn);
+    if (res.ok) {
+      console.log("PASS", name);
+    } else {
+      failed++;
+      console.error("FAIL", name);
+      console.error(" ", res.error.message);
+    }
   }
-}
-console.log(`\nTotal: ${tests.length - failed}/${tests.length} passed`);
-if (failed) process.exit(1);
+  console.log(`\nTotal: ${tests.length - failed}/${tests.length} passed`);
+  if (failed) process.exit(1);
+})();

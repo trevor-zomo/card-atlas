@@ -139,8 +139,10 @@ function refreshInbox() {
   const first = current && centerCards().get(current.card_id);
   const key = JSON.stringify([scope,page,filter,disconnected(),state.rescan_session?.version,
     page === "review" && current ? [current.version, list.length, first?.image_revision,
-      first?.same_files_as,
-      current.target_id && centerCards().get(current.target_id)?.edit_version] : state.jobs?.revision,
+      first?.same_files_as, sharedScanEntries(current.card_id),
+      current.target_id && [centerCards().get(current.target_id)?.edit_version,
+        sharedScanEntries(current.target_id),
+        identityQueue().items.some(i => i.card_id === current.target_id)]] : state.jobs?.revision,
     load, state.queue?.state, page === "history" && [state.failed_scans,state.jobs?.scan?.number,state.jobs?.scan?.state]]);
   if (reviewFlow.displayed === key) return;
   const keepPosition = reviewFlow.displayed && page === "evidence";
@@ -475,14 +477,16 @@ function reviewOne(body,actions,item,card,serial) {
     const reason = h("p", {className:"cleanup-reason"},item.reason);
     body.append(evidence,reason);
     const pending = identityQueue().items.find(i => i.card_id === cid);
-    const shared = sharedScan(item) || !!item.shared_faces || (pending && sharedScan(pending));
-    if (kind === "match") {
+    const shared = sharedScan(item) || (pending && sharedScan(pending)) || hasSharedScan(card);
+    const sharedNotice = {shared_faces: item.shared_faces || sharedScanEntries(card).find(entry => entry[4])?.[4] || "",
+      page_dispute: item.page_dispute || pending?.page_dispute || sharedScanEntries(card).some(entry => entry[6])};
+    if (kind === "match" || isRescan(card)) {
       // Repair requires the pending match to be resolved first.
       const match = centerMatches().find(m => m.card_id === cid);
       if (match) reason.textContent = match.reason;
       if (shared) {
         const note = h("div", {});
-        showSharedFaces(note, item);
+        showSharedFaces(note, sharedNotice);
         body.append(note);
       }
       actions.append(centerButton("Compare scans", () => showPair(card), "primary"));
@@ -492,7 +496,7 @@ function reviewOne(body,actions,item,card,serial) {
       const note = h("div", {});
       if (shared || kind === "pair") {
         actions.append(centerButton("Compare and repair", () => openRepairs(cid,"pair"),"primary"));
-        if (shared) showSharedFaces(note, item);
+        if (shared) showSharedFaces(note, sharedNotice);
         else note.append(centerText("Check that both sides belong to this physical card before confirming."));
       }
       body.append(note);
@@ -516,7 +520,8 @@ function reviewOne(body,actions,item,card,serial) {
 function showSharedFaces(note, item) {
   note.replaceChildren();
   if (item.shared_faces) note.append(h("strong", {}, item.shared_faces));
-  note.append(centerText("Restore separate images before checking the identity or grade."));
+  note.append(centerText(item.page_dispute ? "Check both faces and restore the correct original pair." :
+    "Restore separate images before checking the identity or grade."));
 }
 
 async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,shared,note}) {
@@ -525,7 +530,8 @@ async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,sha
     const data = await api("/api/identities?card_id=" + encodeURIComponent(cid));
     if (reviewFlow.serial !== serial || !inboxDialog.open || reviewFlow.busy) return;
     if (data.version !== pending.version || data.card_id !== cid ||
-        sharedScan(data) !== sharedScan(pending) || !!shared !== sharedScan(data)) {
+        sharedScan(data) !== sharedScan(pending) || !!shared !== sharedScan(data) ||
+        !!data.page_dispute !== !!pending.page_dispute) {
       refreshPending = true;
       full.remove();
       note.replaceChildren();
@@ -641,13 +647,23 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
     draw("front");
     hint.textContent = review.issue;
     actions.append(copyButton("Separate copy", () => save("copy")));
-    if (identityQueue().items.some(i => i.card_id === other.card_id && !sharedScan(i))) {
+    if (!hasSharedScan(other) && identityQueue().items.some(i => i.card_id === other.card_id)) {
       actions.append(centerButton("Verify earlier card", () => openIdentities("active",other.card_id),"primary"));
     }
     return;
   }
   rescan = copyButton("Same card", () => {
-    if (!review.ready() || flow.busy) return;
+    if (flow.busy) return;
+    if (!review.ready()) {
+      if (!review.current()) {
+        rescan.disabled = true;
+        confirm = false;
+        rescan.textContent = "Same card";
+        rescan.classList.remove("primary");
+        hint.textContent = copyChanged;
+      }
+      return;
+    }
     if (confirm) return save("rescan");
     confirm = true;
     hint.textContent = verifyCopy(card,other);

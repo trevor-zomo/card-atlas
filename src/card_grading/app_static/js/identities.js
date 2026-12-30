@@ -232,13 +232,17 @@ function identityFilters() {
     return el;
   };
   const here = identityItems(true), later = here.filter(item => item.status === "later").length;
-  const waiting = here.filter(item => item.status === "waiting" && !item.check_pair).length;
+  const waiting = here.filter(item => item.status === "waiting" && !item.check_pair && !sharedScan(item) &&
+    item.can_read !== false).length;
   const check = here.filter(item => item.status === "review" && !item.check_pair).length;
   const suggested = here.filter(item => item.status === "suggested" && !item.check_pair).length;
   const pairs = here.filter(item => item.check_pair && item.status !== "later").length;
   const mac = localReadButton();
-  const read = centerButton("Read " + waiting + " missing" + (local ? " with model" : ""),
-    () => readIdentities({batch:idReview.box}), local ? "" : "primary");
+  // The review filter only changes the list. The batch action covers the
+  // chosen box, even while the operator is looking at a single conflict.
+  const box = idReview.box;
+  const read = centerButton("Read " + waiting + " missing" + (box ? " in this box" : " across all boxes") +
+    (local ? " with model" : ""), modelReadAction({batch:box}), local ? "" : "primary");
   read.dataset.read = "batch";
   $("identity-filters").replaceChildren(select("Box", "box", [["","All boxes"], ...batches.map(s => [s,s])]),
     select("Review list", "filter", [["active","To review (" + (here.length - later) + ")"],
@@ -254,7 +258,8 @@ function identityFilters() {
 // A queue refresh can replace either face independently of the open draft.
 const identitySource = card => card && JSON.stringify([identityKey(), state.library, card.card_id,
   card.front_file, card.back_file, scanVersion(card), card.protection]);
-const sharedScan = item => !!item.shared_faces || (item.shared_image !== undefined && item.shared_image !== false);
+const sharedScan = item => !!item.shared_faces || (item.shared_image !== undefined && item.shared_image !== false) ||
+  (item.page_dispute !== undefined && item.page_dispute !== false);
 
 function currentIdentity(data, item = identityItems().find(i => i.card_id === idReview.card)) {
   return identityDialog.open && data.card_id === idReview.card && typeof data.version === "string" &&
@@ -264,6 +269,9 @@ function currentIdentity(data, item = identityItems().find(i => i.card_id === id
     !!item.check_pair === !!data.check_pair &&
     (data.shared_image === undefined || typeof data.shared_image === "boolean") &&
     (item.shared_image === undefined || typeof item.shared_image === "boolean") &&
+    (data.page_dispute === undefined || typeof data.page_dispute === "boolean") &&
+    (item.page_dispute === undefined || typeof item.page_dispute === "boolean") &&
+    !!item.page_dispute === !!data.page_dispute &&
     sharedScan(item) === sharedScan(data) &&
     idReview.source && identitySource(centerCards().get(data.card_id)) === idReview.source;
 }
@@ -382,7 +390,7 @@ function identityActions(actions, data) {
   if (identityQueue().external_reader !== false && data.can_read && data.status !== "later") {
     const label = data.read ? "Read again" : "Read this card";
     const read = centerButton(label + (identityQueue().local_reader === true ? " with model" : ""),
-      () => readIdentities({card_id:data.card_id}));
+      modelReadAction({card_id:data.card_id}, data));
     read.dataset.read = "single";
     actions.append(read);
   }
@@ -442,14 +450,15 @@ function renderIdentity(card, data) {
   clues.open = window.innerWidth > 760;
   const metadata = h("section", {className:"identity-source"},
     h("div", {className:"identity-label"}, h("strong", {}, card.card_id),
-      h("span", {}, [card.load_place && "Card " + card.load_place + " of " + card.load_size,
+      h("span", {}, [card.load_place && "Card " + card.load_place + " of " + card.load_size + " in load",
         ["standard","mini"].includes(data.size) && nice(data.size) + " size"].filter(Boolean).join(" · "))),
     photos, !sharedScan(data) && (data.facts.length > 0 || !!note) && clues);
   if (sharedScan(data)) {
     const hold = h("section", {className:"identity-controls"},
-      h("h3", {}, "Shared scan"),
+      h("h3", {}, data.page_dispute ? "Check the original pair" : "Shared scan"),
       data.shared_faces && h("strong", {}, data.shared_faces),
-      h("div", {className:"identity-warning"}, h("p", {}, data.warning || "Restore separate images before editing."),
+      h("div", {className:"identity-warning"}, h("p", {}, data.warning || data.pair_hint ||
+        sharedScanNotice(card) || "Restore separate images before editing."),
         state.scan_repairs && centerButton("Compare scans", () => openRepairs(card.card_id))),
       centerText("Identity and grade are on hold. You can set this check aside in Inbox."));
     $("identity-body").replaceChildren(h("div", {className:"identity-layout"}, metadata, hold));
@@ -631,6 +640,19 @@ async function identityDecision(action, fields, data = idReview.data) {
     for (const control of controls) control.disabled = false;
     if (identityDialog.open) identityProgress();
   }
+}
+
+function modelReadAction(scope, data) {
+  const library = identityKey(), serial = idReview.serial;
+  return () => {
+    if (!identityDialog.open || disconnected() || library !== identityKey() || serial !== idReview.serial ||
+        (data ? data !== idReview.data || !currentIdentity(data) || sharedScan(data) || !data.can_read :
+          idReview.box !== scope.batch || idReview.only)) {
+      identityMessage("The selection changed. Check the current box and card before reading.");
+      return;
+    }
+    return readIdentities(scope);
+  };
 }
 
 async function readIdentities(scope) {

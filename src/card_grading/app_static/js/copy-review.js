@@ -12,12 +12,58 @@ function copyButton(label, action, kind) {
 }
 const verifyCopy = (scan, earlier) => "Confirm only if " + scan.card_id + " and " + earlier.card_id +
   " are two scans of the same physical card. Only the original will count.";
+function linkedCardIds(card) {
+  const start = typeof card === "string" ? card : card?.card_id;
+  const ids = new Set();
+  if (!start) return ids;
+  ids.add(start);
+  if (card && typeof card === "object" && card.duplicate === "rescan" && card.same_as) ids.add(card.same_as);
+  const cards = state.cards || [];
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const row of cards) {
+      if (row?.duplicate !== "rescan" || !row.card_id || !row.same_as) continue;
+      if (ids.has(row.card_id) && !ids.has(row.same_as)) { ids.add(row.same_as); grew = true; }
+      else if (ids.has(row.same_as) && !ids.has(row.card_id)) { ids.add(row.card_id); grew = true; }
+    }
+  }
+  return ids;
+}
+function sharedScanEntries(card) {
+  const ids = linkedCardIds(card);
+  if (!ids.size) return [];
+  const entries = [];
+  const record = (source, cid, item) => {
+    if (!item || !ids.has(cid) || !sharedScan(item)) return;
+    entries.push([source, cid, item.shared_image === true, String(item.shared_image),
+      item.shared_faces || "", item.version || "", item.page_dispute === true]);
+  };
+  const cards = centerCards();
+  for (const cid of ids) record("card", cid, cards.get(cid));
+  if (card && typeof card === "object" && cards.get(card.card_id) !== card) record("card", card.card_id, card);
+  for (const item of state.home?.inbox?.items || []) record("inbox", item?.card_id, item);
+  for (const item of identityQueue().items || []) record("identity", item?.card_id, item);
+  const step = state.home?.cleanup?.current;
+  if (step?.scan) record("cleanup", step.card_id, step.scan);
+  if (entries.length > 1) entries.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return entries;
+}
+function hasSharedScan(card) {
+  return sharedScanEntries(card).length > 0;
+}
+function sharedScanNotice(card) {
+  const entries = sharedScanEntries(card);
+  if (!entries.length) return "";
+  return entries.some(entry => entry[6]) ?
+    "An original image may belong to more than one pair. Check both faces and restore the correct originals." :
+    "These scans share a file. Keep them separate and check the images in Scan repair.";
+}
 function copyIssue(scan, earlier, candidates) {
   for (const card of [scan,earlier]) {
     if (!card) return "Choose the original to compare.";
-    const shared = entry => entry.card_id === card.card_id && sharedScan(entry);
-    if (state.home?.inbox?.items?.some(shared) || identityQueue().items.some(shared))
-      return "These scans share a file. Keep them separate and check the images in Scan repair.";
+    const shared = sharedScanNotice(card);
+    if (shared) return shared;
     if (positionConflict(card) || card.rescan_blocked)
       return card.rescan_blocked || "Check the feeder positions first.";
     if (!card.card_id || typeof card.edit_version !== "string" || !card.edit_version.trim()) return copyChanged;
@@ -57,7 +103,7 @@ function reviewCopy(scan, earlier, open, pending = false) {
   const issue = copyIssue(scan, earlier, pending ? choices() : null);
   const stamp = row => row && [row.card_id,row.edit_version,scanVersion(row),row.front_file,row.back_file,row.card_code,
     row.same_as,row.same_files_as,row.duplicate,row.second_look,row.scanned_at,row.protection,row.rescan_blocked,
-    positionConflict(row),row.grade_review?.action,row.device_review_version];
+    positionConflict(row),row.grade_review?.action,row.device_review_version,sharedScanEntries(row)];
   const snapshot = pair => JSON.stringify([pair.map(stamp),match()?.target_id,choices()]);
   const shown = snapshot([scan,earlier]);
   const current = () => open() && !libraryChanged && sameSelection(proposal,ids) &&
