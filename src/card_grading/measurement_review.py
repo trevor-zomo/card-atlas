@@ -682,7 +682,7 @@ def _request_members(ctx: _QueueContext, cid: str, record: dict):
     return None
 
 
-def independent_review(library: Path, row: dict, current: dict | None = None) -> bool:
+def independent_review(library: Path, row: dict, current: dict | None = None, *, records=None) -> bool:
     """A peer edit cannot approve a pending check on the untouched original."""
     if current is not None and (
         not duplicates.original(current) or protection.held(current) or capture.pair_flagged(current)
@@ -690,10 +690,22 @@ def independent_review(library: Path, row: dict, current: dict | None = None) ->
     ):
         return False
     cid = row["card_id"]
-    record = queue_records(library).get(cid)
+    record = (queue_records(library) if records is None else records).get(cid)
     return bool(record and record.get("reason") and not record.get("manual")
                 and _request_members(record._context, cid, record) == [cid]
                 and active(row, record, library=library, group=[row], cached=False))
+
+
+def preserved_decisions(library: Path, selected: list[dict]) -> set[str]:
+    """Check the expanded group after a peer edit, before replacing any single-pass result."""
+    candidates = {r["card_id"]: [r] for r in selected if duplicates.original(r)
+                  and not protection.held(r) and not capture.pair_flagged(r)
+                  and "|" not in (r.get(scan_backing.MEASURE_MEDIA) or "")}
+    if not candidates:
+        return set()
+    records = queue_records(library)
+    kept = {cid for cid, (row,) in candidates.items() if independent_review(library, row, records=records)}
+    return kept | _undone_first(library, candidates, candidates.keys() - kept, records, cached=False)
 
 
 def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> dict[str, dict | None]:

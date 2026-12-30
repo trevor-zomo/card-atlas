@@ -1015,11 +1015,15 @@ def approved_turns(library: Path, rows: list[dict], turning: set[str]) -> frozen
 def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
                      turned_groups: frozenset[frozenset[str]] = frozenset(), preserve=()) -> None:
     """Replace findings for changed scans and every scan still confirmed as the same physical card."""
-    from card_grading import evidence_checks
+    from card_grading import evidence_checks, measurement_review
 
     groups = same_card(rows)
     affected = changed | {s["card_id"] for cid in changed for s in groups.get(cid, ())}
     selected = [r for r in rows if r["card_id"] in affected and r["card_id"] not in preserve]
+    # The caller may have changed only a peer. Expansion can add an original
+    # whose inspection is still awaiting review or was explicitly undone.
+    kept = measurement_review.preserved_decisions(library, selected)
+    selected = [r for r in selected if r["card_id"] not in kept]
     protected_shared = set(protection.shared(library, rows))
     # An edit may refresh an approved assessment. For a pending, dismissed or
     # undone proposal, measure each scan separately until the collector accepts
