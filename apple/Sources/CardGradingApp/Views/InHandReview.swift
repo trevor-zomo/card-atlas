@@ -88,6 +88,7 @@ struct InHandReview: View {
             Button("Separate copy") {
                 save.decideCopy(card, earlier: original, in: store, approval: nil)
             }.buttonStyle(.tonal)
+            .disabled(store.positionConflictIssue(for: card) != nil || store.positionConflictIssue(for: original) != nil)
         }.disabled(!store.connectionStatus.isOnline || save.busy)
     }
 

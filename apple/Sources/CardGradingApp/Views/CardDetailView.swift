@@ -200,37 +200,37 @@ struct CardDetailView: View {
                                     collectionPage = .repairs(cardID: card.cardId)
                                 }
                             }
-                            if store.canTransformScan(card) {
+                            if store.canTransformScan(card), let version = card.editVersion, !version.isEmpty {
                                 if !card.frontFile.isEmpty {
                                     Section("Front") {
                                         Button("Turn the front 90\u{00b0} left") {
-                                            rotateScan(card.cardId, side: "front", degrees: 270)
+                                            rotateScan(card.cardId, version: version, side: "front", degrees: 270)
                                         }
                                         Button("Turn the front 90\u{00b0} right") {
-                                            rotateScan(card.cardId, side: "front", degrees: 90)
+                                            rotateScan(card.cardId, version: version, side: "front", degrees: 90)
                                         }
                                         Button("Turn the front upside down") {
-                                            rotateScan(card.cardId, side: "front", degrees: 180)
+                                            rotateScan(card.cardId, version: version, side: "front", degrees: 180)
                                         }
                                     }
                                 }
                                 if !card.backFile.isEmpty {
                                     Section("Back") {
                                         Button("Turn the back 90\u{00b0} left") {
-                                            rotateScan(card.cardId, side: "back", degrees: 270)
+                                            rotateScan(card.cardId, version: version, side: "back", degrees: 270)
                                         }
                                         Button("Turn the back 90\u{00b0} right") {
-                                            rotateScan(card.cardId, side: "back", degrees: 90)
+                                            rotateScan(card.cardId, version: version, side: "back", degrees: 90)
                                         }
                                         Button("Turn the back upside down") {
-                                            rotateScan(card.cardId, side: "back", degrees: 180)
+                                            rotateScan(card.cardId, version: version, side: "back", degrees: 180)
                                         }
                                     }
                                 }
                                 if !card.frontFile.isEmpty && !card.backFile.isEmpty {
                                     Divider()
                                     Button("Swap front and back") {
-                                        swapScans(card.cardId)
+                                        swapScans(card.cardId, version: version)
                                     }
                                 }
                             }
@@ -971,24 +971,30 @@ struct CardDetailView: View {
         geometryReloadRevision &+= 1
     }
 
-    private func rotateScan(_ cardId: String, side: String, degrees: Int) {
-        guard let current = card, current.cardId == cardId, store.canTransformScan(current) else { return }
+    private func rotateScan(_ cardId: String, version: String, side: String, degrees: Int) {
+        guard let current = card, current.cardId == cardId, current.editVersion == version,
+              store.canTransformScan(current) else { return }
+        let source = store.collectionSource
         if side == "front" {
             overlaySession.invalidate(for: geometryKey)
             if stageMode == .centering { stageMode = .card }
         }
         Task {
-            await store.rotateCard(cardId, side: side, degrees: degrees)
+            guard source == store.collectionSource else { return }
+            await store.rotateCard(cardId, side: side, degrees: degrees, version: version)
             if side == "front" && currentId == cardId { reloadGeometry() }
         }
     }
 
-    private func swapScans(_ cardId: String) {
-        guard let current = card, current.cardId == cardId, store.canTransformScan(current) else { return }
+    private func swapScans(_ cardId: String, version: String) {
+        guard let current = card, current.cardId == cardId, current.editVersion == version,
+              store.canTransformScan(current) else { return }
+        let source = store.collectionSource
         overlaySession.invalidate(for: geometryKey)
         if stageMode == .centering { stageMode = .card }
         Task {
-            await store.swapCard(cardId)
+            guard source == store.collectionSource else { return }
+            await store.swapCard(cardId, version: version)
             if currentId == cardId { reloadGeometry() }
         }
     }

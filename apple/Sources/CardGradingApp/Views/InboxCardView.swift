@@ -343,6 +343,8 @@ struct InboxCardView: View {
                 Button("Check details") { presented = .card(item.id, [item.id]) }.buttonStyle(.tonal)
             }
             let separateBlocked = save.busy || store.readingSavedIdentities
+                || store.positionConflictIssue(for: card) != nil
+                || original.flatMap { store.positionConflictIssue(for: $0) } != nil
                 || store.pendingReadIssue(for: card.id) != nil
                 || (item.kind != "match" && (original == nil || original.flatMap { store.pendingReadIssue(for: $0.id) } != nil))
             Button("Separate copy") { decide(other: original, approval: nil) }.buttonStyle(.tonal(.accent))
@@ -470,7 +472,8 @@ struct InboxCardView: View {
 
 extension CollectionSave {
     func decideCopy(_ scan: Card, earlier: Card, in store: AppStore, approval: CopyReview.Approval?) {
-        if let issue = store.pendingReadIssue(for: scan.id) ?? store.pendingReadIssue(for: earlier.id) {
+        if let issue = store.positionConflictIssue(for: scan) ?? store.positionConflictIssue(for: earlier)
+            ?? store.pendingReadIssue(for: scan.id) ?? store.pendingReadIssue(for: earlier.id) {
             problem = issue
             return
         }

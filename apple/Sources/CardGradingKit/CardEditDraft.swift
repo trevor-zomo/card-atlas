@@ -691,6 +691,9 @@ extension AppStore {
 
     /// Check again inside the queued write, including face versions and the current match list.
     public func checkCopyReview(_ review: CopyReview, using client: APIClient) throws {
+        if let issue = positionConflictIssue(for: review.scan) ?? positionConflictIssue(for: review.earlier) {
+            throw APIError.httpError(409, issue)
+        }
         guard isCurrent(client), copyReview(review.scan, earlier: review.earlier) == review else {
             throw APIError.httpError(409, "These scans changed. Review both cards again before saving.")
         }

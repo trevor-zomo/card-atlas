@@ -1614,9 +1614,13 @@ extension AppStore {
         }
     }
 
-    public func rotateCard(_ cardId: String, side: String, degrees: Int) async {
+    public func rotateCard(_ cardId: String, side: String, degrees: Int, version: String? = nil) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
+        if let version, version.isEmpty || version != edit.card.editVersion {
+            showToast("The scans changed. Check both sides before editing.")
+            return
+        }
         if let issue = sharedImageIssue(for: edit.card) ?? pendingReadIssue(for: cardId) {
             showToast(issue)
             return
@@ -1632,9 +1636,13 @@ extension AppStore {
         }
     }
 
-    public func swapCard(_ cardId: String) async {
+    public func swapCard(_ cardId: String, version: String? = nil) async {
         guard let client else { showToast("Offline — connect to the server to edit"); return }
         guard let edit = beginEdit(cardId), canEdit([edit.card]) else { return }
+        if let version, version.isEmpty || version != edit.card.editVersion {
+            showToast("The scans changed. Check both sides before editing.")
+            return
+        }
         if let issue = sharedImageIssue(for: edit.card) ?? pendingReadIssue(for: cardId) {
             showToast(issue)
             return

@@ -1137,7 +1137,7 @@ extension AppStore {
         guard connectionStatus.isOnline else {
             throw APIError.networkError("Reconnect to the library before saving.")
         }
-        if let issue = pendingReadIssue(for: scan.id) {
+        if let issue = positionConflictIssue(for: scan) ?? pendingReadIssue(for: scan.id) {
             throw APIError.httpError(409, issue)
         }
         guard card(withId: scan.id) == scan, scan.pendingMatch, scan.duplicate.isEmpty else {

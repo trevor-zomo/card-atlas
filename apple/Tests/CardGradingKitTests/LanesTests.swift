@@ -5167,6 +5167,55 @@ struct LanesTests {
         """
     }
 
+    @MainActor @Test("A feeder dispute reported by another scan pauses both copy decisions")
+    func indirectFeederHoldPreventsCounting() async throws {
+        try await withStore { store in
+            let original = directedLibrary()
+            let projected = original.replacingOccurrences(
+                of: #""card_id":"first","batch":"box""#,
+                with: #""card_id":"first","batch":"box","position_conflict":true,"position_review":{"members":["repeat","first"],"counted":["first"],"unassigned":["repeat"]}"#
+            )
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(projected.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let client = try #require(store.client)
+            let scan = try #require(store.card(withId: "repeat"))
+            let earlier = try #require(store.card(withId: "first"))
+            #expect(scan.pendingMatch && !scan.hasPositionConflict)
+            #expect(store.positionConflictIssue(for: scan) != nil)
+            await #expect(throws: APIError.self) { _ = try await store.resolveRescan(scan, using: client) }
+            if let pair = store.copyReview(scan, earlier: earlier) {
+                #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: client) }
+            }
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
+    @MainActor @Test("A delayed menu action cannot turn or swap a more recent version")
+    func transformsRequireTheDisplayedVersion() async throws {
+        try await withStore { store in
+            let data = positionState(separated: true)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let current = try #require(store.card(withId: "B")?.editVersion)
+            #expect(current == "new-B")
+            for version in ["B", ""] {
+                await store.rotateCard("B", side: "front", degrees: 90, version: version)
+                await store.swapCard("B", version: version)
+            }
+            #expect(LaneServer.routes.isEmpty)
+            // The mock server refuses the edits. Only a current action may reach it.
+            LaneServer.handler = { _, _, _ in (409, #"{"error":"Refresh the scans."}"#) }
+            await store.rotateCard("B", side: "front", degrees: 90, version: current)
+            await store.swapCard("B", version: current)
+            for path in ["/api/card/B/rotate", "/api/card/B/swap"] {
+                let sent = LaneServer.requests(to: path)
+                #expect(sent.count == 1 && sent.first?["_version"] as? String == current)
+            }
+        }
+    }
+
     @Test("Historical position conflicts preserve feeder order and pause ordinary decisions until separated")
     @MainActor func positionReviewProjection() async throws {
         try await withStore { store in

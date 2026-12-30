@@ -159,6 +159,7 @@ struct RescanPairView: View {
                         Button("Edit new scan") { edit(scan) }.buttonStyle(.tonal)
                     }
                     Button("Keep separate") { Task { await resolve(nil) } }.buttonStyle(.tonal)
+                        .disabled(store.positionConflictIssue(for: scan) != nil)
                     if saving { ProgressView().controlSize(.small) }
                 }
                 .disabled(!store.connectionStatus.isOnline || saving || reading || store.pendingReadIssue(for: scan.id) != nil)
