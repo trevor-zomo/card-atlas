@@ -93,10 +93,11 @@ def test_what_the_lists_say_of_a_card_follows_when_they_are_ready(library, slow)
 
 def test_a_card_that_waits_for_a_decision_does_not_make_the_library_wait(library, slow):
     api, (go_on, _) = library, slow
-    card = dict(batch="box", scanned_at="2026-12-01T10:00:00", front_file="a.jpg", back_file="b.jpg")
-    known = card | ROSE | dict(card_code="1975-TOPPS-320-ROSE")
-    app.write_catalogue(api.library, [], [*(known | dict(card_id=f"box-000{n}") for n in range(1, 8)),
-                                          card | dict(card_id="box-0008")])
+    cards = [dict(card_id=f"box-000{n}", batch="box", scanned_at="2026-12-01T10:00:00",
+                  front_file=f"front-{n}.jpg", back_file=f"back-{n}.jpg") for n in range(1, 9)]
+    for card in cards[:-1]:
+        card.update(ROSE, card_code="1975-TOPPS-320-ROSE")
+    app.write_catalogue(api.library, [], cards)
     printed = dict(front="PETE ROSE", back="TOTAL BASES", number="320")
     assert api.state()["home"]["cleanup"]["current"] is None
     identity_review.decide(api, dict(action="stage", card_id="box-0008", suggestions=[ROSE],

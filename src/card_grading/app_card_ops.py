@@ -548,7 +548,8 @@ class CardOpsMixin:
         return view
 
     def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,
-              *, title="Edited card", version=None, separate=False, mark_protected=False) -> dict:
+              *, title="Edited card", version=None, separate=False, mark_protected=False,
+              identity_edit=False) -> dict:
         """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
 
         ``new_code`` says that the card's code may have changed, and with it which cards are the same.
@@ -560,6 +561,8 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
+            if identity_edit and card_id in activity.shared_images(self.library, rows):
+                raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
             if not mark_protected:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
@@ -619,6 +622,7 @@ class CardOpsMixin:
         if unknown or not changes:
             raise ApiError(f"Cannot change: {', '.join(sorted(unknown)) or 'nothing given'}")
         cleaned = {field: clean_field(field, value) for field, value in changes.items()}
+        identity_edit = any(k in cleaned for k in (*CODE_FIELDS, "team", "player_position"))
         request_link = cleaned.get("duplicate") == duplicates.RESCAN
         if request_link:
             del cleaned["duplicate"]
@@ -633,7 +637,7 @@ class CardOpsMixin:
                 raise ApiError(specimens.AT_PSA, HTTPStatus.CONFLICT)
             # Even a single identity edit changes the draft signature. Check the saved
             # evidence first, before losing either the warning or the collector's draft.
-            if any(k in cleaned for k in (*CODE_FIELDS, "team", "player_position")) and (
+            if identity_edit and (
                     match_evidence.pair_hold(row) or identity_review.needs_pair_check(self.library, row)):
                 raise ApiError("Check both scans in Identify cards before saving these details.",
                                HTTPStatus.UNPROCESSABLE_ENTITY)
@@ -692,7 +696,7 @@ class CardOpsMixin:
                  "Edited prices" if set(cleaned) & {*prices.PRICE_FIELDS, "value"} else "Edited card")
         mark_only = changes.keys() == {"protection"} and protection.held(cleaned)
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version,
-                          separate="duplicate" in cleaned, mark_protected=mark_only)
+                          separate="duplicate" in cleaned, mark_protected=mark_only, identity_edit=identity_edit)
 
     def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None,
                          observed: reader_images.ReadPair | None = None) -> dict:

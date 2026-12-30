@@ -8,7 +8,7 @@ from card_grading import activity, app, capture, catalogue, inbox, measurement_r
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
-    common = dict(batch="One", scanned_at="old", status="ok", front_file="a.jpg", back_file="b.jpg")
+    common = dict(batch="One", scanned_at="old", status="ok")
     rows = [
         dict(card_id="a", card_code="A"),
         dict(card_id="d", card_code="A", same_as="a"),
@@ -20,6 +20,10 @@ def api(tmp_path, monkeypatch):
         dict(card_id="urgent", card_code="C"),
         dict(card_id="waiting", batch="Two"),
     ]
+    for row in rows:
+        for side in ("front", "back"):
+            row.setdefault(side + "_file", f"{row['card_id']}-{side}.jpg")
+    assert not activity.shared_images(tmp_path, rows)
     app.write_catalogue(tmp_path, [], [common | row for row in rows])
 
     def queue(db):

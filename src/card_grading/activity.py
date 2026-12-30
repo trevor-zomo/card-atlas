@@ -91,7 +91,7 @@ SHARED_SCAN = "These scans share a file. Check both cards and restore separate i
 
 
 @lru_cache(maxsize=32768)
-def _names(image: str, original: str):
+def _names(library: Path, image: str, original: str):
     """Only cache path spellings. The file behind a name can change without a catalogue edit."""
     names = []
     # A legacy path may include a redundant subfolder or an atypical root.
@@ -99,7 +99,15 @@ def _names(image: str, original: str):
     for raw, role in ((image, "image"), (original, "original")):
         if raw:
             name = Path(os.path.normpath(raw))
-            if name.parts and name.parts[0].casefold() in ("images", "originals"):
+            if name.is_absolute():
+                # Only an absolute spelling of a local library path counts.
+                # Never stat a path imported from another volume or computer.
+                if not name.is_relative_to(library):
+                    continue
+                name = name.relative_to(library)
+            # Older imports also stored the working JPEG directly in the
+            # library or a named album. Only images/ has an implicit backup.
+            if name.parts and ".." not in name.parts:
                 names.append((name, role))
                 if role == "image" and name.parts[0].casefold() == "images":
                     names.append((Path("originals", *name.parts[1:]), "kept"))
@@ -134,7 +142,7 @@ def _references(library: Path, rows: list[dict]):
     for row in rows:
         for side in ("front", "back"):
             image, original = row.get(side + "_file"), row.get(side + "_original")
-            for name, role in _names(image or "", original or ""):
+            for name, role in _names(library, image or "", original or ""):
                 if name not in identities:
                     identities[name] = _file_identity(library, name)
                 yield identities[name], (row["card_id"], side, role)

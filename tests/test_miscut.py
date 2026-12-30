@@ -113,7 +113,8 @@ def sample(index=1):
     return dict(card_id=f"box-{index:04d}", batch="box", position=str(index), player="FRAN TARKENTON",
                 card_code="1976-TOPPS-500-TARKENTON", year="1976", brand="TOPPS", card_number="500",
                 status="ok", centering_worst="52", condition_grade="9", scan_grade="9", ai_grade="8",
-                price_ungraded="17.00", price_psa8="230.00", category="Personal favorites", front_file="front.jpg")
+                price_ungraded="17.00", price_psa8="230.00", category="Personal favorites",
+                front_file=f"front{index}.jpg")
 
 
 def test_review_and_clear_are_reversible_without_losing_manual_fields(tmp_path):

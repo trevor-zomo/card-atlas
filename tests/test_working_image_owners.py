@@ -20,6 +20,7 @@ from card_grading import (
     identity_drafts,
     identity_review,
     local_reader,
+    match_evidence,
     measurement_review,
     prices,
     protection,
@@ -475,3 +476,67 @@ def test_shared_faces_block_review_detail_quick_confirm_and_bulk_pricing(library
     assert not single.get("price_ungraded")
     assert prices.price_library(root, redo=True)[1] == 0
     assert not app.read_catalogue(root)[1][1].get("price_ungraded")
+
+
+@pytest.mark.parametrize("route", ["identity", "team", "device", "disagreement"])
+@pytest.mark.parametrize("folder", ["images/Box", ".", "old cards"])
+def test_legacy_image_alias_holds_all_identity_routes_without_blocking_notes(library, folder, route):
+    api, rows = library
+    root = api.library
+    first, second = rows
+    cid = first["card_id"]
+    old = root / folder / "shared.jpg"
+    old.parent.mkdir(exist_ok=True)
+    (root / first["front_file"]).rename(old)
+    first["front_file"] = str(old.relative_to(root))
+    second["back_file"] = "./" + first["front_file"]
+    app.write_catalogue(root, [], rows)
+    current = app.read_catalogue(root)
+    row = current[1][0]
+    before = (identity_drafts.records(root), old.read_bytes())
+    with pytest.raises(app.ApiError, match="share a file") as caught:
+        if route == "identity":
+            api.update_card(cid, ROSE)
+        elif route == "team":
+            api.update_card(cid, dict(team="CINCINNATI"))
+        elif route == "device":
+            api.device_read_card(cid, ROSE | dict(read_by="Mac"))
+        else:
+            proof = dict(front="PETE ROSE", back="BILL BUTLER", number="320", sure=False, twin=False, warning="")
+            reading = ROSE | dict(read_by="Mac", identify_note=match_evidence.DIFFERENT_NAMES, evidence=proof)
+            body = dict(review_only=True, _version=activity.version(row), reading=reading, suggestions=[ROSE],
+                        version=identity_drafts.version(root, row, {}))
+            api.device_read_card(cid, body, library_key=dashboard.source(root)["key"])
+    assert caught.value.status == 409 and app.read_catalogue(root) == current
+    assert (identity_drafts.records(root), old.read_bytes()) == before
+    api.update_card(cid, dict(note="Compare both backs before accepting"))
+    assert app.read_catalogue(root)[1][0]["note"] == "Compare both backs before accepting"
+
+
+@pytest.mark.parametrize("role", ["file", "original"])
+def test_legacy_local_absolute_reference_protects_the_relative_owner(library, role):
+    api, rows = library
+    root = api.library
+    first, second = rows
+    path = (root / first["front_file"]).resolve()
+    second["back_" + role] = str(path)
+    app.write_catalogue(root, [], rows)
+    before = path.read_bytes()
+    assert activity.shared_images(root, rows) == {first["card_id"], second["card_id"]}
+    with pytest.raises(app.ApiError, match="share a file"):
+        api.rotate_card(first["card_id"], "front", 90)
+    assert path.read_bytes() == before
+
+
+def test_absolute_reference_outside_the_library_is_never_an_ownership_probe(library, monkeypatch):
+    api, rows = library
+    outside = api.library.parent / "elsewhere.jpg"
+    rows[1]["back_file"] = str(outside)
+    identity = activity._file_identity
+
+    def inside(directory, name):
+        assert (directory / name).is_relative_to(directory)
+        return identity(directory, name)
+
+    monkeypatch.setattr(activity, "_file_identity", inside)
+    assert not activity.shared_images(api.library, rows)

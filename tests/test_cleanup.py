@@ -14,6 +14,7 @@ from card_grading import (
     measurement_review,
     specimens,
 )
+from independent_faces import independent_faces
 
 FIELDS = dict(year="1971", brand="TOPPS", card_number="690", player="BOB MOOSE")
 
@@ -33,7 +34,9 @@ def library(tmp_path, monkeypatch):
         dict(card_id="hidden", duplicate="rescan", same_as="read", identify_note="Old"),
         dict(card_id="match", second_look="review", identify_note="Check"),
     ]
-    app.write_catalogue(tmp_path, [], [common | row for row in rows])
+    cards = [independent_faces(tmp_path, common | row) for row in rows]
+    assert not activity.shared_images(tmp_path, cards)
+    app.write_catalogue(tmp_path, [], cards)
 
     def queue(db):
         for cid in ("both", "corners", "hidden", "match"):

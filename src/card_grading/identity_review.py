@@ -446,6 +446,8 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
                     app.library, row, identity_drafts.records(app.library, ids=[cid]))):
             raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
         activity.check_version(row, options.get("_version") or "")
+        if cid in activity.shared_images(app.library, rows):
+            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
         pending = duplicates.pending(row)
         if pending:
             fresh = "version" not in options and options.get("device_review_version") == identity_drafts.signature(

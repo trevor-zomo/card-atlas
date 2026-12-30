@@ -4,6 +4,7 @@ import pytest
 from PIL import Image
 
 from card_grading import app, capture, identify, identity_review, offline, prices, sets
+from independent_faces import independent_faces
 
 CARD = dict(year="1996", card_number="138", player="ALEX SMITH", brand="TOPPS")
 PROOF = dict(front="Alex Smith", back="ALEX SMITH", number="138", sure=False, twin=False, warning="")
@@ -20,8 +21,9 @@ def library(tmp_path, monkeypatch):
         ("1996", "Topps", ["Club Leaders #167|1", "Alex Smith #167|2", "Alex Smith [Blackless] #172|80"], ""),
         ("1996", "Topps Football", ["Alex Smith #167|4|12|77"], ""),
     ])
-    app.write_catalogue(tmp_path, [], [dict(card_id=cid, batch="box", status="ok", front_file="front.jpg",
-                                            back_file="back.jpg") for cid in ("a", "b")])
+    first = dict(card_id="a", batch="box", status="ok", front_file="front.jpg", back_file="back.jpg")
+    second = independent_faces(tmp_path, first | {"card_id": "b"})
+    app.write_catalogue(tmp_path, [], [first, second])
     api = app.CardApp(tmp_path)
     yield api
     api.close()
