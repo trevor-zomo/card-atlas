@@ -203,3 +203,34 @@ def test_historical_decision_without_current_optional_fields(api, monkeypatch):
     rows[0][scan_backing.MEASURE_MEDIA] = "0" * 64
     app.write_catalogue(api.library, columns, rows)
     assert_counts(api, {"A": 1})
+
+
+def test_complete_higher_recheck_can_be_kept_but_never_applied_to_a_disputed_scan(api, monkeypatch):
+    cards(api, monkeypatch, {}, {"measurement_media_sha256": "", "condition_grade": "8", "scan_grade": "8"})
+    initial = app.read_catalogue(api.library)
+    run = run_review(api, scope="all")
+    held, normal = sorted(run["changes"], key=lambda c: c["card_id"])
+    assert held["state"] == "pending" and held["keep_only"] and held["remeasure"]
+    assert held["new"] is None and not held["front"] and not held["back"]
+    assert normal["state"] == "pending" and not normal.get("keep_only")
+    for selection in (["0"], ["1", "0"]):
+        with pytest.raises(app.ApiError, match="earlier limit"):
+            act(api, run, selection)
+        assert app.read_catalogue(api.library) == initial
+    # A saved proposal can predate the new display flags. Derive the guard from the files too.
+    old = review._load(api.library, run["id"])
+    for change in old["changes"]:
+        for field in ("keep_only", "unverified_prior"):
+            change.pop(field, None)
+    catalogue.commit_review(api.library, lambda db: review._store(old, db))
+    with pytest.raises(app.ApiError, match="earlier limit"):
+        act(api, run, ["0"])
+    held = next(c for c in review.history(api.library, run["id"])["changes"] if c["card_id"] == "0")
+    assert held["keep_only"] and held["new"] is None
+    assert act(api, run, ["0"], "dismiss")["dismissed"] == 1
+    assert app.read_catalogue(api.library) == initial
+    assert evidence_checks.problem(api.library, initial[1], "0", grading=True) == scan_backing.RECHECK
+    assert act(api, run, ["1"])["saved"] == 1
+    # Applying the unrelated measurement can add empty columns to all rows.
+    first = app.read_catalogue(api.library)[1][0]
+    assert first == dict.fromkeys(first, "") | initial[1][0]

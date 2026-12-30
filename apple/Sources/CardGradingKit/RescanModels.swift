@@ -172,15 +172,18 @@ public struct MeasurementChange: Decodable, Sendable, Identifiable {
     public let state: Status
     public let locations: [String]
     public let remeasure: Bool?
-    public var canApply: Bool { state == .pending && remeasure != true }
+    public let keepOnly: Bool?
+    public var canApply: Bool { state == .pending && remeasure != true && keepOnly != true }
 
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", previousReason = "previous_reason", previousLevel = "previous_level"
         case oldFront = "old_front", oldBack = "old_back"
         case batch, player, old, new, reason, level, state, locations, front, back, remeasure
+        case keepOnly = "keep_only"
     }
 
     public var limits: String {
+        if keepOnly == true { return "Check earlier findings" }
         if remeasure == true { return "Measure again" }
         if let old, old == new { return "Scan limit unchanged · \(old)" }
         let before = old.map(String.init) ?? "—", after = new.map(String.init) ?? "—"
@@ -194,7 +197,7 @@ public struct MeasurementChange: Decodable, Sendable, Identifiable {
 
     /// Use the measurements from the decision. The card may have changed since then.
     public var result: (reason: String, facts: String, label: String, more: [String]) {
-        if remeasure == true { return (reason, "Saved measurements unchanged", "", []) }
+        if remeasure == true || keepOnly == true { return (reason, "Saved measurements unchanged", "", []) }
         func coverage(_ front: String, _ back: String, _ level: String?) -> String {
             var parts = ["Front " + (front.isEmpty ? "—" : front + "/4"),
                          "Back " + (back.isEmpty ? "—" : back + "/4")]

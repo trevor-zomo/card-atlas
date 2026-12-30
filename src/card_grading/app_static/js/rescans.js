@@ -870,6 +870,7 @@ async function openRun(id, preserve = false) {
 }
 // History describes the decision at that time. Today's card might have been measured again.
 function measurementResult(c) {
+  if (c.keep_only) return {limits:"Check earlier findings", reason:c.reason, facts:"Saved measurements unchanged", more:[]};
   if (c.remeasure) return {limits:"Measure again", reason:c.reason, facts:"Saved measurements unchanged", more:[]};
   const kept = ["undone", "dismissed", "protected"].includes(c.state);
   const before = c.old ?? "—", after = c.new ?? "—";
@@ -899,7 +900,7 @@ function drawRun(data) {
   const pending = ids("pending"), saved = ids("saved");
   const controls = h("div", {className:"center-actions"});
   if (pending.length > 1) {
-    if (!data.changes.some(c => c.state === "pending" && c.remeasure))
+    if (!data.changes.some(c => c.state === "pending" && (c.remeasure || c.keep_only)))
       controls.append(centerButton("Apply " + pending.length + " changes", () => decide("apply", pending), "primary"));
     controls.append(centerButton("Keep all current", () => decide("dismiss", pending)));
   }
@@ -917,8 +918,8 @@ function drawRun(data) {
       const card = byId.get(c.card_id);
       const actions = h("div", {className:"center-actions"});
       if (c.state === "pending") {
-        if (!c.remeasure) actions.append(centerButton("Apply", () => decide("apply",[c.card_id]), "primary"));
-        else if (card && !positionConflict(card) && !isRescan(card))
+        if (!c.remeasure && !c.keep_only) actions.append(centerButton("Apply", () => decide("apply",[c.card_id]), "primary"));
+        else if (!c.keep_only && card && !positionConflict(card) && !isRescan(card))
           actions.append(centerButton("Preview saved scans", () =>
             previewMeasurements("card", {card_id:c.card_id}), "primary"));
         actions.append(centerButton("Keep current", () => decide("dismiss",[c.card_id])));

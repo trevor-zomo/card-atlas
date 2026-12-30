@@ -4092,6 +4092,17 @@ function checkGuideTitles(run) {
     assert.doesNotMatch(mixed, /Proposed 10|Apply 2 changes|Prepare rescan/);
     assert.equal(mixed.match(/\bApply\b/g)?.length, 1);
     assert.equal(mixed.match(/Keep current/g)?.length, 2);
+    run(`centerContent.replaceChildren();
+      drawRun({id:"keep",label:"Compare",created:"2026-12-29",pending:2,
+        changes:[{card_id:state.cards[0].card_id,state:"pending",old:6,new:9,
+                  keep_only:true,reason:"Verify the earlier limit"},
+                 {card_id:"Z-c",state:"pending",old:7,new:8,reason:"Independent"}]})`);
+    const keep = content(getElementById("center-content"));
+    assert.match(keep, /Check earlier findings/);
+    assert.match(keep, /Verify the earlier limit/);
+    assert.doesNotMatch(keep, /Proposed 9|Apply 2 changes|Preview saved scans|Prepare rescan/);
+    assert.equal(keep.match(/\bApply\b/g)?.length, 1);
+    assert.equal(keep.match(/Keep current/g)?.length, 2);
     page.fetch = ordinaryFetch;
   }
   if (flags.includes("--workspace") && !errors.length) {

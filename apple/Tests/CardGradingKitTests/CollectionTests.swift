@@ -22,6 +22,10 @@ struct CollectionTests {
         #expect(!stale.canApply && stale.limits == "Measure again")
         #expect(stale.result.reason == "Check the border")
         #expect(stale.result.facts == "Saved measurements unchanged" && stale.result.more.isEmpty)
+        let held = json.dropLast() + #","keep_only":true}"#
+        let earlier = try decoder.decode(MeasurementChange.self, from: Data(held.utf8))
+        #expect(!earlier.canApply && earlier.limits == "Check earlier findings")
+        #expect(earlier.result.reason == "Check the border" && earlier.result.more.isEmpty)
     }
 
     @Test("Set search, progress and number filters agree across collection views")

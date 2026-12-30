@@ -63,6 +63,8 @@ ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss"
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
 REPAIR_LINK = ("Check both faces of every pass in Scan repair. Restore any missing originals or "
                "separate the incomplete pass before measuring again.")
+KEEP_EARLIER = ("Check the originals before raising the earlier limit. The previous measurement could not "
+                "be verified. Keeping this record leaves grading on hold.")
 REMEASURE_CUT = ("The preview cannot verify the paper edges and printed borders with the current checks. "
                  "Measure again using the saved scans before applying this change.")
 SITE = re.compile(r"((?:front|back) (?:top|bottom|left|right)(?:-left|-right)? (?:corner|border)) ")
@@ -252,7 +254,7 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
     # A disputed count alone cannot veto a conservative replacement. The recorded
     # damage locations above, backing checks below and the old limit still stand.
     if before and unverified_prior and after > before:
-        return "Check the earlier findings before raising this limit.", lost
+        return KEEP_EARLIER, lost
     if before and not unverified_prior and any(
             (confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
             for k in ("corners_seen", "back_corners_seen")):
@@ -476,6 +478,20 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     return not evidence_checks.joint_measurement(library, [row | proposed for row in group])
 
 
+def _withheld_increase(library: Path, change: dict, group: list[dict]) -> bool:
+    """Recheck the receipts even for previews written before the keep-only action existed."""
+    if change.get("keep_only"):
+        return True
+    if len(group) != 1 or not _valid_change(change):
+        return False
+    row = group[0]
+    old = _limit(row)
+    proposed = row | _OPTIONAL_DEFAULTS | change["after"]
+    prior = row.get(scan_backing.MEASURE_MEDIA)
+    return bool(old and (_limit(proposed) or 0) > old and prior
+                and grader.measurement_key(library, row) not in scan_backing.receipt_parts(prior))
+
+
 def history(library: Path, run_id: str = "") -> dict:
     if not run_id:
         rows = catalogue.review_data(library, "SELECT summary FROM measurement_runs ORDER BY rowid DESC")
@@ -483,11 +499,16 @@ def history(library: Path, run_id: str = "") -> dict:
     run = _load(library, run_id)
     groups = None
     for change in run["changes"]:
-        if change["state"] != "pending":
+        if change["state"] != "pending" and not change.get("keep_only"):
             continue
         if groups is None:
             groups = _groups(read_catalogue(library)[1])
-        if _cut_preview_outdated(library, change, groups.get(change["card_id"], [])):
+        group = groups.get(change["card_id"], [])
+        if _withheld_increase(library, change, group):
+            # Older clients recognize remeasure and will also suppress Apply.
+            change.update(keep_only=True, remeasure=True, new=None, reason=KEEP_EARLIER,
+                          level="unrated", front="", back="")
+        elif _cut_preview_outdated(library, change, group):
             # Only project the hold. The archived proposal stays intact and
             # dismissible, and a new measurement can be taken from the files.
             change.update(remeasure=True, new=None, reason=REMEASURE_CUT, level="unrated", front="", back="")
@@ -1375,6 +1396,8 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                 _check(app.library, c, group, run["id"] if action == "undo" else "", records=records)
                 # Pending proposals can predate the checks used by a new preview.
                 if action == "apply":
+                    if _withheld_increase(app.library, c, group):
+                        raise ApiError(KEEP_EARLIER, HTTPStatus.CONFLICT)
                     if issue := confidence.location_issue(c["after"]):
                         raise ApiError(issue.advice, HTTPStatus.CONFLICT)
                     # The linked scan retains its original request after the guided session ends.
@@ -1454,6 +1477,14 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         if linked and outcome == "alignment" and any(r.get("source_digest") for r in group):
             raise ApiError(scan_backing.ALIGNMENT_ADVICE, HTTPStatus.CONFLICT)
         if change:
+            # A collector can acknowledge an otherwise complete recheck and stop
+            # repeated reminders. It can never raise an unverified earlier limit.
+            # Keep incomplete and guided results protected as before.
+            if (preview and not linked and not held.get(cid) and change.get("unverified_prior")
+                    and change["reason"] == KEEP_EARLIER and change["front"] == change["back"] == "4"
+                    and change["after"].get("measured_sites") and not missing_sites(change["after"])
+                    and not backing_issue(group[0], change["after"])):
+                change.update(state="pending", keep_only=True)
             change["hold_run"] = _hold_id(group[0], records, library=app.library, group=group, cached=False)
             changes.append(change)
         centred += bool((change["after"] if change else group[0]).get("centering_worst"))

@@ -301,7 +301,8 @@ struct MeasurementRunView: View {
                     if change.state == .pending {
                         if change.canApply {
                             Button("Apply") { request(.apply, [change], .pending) }.buttonStyle(.primary)
-                        } else if let card, !CardLogic.isRescan(card), store.canMeasureCard(card) {
+                        } else if change.keepOnly != true, let card, !CardLogic.isRescan(card),
+                                  store.canMeasureCard(card) {
                             Button("Preview saved scans") { navigate(.preview(.card(card.id))) }.buttonStyle(.primary)
                         }
                         Button("Keep current") { request(.dismiss, [change], .pending) }.buttonStyle(.tonal)
