@@ -161,6 +161,19 @@ def _withdraw_disputed(library: Path, rows: list[dict], affected: set[str], disp
     return affected - held
 
 
+def _review_guard(library: Path, rows: list[dict], ids: set[str]):
+    """Keep a grading choice or annotation bound to the faces actually reviewed."""
+    if not ids:
+        return None
+    owners = identity_review.linked_owners(rows, ids)
+    copy_positions.check_change(library, rows, owners)
+    files, intact = media_guard_state(library, rows, owners)
+    if "pair" in evidence_checks.holds(library, rows, owners, grading=True).values():
+        raise ApiError("Check both sides and restore separate images before reviewing this card.",
+                       HTTPStatus.CONFLICT)
+    return identity_review.commit_guard(library, rows, owners, files=files, intact=intact, review_pages=True)
+
+
 class CardOpsMixin:
     """Mixin for image serving, card inspection, and single/bulk card edits on ``CardApp``."""
 
@@ -473,8 +486,9 @@ class CardOpsMixin:
         with self.lock:
             _, rows = read_catalogue(self.library)
             _, path = self._resolve_card_image(rows, card_id, body["side"])
+            verify = _review_guard(self.library, rows, {card_id})
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            return finding_reviews.save(self.library, card_id, digest, report, body)
+            return finding_reviews.save(self.library, card_id, digest, report, body, before_save=verify)
 
     def save_boundary_review(self, card_id: str, body: dict) -> dict:
         side = body.get("side")
@@ -483,9 +497,10 @@ class CardOpsMixin:
             row, path = self._resolve_card_image(rows, card_id, side)
             if protection.check_image(self.library, rows, row):
                 raise ApiError(protection.PAUSED)
+            verify = _review_guard(self.library, rows, {card_id})
             source = path.read_bytes()
             with Image.open(io.BytesIO(source)) as image:
-                return boundary_reviews.save(self.library, card_id, side, source, image.size, body)
+                return boundary_reviews.save(self.library, card_id, side, source, image.size, body, before_save=verify)
 
     def inspect_card(self, card_id: str) -> dict:
         """Measure pixel border geometry and centering ratios on a card's front image."""
@@ -647,7 +662,7 @@ class CardOpsMixin:
 
     def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,
               *, title="Edited card", version=None, separate=False, mark_protected=False,
-              identity_edit=False, mark_both=False) -> dict:
+              identity_edit=False, mark_both=False, grading_choice=False) -> dict:
         """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
 
         ``new_code`` says that the card's code may have changed, and with it which cards are the same.
@@ -659,6 +674,7 @@ class CardOpsMixin:
             if row is None:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version, lambda: self._card_result(row, rows))
+            check_review = _review_guard(self.library, rows, {card_id}) if grading_choice else None
             owners = set()
             if identity_edit:
                 owners = identity_review.linked_owners(rows, {card_id})
@@ -803,7 +819,7 @@ class CardOpsMixin:
                 guarded.update(identity_review.linked_owners(rows, repriced))
             verify = identity_review.commit_guard(
                 self.library, rows, guarded, review_pages=True, distinct=distinct,
-                files=pre_files, intact=intact_rows)
+                files=pre_files, intact=intact_rows, extra=check_review)
             stale_subjects = (
                 protection.stale_request_targets(
                     self.library, before, departed_protected, sep_derived, clear_protected=False)
@@ -905,7 +921,8 @@ class CardOpsMixin:
         mark_only = changes.keys() == {"protection"} and protection.held(cleaned)
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version,
                           separate="duplicate" in cleaned, mark_protected=mark_only, identity_edit=identity_edit,
-                          mark_both=cleaned.get("protection") == protection.MANUAL)
+                          mark_both=cleaned.get("protection") == protection.MANUAL,
+                          grading_choice=bool(cleaned.get("own_grade")) or cleaned.get(TRIAGE_COLUMN) == "submit")
 
     def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None,
                          observed: reader_images.ReadPair | None = None) -> dict:
@@ -1642,7 +1659,9 @@ class CardOpsMixin:
                     row[TRIAGE_COLUMN] = value
                     changed.add(row["card_id"])
             if changed:
+                verify = _review_guard(self.library, rows, changed) if value == "submit" else None
                 receipt = activity.commit(self.library, "Updated grading queue", (columns, rows),
+                                          before_commit=verify,
                                           review=storage.queued_again(changed) if value == "submit" else None)
                 if options.get("receipt"):
                     result["activity_id"] = receipt

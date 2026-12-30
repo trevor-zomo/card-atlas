@@ -50,7 +50,7 @@ def validate(body: dict) -> None:
         raise ApiError("Choose a finding on this scan and a valid review decision")
 
 
-def save(library: Path, card_id: str, digest: str, report: dict, body: dict) -> dict:
+def save(library: Path, card_id: str, digest: str, report: dict, body: dict, *, before_save=None) -> dict:
     """Caller holds the catalogue lock and has re-read the image digest after inspection."""
     side = body["side"]
     if body["image_sha256"] != digest or report["image_sha256"] != digest or report["side"] != side:
@@ -75,6 +75,8 @@ def save(library: Path, card_id: str, digest: str, report: dict, body: dict) -> 
     pending = path.parent / (review["revision"] + ".tmp")
     try:
         pending.write_text(json.dumps(record, allow_nan=False))
+        if before_save is not None:
+            before_save()
         pending.replace(path)
     finally:
         pending.unlink(missing_ok=True)
