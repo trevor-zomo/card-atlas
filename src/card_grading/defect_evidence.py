@@ -20,6 +20,10 @@ ARTWORK_LONG = 160
 # The middle of the print that is looked for in the other scan: this share of each side, so that
 # the border and every tested corner stay out of it
 ARTWORK_MIDDLE = .7
+# Near-square crops have no reliable long axis for fast two-turn parity assumptions, and
+# strongly aspect-mismatched crops can flip across square without a 90-degree turn.
+_NEAR_SQUARE_RATIO = .88
+_ASPECT_MISMATCH = 1.08
 
 
 def _artwork(image: Image.Image, size: tuple[int, int]) -> np.ndarray:
@@ -48,27 +52,36 @@ def artwork_registration(reference: Image.Image, candidate: Image.Image, *,
     odd = lies[0] != lies[1]   # a card that stands in one scan and lies in the other: a quarter turn
     whole, other = _artwork(reference, size), _artwork(candidate, size[::-1] if odd else size)
     x, y = (round(side * (1 - ARTWORK_MIDDLE) / 2) for side in size)
-    scores, reflected = [], []
-    for turns in (1, 3) if odd else (0, 2):
-        middle = np.rot90(other, turns)[y:size[1] - y, x:size[0] - x]
-        if min(whole.std(), middle.std()) < 4:
-            return None, False   # nothing printed there
-        found = cv2.matchTemplate(whole, np.ascontiguousarray(middle), cv2.TM_CCOEFF_NORMED)
-        scores.append((float(found.max()), turns))
-        # A rotation can never mirror printed text. Compare the reflected
-        # alternatives only to reject a false orientation on a shared frame.
-        mirrored = cv2.matchTemplate(whole, np.ascontiguousarray(middle[:, ::-1]), cv2.TM_CCOEFF_NORMED)
-        reflected.append(float(mirrored.max()))
-    (second, _), (best, turns) = sorted(scores)
-    if best >= .6 and best - second >= .1 and max(reflected) - best < .1:
-        return turns, False
     # A uniform centre with a contrasting border cannot contradict a different scan.
-    detailed = whole[y:size[1] - y, x:size[0] - x].std() >= 4
-    if detailed and fragments:
-        # A severe cut can cross the square aspect ratio without a turn.
+    if min(whole.std(), whole[y:size[1] - y, x:size[0] - x].std()) < 4:
+        return None, False
+    parity = (1, 3) if odd else (0, 2)
+    middles = [(turns, np.rot90(other, turns)[y:size[1] - y, x:size[0] - x]) for turns in parity]
+    if any(middle.std() < 4 for _, middle in middles):
+        return None, False   # nothing printed there
+    ratios = [min(im.size) / max(im.size) for im in (reference, candidate)]
+    near_square = max(ratios) >= _NEAR_SQUARE_RATIO
+    aspect_gap = max(ratios) / min(ratios) > _ASPECT_MISMATCH
+    if fragments and (near_square or aspect_gap):
+        # Near-square or strongly clipped pairs must check all four turns without aspect stretch.
         if (turn := partial_artwork.fragment_turns(reference, candidate)) is not None:
             return turn, False
-    return None, bool(detailed)
+    if not near_square:
+        scores, reflected = [], []
+        for turns, middle in middles:
+            found = cv2.matchTemplate(whole, np.ascontiguousarray(middle), cv2.TM_CCOEFF_NORMED)
+            scores.append((float(found.max()), turns))
+            # A rotation can never mirror printed text. Compare the reflected
+            # alternatives only to reject a false orientation on a shared frame.
+            mirrored = cv2.matchTemplate(whole, np.ascontiguousarray(middle[:, ::-1]), cv2.TM_CCOEFF_NORMED)
+            reflected.append(float(mirrored.max()))
+        (second, _), (best, turns) = sorted(scores)
+        if best >= .6 and best - second >= .1 and max(reflected) - best < .1:
+            return turns, False
+        if fragments and not aspect_gap:
+            if (turn := partial_artwork.fragment_turns(reference, candidate)) is not None:
+                return turn, False
+    return None, True
 
 
 def align(reference: Image.Image, candidate: Image.Image, dpi: float, other_dpi: float,
