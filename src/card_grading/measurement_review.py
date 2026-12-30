@@ -25,6 +25,7 @@ from card_grading import (
     miscut,
     prices,
     protection,
+    reader_images,
     scan_backing,
     scanner_evidence,
     specimens,
@@ -1202,6 +1203,18 @@ def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) ->
     change["state"] = "undone" if undo else "saved"
 
 
+def _save_guard(library: Path, rows: list[dict], subjects: set[str], files: dict):
+    """A review and the link it accepts must still describe the same files at SQLite commit."""
+    from card_grading import identity_review
+
+    def check_protection():
+        if subjects & protection.shared(library, rows).keys():
+            raise ApiError(protection.PAUSED, HTTPStatus.CONFLICT)
+
+    return identity_review.commit_guard(library, rows, subjects, files=files, review_pages=True,
+                                        extra=check_protection if subjects else None)
+
+
 def decide(app, options: dict, *, on_commit=None) -> dict:
     """All selected changes succeed together. The client cannot supply grades, findings or undo values."""
     action, ids = options.get("action"), options.get("card_ids")
@@ -1219,6 +1232,7 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             raise ApiError("The selection changed or includes a protected measurement. Refresh the review.",
                            HTTPStatus.CONFLICT)
         update = None
+        verify = None
         was_active: dict[str, bool] = {}
         if action == "dismiss":
             for c in chosen:
@@ -1240,6 +1254,9 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             if restoring and evidence_checks.holds(app.library, rows, restoring):
                 raise ApiError("The evidence changed since this review. Check both sides and the original files.",
                                HTTPStatus.CONFLICT)
+            subjects = duplicates.linked_owners(rows, wanted)
+            files = reader_images.snapshot_files(app.library, rows, subjects)
+            verify = _save_guard(app.library, rows, subjects, files)
             groups = _groups(rows)
             records = queue_records(app.library)
             for c in chosen:
@@ -1284,7 +1301,8 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
 
         title = {"apply": "Applied measurements", "undo": "Undid measurements",
                  "dismiss": "Dismissed measurements"}[action]
-        activity.commit(app.library, title, update, review=persist, kind="measure", run_id=run["id"], subjects=ids)
+        activity.commit(app.library, title, update, review=persist, kind="measure", run_id=run["id"], subjects=ids,
+                        before_commit=verify)
         return _summary(run)
 
 
@@ -1300,6 +1318,11 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         raise ApiError("Check the original files and paired faces before linking these scans.", HTTPStatus.CONFLICT)
     groups = [g for g in _groups(rows).values() if any(s["card_id"] in wanted for s in g)
               and held.get(g[0]["card_id"]) not in ("pair", "protected", scan_backing.POSITIONS)]
+    targets = {scan["card_id"] for group in groups for scan in group}
+    if linked:
+        targets.update(wanted)
+    subjects = duplicates.linked_owners(rows, targets)
+    files = reader_images.snapshot_files(app.library, rows, subjects)
     dpi = finest_scans(rows)
     changes, centred = [], 0
     records = queue_records(app.library)
@@ -1338,6 +1361,9 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
         fresh = _groups(current)
         if evidence_checks.holds(app.library, current, wanted) != held:
             raise ApiError("The scan evidence changed while measuring. Check the saved scans.", HTTPStatus.CONFLICT)
+        if subjects != duplicates.linked_owners(current, targets):
+            raise ApiError("The linked scans changed while measuring. Check both sides again.", HTTPStatus.CONFLICT)
+        verify = _save_guard(app.library, current, subjects, files)
         update = linked
         current_records = queue_records(app.library)
         undone_first = (_undone_first(
@@ -1372,11 +1398,12 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             originals = {r["same_as"] for r in current if r["card_id"] in wanted and r.get("same_as")}
             reply["activity_id"] = activity.commit(
                 app.library, "Linked rescans", update, review=persist, subjects=wanted | originals,
-                kind="link", focus=min(wanted), run_id=run["id"])
+                kind="link", focus=min(wanted), run_id=run["id"], before_commit=verify)
         elif update:
-            activity.commit(app.library, "Measured scans", update, review=persist, kind="measure", run_id=run["id"])
+            activity.commit(app.library, "Measured scans", update, review=persist, kind="measure", run_id=run["id"],
+                            before_commit=verify)
         else:
-            catalogue.commit_review(app.library, persist)
+            catalogue.commit_review(app.library, persist, before_commit=verify)
         if job:
             job.run_id = run["id"]
         return centred, reply
