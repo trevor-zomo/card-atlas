@@ -193,7 +193,8 @@ def test_the_linked_measurement_receipt_follows_intake_through_note_edits():
     assert grader.measurement_seal("image", clear, {}) != grader.measurement_seal("image", clipped, {})
 
 
-def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path):
+@pytest.mark.parametrize("prior", [1, 2], ids=["cut-border-v1", "stock-frame-v9"])
+def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior):
     lib = linked(tmp_path, True)
     columns, rows = app.read_catalogue(lib)
     first, second = rows
@@ -203,7 +204,7 @@ def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path):
     assert grader.measurement_seal(source, second, second) in second[scan_backing.MEASURE_MEDIA]
     for row in rows:
         row.update(centering_top_bottom="59/41", centering_worst="59", scan_grade="10")
-    old = grader._measurement_tokens(source, second, second)[1]
+    old = grader._measurement_tokens(source, second, second)[prior]
     replacement = "|".join(sorted([grader.measurement_key(lib, first), old]))
     for row in rows:
         row[scan_backing.MEASURE_MEDIA] = replacement
@@ -230,7 +231,7 @@ def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path):
         assert not any(row.get("scan_grade") for row in api.state()["cards"])
 
 
-@pytest.mark.parametrize("receipt", ["old", "absent", "swapped"])
+@pytest.mark.parametrize("receipt", ["old", "v9", "absent", "swapped"])
 def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt):
     lib = linked(tmp_path, True)
     with closing(app.CardApp(lib, "", "")) as api:
@@ -248,9 +249,10 @@ def test_saved_proposal_needs_current_evidence_before_writing(tmp_path, receipt)
         assert after["centering_top_bottom"] == "68/32"
         after.update(centering_top_bottom="59/41", centering_worst="59", scan_grade="10")
         change["new"] = 10
-        old = grader._measurement_tokens(grader.measurement_source(lib, second), second, after)[1]
+        tokens = grader._measurement_tokens(grader.measurement_source(lib, second), second, after)
         full = grader.measurement_seal(grader.measurement_source(lib, first), first, after)
-        if receipt == "old":
+        if receipt in ("old", "v9"):
+            old = tokens[2 if receipt == "v9" else 1]
             after[scan_backing.MEASURE_MEDIA] = "|".join(sorted([old, full]))
         elif receipt == "absent":
             after.pop(scan_backing.MEASURE_MEDIA)

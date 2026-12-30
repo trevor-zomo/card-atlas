@@ -178,7 +178,9 @@ def _measurement_tokens(source: str, row: dict, readings: dict) -> tuple[str, ..
 
     versions = ("stock-frame-v9:", "stock-frame-v8:", "stock-frame-v7:", "stock-frame-v6:", "stock-frame-v5:", "")
     if capture.intake_cut(row):
-        versions = ("cut-border-v1:", *versions)
+        # A v1 linked result may have ignored a wider visible strip on a
+        # second clipped exposure. It can be reviewed, never auto-applied.
+        versions = ("cut-border-v2:", "cut-border-v1:", *versions)
     return tuple(hashlib.sha256((source + version + key).encode()).hexdigest() for version in versions)
 
 

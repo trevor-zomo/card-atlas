@@ -83,6 +83,9 @@ class Centering:
     its width is what the design leaves for it beside the other three.
     ``cropped`` marks a visible plain strip cut short at the feed edge. Its
     width is useful for inspection but cannot replace a complete observation.
+    ``cropped_min`` retains a wider clipped strip seen on that same plain edge
+    in another aligned pass so the ratios obey the stronger proven lower bound
+    without replacing the first observed width.
     """
 
     left: float
@@ -95,11 +98,13 @@ class Centering:
     # Retain the raw widths for inspecting wear. Conflicting landmarks cannot supply a ratio.
     landmark_conflict: bool = False
     cropped: str = ""
+    cropped_min: float = 0.0
 
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
         return replace(self, left=self.left * factor, right=self.right * factor,
-                       top=self.top * factor, bottom=self.bottom * factor)
+                       top=self.top * factor, bottom=self.bottom * factor,
+                       cropped_min=self.cropped_min * factor)
 
     @staticmethod
     def _shares(first: float, second: float) -> tuple[float, float]:
@@ -119,11 +124,25 @@ class Centering:
         shift = shorter - second if share > 0.5 else first - shorter
         return max(0.0, side + shift), max(0.0, side - shift)
 
+    def _cropped_axis(self, first: float, second: float, first_side: str, second_side: str) -> tuple[float, float]:
+        """Apply a wider clipped strip on a plain axis only when it proves a larger departure from centre."""
+        if self.framed or self.cropped_min <= 0 or self.cropped not in (first_side, second_side):
+            return first, second
+        bound = self.cropped_min
+        if self.cropped == first_side:
+            if bound > first and bound > second and bound * first >= second * second:
+                return bound, second
+        elif bound > second and bound > first and bound * second >= first * first:
+            return first, bound
+        return first, second
+
     def _sides(self) -> tuple[float, float]:
-        return self._adjusted(self.left, self.right, self.left_share, (self.top + self.bottom) / 2)
+        left, right = self._cropped_axis(self.left, self.right, "left", "right")
+        return self._adjusted(left, right, self.left_share, (self.top + self.bottom) / 2)
 
     def _ends(self) -> tuple[float, float]:
-        return self._adjusted(self.top, self.bottom, self.top_share, (self.left + self.right) / 2)
+        top, bottom = self._cropped_axis(self.top, self.bottom, "top", "bottom")
+        return self._adjusted(top, bottom, self.top_share, (self.left + self.right) / 2)
 
     @property
     def framed(self) -> bool:
@@ -151,11 +170,13 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
 
     Average only complete observations of each edge, preferring those with
     recorded backing at both ends. Retain an incomplete width for inspection
-    only when no scan supplies that edge. Keep its uncertainty attached.
+    only when no scan supplies that edge, keeping its uncertainty attached and
+    retaining any wider aligned clipped strip as a lower bound on the missing
+    plain width.
     """
     if not centrings:
         return None
-    borders, made_up, cropped = {}, "", ""
+    borders, made_up, cropped, cropped_min = {}, "", "", 0.0
     for side in ("left", "right", "top", "bottom"):
         seen = [getattr(c, side) for c in centrings if side not in (c.made_up, c.cropped)]
         if support:
@@ -163,13 +184,16 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
                     if side not in (c.made_up, c.cropped) and side in sites] or seen
         if seen:
             borders[side] = float(np.mean(seen))
-        elif any(c.cropped == side for c in centrings):
+        elif clipped := [c for c in centrings if c.cropped == side]:
             cropped = side
-            borders[side] = next(getattr(c, side) for c in centrings if c.cropped == side)
+            first = getattr(clipped[0], side)
+            borders[side] = first
+            bound = max(max(getattr(c, side), c.cropped_min) for c in clipped)
+            cropped_min = float(bound) if bound > first and not centrings[0].framed else 0.0
         else:
             made_up = side
             borders[side] = float(np.mean([getattr(c, side) for c in centrings]))
-    return replace(centrings[0], **borders, made_up=made_up, cropped=cropped,
+    return replace(centrings[0], **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
                    landmark_conflict=any(c.landmark_conflict for c in centrings))
 
 
