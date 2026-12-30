@@ -248,6 +248,105 @@ def _valid_skew_affine(
     return math.hypot(float(mapped[0] - base[0]), float(mapped[1] - base[1])) <= max_shift
 
 
+def _clip_polygon_box(
+    poly: list[tuple[float, float]], x_lo: float, x_hi: float, y_lo: float, y_hi: float
+) -> list[tuple[float, float]]:
+    """Sutherland-Hodgman clip of a 2D convex polygon against [x_lo, x_hi] x [y_lo, y_hi]."""
+    for axis, limit, keep_ge in (
+        (0, x_lo, True),
+        (0, x_hi, False),
+        (1, y_lo, True),
+        (1, y_hi, False),
+    ):
+        if len(poly) < 3:
+            return []
+        out: list[tuple[float, float]] = []
+        prev = poly[-1]
+        prev_in = prev[axis] >= limit if keep_ge else prev[axis] <= limit
+        for curr in poly:
+            curr_in = curr[axis] >= limit if keep_ge else curr[axis] <= limit
+            if curr_in != prev_in:
+                delta = curr[axis] - prev[axis]
+                t = (limit - prev[axis]) / delta if delta != 0.0 else 0.0
+                ix = prev[0] + t * (curr[0] - prev[0])
+                iy = prev[1] + t * (curr[1] - prev[1])
+                out.append((ix, iy))
+            if curr_in:
+                out.append(curr)
+            prev, prev_in = curr, curr_in
+        poly = out
+    return poly
+
+
+def _overlap_satisfies_bounds(hf: int, wf: int, hm: int, wm: int, warp: np.ndarray) -> bool:
+    """Check exact continuous rectangle overlap in both fixed and moving coordinate frames."""
+    a00, a01, tx = float(warp[0, 0]), float(warp[0, 1]), float(warp[0, 2])
+    a10, a11, ty = float(warp[1, 0]), float(warp[1, 1]), float(warp[1, 2])
+    det = a00 * a11 - a01 * a10
+    if not math.isfinite(det) or det <= 0.0:
+        return False
+    # Map the moving image's pixel-cell rectangle [-0.5, wm-0.5] x [-0.5, hm-0.5] into fixed coords.
+    inv = 1.0 / det
+    corners_m = ((-0.5, -0.5), (wm - 0.5, -0.5), (wm - 0.5, hm - 0.5), (-0.5, hm - 0.5))
+    poly_f = [
+        ((a11 * (mx - tx) - a01 * (my - ty)) * inv, (-a10 * (mx - tx) + a00 * (my - ty)) * inv)
+        for mx, my in corners_m
+    ]
+    clipped = _clip_polygon_box(poly_f, -0.5, wf - 0.5, -0.5, hf - 0.5)
+    if len(clipped) < 3:
+        return False
+    area_f = 0.5 * abs(
+        sum(
+            clipped[i][0] * clipped[(i + 1) % len(clipped)][1]
+            - clipped[(i + 1) % len(clipped)][0] * clipped[i][1]
+            for i in range(len(clipped))
+        )
+    )
+    if area_f < MIN_OVERLAP_AREA * (hf * wf) or area_f * det < MIN_OVERLAP_AREA * (hm * wm):
+        return False
+    fxs = [pt[0] for pt in clipped]
+    fys = [pt[1] for pt in clipped]
+    if max(fxs) - min(fxs) < MIN_OVERLAP_SIDE * wf or max(fys) - min(fys) < MIN_OVERLAP_SIDE * hf:
+        return False
+    mxs = [a00 * x + a01 * y + tx for x, y in clipped]
+    mys = [a10 * x + a11 * y + ty for x, y in clipped]
+    if max(mxs) - min(mxs) < MIN_OVERLAP_SIDE * wm or max(mys) - min(mys) < MIN_OVERLAP_SIDE * hm:
+        return False
+    return True
+
+
+def _warp_raw_corr(fixed: np.ndarray, moving: np.ndarray, warp: np.ndarray) -> float | None:
+    """Unconstrained Lab cosine correlation of a converged warp over its strict interior overlap."""
+    if warp.shape != (2, 3) or not np.isfinite(warp).all():
+        return None
+    det = float(warp[0, 0]) * float(warp[1, 1]) - float(warp[0, 1]) * float(warp[1, 0])
+    if not math.isfinite(det) or det <= 0.0:
+        return None
+    hf, wf = fixed.shape[:2]
+    hm, wm = moving.shape[:2]
+    flags = cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
+    ones = np.ones((hm, wm), dtype=np.float32)
+    valid = (
+        cv2.warpAffine(ones, warp, (wf, hf), flags=flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) >= 0.999
+    )
+    area = int(valid.sum())
+    min_area = 0.25 * min(hf * wf, hm * wm)
+    if area < 16 or area < min_area or area * det < min_area:
+        return None
+    warped = cv2.warpAffine(
+        moving, warp, (wf, hf), flags=flags, borderMode=cv2.BORDER_CONSTANT, borderValue=(0.0, 0.0, 0.0)
+    )
+    p = fixed[valid].astype(np.float64)
+    q = warped[valid].astype(np.float64)
+    p0 = p - p.mean(axis=0, keepdims=True)
+    q0 = q - q.mean(axis=0, keepdims=True)
+    denom = math.sqrt(float(np.sum(p0 * p0) * np.sum(q0 * q0)))
+    if denom <= 0.0:
+        return None
+    score = float(np.sum(p0 * q0) / denom)
+    return None if not math.isfinite(score) else max(-1.0, min(1.0, score))
+
+
 def _score_warp(
     fixed: np.ndarray,
     moving: np.ndarray,
@@ -258,21 +357,23 @@ def _score_warp(
     min_autocorr: float = 0.0,
 ) -> float | None:
     """Joint per-channel mean-subtracted Lab cosine similarity over the valid overlapping interior."""
+    if warp.shape != (2, 3) or not np.isfinite(warp).all():
+        return None
     rms_floor = MIN_RMS_LAB if min_rms is None else min_rms
     hf, wf = fixed.shape[:2]
     hm, wm = moving.shape[:2]
+    # Enforce exact continuous area and side overlap in both fixed and moving coordinate frames
+    # so scaled hypotheses cannot inflate overlap by mixing pixel scales or lose coverage to lattice phase.
+    if not _overlap_satisfies_bounds(hf, wf, hm, wm, warp):
+        return None
+
     flags = cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
     ones = np.ones((hm, wm), dtype=np.float32)
     valid = (
         cv2.warpAffine(ones, warp, (wf, hf), flags=flags, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) >= 0.999
     )
     area = int(valid.sum())
-    if area < MIN_OVERLAP_AREA * max(hf * wf, hm * wm):
-        return None
-    ys, xs = np.nonzero(valid)
-    ov_w = int(xs.max() - xs.min() + 1)
-    ov_h = int(ys.max() - ys.min() + 1)
-    if ov_w < MIN_OVERLAP_SIDE * max(wf, wm) or ov_h < MIN_OVERLAP_SIDE * max(hf, hm):
+    if area < 16:
         return None
 
     warped = cv2.warpAffine(
@@ -431,8 +532,8 @@ def _refine_ecc(
     ty0: int,
     cx: float,
     cy: float,
-) -> np.ndarray | None:
-    """Two-level coarse-to-fine affine ECC refinement bounded against runaway warps.
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Two-level coarse-to-fine affine ECC refinement returning (accepted_warp, raw_affine).
 
     Falls back to strictly tighter 3-DOF rigid Euclidean ECC (validated by the same
     exact _valid_affine limits) when affine shear pushes a near-rigid rotation marginally
@@ -445,12 +546,13 @@ def _refine_ecc(
     )
     refined = _ecc_coarse_to_fine(fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok)
     if refined is not None and _valid_affine(refined, tx0, ty0, cx, cy):
-        return refined
+        return refined, refined
     # Only try rigid fallback if affine failed to converge or landed near the rotation boundary.
     if refined is not None and not _valid_skew_affine(refined, tx0, ty0, cx, cy, max_angle_deg=12.0):
-        return None
+        return None, refined
     rigid = _ecc_coarse_to_fine(fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_EUCLIDEAN, coarse_valid=coarse_ok)
-    return rigid if rigid is not None and _valid_affine(rigid, tx0, ty0, cx, cy) else None
+    accepted = rigid if rigid is not None and _valid_affine(rigid, tx0, ty0, cx, cy) else None
+    return accepted, refined
 
 
 def _refine_skew_warps(
@@ -516,26 +618,64 @@ def _directed_turn(
 
     hf, wf = fixed.shape[:2]
     hm, wm = moving.shape[:2]
+    # Any directed score below 2*MIN_CROSS_SCORE - 1 cannot reach MIN_CROSS_SCORE when averaged.
+    min_candidate = 2.0 * MIN_CROSS_SCORE - 1.0
     best: float | None = None
     for tx0, ty0, score0 in offsets:
-        if best is None or score0 > best:
-            best = score0
-        if use_ecc:
-            x_lo, x_hi = max(0, -tx0), min(wf, wm - tx0)
-            y_lo, y_hi = max(0, -ty0), min(hf, hm - ty0)
-            cx = 0.5 * (x_lo + x_hi - 1) if x_hi > x_lo else 0.5 * (wf - 1)
-            cy = 0.5 * (y_lo + y_hi - 1) if y_hi > y_lo else 0.5 * (hf - 1)
-            if allow_skew:
-                warps = _refine_skew_warps(fixed_ch, moving_ch, tx0, ty0, cx, cy)
-            else:
-                warp = _refine_ecc(fixed_ch, moving_ch, tx0, ty0, cx, cy)
-                warps = [warp] if warp is not None else []
-            for warp in warps:
+        if allow_skew or not use_ecc:
+            if best is None or score0 > best:
+                best = score0
+            if not use_ecc:
+                continue
+
+        x_lo, x_hi = max(0, -tx0), min(wf, wm - tx0)
+        y_lo, y_hi = max(0, -ty0), min(hf, hm - ty0)
+        cx = 0.5 * (x_lo + x_hi - 1) if x_hi > x_lo else 0.5 * (wf - 1)
+        cy = 0.5 * (y_lo + y_hi - 1) if y_hi > y_lo else 0.5 * (hf - 1)
+        if allow_skew:
+            for warp in _refine_skew_warps(fixed_ch, moving_ch, tx0, ty0, cx, cy):
                 refined_score = _score_warp(
                     fixed, moving, warp, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
                 )
                 if refined_score is not None and (best is None or refined_score > best):
                     best = refined_score
+            continue
+
+        warp, raw_affine = _refine_ecc(fixed_ch, moving_ch, tx0, ty0, cx, cy)
+
+        if warp is not None:
+            refined_score = _score_warp(
+                fixed, moving, warp, min_rms=min_rms, min_structure=min_structure, min_autocorr=min_autocorr
+            )
+            if refined_score is not None:
+                cand = max(score0, refined_score)
+                if best is None or cand > best:
+                    best = cand
+                continue
+            # Do not keep an unrefined translation when a strictly better valid alignment
+            # fails overlap or contrast floors (e.g., an unscaled sliver stretched across frames).
+            if score0 >= min_candidate:
+                raw_corr = _warp_raw_corr(fixed, moving, warp)
+                if raw_corr is not None and raw_corr > score0:
+                    continue
+            if best is None or score0 > best:
+                best = score0
+            continue
+
+        # If affine ECC converged outside warp bounds and materially reduced residual error,
+        # the pre-scaled rasters do not agree within [MIN_SINGULAR_VALUE, MAX_SINGULAR_VALUE];
+        # refuse to accept the unrefined score0 whose mismatched scale can inflate overlap.
+        if raw_affine is not None and score0 >= min_candidate:
+            raw_corr = _warp_raw_corr(fixed, moving, raw_affine)
+            gap = 1.0 - score0
+            if (
+                raw_corr is not None
+                and raw_corr > score0
+                and (raw_corr - score0 >= 0.02 or (gap > 0.0 and (raw_corr - score0) >= 0.25 * gap))
+            ):
+                continue
+        if best is None or score0 > best:
+            best = score0
     return best
 
 
@@ -714,13 +854,10 @@ def _hypothesis_modes(past_square: tuple[bool, ...], distinct: bool) -> tuple[tu
         elif m0 == m2 and m1 == m3:
             cross_modes.append(mode)
     # A border crop or wider field can affect an entire duplex pass while
-    # a second pass clips one sensor past square. Apply the relative scale
-    # to both faces together so neither pairing gets a scaling advantage.
+    # a second pass clips one or both sensors past square. Apply the relative
+    # scale to both faces together so neither pairing gets a scaling advantage.
     for offset in (0, 2):
-        # Leave the other sensor at its observed orientation. Two freely
-        # reoriented fragments cannot independently constrain this scale
-        # and can appear to increase the overlap of a very short sliver.
-        for f, b in ((True, False), (False, True)):
+        for f, b in ((True, False), (False, True), (True, True)):
             if (f and not past_square[offset]) or (b and not past_square[offset + 1]):
                 continue
             for ordinary, turned, other in (("std", "ps", "tight"), ("partial", "ps_partial", "std")):
@@ -847,6 +984,8 @@ def crossed_sides(
 
     def mode_ref_w(mode: _Mode) -> int:
         normal_ws = [ws[idx] for idx, kind in enumerate(mode) if kind == "std"]
+        if not normal_ws:
+            normal_ws = [ws[idx] for idx, kind in enumerate(mode) if kind not in ("ps", "ps_partial")]
         return max(normal_ws) if normal_ws else std_short
 
     def build_quad(mode: _Mode) -> _Quad | None:
