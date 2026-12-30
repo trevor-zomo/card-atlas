@@ -1,6 +1,7 @@
 """Only the selected second pass can be read. Reading it never authorizes a copy decision."""
 
 import copy
+import threading
 
 import pytest
 
@@ -42,6 +43,45 @@ def body(api):
 
 def send(api, proposed, *, route=ROUTE):
     return request(api, route, proposed, key=dashboard.source(api.library)["key"])
+
+
+def test_finishing_a_mac_read_does_not_unlock_an_old_card_list(prepared, monkeypatch):
+    api = prepared
+    entered, release = threading.Event(), threading.Event()
+
+    def pause():
+        entered.set()
+        assert release.wait(10)
+
+    original = rescan_center.center
+
+    def finish_after_reading(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if not release.is_set():
+            release.set()
+            assert wait(api).card_ids == ["C"]
+        return result
+
+    answer(monkeypatch, callback=pause)
+    selected = body(api)
+    try:
+        assert send(api, selected)[0] == 200
+        assert entered.wait(10)
+        with monkeypatch.context() as step:
+            step.setattr(rescan_center, "center", finish_after_reading)
+            earlier = api.state()
+    finally:
+        release.set()
+    later = api.state()
+    before, after = (next(c for c in view["rescan_center"] if c["card_id"] == "C")
+                     for view in (earlier, later))
+    assert before["local_read_version"] == selected["targets"][0]["version"] and not before["candidates"]
+    assert earlier["jobs"]["work"]["state"] == earlier["job"]["state"] == "running"
+    assert not earlier["jobs"]["work"].get("card_ids")
+    assert later["jobs"]["work"]["state"] == later["job"]["state"] == "done"
+    assert later["jobs"]["work"]["card_ids"] == later["job"]["card_ids"] == ["C"]
+    assert earlier["jobs"]["revision"] != later["jobs"]["revision"]
+    assert after["candidates"] == ["B"] and not after.get("local_read_version")
 
 
 def test_directed_rescan_gets_its_own_local_read_but_never_links(prepared, monkeypatch):

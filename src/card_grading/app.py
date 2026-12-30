@@ -445,6 +445,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
         revision = self.library_revision()
+        # A terminal job unlocks actions on the returned cards. Take both job
+        # views before the catalogue so a commit during view assembly can only
+        # leave the reader looking busy until the next poll, never the reverse.
+        jobs, last_job = self._job_snapshot(revision)
         guide_version = self.guide_version()
         _, rows = read_catalogue(self.library)
         groups = load_history._groups(self.library, rows)
@@ -524,10 +528,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
             "guide_version": guide_version,
             # the job of each lane, and the cards that wait to be measured, read and graded behind the scenes
-            "jobs": self.jobs_view(revision),
+            "jobs": jobs,
             "queue": self.queue_state(rows, settings, waiting=waiting),
             # (for an app that knows of one job only)
-            "job": self.job.as_dict() if self.job else None,
+            "job": last_job,
             "scanner": capture.scanner_installed(),
             "failed_scans": list_failed_scans(self.library),
             "set_aside_scans": capture.set_aside_scans(self.library),
@@ -541,12 +545,17 @@ class CardApp(CardOpsMixin, PipelineMixin):
 
     def jobs_view(self, revision: str | None = None) -> dict:
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""
+        return self._job_snapshot(revision)[0]
+
+    def _job_snapshot(self, revision: str | None) -> tuple[dict, dict | None]:
         with self.lock:
             jobs = {lane: job.as_dict() if (job := self.jobs[lane]) else None for lane in LANES}
+            selected = self.job
+            single = jobs[selected.lane] if selected else None
             # Use this snapshot. A worker can finish before the response is assembled.
             scan = jobs[SCAN_LANE]
             feeder_revision = "" if scan and scan["state"] == "running" else self._feed_revision()
-        return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}
+        return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}, single
 
     def waiting(self, rows: list[dict], *, holds=None) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
