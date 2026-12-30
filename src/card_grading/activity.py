@@ -146,21 +146,22 @@ def _references(library: Path, rows: list[dict]):
             for name, role in _names(library, image or "", original or ""):
                 if name not in identities:
                     identities[name] = _file_identity(library, name)
-                yield identities[name], (row["card_id"], side, role)
+                yield identities[name], (row["card_id"], side, role), name
 
 
 def _collisions(library: Path, rows: list[dict]):
     """A working image or its pre-edit copy cannot establish two independent faces."""
     seen, repeated = {}, {}
-    for key, owner in _references(library.resolve(), rows):
-        first = seen.setdefault(key, owner)
+    for key, owner, name in _references(library.resolve(), rows):
+        first, _ = seen.setdefault(key, (owner, name))
         if first != owner:
             repeated.setdefault(key, {first}).add(owner)
-    return [(key, group) for key, group in repeated.items() if any(role != "original" for _, _, role in group)]
+    return [(key, group, seen[key][1]) for key, group in repeated.items()
+            if any(role != "original" for _, _, role in group)]
 
 
 def image_conflicts(library: Path, rows: list[dict]) -> list[set[tuple[str, str, str]]]:
-    return [group for _, group in _collisions(library, rows)]
+    return [group for _, group, _ in _collisions(library, rows)]
 
 
 class SharedIssue(NamedTuple):
@@ -176,9 +177,13 @@ def shared_issues(library: Path, rows: list[dict]) -> dict[str, SharedIssue]:
     versions = {r["card_id"]: (r.get("scanned_at"), r.get("load_id"), r.get("image_revision")) for r in rows}
     issues: dict[str, list[str]] = {}
     affected = {}
-    for key, group in _collisions(library, rows):
+    root = library.resolve()
+    for key, group, name in _collisions(root, rows):
         members = sorted({cid for cid, _, _ in group})
-        issue = _hash([key, sorted(group), [versions[cid] for cid in members]])
+        # The same inode can hold a different scan after an in-place edit.
+        # Hash only disputed files, never the whole collection for a deferral.
+        content = identity_drafts.file_digest(root, name) if key[0] is not None else ""
+        issue = _hash([key, content, sorted(group), [versions[cid] for cid in members]])
         for cid in members:
             issues.setdefault(cid, []).append(issue)
             affected.setdefault(cid, []).append(group)
@@ -235,7 +240,7 @@ def media_references(library: Path, paths, rows: list[dict]) -> dict[str, set[tu
     for rel in paths:
         targets.setdefault(_file_identity(root, Path(rel)), []).append(rel)
     owners = {}
-    for key, owner in _references(root, rows):
+    for key, owner, _ in _references(root, rows):
         for rel in targets.get(key, ()):
             owners.setdefault(rel, set()).add(owner)
     return owners

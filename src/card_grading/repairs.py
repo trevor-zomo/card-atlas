@@ -140,11 +140,17 @@ def _bytes(library: Path, row: dict, side: str) -> bytes:
     return path.read_bytes() if path and path.is_file() else b""
 
 
+def _require_recovery(library: Path, selected: list[dict]) -> None:
+    if any(row.get("recovery_position") and not intact_originals(library, row) for row in selected):
+        raise ApiError("Restore the original recovery evidence before changing the pair.", HTTPStatus.CONFLICT)
+
+
 def _can_replace(library: Path, rows: list[dict], row: dict, side: str) -> bool:
     """Preflight a retake without decoding a disputed face or reserving a destination."""
     cid = row["card_id"]
     try:
         copy_positions.check_change(library, rows, {cid})
+        _require_recovery(library, [row])
         destinations = _destinations(library, rows, [row], side)
         _check_ownership(library, rows, [row], {cid: None}, side, destinations)
         for face in SIDES:
@@ -357,8 +363,7 @@ def _check_partners(library, rows, selected, sources, side, replacement):
                 for row in rows for face in SIDES)
                 or evidence_checks.historical_copies(library, ((target, side, digest),))):
             raise ApiError("Choose an independent photo instead of a saved crop.", HTTPStatus.CONFLICT)
-    if any(row.get("recovery_position") and not intact_originals(library, row) for row in selected):
-        raise ApiError("Restore the original recovery evidence before changing the pair.", HTTPStatus.CONFLICT)
+    _require_recovery(library, selected)
     _check_direct_exchange(library, selected, sources, side)
     moved = set(sources)
     proposed = []
@@ -560,6 +565,13 @@ def _check_ownership(library: Path, rows: list[dict], selected: list[dict],
         updated = dict(row)
         updated[side + "_file"] = destinations[cid]
         donor = sources[cid]
+        if donor is None:
+            # Even an existing working JPEG needs a safe batch directory
+            # for the untouched upload. Check it before asking for a retake.
+            try:
+                capture.check_batch_name(row.get("batch") or "")
+            except capture.CaptureError as error:
+                raise ApiError("Check the box name before replacing a scan.") from error
         if donor:
             if updated.get(key) or donor.get(key):
                 updated[key] = donor.get(key) or ""

@@ -24,21 +24,25 @@ def _digest(path: Path, changes: tuple) -> str:
     return digest.hexdigest()
 
 
+def file_digest(root: Path, relative: str | Path) -> str:
+    """Read only regular files inside the resolved library, with the same cache as drafts."""
+    try:
+        path = (root / relative).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            st = path.stat()
+            return _digest(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return ""
+
+
 def signature(library: Path, row: dict) -> str:
     fields = [str(row.get(k) or "") for k in FIELDS]
     if row.get("inherited_set"):
         fields.append(row["inherited_set"])
     root = library.resolve()
     for key in ("front_file", "back_file"):
-        path = (root / (row.get(key) or "")).resolve()
-        try:
-            if path.is_relative_to(root) and path.is_file():
-                st = path.stat()
-                fields.append(_digest(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
-                continue
-        except OSError:
-            pass
-        fields.append("")
+        fields.append(file_digest(root, row.get(key) or ""))
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 

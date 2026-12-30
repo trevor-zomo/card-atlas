@@ -171,8 +171,8 @@ def update(app, options: dict) -> dict:
                 db.execute("DELETE FROM cleanup_session")
 
         def verify():
-            current = activity.shared_issues(app.library, rows)
-            if any(current.get(cid) != shared_keys.get(cid) for cid, _ in plan):
+            # A new conflict can add a previously complete card to the plan.
+            if activity.shared_issues(app.library, rows) != shared_keys:
                 raise ApiError(CHANGED, HTTPStatus.CONFLICT)
 
         catalogue.commit_review(app.library, write, before_commit=verify)

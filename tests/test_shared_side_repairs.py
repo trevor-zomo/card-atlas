@@ -498,6 +498,7 @@ def test_new_owner_before_edit_commit_keeps_history_and_edited_files_intact(env,
 @pytest.mark.parametrize("layout,status", [
     ("destination", 409), ("reserved", 409), ("old_front", 400), ("old_back", 400),
     ("png", 400), ("dot", 400), ("hardlink", 409),
+    ("recovery", 409), ("no_batch", 400), ("bad_batch", 400),
 ])
 def test_no_retake_control_when_the_replacement_cannot_be_saved_safely(env, tmp_path, layout, status):
     api, rows = env
@@ -520,6 +521,10 @@ def test_no_retake_control_when_the_replacement_cannot_be_saved_safely(env, tmp_
         back.unlink()
     elif layout == "dot":
         a["back_file"] = "./" + a["back_file"]
+    elif layout == "recovery":
+        a.update(recovery_position="1", load_id="a" * 32)
+    elif layout in ("no_batch", "bad_batch"):
+        a["batch"] = "" if layout == "no_batch" else ".."
     else:
         os.link(back, tmp_path / "outside.jpg")
     a["back_original"] = b["front_file"]

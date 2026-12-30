@@ -570,7 +570,8 @@ def test_later_identifies_the_exact_shared_faces_even_across_other_owners(worksp
     assert issue["kind"] == "pair" and not issue["later"]
 
 
-def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace):
+@pytest.mark.parametrize("in_place", [False, True])
+def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace, in_place):
     api = workspace
     _share_a_and_b(api, "dot")
     inbox.update(api, _inbox_req(api.state(), "A", "later"))
@@ -579,7 +580,10 @@ def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace):
     target = api.library / "images/box/A_front.jpg"
     other = target.with_name("new.jpg")
     _face(other, (15, 30, 90))
-    other.replace(target)
+    if in_place:
+        target.write_bytes(other.read_bytes())
+    else:
+        other.replace(target)
     assert not _inbox_item(api.state(), "A")["later"]
     with pytest.raises(app.ApiError) as error:
         inbox.update(api, _inbox_req(old, "A", "resume"))
@@ -613,7 +617,8 @@ def test_cleanup_skip_is_scoped_to_the_visible_conflict_and_its_owners(workspace
 
 
 @pytest.mark.parametrize("where", ["inbox", "cleanup"])
-def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where):
+@pytest.mark.parametrize("in_place", [False, True])
+def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where, in_place):
     api = workspace
     _stage_clue_draft(api, "A")
     _cleanup_act(api, api.state(), "start")
@@ -625,6 +630,9 @@ def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where):
     def change(library, callback, *args, **kwargs):
         def record(db):
             callback(db)
+            if in_place:
+                _face(library / "images/box/A_front.jpg", (25, 100, 202))
+                return
             replaced = library / "images/box/B_front.jpg"
             replaced.unlink()
             replaced.hardlink_to(library / "images/box/A_back.jpg")
@@ -639,3 +647,46 @@ def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where):
     assert conflict.value.status == 409
     assert not catalogue.review_data(api.library, "SELECT card_id FROM inbox_later WHERE card_id='A'")
     assert not cleanup._load(api.library)["skipped"]
+
+
+def test_skip_resets_when_shared_bytes_are_overwritten_in_place(workspace):
+    api = workspace
+    _stage_clue_draft(api, "A")
+    _cleanup_act(api, api.state(), "start")
+    _share_a_and_b(api, "dot")
+    before = api.state()["home"]["cleanup"]
+    assert before["current"]["card_id"] == "A"
+    skipped = _cleanup_act(api, before, "skip")
+    assert skipped["skipped"] == 1
+    target = api.library / "images/box/A_front.jpg"
+    stamp = target.stat()
+    _face(target, (25, 100, 202))
+    os.utime(target, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert target.stat().st_ino == stamp.st_ino
+    now = api.state()["home"]["cleanup"]
+    assert now["current"]["card_id"] == "A" and now["skipped"] == 0
+    with pytest.raises(app.ApiError) as error:
+        _cleanup_act(api, skipped, "finish")
+    assert error.value.status == 409
+
+
+def test_new_conflict_outside_cleanup_plan_invalidates_start(workspace, monkeypatch):
+    api = workspace
+    _stage_clue_draft(api, "A")
+    state = api.state()
+    assert not cleanup._load(api.library)
+    old = catalogue.commit_review
+
+    def change(library, callback, *args, **kwargs):
+        def record(db):
+            callback(db)
+            dst = library / "images/box/Box-0001_front.jpg"
+            dst.unlink()
+            dst.hardlink_to(library / "images/box/Box-0000_back.jpg")
+        return old(library, record, *args, **kwargs)
+
+    monkeypatch.setattr(catalogue, "commit_review", change)
+    with pytest.raises(app.ApiError) as error:
+        _cleanup_act(api, state, "start")
+    assert error.value.status == 409
+    assert not cleanup._load(api.library)
