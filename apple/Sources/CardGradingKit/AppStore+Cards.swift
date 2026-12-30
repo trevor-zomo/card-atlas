@@ -246,6 +246,65 @@ extension AppStore {
         return nil
     }
 
+    /// Complete, non-overlapping position plans that every listed member in the current
+    /// snapshot agrees on, matching the server's `copy_positions.Inventory` projection.
+    private var authoritativePositionReviews: Set<PositionReview> {
+        var byID: [String: Card] = [:]
+        var duplicateIDs: Set<String> = []
+        var plans: Set<PositionReview> = []
+        var ownerByMember: [String: PositionReview] = [:]
+        var invalidPlans: Set<PositionReview> = []
+
+        for card in state.cards {
+            if !card.cardId.isEmpty, byID.updateValue(card, forKey: card.cardId) != nil {
+                duplicateIDs.insert(card.cardId)
+            }
+            if let plan = card.positionReview {
+                plans.insert(plan)
+                if !plan.members.contains(card.cardId) {
+                    invalidPlans.insert(plan)
+                }
+                for member in plan.members {
+                    if let existing = ownerByMember[member], existing != plan {
+                        invalidPlans.insert(existing)
+                        invalidPlans.insert(plan)
+                    } else {
+                        ownerByMember[member] = plan
+                    }
+                }
+            }
+        }
+
+        guard !plans.isEmpty else { return [] }
+        return plans.filter { plan in
+            guard plan.complete, !invalidPlans.contains(plan) else { return false }
+            let allAgree = plan.members.allSatisfy { id in
+                guard !duplicateIDs.contains(id), let row = byID[id] else { return false }
+                return row.positionReview == plan && row.positionConflict != false
+            }
+            guard allAgree else { return false }
+            let countedOK = plan.counted.allSatisfy { id in
+                guard let row = byID[id] else { return false }
+                return row.duplicate != "rescan" && row.secondLook != "yes" && row.secondLook != "review"
+            }
+            let unassignedOK = plan.unassigned.allSatisfy { id in
+                guard let row = byID[id] else { return false }
+                return row.duplicate.isEmpty && row.sameAs.isEmpty && row.secondLook == "review"
+            }
+            return countedOK && unassignedOK
+        }
+    }
+
+    private func isAuthoritativeUnassignedPositionPass(
+        _ card: Card,
+        authoritativePlans: Set<PositionReview>
+    ) -> Bool {
+        guard let plan = card.positionReview,
+              authoritativePlans.contains(plan),
+              plan.unassigned.contains(card.cardId) else { return false }
+        return true
+    }
+
     /// An old cached total may still include a guide quote that is now on hold.
     /// Compare the contributing records in cents without substituting an estimate
     /// for a missing server total. An explicitly priced zero is still a price.
@@ -253,9 +312,14 @@ extension AppStore {
         let holds = linkedHolds
         let members = keptCards
         let valued = members.filter { checkedValue($0, holds: holds).amount != nil }.count
-        let disputed = members.contains { isValueOrGradeHeld($0, holds: holds) || $0.hasUnconfirmedPrice }
+        let authoritativePlans = authoritativePositionReviews
+        let disputed = !holds.sharedImage.isEmpty || !holds.verify.isEmpty || !holds.positionConflict.isEmpty
+            || state.cards.contains { isValueOrGradeHeld($0, holds: holds) }
+            || members.contains(where: \.hasUnconfirmedPrice)
         if state.cards.contains(where: {
-            $0.hasPositionConflict && $0.positionReview?.complete == false && checkedValue($0, holds: holds).held
+            $0.hasPositionConflict
+                && !isAuthoritativeUnassignedPositionPass($0, authoritativePlans: authoritativePlans)
+                && checkedValue($0, holds: holds).held
         }) {
             return .unavailable(valuedCount: valued, held: true)
         }
@@ -291,11 +355,14 @@ extension AppStore {
     }
 
     private var inventoryMembers: [String: [Card]] {
-        Dictionary(grouping: state.cards.filter {
-            // Completed plans distinguish counted copies from unassigned passes.
-            // A malformed or incomplete plan still needs to hold a disputed quote.
+        let authoritativePlans = authoritativePositionReviews
+        return Dictionary(grouping: state.cards.filter {
+            // Completed, authoritative plans distinguish counted copies from unassigned passes.
+            // A malformed, incomplete, nil or mismatched plan still needs to hold a disputed quote.
             !GuideSet.numberKey($0.cardNumber).isEmpty &&
-                (!CardLogic.isRescan($0) || ($0.hasPositionConflict && $0.positionReview?.complete != true))
+                (!CardLogic.isRescan($0)
+                    || ($0.hasPositionConflict
+                        && !isAuthoritativeUnassignedPositionPass($0, authoritativePlans: authoritativePlans)))
         }) { GuideSet.id(year: $0.year, brand: $0.brand) }
     }
 
@@ -398,13 +465,33 @@ extension AppStore {
         let ids = Set(load.cardIDs)
         let members = state.cards.filter { ids.contains($0.cardId) }
         guard ids.count == load.cardIDs.count, members.count == ids.count,
-              Set(members.map(\.cardId)) == ids, let total = CardLogic.amount(load.value) else {
+              Set(members.map(\.cardId)) == ids, let total = CardLogic.amount(load.value),
+              let cents = CardLogic.cents(total), cents >= 0,
+              load.added >= 0, load.priced >= 0, load.priced <= load.added else {
             return "Unavailable"
         }
         let holds = linkedHolds
-        let result = checkedAggregate(members, count: load.added, total: total, excludingRepeats: true, holds: holds)
-        if case .unavailable = result { return "Unavailable" }
-        return load.valueLabel
+        let authoritativePlans = authoritativePositionReviews
+        // Completed, authoritative position plans exclude unassigned passes from load.added
+        // and load.value on the server (`load_history.py`); nil, incomplete or mismatched
+        // plans still withhold on any disputed quote.
+        let checkedMembers = members.filter {
+            !isAuthoritativeUnassignedPositionPass($0, authoritativePlans: authoritativePlans)
+        }
+        let result = checkedAggregate(
+            checkedMembers, count: load.added, total: total, excludingRepeats: true, holds: holds
+        )
+        let valued = checkedMembers.filter {
+            !CardLogic.isRescan($0) && checkedValue($0, holds: holds).amount != nil
+        }.count
+        switch result {
+        case .unavailable:
+            return "Unavailable"
+        case .amount:
+            return load.priced > 0 && load.priced <= valued ? load.valueLabel : "Unavailable"
+        case .none:
+            return load.priced <= valued ? load.valueLabel : "Unavailable"
+        }
     }
 
     /// Active grading opportunities from the inbox, excluding cards whose scans, positions
@@ -486,6 +573,23 @@ extension AppStore {
 
     public var submissionValuesHeld: Bool { invalidSubmission(allowFeesOnly: false) }
 
+    private func hasUnresolvedRead(for card: Card, members: [Card], memberIDs: Set<String>) -> Bool {
+        if pendingReadIssue(for: card.cardId) != nil { return true }
+        if members.contains(where: {
+            hasUnsavedPairReview(for: $0.cardId)
+                || deviceReadingCardIds.contains($0.cardId)
+                || (isReadingOnDevice && ($0.unread || $0.cardCode.isEmpty))
+        }) {
+            return true
+        }
+        let source = collectionSource
+        return directedMacReads.values.contains { entry in
+            entry.target.source == source
+                && (memberIDs.contains(entry.target.scanID) || memberIDs.contains(entry.target.originalID))
+                && (entry.uncertain || entry.superseded || entry.job?.isRunning == true)
+        }
+    }
+
     /// Verify the server's figures against their own rows. A queue of paused manual
     /// prices can still show the confirmed fee, without enabling a grade or export.
     private func invalidSubmission(allowFeesOnly: Bool) -> Bool {
@@ -498,12 +602,19 @@ extension AppStore {
         }
         guard total.cards == queued.count,
               !queued.contains(where: { card in
+                  let members = linkedMembers(for: card.cardId, card: card)
+                  let memberIDs = Set(([card.cardId] + members.map(\.cardId)).filter { !$0.isEmpty })
                   let hasShared = card.cardId.isEmpty || holds.sharedImage.contains(card.cardId) || card.hasSharedImage
                   let hasPosition = holds.positionConflict.contains(card.cardId) || card.hasPositionConflict
                   let hasGrading = holds.gradingConflict.contains(card.cardId) || card.hasGradingConflict
+                  let hasPendingRead = hasUnresolvedRead(for: card, members: members, memberIDs: memberIDs)
+                  let hasCheckPair = state.identityQueue?.items.contains {
+                      memberIDs.contains($0.id) && $0.checkPair == true
+                  } == true
                   let hasVerify = holds.verify.contains(card.cardId) || card.gradeReview?.action == "verify"
+                      || hasCheckPair
                   return card.unreliableSubmission || card.submissionEstimateIssue != nil
-                      || hasShared || hasPosition || hasGrading || (hasVerify && !feesOnly)
+                      || hasShared || hasPosition || hasGrading || hasPendingRead || (hasVerify && !feesOnly)
               }) else { return true }
         func cents(_ text: String) -> Int? { CardLogic.cents(CardLogic.amount(text)) }
         guard let fee = CardLogic.cents(state.settings.fee), fee >= 0, let fees = cents(total.fees),

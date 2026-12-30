@@ -2946,4 +2946,554 @@ struct VerifiedPricingTests {
         store.state.cards = [mismatched]
         #expect(store.importValueLabel(for: cleanReceipt) == "Unavailable")
     }
+
+    @Test("Partial library totals withhold nil, invalid and unpriced position conflicts while keeping clean partial controls")
+    @MainActor func partialLibraryTotalsWithholdNilPositionReviewConflicts() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let clean = try heldFixtureCard("clean_partial", extra: [
+            "worth": "10.00", "price_ungraded": "10.00",
+        ])
+        let healthyRescan = try heldFixtureCard("healthy_partial_rescan", extra: [
+            "duplicate": "rescan", "same_as": "clean_partial",
+            "worth": "10.00", "price_ungraded": "10.00",
+        ])
+
+        // Clean partial server totals remain authoritative when no holds exist.
+        store.state.cards = [clean]
+        store.state.totals = LibraryTotals(cards: 5, value: "500.00")
+        #expect(store.libraryValueSummary == .amount(500))
+
+        store.state.cards = [clean, healthyRescan]
+        #expect(store.libraryValueSummary == .amount(500))
+
+        // True server payload for UNKNOWN / OWNER_REVIEW omits position_review -> card.positionReview == nil.
+        let omittedPlanRescan = try heldFixtureCard("r_unknown_omitted", extra: [
+            "duplicate": "rescan", "same_as": "missing_owner",
+            "position_conflict": true,
+            "worth": "490.00", "price_ungraded": "490.00",
+            "price_product": "price guide: KEN GRIFFEY JR #1",
+        ])
+        #expect(omittedPlanRescan.positionReview == nil)
+        store.state.cards = [clean, omittedPlanRescan]
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+        #expect(store.libraryValue == nil)
+
+        // Malformed null position_review (decoded as .invalid) also withholds partial totals.
+        let nullPlanRescan = try heldFixtureCard("r_unknown_null", extra: [
+            "duplicate": "rescan", "same_as": "missing_owner",
+            "position_conflict": true, "position_review": NSNull(),
+            "worth": "490.00", "price_ungraded": "490.00",
+            "price_product": "price guide: KEN GRIFFEY JR #1",
+        ])
+        #expect(nullPlanRescan.positionReview?.complete == false)
+        store.state.cards = [clean, nullPlanRescan]
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+
+        // Unpriced nil-positionReview conflict rescan whose owner is missing from the partial snapshot
+        // must also withhold the partial total rather than trusting the unverified $500 figure.
+        let unpricedNilPlanRescan = try heldFixtureCard("r_unknown_unpriced", extra: [
+            "duplicate": "rescan", "same_as": "missing_owner",
+            "position_conflict": true,
+            "value": "", "worth": "", "price_ungraded": "", "price_psa9": "", "price_psa10": "",
+            "price_product": "", "price_unconfirmed": false,
+            "submission_eligible": false, "judged_grade": "", "judged_price": "",
+            "grading_gain": "", "worth_grading": false, "long_grade": "", "long_price": "",
+            "long_gain": "", "long_shot": false, "ai_ev": NSNull(), "review_summary": NSNull(),
+        ])
+        #expect(unpricedNilPlanRescan.positionReview == nil)
+        store.state.cards = [clean, unpricedNilPlanRescan]
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+
+        // A non-position held rescan (verify / shared_image) whose owner is absent from a partial snapshot
+        // must likewise withhold the partial library total.
+        let missingOwnerVerifyRescan = try heldFixtureCard("r_missing_verify", extra: [
+            "duplicate": "rescan", "same_as": "missing_owner",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+            "value": "", "worth": "", "price_ungraded": "", "price_psa9": "", "price_psa10": "",
+            "price_product": "", "submission_eligible": false,
+        ])
+        store.state.cards = [clean, missingOwnerVerifyRescan]
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+
+        // Complete snapshot control: a counted manual-valued card with position_conflict and nil position_review
+        // still preserves its verified manual total.
+        let manualComplete = try heldFixtureCard("manual_complete", extra: [
+            "position_conflict": true,
+            "value": "", "worth": "12.00", "price_ungraded": "12.00",
+            "price_product": "entered by hand",
+        ])
+        #expect(manualComplete.positionReview == nil)
+        store.state.cards = [manualComplete]
+        store.state.totals = LibraryTotals(cards: 1, value: "12.00")
+        #expect(store.libraryValueSummary == .amount(12))
+    }
+
+    @Test("Completed mixed-dispute loads preserve counted manual totals only while PositionReview authority and receipt counts are intact")
+    @MainActor func mixedDisputeImportLoadsPreserveAuthoritativeManualTotals() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        func decodeLoad(_ json: String) throws -> ImportReceipt {
+            try JSONDecoder().decode(ImportReceipt.self, from: Data(json.utf8))
+        }
+
+        let completedPlan = PositionReview(
+            members: ["A1", "A2", "U1"], counted: ["A1", "A2"], unassigned: ["U1"]
+        )
+        var a1 = try heldFixtureCard("A1", extra: [
+            "position_conflict": true,
+            "value": "18.00", "worth": "18.00", "price_ungraded": "18.00",
+            "price_product": "entered by hand",
+        ])
+        a1.positionReview = completedPlan
+        var a2 = try heldFixtureCard("A2", extra: [
+            "duplicate": "copy", "same_as": "A1", "position_conflict": true,
+            "value": "12.00", "worth": "12.00", "price_ungraded": "12.00",
+            "price_product": "entered by hand",
+        ])
+        a2.positionReview = completedPlan
+        var u1 = try heldFixtureCard("U1", extra: [
+            "second_look": "review", "position_conflict": true,
+            "value": "", "worth": "250.00", "price_ungraded": "250.00",
+            "price_product": "price guide: KEN GRIFFEY JR #1",
+        ])
+        u1.positionReview = completedPlan
+
+        store.state.cards = [a1, a2, u1]
+        store.state.totals = LibraryTotals(cards: 2, value: "30.00")
+        let mixedSet = SetInventory(
+            year: "1989", brand: "UD", cardsCount: 100, have: 1, copies: 2, value: 30.0,
+            doubles: ["1": 2], unknown: [], missing: []
+        )
+        let mixedLoad = try decodeLoad(#"""
+        {"id":"load-mix","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"30.00",
+         "card_ids":["A1","A2","U1"],"captured":3,"added":2,"removed":0,"linked":0,"matches":1,
+         "identified":2,"measured":0,"graded":0,"priced":2,"aside":0,"waiting":{},
+         "coverage":{"incomplete":[],"unknown":[],"unverified":[],"inspect":[],"rescan":[],"copies":[],
+                     "protected":[],"artifacts":[],"backing":{},"reviewed":0}}
+        """#)
+
+        // Intact completed PositionReview preserves genuine manual totals across library, set and import receipt.
+        #expect(store.libraryValueSummary == .amount(30))
+        #expect(store.setValueSummary(for: mixedSet) == .amount(30))
+        #expect(store.importValueLabel(for: mixedLoad) == "$30.00")
+
+        // Mixed load with an additional clean card and cross-load subset (A2 in state.cards from an earlier load).
+        let cleanExtra = try heldFixtureCard("C_CLEAN", extra: [
+            "worth": "15.00", "price_ungraded": "15.00",
+        ])
+        store.state.cards = [cleanExtra, a1, a2, u1]
+        let combinedLoad = try decodeLoad(#"""
+        {"id":"load-comb","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"45.00",
+         "card_ids":["C_CLEAN","A1","A2","U1"],"captured":4,"added":3,"removed":0,"linked":0,"matches":1,
+         "identified":3,"measured":0,"graded":0,"priced":3,"aside":0,"waiting":{}}
+        """#)
+        #expect(store.importValueLabel(for: combinedLoad) == "$45.00")
+
+        let crossLoad = try decodeLoad(#"""
+        {"id":"load-cross","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"18.00",
+         "card_ids":["A1","U1"],"captured":2,"added":1,"removed":0,"linked":0,"matches":1,
+         "identified":1,"measured":0,"graded":0,"priced":1,"aside":0,"waiting":{}}
+        """#)
+        #expect(store.importValueLabel(for: crossLoad) == "$18.00")
+
+        // Negative control: if a counted copy carries a held guide quote, all three aggregates withhold.
+        var heldA1 = a1
+        heldA1.value = ""
+        heldA1.priceProduct = "price guide: KEN GRIFFEY JR #1"
+        store.state.cards = [heldA1, a2, u1]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+        #expect(store.setValueSummary(for: mixedSet) == .unavailable(valuedCount: 1, held: true))
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+
+        // Broken authority: nil positionReview on U1 (UNKNOWN / OWNER_REVIEW) must withhold.
+        var nilPlanU1 = u1
+        nilPlanU1.positionReview = nil
+        store.state.cards = [a1, a2, nilPlanU1]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+        #expect(store.setValueSummary(for: mixedSet) == .unavailable(valuedCount: 2, held: true))
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 2, held: true))
+
+        // Broken authority: incomplete / invalid positionReview on U1 must withhold.
+        var incompleteU1 = u1
+        incompleteU1.positionReview = PositionReview(members: ["A1", "U1"], counted: ["A1"], unassigned: ["U1"])
+        store.state.cards = [a1, a2, incompleteU1]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+        #expect(store.setValueSummary(for: mixedSet) == .unavailable(valuedCount: 2, held: true))
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 2, held: true))
+
+        // Broken authority: peer A2 missing from state.cards or disagreeing on positionReview must withhold.
+        store.state.cards = [a1, u1]
+        #expect(store.importValueLabel(for: crossLoad) == "Unavailable")
+        var disagreeA2 = a2
+        disagreeA2.positionReview = nil
+        store.state.cards = [a1, disagreeA2, u1]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+        #expect(store.setValueSummary(for: mixedSet) == .unavailable(valuedCount: 2, held: true))
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 2, held: true))
+
+        // Broken authority: overlapping positionReview on another unpriced row in another set must still withhold.
+        var overlapping = try heldFixtureCard("X_OVERLAP", extra: [
+            "year": "1985", "brand": "TOPPS", "card_number": "99", "position_conflict": true,
+            "value": "", "worth": "", "price_ungraded": "", "price_psa9": "", "price_psa10": "",
+            "price_product": "", "price_unconfirmed": false, "submission_eligible": false,
+        ])
+        overlapping.positionReview = PositionReview(members: ["A1", "X_OVERLAP"], counted: ["A1", "X_OVERLAP"], unassigned: [])
+        store.state.cards = [a1, a2, u1, overlapping]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+        #expect(store.setValueSummary(for: mixedSet) == .unavailable(valuedCount: 2, held: true))
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 2, held: true))
+
+        // Broken authority: U1 missing second_look="review" or still carrying duplicate="rescan" contradicts
+        // copy_positions.Inventory / load_history.py and must withhold.
+        var unheldSecondLookU1 = u1
+        unheldSecondLookU1.secondLook = ""
+        store.state.cards = [a1, a2, unheldSecondLookU1]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+        #expect(store.setValueSummary(for: mixedSet) == .unavailable(valuedCount: 2, held: true))
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 2, held: true))
+
+        var unprojectedRescanU1 = u1
+        unprojectedRescanU1.duplicate = "rescan"
+        unprojectedRescanU1.sameAs = "A1"
+        store.state.cards = [a1, a2, unprojectedRescanU1]
+        #expect(store.importValueLabel(for: mixedLoad) == "Unavailable")
+
+        // False totals: inflated load.value, wrong load.added, or inconsistent load.priced must withhold.
+        store.state.cards = [a1, a2, u1]
+        for badLoadJSON in [
+            #"""
+            {"id":"load-inflated","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"280.00",
+             "card_ids":["A1","A2","U1"],"captured":3,"added":2,"removed":0,"linked":0,"matches":1,
+             "identified":2,"measured":0,"graded":0,"priced":2,"aside":0,"waiting":{}}
+            """#,
+            #"""
+            {"id":"load-added","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"30.00",
+             "card_ids":["A1","A2","U1"],"captured":3,"added":3,"removed":0,"linked":0,"matches":0,
+             "identified":2,"measured":0,"graded":0,"priced":2,"aside":0,"waiting":{}}
+            """#,
+            #"""
+            {"id":"load-zero-priced","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"30.00",
+             "card_ids":["A1","A2","U1"],"captured":3,"added":2,"removed":0,"linked":0,"matches":1,
+             "identified":2,"measured":0,"graded":0,"priced":0,"aside":0,"waiting":{}}
+            """#,
+            #"""
+            {"id":"load-over-priced","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"30.00",
+             "card_ids":["A1","A2","U1"],"captured":3,"added":2,"removed":0,"linked":0,"matches":1,
+             "identified":2,"measured":0,"graded":0,"priced":3,"aside":0,"waiting":{}}
+            """#,
+        ] {
+            let badLoad = try decodeLoad(badLoadJSON)
+            #expect(store.importValueLabel(for: badLoad) == "Unavailable")
+        }
+
+        // Prior hold preservation: an ordinary held linked rescan outside any completed PositionReview
+        // still withholds the import receipt value label.
+        let manualOwner = try heldFixtureCard("M1", extra: [
+            "value": "18.00", "worth": "18.00", "price_ungraded": "18.00",
+            "price_product": "entered by hand",
+        ])
+        let verifyRescan = try heldFixtureCard("M1_R", extra: [
+            "duplicate": "rescan", "same_as": "M1",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+            "worth": "250.00", "price_ungraded": "250.00",
+            "price_product": "price guide: KEN GRIFFEY JR #1",
+        ])
+        store.state.cards = [manualOwner, verifyRescan]
+        let linkedLoad = try decodeLoad(#"""
+        {"id":"load-link","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"18.00",
+         "card_ids":["M1","M1_R"],"captured":2,"added":1,"removed":0,"linked":1,"matches":0,
+         "identified":1,"measured":0,"graded":0,"priced":1,"aside":0,"waiting":{}}
+        """#)
+        #expect(store.importValueLabel(for: linkedLoad) == "Unavailable")
+
+        // Unpriced vs explicit-zero import receipt controls.
+        let unpriced = Card(cardId: "U_ZERO", batch: "box01")
+        let explicitZero = Card(cardId: "E_ZERO", batch: "box01", value: "0.00", worth: "0.00")
+        store.state.cards = [unpriced, explicitZero]
+        let unpricedLoad = try decodeLoad(#"""
+        {"id":"load-u","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"0.00",
+         "card_ids":["U_ZERO"],"captured":1,"added":1,"removed":0,"linked":0,"matches":0,
+         "identified":0,"measured":0,"graded":0,"priced":0,"aside":0,"waiting":{}}
+        """#)
+        let falseZeroLoad = try decodeLoad(#"""
+        {"id":"load-fz","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"0.00",
+         "card_ids":["U_ZERO"],"captured":1,"added":1,"removed":0,"linked":0,"matches":0,
+         "identified":0,"measured":0,"graded":0,"priced":1,"aside":0,"waiting":{}}
+        """#)
+        let explicitZeroLoad = try decodeLoad(#"""
+        {"id":"load-ez","batch":"box01","scanned_at":"2026-12-20T12:00:00","value":"0.00",
+         "card_ids":["E_ZERO"],"captured":1,"added":1,"removed":0,"linked":0,"matches":0,
+         "identified":0,"measured":0,"graded":0,"priced":1,"aside":0,"waiting":{}}
+        """#)
+        #expect(store.importValueLabel(for: unpricedLoad) == "Unpriced")
+        #expect(store.importValueLabel(for: falseZeroLoad) == "Unavailable")
+        #expect(store.importValueLabel(for: explicitZeroLoad) == "$0.00")
+    }
+
+    @Test("Unsaved pair reviews and unresolved reads block queued submission net, summary and CSV export while preserving clean controls and server-confirmed fee-only rows")
+    @MainActor func submissionQueueBlocksUnsavedPairReviewAndUnresolvedReads() async throws {
+        let host = "accounting-\(UUID().uuidString.lowercased()).local"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "OrganizationTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer {
+            AccountingCSVProtocol.clear(host: host)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let store = AppStore(
+            defaultServerURL: "http://\(host):8765",
+            cache: OfflineCache(directory: dir.appendingPathComponent("cache")),
+            guideStore: OfflineGuideStore(directory: dir.appendingPathComponent("guide")),
+            uploadQueue: UploadQueue(directory: dir.appendingPathComponent("queue")),
+            userDefaults: defaults,
+            session: AccountingCSVProtocol.session()
+        )
+        defer { store.pollTask?.cancel() }
+
+        store.connectionStatus = .online
+        store.state.library = "/cards"
+        store.state.home = try JSONDecoder().decode(LibraryHome.self, from: Data(#"""
+        {"source":{"key":"K4C","label":"Mac","host":"local","name":"my_cards"},
+         "tasks":[],"boxes":[],"batch":"box01","recent":[]}
+        """#.utf8))
+        store.state.settings.fee = 25
+
+        let queued = try heldFixtureCard("Q1", extra: [
+            "card_code": "", "read_by": "", "triage": "submit",
+            "own_grade": "8", "ai_grade": "", "ai_expected": "", "ai_model": "",
+            "ai_prob_map": [:], "ai_ev": NSNull(), "review_summary": NSNull(),
+            "price_product": "entered by hand", "price_unconfirmed": false,
+            "submission_eligible": true,
+            "worth": "10.00", "price_ungraded": "10.00", "price_psa8": "150.00", "price_psa9": "",
+            "judged_grade": "8", "judged_price": "150.00", "grading_gain": "115.00",
+        ])
+        let linkedRescan = try heldFixtureCard("Q1_R", extra: [
+            "duplicate": "rescan", "same_as": "Q1",
+        ])
+        let separateCopy = try heldFixtureCard("Q1_COPY", extra: [
+            "duplicate": "copy", "same_as": "Q1", "triage": "",
+        ])
+        let unrelated = try heldFixtureCard("OTHER_1", extra: ["triage": ""])
+
+        store.state.cards = [queued, linkedRescan, separateCopy, unrelated]
+        store.state.submission = SubmissionTotals(
+            cards: 1, fees: "25.00", rawValue: "10.00", gradedValue: "150.00", net: "115.00"
+        )
+
+        // Clean baseline: verified net, summary and CSV export all succeed.
+        #expect(!store.submissionValuesHeld && store.submissionNet == 115)
+        #expect(store.submissionSummary.status == .verifiedNet(115) && store.submissionSummary.fees == 25)
+        #expect(await store.exportSubmissionCSV(notify: false) == "card_id\nQ1\n")
+        #expect(AccountingCSVProtocol.recordedPaths(forHost: host) == ["/api/submission.csv"])
+        AccountingCSVProtocol.clear(host: host)
+
+        func expectBlocked(_ label: String) async {
+            #expect(store.submissionValuesHeld, "submissionValuesHeld must be true for \(label)")
+            #expect(store.submissionNet == nil, "submissionNet must be nil for \(label)")
+            #expect(store.submissionSummary.status == .reviewRequired && store.submissionSummary.fees == nil,
+                    "submissionSummary must require review and withhold fees for \(label)")
+            #expect(await store.exportSubmissionCSV(notify: false) == nil,
+                    "exportSubmissionCSV must block for \(label)")
+            #expect(AccountingCSVProtocol.recordedPaths(forHost: host).isEmpty,
+                    "exportSubmissionCSV must not contact server for \(label)")
+        }
+
+        // 1. Direct unsaved pair review on queued card blocks net, summary and export.
+        store.unsavedPairReviews["Q1"] = AppStore.UnsavedPairReview(
+            imageStamp: queued.imageStamp, frontFile: queued.frontFile, backFile: queued.backFile,
+            pending: false, editVersion: queued.editVersion, deviceReviewVersion: queued.deviceReviewVersion,
+            readBy: "Mac"
+        )
+        await expectBlocked("direct unsaved pair review")
+        store.unsavedPairReviews.removeAll()
+
+        // 2. Unsaved pair review on a confirmed linked rescan blocks its queued owner.
+        store.unsavedPairReviews["Q1_R"] = AppStore.UnsavedPairReview(
+            imageStamp: linkedRescan.imageStamp, frontFile: linkedRescan.frontFile, backFile: linkedRescan.backFile,
+            pending: false, editVersion: linkedRescan.editVersion, deviceReviewVersion: linkedRescan.deviceReviewVersion,
+            readBy: "Mac"
+        )
+        await expectBlocked("linked rescan unsaved pair review")
+        store.unsavedPairReviews.removeAll()
+
+        // 3. Unrelated card or separate physical copy with unsaved pair review / device read must NOT block Q1.
+        store.unsavedPairReviews["OTHER_1"] = AppStore.UnsavedPairReview(
+            imageStamp: unrelated.imageStamp, frontFile: unrelated.frontFile, backFile: unrelated.backFile,
+            pending: false, editVersion: unrelated.editVersion, deviceReviewVersion: unrelated.deviceReviewVersion,
+            readBy: "Mac"
+        )
+        store.unsavedPairReviews["Q1_COPY"] = AppStore.UnsavedPairReview(
+            imageStamp: separateCopy.imageStamp, frontFile: separateCopy.frontFile, backFile: separateCopy.backFile,
+            pending: false, editVersion: separateCopy.editVersion, deviceReviewVersion: separateCopy.deviceReviewVersion,
+            readBy: "Mac"
+        )
+        store.deviceReadingCardIds = ["OTHER_1", "Q1_COPY"]
+        #expect(!store.submissionValuesHeld && store.submissionNet == 115)
+        store.unsavedPairReviews.removeAll()
+        store.deviceReadingCardIds.removeAll()
+
+        // 4. Single-card on-device read on Q1 blocks; batch on-device read blocks unidentified Q1,
+        //    but does not falsely block an already-identified queued card.
+        store.deviceReadingCardIds = ["Q1"]
+        await expectBlocked("on-device single-card read on Q1")
+        store.deviceReadingCardIds.removeAll()
+
+        store.isReadingOnDevice = true
+        await expectBlocked("batch on-device read while Q1 is unidentified")
+        var identifiedQueued = queued
+        identifiedQueued.cardCode = "1989-UD-1-GRIFFEY"
+        identifiedQueued.readBy = "hand"
+        identifiedQueued.unread = false
+        store.state.cards = [identifiedQueued, linkedRescan, separateCopy, unrelated]
+        #expect(!store.submissionValuesHeld && store.submissionNet == 115)
+        store.isReadingOnDevice = false
+        store.state.cards = [queued, linkedRescan, separateCopy, unrelated]
+
+        // 5. Running Mac identity read and stale post-read snapshot both block queued submission.
+        store.startingMacRead = true
+        await expectBlocked("starting Mac identity read")
+        store.startingMacRead = false
+
+        let runningRead = try JSONDecoder().decode(JobStatus.self, from: Data(#"""
+        {"number":7,"name":"Read on this Mac","lane":"work","kind":"identities","state":"running",
+         "request_id":"mac:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "card_ids":[],"step":"read","done":0,"total":1,"progress":0,"message":"Reading","problem":"",
+         "started_at":"2026-12-29T10:00:00Z","finished_at":"","cancellable":true,"log":[]}
+        """#.utf8))
+        let doneRead = try JSONDecoder().decode(JobStatus.self, from: Data(#"""
+        {"number":7,"name":"Read on this Mac","lane":"work","kind":"identities","state":"done",
+         "request_id":"mac:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "card_ids":["Q1"],"step":"read","done":1,"total":1,"progress":1,"message":"Done","problem":"",
+         "started_at":"2026-12-29T10:00:00Z","finished_at":"2026-12-29T10:00:05Z","cancellable":false,"log":[]}
+        """#.utf8))
+        store.jobs = LaneJobs(work: runningRead)
+        await expectBlocked("running Mac identities job")
+
+        store.jobs = LaneJobs(work: doneRead)
+        await expectBlocked("completed Mac identities job not yet reflected in state.jobs")
+
+        store.state.jobs = LaneJobs(work: doneRead)
+        #expect(!store.submissionValuesHeld && store.submissionNet == 115)
+        store.jobs = LaneJobs()
+        store.state.jobs = nil
+
+        // 6. Uncertain or superseded directed Mac rescan read targeting Q1 as originalID blocks Q1,
+        //    while an unrelated uncertain read or a reconciled terminal failed read does not falsely block Q1.
+        let origTarget = DirectedMacReadTarget(source: store.collectionSource, scanID: "repeat_scan", originalID: "Q1")
+        store.directedMacReads[origTarget] = AppStore.TrackedMacRescanRead(
+            target: origTarget, version: "v1", job: nil, uncertain: true, superseded: false
+        )
+        await expectBlocked("uncertain directed Mac read referencing Q1 as original")
+
+        store.directedMacReads[origTarget] = AppStore.TrackedMacRescanRead(
+            target: origTarget, version: "v1", job: nil, uncertain: false, superseded: true
+        )
+        await expectBlocked("superseded directed Mac read referencing Q1 as original")
+
+        let failedRead = try JSONDecoder().decode(JobStatus.self, from: Data(#"""
+        {"number":8,"name":"Read on this Mac","lane":"work","kind":"identities","state":"failed",
+         "request_id":"mac:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+         "card_ids":[],"step":"read","done":1,"total":1,"progress":1,"message":"Failed","problem":"Error",
+         "started_at":"2026-12-29T10:01:00Z","finished_at":"2026-12-29T10:01:05Z","cancellable":false,"log":[]}
+        """#.utf8))
+        store.directedMacReads[origTarget] = AppStore.TrackedMacRescanRead(
+            target: origTarget, version: "v1", job: failedRead, uncertain: false, superseded: false
+        )
+        let unrelatedTarget = DirectedMacReadTarget(source: store.collectionSource, scanID: "other_r", originalID: "OTHER_1")
+        store.directedMacReads[unrelatedTarget] = AppStore.TrackedMacRescanRead(
+            target: unrelatedTarget, version: "v1", job: nil, uncertain: true, superseded: false
+        )
+        #expect(!store.submissionValuesHeld && store.submissionNet == 115)
+        store.directedMacReads.removeAll()
+
+        // 7. Saved identityQueue checkPair hold on an eligible queued card blocks grade/net/export.
+        let pairQueue = try JSONDecoder().decode(IdentityQueue.self, from: Data(#"""
+        {"local_reader":true,"external_reader":true,"confirmed":0,
+         "items":[{"card_id":"Q1","version":"v1","status":"review","read":false,"can_read":false,"check_pair":true}]}
+        """#.utf8))
+        store.state.identityQueue = pairQueue
+        await expectBlocked("identityQueue checkPair on eligible queued card")
+
+        // 8. #297 manual fee-only row preserves confirmed -$25 fee-only net with saved pair check,
+        //    but withholds even fee-only net when an unsaved pair review or unresolved read is active.
+        let feeOnlyCard = try heldFixtureCard("Q1", extra: [
+            "card_code": "", "read_by": "", "triage": "submit",
+            "own_grade": "8", "ai_grade": "", "ai_expected": "", "ai_model": "",
+            "ai_prob_map": [:], "ai_ev": NSNull(), "review_summary": NSNull(),
+            "price_product": "entered by hand", "price_unconfirmed": false,
+            "submission_eligible": false, "worth": "10.00", "price_ungraded": "10.00",
+            "price_psa8": "150.00", "price_psa9": "",
+            "judged_grade": "", "judged_price": "", "grading_gain": "", "worth_grading": false,
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [feeOnlyCard]
+        store.state.submission = SubmissionTotals(
+            cards: 1, fees: "25.00", rawValue: "10.00", gradedValue: "10.00", net: "-25.00"
+        )
+        #expect(store.submissionValuesHeld && store.submissionNet == -25)
+        #expect(store.submissionSummary.status == .heldFeesOnly(-25) && store.submissionSummary.fees == 25)
+        #expect(await store.exportSubmissionCSV(notify: false) == nil)
+        #expect(AccountingCSVProtocol.recordedPaths(forHost: host).isEmpty)
+
+        store.unsavedPairReviews["Q1"] = AppStore.UnsavedPairReview(
+            imageStamp: feeOnlyCard.imageStamp, frontFile: feeOnlyCard.frontFile, backFile: feeOnlyCard.backFile,
+            pending: false, editVersion: feeOnlyCard.editVersion, deviceReviewVersion: feeOnlyCard.deviceReviewVersion,
+            readBy: "Mac"
+        )
+        await expectBlocked("unsaved pair review on #297 fee-only row")
+        store.unsavedPairReviews.removeAll()
+        store.state.identityQueue = nil
+    }
+}
+
+private final class AccountingCSVProtocol: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var pathsByHost: [String: [String]] = [:]
+
+    static func recordedPaths(forHost host: String) -> [String] {
+        lock.withLock { pathsByHost[host] ?? [] }
+    }
+
+    static func clear(host: String) {
+        _ = lock.withLock { pathsByHost.removeValue(forKey: host) }
+    }
+
+    static func session() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AccountingCSVProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url ?? URL(string: "http://accounting.local:8765/api/submission.csv")!
+        let host = url.host ?? ""
+        let path = url.path
+        Self.lock.withLock {
+            Self.pathsByHost[host, default: []].append(path)
+        }
+        let body = path == "/api/submission.csv" ? "card_id\nQ1\n" : "{}"
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: path == "/api/submission.csv" ? 200 : 404,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": path == "/api/submission.csv" ? "text/csv" : "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
 }
