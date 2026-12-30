@@ -350,12 +350,18 @@ def _disputed_pages(root: Path, probed: list[dict], counts: Counter[str]) -> set
     return {aliases.get(cid, cid) for cid in disputed | reused}
 
 
+def repeated_pages(library: Path, rows: list[dict]) -> set[str]:
+    """A shared original can invalidate two otherwise distinct crops of an identified card."""
+    disputed = {row["card_id"] for row in rows if repeated_image(row)}
+    disputed.update(_same_card_original_aliases(library.resolve(), rows))
+    return disputed
+
+
 def disputed_pages(library: Path, rows: list[dict]) -> set[str]:
     """Use the full catalogue, even when only one batch is being read or corrected."""
     root = library.resolve()
     counts = Counter(row["card_id"] for row in rows)
-    disputed = {row["card_id"] for row in rows if repeated_image(row)}
-    disputed.update(_same_card_original_aliases(root, rows))
+    disputed = repeated_pages(root, rows)
     disputed.update(_disputed_pages(root, rows, counts))
     return duplicates.linked_owners(rows, disputed)
 

@@ -712,16 +712,20 @@ class CardOpsMixin:
         # in catalogue order. Ordinary edits only need grades for the edited card.
         compare = row.get("same_as") and not row.get("duplicate") and not duplicates.pending(row)
         retained = set()
-        holds = evidence_checks.holds(self.library, rows, None if compare else {cid}, grading=True,
+        owners = duplicates.linked_owners(rows, {cid})
+        holds = evidence_checks.holds(self.library, rows, None if compare else owners, grading=True,
                                      shared_images=shared, retained=retained)
         hold = holds.get(cid, "")
         copies = copy_positions.Inventory(self.library, rows, {cid})
         current = next((r for r in copies.rows if r["card_id"] == cid), row) if copies.plans else row
+        # The feeder warning also depends on quotes on other passes of this physical copy.
+        # Use the same dispute checks for both projections as the full catalogue.
+        relevant = [r for r in rows if r["card_id"] in owners]
+        issues = prices.price_issues(self.library, relevant, holds=holds, catalogue_rows=rows)
         view = card_view(current, settings, load_places(rows, self.library), finest_scans(copies.rows),
                          has_photo=cid in photo_groups(copies.rows),
-                         price_issues=prices.price_issues(self.library, [row], holds={cid: hold},
-                                                          catalogue_rows=rows), hold=hold)
-        specimens.enrich(self.library, rows, [view], settings)
+                         price_issues=issues, hold=hold)
+        specimens.enrich(self.library, rows, [view], settings, price_issues=issues)
         self._review_details([row], [view], copies, holds, shared, notices, catalogue_rows=rows, retained=retained)
         if compare and (other := duplicates.file_comparisons(rows, holds=holds).get(cid)):
             view["same_files_as"] = other

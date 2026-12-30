@@ -249,7 +249,16 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     The returned map is for this operation only. In particular, do not write its projection back
     to the catalogue. Restoring the original files must restore the saved readings and history.
     """
-    from card_grading import activity, app_cards, confidence, copy_positions, grader, identity_review, specimens
+    from card_grading import (
+        activity,
+        app_cards,
+        confidence,
+        copy_positions,
+        grader,
+        identify_media,
+        identity_review,
+        specimens,
+    )
 
     originals = specimens.original_cards(rows)
     roots = {originals[cid]["card_id"] for cid in only if cid in originals} if only is not None else None
@@ -260,6 +269,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     copied.update(activity.shared_images(library, rows) if shared_images is None else shared_images)
     disputed_pages, shared = page_identity.review(library, rows)
     copied.update(disputed_pages)
+    copied.update(identify_media.repeated_pages(library, rows))
     # Suspending a link pauses the transfer. It cannot resolve which
     # physical copy owns a disputed page, even in a single-card query.
     copied = duplicates.linked_owners(rows, copied)
@@ -274,7 +284,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         # Plastic rules out measuring a photo. A dispute about which faces belong
         # together still applies to every linked scan of the physical card.
         if (root != _root(row) or (root == cid and row.get("duplicate") == duplicates.RESCAN)
-                or cid in copied or capture.pair_flagged(row) or confidence.repeated_image(row)
+                or cid in copied or capture.pair_flagged(row)
                 or confidence.capture_issue(row) == confidence.PAIR_ISSUE
                 or identity_review.needs_pair_check(library, row, records=records)):
             blocked[root] = "pair"
