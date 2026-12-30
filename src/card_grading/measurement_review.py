@@ -252,13 +252,23 @@ def _withdrawn_signals(library: Path, group: list[dict], after: dict, rows: list
             "Those readings stay in history. Only the loose scan contributes to this correction.")
 
 
-def _back_centring_grade(row: dict) -> int:
-    """Highest grade permitted by a recorded back-centering limit."""
+def _back_centring_worst(row: dict) -> int:
+    """Largest whole-number back-centering percentage recorded in condition_note, or 0."""
     worst = 0
     for note in (row.get("condition_note") or "").split(";"):
         if match := BACK_CENTRING.fullmatch(note.strip()):
             worst = max(worst, int(match[1]), int(match[2]), int(match[3]), int(match[4]))
-    return condition._allowed(float(worst), condition.BACK_CENTRING_LIMITS) if worst else 10
+    return worst
+
+
+def _back_centring_grade(row: dict) -> int:
+    """Highest grade permitted by a recorded back-centering limit."""
+    worst = _back_centring_worst(row)
+    if not worst:
+        return 10
+    # condition._limits only emits "back off centre" below grade 10, so a
+    # rounded "75/25" note came from 75.0 < worst < 75.5 (grade 9, never 10).
+    return min(condition._allowed(float(worst), condition.BACK_CENTRING_LIMITS), 9)
 
 
 def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bool:
@@ -278,8 +288,15 @@ def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bo
                 return True
         elif current < earlier:
             return True
-    if _back_centring_grade(old) < _back_centring_grade(new):
+    old_bg, new_bg = _back_centring_grade(old), _back_centring_grade(new)
+    if old_bg < new_bg:
         return True
+    # Rounded "90/10" can represent 90.0 < worst < 90.5 (grade 8) rather than 9.
+    # Never let averaging raise an already-recorded grade-8 condition limit.
+    if _back_centring_worst(old) == 90:
+        old_cg, new_cg = prices.recorded_condition(old), prices.recorded_condition(new)
+        if old_cg is not None and old_cg < old_bg and (new_cg is None or new_cg > old_cg):
+            return True
     readings = _site_findings(new)
     return any(key not in readings or readings[key] < value for key, value in _site_findings(old).items())
 

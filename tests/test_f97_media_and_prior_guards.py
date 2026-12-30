@@ -793,8 +793,12 @@ def _back_centered_pair(back_left: int, seed: int = 70) -> tuple[Image.Image, Im
     return front, back
 
 
+@pytest.mark.parametrize("pair_lefts,expected_note", [
+    ((274, 262), "back off centre (91/9"),
+    ((271, 265), "back off centre (90/10"),
+])
 @pytest.mark.parametrize("mode", ["non_guided", "guided"])
-def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, mode):
+def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, pair_lefts, expected_note, mode):
     lib = tmp_path / "lib"
     (lib / "images/box").mkdir(parents=True)
     app.save_settings(lib, {"auto": False, "notify": False})
@@ -802,7 +806,7 @@ def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, 
                  card_code=CODE, scanned_at="2026-01-01", note=capture.NOTE_CUT_OFF, **FIELDS)
     peer = dict(card_id=PEER, batch="Box1", status="ok", read_by="hand", dpi="600",
                 card_code=CODE, scanned_at="2026-01-02", note=capture.NOTE_CUT_OFF, **FIELDS)
-    for i, (r, bleft) in enumerate(((owner, 274), (peer, 262)), 1):
+    for i, (r, bleft) in enumerate(((owner, pair_lefts[0]), (peer, pair_lefts[1])), 1):
         front, back = _back_centered_pair(bleft, seed=70 + i)
         for side, img in (("front", front), ("back", back)):
             img = img.crop((0, 42, img.width, img.height)) if i == 1 else img.crop((0, 0, img.width, img.height - 42))
@@ -811,7 +815,7 @@ def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, 
             img.save(lib / name, quality=95, dpi=(600, 600), comment=img.info.get("comment", b""))
             r[side + "_file"] = name
     app_cards.measure_centering(lib, [owner], [owner])
-    assert owner["scan_grade"] == "8" and "back off centre (91/9" in owner["condition_note"]
+    assert owner["scan_grade"] == "8" and expected_note in owner["condition_note"]
     if mode == "non_guided":
         peer.update(same_as=OWNER, duplicate=duplicates.RESCAN)
         app.write_catalogue(lib, [], [owner, peer])
@@ -842,6 +846,29 @@ def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, 
                 guided.update(api, {"action": "accept", "version": shown["version"]})
             assert err.value.status == 409
     assert _by_id(lib)[OWNER]["scan_grade"] == "8"
+
+
+def test_back_centering_boundary_controls_preserve_75_25_and_allow_unchanged_grade9(tmp_path):
+    assert measurement_review._back_centring_grade({"condition_note": "back off centre (75/25 or 50/50)"}) == 9
+    assert measurement_review._weaker_condition(
+        {"condition_note": "back off centre (75/25 or 50/50)", "condition_grade": "9"},
+        {"condition_note": "", "condition_grade": "10"},
+        include_grade=False,
+    )
+    # 89.6% ("90/10", grade 9) -> 89.3% ("89/11", grade 9) is NOT raising the grade and must pass.
+    assert not measurement_review._weaker_condition(
+        {"condition_note": "back off centre (90/10 or 50/50)", "condition_grade": "9"},
+        {"condition_note": "back off centre (89/11 or 50/50)", "condition_grade": "9"},
+        include_grade=False,
+    )
+    # 89.6% ("90/10") + 0.16 mm wear (grade 8) -> 89.3% ("89/11") + 0.16 mm wear (still grade 8) must pass.
+    assert not measurement_review._weaker_condition(
+        {"condition_note": "back off centre (90/10 or 50/50); front bottom-left corner worn back 0.16 mm",
+         "condition_grade": "8", "corner_wear": "0.16"},
+        {"condition_note": "back off centre (89/11 or 50/50); front bottom-left corner worn back 0.16 mm",
+         "condition_grade": "8", "corner_wear": "0.16"},
+        include_grade=False,
+    )
 
 
 @pytest.mark.parametrize("mode", ["non_guided", "guided"])
