@@ -135,6 +135,38 @@ public struct ActiveSetFilter: Equatable, Sendable {
     }
 }
 
+public enum CollectionValueSummary: Equatable, Sendable {
+    case none
+    case amount(Double)
+    case unavailable(valuedCount: Int, held: Bool)
+}
+
+public struct CardMatchSummary: Equatable, Sendable {
+    public let rawPrice: Double?
+    public let psa9Price: Double?
+    public let manualOnly: Bool
+    public let ownershipHeld: Bool
+    public let centeringText: String?
+    public let centeringVerified: Bool
+}
+
+public struct SubmissionSummaryPresentation: Equatable, Sendable {
+    public enum Status: Equatable, Sendable {
+        case verifiedNet(Double)
+        case heldFeesOnly(Double)
+        case reviewRequired
+    }
+
+    public let cardCount: Int
+    public let isHeld: Bool
+    public let fees: Double?
+    public let rawValue: Double?
+    public let gradedValue: Double?
+    public let net: Double?
+    public let status: Status?
+    public let showInMenuBar: Bool
+}
+
 public enum CardLogic {
     public static func probabilityLabel(_ share: Double) -> String {
         guard (0...1).contains(share) else { return "Unknown" }
@@ -392,6 +424,76 @@ public enum CardLogic {
         return formatter.string(from: date)
     }
 
+    /// Card IDs whose images or face pairing are held directly or via a linked rescan in `cards`.
+    static func linkedSharedHoldIDs(in cards: [Card], extraHeldIDs: Set<String> = []) -> Set<String> {
+        var neighbors: [String: [String]] = [:]
+        var queue: [String] = []
+        var held: Set<String> = []
+
+        func enqueue(_ id: String) {
+            guard !id.isEmpty, held.insert(id).inserted else { return }
+            queue.append(id)
+        }
+
+        for card in cards {
+            if card.duplicate == "rescan", !card.cardId.isEmpty, !card.sameAs.isEmpty {
+                neighbors[card.cardId, default: []].append(card.sameAs)
+                neighbors[card.sameAs, default: []].append(card.cardId)
+            }
+            if card.hasSharedImage {
+                enqueue(card.cardId)
+            }
+        }
+        for id in extraHeldIDs {
+            enqueue(id)
+        }
+
+        var index = 0
+        while index < queue.count {
+            let current = queue[index]
+            index += 1
+            for next in neighbors[current] ?? [] {
+                enqueue(next)
+            }
+        }
+        return held
+    }
+
+    /// Trusted display and sort value for a card under live ownership, pair and position holds.
+    /// Preserves genuine owner/manual values while withholding untrusted guide quotes.
+    public static func effectiveWorth(_ card: Card, ownershipHeld: Bool = false) -> Double {
+        let held = ownershipHeld || card.hasSharedImage
+            || card.gradeReview?.action == "verify" || card.hasPositionConflict
+        if held {
+            return card.manualWorthAmount ?? 0
+        }
+        return card.worthAmount
+    }
+
+    /// Verified match summary for Card Show Mode, withholding untrusted guide prices and
+    /// saved centering while held and preserving genuine manual prices.
+    public static func matchSummary(for card: Card, ownershipHeld: Bool = false) -> CardMatchSummary {
+        let held = ownershipHeld || card.hasSharedImage
+            || card.gradeReview?.action == "verify" || card.hasPositionConflict
+        let manualOnly = card.hasManualPrices && !card.hasUnconfirmedPrice
+        let allowQuotes = !card.hasUnconfirmedPrice && (!held || manualOnly)
+        let rawPrice = allowQuotes ? card.rawQuoteAmount : nil
+        let psa9Price: Double? = allowQuotes
+            ? amount(card.pricePsa9).flatMap { cents($0) != nil && $0 > 0 ? $0 : nil }
+            : nil
+        let scanHeld = held || card.hasInvalidMeasurementState
+        let centeringText = scanHeld ? nil : card.savedMatchCentering
+        let centeringVerified = !scanHeld && card.hasCompleteFaces
+        return CardMatchSummary(
+            rawPrice: rawPrice,
+            psa9Price: psa9Price,
+            manualOnly: held && manualOnly,
+            ownershipHeld: held,
+            centeringText: centeringText,
+            centeringVerified: centeringVerified
+        )
+    }
+
     public static func filterAndSort(
         cards: [Card],
         search: String,
@@ -399,8 +501,15 @@ public enum CardLogic {
         filter: CardFilter,
         sort: CardSort,
         activeSet: ActiveSetFilter?,
-        storage: CollectionStorage? = nil
+        storage: CollectionStorage? = nil,
+        heldCardIDs: Set<String> = []
     ) -> [Card] {
+        let sharedHeld = linkedSharedHoldIDs(in: cards, extraHeldIDs: heldCardIDs)
+        func isHeld(_ card: Card) -> Bool {
+            sharedHeld.contains(card.cardId) || card.hasSharedImage
+                || card.gradeReview?.action == "verify" || card.hasPositionConflict
+        }
+
         let words = search
             .lowercased()
             .split(whereSeparator: { $0.isWhitespace })
@@ -411,6 +520,7 @@ public enum CardLogic {
             if filter != .rescans && isRescan(card) { return false }
             if !batch.isEmpty && card.batch != batch { return false }
             if let setFilter = activeSet, !setFilter.matches(card) { return false }
+            let held = isHeld(card)
 
             let matchesFilter: Bool = switch filter {
             case .all: true
@@ -421,17 +531,17 @@ public enum CardLogic {
             case .review: card.needsLook
             case .unread: card.unread
             case .unidentified: card.cardCode.isEmpty
-            case .top: (primaryGrade(of: card) ?? 0) >= 9
-            case .worth: card.meetsGradingTarget
-            case .longshot: card.meetsHigherTarget
+            case .top: !held && (primaryGrade(of: card) ?? 0) >= 9
+            case .worth: !held && card.meetsGradingTarget
+            case .longshot: !held && card.meetsHigherTarget
             case .alert: !watchedAlert(card).isEmpty
             case .undecided: isUndecidedDuplicate(card)
-            case .priced: hasAnyPrice(card)
+            case .priced: (!held || (card.hasManualPrices && !card.hasUnconfirmedPrice)) && hasAnyPrice(card)
             case .novalue: card.value.isEmpty
             case .graded: !card.ownGrade.isEmpty
             case .ungraded: card.ownGrade.isEmpty
-            case .aiGraded: card.hasAIGrade
-            case .notAIGraded: !card.aiGradingPaused && !card.hasAIGrade
+            case .aiGraded: !held && card.hasAIGrade
+            case .notAIGraded: !held && !card.aiGradingPaused && !card.hasAIGrade
             case .protected: card.isProtected
             case .lowConfidence: card.gradeReview?.level == "low"
             case .edgeChanges: card.gradeReview?.edgeStatus == "sensitive"
@@ -470,17 +580,20 @@ public enum CardLogic {
                 return a.position < b.position
             }
         case .value:
-            result.sort { $0.worthAmount > $1.worthAmount }
+            result.sort {
+                effectiveWorth($0, ownershipHeld: isHeld($0)) > effectiveWorth($1, ownershipHeld: isHeld($1))
+            }
         case .gradingGain:
             // The server says which cards are worth grading and what each earns: this only orders them.
             func tier(_ c: Card) -> Int {
-                if c.aiGradingPaused { return 0 }
+                if isHeld(c) || c.aiGradingPaused { return 0 }
                 if c.meetsGradingTarget { return 3 }
                 if c.meetsHigherTarget { return 2 }
                 if c.gradingGainAmount != nil || c.longGainAmount != nil { return 1 }
                 return 0
             }
             func score(_ c: Card) -> Double {
+                if isHeld(c) || (c.aiGradingPaused && !c.standaloneOwnerQuote) { return -1e9 }
                 if c.meetsGradingTarget { return c.gradingGainAmount ?? -1e9 }
                 if c.meetsHigherTarget { return c.longGainAmount ?? -1e9 }
                 return c.gradingGainAmount ?? c.longGainAmount ?? -1e9
@@ -501,7 +614,7 @@ public enum CardLogic {
             result.sort { ($0.year.isEmpty ? "9999" : $0.year) < ($1.year.isEmpty ? "9999" : $1.year) }
         case .grade:
             func rank(_ c: Card) -> (Int, Int, Double) {
-                if c.hasGradingConflict || c.hasPositionConflict || c.hasSharedImage || c.gradeReview?.action == "verify" {
+                if c.hasGradingConflict || isHeld(c) {
                     return (-1, 0, -1)
                 }
                 if let own = Int(c.ownGrade.trimmingCharacters(in: .whitespacesAndNewlines)), (1 ... 10).contains(own) {
@@ -520,11 +633,14 @@ public enum CardLogic {
         case .aiGrade:
             // by the grade that the AI grader expects on average, which tells two cards of the
             // same most likely grade apart; cards that it has not graded come last
-            func expected(_ c: Card) -> Double { c.aiExpectedGrade ?? c.aiGradeNumber.map(Double.init) ?? -1 }
+            func expected(_ c: Card) -> Double {
+                if isHeld(c) || c.aiGradingPaused { return -1 }
+                return c.aiExpectedGrade ?? c.aiGradeNumber.map(Double.init) ?? -1
+            }
             result.sort { expected($0) > expected($1) }
         case .centeringBest, .centeringWorst:
             // Validate each card once. Withheld and unmeasured cards sort last in both directions.
-            result = result.map { ($0, $0.currentCentering?.worst) }.sorted { a, b in
+            result = result.map { ($0, isHeld($0) ? nil : $0.currentCentering?.worst) }.sorted { a, b in
                 guard let first = a.1 else { return false }
                 guard let second = b.1 else { return true }
                 return sort == .centeringBest ? first < second : first > second
@@ -537,7 +653,12 @@ public enum CardLogic {
 
 public extension Card {
     /// The owner's own value, else the ungraded price, as the server gives it; 0 when there is none.
-    var worthAmount: Double { CardLogic.amount(hasUnconfirmedPrice ? value : worth) ?? 0 }
+    var worthAmount: Double {
+        if hasSharedImage || gradeReview?.action == "verify" || hasPositionConflict {
+            return manualWorthAmount ?? 0
+        }
+        return CardLogic.amount(hasUnconfirmedPrice ? value : worth) ?? 0
+    }
 
     /// Hand-entered owner ladder prices, distinct from guide quotes and server-bound listings.
     var hasManualPrices: Bool {
@@ -547,7 +668,7 @@ public extension Card {
     /// Owner-entered value or hand-entered raw quote only; excludes guide and API prices.
     var manualWorthAmount: Double? {
         if let personal = CardLogic.amount(value), personal.isFinite, personal > 0 { return personal }
-        if hasManualPrices, let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 { return raw }
+        if hasManualPrices, !hasUnconfirmedPrice, let raw = CardLogic.amount(priceUngraded), raw.isFinite, raw > 0 { return raw }
         return nil
     }
 

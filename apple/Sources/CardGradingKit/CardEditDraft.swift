@@ -231,11 +231,11 @@ extension Card {
     }
 
     /// A legacy row may omit a count. When both sources provide one, they must agree.
-    private func validCornerCount(_ value: String, review: Int?, hasImage: Bool) -> Bool {
+    private func validCornerCount(_ value: String, review: Int?, missingImage: Bool) -> Bool {
         let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
         if let review, !(0...4).contains(review) { return false }
-        if raw.isEmpty { return hasImage || (review ?? 0) == 0 }
-        guard let count = Int(raw), (0...4).contains(count), count == 0 || hasImage else { return false }
+        if raw.isEmpty { return !missingImage || (review ?? 0) == 0 }
+        guard let count = Int(raw), (0...4).contains(count), count == 0 || !missingImage else { return false }
         return review == nil || review == count
     }
 
@@ -250,12 +250,22 @@ extension Card {
     /// True when the card's saved scan measurements themselves are missing, conflicting,
     /// or explicitly held for re-measurement (distinct from clean incomplete AI-paused corners).
     internal var hasInvalidMeasurementState: Bool {
+        frontFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasContradictoryScanEvidence
+    }
+
+    /// A historic price calculation may lack both images. Actual scan evidence must agree
+    /// with the available faces before it can influence estimates, lists or rankings.
+    internal var hasContradictoryScanEvidence: Bool {
         let front = frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
         let back = backFile.trimmingCharacters(in: .whitespacesAndNewlines)
-        return front.isEmpty
-            || (!back.isEmpty && front == back)
-            || !validCornerCount(cornersSeen, review: gradeReview?.frontCorners, hasImage: !front.isEmpty)
-            || !validCornerCount(backCornersSeen, review: gradeReview?.backCorners, hasImage: !back.isEmpty)
+        // Legacy list summaries had counts but omitted both paths and the review.
+        // Keep their saved labels. A missing front still blocks using them in detail.
+        let expectsImages = !front.isEmpty || !back.isEmpty || gradeReview != nil || backingSites?.isEmpty == false
+        return (!back.isEmpty && (front.isEmpty || front == back))
+            || !validCornerCount(cornersSeen, review: gradeReview?.frontCorners,
+                                 missingImage: expectsImages && front.isEmpty)
+            || !validCornerCount(backCornersSeen, review: gradeReview?.backCorners,
+                                 missingImage: expectsImages && back.isEmpty)
             || gradeReview?.action == "measure"
             || measurementHold?.isEmpty == false
             || backingConflicts?.isEmpty == false

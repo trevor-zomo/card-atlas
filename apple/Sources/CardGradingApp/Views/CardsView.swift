@@ -58,15 +58,14 @@ struct CardsView: View {
         let unit = store.selectedFilter == .rescans
             ? (totalPool == 1 ? "rescan" : "rescans")
             : (totalPool == 1 ? "card" : "cards")
-        // The whole library's value is the server's own total. A narrowed view adds up the server's
-        // worth of the cards it shows, which is the only place such a sum can be made.
+        // The whole library's value is the server's own total. A narrowed view adds up the
+        // trusted worth of the cards it shows, withholding totals when a shown card has an
+        // untrusted guide quote under a hold.
         let showsWholeLibrary = store.selectedFilter == .all
             && store.selectedCardBatch.isEmpty
             && store.activeSetFilter == nil
             && store.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let filteredValue = showsWholeLibrary
-            ? (store.libraryValue ?? 0)
-            : filtered.reduce(0) { $0 + $1.worthAmount }
+        let valueSummary = store.cardsValueSummary(for: filtered, showsWholeLibrary: showsWholeLibrary)
         let viewIds = filtered.map(\.cardId)
 
         return VStack(spacing: 0) {
@@ -157,14 +156,14 @@ struct CardsView: View {
                     HStack(spacing: 8) {
                         boxAndSortPills
                         Spacer(minLength: 4)
-                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: filteredValue)
+                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: valueSummary)
                     }
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
                             boxAndSortPills
                             Spacer(minLength: 0)
                         }
-                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: filteredValue)
+                        countSummary(filtered: filtered.count, pool: totalPool, unit: unit, value: valueSummary)
                     }
                 }
 
@@ -245,9 +244,14 @@ struct CardsView: View {
         .onChange(of: store.selectedSort) { _, _ in visibleLimit = 180 }
     }
 
-    private func countSummary(filtered: Int, pool: Int, unit: String, value: Double) -> some View {
-        Text((filtered == pool ? "\(pool.formatted()) \(unit)" : "\(filtered.formatted()) of \(pool.formatted())")
-             + (value > 0 ? " \u{00b7} \(CollectorStyle.compactMoney(value))" : ""))
+    private func countSummary(filtered: Int, pool: Int, unit: String, value: CollectionValueSummary) -> some View {
+        let countText = filtered == pool ? "\(pool.formatted()) \(unit)" : "\(filtered.formatted()) of \(pool.formatted())"
+        let valueText: String = switch value {
+        case .none: ""
+        case .amount(let amount): " \u{00b7} \(CollectorStyle.compactMoney(amount))"
+        case .unavailable: " \u{00b7} Value unavailable"
+        }
+        return Text(countText + valueText)
             .font(.note.monospacedDigit())
             .foregroundStyle(AppColors.muted)
             .lineLimit(1)

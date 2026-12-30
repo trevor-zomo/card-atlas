@@ -1117,9 +1117,8 @@ struct CardShowScannerView: View {
     }
 
     private func matchedCardSection(match: OfflineCardMatch, result: OnDeviceCardScanResult) -> some View {
-        let card = match.card
-        let rawPrice = card.rawQuoteAmount ?? 0
-        let psa9Price = Double(card.pricePsa9) ?? 0
+        let card = store.card(withId: match.card.cardId) ?? match.card
+        let summary = store.matchSummary(for: card)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
@@ -1166,22 +1165,32 @@ struct CardShowScannerView: View {
             // Raw vs PSA 9 Price Strip + Stored Centring
             HStack(spacing: 8) {
                 hudMetricPill(
-                    title: "Raw",
-                    value: rawPrice > 0 ? CollectorStyle.compactMoney(rawPrice) : "\u{2014}",
-                    tint: .primary
+                    title: summary.manualOnly ? "Raw \u{00b7} manual" : "Raw",
+                    value: summary.rawPrice.map { CollectorStyle.compactMoney($0) } ?? "\u{2014}",
+                    tint: summary.rawPrice != nil ? .primary : AppColors.muted
                 )
                 hudMetricPill(
-                    title: "PSA 9",
-                    value: psa9Price > 0 ? CollectorStyle.compactMoney(psa9Price) : "\u{2014}",
-                    tint: psa9Price > 0 ? AppColors.ink : AppColors.muted
+                    title: summary.manualOnly ? "PSA 9 \u{00b7} manual" : "PSA 9",
+                    value: summary.psa9Price.map { CollectorStyle.compactMoney($0) } ?? "\u{2014}",
+                    tint: summary.psa9Price != nil ? AppColors.ink : AppColors.muted
                 )
-                if let centeringText = card.savedMatchCentering {
+                if let centeringText = summary.centeringText {
                     hudMetricPill(
-                        title: card.hasCompleteFaces ? "Saved centering" : "Earlier centering · unverified",
+                        title: summary.centeringVerified ? "Saved centering" : "Earlier centering \u{00b7} unverified",
                         value: centeringText,
                         tint: AppColors.ink
                     )
                 }
+            }
+            if summary.ownershipHeld {
+                Text(card.hasPositionConflict
+                    ? "Feeder positions need review. Guide prices and saved centering are withheld."
+                    : (summary.manualOnly
+                        ? "Manual prices only. Check both scans before relying on saved centering."
+                        : "Check both scans. Guide prices and saved centering are withheld."))
+                    .font(.fine)
+                    .foregroundStyle(AppColors.warn)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

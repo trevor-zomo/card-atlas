@@ -14,8 +14,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("CardAtlas")
                         .font(.heading)
-                    Text(store.libraryCountLabel
-                         + (store.libraryValue.map { " \u{00b7} \(CardLogic.formatMoney($0))" } ?? ""))
+                    Text(librarySubtitle)
                         .font(.note.weight(.medium).monospacedDigit())
                         .foregroundStyle(AppColors.muted)
                 }
@@ -68,18 +67,38 @@ struct MenuBarView: View {
                 .buttonStyle(.primary(.alert))
             }
 
-            if store.submissionCount > 0 {
+            let queue = store.submissionSummary
+            if queue.showInMenuBar {
                 Button {
                     store.showCards(filter: .submitQueue)
                     activateApp()
                 } label: {
-                    HStack {
-                        Label("\(store.submissionCount) to send to PSA", systemImage: "checkmark.seal")
-                        Spacer()
-                        if let net = store.submissionNet {
+                    HStack(spacing: 6) {
+                        Label(
+                            queue.cardCount > 0 ? "\(queue.cardCount) to send to PSA" : "PSA queue",
+                            systemImage: "checkmark.seal"
+                        )
+                        .lineLimit(1)
+                        Spacer(minLength: 4)
+                        switch queue.status {
+                        case .verifiedNet(let net):
                             Text(CollectorStyle.signedMoney(net, compact: true))
                                 .font(.fine.weight(.bold).monospacedDigit())
-                                .foregroundStyle(net >= 0 ? AppColors.good : AppColors.alert)
+                                .foregroundStyle(net > 0.005 ? AppColors.good : (net < -0.005 ? AppColors.alert : AppColors.ink))
+                                .lineLimit(1)
+                        case .heldFeesOnly(let net):
+                            Text("Fees only \u{00b7} \(CollectorStyle.signedMoney(net, compact: true))")
+                                .font(.fine.weight(.bold).monospacedDigit())
+                                .foregroundStyle(net < -0.005 ? AppColors.alert : AppColors.warn)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        case .reviewRequired:
+                            Text("Review queue")
+                                .font(.fine.weight(.bold))
+                                .foregroundStyle(AppColors.warn)
+                                .lineLimit(1)
+                        case nil:
+                            EmptyView()
                         }
                     }
                 }
@@ -221,6 +240,17 @@ struct MenuBarView: View {
             row.tone.isLoud ? row.tone.badgeTone.soft : AppColors.chipBackground,
             in: RoundedRectangle(cornerRadius: 11, style: .continuous)
         )
+    }
+
+    private var librarySubtitle: String {
+        switch store.libraryValueSummary {
+        case .none:
+            store.libraryCountLabel
+        case .amount(let total):
+            "\(store.libraryCountLabel) \u{00b7} \(CardLogic.formatMoney(total))"
+        case .unavailable:
+            "\(store.libraryCountLabel) \u{00b7} Value unavailable"
+        }
     }
 
     private func activateApp() {

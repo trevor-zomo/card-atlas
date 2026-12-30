@@ -55,7 +55,8 @@ extension AppStore {
             filter: selectedFilter,
             sort: selectedSort,
             activeSet: activeSetFilter,
-            storage: selectedSort == .storage ? state.home?.storage : nil
+            storage: selectedSort == .storage ? state.home?.storage : nil,
+            heldCardIDs: sharedImageHeldIDs
         )
     }
 
@@ -131,18 +132,163 @@ extension AppStore {
 
     // The library's totals and the submission's sums are the server's own figures.
 
+    private var sharedImageHeldIDs: Set<String> {
+        var seeds: Set<String> = []
+        for item in state.home?.inbox?.items ?? [] where item.needsSeparateImages {
+            seeds.insert(item.id)
+        }
+        for item in state.identityQueue?.items ?? [] where item.sharedImage == true || item.pageDispute == true {
+            seeds.insert(item.id)
+        }
+        if let step = state.home?.cleanup?.current, step.scan.needsSeparateImages {
+            seeds.insert(step.cardID)
+            seeds.insert(step.scan.cardID)
+        }
+        return CardLogic.linkedSharedHoldIDs(in: state.cards, extraHeldIDs: seeds)
+    }
+
+    private func isValueOrGradeHeld(_ card: Card, sharedHeld: Set<String>) -> Bool {
+        sharedHeld.contains(card.cardId) || card.hasSharedImage
+            || card.gradeReview?.action == "verify" || card.hasPositionConflict
+    }
+
+    private func hasWithheldGuideValue(_ card: Card, sharedHeld: Set<String>) -> Bool {
+        if card.priceUnconfirmed != true && card.hasUnconfirmedPrice { return true }
+        guard card.priceUnconfirmed != true, isValueOrGradeHeld(card, sharedHeld: sharedHeld), !card.hasManualPrices else {
+            return false
+        }
+        let personal = CardLogic.amount(card.value)
+        let worth = CardLogic.amount(card.worth) ?? 0
+        let raw = CardLogic.amount(card.priceUngraded) ?? 0
+        if let personal, personal.isFinite, personal > 0 {
+            return worth > 0 && (CardLogic.cents(worth) == nil || CardLogic.cents(worth) != CardLogic.cents(personal))
+        }
+        return worth > 0 || raw > 0 || !card.priceProduct.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func trustedCollectionValue(for card: Card, sharedHeld: Set<String>) -> Double? {
+        if card.hasUnconfirmedPrice {
+            guard let personal = CardLogic.amount(card.value), personal.isFinite, personal >= 0 else { return nil }
+            return personal
+        }
+        if isValueOrGradeHeld(card, sharedHeld: sharedHeld) {
+            if let personal = CardLogic.amount(card.value), personal.isFinite, personal >= 0 {
+                return personal
+            }
+            if card.hasManualPrices, let raw = CardLogic.amount(card.priceUngraded), raw.isFinite, raw >= 0 {
+                return raw
+            }
+            return nil
+        }
+        if let worth = CardLogic.amount(card.worth), worth.isFinite, worth >= 0 { return worth }
+        if let personal = CardLogic.amount(card.value), personal.isFinite, personal >= 0 { return personal }
+        if let raw = CardLogic.amount(card.priceUngraded), raw.isFinite, raw >= 0 { return raw }
+        return nil
+    }
+
+    private func hasWithheldLibraryValue(sharedHeld: Set<String>) -> Bool {
+        keptCards.contains { hasWithheldGuideValue($0, sharedHeld: sharedHeld) }
+            || state.cards.contains {
+                $0.hasPositionConflict && $0.positionReview?.complete == false
+                    && hasWithheldGuideValue($0, sharedHeld: sharedHeld)
+            }
+    }
+
     /// The server sums unpriced cards as zero. Only show zero when a price was actually supplied.
     public var libraryValue: Double? {
-        guard !keptCards.contains(where: { card in
-            if card.priceUnconfirmed != true && card.hasUnconfirmedPrice { return true }
-            if card.priceUnconfirmed != true && sharedImageIssue(for: card) != nil && !card.hasManualPrices {
-                let worth = CardLogic.amount(card.worth) ?? 0
-                let personal = CardLogic.amount(card.value) ?? 0
-                return worth > 0 && personal <= 0
-            }
-            return false
-        }), let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
+        let sharedHeld = sharedImageHeldIDs
+        guard !hasWithheldLibraryValue(sharedHeld: sharedHeld),
+              let value = state.totals.flatMap({ CardLogic.amount($0.value) }) else { return nil }
         return value == 0 && valuedCardCount == 0 ? nil : value
+    }
+
+    /// Distinguishes clean unpriced collections, clean zero/positive totals, and unavailable totals.
+    public var libraryValueSummary: CollectionValueSummary {
+        let sharedHeld = sharedImageHeldIDs
+        let valued = keptCards.filter { trustedCollectionValue(for: $0, sharedHeld: sharedHeld) != nil }.count
+        if hasWithheldLibraryValue(sharedHeld: sharedHeld) {
+            return .unavailable(valuedCount: valued, held: true)
+        }
+        if let value = state.totals.flatMap({ CardLogic.amount($0.value) }) {
+            return value == 0 && valued == 0 ? .none : .amount(value)
+        }
+        return valued > 0 ? .unavailable(valuedCount: valued, held: false) : .none
+    }
+
+    /// Value summary for CardsView: uses the verified server total for the whole library,
+    /// and a locally validated sum for narrowed subsets without leaking untrusted guide values.
+    public func cardsValueSummary(for cards: [Card], showsWholeLibrary: Bool) -> CollectionValueSummary {
+        if showsWholeLibrary { return libraryValueSummary }
+        let sharedHeld = sharedImageHeldIDs
+        var sum = 0.0
+        var valuedCount = 0
+        var hasHeldGuideValue = false
+        for card in cards {
+            if hasWithheldGuideValue(card, sharedHeld: sharedHeld) {
+                hasHeldGuideValue = true
+            }
+            if let amount = trustedCollectionValue(for: card, sharedHeld: sharedHeld) {
+                sum += amount
+                valuedCount += 1
+            }
+        }
+        if hasHeldGuideValue {
+            return .unavailable(valuedCount: valuedCount, held: true)
+        }
+        return valuedCount > 0 ? .amount(abs(sum) < 1e-9 ? 0 : sum) : .none
+    }
+
+    /// Active grading opportunities from the inbox, excluding cards whose scans, positions
+    /// or PSA history are currently held.
+    public func activeOpportunityCards(from ids: [String]) -> [Card] {
+        let sharedHeld = sharedImageHeldIDs
+        return ids.compactMap { id in
+            guard let card = card(withId: id),
+                  !CardLogic.isRescan(card),
+                  !isValueOrGradeHeld(card, sharedHeld: sharedHeld),
+                  !card.hasGradingConflict,
+                  !card.hasInvalidMeasurementState,
+                  !card.hasUnconfirmedPrice else { return nil }
+            return card
+        }
+    }
+
+    /// Verified match summary for Card Show Mode, withholding untrusted guide prices and
+    /// saved centering while held and preserving genuine manual prices.
+    public func matchSummary(for card: Card) -> CardMatchSummary {
+        CardLogic.matchSummary(for: card, ownershipHeld: sharedImageIssue(for: card) != nil)
+    }
+
+    /// Summary state for the PSA queue strip and macOS menu bar, withholding stale fees
+    /// when totals are held without a verified fee-only net and flagging stale counts.
+    public var submissionSummary: SubmissionSummaryPresentation {
+        let queuedCount = submissionQueueCards.count
+        let serverCount = state.submission?.cards
+        let held = submissionValuesHeld
+        let net = submissionNet
+        let s = state.submission
+        let fees: Double? = (held && net == nil) ? nil : s.flatMap { CardLogic.amount($0.fees) }
+        let rawValue: Double? = held ? nil : s.flatMap { CardLogic.amount($0.rawValue) }
+        let gradedValue: Double? = held ? nil : s.flatMap { CardLogic.amount($0.gradedValue) }
+        let status: SubmissionSummaryPresentation.Status?
+        if held {
+            status = net.map(SubmissionSummaryPresentation.Status.heldFeesOnly) ?? .reviewRequired
+        } else if queuedCount > 0, let net {
+            status = .verifiedNet(net)
+        } else {
+            status = nil
+        }
+        let staleServerQueue = held && ((serverCount ?? 0) > 0 || (s.flatMap { CardLogic.amount($0.fees) } ?? 0) != 0)
+        return SubmissionSummaryPresentation(
+            cardCount: queuedCount,
+            isHeld: held,
+            fees: fees,
+            rawValue: rawValue,
+            gradedValue: gradedValue,
+            net: net,
+            status: status,
+            showInMenuBar: queuedCount > 0 || staleServerQueue
+        )
     }
 
     public var libraryCountLabel: String {
@@ -152,9 +298,8 @@ extension AppStore {
 
     /// Only count prices that can contribute to collection value. A graded sale is not a raw value.
     public var valuedCardCount: Int {
-        keptCards.filter { card in
-            [card.worth, card.value, card.priceUngraded].contains { CardLogic.amount($0) != nil }
-        }.count
+        let sharedHeld = sharedImageHeldIDs
+        return keptCards.filter { trustedCollectionValue(for: $0, sharedHeld: sharedHeld) != nil }.count
     }
 
     public var libraryCardCount: Int {

@@ -1614,4 +1614,448 @@ struct VerifiedPricingTests {
         let staleTieComp = store.copyComparisonPresentation(for: copies, currentCard: c1)
         #expect(staleTieComp.title == "Compare copies" && staleTieComp.leaders.isEmpty && staleTieComp.limit == nil && staleTieComp.measuredCount == 2)
     }
+
+    private func heldFixtureCard(_ id: String, extra: [String: Any] = [:]) throws -> Card {
+        let probabilities: [String: Double] = [
+            "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0, "8": 0, "9": 1, "10": 0,
+        ]
+        let review: [String: Any] = [
+            "ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+            "front_corners": 4, "back_corners": 4, "ceiling": 10, "edge_status": "clear", "prediction": 9,
+        ]
+        let comparison: [String: Any] = [
+            "grade": 9, "raw": 1000, "price": 15000, "fee": 2500, "net": 12500,
+            "gain": 11500, "break_even": 3500, "above_limit": false,
+        ]
+        let summary: [String: Any] = [
+            "source": "ai", "grade": 9, "recommendation": "Consider grading",
+            "reason": "Verified", "comparison": comparison,
+            "interval": ["low": 9, "high": 9, "share": 1],
+        ]
+        let model: [String: Any] = [
+            "expected_value": 150, "expected_net": 115, "raw_value": 10,
+            "fee": 25, "p_profitable": 1, "p_covered": 1,
+        ]
+        var row: [String: Any] = [
+            "card_id": id, "batch": "box01", "card_code": "1989-UD-1-GRIFFEY",
+            "year": "1989", "brand": "UD", "card_number": "1", "player": "KEN GRIFFEY JR",
+            "front_file": "\(id)-f.jpg", "back_file": "\(id)-b.jpg", "status": "ok", "sides": "checked",
+            "corners_seen": "4", "back_corners_seen": "4",
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+            "backing_sites": "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right|back bottom-left|back bottom-right",
+            "scan_grade": "10", "ai_grade": "9", "ai_expected": "9.10", "ai_prob_map": probabilities,
+            "ai_ev": model, "grade_review": review, "review_summary": summary,
+            "worth": "10.00", "price_ungraded": "10.00", "price_psa9": "150.00", "price_psa10": "300.00",
+            "price_product": "price guide: KEN GRIFFEY JR #1", "price_unconfirmed": false,
+            "submission_eligible": true, "judged_grade": "9", "judged_price": "150.00",
+            "grading_gain": "115.00", "worth_grading": true,
+            "long_grade": "10", "long_price": "300.00", "long_gain": "265.00", "long_shot": true,
+        ]
+        row.merge(extra) { _, new in new }
+        let snapshot: [String: Any] = ["cards": [row], "settings": ["fee": 25, "min_gain": 50]]
+        return try JSONDecoder().decode(AppState.self, from: JSONSerialization.data(withJSONObject: snapshot)).cards[0]
+    }
+
+    @MainActor private func makeOfflineStore() throws -> (AppStore, URL, String) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = "OrganizationTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let store = AppStore(
+            defaultServerURL: "",
+            cache: OfflineCache(directory: dir.appendingPathComponent("cache")),
+            guideStore: OfflineGuideStore(directory: dir.appendingPathComponent("guide")),
+            uploadQueue: UploadQueue(directory: dir.appendingPathComponent("queue")),
+            userDefaults: defaults
+        )
+        return (store, dir, suite)
+    }
+
+    @Test("Filter and sort withhold untrusted guide values and grade projections on linked, verify and position holds while keeping manual and professional evidence")
+    @MainActor func heldFilterAndSortWithholding() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let clean = try heldFixtureCard("clean", extra: [
+            "centering_left_right": "58/42", "centering_top_bottom": "56/44", "centering_worst": "58",
+            "ai_grade": "8", "ai_expected": "7.80",
+            "ai_prob_map": ["1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0, "8": 1, "9": 0, "10": 0],
+            "ai_ev": ["expected_value": 100, "expected_net": 70, "raw_value": 5, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "grade_review": ["ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                             "front_corners": 4, "back_corners": 4, "ceiling": 9, "edge_status": "clear", "prediction": 8],
+            "review_summary": ["source": "ai", "grade": 8, "recommendation": "Consider grading", "reason": "Verified",
+                               "comparison": ["grade": 8, "raw": 500, "price": 10000, "fee": 2500, "net": 7500,
+                                              "gain": 7000, "break_even": 3000, "above_limit": false]],
+            "worth": "5.00", "price_ungraded": "5.00", "price_psa8": "100.00", "price_psa9": "200.00",
+            "judged_grade": "8", "judged_price": "100.00", "grading_gain": "70.00", "worth_grading": true,
+            "long_grade": "9", "long_price": "200.00", "long_gain": "170.00", "long_shot": false,
+        ])
+        let cleanLongshot = try heldFixtureCard("clean_longshot", extra: [
+            "centering_left_right": "60/40", "centering_top_bottom": "58/42", "centering_worst": "60",
+            "ai_grade": "8", "ai_expected": "7.50",
+            "ai_prob_map": ["1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0, "8": 1, "9": 0, "10": 0],
+            "ai_ev": ["expected_value": 40, "expected_net": 10, "raw_value": 5, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "grade_review": ["ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                             "front_corners": 4, "back_corners": 4, "ceiling": 9, "edge_status": "clear", "prediction": 8],
+            "review_summary": ["source": "ai", "grade": 8, "recommendation": "Review", "reason": "Verified",
+                               "comparison": ["grade": 8, "raw": 500, "price": 4000, "fee": 2500, "net": 1500,
+                                              "gain": 1000, "break_even": 3000, "above_limit": false]],
+            "worth": "5.00", "price_ungraded": "5.00", "price_psa8": "40.00", "price_psa9": "200.00",
+            "judged_grade": "8", "judged_price": "40.00", "grading_gain": "10.00", "worth_grading": false,
+            "long_grade": "9", "long_price": "200.00", "long_gain": "170.00", "long_shot": true,
+        ])
+        let origShared = try heldFixtureCard("orig_shared")
+        let repeatShared = Card(
+            cardId: "repeat_shared", batch: "box01", sameAs: "orig_shared", duplicate: "rescan",
+            sharedImage: true, sharedFaces: "repeat_shared back · peer front"
+        )
+        let origDisputed = try heldFixtureCard("orig_disputed", extra: [
+            "ai_ev": ["expected_value": 45, "expected_net": 10, "raw_value": 10, "fee": 25, "p_profitable": 1, "p_covered": 1],
+            "review_summary": ["source": "ai", "grade": 9, "recommendation": "Review", "reason": "Verified",
+                               "comparison": ["grade": 9, "raw": 1000, "price": 4500, "fee": 2500, "net": 2000,
+                                              "gain": 1000, "break_even": 3500, "above_limit": false]],
+            "price_psa9": "45.00", "judged_price": "45.00", "grading_gain": "10.00", "worth_grading": false,
+            "long_grade": "10", "long_price": "300.00", "long_gain": "265.00", "long_shot": true,
+        ])
+        let repeatDisputed = Card(
+            cardId: "repeat_disputed", batch: "box01", sameAs: "orig_disputed", duplicate: "rescan",
+            pageDispute: true, sharedFaces: "repeat_disputed front · peer front"
+        )
+        let verifyHeld = try heldFixtureCard("verify_held", extra: [
+            "own_grade": "10", "worth": "300.00", "price_ungraded": "300.00",
+            "grade_review": ["ai_paused": true, "action": "verify", "front_corners": 4, "back_corners": 4],
+        ])
+        let positionHeld = try heldFixtureCard("position_held", extra: [
+            "own_grade": "10", "worth": "250.00", "price_ungraded": "250.00",
+            "position_conflict": true,
+        ])
+        let manualVerify = try heldFixtureCard("manual_verify", extra: [
+            "own_grade": "10", "value": "18.00", "worth": "18.00", "price_ungraded": "12.00",
+            "price_product": "entered by hand",
+            "grade_review": ["ai_paused": true, "action": "verify", "front_corners": 4, "back_corners": 4],
+        ])
+        let returnedClean = try heldFixtureCard("returned_clean", extra: [
+            "grading_status": "returned", "grading_conflict": "", "specimen_id": "sp1", "capture_id": "cap1",
+            "own_grade": "9", "ai_grade": "", "ai_expected": "", "ai_prob_map": [String: Double](), "ai_ev": NSNull(),
+            "worth": "12.00", "price_ungraded": "12.00",
+            "worth_grading": false, "long_shot": false, "review_summary": NSNull(),
+        ])
+
+        // Positive baseline: without their linked repeats, the originals genuinely qualify for all filters/sorts.
+        #expect(origShared.meetsGradingTarget && origShared.hasAIGrade && CardLogic.primaryGrade(of: origShared) == 9)
+        #expect(origShared.currentCentering?.worst == 50 && origDisputed.meetsHigherTarget)
+        #expect(clean.meetsGradingTarget && cleanLongshot.meetsHigherTarget && !returnedClean.hasGradingConflict)
+
+        let deck = [origShared, repeatShared, origDisputed, repeatDisputed, verifyHeld, positionHeld, manualVerify, returnedClean, clean, cleanLongshot]
+        func directIDs(_ filter: CardFilter, sort: CardSort = .scan) -> [String] {
+            CardLogic.filterAndSort(cards: deck, search: "", batch: "", filter: filter, sort: sort, activeSet: nil).map(\.cardId)
+        }
+
+        // Untrusted guide/grade projections on all three hold types are excluded from .worth, .top, .aiGraded, .longshot.
+        #expect(directIDs(.worth) == ["clean"])
+        #expect(directIDs(.longshot) == ["clean_longshot"])
+        #expect(directIDs(.aiGraded) == ["clean", "clean_longshot"])
+        #expect(directIDs(.top) == ["returned_clean"])
+
+        // Held cards sort behind clean/manual/professional evidence across .grade, .aiGrade, .centeringBest, .value, .gradingGain.
+        #expect(Array(directIDs(.all, sort: .grade).prefix(3)) == ["returned_clean", "clean", "clean_longshot"])
+        #expect(Array(directIDs(.all, sort: .aiGrade).prefix(2)) == ["clean", "clean_longshot"])
+        #expect(Array(directIDs(.all, sort: .centeringBest).prefix(3)) == ["returned_clean", "clean", "clean_longshot"])
+        #expect(Array(directIDs(.all, sort: .gradingGain).prefix(2)) == ["clean", "clean_longshot"])
+        // .value preserves genuine manual value (18) and clean values (12, 5, 5) while withholding guide values (300, 250, 10, 10).
+        #expect(Array(directIDs(.all, sort: .value).prefix(4)) == ["manual_verify", "returned_clean", "clean", "clean_longshot"])
+
+        // AppStore.filteredCards also propagates inbox/queue-only shared holds onto an otherwise clean original.
+        let inboxHeld = try heldFixtureCard("inbox_held", extra: ["worth": "10.00", "price_ungraded": "10.00"])
+        let stateJSON = #"""
+        {"library":"cards","cards":[],"home":{"source":{"key":"k","name":"Cards","host":"mac","label":"Mac"},
+         "tasks":[],"batch":"box01","recent":[],"boxes":[],
+         "inbox":{"items":[{"card_id":"inbox_held","target_id":"","kind":"pair","reason":"Shared","later":false,
+                           "version":"v1","shared_image":true,"shared_faces":"inbox_held front · z back"}],
+                  "identified":1,"opportunities":["inbox_held","orig_shared","orig_disputed","verify_held","position_held","clean","clean_longshot"],
+                  "resume":"","resume_version":""}}}
+        """#
+        store.state = try JSONDecoder().decode(AppState.self, from: Data(stateJSON.utf8))
+        store.state.cards = [inboxHeld, origShared, repeatShared, origDisputed, repeatDisputed, verifyHeld, positionHeld, clean, cleanLongshot]
+        store.selectedFilter = .worth
+        #expect(store.filteredCards.map(\.cardId) == ["clean"])
+        store.selectedFilter = .top
+        #expect(store.filteredCards.isEmpty)
+        store.selectedFilter = .aiGraded
+        #expect(store.filteredCards.map(\.cardId) == ["clean", "clean_longshot"])
+        store.selectedFilter = .longshot
+        #expect(store.filteredCards.map(\.cardId) == ["clean_longshot"])
+        store.selectedFilter = .all
+        store.selectedSort = .value
+        #expect(Array(store.filteredCards.prefix(2).map(\.cardId)) == ["clean", "clean_longshot"])
+        store.selectedSort = .centeringBest
+        #expect(Array(store.filteredCards.prefix(2).map(\.cardId)) == ["clean", "clean_longshot"])
+        store.selectedSort = .gradingGain
+        #expect(Array(store.filteredCards.prefix(2).map(\.cardId)) == ["clean", "clean_longshot"])
+
+        // OrganizerHomeView active opportunities exclude held cards and keep clean ones.
+        let opportunities = store.activeOpportunityCards(from: store.state.home?.inbox?.opportunities ?? [])
+        #expect(opportunities.map(\.cardId) == ["clean", "clean_longshot"])
+    }
+
+    @Test("Library totals, CardsView narrowed totals and OrganizerHomeView distinguish clean zero, no price and unavailable holds")
+    @MainActor func totalsAndNarrowedValueSummaries() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Clean unpriced library -> .none ("No prices yet").
+        store.state.cards = [Card(cardId: "blank", batch: "box01"), Card(cardId: "graded_only", batch: "box01", pricePsa10: "30.00")]
+        store.state.totals = LibraryTotals(cards: 2, value: "0.00")
+        #expect(store.libraryValue == nil && store.valuedCardCount == 0)
+        #expect(store.libraryValueSummary == .none)
+        #expect(store.cardsValueSummary(for: store.keptCards, showsWholeLibrary: false) == .none)
+
+        // Clean explicit zero -> .amount(0), distinct from .none and .unavailable.
+        store.state.cards = [Card(cardId: "zero", batch: "box01", value: "0.00", worth: "0.00")]
+        store.state.totals = LibraryTotals(cards: 1, value: "0.00")
+        #expect(store.libraryValue == 0 && store.valuedCardCount == 1)
+        #expect(store.libraryValueSummary == .amount(0))
+        #expect(store.cardsValueSummary(for: store.keptCards, showsWholeLibrary: false) == .amount(0))
+
+        // Clean priced card without server totals -> unavailable (not "No prices yet").
+        let clean = try heldFixtureCard("clean", extra: ["worth": "25.00", "price_ungraded": "25.00"])
+        store.state.cards = [clean]
+        store.state.totals = nil
+        #expect(store.libraryValue == nil && store.valuedCardCount == 1)
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: false))
+
+        // Each hold type with an untrusted guide value withholds libraryValue, excludes from valuedCardCount,
+        // and marks both whole-library and narrowed mixed totals unavailable instead of showing partial sums.
+        let heldCases: [([Card], String)] = [
+            ([try heldFixtureCard("orig_shared", extra: ["worth": "10.00", "price_ungraded": "10.00"]),
+              Card(cardId: "rep1", batch: "box01", sameAs: "orig_shared", duplicate: "rescan", sharedImage: true)],
+             "orig_shared"),
+            ([try heldFixtureCard("orig_disputed", extra: ["worth": "10.00", "price_ungraded": "10.00"]),
+              Card(cardId: "rep2", batch: "box01", sameAs: "orig_disputed", duplicate: "rescan", pageDispute: true)],
+             "orig_disputed"),
+            ([try heldFixtureCard("verify_card", extra: [
+                "worth": "10.00", "price_ungraded": "10.00",
+                "grade_review": ["ai_paused": true, "action": "verify"],
+            ])], "verify_card"),
+            ([try heldFixtureCard("pos_card", extra: [
+                "worth": "10.00", "price_ungraded": "10.00", "position_conflict": true,
+            ])], "pos_card"),
+        ]
+
+        for (heldGroup, heldID) in heldCases {
+            let heldCard = try #require(heldGroup.first { $0.cardId == heldID })
+            store.state.cards = [clean] + heldGroup
+            store.state.totals = LibraryTotals(cards: 2, value: "35.00")
+            #expect(store.libraryValue == nil)
+            #expect(store.valuedCardCount == 1)
+            #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+            #expect(store.cardsValueSummary(for: [clean, heldCard], showsWholeLibrary: false) == .unavailable(valuedCount: 1, held: true))
+            #expect(store.cardsValueSummary(for: [heldCard], showsWholeLibrary: false) == .unavailable(valuedCount: 0, held: true))
+            #expect(store.cardsValueSummary(for: [clean], showsWholeLibrary: false) == .amount(25))
+
+            // Held card alone -> unavailable(valuedCount: 0, held: true), never "No prices yet".
+            store.state.cards = heldGroup
+            store.state.totals = LibraryTotals(cards: 1, value: "10.00")
+            #expect(store.libraryValue == nil && store.valuedCardCount == 0)
+            #expect(store.libraryValueSummary == .unavailable(valuedCount: 0, held: true))
+        }
+
+        // Genuine manual value and hand-entered manual prices remain valid on held cards.
+        let manualOwner = try heldFixtureCard("manual_owner", extra: [
+            "value": "18.00", "worth": "18.00", "price_ungraded": "10.00",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [clean, manualOwner]
+        store.state.totals = LibraryTotals(cards: 2, value: "43.00")
+        #expect(store.libraryValue == 43 && store.valuedCardCount == 2)
+        #expect(store.libraryValueSummary == .amount(43))
+        #expect(store.cardsValueSummary(for: [clean, manualOwner], showsWholeLibrary: false) == .amount(43))
+
+        let manualHand = try heldFixtureCard("manual_hand", extra: [
+            "value": "", "worth": "12.00", "price_ungraded": "12.00",
+            "price_product": "entered by hand", "position_conflict": true,
+        ])
+        store.state.cards = [manualHand]
+        store.state.totals = LibraryTotals(cards: 1, value: "12.00")
+        #expect(store.libraryValue == 12 && store.valuedCardCount == 1)
+        #expect(store.libraryValueSummary == .amount(12))
+        #expect(store.cardsValueSummary(for: [manualHand], showsWholeLibrary: false) == .amount(12))
+
+        // Conflicting stale guide worth exceeding manual owner value still withholds totals.
+        var conflictingWorth = manualOwner
+        conflictingWorth.worth = "99.00"
+        store.state.cards = [conflictingWorth]
+        store.state.totals = LibraryTotals(cards: 1, value: "99.00")
+        #expect(store.libraryValue == nil)
+        #expect(store.libraryValueSummary == .unavailable(valuedCount: 1, held: true))
+    }
+
+    @Test("CardShowScannerView match summary withholds untrusted guide prices and saved centering while keeping manual quotes")
+    @MainActor func matchSummaryHolds() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let clean = try heldFixtureCard("clean")
+        store.state.cards = [clean]
+        let cleanSummary = store.matchSummary(for: clean)
+        #expect(cleanSummary.rawPrice == 10 && cleanSummary.psa9Price == 150)
+        #expect(!cleanSummary.ownershipHeld && !cleanSummary.manualOnly)
+        #expect(cleanSummary.centeringText != nil && cleanSummary.centeringVerified)
+
+        // Linked shared repeat and linked disputed repeat withhold guide prices and saved centering on the original.
+        for disputed in [false, true] {
+            let repeatCard = Card(
+                cardId: "rep", batch: "box01", sameAs: "clean", duplicate: "rescan",
+                sharedImage: disputed ? nil : true,
+                pageDispute: disputed ? true : nil,
+                sharedFaces: "rep back · other front"
+            )
+            store.state.cards = [clean, repeatCard]
+            let heldSummary = store.matchSummary(for: clean)
+            #expect(heldSummary.ownershipHeld && !heldSummary.manualOnly)
+            #expect(heldSummary.rawPrice == nil && heldSummary.psa9Price == nil)
+            #expect(heldSummary.centeringText == nil && !heldSummary.centeringVerified)
+        }
+
+        // Verify and positionConflict with guide prices withhold both prices and centering.
+        let verifyCard = try heldFixtureCard("verify", extra: [
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        let positionCard = try heldFixtureCard("pos", extra: ["position_conflict": true])
+        for card in [verifyCard, positionCard] {
+            store.state.cards = [card]
+            let summary = store.matchSummary(for: card)
+            #expect(summary.ownershipHeld && !summary.manualOnly)
+            #expect(summary.rawPrice == nil && summary.psa9Price == nil && summary.centeringText == nil)
+        }
+
+        // Genuine manual prices remain available and labelled manual-only while centering stays withheld.
+        let manualHeld = try heldFixtureCard("manual_held", extra: [
+            "price_product": "entered by hand", "price_ungraded": "12.00", "price_psa9": "90.00",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        store.state.cards = [manualHeld]
+        let manualSummary = store.matchSummary(for: manualHeld)
+        #expect(manualSummary.ownershipHeld && manualSummary.manualOnly)
+        #expect(manualSummary.rawPrice == 12 && manualSummary.psa9Price == 90)
+        #expect(manualSummary.centeringText == nil && !manualSummary.centeringVerified)
+    }
+
+    @Test("Submission summary withholds stale fees when held without net, flags stale menu bar counts, and preserves #297 fee-only negative net")
+    @MainActor func submissionSummaryPresentationHolds() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Empty clean queue stays hidden in MenuBarView.
+        store.state.cards = []
+        store.state.submission = nil
+        #expect(!store.submissionSummary.showInMenuBar && store.submissionSummary.status == nil && store.submissionSummary.fees == nil)
+
+        // #297 held manual fee-only row: submissionValuesHeld is true, submissionNet is -25,
+        // verified fees stay visible, raw/graded stay withheld, and MenuBarView shows explicit fee-only negative net.
+        let heldManual = try heldFixtureCard("held_manual", extra: [
+            "triage": "submit", "price_product": "entered by hand", "price_unconfirmed": false,
+            "price_ungraded": "10.00", "price_psa8": "150.00", "own_grade": "8",
+            "submission_eligible": false, "judged_grade": "", "judged_price": "",
+            "grading_gain": "", "worth_grading": false, "long_shot": false,
+            "grade_review": ["action": "verify", "ai_paused": true],
+        ])
+        store.state.cards = [heldManual]
+        store.state.settings.fee = 25
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25.00", rawValue: "10.00", gradedValue: "10.00", net: "-25.00")
+        #expect(store.submissionValuesHeld && store.submissionNet == -25)
+        let feeOnly = store.submissionSummary
+        #expect(feeOnly.cardCount == 1 && feeOnly.isHeld && feeOnly.showInMenuBar)
+        #expect(feeOnly.fees == 25 && feeOnly.rawValue == nil && feeOnly.gradedValue == nil && feeOnly.net == -25)
+        #expect(feeOnly.status == .heldFeesOnly(-25))
+
+        // Changing fee makes server fees stale -> submissionValuesHeld && submissionNet == nil -> stale fees withheld.
+        store.state.settings.fee = 45
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        let staleFees = store.submissionSummary
+        #expect(staleFees.isHeld && staleFees.fees == nil && staleFees.rawValue == nil && staleFees.gradedValue == nil && staleFees.net == nil)
+        #expect(staleFees.status == .reviewRequired && staleFees.showInMenuBar)
+
+        // Linked shared hold or positionConflict on queued row also withholds stale fees and requires queue review.
+        store.state.settings.fee = 25
+        store.state.cards = [
+            heldManual,
+            Card(cardId: "rep", batch: "box01", sameAs: "held_manual", duplicate: "rescan", sharedImage: true),
+        ]
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        #expect(store.submissionSummary.fees == nil && store.submissionSummary.status == .reviewRequired)
+
+        var posQueued = heldManual
+        posQueued.positionConflict = true
+        store.state.cards = [posQueued]
+        #expect(store.submissionValuesHeld && store.submissionNet == nil)
+        #expect(store.submissionSummary.fees == nil && store.submissionSummary.status == .reviewRequired)
+
+        // Stale server count of 0 with 1 live queued card stays visible in MenuBarView with live count and reviewRequired.
+        store.state.cards = [heldManual]
+        store.state.submission = SubmissionTotals(cards: 0, fees: "0.00", rawValue: "0.00", gradedValue: "0.00", net: "0.00")
+        let staleZero = store.submissionSummary
+        #expect(staleZero.cardCount == 1 && staleZero.showInMenuBar && staleZero.fees == nil && staleZero.status == .reviewRequired)
+
+        // Stale server count of 2 with 0 live queued cards surfaces stale review condition without fabricating 2 queued cards.
+        store.state.cards = []
+        store.state.submission = SubmissionTotals(cards: 2, fees: "50.00", rawValue: "20.00", gradedValue: "160.00", net: "90.00")
+        let stalePhantom = store.submissionSummary
+        #expect(stalePhantom.cardCount == 0 && stalePhantom.showInMenuBar && stalePhantom.fees == nil && stalePhantom.status == .reviewRequired)
+
+        // Clean verified queue reports verifiedNet and all amounts.
+        let cleanQueued = try heldFixtureCard("clean_q", extra: ["triage": "submit"])
+        store.state.cards = [cleanQueued]
+        store.state.submission = SubmissionTotals(cards: 1, fees: "25.00", rawValue: "10.00", gradedValue: "150.00", net: "115.00")
+        let verified = store.submissionSummary
+        #expect(!verified.isHeld && verified.cardCount == 1 && verified.showInMenuBar)
+        #expect(verified.fees == 25 && verified.rawValue == 10 && verified.gradedValue == 150 && verified.net == 115)
+        #expect(verified.status == .verifiedNet(115))
+    }
+
+    @Test("Conflicting scan counts cannot promote a match, a candidate or a grade filter")
+    @MainActor func conflictedScanInValueLists() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let clean = try heldFixtureCard("clear")
+        let stale = try heldFixtureCard("stale", extra: ["corners_seen": "2"])
+        let impossible = try heldFixtureCard("impossible", extra: ["back_corners_seen": "5"])
+        let noBack = try heldFixtureCard("lost", extra: ["back_file": ""])
+        let cards = [stale, impossible, noBack, clean]
+        store.state.cards = cards
+        let ids = cards.map(\.cardId)
+        #expect(store.activeOpportunityCards(from: ids).map(\.cardId) == ["clear"])
+        for card in cards.dropLast() {
+            #expect(card.hasInvalidMeasurementState)
+            let summary = store.matchSummary(for: card)
+            #expect(!summary.centeringVerified && summary.centeringText == nil)
+            // The identity and its raw quote are still verified, even when the scan is incomplete.
+            #expect(summary.rawPrice == 10)
+        }
+        #expect(store.matchSummary(for: clean).centeringVerified)
+        func selected(_ filter: CardFilter, _ sort: CardSort = .scan) -> [String] {
+            CardLogic.filterAndSort(cards: cards, search: "", batch: "", filter: filter,
+                                    sort: sort, activeSet: nil).map(\.cardId)
+        }
+        #expect(selected(.aiGraded) == ["clear"])
+        #expect(selected(.worth) == ["clear"])
+        #expect(selected(.priced) == ids)
+        for sort: CardSort in [.grade, .aiGrade, .centeringBest, .gradingGain] {
+            #expect(selected(.all, sort).first == "clear")
+        }
+    }
 }

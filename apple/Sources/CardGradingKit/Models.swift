@@ -566,7 +566,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var aiGradingPaused: Bool {
         automaticGradingPaused || hasGradingConflict || hasSharedImage || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
             !edgeReview.isEmpty || !cornerTipReview.isEmpty || backingHeld ||
-            hasMergedCornerSites || hasUnverifiedCornerSites
+            hasMergedCornerSites || hasContradictoryScanEvidence
     }
     public var hasMergedCornerSites: Bool { mergedCornerSites?.isEmpty == false }
     public var hasUnverifiedCornerSites: Bool { unverifiedCornerSites?.isEmpty == false }

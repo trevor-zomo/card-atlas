@@ -102,21 +102,23 @@ struct SubmissionQueueView: View {
 
     private var submissionSummaryStrip: some View {
         // Every figure here is the server's own sum for the cards marked to submit.
-        let s = store.state.submission
-        let held = store.submissionValuesHeld
-        let net = store.submissionNet
+        let summary = store.submissionSummary
+        let held = summary.isHeld
+        let net = summary.net
 
         return SectionCard {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Totals at selected grades")
                         .font(.heading)
-                    Text("At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card")
+                    Text(store.state.settings.fee >= 0
+                        ? "At a fee of \(CardLogic.formatMoney(store.state.settings.fee)) a card"
+                        : "Fee unavailable")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
                 Spacer()
-                if !submissionCards.isEmpty && !store.submissionValuesHeld {
+                if !submissionCards.isEmpty && !held {
                     exportButton
                 }
             }
@@ -124,22 +126,22 @@ struct SubmissionQueueView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 120), spacing: 10)], spacing: 10) {
                 summaryMetric(
                     label: "Cards",
-                    value: "\(store.submissionCount)",
+                    value: "\(summary.cardCount)",
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Fees",
-                    value: moneyText(s?.fees),
+                    value: summary.fees.map(CardLogic.formatMoney) ?? "\u{2014}",
                     tint: AppColors.muted
                 )
                 summaryMetric(
                     label: "As they are",
-                    value: held ? "—" : moneyText(s?.rawValue),
+                    value: summary.rawValue.map(CardLogic.formatMoney) ?? "\u{2014}",
                     tint: .primary
                 )
                 summaryMetric(
                     label: "Graded",
-                    value: held ? "—" : moneyText(s?.gradedValue),
+                    value: summary.gradedValue.map(CardLogic.formatMoney) ?? "\u{2014}",
                     tint: .primary
                 )
                 summaryMetric(
@@ -171,10 +173,6 @@ struct SubmissionQueueView: View {
                 )
             }
         }
-    }
-
-    private func moneyText(_ money: String?) -> String {
-        money.flatMap(CardLogic.amount).map(CardLogic.formatMoney) ?? "\u{2014}"
     }
 
     private func summaryMetric(label: String, value: String, tint: Color) -> some View {
