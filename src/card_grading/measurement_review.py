@@ -378,7 +378,9 @@ def _valid_readings(values, fields) -> bool:
 def _valid_change(change: dict) -> bool:
     """Undo can only restore the recorded measurement fields of the original participants."""
     before = change.get("before")
-    return (_valid_readings(change.get("after"), MEASURE_COLUMNS)
+    return (isinstance(change.get("signature"), str) and bool(re.fullmatch(r"[0-9a-f]{64}", change["signature"]))
+            and isinstance(change.get("card_id"), str)
+            and _valid_readings(change.get("after"), MEASURE_COLUMNS)
             and isinstance(before, dict) and change.get("card_id") in before
             and all(isinstance(cid, str) and _valid_readings(values, FIELDS)
                     and set(_OPTIONAL_DEFAULTS | values) == set(FIELDS) for cid, values in before.items()))
@@ -393,6 +395,10 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
+    # The grade limit is derived and is not one of the sealed physical
+    # readings. Check it before displaying or copying a saved proposal.
+    if proposed["scan_grade"] and proposed["scan_grade"] != str(prices.scan_grade(group[0] | proposed) or ""):
+        return True
     if len(group) == 1:
         # A dismissal or undo only retires the method actually reviewed.
         row = group[0] | proposed

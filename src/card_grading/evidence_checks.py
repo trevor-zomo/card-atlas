@@ -135,6 +135,8 @@ def joint_measurement(library: Path, members: list[dict]) -> bool:
     """Linking two single-pass results does not approve a combined measurement."""
     from card_grading import grader
 
+    if not members:
+        return False
     first = members[0]
     # Older linked results could pool incomplete margins and incompatible
     # printed frames. Keep the readings, but verify every contributing seal.
@@ -146,12 +148,12 @@ def joint_measurement(library: Path, members: list[dict]) -> bool:
     # participants do not establish that the approved group is still present.
     covered = False
     for field in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA):
-        keys = first.get(field) or ""
-        if any((row.get(field) or "") != keys for row in members[1:]):
+        keys = first.get(field, "")
+        if not isinstance(keys, str) or any(row.get(field, "") != keys for row in members[1:]):
             return False
         if keys:
-            parts = keys.split("|")
-            if len(parts) != len(members) or parts != sorted(set(parts)):
+            parts = list(scan_backing.receipt_parts(keys))
+            if len(parts) != len(members):
                 return False
             current = (sorted(scan_backing.assessment_key(row, row) for row in members)
                        if field == scan_backing.ASSESSMENT else
@@ -342,6 +344,17 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                 continue
             root = groups[cid]
             linked.setdefault(root, []).append(row)
+            # A working image can also go missing by losing its reference.
+            # Do not project an old front measurement onto a back-only card,
+            # or let a single front claim measured back corners. A reviewed
+            # group can supply a face from a different pass.
+            if participants[root] == 1 and (
+                (not row.get("front_file") and any(row.get(k) for k in (
+                    "scan_grade", "condition_grade", "corners_seen", "back_corners_seen", "ai_grade",
+                    "centering_left_right", "centering_top_bottom", "centering_worst")))
+                or (not row.get("back_file") and row.get("back_corners_seen") not in (None, "", "0"))
+            ):
+                blocked.setdefault(root, "missing")
             if (measurement_review.grading_hold(row, records.get(cid, {}), library=library,
                                                 group=all_captures.get(root))
                     or (cid != root and (confidence.linked_capture_issue(row) or scan_backing.review_advice(row)
