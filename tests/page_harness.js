@@ -2086,6 +2086,93 @@ async function verifyPaperGuides() {
   assert.equal(run('tipCoverage({side:"front",corners_seen:4,dpi:300,scale_warning:"DPI conflict"},4,true)'), "DPI conflict");
   run('drawOverlay({measured:true,width:750,height:1050,left:1,right:99,top:30,bottom:70,left_ratio:1,top_ratio:30,framed:true,inferred_edge:"top"}, {})');
   assert.match($("overlay-hud").textContent, /Adjusted for the printed frame.*Estimated top margin.*L\/R 1\/99.*T\/B 30\/70/);
+  // Clipped plain-border inspection must qualify the visible strip, and linked passes must
+  // disclose when saved combined centering differs from this single exposure without hiding corners.
+  {
+    const clippedSingle = {card_id:"clip-1", front_file:"images/f.jpg", centering_left_right:"50/50",
+      centering_top_bottom:"45/55", centering_cropped:"top", centring_grade:"10", note:"cut"};
+    const clippedInspect = {measured:true, width:1528, height:2030, left:100, right:100, top:52, bottom:64,
+      left_ratio:50.0, top_ratio:44.8, cropped_edge:"top"};
+    page.clipTest = {clippedSingle, clippedInspect};
+    run('inspectCache[inspectCacheKey(clipTest.clippedSingle)] = clipTest.clippedInspect');
+    run('drawOverlay(clipTest.clippedInspect, clipTest.clippedSingle); renderCenteringBars(clipTest.clippedSingle)');
+    assert.match($("overlay-hud").textContent, /Top edge may be clipped · provisional.*L\/R 50\/50.*T\/B visible 45\/55/);
+    const svgLines = find($("center-svg"), "line");
+    assert.ok(svgLines.some(l => l.stroke === "#ffbf62") && svgLines.some(l => l.stroke === "#3ecf9a"));
+    const panelText = words($("centering-panel"));
+    assert.match(panelText, /Provisional.*Visible borders only · top edge may be clipped/);
+    assert.doesNotMatch(panelText, /Centering allows 10|Top \/ Bottom.*PSA 10 ok/);
+    const note = find($("centering-panel"), "DIV").find(d => d.role === "note");
+    assert.ok(note, "Centering disclosure should expose an accessible note");
+
+    // Linked pass: earlier clipped exposure (45/55) vs saved combined centering (66/34).
+    const linkedPass = {card_id:"link-1", front_file:"images/f1.jpg", back_file:"images/b1.jpg",
+      centering_left_right:"50/50", centering_top_bottom:"66/34", centring_grade:"8",
+      corners_seen:"4", back_corners_seen:"4"};
+    page.clipTest.linkedPass = linkedPass;
+    run('inspectCache[inspectCacheKey(clipTest.linkedPass)] = clipTest.clippedInspect');
+    run('drawOverlay(clipTest.clippedInspect, clipTest.linkedPass); renderCenteringBars(clipTest.linkedPass)');
+    assert.match($("overlay-hud").textContent, /This scan · Top edge may be clipped · provisional.*T\/B visible 45\/55.*Saved T\/B 66\/34/);
+    const linkedText = words($("centering-panel"));
+    assert.match(linkedText, /66 \/ 34.*This scan differs from saved centering.*45\/55.*saved result is L\/R 50\/50 · T\/B 66\/34.*linked scans/);
+    assert.ok(run('validPaperMap({width:750,height:1050,matrix:[0.99920010666,0.03998933419,-0.03998933419,0.99920010666,53,27]},820,1130)'));
+
+    // Legacy server without cropped_edge still discloses card.centering_cropped and saved-vs-single diffs.
+    const legacyInspect = {measured:true, width:1528, height:2030, left:100, right:100, top:52, bottom:64,
+      left_ratio:0.5, top_ratio:0.448};
+    page.clipTest.legacyInspect = legacyInspect;
+    run('drawOverlay(clipTest.legacyInspect, clipTest.clippedSingle)');
+    assert.match($("overlay-hud").textContent, /Top edge may be clipped · provisional.*T\/B visible 45\/55/);
+    run('drawOverlay(clipTest.legacyInspect, clipTest.linkedPass)');
+    assert.match($("overlay-hud").textContent, /This scan.*L\/R 50\/50.*T\/B 45\/55.*Saved T\/B 66\/34/);
+
+    // Malformed, protected, miscut, and disputed payloads must never render favorable measured guides.
+    for (const bad of [
+      {...clippedInspect, cropped_edge:null},
+      {...clippedInspect, cropped_edge:true},
+      {...clippedInspect, cropped_edge:"diagonal"},
+      {...clippedInspect, inferred_edge:1},
+      {...clippedInspect, measured:"true"},
+      {...clippedInspect, left:-1},
+      {...clippedInspect, left_ratio:0.5, top_ratio:44.8},
+      {...clippedInspect, framed:"yes"},
+      {...clippedInspect, alignment:{width:100, height:100, matrix:[1,0,0]}},
+      {...clippedInspect, left:0, right:0},
+      {...clippedInspect, top:0, bottom:0},
+      ...[[0,0,0,0,0,0], [1,0,0,-1,0,1960], [1,0,0,1,30,210], [1,0.01,0,1,0,0], [1,0,0,1,0,1e308]]
+        .map(matrix => ({...clippedInspect, alignment:{width:1500, height:1960, matrix}})),
+      {...clippedInspect, protection:"manual"},
+      {...clippedInspect, miscut:"review"},
+    ]) {
+      page.clipTest.bad = bad;
+      run('drawOverlay(clipTest.bad, clipTest.linkedPass)');
+      assert.equal($("center-svg").children.length, 0);
+      assert.doesNotMatch($("overlay-hud").textContent, /45\/55|66\/34/);
+    }
+    page.clipTest.conflictInspect = {measured:true, width:750, height:1050, left:34, right:46, top:82, bottom:141,
+      left_ratio:42, top_ratio:58, framed:true,
+      print_frame:{conflict:true, status:"provisional", left_right:"42/58", top_bottom:"58/42",
+        margins:{left:34, right:46, top:82, bottom:141}, top_share:0.66, uncertain:[],
+        paths:{top:[[[34,82],[704,82]]]}}};
+    run('drawOverlay(clipTest.conflictInspect, clipTest.linkedPass)');
+    assert.match($("overlay-hud").textContent, /Check orientation · Centering disputed/);
+    assert.doesNotMatch($("overlay-hud").textContent, /42\/58|58\/42/);
+    for (const heldCard of [
+      {...clippedSingle, protection:"manual"},
+      {...clippedSingle, centering_conflict:"front"},
+      {...clippedSingle, measurement_hold:"yes"},
+      {...clippedSingle, centering_cropped:"invalid"},
+    ]) {
+      page.clipTest.heldCard = heldCard;
+      run('renderCenteringBars(clipTest.heldCard)');
+      assert.doesNotMatch(words($("centering-panel")), /PSA 10 ok|Centering allows/);
+    }
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, note:"edited"})'));
+    assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
+      run('inspectCacheKey({...clipTest.clippedSingle, centering_cropped:""})'));
+    delete page.clipTest;
+  }
   assert.match(summary({backing_sites:"unverified"}), /Support unknown.*original Epson/);
   assert.match(summary({backing_sites:"", backing_review:""}), /Measure the saved scans/);
   assert.match(summary({back_backing:JSON.stringify(front)}), /extra JPEG rows in the linked originals/);

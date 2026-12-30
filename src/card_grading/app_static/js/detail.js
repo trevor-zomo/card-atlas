@@ -488,7 +488,10 @@ function renderDecision(card) {
 }
 
 function inspectCacheKey(card) {
-  return `${card.card_id}|${scanVersion(card)}|${card.centering_left_right || ""}|${card.centering_top_bottom || ""}`;
+  return [card.card_id, state.home?.source?.key || state.library, scanVersion(card), card.front_file,
+    card.centering_left_right, card.centering_top_bottom, card.centering_cropped, card.centering_inferred,
+    card.centering_conflict, card.measurement_hold, card.protection, card.miscut, card.note,
+    card.feed_cut_before_edit].join("|");
 }
 
 function boundaryCacheKey(card, side = loupeSide) {
@@ -524,6 +527,7 @@ function renderInspection(card) {
   paper.replaceChildren(...(summary ? [summary] : []));
   renderLoupe(card);
   if (stageMode === "centering" && card.front_file) loadOverlay(card);
+  else $("overlay-hud")?.classList.remove("on");
 }
 
 function setStageMode(mode) {
@@ -573,8 +577,7 @@ function scanImage(card, side, key) {
   const scan = h("button", {className:"scan-wrap", type:"button", ariaLabel:"Enlarge " + side + " scan", onclick:zoom},
     h("img", {alt:side + " scan", title:"View full resolution", src:imageUrl(card, side, 900)}));
   if (stageMode === "centering") {
-    scan.append(svgEl("svg", {id:"center-svg", class:"center-svg", "aria-hidden":"true"}),
-      h("span", {id:"overlay-hud", className:"overlay-hud"}));
+    scan.append(svgEl("svg", {id:"center-svg", class:"center-svg", "aria-hidden":"true"}));
   }
   return stageMode === "findings" ? h("div", {className:"finding-map"}, scan) : scan;
 }
@@ -675,13 +678,15 @@ async function loadOverlay(card) {
   const cacheKey = inspectCacheKey(card);
   let data = inspectCache[cacheKey];
   if (!data) {
+    svg.replaceChildren();
+    svg.classList.remove("on");
     hud.textContent = "Measuring border lines ...";
     hud.classList.add("on");
     try {
       data = await api(`/api/card/${encodeURIComponent(card.card_id)}/inspect`);
       inspectCache[cacheKey] = data;
     } catch (error) {
-      if (selected === card.card_id) {
+      if (selected === card.card_id && overlayOn && inspectCacheKey(current()) === cacheKey) {
         hud.textContent = "Overlay unavailable";
         toast(error.message);
       }
@@ -708,12 +713,146 @@ function frameSummary(f) {
     f.status === "frame" ? "The intended offset for this layout is unknown." :
     f.kind === "plain" ? "This preview assumes equal opposing margins." :
     "The design puts " + Math.round(100 * f.top_share) + "% of the combined top and bottom margins above the photo. The adjusted split reaches its limit at 0/100 or 100/0.";
-  return h("div", {className: "frame-preview"},
-    h("strong", {}, frameHeading(f), f.status === "provisional" ? " · L/R " + f.left_right + " · T/B " + f.top_bottom : ""),
+  return h("div", {className: "frame-preview", role: "note"},
+    h("strong", {}, frameHeading(f), !f.conflict && f.status === "provisional" ? " · L/R " + f.left_right + " · T/B " + f.top_bottom : ""),
     h("div", {}, widths), h("div", {}, note),
     f.uncertain.length ? h("div", {}, "Possible clipping · " + f.uncertain.join(", ")) : null,
     f.inferred ? h("div", {}, "Estimated from the design · " + f.inferred + " margin") : null,
     h("div", {}, "Preview only. Saved ratios and grades are unchanged."));
+}
+
+const BORDER_EDGES = ["left", "right", "top", "bottom"];
+
+function inspectEdge(source, key) {
+  if (!source || !Object.hasOwn(source, key) || source[key] === undefined || source[key] === "") return "";
+  return typeof source[key] === "string" && BORDER_EDGES.includes(source[key]) ? source[key] : null;
+}
+
+function splitText(ratio) {
+  const first = Math.round(ratio);
+  return first + "/" + (100 - first);
+}
+
+function ratiosDiffer(ratio, saved) {
+  return !!saved && (Math.abs(ratio - saved.first) > 0.5 || Math.round(ratio) !== Math.round(saved.first));
+}
+
+function savedCenteringState(card) {
+  const inferred = inspectEdge(card, "centering_inferred");
+  const cropped = inspectEdge(card, "centering_cropped");
+  const malformed = inferred === null || cropped === null;
+  const held = !!(card?.protection || card?.miscut || card?.centering_conflict || card?.measurement_hold ||
+    malformed || card?.grade_review?.action === "verify" || card?.grade_review?.action === "measure" ||
+    card?.grade_review?.edge_status === "sensitive" || card?.grade_review?.edge_status === "incomplete");
+  const lr = parseRatio(card?.centering_left_right);
+  const tb = parseRatio(card?.centering_top_bottom);
+  return { inferred: inferred || "", cropped: cropped || "", malformed, held,
+    provisional: !!(inferred || cropped || malformed), lr, tb };
+}
+
+function validPaperMap(map, width, height) {
+  if (!map || !Number.isSafeInteger(map.width) || map.width <= 0 ||
+      !Number.isSafeInteger(map.height) || map.height <= 0 ||
+      !Array.isArray(map.matrix) || map.matrix.length !== 6 ||
+      !map.matrix.every(Number.isFinite)) return false;
+  // SVG uses [a,c,b,d,tx,ty]. Only a rigid rotation/translation into the source
+  // is a physical guide. Allow one pixel at the outer edge for raster rounding.
+  const [a,c,b,d,tx,ty] = map.matrix;
+  if (Math.abs(a-d) >= 1e-6 || Math.abs(b+c) >= 1e-6 || Math.abs(Math.hypot(a,c)-1) >= 1e-6) return false;
+  return [0, map.width].every(x => [0, map.height].every(y => {
+    const px = a*x + b*y + tx, py = c*x + d*y + ty;
+    return px >= -1 && px <= width+1 && py >= -1 && py <= height+1;
+  }));
+}
+function validatedInspect(data, card) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  if (card?.protection || data.protection || card?.miscut || data.miscut || data.print_frame?.conflict) return null;
+  if (data.measured !== true) return null;
+  const { width, height } = data;
+  if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) return null;
+  let w = width, hgt = height, alignment = null;
+  if (data.alignment !== undefined) {
+    const a = data.alignment;
+    if (!validPaperMap(a, width, height)) return null;
+    w = a.width;
+    hgt = a.height;
+    alignment = a;
+  }
+  const { left: l, right: r, top: t, bottom: b } = data;
+  if (![l, r, t, b].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      l + r <= 0 || t + b <= 0 || l + r >= w || t + b >= hgt) return null;
+  const inferred = inspectEdge(data, "inferred_edge");
+  const cropped = inspectEdge(data, "cropped_edge");
+  if (inferred === null || cropped === null) return null;
+  if (Object.hasOwn(data, "framed") && typeof data.framed !== "boolean") return null;
+  let lr = data.left_ratio, tb = data.top_ratio;
+  if (typeof lr !== "number" || !Number.isFinite(lr) || lr < 0 || lr > 100 ||
+      typeof tb !== "number" || !Number.isFinite(tb) || tb < 0 || tb > 100) return null;
+  // Legacy servers returned 0..1 fractions on both axes instead of 0..100 percentages.
+  // Keep 0..1 percentages intact when they already match the visible border shares,
+  // and reject inconsistent non-framed ratios.
+  if (!data.framed) {
+    const pxL = 100 * l / (l + r), pxT = 100 * t / (t + b);
+    const matchesPct = Math.abs(lr - pxL) <= 0.6 && Math.abs(tb - pxT) <= 0.6;
+    const matchesFrac = lr <= 1 && tb <= 1 &&
+      Math.abs(lr * 100 - pxL) <= 0.6 && Math.abs(tb * 100 - pxT) <= 0.6;
+    if (!matchesPct && matchesFrac) {
+      lr *= 100;
+      tb *= 100;
+    } else if (!matchesPct) {
+      return null;
+    }
+  }
+  const saved = savedCenteringState(card);
+  // Legacy servers did not emit cropped_edge. Preserve a single-pass cropped warning from the card.
+  const effectiveCropped = cropped || (!inferred && saved.cropped ? saved.cropped : "");
+  return { width, height, w, hgt, l, r, t, b, lr, tb, alignment, framed: !!data.framed,
+    inferred, cropped: effectiveCropped };
+}
+
+function inspectComparison(g, card) {
+  const saved = savedCenteringState(card);
+  const lrPct = splitText(g.lr), tbPct = splitText(g.tb);
+  const lrClipped = g.cropped === "left" || g.cropped === "right";
+  const tbClipped = g.cropped === "top" || g.cropped === "bottom";
+  const lrDiffers = !saved.held && ratiosDiffer(g.lr, saved.lr);
+  const tbDiffers = !saved.held && ratiosDiffer(g.tb, saved.tb);
+  const differs = lrDiffers || tbDiffers;
+  const savedDiff = [
+    lrDiffers && "L/R " + splitText(saved.lr.first),
+    tbDiffers && "T/B " + splitText(saved.tb.first),
+  ].filter(Boolean).join(" · ");
+  return { saved, lrPct, tbPct, lrClipped, tbClipped, lrDiffers, tbDiffers, differs, savedDiff };
+}
+
+function inspectSummary(g, card) {
+  const cmp = inspectComparison(g, card);
+  if (!g.cropped && !cmp.differs && !(g.inferred && !cmp.saved.inferred)) return null;
+  const savedAxes = [
+    cmp.saved.lr && "L/R " + splitText(cmp.saved.lr.first),
+    cmp.saved.tb && "T/B " + splitText(cmp.saved.tb.first),
+  ].filter(Boolean).join(" · ");
+  const exposure = `L/R ${cmp.lrClipped ? "visible " : ""}${cmp.lrPct} (${g.l} / ${g.r} px) · ` +
+    `T/B ${cmp.tbClipped ? "visible " : ""}${cmp.tbPct} (${g.t} / ${g.b} px)`;
+  const heading = cmp.differs ? "This scan differs from saved centering" :
+    g.cropped ? `Visible borders only · ${g.cropped} edge may be clipped` :
+    `Estimated ${g.inferred} margin · provisional`;
+  const lines = [exposure];
+  if (!cmp.saved.held && cmp.differs && savedAxes) {
+    lines.push(`The saved${cmp.saved.provisional ? " provisional" : ""} result is ${savedAxes}.`);
+  }
+  if (g.cropped) {
+    lines.push(`The ${g.cropped} border may extend beyond the scan. The visible strip cannot establish its full width.`);
+  } else if (g.inferred) {
+    lines.push(`This scan estimated the ${g.inferred} border width from the printed design.`);
+  }
+  if (!cmp.saved.held && (cmp.differs || (g.cropped && !cmp.saved.provisional && savedAxes))) {
+    lines.push("Saved centering can combine linked scans of this card.");
+  }
+  lines.push("The guides show this scan only.");
+  return h("div", { className: "frame-preview exposure-review", role: "note" },
+    h("strong", {}, heading),
+    ...lines.map(text => h("div", {}, text)));
 }
 
 function drawOverlay(data, card) {
@@ -721,68 +860,92 @@ function drawOverlay(data, card) {
   const hud = $("overlay-hud");
   if (!svg || !hud) return;
   svg.replaceChildren();
-  const frame = data?.print_frame;
-  if (frame?.paths && !data.measured) {
-    svg.setAttribute("viewBox", "0 0 " + data.width + " " + data.height);
-    svg.setAttribute("preserveAspectRatio", "none");
-    const width = Math.max(1.5, Math.min(data.width, data.height) / 200);
-    for (const [from, to] of Object.values(frame.paths).flat()) {
-      for (const [stroke, size] of [["#17232e", width * 1.9], ["#81f9f1", width]]) {
-        svg.append(svgEl("line", {x1: from[0], y1: from[1], x2: to[0], y2: to[1],
-          stroke, "stroke-width": size, "stroke-dasharray": (4 * width) + " " + (2 * width)}));
-      }
-    }
-    hud.textContent = frame.status === "provisional" ?
-      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centering unknown";
-    svg.classList.add("on");
-    hud.classList.add("on");
-    return;
-  }
-  if (!data || !data.measured || !data.width || !data.height) {
+  if (card?.protection || data?.protection) {
     svg.classList.remove("on");
-    hud.textContent = "Border lines could not be detected on this front scan";
+    hud.textContent = "Centering overlay paused for protected card";
     hud.classList.add("on");
     return;
   }
-  const w = Number(data.alignment?.width ?? data.width), hgt = Number(data.alignment?.height ?? data.height);
-  const l = Number(data.left) || 0, r = Number(data.right) || 0;
-  const t = Number(data.top) || 0, b = Number(data.bottom) || 0;
+  if (card?.miscut || data?.miscut) {
+    svg.classList.remove("on");
+    hud.textContent = "Centering paused for miscut review";
+    hud.classList.add("on");
+    return;
+  }
+  const frame = data?.print_frame;
+  if (frame?.paths && (data.measured !== true || frame.conflict)) {
+    const width = Number(data.width), height = Number(data.height);
+    if (Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0) {
+      svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+      svg.setAttribute("preserveAspectRatio", "none");
+      const stroke = Math.max(1.5, Math.min(width, height) / 200);
+      for (const [from, to] of Object.values(frame.paths).flat()) {
+        for (const [color, size] of [["#17232e", stroke * 1.9], ["#81f9f1", stroke]]) {
+          svg.append(svgEl("line", {x1: from[0], y1: from[1], x2: to[0], y2: to[1],
+            stroke: color, "stroke-width": size, "stroke-dasharray": (4 * stroke) + " " + (2 * stroke)}));
+        }
+      }
+      svg.classList.add("on");
+    } else {
+      svg.classList.remove("on");
+    }
+    hud.textContent = frame.conflict ? "Check orientation · Centering disputed" :
+      frame.status === "provisional" ?
+      "Preview · L/R " + frame.left_right + " · T/B " + frame.top_bottom : "Frame only · Centering unknown";
+    hud.classList.add("on");
+    return;
+  }
+  const g = validatedInspect(data, card);
+  if (!g) {
+    svg.classList.remove("on");
+    hud.textContent = data?.measured === true
+      ? "Centering overlay unavailable · invalid geometry"
+      : "Border lines could not be detected on this front scan";
+    hud.classList.add("on");
+    return;
+  }
+  const { width, height, w, hgt, l, r, t, b, alignment } = g;
   const iw = Math.max(0, w - l - r), ih = Math.max(0, hgt - t - b);
   const strokeW = Math.max(2, Math.round(Math.min(w, hgt) * 0.0045));
   const dash = `${strokeW * 3} ${strokeW * 2}`;
 
-  svg.setAttribute("viewBox", `0 0 ${data.width} ${data.height}`);
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   svg.setAttribute("preserveAspectRatio", "none");
-  const guides = svgEl("g", data.alignment ? { transform: "matrix(" + data.alignment.matrix.join(" ") + ")" } : {});
+  const guides = svgEl("g", alignment ? { transform: "matrix(" + alignment.matrix.join(" ") + ")" } : {});
   svg.append(guides);
 
-  // Translucent emerald tint over detected outer borders
-  const borderFill = "rgba(62, 207, 154, 0.22)";
+  // Translucent tint over detected outer borders; mark a clipped edge in amber without hiding corner pixels.
+  const fillOf = side => side === g.cropped ? "rgba(255, 191, 98, 0.22)" : "rgba(62, 207, 154, 0.22)";
+  const strokeOf = side => side === g.cropped ? "#ffbf62" : "#3ecf9a";
   guides.append(
-    svgEl("rect", { x: 0, y: 0, width: w, height: t, fill: borderFill }),
-    svgEl("rect", { x: 0, y: hgt - b, width: w, height: b, fill: borderFill }),
-    svgEl("rect", { x: 0, y: t, width: l, height: ih, fill: borderFill }),
-    svgEl("rect", { x: w - r, y: t, width: r, height: ih, fill: borderFill }),
+    svgEl("rect", { x: 0, y: 0, width: w, height: t, fill: fillOf("top") }),
+    svgEl("rect", { x: 0, y: hgt - b, width: w, height: b, fill: fillOf("bottom") }),
+    svgEl("rect", { x: 0, y: t, width: l, height: ih, fill: fillOf("left") }),
+    svgEl("rect", { x: w - r, y: t, width: r, height: ih, fill: fillOf("right") }),
     // Full-span dashed guide lines
-    svgEl("line", { x1: l, y1: 0, x2: l, y2: hgt, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    svgEl("line", { x1: w - r, y1: 0, x2: w - r, y2: hgt, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    svgEl("line", { x1: 0, y1: t, x2: w, y2: t, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
-    svgEl("line", { x1: 0, y1: hgt - b, x2: w, y2: hgt - b, stroke: "#3ecf9a", "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+    svgEl("line", { x1: l, y1: 0, x2: l, y2: hgt, stroke: strokeOf("left"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+    svgEl("line", { x1: w - r, y1: 0, x2: w - r, y2: hgt, stroke: strokeOf("right"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+    svgEl("line", { x1: 0, y1: t, x2: w, y2: t, stroke: strokeOf("top"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
+    svgEl("line", { x1: 0, y1: hgt - b, x2: w, y2: hgt - b, stroke: strokeOf("bottom"), "stroke-width": strokeW, "stroke-dasharray": dash, opacity: "0.9" }),
     // Inner art box with crisp contrast border
     svgEl("rect", { x: l, y: t, width: iw, height: ih, fill: "none", stroke: "rgba(0,0,0,0.65)", "stroke-width": strokeW * 1.9 }),
     svgEl("rect", { x: l, y: t, width: iw, height: ih, fill: "none", stroke: "#5ef0bd", "stroke-width": strokeW * 1.15 })
   );
   svg.classList.add("on");
 
-  // The server reports percentages, including the range 0–1 on a severe miscut.
-  const split = ratio => Math.round(ratio) + "/" + (100 - Math.round(ratio));
-  const lrPct = data.left_ratio != null ? split(data.left_ratio) : card.centering_left_right;
-  const tbPct = data.top_ratio != null ? split(data.top_ratio) : card.centering_top_bottom;
+  const cmp = inspectComparison(g, card);
+  const lrText = `L/R ${cmp.lrClipped ? "visible " : ""}${cmp.lrPct} (${l}px / ${r}px)`;
+  const tbText = `T/B ${cmp.tbClipped ? "visible " : ""}${cmp.tbPct} (${t}px / ${b}px)`;
+  const savedNote = cmp.saved.held ? "Saved centering under review" :
+    cmp.differs ? `Saved ${cmp.saved.provisional ? "provisional " : ""}${cmp.savedDiff}` : "";
   hud.textContent = [
-    data.framed && "Adjusted for the printed frame",
-    data.inferred_edge && `Estimated ${data.inferred_edge} margin · provisional`,
-    `L/R ${lrPct || `${l}/${r}px`} (${l}px / ${r}px)`,
-    `T/B ${tbPct || `${t}/${b}px`} (${t}px / ${b}px)`
+    (cmp.differs || cmp.saved.held) && "This scan",
+    g.framed && "Adjusted for the printed frame",
+    g.inferred && `Estimated ${g.inferred} margin · provisional`,
+    g.cropped && `${nice(g.cropped)} edge may be clipped · provisional`,
+    lrText,
+    tbText,
+    savedNote
   ].filter(Boolean).join(" · ");
   hud.classList.add("on");
 }
@@ -1013,11 +1176,13 @@ function renderLoupe(card) {
 }
 
 function parseRatio(text) {
-  const m = String(text || "").match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+  const m = String(text || "").trim().match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
   if (!m) return null;
   const a = parseFloat(m[1]), b = parseFloat(m[2]);
-  if (!Number.isFinite(a) || !Number.isFinite(b) || a + b <= 0) return null;
-  const first = (a / (a + b)) * 100;
+  const sum = a + b;
+  if (!Number.isFinite(a) || !Number.isFinite(b) || sum <= 0) return null;
+  if (Math.abs(sum - 100) > 1e-6 && Math.abs(sum - 1) > 1e-6) return null;
+  const first = (a / sum) * 100;
   return { first, second: 100 - first, worst: Math.max(first, 100 - first), label: `${Math.round(first)} / ${Math.round(100 - first)}` };
 }
 function psaCenteringBand(worst) {
@@ -1030,16 +1195,22 @@ function psaCenteringBand(worst) {
 }
 
 function renderCenteringBars(card) {
-  const lr = parseRatio(card.centering_left_right);
-  const tb = parseRatio(card.centering_top_bottom);
+  const saved = savedCenteringState(card);
+  const { lr, tb, held, provisional } = saved;
+  const lrProvisional = saved.malformed || saved.inferred === "left" || saved.inferred === "right" ||
+    saved.cropped === "left" || saved.cropped === "right";
+  const tbProvisional = saved.malformed || saved.inferred === "top" || saved.inferred === "bottom" ||
+    saved.cropped === "top" || saved.cropped === "bottom";
   const overall = !lr && !tb ? "No saved ratios" :
+    held ? "Under review" :
+    provisional ? "Provisional · full border not confirmed" :
     card.centring_grade ? `Centering allows ${allows(card.centring_grade)}` : "";
 
-  const makeAxis = (title, ratio) => {
+  const makeAxis = (title, ratio, isProvisional = false) => {
     if (!ratio) return h("div", { className: "balance-item" },
       h("div", { className: "balance-top" }, h("span", { className: "muted" }, title), h("span", { className: "muted" }, "Not measured")),
       h("div", { className: "balance-track" }, h("div", { className: "band-mid" })));
-    const band = psaCenteringBand(ratio.worst);
+    const band = isProvisional ? { label: "Provisional", tone: "warn", needle: "warn" } : psaCenteringBand(ratio.worst);
     // Map 20..80% onto 0..100% track width so PSA 10 (40-60), PSA 9 (35-65), PSA 8 (30-70) read clearly
     const pos = Math.max(2, Math.min(98, ((ratio.first - 20) / 60) * 100));
     return h("div", { className: "balance-item" },
@@ -1056,8 +1227,15 @@ function renderCenteringBars(card) {
       h("div", { className: "balance-legend" }, h("span", {}, "20/80"), h("span", {}, "50/50"), h("span", {}, "80/20")));
   };
 
-  const frame = inspectCache[inspectCacheKey(card)]?.print_frame;
+  const cached = inspectCache[inspectCacheKey(card)];
+  const frame = cached?.print_frame;
+  const inspected = validatedInspect(cached, card);
   const panel = $("centering-panel");
+  if (card.protection) {
+    panel.replaceChildren(h("span", {className: "icard-title"}, "Centering paused"),
+      h("p", {className: "muted"}, "Automatic centering measurements are paused for protected cards."));
+    return;
+  }
   if (card.miscut) {
     panel.replaceChildren(h("span", {className: "icard-title"}, "Centering paused"),
       h("p", {className: "muted"}, "A miscut can split the printed frame. Check the physical borders on both sides."));
@@ -1067,11 +1245,31 @@ function renderCenteringBars(card) {
     h("div", { className: "icard-head" },
       h("span", { className: "icard-title" }, "Centering"),
       h("span", { className: "muted", style: "font-size:12px" }, overall || "PSA 10 \u226460/40 \u00b7 PSA 9 \u226465/35 \u00b7 PSA 8 \u226470/30")));
-  if (lr || tb) {
-    panel.append(h("div", { className: "balance-grid" }, makeAxis("Left / Right", lr), makeAxis("Top / Bottom", tb)));
+  if (card.centering_conflict) {
+    panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
+      "Saved centering is disputed. Check the physical borders and orientation before relying on a ratio."));
+  } else if (held && (lr || tb)) {
+    panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
+      "Saved centering is under review. Check the scans and measure again before relying on a ratio."));
+  } else if (lr || tb) {
+    panel.append(h("div", { className: "balance-grid" },
+      makeAxis("Left / Right", lr, lrProvisional),
+      makeAxis("Top / Bottom", tb, tbProvisional)));
   } else if (!frame) {
     panel.append(h("div", { className: "muted", style: "font-size:12.5px" },
       "Centering unavailable. Open the centering overlay to check for a printed frame."));
+  }
+  const inspectNote = inspected && inspectSummary(inspected, card);
+  if (inspectNote) {
+    panel.append(inspectNote);
+  } else if (!held && provisional) {
+    panel.append(h("div", { className: "frame-preview", role: "note" },
+      h("strong", {}, saved.cropped ? `Provisional · ${saved.cropped} edge may be clipped` :
+        `Provisional · estimated ${saved.inferred} margin`),
+      h("div", {}, saved.cropped
+        ? `The ${saved.cropped} border may continue past the scan, so the full paper width was not measured.`
+        : `The ${saved.inferred} border width was inferred from the printed design.`),
+      h("div", {}, "Check the physical borders or link an opposite scan before relying on this split.")));
   }
   if (frame) panel.append(frameSummary(frame));
 }

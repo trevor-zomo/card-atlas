@@ -439,7 +439,7 @@ class CardOpsMixin:
             measured, plan = measure_scan(front, start, for_review=True)
             check = print_frame.check_front(front, plan, candidates, measured)
             extra = {"print_frame": check} if check and check.get("paths") else {}
-            if measured is not None and not measured.landmark_conflict:
+            if measured is not None and not measured.landmark_conflict and not (check and check.get("conflict")):
                 left_ratio = round(Centering._shares(*measured._sides())[0], 1)
                 top_ratio = round(Centering._shares(*measured._ends())[0], 1)
                 result = {
@@ -455,6 +455,8 @@ class CardOpsMixin:
                 }
                 if measured.made_up:
                     result["inferred_edge"] = measured.made_up
+                elif cropped := measured.cropped or start or (row.get("centering_cropped") or "").strip():
+                    result["cropped_edge"] = cropped
                 if measured.framed:
                     result["framed"] = True
                 if plan:

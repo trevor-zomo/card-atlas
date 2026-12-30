@@ -8,6 +8,7 @@ struct CardImageStageView: View {
 
     let card: Card
     let inspectGeometry: CardInspectGeometry?
+    let overlayNotice: String?
     @Binding var activeStageSide: String
     @Binding var stageMode: StageOverlayMode
     let onZoomSide: (String) -> Void
@@ -84,7 +85,7 @@ struct CardImageStageView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isDisabled)
-                                .help(isDisabled ? "Centring border geometry not measured yet" : "Switch stage view to \(mode.label)")
+                                .help(isDisabled ? overlayNotice ?? "Centering guides unavailable" : "Switch stage view to \(mode.label)")
                             }
                             Button(action: onFindings) {
                                 Label("Findings", systemImage: "scope")
@@ -96,6 +97,12 @@ struct CardImageStageView: View {
                             .buttonStyle(.plain)
                             .disabled(card.frontFile.isEmpty && !hasBack)
                         }
+                    }
+                    if let overlayNotice, activeStageSide == "front" {
+                        Text(overlayNotice)
+                            .font(.note)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -341,33 +348,38 @@ struct CenteringOverlayShape: View {
             let imgW = CGFloat(max(1, geometry.width))
             let imgH = CGFloat(max(1, geometry.height))
 
-            let x1 = max(0, min(w, CGFloat(geometry.left) / imgW * w))
-            let x2 = max(x1, min(w, CGFloat(geometry.width - geometry.right) / imgW * w))
-            let y1 = max(0, min(h, CGFloat(geometry.top) / imgH * h))
-            let y2 = max(y1, min(h, CGFloat(geometry.height - geometry.bottom) / imgH * h))
-
-            let rect = CGRect(x: x1, y: y1, width: max(1, x2 - x1), height: max(1, y2 - y1))
+            let pw = geometry.paperWidth, ph = geometry.paperHeight
+            let x1 = geometry.left, x2 = pw - geometry.right
+            let y1 = geometry.top, y2 = ph - geometry.bottom
+            let point: (Int, Int) -> CGPoint = { x, y in
+                let src = geometry.sourcePoint(x: x, y: y)
+                return CGPoint(x: src.x / imgW * w, y: src.y / imgH * h)
+            }
             // (the green of what is well, as it is in the dark: the lines are drawn on a scan, on the dark stage)
             let lineColor = Color(hex: 0x40D69D)
 
             ZStack {
                 // Full-width & full-height subtle guide axes
                 Path { path in
-                    path.move(to: CGPoint(x: x1, y: 0))
-                    path.addLine(to: CGPoint(x: x1, y: h))
-                    path.move(to: CGPoint(x: x2, y: 0))
-                    path.addLine(to: CGPoint(x: x2, y: h))
-                    path.move(to: CGPoint(x: 0, y: y1))
-                    path.addLine(to: CGPoint(x: w, y: y1))
-                    path.move(to: CGPoint(x: 0, y: y2))
-                    path.addLine(to: CGPoint(x: w, y: y2))
+                    for x in [x1, x2] {
+                        path.move(to: point(x, 0))
+                        path.addLine(to: point(x, ph))
+                    }
+                    for y in [y1, y2] {
+                        path.move(to: point(0, y))
+                        path.addLine(to: point(pw, y))
+                    }
                 }
                 .stroke(lineColor.opacity(0.45), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
 
                 // Inner artwork rectangle
-                Rectangle()
-                    .path(in: rect)
-                    .stroke(lineColor, lineWidth: 1.75)
+                Path { path in
+                    path.move(to: point(x1, y1))
+                    path.addLine(to: point(x2, y1))
+                    path.addLine(to: point(x2, y2))
+                    path.addLine(to: point(x1, y2))
+                    path.closeSubpath()
+                }.stroke(lineColor, lineWidth: 1.75)
 
                 // L/R and T/B ratio badge at top-center
                 // The checked overlay is already in percent, including small genuine margins.
@@ -382,7 +394,7 @@ struct CenteringOverlayShape: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(Color.black.opacity(0.72), in: Capsule())
-                    .position(x: w / 2, y: max(16, min(h - 16, y1 + 18)))
+                    .position(x: w / 2, y: max(16, min(h - 16, point(pw / 2, y1).y + 18)))
             }
         }
         .allowsHitTesting(false)

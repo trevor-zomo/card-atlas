@@ -296,3 +296,132 @@ def test_a_clipped_strip_cannot_win_by_having_a_backing_label_or_higher_dpi():
     fragment = centering.measure_centering(paper(136, 64, clip="top", amount=84), "top")
     combined = centering.combined([full, fragment.scaled(0.5)], support=[set(), set(scan_backing.AXES)])
     assert combined == full
+
+
+def test_inspect_card_marks_clipped_plain_border_and_discloses_linked_single_exposure(tmp_path):
+    lib = tmp_path / "Library"
+    (lib / "images").mkdir(parents=True)
+    app.save_settings(lib, {"auto": False, "notify": False})
+
+    def textured(top, bottom, *, clip="", amount=0, reverse=False):
+        img = paper(top, bottom, reverse=reverse)
+        for j in range(7):
+            x, y = 270 + (217 * j + (2 if reverse else 1) * 143) % 740, 340 + j * 194
+            colors = ("gold", "blue", "lime", "magenta", "darkorange", "teal", "skyblue")
+            img.paste(colors[j] if not reverse else "gold", (x, y, x + 282, y + 125))
+            img.paste((35, 28, 9), (x + 33, y + 22, x + 88, y + 88))
+        if clip:
+            crop = 14 + amount
+            img = img.crop((0, crop if clip == "top" else 0, img.width, img.height - (crop if clip == "bottom" else 0)))
+            scans.mark_edge(img, clip)
+        return img
+
+    # Earlier exposure clipped on top (~45/55 visible) paired with complete 66/34 rescan.
+    clipped_front = textured(132, 68, clip="top", amount=77)
+    full_front = textured(132, 68)
+    back = textured(100, 100, reverse=True)
+    clipped_front.save(lib / "images/first_front.jpg", dpi=(600, 600), quality=95,
+                       comment=clipped_front.info.get("comment", b""))
+    back.save(lib / "images/first_back.jpg", dpi=(600, 600), quality=95)
+    full_front.save(lib / "images/second_front.jpg", dpi=(600, 600), quality=95)
+    back.save(lib / "images/second_back.jpg", dpi=(600, 600), quality=95)
+
+    first = dict(
+        card_id="Box-0001", batch="Box", front_file="images/first_front.jpg",
+        back_file="images/first_back.jpg", dpi="600", status="ok", note=capture.NOTE_CUT_OFF,
+    )
+    second = dict(
+        card_id="Box-0002", batch="Box", front_file="images/second_front.jpg",
+        back_file="images/second_back.jpg", dpi="600", status="ok", note="",
+        duplicate="rescan", same_as="Box-0001",
+    )
+    app_cards.measure_centering(lib, [first, second], [first, second])
+    assert first["centering_top_bottom"] == "66/34"
+    assert not first.get("centering_cropped") and not first.get("centering_inferred")
+    app.write_catalogue(lib, list(first | second), [first, second])
+
+    with closing(app.CardApp(lib, "", "")) as api:
+        earlier = api.inspect_card("Box-0001")
+        assert earlier["measured"] is True
+        assert earlier["cropped_edge"] == "top"
+        assert "inferred_edge" not in earlier
+        assert earlier["top_ratio"] == pytest.approx(44.7, abs=0.8)
+        assert earlier["left_ratio"] == pytest.approx(50.0, abs=0.5)
+
+        # Boundary inspection keeps genuine non-feed corners and corner loupe crops intact.
+        boundary_view = api.inspect_boundary("Box-0001", "front")
+        assert boundary_view["cut_edge"] == "top"
+        assert boundary_view["print_path"] is None
+        assert boundary_view["corners_seen"] == 2
+        assert boundary_view["corners"]["tl"]["point"] is None
+        assert boundary_view["corners"]["tr"]["point"] is None
+        assert boundary_view["corners"]["bl"]["point"] is not None
+        assert boundary_view["corners"]["br"]["point"] is not None
+        for code in ("tl", "tr", "bl", "br"):
+            crop, _ = api.corner_image("Box-0001", "front", code)
+            assert len(crop) > 0
+
+        complete = api.inspect_card("Box-0002")
+        assert complete["measured"] is True
+        assert "cropped_edge" not in complete and "inferred_edge" not in complete
+        assert complete["top_ratio"] == pytest.approx(66.0, abs=0.8)
+
+
+def test_inspect_card_keeps_inferred_edge_and_legacy_cropped_and_blocks_conflicts_and_holds(tmp_path):
+    from PIL import ImageDraw, ImageOps
+
+    lib = tmp_path / "Library"
+    (lib / "images").mkdir(parents=True)
+    app.save_settings(lib, {"auto": False, "notify": False})
+
+    def two_color(margins):
+        left, right, top, bottom = margins
+        img = Image.new("RGB", (700, 980), (171, 29, 63))
+        img.paste((25, 130, 192), (0, top + round(0.6 * (980 - top - bottom)), 700, 980))
+        ImageDraw.Draw(img).rectangle((left, top, 699 - right, 979 - bottom),
+                                      fill=(54, 106, 123), outline=(243, 239, 226), width=7)
+        return ImageOps.expand(img, 12, (185, 198, 206))
+
+    # 1. Framed clipped card keeps inferred_edge semantics (no cropped_edge).
+    framed_scan = two_color((34, 46, 148, 75)).crop((24, 0, 724, 1004))
+    scans.mark_edge(framed_scan, "left")
+    framed_scan.save(lib / "images/framed.jpg", dpi=(300, 300), quality=95,
+                     comment=framed_scan.info.get("comment", b""))
+
+    # 2. Legacy plain card with saved centering_cropped but cleared note still emits cropped_edge.
+    legacy_plain = paper(132, 68, clip="top", amount=77)
+    legacy_plain.save(lib / "images/legacy.jpg", dpi=(600, 600), quality=95)
+
+    # 3. Disputed two-color framed header conflict never publishes measured: True.
+    two_color((34, 46, 82, 141)).save(lib / "images/conflict.jpg", dpi=(600, 600), quality=95)
+
+    rows = [
+        dict(card_id="framed-1", batch="Box", front_file="images/framed.jpg", dpi="300", note=capture.NOTE_CUT_OFF),
+        dict(card_id="legacy-1", batch="Box", front_file="images/legacy.jpg", dpi="600",
+             note="", centering_cropped="top"),
+        dict(card_id="conflict-1", batch="Box", front_file="images/conflict.jpg", dpi="600", note=""),
+        dict(card_id="protected-1", batch="Box", front_file="images/legacy.jpg", dpi="600",
+             note=capture.NOTE_CUT_OFF, protection="manual"),
+        dict(card_id="miscut-1", batch="Box", front_file="images/legacy.jpg", dpi="600",
+             note=capture.NOTE_CUT_OFF, miscut="review"),
+    ]
+    app.write_catalogue(lib, list({k for r in rows for k in r}), rows)
+
+    with closing(app.CardApp(lib, "", "")) as api:
+        f = api.inspect_card("framed-1")
+        assert f["measured"] is True and f["framed"] is True
+        assert f["inferred_edge"] == "left" and "cropped_edge" not in f
+
+        leg = api.inspect_card("legacy-1")
+        assert leg["measured"] is True and leg["cropped_edge"] == "top" and "inferred_edge" not in leg
+
+        c = api.inspect_card("conflict-1")
+        assert c["measured"] is False
+        assert c["print_frame"]["conflict"] is True
+        assert "left_ratio" not in c and "top_ratio" not in c
+
+        p = api.inspect_card("protected-1")
+        assert p["measured"] is False and p["protection"] == "manual"
+
+        m = api.inspect_card("miscut-1")
+        assert m["measured"] is False and m["miscut"] == "review"

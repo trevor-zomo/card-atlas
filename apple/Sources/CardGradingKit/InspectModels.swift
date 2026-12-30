@@ -202,6 +202,8 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
     public var leftRatio: Double
     public var topRatio: Double
     var inferredEdge: String?
+    var croppedEdge: String?
+    private var alignment: Alignment?
     public var method: String
     public var confidence: Double
 
@@ -220,6 +222,59 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
         case leftRatio = "left_ratio"
         case topRatio = "top_ratio"
         case inferredEdge = "inferred_edge"
+        case croppedEdge = "cropped_edge"
+        case alignment
+    }
+
+    /// Border widths refer to the straightened paper. The preview shows the original pixels.
+    private struct Alignment: Codable, Sendable, Equatable {
+        let width, height: Int
+        let matrix: [Double]
+
+        func source(_ x: Double, _ y: Double) -> CGPoint {
+            CGPoint(x: matrix[0] * x + matrix[2] * y + matrix[4],
+                    y: matrix[1] * x + matrix[3] * y + matrix[5])
+        }
+
+        func valid(forWidth w: Int, height h: Int) -> Bool {
+            guard w > 0, h > 0, width > 0, height > 0, matrix.count == 6, matrix.allSatisfy(\.isFinite),
+                  abs(matrix[0] - matrix[3]) < 1e-6, abs(matrix[1] + matrix[2]) < 1e-6,
+                  abs(hypot(matrix[0], matrix[1]) - 1) < 1e-6 else { return false }
+            // Only rotations/translations of a recorded paper rectangle are supported.
+            // At most one source pixel of rounding at the outside boundary.
+            for x in [0.0, Double(width)] {
+                for y in [0.0, Double(height)] {
+                    let pt = source(x, y)
+                    guard pt.x >= -1, pt.x <= CGFloat(w) + 1, pt.y >= -1, pt.y <= CGFloat(h) + 1 else { return false }
+                }
+            }
+            return true
+        }
+    }
+
+    public var paperWidth: Int { alignment?.width ?? width }
+    public var paperHeight: Int { alignment?.height ?? height }
+
+    public func sourcePoint(x: Int, y: Int) -> CGPoint {
+        alignment?.source(Double(x), Double(y)) ?? CGPoint(x: x, y: y)
+    }
+
+    private enum GuardKeys: String, CodingKey {
+        case protection, miscut
+        case printFrame = "print_frame"
+    }
+
+    private struct PrintFrameGuard: Decodable {
+        var conflict: Bool?
+
+        enum CodingKeys: String, CodingKey { case conflict }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if c.contains(.conflict) {
+                conflict = try c.decode(Bool.self, forKey: .conflict)
+            }
+        }
     }
 
     public init(
@@ -250,6 +305,7 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let g = try decoder.container(keyedBy: GuardKeys.self)
         let lr = c.decodeFlexibleDouble(.leftRatio), tb = c.decodeFlexibleDouble(.topRatio)
         var valid = true
         func pixels(_ key: CodingKeys) -> Int {
@@ -266,8 +322,31 @@ public struct CardInspectGeometry: Codable, Sendable, Equatable {
         top = pixels(.top)
         bottom = pixels(.bottom)
         inferredEdge = try? c.decode(String.self, forKey: .inferredEdge)
-        measured = c.decodeFlexibleBool(.measured, default: false) && valid
-            && lr?.isFinite == true && tb?.isFinite == true && (!c.contains(.inferredEdge) || inferredEdge != nil)
+        croppedEdge = try? c.decode(String.self, forKey: .croppedEdge)
+        if c.contains(.alignment) {
+            if let map = try? c.decode(Alignment.self, forKey: .alignment),
+               map.valid(forWidth: width, height: height) {
+                alignment = map
+            } else {
+                valid = false
+            }
+        }
+        let disputedFrame: Bool = if g.contains(.printFrame) {
+            if let frame = try? g.decode(PrintFrameGuard.self, forKey: .printFrame) {
+                frame.conflict == true
+            } else {
+                true
+            }
+        } else {
+            false
+        }
+        let blocked = disputedFrame
+            || (g.contains(.protection) && (try? g.decode(String.self, forKey: .protection)) != "")
+            || (g.contains(.miscut) && (try? g.decode(String.self, forKey: .miscut)) != "")
+        measured = c.decodeFlexibleBool(.measured, default: false) && valid && !blocked
+            && lr?.isFinite == true && tb?.isFinite == true
+            && (!c.contains(.inferredEdge) || inferredEdge != nil)
+            && (!c.contains(.croppedEdge) || croppedEdge != nil)
         leftRatio = lr ?? 0
         topRatio = tb ?? 0
         method = c.decodeFlexibleString(.method)

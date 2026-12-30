@@ -184,10 +184,11 @@ public struct CenteringReadout: Equatable, Sendable {
     /// The current server returns percentages rounded to a tenth. Legacy servers also used
     /// fractions. Require one convention for both axes and agreement with the saved scan.
     public func checkedOverlay(_ value: CardInspectGeometry?) -> CardInspectGeometry? {
-        guard var g = value, g.measured, g.inferredEdge?.isEmpty != false,
+        guard var g = value, g.measured, g.inferredEdge?.isEmpty != false, g.croppedEdge?.isEmpty != false,
               g.left >= 0, g.right >= 0, g.top >= 0, g.bottom >= 0,
-              g.width > g.right, g.height > g.bottom,
-              g.width - g.right > g.left, g.height - g.bottom > g.top,
+              g.width > 0, g.height > 0, g.paperWidth > g.right, g.paperHeight > g.bottom,
+              g.paperWidth - g.right > g.left, g.paperHeight - g.bottom > g.top,
+              g.left + g.right > 0, g.top + g.bottom > 0,
               (0...100).contains(g.leftRatio), (0...100).contains(g.topRatio),
               let left = CardLogic.parseCenteringSplit(leftRight)?.0,
               let top = CardLogic.parseCenteringSplit(topBottom)?.0 else { return nil }
@@ -197,12 +198,22 @@ public struct CenteringReadout: Equatable, Sendable {
         if agrees(g.leftRatio, left), agrees(g.topRatio, top) { return g }
         guard g.leftRatio <= 1, g.topRatio <= 1,
               agrees(g.leftRatio * 100, left), agrees(g.topRatio * 100, top),
-              g.left + g.right > 0, g.top + g.bottom > 0,
               agrees(100 * Double(g.left) / Double(g.left + g.right), left),
               agrees(100 * Double(g.top) / Double(g.top + g.bottom), top) else { return nil }
         g.leftRatio *= 100
         g.topRatio *= 100
         return g
+    }
+
+    public func overlayNotice(_ value: CardInspectGeometry) -> String? {
+        guard checkedOverlay(value) == nil else { return nil }
+        if value.measured && value.croppedEdge?.isEmpty == false {
+            return "This scan may be clipped. Saved centering can combine linked scans. Check the original borders in Findings."
+        }
+        if value.measured && value.inferredEdge?.isEmpty == false {
+            return "A border on this scan was estimated from the design. Inspect the paper edge in Findings."
+        }
+        return "This scan cannot verify the saved centering. Check the original borders in Findings."
     }
 }
 

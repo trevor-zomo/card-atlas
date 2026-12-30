@@ -299,6 +299,41 @@ struct PhotoCaptureTests {
 
 @Suite("Current centering from saved evidence")
 struct CurrentCenteringTests {
+    @Test("Display the inner frame on its original pixels and reject invalid deskew maps")
+    func mappedArtwork() throws {
+        let reading = try #require(try card().currentCentering)
+        func decoded(_ matrix: [Double]) throws -> CardInspectGeometry {
+            let payload: [String: Any] = [
+                "width": 820, "height": 1130, "measured": true, "left": 46, "right": 54,
+                "top": 51, "bottom": 49, "left_ratio": 46.0, "top_ratio": 51.0,
+                "alignment": ["width": 750, "height": 1050, "matrix": matrix] as [String: Any]
+            ]
+            return try JSONDecoder().decode(CardInspectGeometry.self,
+                                            from: JSONSerialization.data(withJSONObject: payload))
+        }
+        // cos and sin of a small, known rotation, with an offset in the source scan.
+        let map = [0.99920010666, 0.03998933419, -0.03998933419, 0.99920010666, 53.0, 27.0]
+        let good = try #require(reading.checkedOverlay(try decoded(map)))
+        #expect(good.paperWidth == 750 && good.paperHeight == 1050)
+        let point = good.sourcePoint(x: good.left, y: good.top)
+        #expect(abs(point.x - 96.92374986267) < 0.001)
+        #expect(abs(point.y - 79.7987148164) < 0.001)
+        #expect(reading.overlayNotice(good) == nil)
+        let again = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONEncoder().encode(good))
+        #expect(again == good)
+        for invalid: [Double] in [[], [1,0,0,1], [0,0,0,0,0,0], [1,0,0,-1,0,1100],
+                                  [1,0,0,1,71.01,43], [1,0.01,0,1,0,0], [1,0,0,1,0,1e308]] {
+            let value = try decoded(invalid)
+            #expect(!value.measured && reading.checkedOverlay(value) == nil)
+        }
+        var cut = good
+        cut.croppedEdge = "left"
+        #expect(reading.overlayNotice(cut)?.contains("linked scans") == true)
+        cut.croppedEdge = nil
+        cut.inferredEdge = "top"
+        #expect(reading.overlayNotice(cut)?.contains("estimated") == true)
+    }
+
     private func card(_ fields: [String: Any] = [:]) throws -> Card {
         var row: [String: Any] = [
             "card_id": "A", "front_file": "front.jpg", "back_file": "back.jpg",
@@ -419,6 +454,48 @@ struct CurrentCenteringTests {
         invalid = fresh
         invalid.inferredEdge = "top"
         #expect(axes.checkedOverlay(invalid) == nil)
+        invalid = fresh
+        invalid.croppedEdge = "top"
+        #expect(axes.checkedOverlay(invalid) == nil)
+        let croppedRoundTrip = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONEncoder().encode(invalid))
+        #expect(croppedRoundTrip.croppedEdge == "top" && axes.checkedOverlay(croppedRoundTrip) == nil)
+        for edge in ["top", "bottom", "left", "right", " ", "unknown"] {
+            var body = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(fresh)) as? [String: Any])
+            body["cropped_edge"] = edge
+            let decoded = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONSerialization.data(withJSONObject: body))
+            #expect(decoded.croppedEdge == edge && axes.checkedOverlay(decoded) == nil)
+        }
+        var emptyCropped = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(fresh)) as? [String: Any])
+        emptyCropped["cropped_edge"] = ""
+        let decodedEmpty = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONSerialization.data(withJSONObject: emptyCropped))
+        #expect(decodedEmpty.measured && axes.checkedOverlay(decodedEmpty) == decodedEmpty)
+        for badPayload: [String: Any] in [
+            ["cropped_edge": NSNull()], ["cropped_edge": true], ["cropped_edge": 1], ["cropped_edge": ["top"]],
+            ["inferred_edge": NSNull()], ["inferred_edge": true], ["inferred_edge": 1],
+            ["protection": "manual"], ["protection": true], ["miscut": "review"],
+            ["print_frame": ["conflict": true]], ["print_frame": "bad"],
+        ] {
+            var body = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(fresh)) as? [String: Any])
+            for (key, value) in badPayload { body[key] = value }
+            let bad = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONSerialization.data(withJSONObject: body))
+            #expect(!bad.measured && axes.checkedOverlay(bad) == nil)
+        }
+        // Linked passes: saved combined 66/34 must reject an earlier clipped exposure (e.g. 45/55)
+        // and any cropped overlay, while allowing an unclipped matching pass.
+        let linked = try card(["centering_left_right": "50/50", "centering_top_bottom": "66/34", "centering_worst": "66"])
+        let linkedAxes = try #require(linked.currentCentering)
+        var earlierClipped = CardInspectGeometry(measured: true, width: 1528, height: 2030, left: 100, right: 100,
+                                                 top: 52, bottom: 64, leftRatio: 50.0, topRatio: 44.8)
+        earlierClipped.croppedEdge = "top"
+        #expect(linkedAxes.checkedOverlay(earlierClipped) == nil)
+        earlierClipped.croppedEdge = nil
+        #expect(linkedAxes.checkedOverlay(earlierClipped) == nil)
+        var matchingButClipped = CardInspectGeometry(measured: true, width: 1528, height: 2128, left: 100, right: 100,
+                                                     top: 132, bottom: 68, leftRatio: 50.0, topRatio: 66.0)
+        matchingButClipped.croppedEdge = "top"
+        #expect(linkedAxes.checkedOverlay(matchingButClipped) == nil)
+        matchingButClipped.croppedEdge = nil
+        #expect(linkedAxes.checkedOverlay(matchingButClipped) == matchingButClipped)
         let tiny = try card(["centering_left_right": "1/99", "centering_worst": "99"])
         var measured = fresh
         measured.leftRatio = 0.8

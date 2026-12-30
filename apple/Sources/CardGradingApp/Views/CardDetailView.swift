@@ -94,6 +94,11 @@ struct CardDetailView: View {
         return card?.currentCentering?.checkedOverlay(sample.value)
     }
 
+    private var overlayNotice: String? {
+        guard let sample = geometrySample, sample.key == geometryTaskKey else { return nil }
+        return card?.currentCentering?.overlayNotice(sample.value)
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -524,7 +529,8 @@ struct CardDetailView: View {
                 ContentUnavailableView("No scan available", systemImage: "photo")
                     .frame(minHeight: 150)
             } else {
-                CardImageStageView(card: card, inspectGeometry: inspectGeometry, activeStageSide: $activeStageSide,
+                CardImageStageView(card: card, inspectGeometry: inspectGeometry, overlayNotice: overlayNotice,
+                                   activeStageSide: $activeStageSide,
                                    stageMode: $stageMode, onZoomSide: { zoomedSide = $0 }, onFindings: { inspect(.all) })
             }
         }.id(Destination.image)
