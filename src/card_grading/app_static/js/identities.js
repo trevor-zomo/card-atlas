@@ -1,7 +1,7 @@
 // Loading and searching never change a card. Local reading explicitly opts into saving clear matches.
 const identityDialog = $("identity-review");
 const idReview = {box:"", filter:"active", card:"", serial:0, search:0, data:null, writing:false, editing:false,
-  choices:[], timer:null, readJob:null, localJob:null, stopping:null, readAfter:-1, actions:null, library:null, pair:null, source:null, only:""};
+  choices:[], timer:null, readJob:null, localJob:null, stopping:null, readAfter:-1, actions:null, library:null, pair:null, source:null, notice:null, only:""};
 const identityQueue = () => state.identity_queue || {items:[], confirmed:0};
 const identityKey = () => "identify." + (state.home?.source?.key || state.library);
 function lastIdentity() {
@@ -259,9 +259,10 @@ function identityFilters() {
   identityProgress();
 }
 
-// A queue refresh can replace either face independently of the open draft.
+// A queue refresh can replace either face or update shared-file details independently of the open draft.
 const identitySource = card => card && JSON.stringify([identityKey(), state.library, card.card_id,
-  card.front_file, card.back_file, scanVersion(card), card.protection]);
+  card.front_file, card.back_file, scanVersion(card), card.protection, card.shared_faces || ""]);
+const identityNotice = item => item && JSON.stringify([item.shared_faces || "", item.pair_hint || ""]);
 const sharedScan = item => !!item.shared_faces || (item.shared_image !== undefined && item.shared_image !== false) ||
   (item.page_dispute !== undefined && item.page_dispute !== false);
 
@@ -276,7 +277,15 @@ function currentIdentity(data, item = identityItems().find(i => i.card_id === id
     (data.page_dispute === undefined || typeof data.page_dispute === "boolean") &&
     (item.page_dispute === undefined || typeof item.page_dispute === "boolean") &&
     !!item.page_dispute === !!data.page_dispute &&
+    (data.shared_faces === undefined || typeof data.shared_faces === "string") &&
+    (item.shared_faces === undefined || typeof item.shared_faces === "string") &&
+    (data.pair_hint === undefined || typeof data.pair_hint === "string") &&
+    (item.pair_hint === undefined || typeof item.pair_hint === "string") &&
+    (item.shared_faces === undefined || (data.shared_faces || "") === item.shared_faces) &&
+    (data.pair_hint === undefined || data.pair_hint === (item.pair_hint || "")) &&
+    (!sharedScan(item) || item.pair_hint === undefined || (data.pair_hint ?? data.warning) === item.pair_hint) &&
     sharedScan(item) === sharedScan(data) &&
+    (!idReview.notice || identityNotice(item) === idReview.notice) &&
     idReview.source && identitySource(centerCards().get(data.card_id)) === idReview.source;
 }
 
@@ -303,7 +312,8 @@ function openIdentities(filter = "", preferred = "", scope = "") {
   $("identity-close").textContent = idReview.only ? (inHand ? "Back to card" : inboxDialog.open ? "Back to review" : "Back to cleanup") : "Done";
   if (idReview.library !== identityKey())
     Object.assign(idReview, {library:identityKey(), box:"", filter:"active", card:lastIdentity(),
-      readJob:null, localJob:null, stopping:null, readAfter:-1});
+      readJob:null, localJob:null, stopping:null,
+      readAfter:idReview.library ? -1 : idReview.readAfter});
   if (filter) Object.assign(idReview, {box:scope, filter, card:preferred});
   if (!idReview.box && !identityItems().length && identityQueue().items.length) {
     idReview.filter = identityQueue().items.every(i => i.status === "later") ? "later" : "active";
@@ -324,7 +334,7 @@ function moveIdentity(delta) {
 async function showIdentity(preferred = "") {
   const serial = ++idReview.serial;
   clearTimeout(idReview.timer);
-  Object.assign(idReview, {data:null, actions:null, choices:[], editing:false, pair:null, source:null});
+  Object.assign(idReview, {data:null, actions:null, choices:[], editing:false, pair:null, source:null, notice:null});
   identityFilters();
   const items = identityItems(), item = items.find(i => i.card_id === preferred) || items[0];
   const host = $("identity-body"), nav = $("identity-nav");
@@ -346,6 +356,7 @@ async function showIdentity(preferred = "") {
   }
   const card = centerCards().get(item.card_id);
   idReview.source = identitySource(card);
+  idReview.notice = identityNotice(item);
   if (!idReview.only) store(identityKey(), item.card_id);
   const index = items.indexOf(item);
   const prev = centerButton("Previous", () => moveIdentity(-1)), next = centerButton("Next", () => moveIdentity(1));
@@ -693,7 +704,7 @@ identityDialog.onclose = () => {
   idReview.only = "";
   ++idReview.serial;
   clearTimeout(idReview.timer);
-  idReview.data = idReview.actions = idReview.pair = idReview.source = null;
+  idReview.data = idReview.actions = idReview.pair = idReview.source = idReview.notice = null;
 };
 $("tool-identities").onclick = () => openIdentities();
 $("identity-close").onclick = () => identityDialog.close();

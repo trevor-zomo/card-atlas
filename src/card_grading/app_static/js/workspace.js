@@ -57,29 +57,87 @@ async function changeSession(action, cardIds, cleanupVersion) {
   } finally { centerState.busy = false; }
 }
 
+function localReadSummary(job) {
+  if (job.state === "done" && job.message && job.problem)
+    return [...new Set((jobMessage(job) + " " + jobMessage(job, job.problem)).split(/(?<=[.!?])\s+/))].join(" ");
+  return job.problem ? jobMessage(job, job.problem) : jobMessage(job) ||
+    (job.state === "failed" ? "The read failed. Check Jobs." :
+      job.state === "done" && !job.card_ids?.length ? "No match saved. Check the rescan manually in Matches." : "");
+}
+
 let guidedJob = null;
-function followGuidedJob(job) {
-  guidedJob = job?.number ? {lane:job.lane, number:job.number, request_id:job.request_id} : null;
+function followGuidedJob(job, scanID = "", local = false) {
+  guidedJob = job?.number ? {lane:job.lane, kind:job.kind, number:job.number, request_id:job.request_id,
+    scanID, local, fenced:local && job.state !== "running", library:identityKey()} : null;
   workspaceProgress();
 }
 function workspaceProgress() {
-  if (centerDialog.open && centerState.page === "session") {
-    const tracked = guidedJob && lanes[guidedJob.lane];
-    const job = tracked?.number === guidedJob?.number && tracked?.request_id === guidedJob?.request_id && tracked;
+  const sameLibrary = tracked => !tracked?.library || tracked.library === identityKey();
+  if (centerState.readJob) {
+    const tracked = centerState.readJob;
+    if (!sameLibrary(tracked)) {
+      centerState.readJob = null;
+    } else {
+      const live = lanes[tracked.lane];
+      const match = sameWorkJob(live, tracked);
+      if (!match || live.state !== "running") {
+        centerState.readJob = null;
+        if (match && tracked.scanID) turns[tracked.scanID] = (turns[tracked.scanID] || 0) + 1;
+        if (tracked.local && (!match || !sameWorkJob(state.jobs?.work, live) || state.jobs.work.state !== live.state))
+          waitForLocalCards();
+        if (centerDialog.open && centerState.page === "matches" && centerState.matchesList) {
+          if (match && tracked.scanID) drawMatches();
+          if (centerState.version === tracked.page)
+            centerMessage(match ? localReadSummary(live) :
+              "The Mac read is no longer the current job. Check Jobs and refresh Matches.");
+        }
+      }
+    }
+  }
+  if (guidedJob && !sameLibrary(guidedJob)) {
+    guidedJob = null;
+    centerState.activity = false;
+  }
+  const onSession = centerDialog.open && centerState.page === "session";
+  const tracked = guidedJob && lanes[guidedJob.lane];
+  const job = tracked?.number === guidedJob?.number && tracked?.request_id === guidedJob?.request_id && tracked;
+  const lostGuided = !!guidedJob?.local && !sameWorkJob(tracked, guidedJob);
+  if (lostGuided) {
+    guidedJob = null;
+    waitForLocalCards();
+  } else if (job && job.state !== "running") {
+    const finished = guidedJob;
+    guidedJob = null;
+    if (finished.scanID) turns[finished.scanID] = (turns[finished.scanID] || 0) + 1;
+    if (finished.local && !finished.fenced &&
+        (!sameWorkJob(state.jobs?.work, job) || state.jobs.work.state !== job.state))
+      waitForLocalCards();
+    if (onSession) {
+      const read = finished.local || !!finished.scanID;
+      centerMessage(read ? localReadSummary(job) :
+        job.problem ? jobMessage(job, job.problem) : job.state !== "done" ? jobMessage(job) : "");
+      centerState.activity = false;
+    }
+  }
+  if (onSession) {
     const working = busy("scan") ? lanes.scan : busy("work") ? lanes.work : null;
     if (working) {
       centerMessage(stepLine(working));
       if (working.quality_review) $("center-message").append(
         centerButton("Review scans", () => showLoadCheck(working.quality_review)));
+    } else if (lostGuided) {
+      centerMessage("The Mac read is no longer the current job. Check Jobs and refresh.");
+    } else if (centerState.activity) {
+      centerMessage();
     }
-    else if (job && job.state !== "running") {
-      centerMessage(job.problem ? jobMessage(job, job.problem) : job.state !== "done" ? jobMessage(job) : "");
-      if (guidedJob.scanID) turns[guidedJob.scanID] = (turns[guidedJob.scanID] || 0) + 1;
-      guidedJob = null;
-    } else if (centerState.activity) centerMessage();
     centerState.activity = !!working;
     for (const control of centerContent.querySelectorAll("[data-session-action]"))
-      control.disabled = !!working || disconnected() || feedPosting;
+      control.disabled = !!working || disconnected() || feedPosting || centerState.busy ||
+        (control.dataset.read === "rescan" && (control.dataset.spent === "1" || idReview.readAfter >= appliedRequest));
+  } else if (centerDialog.open && centerState.page === "matches") {
+    for (const control of centerContent.querySelectorAll('[data-read="rescan"]'))
+      control.disabled = control.dataset.spent === "1" || centerState.busy || busy("work") || busy("scan") ||
+        disconnected() || feedPosting || idReview.readAfter >= appliedRequest;
   }
   if (identityDialog.open) identityProgress();
 }
@@ -117,12 +175,14 @@ function localRescanButton(scan, guided = false) {
   let sent = false;
   const button = centerButton("Read rescan on Mac", async () => {
     if (sent || secondClick || centerState.busy || busy("work") || busy("scan") || disconnected() ||
+        feedPosting || idReview.readAfter >= appliedRequest ||
         !centerDialog.open || centerState.version !== page) return;
     const live = directedRead(centerCards().get(ids[0]), guided);
     if (!sameSelection(selected, ids) || ids.some(id => cardEdits.has(id)) ||
         JSON.stringify(plan) !== JSON.stringify(live)) return centerMessage(copyChanged);
     const before = lanes.work;
     sent = button.disabled = centerState.busy = true;
+    button.dataset.spent = "1";
     centerMessage("Reading the two saved faces on the library Mac. Confirm the copy separately.");
     try {
       const receipt = await requestJSON("/api/rescans/local/v1", {method:"POST", redirect:"error",
@@ -131,13 +191,22 @@ function localRescanButton(scan, guided = false) {
       if (selected.library_key !== state.home?.source?.key || libraryChanged) throw new Error(copyChanged);
       const job = localReadReceipt(receipt, before, true);
       polling = null;
+      if (job.state !== "running" || stateRequest > appliedRequest) waitForLocalCards();
       trackJob(job);
       if (guided) {
-        followGuidedJob(job);
-        if (guidedJob) guidedJob.scanID = ids[0];
-      } else if (centerDialog.open && centerState.version === page) {
-        openCenter("matches");
-        centerMessage(job.state === "running" ? "Reading the rescan. Check Jobs before confirming a copy." : jobMessage(job));
+        followGuidedJob(job, ids[0], true);
+      } else {
+        if (job.state !== "running") turns[ids[0]] = (turns[ids[0]] || 0) + 1;
+        if (centerDialog.open && centerState.version === page) {
+          openCenter("matches");
+          centerMessage(job.state === "running" ? "Reading the rescan. Check Jobs before confirming a copy." :
+            localReadSummary(job));
+        }
+        if (job.state === "running" && sameWorkJob(lanes[job.lane], job)) {
+          centerState.readJob = {lane:job.lane, kind:job.kind, number:job.number, request_id:job.request_id,
+            scanID:ids[0], page:centerDialog.open && centerState.matchesList ? centerState.version : null,
+            local:true, library:identityKey()};
+        }
       }
     } catch {
       // A lost response might follow a successful read. Refresh the queue only.
@@ -146,10 +215,13 @@ function localRescanButton(scan, guided = false) {
         centerMessage("Read status unknown. Check Jobs and reopen Matches before trying again.");
     } finally {
       centerState.busy = false;
+      workspaceProgress();
     }
   }, "primary");
   button.dataset.read = "rescan";
   if (guided) button.dataset.sessionAction = "1";
+  button.disabled = centerState.busy || busy("work") || busy("scan") || disconnected() ||
+    feedPosting || idReview.readAfter >= appliedRequest;
   return button;
 }
 
@@ -158,13 +230,16 @@ async function readSessionScan(scan) {
   if (centerState.busy || busy("work") || identityQueue().external_reader === false ||
       current?.phase !== "identify" || current.scan_id !== scan.card_id) return;
   centerState.busy = true;
+  workspaceProgress();
   try {
     const job = await api("/api/identities/read", {card_id:scan.card_id});
     trackJob(job);
-    followGuidedJob(job);
-    if (guidedJob) guidedJob.scanID = scan.card_id;
+    followGuidedJob(job, scan.card_id);
   } catch (error) { centerMessage(error.message); }
-  finally { centerState.busy = false; }
+  finally {
+    centerState.busy = false;
+    workspaceProgress();
+  }
 }
 
 const sessionLimit = value => value == null || value === "" ? "No limit measured" : "Scan limit " + value;

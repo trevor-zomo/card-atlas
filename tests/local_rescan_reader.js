@@ -6,9 +6,15 @@ const assert = require("node:assert/strict");
 module.exports = async ({page, getElementById:$, run, words, settled}) => {
   await settled();
   const before = run(`({state, lanes, libraryChanged, secondClick, pollErrors, requestJSON, trackJob, openCenter,
-    polling, refreshPending, stateRequest, appliedRequest, readAfter:idReview.readAfter,
-    center:{...centerState}, open:centerDialog.open, identityOpen:identityDialog.open,
+    refresh, polling, refreshPending, stateRequest, appliedRequest, readAfter:idReview.readAfter, guidedJob,
+    turns:{...turns}, center:{...centerState}, open:centerDialog.open, identityOpen:identityDialog.open,
     review:{...idReview}, readIdentities, message:$("center-message").textContent})`);
+  const centerContent = $("center-content"), savedQsa = centerContent.querySelectorAll;
+  const allNodes = node => node && typeof node === "object" ? [node, ...(node.children || []).flatMap(allNodes)] : [];
+  centerContent.querySelectorAll = selector => allNodes(centerContent).filter(node =>
+    selector === "img" ? node.tagName === "IMG" :
+    selector === "[data-session-action]" ? !!(node.dataset && "sessionAction" in node.dataset) :
+    selector === '[data-read="rescan"]' ? node.dataset?.read === "rescan" : false);
   const token = ["1","2","3","4"].map(c => c.repeat(64)).join(".");
   const entry = {kind:"match", card_id:"B-2", target_id:"B-1", local_read_version:token};
   const scan = {card_id:"B-2", edit_version:"second", batch:"B", second_look:"yes", rescan_target:"B-1"};
@@ -16,11 +22,12 @@ module.exports = async ({page, getElementById:$, run, words, settled}) => {
   const posts = [], tracked = [], reads = [];
   const state = {home:{source:{key:"private"}}, identity_queue:{local_reader:true, external_reader:false, items:[]},
     cards:[target, scan], rescan_center:[entry],
-    rescan_session:{current:{phase:"identify", card_id:"B-1", scan_id:"B-2"}}};
+    rescan_session:{total:1, done:0, retries:0, accepted:0, skipped:0, aside:0, outcomes:[],
+      current:{phase:"identify", card_id:"B-1", scan_id:"B-2", reason:"", message:""}}};
   const reply = {number:6, kind:"identities", lane:"work", state:"running", log:[], request_id:"mac:"+"1".repeat(32)};
   const action = () => run('localRescanButton(state.cards[1])');
   let result = reply;
-  page._dr = {state, tracked, reads, async post(url, request) {
+  page._dr = {state, tracked, reads, restore:before, async post(url, request) {
     posts.push({url, body:JSON.parse(request.body)});
     return result;
   }};
@@ -67,6 +74,58 @@ module.exports = async ({page, getElementById:$, run, words, settled}) => {
     assert.equal(scan.second_look, "yes");
     assert.equal(scan.duplicate, undefined);
 
+    // Post-failure waitForLocalCards() fence blocks recreated Matches and Guided buttons
+    // and prevents workspaceProgress() from re-enabling a spent button before refresh.
+    assert.equal(run("idReview.readAfter >= appliedRequest"), true);
+    const fencedMatches = action(), fencedGuided = run('localRescanButton(state.cards[1], true)');
+    assert.equal(fencedMatches.disabled, true);
+    assert.equal(fencedGuided.disabled, true);
+    await fencedMatches.onclick();
+    await fencedGuided.onclick();
+    assert.equal(posts.length, 2);
+    run('centerState.page="session"');
+    centerContent.replaceChildren(fencedGuided);
+    run("workspaceProgress()");
+    assert.equal(fencedGuided.disabled, true);
+
+    // Matches list refreshes on renderCenterEntry(), updates its read completion banner,
+    // and bumps turns[scanID]; Guided manual and fast-done receipts preserve notices & rotation.
+    run(`appliedRequest = ++stateRequest; openCenter = _dr.restore.openCenter; trackJob = _dr.restore.trackJob;
+      refresh = async () => {}; lanes = {scan:null,work:null}; guidedJob = null; centerState.readJob = null;`);
+    result = {...reply, number:7, request_id:"mac:"+"2".repeat(32)};
+    run('openCenter("matches")');
+    assert.equal(run("centerState.matchesList"), true);
+    const readMatch = action();
+    await readMatch.onclick();
+    assert.equal(posts.length, 3);
+    assert.match($("center-message").textContent, /Reading the rescan/);
+    const doneMatch = {...result, state:"done", card_ids:["B-2"],
+      message:"Rescan identified. Compare both faces in Matches and confirm the physical copy."};
+    Object.assign(scan, {edit_version:"second-post", second_look:"review", card_code:"printed", player:"TEST PLAYER"});
+    Object.assign(entry, {candidates:["B-1"], reason:"Compare both faces and wear.", local_read_version:""});
+    run(`state.jobs = {scan:null, work:${JSON.stringify(doneMatch)}, revision:"r2", feeder_revision:""};
+      renderCenterEntry(); adopt({scan:null, work:${JSON.stringify(doneMatch)}, revision:"r2", feeder_revision:""});`);
+    assert.match(words(centerContent), /Compare both faces and wear/);
+    assert.equal($("center-message").textContent, doneMatch.message);
+    assert.equal(run('turns["B-2"]'), 1);
+
+    // Reset scan to unread for Guided fast-done and async manual completion checks.
+    Object.assign(scan, {edit_version:"second", second_look:"yes", card_code:"", player:""});
+    Object.assign(entry, {candidates:[], reason:"Identify this new scan.", local_read_version:token});
+    run('appliedRequest = ++stateRequest; lanes = {scan:null,work:null}; openCenter("session");');
+    const fastDone = {number:8, kind:"identities", lane:"work", state:"done", card_ids:[], log:[],
+      request_id:"mac:"+"3".repeat(32), message:"No match saved. Check the rescan manually in Matches."};
+    result = fastDone;
+    const guidedFast = allNodes(centerContent).find(n => n.tagName === "BUTTON" && words(n).includes("Read rescan on Mac"));
+    await guidedFast.onclick();
+    assert.equal(posts.length, 4);
+    assert.equal(run('turns["B-2"]'), 2);
+    assert.equal($("center-message").textContent, fastDone.message);
+    assert.equal(run("idReview.readAfter >= appliedRequest"), true);
+    run("drawSession()");
+    assert.equal($("center-message").textContent, fastDone.message);
+    run('appliedRequest = ++stateRequest; lanes = {scan:null,work:null};');
+
     // Changing the checklist query leaves the selected box and the selected card intact.
     const identity = {card_id:"B-2", version:"v", status:"waiting", can_read:true, candidates:[]};
     state.identity_queue = {items:[identity], external_reader:true};
@@ -90,9 +149,11 @@ module.exports = async ({page, getElementById:$, run, words, settled}) => {
     assert.equal(run("idReview.box"), "B");
     assert.equal(run("identityItems(true).length"), 0);
   } finally {
+    centerContent.querySelectorAll = savedQsa;
     page._dr.restore = before;
-    run(`({state,lanes,libraryChanged,secondClick,pollErrors,requestJSON,trackJob,openCenter,polling,
-        refreshPending,stateRequest,appliedRequest,readIdentities} = _dr.restore);
+    run(`({state,lanes,libraryChanged,secondClick,pollErrors,requestJSON,trackJob,openCenter,refresh,polling,
+        refreshPending,stateRequest,appliedRequest,guidedJob,readIdentities} = _dr.restore);
+      turns = {..._dr.restore.turns};
       Object.assign(centerState,_dr.restore.center);Object.assign(idReview,_dr.restore.review);
       centerDialog.open=_dr.restore.open;identityDialog.open=_dr.restore.identityOpen;
       $("center-message").textContent=_dr.restore.message`);

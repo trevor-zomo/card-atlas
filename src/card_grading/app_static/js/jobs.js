@@ -219,6 +219,7 @@ function renderConnection() {
   refreshCleanup();
   refreshInbox();
   refreshStorage();
+  if (disconnected()) workspaceProgress();
 }
 
 // A successful jobs poll alone cannot recover the library if the previous state request failed.

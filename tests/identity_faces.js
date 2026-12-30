@@ -160,6 +160,27 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
   assert.ok(button("Compare scans"));
   assert.match(words(body), /These scans share a file/);
   assert.match(words(body), /A front · B back/);
+  // Updating shared_faces or pair_hint on an already-shared card must reload the open dialog.
+  first.shared_faces = "A front · B back";
+  first.pair_hint = "Linked rescan R1 shares a file.";
+  wrong = {warning:first.pair_hint, shared_faces:first.shared_faces, pair_hint:first.pair_hint,
+    facts:["Unconfirmed reading"], can_read:true};
+  await open();
+  assert.match(words(body), /Linked rescan R1 shares a file/);
+  first.shared_faces = "A front · B back · C front";
+  wrong = {...wrong, shared_faces:first.shared_faces};
+  run("refreshIdentities()");
+  await flush();
+  assert.match(words(body), /C front/);
+  first.pair_hint = "These scans share a file.";
+  wrong = {...wrong, warning:first.pair_hint, pair_hint:first.pair_hint};
+  run("refreshIdentities()");
+  await flush();
+  assert.match(words(body), /These scans share a file/);
+  delete first.shared_faces;
+  delete first.pair_hint;
+  wrong = {warning:"These scans share a file.", shared_faces:"A front · B back", facts:["Unconfirmed reading"], can_read:true};
+  await open();
   // Inbox, Cleanup and the repair receipt must agree even when this card
   // version has not changed since the last lookup.
   const shared = {...first, kind:"pair", shared_faces:"A front · B back", reason:wrong.warning};

@@ -8,6 +8,11 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import spark_monitor_app as monitor  # noqa: E402
 
 
+def test_rescan_reader_shipped_client(js_runtime):
+    subprocess.run([js_runtime, str(ROOT / "tests/web_rescan_reader_regressions.js")],
+                   cwd=ROOT, check=True, timeout=45)
+
+
 def test_dashboard_auto_and_manual_selection(js_runtime):
     html = monitor.build_index_html("http://localhost")
     source = html.split("<script>", 1)[1].split("</script>", 1)[0]

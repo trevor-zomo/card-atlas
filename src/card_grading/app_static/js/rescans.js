@@ -1,7 +1,7 @@
 // One physical card per row. The library owns the queue, decisions and measurement history.
 const centerDialog = $("scan-center"), centerContent = $("center-content");
 const centerState = {page: "", version: 0, box: "", filter: "", query: "", order: "priority",
-  job: null, busy: false, returnTo: null, scroll: 0};
+  job: null, readJob: null, matchesList: false, busy: false, returnTo: null, scroll: 0};
 const centerRows = () => state.rescan_center || [];
 const centerMatches = () => centerRows().filter(p => p.kind === "match" && !positionConflict(centerCards().get(p.card_id)));
 const centerCaptures = () => centerRows().filter(p => p.kind === "capture");
@@ -156,6 +156,7 @@ function renderCenterEntry() {
   if (centerDialog.open) renderCenterTabs(centerState.page);
   if (centerDialog.open && !centerState.busy) centerState.checkComparison?.();
   if (centerDialog.open && !centerState.busy && centerState.page === "pull") drawPullList();
+  if (centerDialog.open && !centerState.busy && centerState.page === "matches" && centerState.matchesList) drawMatches();
   if (centerDialog.open && !centerState.busy && centerState.page === "session") drawSession();
   refreshCleanup();
   refreshIdentities();
@@ -191,6 +192,7 @@ function centerPage(page, title = "Rescan Center") {
   centerState.page = page;
   centerState.job = null;
   centerState.checkComparison = null;
+  centerState.matchesList = false;
   const version = ++centerState.version;
   centerMessage();
   $("center-title").textContent = title;
@@ -355,25 +357,34 @@ function showCopies(card) {
 }
 
 function drawMatches() {
-  const byId = centerCards(), matches = centerMatches();
+  centerState.matchesList = true;
+  const byId = centerCards(), matches = centerMatches().filter(item => byId.has(item.card_id));
   const conflicts = positionGroups();
-  if (conflicts.length) centerContent.append(h("h3",{className:"center-section"},"Conflicting feeder positions"),
+  const content = [];
+  if (conflicts.length) content.push(h("h3",{className:"center-section"},"Conflicting feeder positions"),
     ...conflicts.map(c => h("article",{className:"pull-row"}, centerPhoto(c),
       h("div",{className:"pull-copy"},h("strong",{},cardTitle(c)),
         h("small",{},Array.isArray(c.position_review?.members) ? c.position_review.members.join(", ") : c.card_id),
         centerText(c.rescan_blocked || "Check saved ownership and scan records before linking.")),
-      h("div",{className:"center-actions"},centerButton("Check positions",() => showPositions(c),"primary")))));
+      h("div",{className:"center-actions"},centerButton("Check positions",() => {
+        const live = centerCards().get(c.card_id);
+        if (live) showPositions(live); else drawMatches();
+      },"primary")))));
   const linked = state.cards.filter(c => c.duplicate === "rescan" && byId.has(c.same_as) &&
     !positionConflict(c) && !positionConflict(byId.get(c.same_as))).reverse();
   const row = (c, text, label) => h("article", {className:"pull-row"}, centerPhoto(c),
     h("div", {className:"pull-copy"}, h("strong", {}, cardTitle(c)), h("small", {}, c.card_id), h("p", {}, text)),
-    h("div", {className:"center-actions"}, centerButton(label, () => showPair(c), "primary")));
-  centerContent.append(h("h3", {className:"center-section"}, "Check matches"),
+    h("div", {className:"center-actions"}, centerButton(label, () => {
+      const live = centerCards().get(c.card_id);
+      if (live) showPair(live); else drawMatches();
+    }, "primary")));
+  content.push(h("h3", {className:"center-section"}, "Check matches"),
     ...matches.map(item => row(byId.get(item.card_id), item.reason, "Compare scans")));
-  if (!matches.length) centerContent.append(centerText(conflicts.length ?
+  if (!matches.length) content.push(centerText(conflicts.length ?
     "Check the feeder positions above before linking other scans." : "No matches need confirmation."));
-  if (linked.length) centerContent.append(h("h3", {className:"center-section"}, "Linked rescans"),
+  if (linked.length) content.push(h("h3", {className:"center-section"}, "Linked rescans"),
     ...linked.map(c => row(c, "Original · " + centerCardLabel(byId.get(c.same_as)), "Compare scans")));
+  centerContent.replaceChildren(...content);
 }
 function pairSummary(card, side, includeCopy = true) {
   if (backingUnderReview(card)) return "Previous measurement · Measure again from saved scans";
@@ -555,7 +566,11 @@ function showPair(scan, otherCopies, initialFace = "") {
   // Retire every callback and the old readings before showing a new decision.
   const choice = () => {
     const match = deciding && centerMatches().find(m => m.card_id === scan.card_id);
-    return JSON.stringify([match?.target_id, match?.candidates, sharedScanEntries(scan)]);
+    const target = match?.local_read_version && centerCards().get(match.target_id);
+    return JSON.stringify([match?.target_id, match?.candidates, match?.local_read_version,
+      !!directedRead(centerCards().get(scan.card_id)), sharedScanEntries(scan),
+      target && [target.edit_version, scanVersion(target), target.card_code, target.protection,
+        positionConflict(target), sharedScanEntries(target)]]);
   };
   const initial = choice();
   const retire = () => {
@@ -941,5 +956,8 @@ $("tool-center").onclick = () => openCenter();
 $("tool-history").onclick = () => openRun();
 $("center-close").onclick = () => centerDialog.close();
 centerDialog.onclose = () => {
-  if (!centerDialog.open) centerState.checkComparison = centerState.job = null;
+  if (!centerDialog.open) {
+    centerState.checkComparison = centerState.job = null;
+    centerState.matchesList = false;
+  }
 };
