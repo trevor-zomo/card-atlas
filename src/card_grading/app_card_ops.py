@@ -1126,18 +1126,15 @@ class CardOpsMixin:
                         != [scan["card_id"] for scan in after.get(other["card_id"], [])]]
             if affected:
                 remeasure_groups(self.library, remaining, {r["card_id"] for r in affected})
-            # Shared legacy paths must stay available to the surviving copy.
-            shared = {r.get(key) for r in remaining for key in ("front_file", "back_file")}
-            shared_sources = {r.get(key) for r in remaining for key in ("front_original", "back_original")}
             paths = set()
             for row in removed:
-                sides = [side for side in ("front", "back") if row.get(side + "_file") not in shared
-                         and (row.get(side + "_file") or "").startswith("images/")]
+                sides = [side for side in ("front", "back")
+                         if Path(row.get(side + "_file") or "").parts[:1] == ("images",)]
                 paths.update(activity.image_paths([row], sides))
                 for side in ("front", "back"):
                     rel = row.get(side + "_original")
                     # An archive belongs to its entire load and stays intact when deleting one catalogue row.
-                    if (rel and rel not in shared_sources
+                    if (rel
                             and not capture.scanner_evidence.archived_page(Path(rel), row.get("load_id") or "")
                             and not capture.scanner_evidence.recovered_page(Path(rel), row.get("load_id") or "")
                             and capture.archived_source(self.library, row, side)):
@@ -1147,9 +1144,13 @@ class CardOpsMixin:
                 for table in activity.REVIEWS:
                     db.executemany(f"DELETE FROM {table} WHERE card_id=?", [(cid,) for cid in ids])
 
+            # A surviving card can use any one of these files under a different
+            # spelling or role. Keep those files and guard their bytes on Undo.
+            shared = activity.media_references(self.library, paths, remaining)
             with activity.media(self.library, paths) as saved:
                 for rel in saved:
-                    (self.library / rel).unlink(missing_ok=True)
+                    if rel not in shared:
+                        (self.library / rel).unlink(missing_ok=True)
                 title = "Deleted card" if len(ids) == 1 else f"Deleted {len(ids)} cards"
                 receipt = activity.commit(self.library, title, (columns, remaining), focus=ids[0],
                                           review=forget, images=saved, kind="delete")

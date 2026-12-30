@@ -10,7 +10,7 @@ from contextlib import closing
 import pytest
 from PIL import Image
 
-from card_grading import activity, app, capture, catalogue
+from card_grading import activity, app, app_cards, capture, catalogue
 
 
 @pytest.fixture
@@ -175,3 +175,98 @@ def test_legacy_delete_clears_only_the_companion_record(tmp_path, retained):
     assert catalogue.review_data(tmp_path, "SELECT value FROM meta WHERE key='unrelated'") == [("keep",)]
     assert not catalogue.review_data(tmp_path, "SELECT value FROM meta WHERE key='image_recovery_readonly'")
     activity.recover(tmp_path)
+
+
+_FACES = ("front_file", "back_file", "front_original", "back_original")
+
+
+def _second_card(row, batch="Box"):
+    other = dict(row, batch=batch, position="2", card_id=f"{batch}-0002")
+    for key in _FACES:
+        other[key] = row[key].replace("Box", batch).replace("0001", "0002")
+    return other
+
+
+def _check_shared_delete(tmp_path, data, removed, survivor):
+    def prepare(card):
+        files = {tmp_path / card[key] for key in _FACES}
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_bytes(data)
+            path.chmod(0o400 if path.is_relative_to(tmp_path / "originals") else 0o600)
+        for key in ("front_file", "back_file"):
+            capture.keep_original(tmp_path, card[key])
+            files.add(tmp_path / card[key].replace("images/", "originals/"))
+        return files
+
+    candidates = prepare(removed)
+    kept = prepare(survivor)
+    # Case variants may or may not share a file on the test volume. All JPEGs have identical bytes.
+    private = {p for p in candidates if not any(p.samefile(k) for k in kept)}
+    assert private
+    before = {p: p.stat() for p in kept}
+    app.write_catalogue(tmp_path, [], [removed, survivor])
+    removed, survivor = app.read_catalogue(tmp_path)[1]
+    assert all(app_cards.intact_sources(tmp_path, card) for card in (removed, survivor))
+    with closing(app.CardApp(tmp_path, "", "")) as api:
+        event = api.delete_card(removed["card_id"], activity.version(removed))
+        assert app.read_catalogue(tmp_path)[1] == [survivor]
+        assert not [p.relative_to(tmp_path) for p in kept if not p.is_file()]
+        assert app_cards.intact_sources(tmp_path, survivor)
+        assert all(not p.exists() for p in private)
+        assert activity.undo(api, {"id": event["activity_id"]})["restored"]
+        assert app.read_catalogue(tmp_path)[1] == [removed, survivor]
+        assert all(p.read_bytes() == data for p in candidates | kept)
+        for p, old in before.items():
+            now = p.stat()
+            assert (now.st_ino, now.st_ctime_ns, now.st_mode) == (old.st_ino, old.st_ctime_ns, old.st_mode)
+
+
+@pytest.mark.parametrize("field", ["file", "original"])
+@pytest.mark.parametrize("spelling", ["exact", "dot", "double-slash", "case", "separate"])
+def test_delete_preserves_media_used_by_a_surviving_card(tmp_path, retained, field, spelling):
+    row, data = retained
+    other = _second_card(row, "box" if spelling == "case" else "Box")
+    target = row["front_" + field]
+    other["back_" + field] = {
+        "exact": target,
+        "dot": "./" + target,
+        "double-slash": target.replace("/Box/", "/Box//"),
+        "case": target.replace("Box", "box"),
+        "separate": other["back_" + field],
+    }[spelling]
+    _check_shared_delete(tmp_path, data, row, other)
+
+
+@pytest.mark.parametrize("delete_source", [True, False])
+def test_delete_preserves_a_kept_copy_used_as_another_cards_source(tmp_path, retained, delete_source):
+    row, data = retained
+    other = _second_card(row)
+    # A legacy working image can have the same basename as another card's archived source.
+    other["back_file"] = row["front_original"].replace("originals/", "images/")
+    removed, survivor = (row, other) if delete_source else (other, row)
+    _check_shared_delete(tmp_path, data, removed, survivor)
+
+
+@pytest.mark.parametrize("role", ["file", "original"])
+def test_delete_undo_cannot_adopt_different_bytes_at_a_survivors_path(tmp_path, retained, role):
+    row, data = retained
+    other = _second_card(row)
+    name = row["front_" + role]
+    other["back_" + role] = "./" + name
+    app.write_catalogue(tmp_path, [], [row, other])
+    row, other = app.read_catalogue(tmp_path)[1]
+    with closing(app.CardApp(tmp_path, "", "")) as api:
+        event = api.delete_card(row["card_id"], activity.version(row))
+        shared = tmp_path / name
+        assert shared.read_bytes() == data
+        shared.write_bytes(b"later replacement")
+        with pytest.raises(activity.ApiError, match="scans changed") as caught:
+            activity.undo(api, {"id": event["activity_id"]})
+        assert caught.value.status == 409
+        assert shared.read_bytes() == b"later replacement"
+        assert app.read_catalogue(tmp_path)[1] == [other]
+        shared.write_bytes(data)
+        assert activity.undo(api, {"id": event["activity_id"]})["restored"]
+        assert app.read_catalogue(tmp_path)[1] == [row, other]

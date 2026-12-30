@@ -15,6 +15,7 @@ import json
 import os
 import stat
 import tempfile
+import unicodedata
 import uuid
 from collections.abc import Callable
 from http import HTTPStatus
@@ -83,6 +84,49 @@ def image_paths(rows: list[dict], sides=("front", "back")) -> set[str]:
                     raise ApiError("Only images inside the library can be changed.") from error
                 paths.update((rel, str(original)))
     return paths
+
+
+def media_references(library: Path, paths, rows: list[dict]) -> dict[str, set[tuple[str, str, str]]]:
+    """Find the faces using each path, including implicit pre-edit copies.
+
+    An original uploaded for one row may also be a working image's kept copy.
+    Compare likely aliases on the actual volume. Equal bytes alone say nothing
+    about file ownership. Avoid walking every file on a network library.
+    """
+    if not paths or not rows:
+        return {}
+
+    def key(path: Path) -> str:
+        return unicodedata.normalize("NFD", str(path)).casefold()
+
+    candidates = {}
+    for rel in paths:
+        name = Path(rel)
+        candidates.setdefault(key(name), []).append((name, rel))
+    owners = {}
+
+    def record(name: Path, owner: tuple[str, str, str]) -> None:
+        for candidate, rel in candidates.get(key(name), ()):
+            if name != candidate:
+                try:
+                    if not (library / candidate).samefile(library / name):
+                        continue
+                except FileNotFoundError:
+                    # If only one exists these names are distinct on this volume.
+                    # Reserve an absent companion until both names can be checked.
+                    if (library / name).exists() != (library / candidate).exists():
+                        continue
+            owners.setdefault(rel, set()).add(owner)
+
+    for row in rows:
+        for side in ("front", "back"):
+            image = row.get(side + "_file")
+            if image and (name := Path(image)).parts[:1] == ("images",):
+                record(name, (row["card_id"], side, "image"))
+                record(Path("originals") / name.relative_to("images"), (row["card_id"], side, "kept"))
+            if original := row.get(side + "_original"):
+                record(Path(original), (row["card_id"], side, "original"))
+    return owners
 
 
 def _path(library: Path, rel: str) -> Path:
