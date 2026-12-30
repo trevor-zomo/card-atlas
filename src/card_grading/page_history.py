@@ -77,7 +77,16 @@ def _journal(library: Path):
     db = library / catalogue.CATALOGUE_DB_FILE
     stamps = tuple(scanner_evidence.file_stamp(db.with_name(db.name + suffix))
                    for suffix in ("", "-wal", "-journal"))
-    return _read(library, stamps) if stamps[0] else ({}, {}, {}, {}, {})
+    if not stamps[0]:
+        return {}, {}, {}, {}, {}
+    journal, sources = _read(library, stamps)
+    # Legacy edits can depend on archived files outside the database. A
+    # missing source may be restored while the journal itself never changes.
+    # Only those older rows need this check. Current receipts are self-contained.
+    if any(pages.pixels(pages._source(library, row, side)) != key for row, side, key in sources):
+        _read.cache_clear()
+        journal, _ = _read(library, stamps)
+    return journal
 
 
 def deleted_owners(library: Path) -> dict:
@@ -158,7 +167,7 @@ def _saved_pixels(library, digest, cache, *, db=None):
     return cache[digest]
 
 
-def _previous(library, row, files, retired, cache, *, db=None):
+def _previous(library, row, files, retired, cache, *, db=None, watched=None):
     """Read only authenticated source bytes, recorded full-page receipts and journaled working copies."""
     from card_grading import capture
 
@@ -169,6 +178,8 @@ def _previous(library, row, files, retired, cache, *, db=None):
         key = pages._recorded(row, side)
         if not key and DIGEST.fullmatch(digest):
             key = pages.pixels(pages._source(library, row, side))
+            if watched is not None and row.get(side + "_original"):
+                watched.append((dict(row), side, key))
             if not key and files.get(row.get(side + "_original")) == digest:
                 key = pixels(library, digest, cache)
         sources.append(key or digest)
@@ -224,10 +235,12 @@ def _edits(library: Path, extra, retained, *, db=None):
 
 @lru_cache(maxsize=16)
 def _read(library: Path, stamps: tuple):
-    return snapshot(library)
+    watched = []
+    journal = snapshot(library, watched=watched)
+    return journal, tuple(watched)
 
 
-def snapshot(library: Path, *, db=None):
+def snapshot(library: Path, *, db=None, watched=None):
     """Rebuild older identities without editing old cards, media, review events or their Undo guards."""
     extra, deleted, cache = defaultdict(list), {}, {}
     retained = {}
@@ -275,7 +288,7 @@ def snapshot(library: Path, *, db=None):
                 continue
             if not row.get("card_id"):
                 continue
-            extra[_binding(row)].extend(_previous(library, row, files, retired, cache, db=db))
+            extra[_binding(row)].extend(_previous(library, row, files, retired, cache, db=db, watched=watched))
     seen = {}
     if first_retired:
         query = """SELECT c.card_id,MAX(c.seq) FROM activity_cards c JOIN activity a ON c.seq=a.seq

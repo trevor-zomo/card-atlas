@@ -375,6 +375,67 @@ def test_archived_face_recognized_mid_audit_prevents_flag(saved, monkeypatch, wh
     assert not history(root) and app.read_catalogue(root)[1] == prior and catalogue.revision(root) == before
 
 
+def test_inherited_set_preview_never_opens_live_checklist_for_writing(saved, monkeypatch):
+    root, row, helper, log, responses = saved
+    app.write_catalogue(root, [], [row | {"inherited_set": "1981|TOPPS"}])
+    prior = app.read_catalogue(root)
+    connect = pricedb._connect
+
+    def disposable_only(library, *args, **kwargs):
+        assert library.resolve() != root.resolve()
+        return connect(library, *args, **kwargs)
+
+    responses.append(reply())
+    with monkeypatch.context() as readonly:
+        readonly.setattr(pricedb, "_connect", disposable_only)
+        result = audit_review.run(root, helper)
+    assert result["counts"] == {"supported": 1}
+    assert not history(root) and app.read_catalogue(root) == prior
+
+
+def test_restored_retired_photo_at_commit_rolls_back_mac_flag(saved, monkeypatch):
+    root, row, helper, log, responses = saved
+    rows = _source_pair(root, row, pending=True)
+    other = rows[1]
+    old = other["front_original"]
+    retired = root / old
+    raw = retired.read_bytes()
+    retired.unlink()
+    new = "originals/box/box-0002_source_3.jpg"
+    replaced = (root / other["front_file"]).read_bytes()
+    (root / new).write_bytes(replaced)
+    changed = hashlib.sha256(replaced).hexdigest()
+    payload = {
+        "cards": {"box-0002": {"values": {
+            "front_original": [old, new], "front_input_sha256": [other["front_input_sha256"], changed],
+        }}},
+        "originals": {other["front_file"]: ""}, "images": {other["front_file"]: changed},
+    }
+    other.update(front_original=new, front_input_sha256=changed)
+    app.write_catalogue(root, [], rows)
+    catalogue.commit_review(root, lambda db: activity._event(
+        db, "old-repair", "repair", "Replaced front scan", ["box-0002"], "box-0002", "Pete Rose", payload))
+    prior, before = app.read_catalogue(root), history(root)
+    assert not page_identity.disputed(root, prior[1])
+    version = catalogue.revision(root)
+    add = activity._event
+
+    def restore_after_record(*args, **kwargs):
+        add(*args, **kwargs)
+        retired.write_bytes(raw)
+
+    monkeypatch.setattr(activity, "_event", restore_after_record)
+    responses.append(reply(verified_number="321"))
+    with pytest.raises(ApiError, match="changed"):
+        audit_review.run(root, helper, card_ids=("box-0001",), flag_disputes=True)
+    assert page_identity.disputed(root, prior[1]) == {"box-0001"}
+    assert app.read_catalogue(root) == prior and history(root) == before and catalogue.revision(root) == version
+    retired.unlink()
+    assert not page_identity.disputed(root, prior[1])
+    retired.write_bytes(raw)
+    assert page_identity.disputed(root, prior[1]) == {"box-0001"}
+
+
 def test_ownership_snapshot_does_not_open_a_writable_catalogue(saved, monkeypatch):
     root, row, helper, log, responses = saved
     prior = _source_pair(root, row)

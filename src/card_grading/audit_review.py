@@ -23,7 +23,6 @@ from card_grading import (
     capture,
     catalogue,
     duplicates,
-    identity_review,
     match_evidence,
     offline,
     page_history,
@@ -117,9 +116,12 @@ def _snapshot(library: Path) -> _Snapshot:
 
 
 def _eligible(library: Path, row: dict, reserved: set[str]) -> bool:
+    # Drafts are already reserved. Check the saved pair itself, without
+    # starting the interactive review's checklist import on a closed library.
     return (row["card_id"] not in reserved and reader_audit.eligible(row) and not row.get("read_warning")
             and reader_images.managed_pair(row) and reader_images.current(library, row)
-            and not identity_review.needs_pair_check(library, row, records={}))
+            and not reader_images.previous_pair_issue(library, row)
+            and match_evidence.scan_size(library, row) != "conflict")
 
 
 def _flag(row: dict, finding: reader_audit.Finding) -> dict:
@@ -175,10 +177,10 @@ def run(library: Path, helper: Path, *, batch="", card_ids=(), flag_disputes=Fal
                 raise ApiError(CHANGED)
             rows = {row["card_id"]: row for row in current.rows}
 
-            def check(ids):
+            def check(ids, journal):
                 # Another file can become an alias without changing the chosen
                 # row's bytes, its reader binding or the catalogue revision.
-                if set(ids) & _conflicts(root, current.rows, current.journal):
+                if set(ids) & _conflicts(root, current.rows, journal):
                     raise ApiError(CHANGED)
                 for cid in ids:
                     if observed[cid].binding and not audit.current(root, rows[cid], observed[cid]):
@@ -187,16 +189,22 @@ def run(library: Path, helper: Path, *, batch="", card_ids=(), flag_disputes=Fal
                         or catalogue._mirror_hash(root / catalogue.CATALOGUE_FILE) != current.mirror):
                     raise ApiError(CHANGED)
 
-            check(observed)
+            check(observed, current.journal)
             if flag_disputes and disputed:
                 def check_record(db, _event_id):
                     if catalogue._get_meta(db).get("revision") != current.revision:
                         raise ApiError(CHANGED)
 
+                def before_commit():
+                    # A retired file can reappear without editing any catalogue
+                    # row. Resolve history again while the flag is reversible.
+                    with _database(root, catalogue.CATALOGUE_DB_FILE) as db:
+                        check(disputed, page_history.snapshot(root, db=db))
+
                 updates = [_flag(row, observed[cid]) if cid in disputed else row for cid, row in rows.items()]
                 event = activity.commit(root, "Flagged conflicting Mac readings", (current.columns, updates),
                                         subjects=sorted(disputed), after_record=check_record,
-                                        before_commit=lambda: check(disputed))
+                                        before_commit=before_commit)
                 for item in results:
                     item["flagged"] = item["card_id"] in disputed
 
