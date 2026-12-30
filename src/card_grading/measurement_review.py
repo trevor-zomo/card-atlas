@@ -184,6 +184,21 @@ def _prior_limit(row: dict) -> int | None:
     return limit
 
 
+def _clear_prior_signals(row: dict) -> bool:
+    """The excluded photo and the remaining scan must agree on an otherwise clear reading."""
+    if (not confidence.fine_scale(row) or confidence.coarse_corners(row) or confidence.repeated_image(row)
+            or confidence.linked_capture_issue(row) or confidence.capture_issue(row)
+            or any(row.get(k) for k in (scan_backing.CONFLICT, scan_backing.EXTRA, scan_backing.UNVERIFIED_TIPS,
+                                        "centering_inferred", "centering_cropped"))):
+        return False
+    if (sites := row.get(scan_backing.COLUMN)) and set(sites.split("|")) != scan_backing.SITES:
+        return False
+    if any(scan_backing.read(row, side).get("shadows") for side in ("front", "back")):
+        return False
+    status, _ = confidence._edge_results(row.get(confidence.EDGE_COLUMN), prices.centring_grade(row))
+    return status in ("clear", "stable")
+
+
 def _withdrawn_signals(library: Path, group: list[dict], after: dict, rows: list[dict] | None = None) -> str:
     """Retain small historical readings after excluding one protected pass.
 
@@ -226,7 +241,7 @@ def _withdrawn_signals(library: Path, group: list[dict], after: dict, rows: list
         rows = read_catalogue(library)[1]
     peers = [r for r in rows if r.get("same_as") == old["card_id"] and r.get("duplicate") == duplicates.RESCAN]
     if (len(peers) != 1 or not protection.held(peers[0])
-            or not all(intact_sources(library, r) for r in (old, *peers))
+            or not all(_clear_prior_signals(r) and intact_sources(library, r) for r in (old, *peers))
             or not evidence_checks.joint_measurement(library, [old, *peers])
             or not evidence_checks.joint_measurement(library, [new])):
         return ""

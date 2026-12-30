@@ -1,5 +1,6 @@
 """A withdrawn image must not improve a limit or erase a genuine finding."""
 
+import json
 from contextlib import closing
 
 import pytest
@@ -93,7 +94,11 @@ def test_only_subthreshold_signals_on_a_withdrawn_repeat_are_kept_in_review(tmp_
         assert view["grade_review"]["ai_paused"] and not view.get("submission_eligible")
 
 
-@pytest.mark.parametrize("problem", ["wear", "marks", "site", "ceiling", "changed", "no_receipt", "uplift"])
+@pytest.mark.parametrize("problem", [
+    "wear", "marks", "site", "ceiling", "changed", "no_receipt", "uplift", "disputed", "missing_margin",
+    "inferred", "cropped", "sensitive", "blur", "check_first", "check_peer", "ambiguous", "unknown_edges",
+    "peer_scale", "peer_photo", "untied",
+])
 def test_a_protected_repeat_does_not_authorize_losing_other_evidence(tmp_path, problem):
     rows = _pair(tmp_path, crop=98 if problem == "uplift" else 14)
     change = {
@@ -102,10 +107,28 @@ def test_a_protected_repeat_does_not_authorize_losing_other_evidence(tmp_path, p
         "site": {"condition_note": "front top-left corner worn back 0.07 mm"},
         "ceiling": {"condition_grade": "8"},
         "uplift": {"corner_wear": "0.02", "border_marks": "0.00"},
+        "disputed": {scan_backing.CONFLICT: "front centering"},
+        "missing_margin": {scan_backing.COLUMN: "|".join(sorted(scan_backing.SITES)[:-1])},
+        "inferred": {"centering_inferred": "top"},
+        "cropped": {"centering_cropped": "top"},
+        "sensitive": {"feed_edge_ceilings": "[8,9]"},
+        "unknown_edges": {"feed_edge_ceilings": ""},
+        "ambiguous": {scan_backing.PRINT_CONFLICT: "front"},
+        "untied": {scan_backing.UNVERIFIED_TIPS: "back top-right"},
     }.get(problem)
     if change:
         for row in rows:
             row.update(change)
+        _stamp(tmp_path, rows)
+    if problem == "blur":
+        rows[0]["capture_checks"] = json.dumps([{"code": "blur", "side": "front", "title": "Blurry front"}])
+    if problem in ("check_first", "check_peer"):
+        rows[int(problem == "check_peer")]["status"] = capture.STATUS_REVIEW
+    if problem in ("peer_scale", "peer_photo"):
+        if problem == "peer_scale":
+            rows[1]["dpi"] = "300"
+        else:
+            rows[1]["capture_source"] = "photo"
         _stamp(tmp_path, rows)
     if problem == "no_receipt":
         rows[1][scan_backing.MEASURE_MEDIA] = ""
