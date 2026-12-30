@@ -113,3 +113,20 @@ def test_screening_a_library_cannot_hide_a_later_submission_of_a_working_image(t
     raw = scanner_evidence.digest(crop)
     assert page_identity.conflicts(root, [(raw, "b" * 64)], [first], {raw: key}) == {0}
     assert page_identity._crop(root, first, "back") == key
+
+
+def test_a_protected_crop_can_match_a_second_crop_even_when_neither_matches_a_source(tmp_path):
+    root = tmp_path.resolve()
+    owner, other, third = _pair(root, 1), _pair(root, 2), _pair(root, 3)
+    owner["protection"] = protection.MANUAL
+    rows = [owner, other, third]
+    assert _review(root, rows) == (set(), {})
+    source, target = root / owner["front_file"], root / other["back_file"]
+    target.write_bytes(source.read_bytes())
+    # A broken receipt cannot lend a new page identity.
+    assert _review(root, rows) == (set(), {})
+    other["back_crop_sha256"] = scanner_evidence.digest(target)
+    assert _review(root, rows) == (set(), {other["card_id"]: owner["card_id"]})
+    assert protection.mark_repeats(root, rows, {owner["card_id"]}) == {other["card_id"]}
+    assert other["protected_input_sha256"] == other["back_input_sha256"]
+    assert not protection.held(third)

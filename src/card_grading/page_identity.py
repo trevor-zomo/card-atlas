@@ -294,6 +294,15 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
 
     index = index or _Index(library, rows)
     owners: dict[str, list[str]] = {}
+    root = library.resolve()
+
+    def working(row: dict, i: int, sizes: set[str] | None = None) -> str:
+        cid = row["card_id"]
+        if cid not in index.crops:
+            return ""
+        # The shared review index can skip crops that cannot match any
+        # original. Two retained crops can still be the same protected photo.
+        return index.crops[cid][i] or _crop(root, row, SIDES[i], sizes)
 
     def record_owner(key: str, owner: str) -> None:
         if not key:
@@ -315,7 +324,7 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
             for i in (0, 1):
                 if marked and raw[i] != marked:
                     continue
-                for key in (index.sources.get(cid, ("", ""))[i], index.crops.get(cid, ("", ""))[i]):
+                for key in (index.sources.get(cid, ("", ""))[i], working(row, i)):
                     record_owner(key, cid)
             # Keep the old digest blank for a protected pair. Older readers
             # then conservatively hold both. An exact two-source receipt can
@@ -327,18 +336,26 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
                 for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
                     record_owner(key, cid)
     copies = {}
+    if not owners:
+        return copies
+    owner_sizes = {key.partition(":")[0] for key in owners if ":" in key}
     for row in rows:
         cid = row["card_id"]
         if not protection.held(row) or row["protection"] == protection.REUSED:
-            for side, key in zip(SIDES, index.sources[cid], strict=True):
-                candidates = owners.get(key)
+            for i, side in enumerate(SIDES):
+                digest = row.get(side + "_input_sha256")
+                if not digest:
+                    continue
+                key = index.sources[cid][i]
+                crop = working(row, i, owner_sizes) if owner_sizes else ""
+                candidates = (*owners.get(key, ()), *owners.get(crop, ()))
                 if not candidates:
                     continue
                 owner = next((o for o in candidates if o != cid and o in prefer), None) if prefer else None
                 if owner is None:
                     owner = next((o for o in candidates if o != cid), None)
                 if owner is not None:
-                    copies.setdefault(cid, {})[row[side + "_input_sha256"]] = owner
+                    copies.setdefault(cid, {})[digest] = owner
     return copies
 
 

@@ -292,8 +292,19 @@ def test_detail_and_suggestions_never_propose_exchanging_shared_file_cards(env):
     assert _snapshot(root) == before
 
 
-@pytest.mark.parametrize("case", ["other_kept", "other_working", "own_front", "protected_other_kept"])
-def test_safe_retake_resolving_original_ownership_succeeds_and_preserves_other_owner(env, case):
+def _refuse_protected_grade(api, result):
+    before = _snapshot(api.library)
+    with pytest.raises(app.ApiError, match="marked protected") as error:
+        activity.undo(api, {"id": result["activity_id"]})
+    assert error.value.status == 409
+    assert _snapshot(api.library) == before
+
+
+@pytest.mark.parametrize(("case", "stale_grade"), [
+    ("other_kept", False), ("other_working", False), ("own_front", False),
+    ("protected_other_kept", False), ("protected_other_kept", True),
+])
+def test_safe_retake_resolving_original_ownership_succeeds_and_preserves_other_owner(env, case, stale_grade):
     api, rows = env
     root = api.library
     first, second, third = rows[0], rows[1], rows[2]
@@ -307,6 +318,8 @@ def test_safe_retake_resolving_original_ownership_succeeds_and_preserves_other_o
     first["back_original"] = target
     if case == "protected_other_kept":
         first["protection"] = protection.MANUAL
+        if not stale_grade:
+            protection.withdraw_measurements(rows, {first["card_id"]})
     app.write_catalogue(root, [], rows)
 
     expected_shared = {first["card_id"]} if case == "own_front" else {first["card_id"], second["card_id"]}
@@ -350,6 +363,10 @@ def test_safe_retake_resolving_original_ownership_succeeds_and_preserves_other_o
     assert app_cards.intact_sources(root, after_rows[1])
     assert first["card_id"] in identity_drafts.records(root)
 
+    if stale_grade:
+        assert first["scan_grade"] == "6" and first["centering_worst"] == "58"
+        _refuse_protected_grade(api, result)
+        return
     # Undo cleanly restores pre-repair state without modifying the other owner's files.
     activity.undo(api, {"id": result["activity_id"]})
     restored = app.read_catalogue(root)[1]
@@ -380,8 +397,8 @@ def test_same_side_original_collision_is_still_protected_from_overwrite(env, tar
     assert _snapshot(root) == before
 
 
-@pytest.mark.parametrize("protected", [False, True])
-def test_equal_bytes_on_independent_files_still_repair_normally(env, protected):
+@pytest.mark.parametrize(("protected", "stale_grade"), [(False, False), (True, False), (True, True)])
+def test_equal_bytes_on_independent_files_still_repair_normally(env, protected, stale_grade):
     api, rows = env
     root = api.library
     first, second, third = rows[0], rows[1], rows[2]
@@ -390,6 +407,8 @@ def test_equal_bytes_on_independent_files_still_repair_normally(env, protected):
         (root / second[side + "_file"]).write_bytes((root / first[side + "_file"]).read_bytes())
     if protected:
         first["protection"] = protection.MANUAL
+        if not stale_grade:
+            protection.withdraw_measurements(rows, {first["card_id"]})
     app.write_catalogue(root, [], rows)
 
     assert not activity.shared_images(root, app.read_catalogue(root)[1])
@@ -405,6 +424,10 @@ def test_equal_bytes_on_independent_files_still_repair_normally(env, protected):
     if protected:
         assert after[0]["protection"] == protection.MANUAL
     assert {s: (root / second[s + "_file"]).read_bytes() for s in ("front", "back")} == second_before
+    if stale_grade:
+        assert first["scan_grade"] == "6" and first["centering_worst"] == "58"
+        _refuse_protected_grade(api, result)
+        return
     activity.undo(api, {"id": result["activity_id"]})
 
     # Exchange between independent equal-bytes card and third card also succeeds.
