@@ -435,17 +435,25 @@ def test_lab_axes_affine_bounds_and_score_thresholds(monkeypatch):
         ((None, 0.90, 0.20, 0.20), False),
         ((0.90, None, 0.20, 0.20), False),
     ]
+    compare = cs._pair_similarity
     for (s_fb, s_bf, s_ff, s_bb), expected in cases:
-        tags = [object() for _ in range(4)]
+        # Real matrix shapes let both the straight-skew check and the
+        # low-contrast fallback run through the production decision path.
+        tags = [np.zeros((90, 64, 3), dtype=np.float32) for _ in range(4)]
         ids = iter(tags)
         monkeypatch.setattr(cs, "_prepare", lambda _im, it=ids: (next(it), 0.71))
         lookup = {
-            (tags[0], tags[3]): s_fb,
-            (tags[1], tags[2]): s_bf,
-            (tags[0], tags[2]): s_ff,
-            (tags[1], tags[3]): s_bb,
+            (id(tags[0]), id(tags[3])): s_fb,
+            (id(tags[1]), id(tags[2])): s_bf,
+            (id(tags[0]), id(tags[2])): s_ff,
+            (id(tags[1]), id(tags[3])): s_bb,
         }
-        monkeypatch.setattr(cs, "_pair_similarity", lambda u, v, m=lookup: m[(u[0], v[0])])
+
+        def injected(u, v, scores=lookup, **kwargs):
+            key = id(u[0]), id(v[0])
+            return scores[key] if key in scores else compare(u, v, **kwargs)
+
+        monkeypatch.setattr(cs, "_pair_similarity", injected)
         assert crossed_sides(dummy, dummy, dummy, dummy) is expected
 
 
