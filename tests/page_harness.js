@@ -2024,6 +2024,14 @@ async function verifyPaperGuides() {
   assert.equal(feedEdgeWarning(held), extra);
   assert.equal(tipExplanation(held, skipped), extra);
   assert.equal(tipReading(skipped, true), "Feed edge");
+  const possible = {point:[140, 220], wear_mm:1.47, provisional:true};
+  const ambiguous = {cut_edge:"left", cut_edge_candidates:["left","top"], provisional_corners:["tr"]};
+  assert.equal(tipReading(possible, true), "Check");
+  assert.equal(tipReading({...possible, provisional:false}, true), "1.47 mm");
+  assert.match(tipExplanation(ambiguous, possible), /does not count toward coverage/i);
+  assert.doesNotMatch(tipExplanation(ambiguous, possible), /1\.47|mm/);
+  assert.match(feedEdgeWarning(ambiguous), /only.*every possible feed edge/i);
+  assert.doesNotMatch(feedEdgeWarning(ambiguous), /grader excluded|rescan with backing/i);
   assert.doesNotMatch(tipExplanation(held, {reason:"no_backing"}), /verified/);
   for (const bad of [{scale_warning:"Check DPI"}, {cut_edge:"right"}, {cut_edge_candidates:["top", "right"]}]) {
     assert.notEqual(feedEdgeWarning({...held, ...bad}), extra);

@@ -672,6 +672,7 @@ body.detail-open { overflow: hidden; }
 }
 .boundary-guide .boundary-pin { position: absolute; translate: -50% -50%; }
 .boundary-pin.unknown { border-color: #ffbf62; border-radius: 2px; rotate: 45deg; }
+.boundary-pin.provisional { border-color: #ffbf62; border-style: dashed; }
 #boundary-info {
   border-top: 1px solid rgba(255, 255, 255, .13); margin-top: 12px; padding-top: 11px;
   color: #e2e2eb; font-size: 12px; line-height: 1.4; text-align: center;

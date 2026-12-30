@@ -95,7 +95,8 @@ function defectInspector(data, refresh, photos = {}, card = {}) {
   $("wb-severity").open = false;
   $("wb-trials").replaceChildren();
   if (report.severity) severityPanel($("wb-trials"), report.severity, pick);
-  $("wb-coverage").textContent = data.corners_seen + " of 4 measured";
+  $("wb-coverage").textContent = data.corners_seen + " of 4 measured" +
+    (data.provisional_corners?.length ? " · " + data.provisional_corners.length + " to check" : "");
   $("wb-edge-title").textContent = front ? "Marked area" : "Outline support";
 
   // Highlight the largest isolated grade effect first. A tie can leave several
@@ -122,7 +123,7 @@ function defectInspector(data, refresh, photos = {}, card = {}) {
   const comparison = faceComparison(data, photos, names, titles, pick, corners.slice().sort((i, j) => priority(j) - priority(i)));
   const buttons = new Map();
   const layers = {
-    wear: ["Wear", "#ff82da", data.corners_seen > 0],
+    wear: ["Wear", "#ff82da", data.corners_seen > 0 || !!data.provisional_corners?.length],
     contour: ["Contour", "#4cd5ff", Object.values(analyses).some(v => v.contour?.length)],
     marks: ["Corner marks", "#ff5265", hasMarks],
     edge: ["Edge marks", "#ab8cff", Object.keys(report.edges).length > 0],
@@ -166,6 +167,7 @@ function defectInspector(data, refresh, photos = {}, card = {}) {
     const tip = data.corners[active], v = evidence(active), analysis = analyses[active];
     const label = names[active] + (tip ? " corner" : " edge");
     const details = [heading(label, support(active) == null ? "" : pct(support(active)) + " support")];
+    if (tip?.provisional) details.push(text(tipExplanation(data, tip)));
     const metric = (title, value, trial, cap) => {
       const change = trial != null && baseline != null && trial !== baseline;
       const binds = cap != null && cap < 10 && cap === baseline;

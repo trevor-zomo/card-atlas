@@ -1292,6 +1292,7 @@ const BOUNDARY_REASONS = {
 const calibratedScan = card => card.grade_review?.dpi > 0 && card.capture_source !== "photo";
 function tipReading(tip, calibrated) {
   if (!tip) return "";
+  if (tip.provisional) return "Check";
   if (!tip.point) return BOUNDARY_REASONS[tip.reason]?.[0] || "Unmeasured";
   return calibrated && Number.isFinite(tip.wear_mm) ? `${tip.wear_mm.toFixed(2)} mm` : "Measured";
 }
@@ -1317,7 +1318,8 @@ function boundaryGuide(data, corner = "") {
     if (corner && code !== corner) continue;
     // A hollow diamond marks an unmeasured region at the scan frame. No
     // intersection is invented when the measurement has no coordinates.
-    const pin = h("i", { className: "boundary-pin " + (tip.point ? "measured" : "unknown") });
+    const pin = h("i", { className: "boundary-pin " + (tip.provisional ? "provisional" :
+      tip.point ? "measured" : "unknown") });
     pin.style.left = (tip.point ? (tip.point[0] - x) / width * 100 : code.endsWith("r") ? 100 : 0) + "%";
     pin.style.top = (tip.point ? (tip.point[1] - y) / height * 100 : code.startsWith("b") ? 100 : 0) + "%";
     layer.append(pin);
@@ -1331,6 +1333,7 @@ function heldFeedEdge(data) {
 }
 
 function tipExplanation(data, tip) {
+  if (tip?.provisional) return "Possible feed edge. Inspect this tip for wear. It does not count toward coverage.";
   if (tip?.reason === "leading_edge" && heldFeedEdge(data)) return heldFeedEdge(data);
   return BOUNDARY_REASONS[tip?.reason]?.[1];
 }
@@ -1339,14 +1342,16 @@ function feedEdgeWarning(data) {
   if (heldFeedEdge(data)) return heldFeedEdge(data);
   if (!data.cut_edge || (data.cut_edge_candidates?.length ?? 0) < 2) return "";
   const sides = new Intl.ListFormat("en", { type: "disjunction" }).format(data.cut_edge_candidates);
-  return `The feed edge is uncertain (${sides}). The grader excluded the ${data.cut_edge} edge. ` +
-    "Check the card in hand or rescan with backing visible on all sides.";
+  return `The feed edge is uncertain (${sides}). Only tips visible for every possible feed edge count. ` +
+    "Check the original image or compare with a photo.";
 }
 
 function boundarySummary(data) {
   const legend = h("div", { className: "boundary-legend" },
     h("span", {}, h("i", { className: "edge-key" }), "Detected edge"),
     h("span", {}, h("i", { className: "boundary-pin measured" }), "Measured"),
+    data.provisional_corners?.length ? h("span", {}, h("i", { className: "boundary-pin provisional" }),
+      "Check tip") : null,
     h("span", {}, h("i", { className: "boundary-pin unknown" }), "Unmeasured"));
   const notes = [];
   if (data.scale_warning) notes.push(data.scale_warning);
@@ -1499,7 +1504,7 @@ function renderLoupe(card) {
     });
     cell.append(h("span", { className: "loupe-image" }, img, inspecting && data && boundaryGuide(data, code)),
       h("span", { className: "tip-label" }, fullLbl.charAt(0) + fullLbl.slice(1).toLowerCase(),
-        data && h("strong", { className: !tip?.point ? "missing" : "" }, reading)));
+        data && h("strong", { className: !tip?.point || tip?.provisional ? "missing" : "" }, reading)));
     return cell;
   }));
 }

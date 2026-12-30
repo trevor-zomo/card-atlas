@@ -478,8 +478,8 @@ function scanReadings(original, scan, face, turned, region, requests, note, alig
           const code = comparisonCorner(CORNERS[i][0], index === 1 && turned);
           const tip = data.corners[code];
           cell.textContent = data.scale_warning ? "Unverified" : tipReading(tip, calibratedScan(card)) || "—";
-          cell.classList.toggle("muted", !tip?.point);
-          if (tip?.reason) cell.title = BOUNDARY_REASONS[tip.reason]?.[1] || "";
+          cell.classList.toggle("muted", !tip?.point || !!tip?.provisional);
+          if (tip?.reason || tip?.provisional) cell.title = tipExplanation(data, tip) || "";
         });
         columns[index] = {cells,data};
         const aligned = alignment();
