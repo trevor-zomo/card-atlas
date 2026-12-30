@@ -34,6 +34,23 @@ struct MacReaderLaunchTests {
         }
     }
 
+    @Test("Both launches keep the scanner lock location and isolate Python from the parent shell")
+    func pythonEnvironment() {
+        let removed = ["PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "PYTHONEXECUTABLE",
+                       "PYTHONPYCACHEPREFIX", "__PYVENV_LAUNCHER__", "CARD_GRADING_APP_TOKEN"]
+        let required = ["PYTHONNOUSERSITE", "PYTHONSAFEPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED"]
+        var parent = ["HOME": "/fixture/home", "PATH": "/fixture/bin", "SANE_CONFIG_DIR": "/fixture/sane"]
+        for key in removed + required { parent[key] = "other" }
+        for strict in [false, true] {
+            let child = plan(strict).childEnvironment(from: parent)
+            for key in removed { #expect(child[key] == nil) }
+            for key in required { #expect(child[key] == "1") }
+            #expect(child["HOME"] == parent["HOME"] && child["SANE_CONFIG_DIR"] == parent["SANE_CONFIG_DIR"])
+            #expect(child["PATH"]?.hasSuffix(":/fixture/bin") == true)
+            #expect(parent["PYTHONPATH"] == "other")
+        }
+    }
+
     @Test("No network defaults or saved sharing on a Mac reader launch")
     func arguments() {
         let reader = plan(true)

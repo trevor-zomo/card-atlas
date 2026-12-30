@@ -152,6 +152,71 @@ private func state(jobs: String?, queue waiting: String?, legacy: String = "null
 @Suite("Lanes: the scanner does not wait for the cards to be read", .serialized)
 struct LanesTests {
     #if os(macOS)
+    @Test("A managed engine needs a fixed local port and runs the selected Python installation without bytecode writes")
+    @MainActor func localEngineEnvironment() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let suite = "LanesTests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let manager = LocalServerManager(defaults: defaults)
+        defer {
+            manager.stop()
+            LaneServer.handler = nil
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: folder)
+        }
+        let store = AppStore(cache: OfflineCache(directory: folder.appendingPathComponent("cache")),
+                             guideStore: OfflineGuideStore(directory: folder.appendingPathComponent("guide")),
+                             uploadQueue: UploadQueue(directory: folder.appendingPathComponent("queue")),
+                             userDefaults: defaults, session: LaneServer.session())
+        let executable = folder.appendingPathComponent("fixture-engine")
+        let marker = folder.appendingPathComponent("flags")
+        try """
+        #!/bin/sh
+        printf '%s' "$PYTHONNOUSERSITE-$PYTHONDONTWRITEBYTECODE-$PYTHONSAFEPATH-$PYTHONUNBUFFERED" > "$(dirname "$0")/flags"
+        exec /bin/sleep 30
+        """.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        manager.backendMode = .local
+        manager.executablePath = executable.path
+        manager.libraryPath = folder.appendingPathComponent("empty").path
+        manager.shareOnLAN = false
+        manager.answerPause = .milliseconds(2)
+        let asked = Counter()
+        LaneServer.handler = { _, path, _ in
+            asked.add()
+            if path == "/api/ping", asked.value > 1 {
+                return (200, #"{"ok":true,"library":"/data/my_cards"}"#)
+            }
+            if path == "/api/state" { return (200, state(jobs: #"{"scan":null,"work":null}"#, queue: nil)) }
+            return (503, "{}")
+        }
+        for port in [0, 65536, -1] {
+            manager.port = port
+            await manager.ensureRunning(store: store)
+            #expect(!manager.ownsServer && asked.value == 0)
+            guard !manager.ownsServer else { return }
+            guard case .error(let message) = manager.status else {
+                Issue.record("Expected an actionable port error")
+                return
+            }
+            #expect(message.contains("port"))
+        }
+        manager.port = 49152
+        await manager.ensureRunning(store: store)
+        #expect(manager.ownsServer && manager.status == .running(external: false))
+        for _ in 0 ..< 200 {
+            if let data = try? Data(contentsOf: marker), data.count >= 7 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let flags = try String(contentsOf: marker, encoding: .utf8)
+        #expect(flags == "1-1-1-1")
+        let before = asked.value
+        manager.port = 0
+        await manager.restart(store: store)
+        #expect(manager.ownsServer && manager.status == .running(external: false) && asked.value == before)
+    }
+
     @Test("Simultaneous windows share a local engine and reopening preserves a paused feeder job")
     @MainActor func reopenDuringScan() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -662,6 +727,11 @@ struct LanesTests {
         setup.executablePath = "/no/program/selected"
         await setup.switchMode(.local, store: old)
         #expect(!setup.ownsServer && setup.status == .stopped && old.client == nil)
+        old.serverURLString = "http://example.invalid"
+        setup.port = 0
+        await setup.ensureRunning(store: old)
+        #expect(old.client == nil && !setup.ownsServer)
+        setup.port = 8765
         for unselected in ["", ".", "/", "my_cards", "/missing-" + UUID().uuidString] {
             setup.libraryPath = unselected
             await setup.restart(store: old)

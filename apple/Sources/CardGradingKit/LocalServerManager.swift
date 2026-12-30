@@ -16,6 +16,11 @@ struct LocalServerLaunch: Equatable {
     var shared: Bool { shareOnLAN && !macReaderOnly }
     var host: String { shared ? "0.0.0.0" : "127.0.0.1" }
     var address: String { "http://127.0.0.1:\(port)" }
+    var portIssue: String? {
+        // The CLI can print an ephemeral port. The app must be able to reach
+        // this particular child again to check its jobs before a stop or quit.
+        (1...65535).contains(port) ? nil : "Choose a local server port from 1 to 65535."
+    }
     var arguments: [String] {
         var args = ["--library", library.path, "--port", String(port), "--host", host, "--no_browser"]
         if macReaderOnly {
@@ -36,6 +41,25 @@ struct LocalServerLaunch: Equatable {
         guard token.isEmpty, let inherited = environment["CARD_GRADING_APP_TOKEN"],
               !inherited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return "The server requires an access token. Enter one under This Mac in Tools before starting."
+    }
+
+    /// Run the selected installation even when the app was opened from a
+    /// development shell. Keep HOME and the scanner configuration unchanged
+    /// so all processes of this account still share the same feeder lock.
+    func childEnvironment(from parent: [String: String]) -> [String: String] {
+        var env = parent
+        for key in ["PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE", "PYTHONEXECUTABLE",
+                    "PYTHONPYCACHEPREFIX", "__PYVENV_LAUNCHER__", "CARD_GRADING_APP_TOKEN"] {
+            env.removeValue(forKey: key)
+        }
+        // tokenIssue checks inherited credentials before filtering. An
+        // explicit token is supplied only via the launch arguments.
+        for key in ["PYTHONNOUSERSITE", "PYTHONSAFEPATH", "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED"] {
+            env[key] = "1"
+        }
+        let search = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", parent["PATH"] ?? ""]
+        env["PATH"] = search.filter { !$0.isEmpty }.joined(separator: ":")
+        return env
     }
 
     /// Match the release product path used by reader_pipe.installed(). A
@@ -255,6 +279,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
     }
 
     private func setupIssue(for plan: LocalServerLaunch) -> String? {
+        if let issue = plan.portIssue { return issue }
         if plan.macReaderOnly {
             // URL(fileURLWithPath:) would silently turn an empty or relative
             // entry into a folder in the app's working directory.
@@ -314,12 +339,19 @@ public final class LocalServerManager: NSObject, ObservableObject {
         }
 
         let plan = localLaunch
-        guard let url = URL(string: plan.address) else { return }
         if plan.macReaderOnly {
-            // The app bootstraps and refreshes independently. Do not let it
-            // contact the saved URL or adopt a listener before verification.
+            // The app can refresh independently of this launch, even if
+            // preflight fails. Disconnect a saved URL before validating it.
             if !intentional && isServerOfOthers { return }
             if !store.serverURLString.isEmpty { store.serverURLString = "" }
+        }
+        if let issue = plan.portIssue {
+            status = .error(issue)
+            appendLog(issue)
+            return
+        }
+        guard let url = URL(string: plan.address) else { return }
+        if plan.macReaderOnly {
             if intentional {
                 if let issue = setupIssue(for: plan) {
                     status = .error(issue)
@@ -387,7 +419,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
     private func launch(_ plan: LocalServerLaunch, store: AppStore) async {
         guard !Task.isCancelled, process?.isRunning != true else { return }
-        var env = ProcessInfo.processInfo.environment
+        let env = ProcessInfo.processInfo.environment
         if let issue = plan.tokenIssue(in: env) {
             status = .error(issue)
             appendLog(issue)
@@ -410,13 +442,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
         proc.executableURL = URL(fileURLWithPath: resolvedExec)
         proc.arguments = plan.arguments
 
-        // Ensure Homebrew / SANE scanimage is on PATH when launched as a double-clicked .app
-        let extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-        let currentPath = env["PATH"] ?? ""
-        let combinedPath = (extraPaths + [currentPath]).filter { !$0.isEmpty }.joined(separator: ":")
-        env["PATH"] = combinedPath
-        env["PYTHONUNBUFFERED"] = "1"
-        proc.environment = env
+        proc.environment = plan.childEnvironment(from: env)
 
         let pipe = Pipe()
         proc.standardOutput = pipe
