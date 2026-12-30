@@ -514,6 +514,7 @@ extension AppStore {
         let live = card(withId: cardID)
         let current = live ?? displayedCard
         if let issue = current?.positionIssue ?? displayedCard?.positionIssue { return issue }
+        if let issue = pendingReadIssue(for: cardID) { return issue }
         if let issue = current.flatMap({ sharedImageIssue(for: $0) }) ?? displayedCard.flatMap({ sharedImageIssue(for: $0) }) {
             return issue
         }
@@ -550,6 +551,9 @@ extension AppStore {
         let settingOwnGrade = changes["own_grade"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let submittingTriage = changes["triage"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "submit"
 
+        if identityEdit || settingOwnGrade || submittingTriage, let issue = pendingReadIssue(for: cardID) {
+            return issue
+        }
         if identityEdit {
             if let shared { return shared }
             if verify { return "Check both scans before confirming the identity." }
@@ -641,6 +645,7 @@ extension AppStore {
         guard let card = card(withId: cardID) else {
             return "Reload Quick Review to check the latest cards before confirming."
         }
+        if let issue = pendingReadIssue(for: cardID) { return issue }
         if let issue = card.positionIssue { return issue }
         if let issue = sharedImageIssue(for: card) { return issue }
         if card.gradeReview?.action == "verify" {

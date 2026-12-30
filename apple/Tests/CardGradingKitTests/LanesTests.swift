@@ -812,6 +812,65 @@ struct LanesTests {
             .replacingOccurrences(of: "{", with: #"{"request_id":"\#(rid)","card_ids":[\#(ids)],"#)
     }
 
+    @MainActor @Test("A missing Mac receipt blocks alternate readers and identification edits on that scan")
+    func directedMacReadBlocksAlternativeDispatch() async throws {
+        try await withStore { store in
+            let data = directedLibrary(guided: true).replacingOccurrences(of: #""external_reader":false"#,
+                                                                         with: #""external_reader":true"#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            let plan = try #require(store.macRescanRead(scanID: "repeat", originalID: "first", guided: true))
+            #expect(store.cardEditBlockReason(for: "repeat", changes: ["player": "Test"]) == nil)
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, data) : (URLError.timedOut.rawValue, "") }
+            await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+            #expect(store.hasUncertainMacRescanRead(scanID: "repeat", originalID: "first"))
+            let routes = LaneServer.routes
+            LaneServer.handler = { _, _, _ in (409, "{}") }
+            #expect(!store.canDispatchReaderWork(cardID: "repeat"))
+            #expect(!store.canDispatchReaderWork(batch: "retakes"))
+            #expect(store.canDispatchReaderWork(batch: "elsewhere"))
+            await #expect(throws: APIError.self) { try await store.readMissingIdentities(cardID: "repeat") }
+            #expect(await store.readCardOnDevice("repeat") == false)
+            #expect(store.cardEditBlockReason(for: "repeat", changes: ["player": "Test"]) != nil)
+            #expect(store.cardEditWarning(for: "repeat") != nil)
+            #expect(store.cardEditBlockReason(for: "repeat", changes: ["notes": "Compare"]) == nil)
+            #expect(LaneServer.routes == routes)
+            LaneServer.handler = { _, path, _ in
+                if path == "/api/jobs" { return (200, #"{"scan":null,"work":null,"queue":null}"#) }
+                return (200, data)
+            }
+            #expect(await store.reconcileMacRescanRead(scanID: "repeat", originalID: "first"))
+            #expect(store.canDispatchReaderWork(cardID: "repeat"))
+            #expect(store.cardEditBlockReason(for: "repeat", changes: ["player": "Test"]) == nil)
+        }
+    }
+
+    @MainActor @Test("An unread card requiring pair verification stops before fetching images or posting to a reader")
+    func directedMacReadHoldsOrdinaryVerification() async throws {
+        try await withStore { store in
+            let data = #"""
+            {"library":"cards","home":{"source":{"key":"K","name":"C","host":"M","label":"Mac"},
+             "batch":"box","tasks":[],"boxes":[],"recent":[]},"cards":[
+             {"card_id":"V1","batch":"box","front_file":"v1f","back_file":"v1b","grade_review":{"ai_paused":true,"action":"verify"}}],
+             "identity_queue":{"external_reader":true,"items":[],"confirmed":0},"jobs":{"scan":null,"work":null}}
+            """#
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(data.utf8))
+            store.connectionStatus = .online
+            store.takeLanes(of: store.state)
+            #expect(store.card(withId: "V1")?.pendingMatch == false)
+            LaneServer.handler = { _, _, _ in (409, "{}") }
+            let routes = LaneServer.routes
+            #expect(!store.canDispatchReaderWork(cardID: "V1"))
+            await #expect(throws: APIError.self) { try await store.readMissingIdentities(cardID: "V1") }
+            #expect(await store.readCardOnDevice("V1") == false)
+            #expect(LaneServer.routes == routes)
+            store.startDeviceRead(batch: "box")
+            #expect(!store.isReadingOnDevice)
+            store.cancelDeviceRead()
+        }
+    }
+
     @MainActor @Test("An unknown directed read cannot claim another reader's progress, controls or outcome")
     func directedMacReadDoesNotAdoptAnotherJob() async throws {
         try await withStore { store in
@@ -1099,6 +1158,26 @@ struct LanesTests {
         }
     }
 
+    @MainActor @Test("An explicit retry saves one device disagreement from the original images only")
+    func retryUnsentPairReview() async throws {
+        for pending in [false, true] {
+            try await withStore { store in
+                try prepareRead(store, Self.crossed(), pending: pending, reply: "", status: URLError.timedOut.rawValue)
+                #expect(await store.readCardOnDevice("A1") == false)
+                #expect(store.hasUnsavedPairReview(for: "A1"))
+                let previous = LaneServer.requests(to: Self.readPath).count
+                try prepareRead(store, Self.crossed(), pending: pending)
+                await store.retryPairReview("A1")
+                #expect(!store.hasUnsavedPairReview(for: "A1"))
+                await store.retryPairReview("A1")
+                #expect(LaneServer.requests(to: Self.readPath).count == previous + 1)
+                #expect(LaneServer.requests(to: Self.decidePath).isEmpty)
+                #expect(LaneServer.requests(to: "/api/card/A1").isEmpty)
+                #expect(!LaneServer.routes.contains(where: { $0.hasPrefix("POST /api/scan") }))
+            }
+        }
+    }
+
     @MainActor @Test("A lost reply on a pending on-device conflict reconciles only from a matching saved conflict on the same media")
     func pendingDeviceReviewReconciliation() async throws {
         try await withStore { store in
@@ -1142,6 +1221,20 @@ struct LanesTests {
             #expect(await store.readCardOnDevice("A1") == false)
             #expect(store.unsavedPairReviews["A1"] != nil && store.hasUnsavedPairReview(for: "A1"))
 
+            // An unsaved disagreement cannot be cleared by a manual identity,
+            // a quick confirmation or a grade. Recovery actions stay available.
+            let routes = LaneServer.routes
+            for changes in [["player": "TEST"], ["own_grade": "8"], ["triage": "submit"]] {
+                #expect(store.cardEditBlockReason(for: "A1", changes: changes) != nil)
+                #expect(await store.updateCard("A1", changes: changes, version: "card-v1") == false)
+            }
+            for changes in [["notes": "Check"], ["protection": "manual"], ["own_grade": ""], ["triage": ""]] {
+                #expect(store.cardEditBlockReason(for: "A1", changes: changes) == nil)
+            }
+            #expect(store.quickReviewConfirmIssue(for: "A1") != nil)
+            #expect(store.cardEditWarning(for: "A1") != nil)
+            #expect(LaneServer.routes == routes)
+
             // Direct state assignment without a live server refresh must not clear the hold.
             store.state = try JSONDecoder().decode(AppState.self, from: Data(savedConflict.utf8))
             #expect(store.unsavedPairReviews["A1"] != nil)
@@ -1150,6 +1243,7 @@ struct LanesTests {
             // Unproven refreshed states must keep unsavedPairReviews held.
             let unproven: [String] = [
                 initial,
+                initial.replacingOccurrences(of: #""card_id":"A1","batch""#, with: #""card_id":"A1","read_by":"hand","batch""#),
                 savedConflict.replacingOccurrences(of: #""read_warning":"\#(warning)","#, with: ""),
                 savedConflict.replacingOccurrences(of: #""second_look":"review""#, with: #""second_look":"review","card_code":"1975-X-1""#),
                 savedConflict.replacingOccurrences(of: #""edit_version":"card-v2""#, with: #""edit_version":"card-v1""#),
@@ -1173,9 +1267,21 @@ struct LanesTests {
             await store.refresh()
             #expect(store.unsavedPairReviews["A1"] != nil)
 
+            // A retry must refresh before reading. An unknown state or a changed
+            // image path with the old stamp cannot be posted as the same pair.
+            let sent = LaneServer.requests(to: Self.readPath).count
+            await store.retryPairReview("A1")
+            let changed = initial.replacingOccurrences(of: "f.jpg", with: "changed.jpg")
+            LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, changed) : (404, "{}") }
+            await store.retryPairReview("A1")
+            #expect(LaneServer.requests(to: Self.readPath).count == sent)
+            #expect(LaneServer.requests(to: "/image/changed.jpg").isEmpty)
+            #expect(store.hasUnsavedPairReview(for: "A1"))
+
             // Live refresh returning the real matching saved conflict on the exact same media clears the hold.
             LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, savedConflict) : (404, "{}") }
-            await store.refresh()
+            await store.retryPairReview("A1")
+            #expect(LaneServer.requests(to: Self.readPath).count == sent)
             #expect(store.unsavedPairReviews.isEmpty)
             #expect(!store.hasUnsavedPairReview(for: "A1"))
 
@@ -4298,6 +4404,8 @@ struct LanesTests {
                 try prepareRead(store, Self.crossed(), ping: ping)
                 _ = await store.readCardOnDevice("A1")
                 #expect(store.toastMessage != nil && store.unsavedPairReviews["A1"] != nil)
+                #expect(store.quickReviewConfirmIssue(for: "A1") != nil)
+                #expect(store.cardEditBlockReason(for: "A1", changes: ["player": "TEST"]) != nil)
                 let row = try #require(store.labelAndScoreRow(includePaused: false))
                 #expect(row.tone == .warn && row.detail.contains("A1") && !row.actions.contains(.runNow))
                 store.deviceReader = { _, _, _, _, _, _, _ in

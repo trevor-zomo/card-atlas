@@ -570,6 +570,7 @@ extension AppStore {
         let targets = state.cards.filter { card in
             let item = items[card.id]
             guard !card.hasPositionConflict, !CardLogic.isRescan(card),
+                  card.gradeReview?.action != "verify", !macReadPending(for: card.id),
                   sharedImageIssue(for: card) == nil, card.readBy != "hand",
                   scope.isEmpty || card.batch == scope, Self.canRead(item, staging: staging) else {
                 return false
@@ -673,6 +674,28 @@ extension AppStore {
         deviceReadTask?.cancel()
     }
 
+    /// The server may have saved the warning before the reply was lost.
+    /// Check first. A retry reads stored pixels only and cannot deliver a weaker match.
+    public func retryPairReview(_ id: String) async {
+        guard let saved = unsavedPairReviews[id], let client, !isReadingOnDevice,
+              !deviceReadingCardIds.contains(id), !isWorkLaneBusy else { return }
+        let source = collectionSource
+        let previous = snapshotGeneration
+        let request = refreshGeneration + 1
+        await refresh()
+        guard isCurrent(client), source == collectionSource, !Task.isCancelled,
+              refreshGeneration == request, snapshotGeneration != previous, connectionStatus.isOnline,
+              unsavedPairReviews[id] == saved, !isWorkLaneBusy else { return }
+        guard let card = card(withId: id), card.imageStamp == saved.imageStamp,
+              card.frontFile == saved.frontFile, card.backFile == saved.backFile,
+              card.editVersion == saved.editVersion, card.deviceReviewVersion == saved.deviceReviewVersion,
+              card.pendingMatch == saved.pending, card.cardCode.isEmpty else {
+            showToast("The pair changed. Check both scans before continuing.")
+            return
+        }
+        _ = await readCardOnDevice(id)
+    }
+
     /// Reads one card directly on this iPhone, iPad, or Mac and saves the result to the server.
     @discardableResult
     public func readCardOnDevice(_ cardId: String) async -> Bool {
@@ -691,9 +714,13 @@ extension AppStore {
             showToast("This card was edited by hand \u{2014} edit details to change it")
             return false
         }
-        if card.pendingMatch && (card.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-                                 || card.gradeReview?.action == "verify") {
-            showToast("Check both scans in Matches before reading this rescan again.")
+        if macReadPending(for: cardId) {
+            showToast("Check Jobs and refresh before starting another read.")
+            return false
+        }
+        if card.gradeReview?.action == "verify"
+            || (card.pendingMatch && card.readWarning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) {
+            showToast("Check both scans before reading this card again.")
             return false
         }
 
@@ -766,8 +793,8 @@ extension AppStore {
                              staging: Bool, client: APIClient) async throws -> ReadOutcome {
         @MainActor func checkSnapshot() throws {
             guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
-            guard self.card(withId: card.id) == card,
-                  sharedImageIssue(for: card) == nil,
+            guard self.card(withId: card.id) == card, !macReadPending(for: card.id),
+                  card.gradeReview?.action != "verify", sharedImageIssue(for: card) == nil,
                   state.identityQueue?.items.first(where: { $0.id == card.id }) == item else {
                 throw APIError.httpError(409, "This card changed during reading. Refresh and check both scans.")
             }
@@ -821,11 +848,12 @@ extension AppStore {
 
     /// One-sided cards are legitimate. A missing response for one side of a known pair is not.
     func deviceReadImages(_ card: Card, client: APIClient) async -> (Data?, Data?)? {
-        guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled else { return nil }
+        guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled,
+              !macReadPending(for: card.id), card.gradeReview?.action != "verify" else { return nil }
         let front = await fetchScanBytesForReading(card.frontFile, client: client)
         let back = await fetchScanBytesForReading(card.backFile, client: client)
         guard isCurrent(client), card == self.card(withId: card.cardId), !Task.isCancelled,
-              card.frontFile.isEmpty || front != nil, card.backFile.isEmpty || back != nil,
+              !macReadPending(for: card.id), card.frontFile.isEmpty || front != nil, card.backFile.isEmpty || back != nil,
               front != nil || back != nil else { return nil }
         return (front, back)
     }

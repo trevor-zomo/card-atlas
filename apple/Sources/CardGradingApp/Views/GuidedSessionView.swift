@@ -143,7 +143,9 @@ struct GuidedSessionView: View {
         let original = store.card(withId: item.cardID)
         let scan = item.scanID.flatMap { store.card(withId: $0) }
         let ownershipIssue = store.sharedImageIssue(for: item.cardID) ?? item.scanID.flatMap { store.sharedImageIssue(for: $0) }
-        let blocked = ownershipIssue != nil || original?.gradeReview?.action == "verify" || scan?.gradeReview?.action == "verify"
+        let readIssue = item.scanID.flatMap { store.pendingReadIssue(for: $0) } ?? store.pendingReadIssue(for: item.cardID)
+        let blocked = ownershipIssue != nil || readIssue != nil
+            || original?.gradeReview?.action == "verify" || scan?.gradeReview?.action == "verify"
         let macOutcome = scan.flatMap { store.directedMacReadOutcome(scanID: $0.cardId, originalID: item.cardID) }
         return VStack(alignment: .leading, spacing: 12) {
             SectionCard(padding: 16) {
@@ -170,7 +172,7 @@ struct GuidedSessionView: View {
             SectionCard(padding: 16) {
                 Text(phaseTitle(item)).font(.heading)
                 if blocked {
-                    let banner = ownershipIssue ?? "Check the scan pair before continuing this rescan."
+                    let banner = ownershipIssue ?? readIssue ?? "Check the scan pair before continuing this rescan."
                     NoticeBanner(text: banner, tone: .warn)
                     if let conflict = AppStore.guidedBlockedDetail(for: item, scan: scan, banner: banner) {
                         Text(conflict).font(.reading)
@@ -234,6 +236,11 @@ struct GuidedSessionView: View {
                         }
                         .buttonStyle(.tonal)
                         .disabled(busy || store.isReadingOnDevice)
+                        Button("Retry review from saved images") {
+                            perform { await store.retryPairReview(scan.cardId) }
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(busy || store.isReadingOnDevice || store.isWorkLaneBusy)
                     }
                 }
                 if let waiting {

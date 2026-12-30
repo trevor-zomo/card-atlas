@@ -338,7 +338,8 @@ extension AppStore {
 
     public func copyReview(_ scan: Card, earlier: Card) -> CopyReview? {
         guard let client, connectionStatus.isOnline, card(withId: scan.id) == scan,
-              card(withId: earlier.id) == earlier else { return nil }
+              card(withId: earlier.id) == earlier,
+              pendingReadIssue(for: scan.id) == nil, pendingReadIssue(for: earlier.id) == nil else { return nil }
         let match = state.rescanCenter?.first { $0.id == scan.id && $0.kind == .match }
         return CopyReview(scan, earlier: earlier, client: client, scanVersion: imageVersions[scan.id] ?? 0,
                           earlierVersion: imageVersions[earlier.id] ?? 0, candidates: match?.candidates ?? [], store: self,

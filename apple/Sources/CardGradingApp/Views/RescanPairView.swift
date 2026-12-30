@@ -127,16 +127,26 @@ struct RescanPairView: View {
                         Button("Refresh") { Task { await refreshPair() } }
                             .buttonStyle(.tonal)
                             .disabled(saving || reading)
+                        Button("Retry review from saved images") {
+                            Task {
+                                guard !saving else { return }
+                                saving = true
+                                defer { saving = false }
+                                await store.retryPairReview(scan.id)
+                            }
+                        }
+                        .buttonStyle(.tonal)
+                        .disabled(saving || store.isReadingOnDevice || store.isWorkLaneBusy)
                     }
                 }
-                if let block = pair?.linkIssue ?? scan.rescanBlocked, !block.isEmpty {
+                if let block = store.sharedImageIssue(for: scan) ?? pair?.linkIssue ?? scan.rescanBlocked, !block.isEmpty {
                     NoticeBanner(text: block, tone: .warn)
                 } else if eligible, let original, let pair, printWarning == nil, checked == pair {
                     DisclosureGroup("Check all four images before linking") {
                         InboxComparison(earlier: original, scan: scan) { approval in
                             Task { await resolve(approval) }
                         }.padding(.top, 10)
-                    }.disabled(saving || reading).id(pair)
+                    }.disabled(saving || reading || store.pendingReadIssue(for: scan.id) != nil).id(pair)
                 }
                 FlowLayout(spacing: 10) {
                     if let original, store.card(withId: scan.id) == scan,
@@ -151,7 +161,7 @@ struct RescanPairView: View {
                     Button("Keep separate") { Task { await resolve(nil) } }.buttonStyle(.tonal)
                     if saving { ProgressView().controlSize(.small) }
                 }
-                .disabled(!store.connectionStatus.isOnline || saving || reading)
+                .disabled(!store.connectionStatus.isOnline || saving || reading || store.pendingReadIssue(for: scan.id) != nil)
                 if reading && macOutcome?.kind != .running {
                     Text("Reading saved images. Check Jobs before confirming the copy.")
                         .font(.note).foregroundStyle(AppColors.muted)
@@ -345,6 +355,7 @@ struct RescanPairView: View {
         let fromSession = inSession
         defer { saving = false }
         do {
+            if let issue = store.pendingReadIssue(for: scan.id) { throw APIError.httpError(409, issue) }
             guard store.connectionStatus.isOnline, store.card(withId: scan.id) == scan else {
                 throw APIError.httpError(409, "Refresh the current match before saving.")
             }

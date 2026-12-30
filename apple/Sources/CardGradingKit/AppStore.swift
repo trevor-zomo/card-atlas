@@ -424,7 +424,7 @@ public final class AppStore: ObservableObject {
     var deviceReadTask: Task<Void, Never>?
     var deviceReader = OnDeviceCardReader.readCard
     // Only for this connection and these exact scans. No OCR or images are kept here.
-    var unsavedPairReviews: [String: UnsavedPairReview] = [:]
+    @Published var unsavedPairReviews: [String: UnsavedPairReview] = [:]
     var pollErrors: Int = 0
     var pollTicks: Int = 0
     /// How long an app that is offline waits before it looks for the server again (seconds).
@@ -913,7 +913,8 @@ public final class AppStore: ObservableObject {
                 unsavedPairReviews[id] = nil
                 continue
             }
-            if card.readBy == "hand" || card.imageStamp != saved.imageStamp {
+            // Typing an identity does not settle a disagreement between two images.
+            if card.imageStamp != saved.imageStamp {
                 unsavedPairReviews[id] = nil
                 continue
             }

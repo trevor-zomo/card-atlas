@@ -841,6 +841,27 @@ extension AppStore {
         }
     }
 
+    // Unknown results stay with their own library and scan. A device retry can
+    // still deliver a previously unsaved disagreement, never a weaker identity.
+    func macReadPending(for id: String) -> Bool {
+        readingSavedIdentities || !macReadSnapshotIsCurrent || directedMacReads.values.contains {
+            $0.target.source == collectionSource && $0.target.scanID == id && ($0.uncertain || $0.superseded)
+        }
+    }
+
+    public func pendingReadIssue(for id: String) -> String? {
+        if hasUnsavedPairReview(for: id) {
+            return "Pair review not saved for \(id). Refresh and check both scans before continuing."
+        }
+        if macReadPending(for: id) {
+            return "Check Jobs and refresh before confirming \(id)."
+        }
+        if deviceReadingCardIds.contains(id) {
+            return "Wait for the on-device read of \(id) to finish."
+        }
+        return nil
+    }
+
     private static func directedReadSummary(for job: JobStatus, scanID: String) -> (message: String, detail: String) {
         let message = job.message.trimmingCharacters(in: .whitespacesAndNewlines)
         let problem = job.problem.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1105,7 +1126,7 @@ extension AppStore {
                   !row.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !row.id.contains(".."), row.id.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil,
                   !card.hasPositionConflict, !CardLogic.isRescan(card), !card.isProtected,
-                  card.cardCode.isEmpty, card.readBy.isEmpty, card.priceProduct != "entered by hand",
+                  card.gradeReview?.action != "verify", card.cardCode.isEmpty, card.readBy.isEmpty, card.priceProduct != "entered by hand",
                   !card.frontFile.isEmpty, !card.backFile.isEmpty, card.frontFile != card.backFile else { continue }
             if let item {
                 guard row.matchesDetail(item) else { return nil }
@@ -1221,8 +1242,11 @@ extension AppStore {
                 throw APIError.httpError(409, issue)
             }
         }
+        if let cardID, let issue = pendingReadIssue(for: cardID) {
+            throw APIError.httpError(409, issue)
+        }
         guard canDispatchReaderWork(batch: batch, cardID: cardID) else {
-            throw APIError.httpError(409, "Finish the on-device pair review before starting the library reader.")
+            throw APIError.httpError(409, "Check Jobs and finish the pair review before starting the library reader.")
         }
         guard let client, connectionStatus.isOnline else { throw URLError(.notConnectedToInternet) }
         let job = try await client.readMissingIdentities(batch: batch, cardID: cardID)
@@ -1681,13 +1705,16 @@ extension AppStore {
 
     // A direct grade or library retry must not race an unfinished review request.
     func canDispatchReaderWork(batch: String = "", cardID: String? = nil) -> Bool {
-        guard !isReadingOnDevice, !startingMacRead else { return false }
+        guard !isReadingOnDevice, !startingMacRead, macReadSnapshotIsCurrent else { return false }
         if let cardID {
-            return !deviceReadingCardIds.contains(cardID) && unsavedPairReviews[cardID] == nil
+            return pendingReadIssue(for: cardID) == nil && card(withId: cardID)?.gradeReview?.action != "verify"
                 && state.identityQueue?.items.first(where: { $0.id == cardID })?.checkPair != true
                 && sharedImageIssue(for: cardID) == nil
         }
-        return deviceReadingCardIds.union(unsavedPairReviews.keys).allSatisfy {
+        let unresolved = directedMacReads.values.compactMap {
+            $0.target.source == collectionSource && ($0.uncertain || $0.superseded) ? $0.target.scanID : nil
+        }
+        return deviceReadingCardIds.union(unsavedPairReviews.keys).union(unresolved).allSatisfy {
             !batch.isEmpty && card(withId: $0)?.batch != batch
         }
     }
