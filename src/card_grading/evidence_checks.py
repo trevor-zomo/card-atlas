@@ -322,6 +322,11 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                   and not confidence.ai_issue(row)):
                 # An old, unbound pair can be measured again without losing the saved grade or submission history.
                 blocked.setdefault(root, scan_backing.RECHECK)
+            # A previous measurement could treat the visible fragment as a
+            # complete border, even with just one pass. Keep the history and
+            # require a fresh reading before projecting a grade or ceiling.
+            if legacy and capture.intake_cut(row):
+                blocked.setdefault(root, scan_backing.RECHECK)
             if legacy and blocked.get(root, scan_backing.RECHECK) == scan_backing.RECHECK:
                 if findings := edge_review.legacy_findings(library, row):
                     if "missing" in findings:
