@@ -398,11 +398,7 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                             # Keep the comparison sources stable while the library lock
                             # is free, and again as the final evidence is committed.
                             peers = _peer_versions(rows, row)
-                            verify_peers = None
-                            if peers:
-                                files, intact = media_guard_state(app.library, rows, set(peers))
-                                verify_peers = identity_review.commit_guard(
-                                    app.library, rows, set(peers), review_pages=True, files=files, intact=intact)
+                            files, intact = media_guard_state(app.library, rows, set(peers)) if peers else ({}, ())
                             images = _files(app.library, row)
                         repeat = _repeated(*images)
                     except (OSError, ApiError, Image.DecompressionBombError, cv2.error):
@@ -427,6 +423,11 @@ def start(app, body: dict, key: str | None, *, rescan: bool = False) -> dict:
                                         or _peer_versions(rows, current) != peers
                                         or _files(app.library, current) != images):
                                     raise ApiError(identity_review.CONFLICT, HTTPStatus.CONFLICT)
+                                # Recognition runs unlocked. Keep the old file receipts
+                                # but check ownership against the current catalogue, including
+                                # any new card that now shares a comparison image.
+                                verify_peers = identity_review.commit_guard(
+                                    app.library, rows, set(peers), review_pages=True, files=files, intact=intact)
                                 if verify_peers is not None:
                                     verify_peers()
                                 if job.stop.is_set():

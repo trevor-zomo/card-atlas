@@ -281,3 +281,58 @@ def test_pending_crossed_names_hold_the_pair_without_adopting_the_target(prepare
     assert not scan["card_code"] and not scan["price_ungraded"] and not scan["duplicate"]
     assert scan["read_warning"] and scan["rescan_target"] == "B"
     assert not details(api).get("local_read_version")
+
+
+@pytest.mark.parametrize("alias", ["none", "hardlink", "symlink"])
+@pytest.mark.parametrize("review", [False, True])
+def test_rescan_rechecks_new_owners_at_commit(prepared, monkeypatch, alias, review):
+    api, root = prepared, prepared.library
+    selected = body(api)
+    prior = rows(api)
+    target = next(row for row in prior if row["card_id"] == "B")
+    source = root / target["front_file"]
+    before = source.read_bytes()
+    event = activity._event
+    added, checked = [], []
+
+    def add_during_recognition():
+        columns, current = app.read_catalogue(root)
+        other = dict(card_id="D", batch="D", scanned_at="D", status="ok")
+        for side, color in (("front", "teal"), ("back", "orange")):
+            relative = f"images/D-{side}.jpg"
+            Image.new("RGB", (180, 280), color).save(root / relative)
+            other[side + "_file"] = relative
+        app.write_catalogue(root, columns, [*current, other])
+        added.append(root / other["front_file"])
+
+    def change_ownership(*args, **kwargs):
+        result = event(*args, **kwargs)
+        if added and not checked:
+            checked.append(True)
+            if alias != "none":
+                added[0].unlink()
+                if alias == "hardlink":
+                    added[0].hardlink_to(source)
+                else:
+                    added[0].symlink_to(source)
+        return result
+
+    monkeypatch.setattr(activity, "_event", change_ownership)
+    answer(monkeypatch, decision="dispute" if review else "identify",
+           payload=PAIR | ({"reading": READING, "suggestions": []} if review else {}),
+           callback=add_during_recognition)
+    assert send(api, selected)[0] == 200
+    job = wait(api)
+    assert len(added) == 1 and checked == [True]
+    assert source.read_bytes() == before
+    current = rows(api)
+    assert current[-1]["card_id"] == "D"
+    if alias == "none":
+        assert job.card_ids == ["C"]
+        assert bool(current[2].get("read_warning")) == review
+        assert bool(current[2].get("card_code")) != review
+        return
+    assert activity.shared_images(root, current) == {"B", "D"}
+    assert not job.card_ids
+    assert not identity_drafts.records(root)
+    assert current[:3] == prior
