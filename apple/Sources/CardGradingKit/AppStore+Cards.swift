@@ -373,6 +373,7 @@ extension AppStore {
     /// Has the AI grader grade one card now. Returns whether it did.
     @discardableResult
     public func aiGradeCard(_ cardId: String) async -> Bool {
+        guard externalServiceAllowed() else { return false }
         guard let client else { showToast("Offline — connect to the server to AI grade a card"); return false }
         guard canDispatchReaderWork(cardID: cardId), let card = card(withId: cardId), !card.pendingMatch, card.canRequestAIGrade,
               !aiGradingCardIds.contains(cardId) else { return false }

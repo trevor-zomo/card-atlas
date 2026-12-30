@@ -134,7 +134,7 @@ extension AppStore {
     /// The cards are being labelled and scored, or a tool of the Tools view is running: no
     /// other tool can be started until that is done. A scan does not count.
     public var isWorkLaneBusy: Bool {
-        hasLanes ? jobs.work?.isRunning == true : isAnyJobRunning
+        startingMacRead || (hasLanes ? jobs.work?.isRunning == true : isAnyJobRunning)
     }
 
     public func isBusy(_ lane: JobLane) -> Bool {
@@ -184,6 +184,17 @@ extension AppStore {
             && !(protectedFolder && (scanSecondLook || preparedTarget != nil))
     }
 
+    /// Use the current library response, independent of a preference for the next launch.
+    public var macReaderOnly: Bool { state.identityQueue?.macReaderOnly == true }
+
+    func externalServiceAllowed() -> Bool {
+        if macReaderOnly {
+            showToast("Mac reader only is on. Use Identify cards to read saved pairs and the local guide for prices.")
+            return false
+        }
+        return true
+    }
+
     /// A tool of the Tools view can be started: the server is in reach and the work lane is free.
     public var canRunTools: Bool {
         connectionStatus.isOnline && !isWorkLaneBusy && !isReadingOnDevice
@@ -222,7 +233,9 @@ extension AppStore {
         }
         return Activity.labelAndScoreRow(
             job: jobs.work,
-            queue: !includePaused && waiting?.state == .paused ? nil : waiting,
+            // Preserve actual jobs and warnings. A mixed-service queue would
+            // invite a model retry that this session cannot dispatch.
+            queue: macReaderOnly || (!includePaused && waiting?.state == .paused) ? nil : waiting,
             dismissed: dismissedRows,
             disconnected: pollDisconnected,
             canReadOnDevice: canReadOnDevice && unreadCount > 0
@@ -400,6 +413,10 @@ extension AppStore {
         guard let client else { return }
         do {
             let displayed = jobs[lane]
+            if lane == .work, let displayed, displayed.kind == "identities" {
+                try await stopIdentityRead(displayed, source: collectionSource)
+                return
+            }
             let stopping = try await client.cancelJob(lane: lane, displayed: displayed)
             guard isCurrent(client), jobs[lane]?.number == displayed?.number,
                   jobs[lane]?.requestID == displayed?.requestID else { return }
@@ -653,7 +670,104 @@ extension AppStore {
         try await submitFeeder(review, for: .guided(target))
     }
 
+    /// Stop acknowledges a request. Only a jobs poll should update the card count or finish a read.
+    public func stopIdentityRead(_ displayed: JobStatus, source: String) async throws {
+        guard source == collectionSource, let client, let current = jobs.work,
+              displayed.kind == "identities", current.kind == displayed.kind, current.isRunning, current.cancellable,
+              displayed.number > 0, current.number == displayed.number, current.startedAt == displayed.startedAt,
+              current.requestID == displayed.requestID else { return }
+        do {
+            let receipt = try await client.cancelJob(lane: .work, displayed: displayed)
+            guard receipt.number == displayed.number, receipt.lane == "work", receipt.kind == displayed.kind else {
+                throw APIError.decodeError("Different job.")
+            }
+        } catch {
+            guard isCurrent(client), jobs.work?.number == displayed.number, jobs.work?.isRunning == true else { return }
+            throw APIError.networkError("Couldn’t confirm Stop. Check Jobs.")
+        }
+    }
+
+    /// The batch button covers unread cards in the selected box, independent of the review filter.
+    /// A detail button can only select that one saved card and sends its own box.
+    public func macIdentityRead(batch: String = "", item: IdentityItem? = nil) -> MacIdentityRead? {
+        guard let queue = state.identityQueue, queue.localReader == true, item?.canReadLocal != false,
+              let client, let key = client.libraryKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              canDispatchReaderWork(batch: batch, cardID: item?.id) else { return nil }
+        // A terminal poll can arrive before the queue containing the saved results.
+        let saved = state.jobs?.work ?? state.job
+        if let last = jobs.work, last.kind == "identities", !last.isRunning,
+           saved?.number != last.number || saved?.state != last.state { return nil }
+        let cards = state.cards
+        let byID = Dictionary(grouping: cards.indices, by: { cards[$0].id })
+        var seen = Set<String>()
+        var targets = [MacIdentityRead.Target]()
+        var box = batch
+        var more = false
+        for row in queue.items {
+            if let item, item.id != row.id { continue }
+            guard let matches = byID[row.id], let index = matches.first else { continue }
+            guard matches.count == 1 else { return nil }
+            let card = cards[index]
+            guard batch.isEmpty || card.batch == batch else { continue }
+            guard seen.insert(row.id).inserted else { return nil }
+            guard row.canReadLocal == true, row.status == .waiting, row.canRead, !row.read, row.checkPair != true,
+                  !row.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !row.id.contains(".."), row.id.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/) != nil,
+                  !card.hasPositionConflict, !CardLogic.isRescan(card), !card.isProtected,
+                  card.cardCode.isEmpty, card.readBy.isEmpty, card.priceProduct != "entered by hand",
+                  !card.frontFile.isEmpty, !card.backFile.isEmpty, card.frontFile != card.backFile else { continue }
+            if let item {
+                guard row.matchesDetail(item) else { return nil }
+                box = card.batch
+            }
+            if targets.count == 500 { more = true; continue }
+            targets.append(.init(cardID: row.id, version: row.version))
+        }
+        guard !targets.isEmpty else { return nil }
+        return MacIdentityRead(clientID: client.instanceID, snapshot: snapshotGeneration, scope: batch, batch: box,
+                               targets: targets, more: more, single: item != nil)
+    }
+
+    public func readOnMac(_ plan: MacIdentityRead, batch: String = "", item: IdentityItem? = nil) async throws {
+        guard canRunTools, !pollDisconnected, let client, plan == macIdentityRead(batch: batch, item: item) else {
+            throw APIError.httpError(409, "Check Jobs and reload the selected box before reading on the Mac.")
+        }
+        let before = jobs.work
+        startingMacRead = true
+        defer { if isCurrent(client) { startingMacRead = false } }
+        do {
+            var job = try await client.readOnMac(plan)
+            guard isCurrent(client) else { throw CancellationError() }
+            guard job.number != before?.number else { throw APIError.decodeError("Old job receipt.") }
+            if jobs.work != before {
+                // A poll may have already delivered progress or even the final result.
+                guard let current = jobs.work, current.number == job.number, current.kind == job.kind,
+                      current.lane == job.lane, current.startedAt == job.startedAt else {
+                    throw APIError.decodeError("Different job in progress.")
+                }
+                if current.isDone || current.isFailed || job.isRunning { job = current }
+            }
+            started(job, in: .work)
+            // Supersede any state request that could still publish the old queue or hide Stop.
+            if !job.isRunning || fetchingState { await refresh() }
+        } catch {
+            guard isCurrent(client) else { throw CancellationError() }
+            // A missing receipt can still mean a running job. Only refresh, never resubmit.
+            watchJobs(now: true)
+            await refresh()
+            if case APIError.httpError(let code, let message) = error, (400..<500).contains(code) {
+                if code == 401 { throw APIError.httpError(code, "Sign in again and reload the list before reading.") }
+                if code == 404 { throw APIError.httpError(code, "Update the library Mac and reload Identification.") }
+                throw APIError.httpError(code, message)
+            }
+            throw APIError.networkError("Couldn’t confirm the Mac read. Check Jobs and reload the list before trying again.")
+        }
+    }
+
     public func readMissingIdentities(batch: String = "", cardID: String? = nil) async throws {
+        guard state.identityQueue?.allowsExternalReader != false else {
+            throw APIError.httpError(409, "The external reader is disabled. Reload Identification.")
+        }
         guard canDispatchReaderWork(batch: batch, cardID: cardID) else {
             throw APIError.httpError(409, "Finish the on-device pair review before starting the library reader.")
         }
@@ -983,6 +1097,7 @@ extension AppStore {
     }
 
     public func updateSetting(_ key: String, value: Any) async {
+        if ["auto", "reader_url", "reader_model", "grader_url"].contains(key), !externalServiceAllowed() { return }
         guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings([key: value])
@@ -998,6 +1113,7 @@ extension AppStore {
     /// Saves the one card reader address and model name, which live in the server's settings,
     /// then has the server check the reader at its new address.
     public func saveReader(url: String, model: String) async {
+        guard externalServiceAllowed() else { return }
         guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings([
@@ -1015,6 +1131,7 @@ extension AppStore {
 
     /// Has the server check its card reader now and takes its answer as the reader's state.
     public func checkReader(notify: Bool) async {
+        guard !macReaderOnly else { return }
         guard let client else {
             if notify { showToast("Offline — connect to the server to check the card reader") }
             return
@@ -1041,6 +1158,7 @@ extension AppStore {
     /// Saves the AI grader's address, which lives in the server's settings like the reader's,
     /// then has the server ask the grader at its new address.
     public func saveGrader(url: String) async {
+        guard externalServiceAllowed() else { return }
         guard let client else { showToast("Offline — connect to the server to change settings"); return }
         do {
             _ = try await client.updateSettings(["grader_url": url.trimmingCharacters(in: .whitespacesAndNewlines)])
@@ -1055,6 +1173,7 @@ extension AppStore {
 
     /// Has the server ask its AI grader now and takes its answer as the grader's state.
     public func checkGrader(notify: Bool) async {
+        guard !macReaderOnly else { return }
         guard let client else {
             if notify { showToast("Offline — connect to the server to check the AI grader") }
             return
@@ -1084,6 +1203,7 @@ extension AppStore {
     /// again the cards are labelled and scored at once: the server would otherwise wait until
     /// it is time for its own next try.
     public func checkBlockedServers() async {
+        guard !macReaderOnly else { return }
         guard let client else { showToast("Offline — connect to the server first"); return }
         let blocked = Set(queue?.blocked.map(\.step) ?? [])
         if blocked.contains("read") || blocked.isEmpty {
@@ -1108,7 +1228,7 @@ extension AppStore {
 
     // A direct grade or library retry must not race an unfinished review request.
     func canDispatchReaderWork(batch: String = "", cardID: String? = nil) -> Bool {
-        guard !isReadingOnDevice else { return false }
+        guard !isReadingOnDevice, !startingMacRead else { return false }
         if let cardID {
             return !deviceReadingCardIds.contains(cardID) && unsavedPairReviews[cardID] == nil
                 && state.identityQueue?.items.first(where: { $0.id == cardID })?.checkPair != true
@@ -1124,6 +1244,10 @@ extension AppStore {
     /// against their sets, priced and AI graded. This is what the server does by itself after a
     /// scan, started by hand.
     public func labelAndScoreNow(quiet: Bool = false) async {
+        guard !macReaderOnly else {
+            if !quiet { showToast("Use Identify cards to choose saved pairs on this Mac.") }
+            return
+        }
         guard canDispatchReaderWork() else {
             if !quiet { showToast("Finish the on-device pair review before grading.") }
             return
@@ -1157,12 +1281,14 @@ extension AppStore {
 
     /// Labels and scores the cards of the chosen box (or of all): with `redo`, cards that were read before too.
     public func startProcess(redo: Bool) async {
+        guard externalServiceAllowed() else { return }
         let batch = toolsBatch
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         await startTool("label and score cards") { try await $0.startProcess(redo: redo, batch: batch) }
     }
 
     public func startIdentify(redo: Bool) async {
+        guard externalServiceAllowed() else { return }
         let batch = toolsBatch
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         await startTool("read cards") { try await $0.startIdentify(redo: redo, batch: batch) }
@@ -1213,6 +1339,7 @@ extension AppStore {
 
     /// Has the AI grader grade the cards of the chosen box (or of all) that it has not graded; with `redo`, all of them.
     public func startAIGrade(redo: Bool) async {
+        guard externalServiceAllowed() else { return }
         let batch = toolsBatch
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         let held = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
@@ -1224,12 +1351,20 @@ extension AppStore {
     }
 
     public func startImportPricesCSV(source: String, year: String, brand: String, sport: String) async {
+        if macReaderOnly {
+            let text = source.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !text.hasPrefix("//"), URLComponents(string: text)?.scheme == nil else {
+                showToast("Choose a local CSV file on this Mac.")
+                return
+            }
+        }
         await startTool("import prices") {
             try await $0.startImportPricesCSV(source: source, year: year, brand: brand, sport: sport)
         }
     }
 
     public func startFetchPricesAPI(token: String, onlyMissing: Bool) async {
+        guard externalServiceAllowed() else { return }
         let batch = toolsBatch
         await startTool("fetch prices") {
             try await $0.startFetchPricesAPI(token: token, onlyMissing: onlyMissing, batch: batch)

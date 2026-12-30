@@ -485,7 +485,7 @@ struct CardDetailView: View {
                                 }
                             }, perform: performGradeAction)
                         }
-                        if !card.aiGradingPaused {
+                        if !card.aiGradingPaused && (!store.macReaderOnly || card.hasAIGrade) {
                             CardAIGradeSectionView(card: card)
                         }
                     }.id(Destination.explanation)

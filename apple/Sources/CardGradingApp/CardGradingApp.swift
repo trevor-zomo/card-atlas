@@ -11,13 +11,20 @@ import UIKit
 struct CardGradingApp: App {
     @StateObject private var store: AppStore
     #if os(macOS)
-    @StateObject private var server = LocalServerManager()
+    @StateObject private var server: LocalServerManager
     #else
     @Environment(\.scenePhase) private var scenePhase
     #endif
 
     init() {
+        #if os(macOS)
+        let setup = CommandLine.arguments.dropFirst().contains("--setup-mac-reader")
+        let manager = LocalServerManager(setupMacReader: setup)
+        _server = StateObject(wrappedValue: manager)
+        _store = StateObject(wrappedValue: AppStore(startDisconnected: manager.backendMode == .local && manager.macReaderOnly))
+        #else
         _store = StateObject(wrappedValue: AppStore(defaultServerURL: AppStore.defaultNASServerURL))
+        #endif
     }
 
     var body: some Scene {
@@ -56,7 +63,7 @@ struct CardGradingApp: App {
                     }
                 }
                 .keyboardShortcut("q", modifiers: .command)
-                .disabled(store.changingServerWouldInterruptCapture)
+                .disabled(server.changingServerWouldInterruptJobs(store: store))
             }
             CommandMenu("View") {
                 Button("Discover") { store.selectedTab = .home }

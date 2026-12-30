@@ -211,16 +211,18 @@ struct GuidedSessionView: View {
                         Button("Read on \(store.deviceReaderName)") {
                             perform {
                                 if !(await store.readCardOnDevice(scan.cardId)) {
-                                    error = store.toastMessage ?? "Check the card details or use the library reader."
+                                    error = store.toastMessage ?? "Check the saved scans or enter the card details."
                                 }
                             }
                         }.buttonStyle(.primary).disabled(!canSave)
-                        Button("Use library reader") {
-                            perform {
-                                try await store.readMissingIdentities(cardID: scan.cardId)
-                                startedJob = store.jobs.work?.number
-                            }
-                        }.buttonStyle(.tonal).disabled(!canSave)
+                        if store.state.identityQueue?.allowsExternalReader != false {
+                            Button(store.state.identityQueue?.localReader == true ? "Use external model" : "Use library reader") {
+                                perform {
+                                    try await store.readMissingIdentities(cardID: scan.cardId)
+                                    startedJob = store.jobs.work?.number
+                                }
+                            }.buttonStyle(.tonal).disabled(!canSave)
+                        }
                         Button("Enter details") { edit(scan) }.buttonStyle(.tonal).disabled(!canSave)
                     }
                     if item.ok == true {

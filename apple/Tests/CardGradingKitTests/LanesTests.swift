@@ -212,6 +212,24 @@ struct LanesTests {
         store.isSubmittingFeeder = false
         #expect(manager.ownsServer)
         manager.port += 1
+        let read = job(12, "Read on this Mac", lane: "work", kind: "identities")
+        let finished = job(12, "Read on this Mac", lane: "work", kind: "identities", state: "done")
+        let idle = #"{"scan":null,"work":\#(finished)}"#
+        LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (200, idle) : (404, "{}") }
+        store.startingMacRead = true
+        #expect(await manager.stopIfIdle(store: store) == false)
+        store.startingMacRead = false
+        store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(read.utf8))
+        await manager.switchMode(.remote, store: store)
+        #expect(manager.backendMode == .local && manager.ownsServer)
+        store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(finished.utf8))
+        for work in [read, "{}", "false", finished.replacingOccurrences(of: "done", with: "unknown")] {
+            LaneServer.handler = { _, path, _ in
+                path == "/api/jobs" ? (200, #"{"scan":null,"work":\#(work)}"#) : (404, "{}")
+            }
+            #expect(await manager.stopIfIdle(store: store) == false)
+            #expect(manager.ownsServer)
+        }
         for reply in [#"{"scan":\#(paused)}"#, "{}", #"{"scan":null,"ok":false}"#] {
             LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (200, reply) : (404, "{}") }
             #expect(await manager.stopIfIdle(store: store) == false)
@@ -580,6 +598,325 @@ struct LanesTests {
         )
         defer { store.pollTask?.cancel() }
         try await test(store)
+    }
+
+    private let macReadRoute = "/api/identities/local/v1"
+
+    private func macLibrary(_ ids: [String] = ["B", "away", "A"], work: String = "null",
+                            flags: String = #""local_reader":true,"external_reader":false,"#) -> String {
+        let cards = ids.reversed().map {
+            #"{"card_id":"\#($0)","batch":"\#($0 == "away" ? "other" : "box")","front_file":"f","back_file":"b"}"#
+        }
+        let rows = ids.map {
+            #"{"card_id":"\#($0)","version":"\#($0)-v1","read":false,"status":"waiting","can_read":true,"can_read_local":true}"#
+        }
+        return """
+        {"library":"cards","home":{"source":{"key":"K","name":"C","host":"M","label":"Mac"},
+         "batch":"box","tasks":[],"boxes":[],"recent":[]},"cards":[\(cards.joined(separator: ","))],
+         "identity_queue":{\(flags)"items":[\(rows.joined(separator: ","))],"confirmed":0},
+         "jobs":{"scan":null,"work":\(work)}}
+        """
+    }
+
+    #if os(macOS)
+    @MainActor @Test("Reader setup and choosing This Mac wait for an explicit start before touching a library")
+    func macIdentitySetup() async throws {
+        let suite = "MacSetup.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let old = AppStore(defaultServerURL: "", userDefaults: defaults, session: LaneServer.session())
+        old.serverURLString = "http://example.invalid"
+        old.authToken = "previous"
+        let setup = LocalServerManager(defaults: defaults, setupMacReader: true)
+        let store = AppStore(userDefaults: defaults, session: LaneServer.session(), startDisconnected: true)
+        LaneServer.forget()
+        #expect(store.client == nil && store.authToken.isEmpty)
+        #expect(setup.backendMode == .local && setup.macReaderOnly)
+        let reopened = LocalServerManager(defaults: defaults)
+        #expect(reopened.backendMode == .local && reopened.macReaderOnly)
+        await setup.ensureRunning(store: store)
+        #expect(!setup.ownsServer && setup.status == .stopped && store.client == nil)
+        setup.backendMode = .remote
+        setup.executablePath = "/no/program/selected"
+        await setup.switchMode(.local, store: old)
+        #expect(!setup.ownsServer && setup.status == .stopped && old.client == nil)
+        for unselected in ["", ".", "/", "my_cards", "/missing-" + UUID().uuidString] {
+            setup.libraryPath = unselected
+            await setup.restart(store: old)
+            guard case .error(let reason) = setup.status else {
+                Issue.record("Expected a library selection error")
+                continue
+            }
+            #expect(reason.contains("Library folder") && old.client == nil)
+        }
+        #expect(LaneServer.requests(to: "/api/ping").isEmpty && LaneServer.requests(to: "/api/state").isEmpty)
+    }
+
+    @MainActor @Test("Cached and fresh cards must belong to the verified local reader even if its port is reused")
+    func macIdentityReaderState() async throws {
+        let source = macLibrary(["A"], flags: #""local_reader":true,"external_reader":false,"mac_reader_only":true,"#)
+        let address = "http://127.0.0.1:8765"
+        for (folder, key, matches) in [("cards", "K", true), ("other", "K", false), ("cards", "J", false)] {
+            try await withStore { store in
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, source) : (404, "{}") }
+                store.serverURLString = address
+                await store.refresh()
+                #expect(store.connectionStatus.isOnline && store.state.cards.count == 1)
+                store.serverURLString = ""
+                let answer = #"{"ok":true,"app":"card-grading","mac_reader_only":true,"library":"\#(folder)","library_key":"\#(key)"}"#
+                let ping = try JSONDecoder().decode(PingInfo.self, from: Data(answer.utf8))
+                store.openMacReader(at: address, token: "", confirmed: ping)
+                LaneServer.handler = { _, _, _ in (503, "{}") }
+                await store.refresh()
+                #expect(!store.connectionStatus.isOnline)
+                #expect(store.state.cards.count == (matches ? 1 : 0))
+                #expect((store.lastSyncedAt != nil) == matches)
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, source) : (404, "{}") }
+                await store.refresh()
+                #expect(store.connectionStatus.isOnline == matches)
+                #expect(store.state.cards.count == (matches ? 1 : 0))
+                let mixed = source.replacingOccurrences(of: #""mac_reader_only":true"#, with: #""mac_reader_only":false"#)
+                LaneServer.handler = { _, _, _ in (200, mixed) }
+                await store.refresh()
+                #expect(!store.connectionStatus.isOnline)
+                store.serverURLString = "http://lanes.local:8765"
+                await store.refresh()
+                #expect(store.connectionStatus.isOnline && !store.macReaderOnly)
+            }
+        }
+    }
+    #endif
+
+    @MainActor @Test("Reader-only sessions keep older controls from dispatching external work")
+    func macIdentityNoExternalJobs() async throws {
+        try await withStore { store in
+            store.connectionStatus = .online
+            let json = macLibrary(flags: #""local_reader":true,"external_reader":false,"mac_reader_only":true,"#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(json.utf8))
+            #expect(store.macReaderOnly)
+            #expect(store.canRunTools && store.macIdentityRead() != nil)
+            #expect(store.labelAndScoreRow()?.actions.contains(.runNow) != true)
+            await store.checkBlockedServers()
+            await store.labelAndScoreNow()
+            await store.updateSetting("auto", value: true)
+            await store.startAIGrade(redo: true)
+            let graded = await store.aiGradeCard("A")
+            #expect(!graded)
+            await store.startIdentify(redo: true)
+            await store.startProcess(redo: true)
+            await store.saveReader(url: "https://example.invalid", model: "fixture")
+            await store.saveGrader(url: "https://example.invalid")
+            await store.checkReader(notify: true)
+            await store.checkGrader(notify: true)
+            await store.startFetchPricesAPI(token: "", onlyMissing: true)
+            for path in ["https://example.invalid/cards.csv", "//example.invalid/guide.csv"] {
+                await store.startImportPricesCSV(source: path, year: "", brand: "", sport: "baseball")
+            }
+            #expect(LaneServer.routes.isEmpty)
+            #expect(store.macIdentityRead() != nil)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary().utf8))
+            #expect(!store.macReaderOnly)
+        }
+    }
+
+    @MainActor @Test("Only advertised Mac reads are offered, independently of the device and external choices")
+    func macIdentityCapabilities() async throws {
+        try await withStore { store in
+            store.connectionStatus = .online
+            for (flags, local, external) in [
+                ("", false, true), (#""local_reader":"true","#, false, false),
+                (#""local_reader":true,"#, true, false),
+                (#""local_reader":true,"external_reader":true,"#, true, true),
+                (#""local_reader":true,"external_reader":true,"mac_reader_only":true,"#, true, false)
+            ] {
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary(flags: flags).utf8))
+                #expect((store.macIdentityRead() != nil) == local)
+                #expect(store.state.identityQueue?.allowsExternalReader == external)
+                #expect(try JSONDecoder().decode(AppState.self, from: JSONEncoder().encode(store.state)) == store.state)
+                if !external { await #expect(throws: APIError.self) { try await store.readMissingIdentities() } }
+            }
+            let base = macLibrary(["A"])
+            for text in [
+                macLibrary(["A", "A"]), base.replacingOccurrences(of: #""key":"K""#, with: #""key":" ""#),
+                base.replacingOccurrences(of: "A-v1", with: " "),
+                base.replacingOccurrences(of: #""can_read_local":true"#, with: #""can_read_local":1"#),
+                base.replacingOccurrences(of: #","can_read_local":true"#, with: ""),
+                base.replacingOccurrences(of: "waiting", with: "later"),
+                base.replacingOccurrences(of: #""read":false"#, with: #""read":true"#),
+                base.replacingOccurrences(of: #""read":false"#, with: #""read":false,"check_pair":true"#),
+                base.replacingOccurrences(of: #""back_file":"b""#, with: #""back_file":"f""#),
+                base.replacingOccurrences(of: #""back_file":"b""#, with: #""back_file":"b","protection":"held""#)
+            ] {
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(text.utf8))
+                #expect(store.macIdentityRead() == nil)
+            }
+            #expect(LaneServer.routes.isEmpty)
+        }
+    }
+
+    @MainActor @Test("The Mac receives only the current exact box or single saved selection, once in queue order")
+    func macIdentitySelection() async throws {
+        for single in [true, false] {
+            try await withStore { store in
+                let state = macLibrary()
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(state.utf8))
+                store.connectionStatus = .online
+                let first = try #require(store.state.identityQueue?.items.first)
+                var detail = first
+                detail.canReadLocal = nil
+                #expect(first.matchesDetail(detail))
+                let item = single ? detail : nil
+                let scope = single ? "" : "box"
+                let plan = try #require(store.macIdentityRead(batch: scope, item: item))
+                detail.canReadLocal = false
+                #expect(store.macIdentityRead(item: detail) == nil)
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan, batch: "other", item: item) }
+                let reordered = single ? [] : [macLibrary(["A", "away", "B"])]
+                for changed in reordered + [state.replacingOccurrences(of: "B-v1", with: "B-v2"),
+                                             state.replacingOccurrences(of: #""key":"K""#, with: #""key":"new""#)] {
+                    store.state = try JSONDecoder().decode(AppState.self, from: Data(changed.utf8))
+                    await #expect(throws: APIError.self) { try await store.readOnMac(plan, batch: scope, item: item) }
+                }
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(state.utf8))
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan, batch: scope, item: item) }
+                #expect(LaneServer.routes.isEmpty)
+                let fresh = try #require(store.macIdentityRead(batch: scope, item: item))
+                LaneServer.handler = { _, _, _ in (200, job(8, "Read on this Mac", lane: "work", kind: "identities")) }
+                try await store.readOnMac(fresh, batch: scope, item: item)
+                #expect(store.jobs.work?.isRunning == true)
+                #expect(LaneServer.routes == ["POST \(macReadRoute)"])
+                #expect(LaneServer.destinations(for: macReadRoute) == ["K"])
+                let body = try #require(LaneServer.requests(to: macReadRoute).first)
+                #expect(body.count == 2 && body["batch"] as? String == "box")
+                let targets = try #require(body["targets"] as? [[String: String]])
+                #expect(targets == (single ? ["B"] : ["B", "A"]).map { ["card_id": $0, "version": $0 + "-v1"] })
+            }
+        }
+    }
+
+    @MainActor @Test("The Mac button caps each explicit selection at 500 eligible saved cards")
+    func macIdentityLimit() async throws {
+        try await withStore { store in
+            let ids = (1...502).map(String.init)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary(ids).utf8))
+            store.state.cards[501].cardCode = "identified"
+            let plan = try #require(store.macIdentityRead())
+            #expect(plan.targets.map(\.cardID) == Array(ids[1...500]))
+            #expect(plan.more && plan.batch == "" && plan.label.contains("first 500"))
+        }
+    }
+
+    @MainActor @Test("An uncertain Mac read refreshes cards without retrying, redirecting or using the model")
+    func macIdentityUncertain() async throws {
+        let valid = job(5, "Mac", lane: "work", kind: "identities")
+        for reply in [
+            (URLError.timedOut.rawValue, ""), (307, "{}"), (404, "{}"), (409, #"{"error":"Reload"}"#),
+            (200, valid.replacingOccurrences(of: "{", with: #"{"ok":false,"#)),
+            (200, valid.replacingOccurrences(of: #""number": 5"#, with: #""number": "5""#)),
+            (200, valid.replacingOccurrences(of: #""log""#, with: #""missing""#)),
+            (200, job(5, "Other", lane: "work", kind: "tool")), (200, job(4, "Old", lane: "work", kind: "identities"))
+        ] {
+            try await withStore { store in
+                let previous = job(4, "Old", lane: "work", kind: "identities", state: "done")
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary(work: previous).utf8))
+                store.takeLanes(of: store.state)
+                store.connectionStatus = .online
+                let plan = try #require(store.macIdentityRead())
+                let updated = macLibrary(["A"])
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, updated) : reply }
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+                #expect(LaneServer.routes == ["POST \(macReadRoute)", "GET /api/state"])
+                #expect(store.state.identityQueue?.items.map(\.id) == ["A"])
+                #expect(!store.startingMacRead)
+            }
+        }
+    }
+
+    @MainActor @Test("A Mac read cannot double submit, rewind an overtaking poll or follow a new library")
+    func macIdentityConcurrent() async throws {
+        for switched in [false, true] {
+            try await withStore { store in
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary().utf8))
+                store.connectionStatus = .online
+                let plan = try #require(store.macIdentityRead())
+                var pending = LaneServer.delayNext(macReadRoute).makeAsyncIterator()
+                let read = Task { try await store.readOnMac(plan) }
+                let release = try #require(await pending.next())
+                #expect(store.isWorkLaneBusy)
+                await #expect(throws: APIError.self) { try await store.readOnMac(plan) }
+                let done = job(9, "Mac", lane: "work", kind: "identities", state: "done")
+                let saved = macLibrary([], work: done)
+                LaneServer.handler = { _, _, _ in (200, saved) }
+                if switched {
+                    store.state = .empty
+                } else {
+                    store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(done.utf8))
+                }
+                release(200, job(9, "Mac", lane: "work", kind: "identities"))
+                if switched {
+                    await #expect(throws: CancellationError.self) { try await read.value }
+                    #expect(store.jobs.work == nil && store.state.library.isEmpty)
+                    #expect(LaneServer.routes == ["POST \(macReadRoute)"])
+                } else {
+                    try await read.value
+                    #expect(store.jobs.work?.isDone == true && store.state.identityQueue?.items.isEmpty == true)
+                    #expect(LaneServer.routes == ["POST \(macReadRoute)", "GET /api/state"])
+                }
+                #expect(!store.startingMacRead)
+            }
+        }
+    }
+
+    @MainActor @Test("A library response from before the Mac read cannot hide Stop or restore old cards")
+    func macIdentityPendingState() async throws {
+        try await withStore { store in
+            let old = macLibrary()
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(old.utf8))
+            store.connectionStatus = .online
+            var pending = LaneServer.delayNext("/api/state").makeAsyncIterator()
+            let stale = Task { await store.refresh() }
+            let finish = try #require(await pending.next())
+            let plan = try #require(store.macIdentityRead())
+            let running = job(5, "Mac", lane: "work", kind: "identities")
+            let fresh = macLibrary(["A"], work: running)
+            LaneServer.handler = { _, path, _ in (200, path == "/api/state" ? fresh : running) }
+            try await store.readOnMac(plan)
+            finish(200, old)
+            await stale.value
+            #expect(store.jobs.work?.cancellable == true && store.isWorkLaneBusy)
+            #expect(store.state.identityQueue?.items.map(\.id) == ["A"])
+            #expect(LaneServer.routes == ["GET /api/state", "POST \(macReadRoute)", "GET /api/state"])
+        }
+    }
+
+    @MainActor @Test("A final identity poll retires the old queue and a delayed Stop cannot undo that poll")
+    func macIdentityLateStop() async throws {
+        try await withStore { store in
+            let running = job(6, "Mac", lane: "work", kind: "identities")
+            let done = job(6, "Mac", lane: "work", kind: "identities", state: "done")
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary(work: running).utf8))
+            store.takeLanes(of: store.state)
+            store.connectionStatus = .online
+            let shown = try #require(store.jobs.work)
+            try await store.stopIdentityRead(shown, source: "different")
+            var old = shown
+            old.number -= 1
+            try await store.stopIdentityRead(old, source: store.collectionSource)
+            #expect(LaneServer.routes.isEmpty)
+            var pending = LaneServer.delayNext("/api/cancel").makeAsyncIterator()
+            let stop = Task { await store.cancelJob(in: .work) }
+            let confirm = try #require(await pending.next())
+            store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(done.utf8))
+            #expect(store.macIdentityRead() == nil)
+            confirm(200, running)
+            await stop.value
+            #expect(store.jobs.work?.isDone == true)
+            let body = try #require(LaneServer.requests(to: "/api/cancel").first)
+            #expect(body["lane"] as? String == "work" && body["number"] as? Int == 6)
+            #expect(LaneServer.destinations(for: "/api/cancel") == ["K"])
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary(["A"], work: done).utf8))
+            #expect(store.macIdentityRead()?.targets.map(\.cardID) == ["A"])
+        }
     }
 
     @MainActor

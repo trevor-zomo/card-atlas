@@ -589,7 +589,9 @@ struct ScanView: View {
                 } else if store.connectionStatus.isOnline && store.scannerAvailable, let device = store.standardScanner?.device {
                     PillBadge(text: device, tone: .neutral, systemImage: "scanner", compact: true)
                 }
-                if store.connectionStatus.isOnline {
+                if store.connectionStatus.isOnline && store.macReaderOnly {
+                    PillBadge(text: "Mac reader only", tone: .neutral, systemImage: "desktopcomputer", compact: true)
+                } else if store.connectionStatus.isOnline {
                     PillBadge(
                         text: store.state.settings.auto ? "Automatic identification and grading on" : "Automatic identification and grading off",
                         tone: .neutral,
@@ -632,15 +634,22 @@ struct ScanView: View {
                         Text("After a scan")
                             .font(.note.weight(.semibold))
                             .foregroundStyle(AppColors.muted)
-                        optionToggle(
-                            "Label and score new cards automatically",
-                            note: "New cards are measured, read, priced and AI graded behind the scenes, and the ones to set aside are listed. Off, they are only measured until you run it from Tools.",
-                            isOn: Binding(
-                                get: { store.state.settings.auto },
-                                set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
+                        if !store.macReaderOnly {
+                            optionToggle(
+                                "Label and score new cards automatically",
+                                note: "New cards are measured, read, priced and AI graded behind the scenes, and the ones to set aside are listed. Off, they are only measured until you run it from Tools.",
+                                isOn: Binding(
+                                    get: { store.state.settings.auto },
+                                    set: { newValue in Task { await store.updateSetting("auto", value: newValue) } }
+                                )
                             )
-                        )
-                        .disabled(!store.connectionStatus.isOnline)
+                            .disabled(!store.connectionStatus.isOnline)
+                        } else {
+                            Text("Mac reader only. Eligible cards are measured after import. Choose Identify cards in Tools to read saved pairs and check prices.")
+                                .font(.note)
+                                .foregroundStyle(AppColors.muted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         optionToggle(
                             "Notify when cards should be set aside",
                             note: "A notification on the Mac that runs the server. A server on a NAS shows none.",
@@ -1076,7 +1085,7 @@ struct ScanView: View {
     /// is a pill among the others.
     @ViewBuilder
     private var modelServerNotices: some View {
-        if store.connectionStatus.isOnline {
+        if store.connectionStatus.isOnline && !store.macReaderOnly {
             if let reader = store.state.reader, reader.reachable == false {
                 modelServerNotice(
                     title: "Card reader offline",

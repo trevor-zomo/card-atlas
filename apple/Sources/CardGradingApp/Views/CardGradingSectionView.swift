@@ -374,12 +374,14 @@ struct CardAIGradeSectionView: View {
                     ProgressView()
                         .controlSize(.small)
                 }
-                Button(grading ? "Grading\u{2026}" : (card.hasAIGrade ? "Grade again" : "Grade this card")) {
-                    Task { await store.aiGradeCard(card.cardId) }
+                if !store.macReaderOnly {
+                    Button(grading ? "Grading\u{2026}" : (card.hasAIGrade ? "Grade again" : "Grade this card")) {
+                        Task { await store.aiGradeCard(card.cardId) }
+                    }
+                    .buttonStyle(.tonal)
+                    .controlSize(.small)
+                    .disabled(!canGrade || grading)
                 }
-                .buttonStyle(.tonal)
-                .controlSize(.small)
-                .disabled(!canGrade || grading)
             }
 
             if let grade = card.aiGradeNumber {

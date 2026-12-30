@@ -3,6 +3,31 @@ import Foundation
 public struct IdentityQueue: Codable, Sendable, Equatable {
     public let items: [IdentityItem]
     public let confirmed: Int
+    public internal(set) var localReader: Bool?
+    public internal(set) var externalReader: Bool?
+    public internal(set) var macReaderOnly: Bool?
+
+    // Older servers advertised neither reader. Keep their existing library reader choice.
+    public var allowsExternalReader: Bool {
+        macReaderOnly != true && (externalReader ?? (localReader == nil))
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case items, confirmed, localReader = "local_reader", externalReader = "external_reader"
+        case macReaderOnly = "mac_reader_only"
+    }
+}
+
+extension IdentityQueue {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = try c.decode([IdentityItem].self, forKey: .items)
+        confirmed = try c.decode(Int.self, forKey: .confirmed)
+        localReader = c.contains(.localReader) ? (try? c.decode(Bool.self, forKey: .localReader)) == true : nil
+        externalReader = c.contains(.externalReader) ? (try? c.decode(Bool.self, forKey: .externalReader)) == true : nil
+        macReaderOnly = try? c.decode(Bool.self, forKey: .macReaderOnly)
+        if c.contains(.macReaderOnly), macReaderOnly == nil { externalReader = false }
+    }
 }
 
 public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
@@ -12,8 +37,48 @@ public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
     public let status: Status
     public let read, canRead: Bool
     public let checkPair: Bool?
+    public internal(set) var canReadLocal: Bool?
     enum CodingKeys: String, CodingKey {
         case cardID = "card_id", canRead = "can_read", checkPair = "check_pair", version, status, read
+        case canReadLocal = "can_read_local"
+    }
+
+    /// The queue can advertise a Mac read even when the detail view omits that flag.
+    public func matchesDetail(_ detail: IdentityItem?) -> Bool {
+        guard var detail else { return false }
+        detail.canReadLocal = canReadLocal
+        return self == detail
+    }
+}
+
+extension IdentityItem {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cardID = try c.decode(String.self, forKey: .cardID)
+        version = try c.decode(String.self, forKey: .version)
+        status = try c.decode(Status.self, forKey: .status)
+        read = try c.decode(Bool.self, forKey: .read)
+        canRead = try c.decode(Bool.self, forKey: .canRead)
+        checkPair = try c.decodeIfPresent(Bool.self, forKey: .checkPair)
+        canReadLocal = c.contains(.canReadLocal) ? (try? c.decode(Bool.self, forKey: .canReadLocal)) == true : nil
+    }
+}
+
+/// The exact saved queue rows shown when the operator chooses the library Mac.
+public struct MacIdentityRead: Equatable, Sendable {
+    struct Target: Equatable, Sendable {
+        let cardID, version: String
+    }
+    let clientID: UUID
+    let snapshot: Int
+    let scope, batch: String
+    let targets: [Target]
+    let more: Bool
+    public let single: Bool
+
+    public var label: String {
+        let count = more ? "first 500" : String(targets.count)
+        return single ? "Read & price this card on Mac" : "Read & price \(count) unread on Mac"
     }
 }
 

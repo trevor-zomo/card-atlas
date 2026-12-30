@@ -141,7 +141,7 @@ struct MenuBarView: View {
                     .buttonStyle(.tonal)
                     .controlSize(.small)
                 }
-            } else if let firstLAN = server.lanURLs.first, server.shareOnLAN {
+            } else if server.bonjourPublished, !server.runningMacReaderOnly, let firstLAN = server.lanURLs.first {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 1) {
@@ -174,7 +174,7 @@ struct MenuBarView: View {
                         NSApplication.shared.terminate(nil)
                     }
                 }
-                .disabled(store.changingServerWouldInterruptCapture)
+                .disabled(server.changingServerWouldInterruptJobs(store: store))
                 .buttonStyle(.tonal)
                 .controlSize(.small)
             }

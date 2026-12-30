@@ -107,6 +107,29 @@ private struct FeederJobs: Decodable {
     }
 }
 
+/// The ordinary snapshot decoder tolerates incomplete old jobs. A malformed
+/// work record cannot give permission to terminate a running server.
+private struct EngineJobs: Decodable {
+    let scanIdle: Bool
+    let workIdle: Bool?
+    enum Key: String, CodingKey { case work }
+
+    init(from decoder: Decoder) throws {
+        let jobs = try FeederJobs(from: decoder).snapshot.jobs
+        scanIdle = jobs.scan?.isRunning != true
+        let fields = try decoder.container(keyedBy: Key.self)
+        if !fields.contains(.work) {
+            workIdle = nil
+        } else if try fields.decodeNil(forKey: .work) {
+            workIdle = true
+        } else if let work = jobs.work {
+            workIdle = work.number > 0 && work.lane == "work" && (work.isDone || work.isFailed)
+        } else {
+            workIdle = false
+        }
+    }
+}
+
 public struct ChangedResponse: Codable, Sendable {
     public let changed: Int
     public let toConfirm: Int?
@@ -291,6 +314,16 @@ public struct APIClient: Sendable {
         try await sendJSON(path: "/api/ping", timeout: 5)
     }
 
+    #if os(macOS)
+    /// Only the loopback listener itself can confirm the requested local mode.
+    func localEnginePing() async throws -> PingInfo {
+        guard baseURL.scheme == "http", baseURL.host == "127.0.0.1", token == nil else {
+            throw APIError.invalidURL("Expected a local engine probe without credentials.")
+        }
+        return try await captureServer().info
+    }
+    #endif
+
     public func fetchState() async throws -> AppState {
         try await sendJSON(path: "/api/state")
     }
@@ -410,11 +443,11 @@ public struct APIClient: Sendable {
         return jobs.snapshot
     }
 
-    /// A different app may have submitted a pass since the menu bar last polled.
-    func confirmsIdleScanLane() async -> Bool {
-        guard let current = try? await feederJobs(scannerKey: libraryKey),
-              current.jobs.scan?.isRunning != true else { return false }
-        return !Task.isCancelled
+    /// Another client can submit a pass or start a read between menu bar polls.
+    func confirmsIdleEngine(requireWork: Bool) async -> Bool {
+        guard let request = try? feederRead("/api/jobs", scannerKey: libraryKey),
+              let current: EngineJobs = try? await execute(request, delegate: FeederRedirectPolicy()) else { return false }
+        return !Task.isCancelled && current.scanIdle && (current.workIdle ?? !requireWork)
     }
 
     func fetchFeederStatus(scannerKey: String?) async throws -> (JobsSnapshot, [FailedScan]) {
@@ -1166,6 +1199,35 @@ public struct APIClient: Sendable {
         return try await sendJSON(path: "/api/identities/read", method: "POST", bodyDict: payload)
     }
 
+    private struct MacReadReceipt: Decodable {
+        let job: JobStatus
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: JobStatus.CodingKeys.self)
+            job = try JobStatus(from: decoder)
+            guard try captureSucceeded(decoder), try c.decode(Int.self, forKey: .number) > 0,
+                  try c.decode([String].self, forKey: .log) == job.log,
+                  job.kind == "identities", job.lane == "work", !job.automatic,
+                  job.isRunning || job.isDone || job.isFailed else {
+                throw APIError.decodeError("Check the Mac read in Jobs.")
+            }
+        }
+    }
+
+    func readOnMac(_ plan: MacIdentityRead) async throws -> JobStatus {
+        guard plan.clientID == instanceID, (1...500).contains(plan.targets.count) else {
+            throw APIError.httpError(409, "Reload Identification and check the selected cards.")
+        }
+        _ = try checkedLibrary()
+        let targets = plan.targets.map { ["card_id": $0.cardID, "version": $0.version] }
+        try Task.checkCancellation()
+        let reply: MacReadReceipt = try await sendJSON(
+            path: "/api/identities/local/v1", method: "POST",
+            bodyDict: ["batch": plan.batch, "targets": targets], timeout: 30, rejectRedirects: true
+        )
+        return reply.job
+    }
+
     private func captureServer() async throws -> CaptureServer {
         try await execute(makeRequest(path: "/api/ping", timeout: 5), delegate: FeederRedirectPolicy())
     }
@@ -1677,7 +1739,8 @@ public struct APIClient: Sendable {
             fields["number"] = displayed.number
             fields["request_id"] = displayed.requestID
         }
-        return try await sendJSON(path: "/api/cancel", method: "POST", bodyDict: fields)
+        return try await sendJSON(path: "/api/cancel", method: "POST", bodyDict: fields,
+                                  rejectRedirects: displayed?.kind == "identities")
     }
 }
 

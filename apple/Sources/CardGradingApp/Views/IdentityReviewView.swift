@@ -61,6 +61,8 @@ struct IdentityReviewView: View {
     @State private var checkedVersion: String?
     @State private var notice = ""
     @State private var problem = ""
+    @State private var macReadIssue: String?
+    @State private var stoppingRead = false
     @State private var busy = false
     @State private var loading = false
     @State private var attempt = 0
@@ -110,11 +112,11 @@ struct IdentityReviewView: View {
     }
     private var lookup: IdentityLookup {
         let row = current
-        return IdentityLookup(library: store.state.library, cardID: row?.cardID ?? "", version: row?.version ?? "",
+        return IdentityLookup(library: store.collectionSource, cardID: row?.cardID ?? "", version: row?.version ?? "",
                               query: search.trimmingCharacters(in: .whitespacesAndNewlines), attempt: attempt)
     }
     private var canSave: Bool {
-        store.connectionStatus.isOnline && !busy && !loading && detail?.item == current && problem.isEmpty
+        store.connectionStatus.isOnline && !busy && !loading && current?.matchesDetail(detail?.item) == true && problem.isEmpty
             && current.flatMap { store.card(withId: $0.id) }?.hasPositionConflict != true
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
@@ -148,13 +150,16 @@ struct IdentityReviewView: View {
                         }
                     }.padding(.horizontal).padding(.vertical, 8).background(AppColors.accentSoft)
                 }
-                if !problem.isEmpty {
+                if !problem.isEmpty || macReadIssue != nil {
                     HStack {
-                        Text(problem).font(.note).foregroundStyle(AppColors.muted)
+                        Text(macReadIssue ?? problem).font(.note).foregroundStyle(AppColors.muted)
                         Spacer()
                         Button("Reload") {
-                            Task { await store.refresh(); reset() }
-                        }.buttonStyle(.tonal)
+                            Task {
+                                await store.refresh()
+                                if store.connectionStatus.isOnline { macReadIssue = nil; reset() }
+                            }
+                        }.buttonStyle(.tonal).disabled(busy)
                     }.padding(.horizontal).padding(.vertical, 8)
                 }
                 content
@@ -178,9 +183,10 @@ struct IdentityReviewView: View {
             .onChange(of: box) { _, _ in reset(); selection = ""; filter = .active }
             .onChange(of: store.serverURLString) { _, _ in dismiss() }
             .onChange(of: store.state.library) { _, _ in dismiss() }
+            .onChange(of: store.state.home?.source.key) { _, _ in dismiss() }
             .onChange(of: store.jobs.work) { _, job in
                 if let job, job.kind == "identities", !job.isRunning {
-                    notice = job.problem.isEmpty ? job.message : job.problem
+                    notice = [job.message, job.problem].filter { !$0.isEmpty }.joined(separator: " ")
                 }
             }
             .onChange(of: store.isReadingOnDevice) { wasReading, isReading in
@@ -206,13 +212,19 @@ struct IdentityReviewView: View {
         let boxes = Set(queue.compactMap { map[$0.cardID] }).union(box.isEmpty ? [] : [box]).sorted()
         let set = scoped
         let waiting = set.filter { $0.status == .waiting }.count
-        let confirmed = store.state.identityQueue?.confirmed ?? 0
+        let local = store.state.identityQueue?.localReader == true
+        let pending = Set(set.map(\.id))
+        let saved = local ? store.state.cards.filter {
+            (box.isEmpty || $0.batch == box) && !$0.cardCode.isEmpty && !CardLogic.isRescan($0) && !pending.contains($0.id)
+        }.count : store.state.identityQueue?.confirmed ?? 0
+        let left = local ? set.count : queue.count
+        let plan = store.macIdentityRead(batch: box)
         return VStack(alignment: .leading, spacing: 10) {
             #if os(macOS)
             HStack {
                 Text("Identify cards").font(.title2.bold())
                 Spacer()
-                Button("Done") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction)
+                Button("Done") { dismiss() }.buttonStyle(.tonal).keyboardShortcut(.cancelAction).disabled(busy)
             }
             #endif
             HStack {
@@ -221,12 +233,22 @@ struct IdentityReviewView: View {
                     ProgressView(value: Double(progress.done), total: Double(max(progress.total, 1)))
                     Button("Stop") { store.cancelDeviceRead() }.buttonStyle(.tonal)
                 } else if let job = store.jobs.work, job.kind == "identities", job.isRunning {
-                    Text("Reading \(job.done) of \(job.total)")
+                    Text(job.total > 0 ? "Reading \(job.done) of \(job.total)" : "Reading cards…")
                     ProgressView(value: Double(job.done), total: Double(max(job.total, 1)))
-                    if job.cancellable { Button("Stop") { Task { await store.cancelJob(in: .work) } }.buttonStyle(.tonal) }
+                    if job.cancellable {
+                        let source = store.collectionSource
+                        Button(stoppingRead ? "Stopping…" : "Stop") {
+                            stoppingRead = true
+                            Task {
+                                defer { stoppingRead = false }
+                                do { try await store.stopIdentityRead(job, source: source) }
+                                catch { macReadIssue = error.localizedDescription }
+                            }
+                        }.buttonStyle(.tonal).disabled(stoppingRead)
+                    }
                 } else {
-                    Text("\(confirmed) confirmed · \(queue.count) left")
-                    ProgressView(value: Double(confirmed), total: Double(max(1, confirmed + queue.count)))
+                    Text("\(saved) \(local ? "identified" : "confirmed") · \(left) left")
+                    ProgressView(value: Double(saved), total: Double(max(1, saved + left)))
                 }
             }.font(.note.weight(.medium)).monospacedDigit().tint(AppColors.accent)
             FlowLayout(spacing: 8) {
@@ -239,8 +261,10 @@ struct IdentityReviewView: View {
                         Text("\(list.rawValue) (\(set.filter(list.includes).count))").tag(list)
                     }
                 }.pickerStyle(.menu).labelsHidden()
+                if let plan { macReadButton(plan) }
                 if waiting > 0 { readerMenu("Read \(waiting) missing", cardID: nil) }
             }.disabled(busy || correction != nil)
+            if plan != nil { macReadNote }
         }.padding(.horizontal, 16).padding(.vertical, 12).background(AppColors.panelBackground)
     }
 
@@ -332,6 +356,10 @@ struct IdentityReviewView: View {
                     }
                 }
                 if info.item.canRead && info.item.status != .later {
+                    if draft == nil, let plan = store.macIdentityRead(batch: box, item: info.item) {
+                        macReadButton(plan).disabled(!canSave)
+                        if cleanup != nil { macReadNote }
+                    }
                     readerMenu(info.item.read ? "Read again" : "Read this card", cardID: info.item.cardID)
                 }
                 #if os(macOS)
@@ -378,13 +406,47 @@ struct IdentityReviewView: View {
         }.textFieldStyle(.roundedBorder).autocorrectionDisabled()
     }
 
+    private var macReadNote: some View {
+        Text("Apple Vision reads both saved sides on the library Mac. Images stay there. Exact matches are saved and priced from the local guide. Uncertain reads go to review. No scanning or AI grading.")
+            .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func macReadButton(_ plan: MacIdentityRead) -> some View {
+        Button(plan.label) {
+            guard !busy, correction == nil, !plan.single || canSave else { return }
+            busy = true
+            notice = "Starting the read on the library Mac…"
+            undoReceipt = nil
+            Task {
+                defer { busy = false }
+                do {
+                    try await store.readOnMac(plan, batch: box, item: plan.single ? detail?.item : nil)
+                    if store.jobs.work?.isRunning == true {
+                        notice = cleanup == nil ? "" : "Reading on the library Mac. Check Jobs for progress."
+                    } else if store.jobs.work == nil {
+                        notice = "Check the refreshed list and Jobs for the Mac read."
+                    }
+                } catch is CancellationError { notice = "" }
+                catch { notice = ""; macReadIssue = error.localizedDescription }
+            }
+        }
+        .buttonStyle(plan.single ? AppButtonStyle.tonal(.accent) : .primary)
+        .disabled(!store.canRunTools || store.pollDisconnected || macReadIssue != nil)
+        .accessibilityHint("Saves clear matches and prices from the local guide. Other cards stay in review.")
+    }
+
     private func readerMenu(_ label: String, cardID: String?) -> some View {
-        Menu(label) {
-            Button("Read on \(store.deviceReaderName)") { store.stageDeviceIdentities(batch: box, cardID: cardID) }
-            Button("Use library reader") {
-                Task {
-                    do { try await store.readMissingIdentities(batch: box, cardID: cardID) }
-                    catch { problem = error.localizedDescription }
+        let local = store.state.identityQueue?.localReader == true
+        return Menu(label) {
+            Button("Read on \(store.deviceReaderName)\(local ? " for review" : "")") {
+                store.stageDeviceIdentities(batch: box, cardID: cardID)
+            }
+            if store.state.identityQueue?.allowsExternalReader == true {
+                Button(local ? "Use external model" : "Use library reader") {
+                    Task {
+                        do { try await store.readMissingIdentities(batch: box, cardID: cardID) }
+                        catch { problem = error.localizedDescription }
+                    }
                 }
             }
         }.disabled(!store.canRunTools || busy)
@@ -438,7 +500,7 @@ struct IdentityReviewView: View {
             try Task.checkCancellation()
             let result = try await client.identityDetail(requested.cardID, query: requested.query)
             guard !Task.isCancelled && lookup == requested else { return }
-            guard requested.version == result.item.version else {
+            guard requested.cardID == result.item.cardID, requested.version == result.item.version else {
                 problem = "The card changed. Reload it before confirming."
                 return
             }
@@ -474,7 +536,7 @@ struct IdentityReviewView: View {
         let source = store.collectionSource
         let checkedPair = checkedVersion == item.version
         let list = items
-        let index = list.firstIndex(of: item) ?? 0
+        let index = list.firstIndex { $0.matchesDetail(item) } ?? 0
         let next = index + 1 < list.count ? list[index + 1].cardID : index > 0 ? list[index - 1].cardID : ""
         busy = true
         Task {

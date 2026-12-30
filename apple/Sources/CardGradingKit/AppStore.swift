@@ -75,6 +75,7 @@ public final class AppStore: ObservableObject {
         didSet {
             let server = CaptureDestination.endpoint(serverURLString), last = CaptureDestination.endpoint(oldValue)
             if server != last {
+                verifiedReader = nil
                 // each server gets the access token that was entered for it, and never that of another
                 if let last { keptTokens[last] = authToken.isEmpty ? nil : authToken }
                 authToken = server.flatMap { keptTokens[$0] } ?? ""
@@ -185,6 +186,8 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var deviceReadingCardIds: Set<String> = []
 
     // MARK: - Jobs: one lane for the scanner, one for everything else
+
+    @Published var startingMacRead = false
 
     /// The job of each lane: the one that is running there, or the last that did.
     @Published public internal(set) var jobs: LaneJobs = LaneJobs() {
@@ -341,6 +344,7 @@ public final class AppStore: ObservableObject {
     /// The client of the server that the app is set to, kept so that every request goes through
     /// one session and its open connections: the jobs are asked for every second.
     private var keptClient: (server: String, client: APIClient)?
+    private var verifiedReader: (library: String, key: String)?
     var uploadTask: Task<Void, Never>?
     var uploadRetryTask: Task<Void, Never>?
     private var didBootstrap: Bool = false
@@ -350,7 +354,7 @@ public final class AppStore: ObservableObject {
         didSet { finishStateRequest() }
     }
     private(set) var snapshotGeneration = 0
-    private var fetchingState = false
+    private(set) var fetchingState = false
     private var waitingEdits = [CheckedContinuation<Void, Never>]()
     /// How long until the next look whether the server can take the waiting captures (seconds).
     var uploadRetryDelay: Double = AppStore.firstUploadRetry
@@ -395,7 +399,8 @@ public final class AppStore: ObservableObject {
         guideStore: OfflineGuideStore = OfflineGuideStore(),
         uploadQueue: UploadQueue = UploadQueue(),
         userDefaults: UserDefaults = .standard,
-        session: URLSession? = nil
+        session: URLSession? = nil,
+        startDisconnected: Bool = false
     ) {
         self.session = session
         self.cache = cache
@@ -406,15 +411,17 @@ public final class AppStore: ObservableObject {
         self.lookingThroughSet = userDefaults.string(forKey: Keys.lookingThroughSet) ?? ""
         let storedURL = userDefaults.string(forKey: Keys.serverURL)
         #if os(iOS)
-        if let storedURL, storedURL == "http://localhost:8765" || storedURL == "http://127.0.0.1:8765" {
+        if startDisconnected {
+            self.serverURLString = ""
+        } else if let storedURL, storedURL == "http://localhost:8765" || storedURL == "http://127.0.0.1:8765" {
             self.serverURLString = defaultServerURL
         } else {
             self.serverURLString = storedURL ?? defaultServerURL
         }
         #else
-        self.serverURLString = storedURL ?? defaultServerURL
+        self.serverURLString = startDisconnected ? "" : (storedURL ?? defaultServerURL)
         #endif
-        self.authToken = userDefaults.string(forKey: Keys.authToken) ?? ""
+        self.authToken = startDisconnected ? "" : (userDefaults.string(forKey: Keys.authToken) ?? "")
         let storedBox = userDefaults.string(forKey: Keys.scanBatch) ?? ""
         self.scanBatch = CardLogic.boxNameError(storedBox) == nil ? storedBox : ""
         let storedRes = userDefaults.integer(forKey: Keys.scanResolution)
@@ -544,6 +551,7 @@ public final class AppStore: ObservableObject {
         preparedRescan?.job = nil
         keptClient = nil
         aiGradingCardIds = []
+        startingMacRead = false
         deviceReadingCardIds = []
         unsavedPairReviews = [:]
         imageVersions = [:]
@@ -597,6 +605,24 @@ public final class AppStore: ObservableObject {
         return endpoint == CaptureDestination.endpoint(serverURLString)
     }
 
+    #if os(macOS)
+    /// A new local launch can serve an entirely different library at the same address.
+    func openMacReader(at address: String, token: String, confirmed ping: PingInfo) {
+        guard let key = ping.libraryKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              ping.ok, ping.macReaderOnly, !ping.library.isEmpty else { return }
+        if isCurrentServer(address) { leaveServer() }
+        serverURLString = address
+        authToken = token
+        verifiedReader = (ping.library, key)
+    }
+    #endif
+
+    private func acceptsReaderState(_ candidate: AppState) -> Bool {
+        guard let verifiedReader else { return true }
+        return candidate.library == verifiedReader.library && candidate.home?.source.key == verifiedReader.key
+            && candidate.identityQueue?.macReaderOnly == true
+    }
+
     public func bootstrap() async {
         if let bootTask { await bootTask.value; return }
         if didBootstrap { await refresh(); return }
@@ -623,7 +649,7 @@ public final class AppStore: ObservableObject {
         if legacyImageOwner == nil {
             legacyImageOwner = cached?.legacyImageOwner ?? cached?.state.home?.source.key ?? ""
         }
-        guard let cached, isCurrentServer(cached.serverURL) else { return }
+        guard let cached, isCurrentServer(cached.serverURL), acceptsReaderState(cached.state) else { return }
         offlineCopyUnavailable = false
         snapshotGeneration += 1
         state = cached.state
@@ -710,6 +736,9 @@ public final class AppStore: ObservableObject {
         do {
             let fetched = try await client.fetchState()
             guard generation == refreshGeneration, !Task.isCancelled else { return }
+            guard acceptsReaderState(fetched) else {
+                throw APIError.decodeError("The local reader's library or mode changed. Verify the local server in Tools.")
+            }
             await visionEngine.selectSource(scanSource(for: fetched))
             guard generation == refreshGeneration else { return }
             snapshotGeneration += 1

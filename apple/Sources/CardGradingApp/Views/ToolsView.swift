@@ -44,6 +44,14 @@ struct ToolsView: View {
 
     @State private var collectionPage: CollectionPage?
 
+    private var readerOnly: Bool {
+        #if os(macOS)
+        server.runningMacReaderOnly || store.state.identityQueue?.macReaderOnly == true
+        #else
+        store.state.identityQueue?.macReaderOnly == true
+        #endif
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 24) {
@@ -92,7 +100,7 @@ struct ToolsView: View {
                                 .font(.reading).foregroundStyle(AppColors.muted)
                             Button("Add your first card", systemImage: "plus") { store.selectedTab = .scan }
                                 .buttonStyle(.primary)
-                            automaticSteps
+                            if !readerOnly { automaticSteps }
                         }
                     } else {
                         pipelinePanel
@@ -101,7 +109,15 @@ struct ToolsView: View {
 
                 group("Set up", note: "Choose how cards are identified and graded.") {
                     panelGrid {
-                        modelServersPanel
+                        if readerOnly {
+                            SectionCard {
+                                panelHeader(title: "Mac reader only", icon: "text.viewfinder")
+                                Text("External models and automatic identification are off. For eligible saved pairs, open Identify cards and choose Read & price on Mac.")
+                                    .font(.note).foregroundStyle(AppColors.muted)
+                            }
+                        } else {
+                            modelServersPanel
+                        }
                         gradingRulesPanel
                     }
                 }
@@ -384,22 +400,26 @@ struct ToolsView: View {
                 HStack(alignment: .center, spacing: 12) {
                     scopePicker
                     Spacer(minLength: 12)
-                    runEverything(blocked: blocked != nil)
-                        .fixedSize()
+                    if !readerOnly { runEverything(blocked: blocked != nil).fixedSize() }
                 }
                 // (on a phone, and with large type, the button goes under the box and may wrap)
                 VStack(alignment: .leading, spacing: 10) {
                     scopePicker
-                    runEverything(blocked: blocked != nil)
+                    if !readerOnly { runEverything(blocked: blocked != nil) }
                 }
             }
 
-            automaticSteps
+            if !readerOnly { automaticSteps }
 
             if let blocked {
                 Label(blocked, systemImage: store.connectionStatus.isOnline ? "hourglass" : "wifi.slash")
                     .font(.note.weight(.medium))
                     .foregroundStyle(AppColors.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if readerOnly {
+                Label("Review saved pairs in Identify cards. External models and price downloads are off.", systemImage: "desktopcomputer")
+                    .font(.note.weight(.medium))
+                    .foregroundStyle(AppColors.muted)
                     .fixedSize(horizontal: false, vertical: true)
             } else if store.toolsBatch.isEmpty, let waiting, waiting.cards > 0 {
                 Label(
@@ -424,7 +444,7 @@ struct ToolsView: View {
             }
 
             VStack(spacing: 0) {
-                ForEach(Self.steps) { step in
+                ForEach(Self.steps.filter { !readerOnly || $0.id == "measure" || $0.id == "price" }) { step in
                     Divider()
                     stepRow(step, blocked: blocked != nil)
                         .padding(.vertical, 12)
@@ -943,6 +963,8 @@ struct ToolsView: View {
 
     private var priceDataPanel: some View {
         let db = store.state.priceDb
+        let source = priceCSVSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        let download = readerOnly && URLComponents(string: source)?.scheme != nil
         let blocked = !store.canRunTools
 
         return SectionCard {
@@ -966,11 +988,13 @@ struct ToolsView: View {
 
             DisclosureGroup("Import a price guide (CSV)") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("A CSV from SportsCardsPro or PriceCharting: a file on the server, or an address to download it from.")
+                    Text(readerOnly
+                         ? "Use a CSV file on the library Mac. Downloads are off in Mac reader mode."
+                         : "A CSV from SportsCardsPro or PriceCharting: a file on the server, or an address to download it from.")
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                         .fixedSize(horizontal: false, vertical: true)
-                    fieldLabel("File or address")
+                    fieldLabel(readerOnly ? "Local file path" : "File or address")
                     TextField("~/Downloads/price-guide.csv", text: $priceCSVSource)
                         .fieldSurface()
                         #if os(iOS)
@@ -1016,7 +1040,7 @@ struct ToolsView: View {
                         Text("Import the price guide").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.tonal)
-                    .disabled(blocked || priceCSVSource.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(blocked || source.isEmpty || download)
                 }
                 .padding(.top, 8)
             }
@@ -1046,6 +1070,7 @@ struct ToolsView: View {
                 .padding(.top, 8)
             }
             .font(.reading)
+            .disabled(readerOnly)
 
             if blocked, let reason = toolsBlockedReason {
                 Text(reason)
@@ -1285,8 +1310,38 @@ struct ToolsView: View {
     // MARK: - Platform-Specific Connection / Server Panels
 
     #if os(macOS)
+    private var macReaderSetup: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle("Mac reader only for local starts", isOn: $server.macReaderOnly)
+                .font(.reading)
+                .tint(AppColors.accentFill)
+                .disabled(server.status == .starting)
+            if server.macReaderOnly {
+                if server.runningMacReaderOnly {
+                    Text("Mac reader mode confirmed. Wi-Fi sharing and external models are off.")
+                } else {
+                    Text(server.backendMode == .remote
+                         ? "Choose This Mac to set up the library and program, then start the reader. This switch leaves the current connection alone."
+                         : "Apply this choice with Start or Restart. Wi-Fi sharing and external models turn off for that server. The current server stays as it is.")
+                    Text("Use the current checkout’s .venv/bin/card-grading-app and build its release helper from the checkout folder.")
+                    Text("swift build --package-path apple -c release --product CardAtlasReader")
+                        .font(.fine.monospaced()).textSelection(.enabled)
+                }
+                Text("Starting the server leaves saved pairs unread. Choose Identify cards to read and price eligible pairs on this Mac.")
+            } else {
+                Text(server.runningMacReaderOnly
+                     ? "The current server still uses the Mac reader only. A regular local start restores your usual sharing and model settings."
+                     : "Select before starting on This Mac to use the local reader without Wi-Fi sharing or external models.")
+                    .font(.fine)
+            }
+        }
+        .font(.note)
+        .foregroundStyle(AppColors.muted)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
     private var macServerPanel: some View {
-        let isHealthy = server.backendMode == .remote ? store.connectionStatus.isOnline : server.status.isRunning
+        let isHealthy = store.connectionStatus.isOnline && (server.backendMode == .remote || server.status.isRunning)
         return SectionCard(tone: isHealthy ? nil : .warn) {
             HStack {
                 panelHeader(
@@ -1304,6 +1359,7 @@ struct ToolsView: View {
                 )
             }
 
+            macReaderSetup
             fieldLabel("Where the library\u{2019}s server runs")
             Picker("Where the server runs", selection: Binding(
                 get: { server.backendMode },
@@ -1322,7 +1378,7 @@ struct ToolsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(store.changingServerWouldInterruptCapture)
+            .disabled(server.changingServerWouldInterruptJobs(store: store))
 
             if server.backendMode == .remote {
                 Text("The library lives on a server that is always on, such as the CardAtlas container on the NAS. It is reached on the home Wi-Fi, and away from home over Tailscale.")
@@ -1423,17 +1479,19 @@ struct ToolsView: View {
                         .fieldSurface()
                 }
 
-                Toggle("Let the iPhone reach it over Wi-Fi", isOn: $server.shareOnLAN)
-                    .font(.reading)
-                    .tint(AppColors.accentFill)
+                if !server.macReaderOnly {
+                    Toggle("Let the iPhone reach it over Wi-Fi", isOn: $server.shareOnLAN)
+                        .font(.reading)
+                        .tint(AppColors.accentFill)
+                }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    fieldLabel("Access token for other devices (optional)")
-                    SecureField("None: anyone on the Wi-Fi can open the library", text: $server.lanToken)
+                    fieldLabel(server.macReaderOnly ? "Local access token (optional)" : "Access token for other devices (optional)")
+                    SecureField(server.macReaderOnly ? "None" : "None: anyone on the Wi-Fi can open the library", text: $server.lanToken)
                         .fieldSurface()
                 }
 
-                if server.shareOnLAN && !server.lanURLs.isEmpty {
+                if server.shareOnLAN && !server.macReaderOnly && !readerOnly && !server.lanURLs.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("Addresses for the iPhone")
                             .font(.note.weight(.semibold))
@@ -1457,7 +1515,7 @@ struct ToolsView: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Restart the server") {
+                    Button(!server.ownsServer && server.macReaderOnly ? "Start Mac reader server" : "Restart the server") {
                         Task { await server.restart(store: store) }
                     }
                     .buttonStyle(.primary)
@@ -1468,15 +1526,19 @@ struct ToolsView: View {
                     .buttonStyle(.tonal)
                     .disabled(!server.ownsServer)
                 }
-                .disabled(store.changingServerWouldInterruptCapture)
+                .disabled(server.changingServerWouldInterruptJobs(store: store))
+                if server.macReaderOnly, case .error(let issue) = server.status {
+                    Text(issue).font(.note).foregroundStyle(AppColors.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if server.isServerOfOthers {
-                    Text("This server was started in a terminal, or by the app before it was ended by force. It does not use the folder, access token and Wi-Fi setting above. Stop it there or restart the Mac, then press \u{201C}Restart the server\u{201D}.")
+                    Text("This server was started in a terminal, or by the app before it was ended by force. It does not use the local settings above. Stop it where it was started before starting a server here.")
                         .font(.note)
                         .foregroundStyle(AppColors.warn)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                if store.changingServerWouldInterruptCapture {
-                    Text("Finish or cancel the scan before changing the local server.")
+                if server.changingServerWouldInterruptJobs(store: store) {
+                    Text("Finish or stop the active job before changing the local server.")
                         .font(.note).foregroundStyle(AppColors.muted)
                 }
 

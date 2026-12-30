@@ -315,7 +315,7 @@ struct ConditionOverview: View {
         let canMeasure = !card.frontFile.isEmpty && store.connectionStatus.isOnline
         if let action = card.gradeAction(expanded: false) {
             GradeActionButton(action: action, isMeasuring: isMeasuring, perform: perform)
-        } else if canMeasure && card.canRequestAIGrade && !card.hasAIGrade &&
+        } else if !store.macReaderOnly && canMeasure && card.canRequestAIGrade && !card.hasAIGrade &&
                     store.state.grader != nil && store.state.grader?.reachable != false {
             let grading = store.aiGradingCardIds.contains(card.cardId)
             Button { Task { await store.aiGradeCard(card.cardId) } } label: {

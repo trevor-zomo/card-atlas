@@ -119,6 +119,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
     public var feederConfirmation = false
     public var feederReceipts = false
     public var ff680wPilot = false
+    public var macReaderOnly = false
 
     enum CodingKeys: String, CodingKey {
         case ok, app, version, library, host, cards, scanner
@@ -138,6 +139,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         case feederConfirmation = "feeder_confirmation"
         case feederReceipts = "feeder_receipts"
         case ff680wPilot = "ff680w_pilot"
+        case macReaderOnly = "mac_reader_only"
     }
 
     public init(
@@ -184,6 +186,7 @@ public struct PingInfo: Codable, Sendable, Equatable {
         // A malformed answer must never downgrade a server that binds each job to a request.
         if c.contains(.feederReceipts) { feederReceipts = try c.decode(Bool.self, forKey: .feederReceipts) }
         ff680wPilot = (try? c.decode(Bool.self, forKey: .ff680wPilot)) ?? false
+        macReaderOnly = (try? c.decode(Bool.self, forKey: .macReaderOnly)) ?? false
         library = c.decodeFlexibleString(.library)
         host = c.decodeFlexibleString(.host)
         cards = c.decodeFlexibleInt(.cards) ?? 0
