@@ -14,7 +14,8 @@ from test_wide_scan_surround import page
 
 
 @pytest.mark.parametrize("kind", ["backing", "nested", "cool", "actual"])
-def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, kind):
+@pytest.mark.parametrize("version", ["stock-frame-v9", "stock-frame-v10"])
+def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, kind, version):
     app.save_settings(tmp_path, {"auto": False, "notify": False})
     (tmp_path / "images").mkdir()
     if kind == "nested":
@@ -31,7 +32,7 @@ def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, 
     if kind == "actual":
         app_cards.measure_centering(tmp_path, [row], [row])
         assert row["centering_worst"] and not row.get(scan_backing.PRINT_CONFLICT)
-    token = prior_seal(grader.measurement_source(tmp_path, row), row, row, "stock-frame-v9")
+    token = prior_seal(grader.measurement_source(tmp_path, row), row, row, version)
     row[scan_backing.MEASURE_MEDIA] = token
     app.write_catalogue(tmp_path, [], [row])
     before = app.read_catalogue(tmp_path)[1]
@@ -51,7 +52,7 @@ def test_pre_surround_receipt_cannot_keep_a_fictitious_grade_or_guide(tmp_path, 
 
 
 @pytest.mark.parametrize("cut", [True, False])
-@pytest.mark.parametrize("version", ["old", "omitted", "mixed", "prehistory", "current", "malformed"])
+@pytest.mark.parametrize("version", ["old", "previous", "omitted", "mixed", "prehistory", "current", "malformed"])
 def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
     row = _plain_passes(tmp_path, clipped=cut)[0]
     row["status"] = "ok"
@@ -69,7 +70,10 @@ def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
         if version != "current":
             token = prior_seal(grader.measurement_source(tmp_path, row), row, after,
                                "cut-border-v2" if cut else "stock-frame-v9")
-            if version == "malformed":
+            if version == "previous":
+                after[scan_backing.MEASURE_MEDIA] = prior_seal(
+                    grader.measurement_source(tmp_path, row), row, after, "cut-border-v3" if cut else "stock-frame-v10")
+            elif version == "malformed":
                 after[scan_backing.MEASURE_MEDIA] = [token]
             elif version == "mixed":
                 after[scan_backing.MEASURE_MEDIA] += "|" + token
@@ -98,7 +102,8 @@ def test_only_current_single_preview_can_be_applied(tmp_path, cut, version):
         assert app.read_catalogue(tmp_path)[1] == before
 
 
-def test_wide_dark_surround_losing_the_back_outline_retires_an_older_clearance(tmp_path):
+@pytest.mark.parametrize("version", ["stock-frame-v9", "stock-frame-v10"])
+def test_wide_dark_surround_losing_the_back_outline_retires_an_older_clearance(tmp_path, version):
     front = _add_noise(ImageOps.expand(_card_face(size=(1500, 2100), margins=(100,) * 4, photo=True),
                                        28, COOL_BACKING), 1, 91)
     back = _nested_card(ink=(33, 95, 125), bezel=45, bezel_col=(180, 180, 180),
@@ -110,7 +115,7 @@ def test_wide_dark_surround_losing_the_back_outline_retires_an_older_clearance(t
                back_file="images/back.jpg", corners_seen="4", back_corners_seen="4", scan_grade="10",
                centering_worst="50", condition_grade="10", centering_top_bottom="50/50",
                centering_left_right="50/50", corner_wear="0.00", feed_edge_ceilings="[]")
-    row[scan_backing.MEASURE_MEDIA] = prior_seal(grader.measurement_source(tmp_path, row), row, row, "stock-frame-v9")
+    row[scan_backing.MEASURE_MEDIA] = prior_seal(grader.measurement_source(tmp_path, row), row, row, version)
     app.write_catalogue(tmp_path, [], [row])
     before = app.read_catalogue(tmp_path)[1]
     assert evidence_checks.holds(tmp_path, before, grading=True)["old"] in scan_backing.MEASUREMENT_RECHECKS
