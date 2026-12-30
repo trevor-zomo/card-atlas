@@ -30,7 +30,59 @@ private final class EnginePingReply: URLProtocol, @unchecked Sendable {
     }
 }
 
+private final class ReaderJobReply: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        #expect(request.value(forHTTPHeaderField: "X-Card-Mac-Reader-Only") == "1")
+        #expect(request.value(forHTTPHeaderField: "X-Card-Library") == "K")
+        #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+        let fields = [
+            8771: #""mac_reader_only":true,"library":"A","library_key":"K","#,
+            8772: #""mac_reader_only":false,"library":"A","library_key":"K","#,
+            8773: #""mac_reader_only":true,"library":"B","library_key":"K","#,
+            8774: #""mac_reader_only":true,"library":"A","library_key":"J","#,
+            8775: #""mac_reader_only":1,"library":"A","library_key":"K","#,
+        ]
+        let reply = HTTPURLResponse(url: url, statusCode: url.port == 8777 ? 404 : 200,
+                                    httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        let record = "{\(fields[url.port!] ?? "")" + #""app":"card-grading","ok":true,"work":null,"scan":null}"#
+        client?.urlProtocol(self, didLoad: Data(record.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
 struct LocalEnginePingTests {
+    @Test("A verified reader cannot adopt a replacement server or treat its jobs as idle")
+    func verifiedJobs() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ReaderJobReply.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        for port in 8771...8777 {
+            let url = URL(string: "http://127.0.0.1:\(port)")!
+            let client = APIClient(baseURL: url, session: session, libraryKey: "K", library: "A", requiresMacReader: true)
+            let idle = await client.confirmsIdleEngine(requireWork: true)
+            #expect(idle == (port == 8771))
+            do {
+                let result = try await client.fetchJobs()
+                #expect(result != nil && port == 8771)
+            } catch APIError.httpError(409, _) {
+                #expect(port != 8771)
+            }
+            if port == 8771 {
+                let ping = try await client.ping()
+                #expect(ping.macReaderOnly && ping.libraryKey == "K")
+                // Also check that an explicit state refresh and edits carry the pin.
+                _ = try? await client.fetchState()
+                _ = try? await client.cancelJob(lane: .work)
+            }
+        }
+    }
     @Test("The local engine probe requires a fresh direct response")
     func directOnly() async throws {
         let configuration = URLSessionConfiguration.ephemeral

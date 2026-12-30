@@ -28,6 +28,16 @@ private struct ErrorEnvelope: Decodable {
 /// launch. A timeout or a dropped reply could belong to an occupied listener.
 struct LocalConnectionRefused: Error {}
 
+private struct ReaderSessionStamp: Decodable {
+    let library: String
+    let libraryKey: String
+    let readerOnly: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case library, libraryKey = "library_key", readerOnly = "mac_reader_only"
+    }
+}
+
 private struct RestoredScan: Decodable {
     let name: String
     enum CodingKeys: String, CodingKey { case restored }
@@ -154,11 +164,13 @@ public struct APIClient: Sendable {
     public let token: String?
     let libraryKey: String?
     let library: String?
+    let requiresMacReader: Bool
     private let session: URLSession
 
     public init(baseURL: URL, token: String? = nil, session: URLSession? = nil,
-                libraryKey: String? = nil, library: String? = nil) {
+                libraryKey: String? = nil, library: String? = nil, requiresMacReader: Bool = false) {
         self.baseURL = baseURL
+        self.requiresMacReader = requiresMacReader
         self.libraryKey = libraryKey
         self.library = library
         let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -227,7 +239,15 @@ public struct APIClient: Sendable {
         if let timeout { req.timeoutInterval = timeout }
         // An in-flight request still belongs to the snapshot that created this client.
         // Discovery and an explicit refresh must be able to see a replacement library.
-        if let libraryKey, path != "/api/ping", path != "/api/state" {
+        if requiresMacReader {
+            guard let libraryKey, !libraryKey.isEmpty, let library, !library.isEmpty else {
+                throw APIError.invalidURL("Select the original Mac reader library first.")
+            }
+            req.setValue("1", forHTTPHeaderField: "X-Card-Mac-Reader-Only")
+            req.setValue(libraryKey, forHTTPHeaderField: "X-Card-Library")
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        } else if let libraryKey, path != "/api/ping", path != "/api/state" {
             req.setValue(libraryKey, forHTTPHeaderField: "X-Card-Library")
         }
         if let token {
@@ -286,8 +306,9 @@ public struct APIClient: Sendable {
                                        localProbe: Bool = false) async throws -> T {
         let data: Data
         let response: URLResponse
+        let policy = delegate ?? (requiresMacReader ? FeederRedirectPolicy() : nil)
         do {
-            (data, response) = try await session.data(for: request, delegate: delegate)
+            (data, response) = try await session.data(for: request, delegate: policy)
         } catch let error as URLError where localProbe && error.code == .cannotConnectToHost {
             throw LocalConnectionRefused()
         } catch {
@@ -296,13 +317,19 @@ public struct APIClient: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw APIError.networkError("Unexpected response from server")
         }
-        if delegate is FeederRedirectPolicy, http.url != request.url {
+        if policy is FeederRedirectPolicy, http.url != request.url {
             throw APIError.networkError("The library server changed.")
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             let msg = (try? JSONDecoder().decode(ErrorEnvelope.self, from: data).error)
                 ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw APIError.httpError(http.statusCode, msg)
+        }
+        if requiresMacReader, let path = request.url?.path, path.hasSuffix("/api/ping") || path.hasSuffix("/api/jobs") {
+            guard let reply = try? JSONDecoder().decode(ReaderSessionStamp.self, from: data),
+                  reply.readerOnly, reply.libraryKey == libraryKey, reply.library == library else {
+                throw APIError.httpError(409, "Check the original Mac reader and library in Tools.")
+            }
         }
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -344,6 +371,7 @@ public struct APIClient: Sendable {
             let snapshot: JobsSnapshot = try await sendJSON(path: "/api/jobs", timeout: 8)
             return snapshot
         } catch APIError.httpError(404, _) {
+            if requiresMacReader { throw APIError.httpError(409, "Check the original Mac reader in Tools.") }
             return nil
         }
     }

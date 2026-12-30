@@ -185,7 +185,7 @@ extension AppStore {
     }
 
     /// Use the current library response, independent of a preference for the next launch.
-    public var macReaderOnly: Bool { state.identityQueue?.macReaderOnly == true }
+    public var macReaderOnly: Bool { requiresMacReader || state.identityQueue?.macReaderOnly == true }
 
     func externalServiceAllowed() -> Bool {
         if macReaderOnly {

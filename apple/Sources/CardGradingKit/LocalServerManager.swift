@@ -487,7 +487,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
             return true
         }
         if plan.macReaderOnly {
-            ownedClient = store.engineControlClient(at: client.baseURL, token: plan.token)
+            ownedClient = store.engineControlClient(at: client.baseURL, token: plan.token, reader: ping)
             readerStore = store
             store.openMacReader(at: plan.address, token: plan.token, confirmed: ping)
         }

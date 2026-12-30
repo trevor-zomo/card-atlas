@@ -118,6 +118,7 @@ public struct AppState: Codable, Sendable, Equatable {
     public var guidedRescans = false
     public var rescanSession: RescanSession?
     public var identityQueue: IdentityQueue?
+    public var macReaderOnly: Bool?
     public var home: LibraryHome?
     public var recentActivity: LibraryActivity?
     public var scanRepairs: [RepairItem]?
@@ -145,6 +146,7 @@ public struct AppState: Codable, Sendable, Equatable {
         case staleMeasurements = "stale_measurements", staleByBatch = "stale_by_batch"
         case rescanCenter = "rescan_center"
         case guidedRescans = "guided_rescans", rescanSession = "rescan_session", identityQueue = "identity_queue"
+        case macReaderOnly = "mac_reader_only"
         case home, recentActivity = "activity", scanRepairs = "scan_repairs"
         case guideVersion = "guide_version"
     }
@@ -213,6 +215,7 @@ public struct AppState: Codable, Sendable, Equatable {
         guidedRescans = c.decodeFlexibleBool(.guidedRescans, default: c.contains(.rescanSession))
         rescanSession = try c.decodeIfPresent(RescanSession.self, forKey: .rescanSession)
         identityQueue = try c.decodeIfPresent(IdentityQueue.self, forKey: .identityQueue)
+        macReaderOnly = try c.decodeIfPresent(Bool.self, forKey: .macReaderOnly)
         home = try c.decodeIfPresent(LibraryHome.self, forKey: .home)
         recentActivity = try c.decodeIfPresent(LibraryActivity.self, forKey: .recentActivity)
         scanRepairs = try c.decodeIfPresent([RepairItem].self, forKey: .scanRepairs)

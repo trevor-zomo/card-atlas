@@ -337,14 +337,16 @@ public final class AppStore: ObservableObject {
     private let session: URLSession?
 
     #if os(macOS)
-    func engineControlClient(at url: URL, token: String) -> APIClient {
-        APIClient(baseURL: url, token: token, session: session)
+    func engineControlClient(at url: URL, token: String, reader: PingInfo? = nil) -> APIClient {
+        APIClient(baseURL: url, token: token, session: session, libraryKey: reader?.libraryKey,
+                  library: reader?.library, requiresMacReader: reader != nil)
     }
     #endif
     /// The client of the server that the app is set to, kept so that every request goes through
     /// one session and its open connections: the jobs are asked for every second.
     private var keptClient: (server: String, client: APIClient)?
     private var verifiedReader: (library: String, key: String)?
+    var requiresMacReader: Bool { verifiedReader != nil }
     var uploadTask: Task<Void, Never>?
     var uploadRetryTask: Task<Void, Never>?
     private var didBootstrap: Bool = false
@@ -445,13 +447,14 @@ public final class AppStore: ObservableObject {
     public var client: APIClient? {
         guard let url = APIClient.normalizeURLString(serverURLString) else { return nil }
         let server = "\(url.absoluteString)|\(authToken)"
-        let key = state.home?.source.key
-        let library = state.library.isEmpty ? nil : state.library
+        let key = verifiedReader?.key ?? state.home?.source.key
+        let library = verifiedReader?.library ?? (state.library.isEmpty ? nil : state.library)
         if let keptClient, keptClient.server == server, keptClient.client.libraryKey == key,
-           keptClient.client.library == library {
+           keptClient.client.library == library, keptClient.client.requiresMacReader == requiresMacReader {
             return keptClient.client
         }
-        let made = APIClient(baseURL: url, token: authToken, session: session, libraryKey: key, library: library)
+        let made = APIClient(baseURL: url, token: authToken, session: session, libraryKey: key, library: library,
+                             requiresMacReader: requiresMacReader)
         keptClient = (server, made)
         return made
     }
@@ -618,9 +621,13 @@ public final class AppStore: ObservableObject {
     #endif
 
     private func acceptsReaderState(_ candidate: AppState) -> Bool {
+        let identity = candidate.identityQueue
+        guard requiresMacReader || candidate.macReaderOnly == true || identity?.macReaderOnly == true else { return true }
+        guard candidate.macReaderOnly == true, identity?.macReaderOnly == true, identity?.localReader == true,
+              identity?.externalReader == false, !candidate.library.isEmpty, let key = candidate.home?.source.key,
+              !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         guard let verifiedReader else { return true }
-        return candidate.library == verifiedReader.library && candidate.home?.source.key == verifiedReader.key
-            && candidate.identityQueue?.macReaderOnly == true
+        return candidate.library == verifiedReader.library && key == verifiedReader.key
     }
 
     public func bootstrap() async {
@@ -741,6 +748,9 @@ public final class AppStore: ObservableObject {
             }
             await visionEngine.selectSource(scanSource(for: fetched))
             guard generation == refreshGeneration else { return }
+            if fetched.macReaderOnly == true, let key = fetched.home?.source.key {
+                verifiedReader = (fetched.library, key)
+            }
             snapshotGeneration += 1
             state = fetched
             noteLibraryVisit()

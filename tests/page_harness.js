@@ -198,6 +198,125 @@ function acknowledgeFeed() {
   assert.ok($("feed-recovery").hidden && !kept["cards.pendingFeeder"] && !dialog.open);
 }
 
+// Reuse one address for several listeners. No route in this test leaves the stand-in.
+async function checkMacSession(initial, external) {
+  const bundle = require("node:zlib").gunzipSync(fs.readFileSync(path.join(staticDir,"compiled/app.js.gz"))).toString("utf8");
+  const copy = data => JSON.parse(JSON.stringify(data));
+  const reply = (data,status=200) => ({ok:status===200,status,json:async () => copy(data)});
+  function newTab(fetch) {
+    const nodes = new Map(), $ = id => nodes.get(id) || nodes.set(id, element(id)).get(id);
+    const tab = {console, fetch, crypto:page.crypto, localStorage:page.localStorage, location:{hash:"#tools"},
+      history:page.history, addEventListener() {}, scrollTo() {}, setTimeout() {}, clearTimeout() {},
+      document:{...page.document,getElementById:$,querySelectorAll:() => [],querySelector:() => null,addEventListener() {}}};
+    tab.window = tab;
+    vm.createContext(tab);
+    const run = script => vm.runInContext(script,tab);
+    run(bundle);
+    return {run,$};
+  }
+  const original = copy(initial), key = original.home.source.key;
+  const work = {number:7, kind:"identities", lane:"work", name:"Read on this Mac", state:"running",
+    request_id:"mac:" + "a".repeat(32), cancellable:true, done:1, total:2, log:[]};
+  original.jobs.work = work;
+  original.cards[0].price_ungraded = "2.50";
+  original.reader = original.grader = {reachable:null};
+  const active = {...original.jobs, queue:original.queue, mac_reader_only:true, library_key:key, library:original.library};
+  const terminal = {...active, work:{...work,state:"done",message:"Different session"}};
+  let next = original, jobs = active, hold, blocked = false;
+  const calls = [];
+  const {run,$} = newTab(async (path, options = {}) => {
+    calls.push({path,headers:options.headers});
+    if (blocked) return reply({library_changed:true,error:"Library changed"},409);
+    if (hold && path === "/api/state") return new Promise(hold);
+    if (path === "/api/jobs" || path === "/api/ping") return reply(jobs);
+    return reply(path === "/api/state" ? next : {});
+  });
+  await settled();
+  const check = () => {
+    assert.ok(run("disconnected() && libraryChanged"));
+    assert.match($("connection-status").textContent,/Mac reader only.*reload/i);
+    assert.equal(run("state.home.source.key"), key);
+    assert.equal(run("state.library"), original.library);
+    assert.equal(run("state.cards[0].price_ungraded"), "2.50");
+    assert.equal(run("lanes.work.state"), "running");
+    assert.equal(run("state.mac_reader_only"),true);
+    assert.ok($("review-on-mac").disabled);
+    for (const id of external) assert.ok($(id).hidden,id);
+  };
+  const resume = async () => {
+    jobs = active;
+    next = original;
+    blocked = false;
+    const count = calls.length;
+    await run("tick()");
+    await assert.rejects(run('api("/api/settings",{fee:99})'), /Mac reader only/);
+    assert.equal(calls.length,count);
+    await $("reconnect").onclick();
+    assert.ok(!run("disconnected()"));
+    assert.ok($("connection-notice").hidden);
+  };
+  assert.ok(run('busy("work") && !disconnected()'));
+  await run("tick()");
+  assert.ok(!run("disconnected()"));
+  // A working key alone cannot show a new server's jobs, cards or prices.
+  for (const change of [{mac_reader_only:false},{mac_reader_only:"true"},{mac_reader_only:undefined},
+        {library_key:"other"},{library:"/moved"},{library:undefined},{library_key:undefined}]) {
+    jobs = {...terminal,...change};
+    await run("tick()");
+    check();
+    await resume();
+  }
+  for (const change of [{mac_reader_only:false},{mac_reader_only:undefined},{mac_reader_only:1},
+        {library:"/moved"},{home:{source:{key:"other"}}},{identity_queue:{...original.identity_queue,external_reader:true}},
+        {identity_queue:{...original.identity_queue,mac_reader_only:undefined}}]) {
+    next = {...original,cards:[{...original.cards[0],price_ungraded:"99.99"}],...change};
+    await assert.rejects(run("refresh()"), /Mac reader only/);
+    check();
+    await $("reconnect").onclick();
+    check();
+    await resume();
+  }
+  // A delayed snapshot from before the mismatch must not silently resume this tab.
+  let resolve;
+  hold = send => { resolve = send; };
+  const earlier = run("refresh()");
+  hold = null;
+  blocked = true;
+  await run("tick()");
+  check();
+  resolve(reply(original));
+  await assert.rejects(earlier);
+  check();
+  await resume();
+  jobs = {...terminal,mac_reader_only:false};
+  await assert.rejects(run('api("/api/ping")'));
+  check();
+  await resume();
+  assert.ok(calls.every(({path}) => ["/api/state","/api/ping","/api/jobs"].includes(path)),JSON.stringify(calls));
+  for (const {headers} of calls.slice(1)) {
+    assert.equal(headers?.["X-Card-Library"],key);
+    assert.equal(headers?.["X-Card-Mac-Reader-Only"],"1");
+  }
+  // A deliberate new page can use normal mode and still change libraries while idle.
+  const regular = copy(original);
+  regular.jobs.work = null;
+  regular.mac_reader_only = regular.identity_queue.mac_reader_only = false;
+  regular.identity_queue.external_reader = true;
+  const regularCalls = [];
+  const fresh = newTab(async (path,options) => {
+    regularCalls.push({path,headers:options.headers});
+    return reply(path === "/api/state" ? regular : {reachable:true});
+  });
+  await settled();
+  for (const id of external) assert.equal(fresh.$(id).hidden,false,id);
+  assert.ok(fresh.$("review-on-mac").hidden && fresh.$("manual-reader").hidden);
+  regular.home.source.key = "normal-replacement";
+  await fresh.run("refresh()");
+  assert.equal(fresh.run("state.home.source.key"),regular.home.source.key);
+  assert.ok(regularCalls.some(({path}) => path.startsWith("/api/reader?")));
+  assert.ok(regularCalls.every(({headers}) => !headers?.["X-Card-Mac-Reader-Only"]));
+}
+
 // Re-evaluate the real bundle in a new tab. Only browser storage and the
 // simulated server survive a reload, including a reload during the POST.
 async function reloadWithFeedReminder(wrongLibrary = false) {
@@ -5078,11 +5197,16 @@ function checkGuideTitles(run) {
     assert.ok(!button(filters,"batch") && !button(body,"single"));
     assert.equal(posts.length, sent);
     modal.close();
+    await checkMacSession(live, external);
     live.mac_reader_only = queue.mac_reader_only = false;
     queue.external_reader = true;
-    await run("refresh()");
-    for (const id of external) assert.equal($(id).hidden, false, id);
-    assert.ok($("review-on-mac").hidden && $("manual-reader").hidden);
+    await assert.rejects(run("refresh()"), /Mac reader only/);
+    assert.ok(run("libraryChanged && state.mac_reader_only"));
+    for (const id of external) assert.equal($(id).hidden, true, id);
+    live.mac_reader_only = queue.mac_reader_only = true;
+    queue.external_reader = false;
+    await $("reconnect").onclick();
+    assert.ok(run("!disconnected() && state.mac_reader_only"));
     for (const {url, options} of posts) {
       assert.equal(url, "/api/identities/local/v1");
       assert.equal(options.method, "POST");

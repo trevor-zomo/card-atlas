@@ -81,6 +81,11 @@ const pilotCounts = [1, 3, 4, 5, 10];
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
 let awaitingState = false, libraryChanged = false;
+// Keep this tab's Mac-only choice across restarts, including at the same URL.
+let macSession = null;
+const macSessionNotice = "This tab requires the original library in Mac reader only mode. Restore it and retry, or reload to open the current server.";
+const macHeaders = () => macSession
+  ? {"X-Card-Mac-Reader-Only":"1", "X-Card-Library":macSession.key} : {};
 // the first answer is still on its way: after a start the server has a large library to read first
 let opening = false;
 const disconnected = () => awaitingState || libraryChanged || signInPaused || pollErrors >= 3;
@@ -150,7 +155,7 @@ function signIn() {
       form.reset();
       try {
         const response = await fetch("/api/session", {
-          method: "POST", headers: {Authorization: "Bearer " + token}, credentials: "same-origin"
+          method: "POST", headers: {Authorization: "Bearer " + token, ...macHeaders()}, credentials: "same-origin"
         });
         if (!response.ok) throw new Error("Check the server token and try again.");
         dialog.close();
@@ -192,14 +197,19 @@ async function requestJSON(path, opts, cache = null) {
   if (physical && window.AbortSignal?.timeout) opts.signal = AbortSignal.timeout(30000);
   // Only the state request can select a new library. A poll for a different
   // library must not finish an upload, rescan or review from this tab.
+  const session = macSession;
   const key = state.home?.source?.key;
-  if (key && path !== "/api/state") {
+  if (session) {
+    if (libraryChanged && path !== "/api/state") throw new Error(macSessionNotice);
+    opts.headers = {...opts.headers, ...macHeaders()};
+  } else if (key && path !== "/api/state") {
     opts.headers = {...opts.headers, "X-Card-Library": key};
   }
   const previous = cache?.entry;
   const revalidate = key && previous?.library === key && previous.path === path;
   if (revalidate) opts.headers = {...opts.headers, "If-None-Match":previous.tag};
   const checkLibrary = () => {
+    if (session !== macSession) throw new Error(macSessionNotice);
     if (key && path !== "/api/state" && key !== state.home?.source?.key)
       throw new Error("The library changed while this request was in progress.");
   };
@@ -217,6 +227,13 @@ async function requestJSON(path, opts, cache = null) {
   }
   const data = await response.json().catch(() => ({ error: response.statusText }));
   checkLibrary();
+  // Check the listener before publishing even a terminal job or accepting its capabilities.
+  if (session && response.ok && (path === "/api/jobs" || path === "/api/ping") &&
+      (!validEnvelope(data) || data.mac_reader_only !== true || data.library_key !== session.key ||
+        data.library !== session.library)) {
+    holdLibrary();
+    throw new Error(macSessionNotice);
+  }
   // The answer broke off on its way. Its remains must not pass for a library, nor for a change that was confirmed
   if (response.ok && data?.error !== undefined) throw new TypeError("The connection was lost. Try again.");
   if (data?.library_changed && key === state.home?.source?.key) holdLibrary();
@@ -805,22 +822,39 @@ async function refreshAfterSave(message = "Saved") {
 }
 
 function hasLibraryWork() {
-  return selected || selectedIds.size || cardEdits.size || preparedRescan || photos.length || protectedImport("folder") ||
+  return !!macSession || selected || selectedIds.size || cardEdits.size || preparedRescan || photos.length || protectedImport("folder") ||
     feedReview || feedPosting || feedWatch || sameFeedLibrary(feedRecovery) || protectedRetries.size ||
     document.querySelector("dialog[open]") || document.activeElement?.matches("input, textarea, select");
 }
 function holdLibrary() {
   libraryChanged = refreshPending = true;
+  if (macSession) {
+    // Discard requests already in flight, even if the original server comes back.
+    macSession = {...macSession};
+    appliedRequest = ++stateRequest;
+  }
   cancelFeedReview();
   renderConnection();
   gate();
 }
 
-async function refresh() {
+async function refresh(retry = false) {
+  if (macSession && libraryChanged && !retry) throw new Error(macSessionNotice);
   const request = ++stateRequest;
   const snapshot = await api("/api/state");
   await new Promise(unlessHeld);
   if (request < appliedRequest) return;
+  const key = snapshot?.home?.source?.key, identity = snapshot?.identity_queue;
+  const local = snapshot?.mac_reader_only === true;
+  if (macSession || local || identity?.mac_reader_only === true) {
+    if (!local || identity?.mac_reader_only !== true || identity.local_reader !== true ||
+        identity.external_reader !== false || typeof key !== "string" || !key.trim() ||
+        typeof snapshot.library !== "string" || !snapshot.library.trim() ||
+        (macSession && (key !== macSession.key || snapshot.library !== macSession.library))) {
+      holdLibrary();
+      throw new Error(macSessionNotice);
+    }
+  }
   if (!validEnvelope(snapshot) || (snapshot.jobs && !validEnvelope(snapshot.jobs))) {
     cancelFeedReview(changedPass);
     interruptFeed();
@@ -847,6 +881,7 @@ async function refresh() {
     activeSet = null;
   }
   if (previous !== incoming || state.library !== snapshot.library || snapshot.scanner !== true) resetScanners();
+  if (local && !macSession) macSession = {key, library:snapshot.library};
   libraryChanged = false;
   state = snapshot;
   rememberVisit();

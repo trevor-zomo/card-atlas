@@ -677,6 +677,7 @@ struct LanesTests {
     @MainActor @Test("Cached and fresh cards must belong to the verified local reader even if its port is reused")
     func macIdentityReaderState() async throws {
         let source = macLibrary(["A"], flags: #""local_reader":true,"external_reader":false,"mac_reader_only":true,"#)
+            .replacingOccurrences(of: #""library":"cards""#, with: #""library":"cards","mac_reader_only":true"#)
         let address = "http://127.0.0.1:8765"
         for (folder, key, matches) in [("cards", "K", true), ("other", "K", false), ("cards", "J", false)] {
             try await withStore { store in
@@ -698,6 +699,17 @@ struct LanesTests {
                 #expect(store.connectionStatus.isOnline == matches)
                 #expect(store.state.cards.count == (matches ? 1 : 0))
                 let mixed = source.replacingOccurrences(of: #""mac_reader_only":true"#, with: #""mac_reader_only":false"#)
+                let contradictory = [
+                    source.replacingOccurrences(of: #""external_reader":false"#, with: #""external_reader":true"#),
+                    source.replacingOccurrences(of: #""local_reader":true"#, with: #""local_reader":false"#),
+                    source.replacingOccurrences(of: #""library":"cards","mac_reader_only":true"#, with: #""library":"cards""#)
+                ]
+                for broken in contradictory {
+                    LaneServer.handler = { _, _, _ in (200, broken) }
+                    await store.refresh()
+                    #expect(!store.connectionStatus.isOnline)
+                    #expect(store.macReaderOnly && store.client?.requiresMacReader == true)
+                }
                 LaneServer.handler = { _, _, _ in (200, mixed) }
                 await store.refresh()
                 #expect(!store.connectionStatus.isOnline)

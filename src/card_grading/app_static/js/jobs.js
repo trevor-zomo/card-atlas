@@ -210,6 +210,7 @@ function renderConnection() {
   $("reconnect").hidden = opening;
   $("connection-status").textContent = signInPaused ? "Sign in to open your library."
     : opening ? "Opening your library…"
+    : macSession && libraryChanged ? macSessionNotice
     : libraryChanged ? "This address now serves a different library. Reconnect to the original library to finish your changes."
     : awaitingState ? "Can’t reach your library. Check that CardAtlas is running. We’ll keep trying."
     : "Connection lost. You’re seeing the last saved library. We’ll keep trying.";
@@ -229,7 +230,7 @@ function deferPassRefresh() {
   refreshPending = true;
 }
 async function tick(retry = false) {
-  if (polling || signInPaused) return;
+  if (polling || signInPaused || (macSession && libraryChanged && !retry)) return;
   const poll = polling = {};
   clearTimeout(pollTimer);
   try {
@@ -240,9 +241,10 @@ async function tick(retry = false) {
     if (polling !== poll) return;
     let read = retry || disconnected() || (refreshPending && !passRunning(lanes.scan));
     if (!read) {
+      const session = macSession;
       const jobs = await api("/api/jobs");
       await new Promise(unlessHeld);   // (it moves on what is said in the dialogs, next to their buttons)
-      if (polling !== poll) return;
+      if (polling !== poll || session !== macSession) return;
       const wasRunning = passRunning(lanes.scan);
       const changed = adopt(jobs);
       // Progress, Stop and the load decision all come from jobs. Save the full
@@ -253,7 +255,7 @@ async function tick(retry = false) {
     }
     if (read) {
       refreshPending = true;
-      await refresh();
+      await refresh(retry);
       if (polling !== poll) return;
       if (first) {
         settle();
