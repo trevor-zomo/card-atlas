@@ -288,7 +288,9 @@ def test_guided_protect_missing_target_retry_and_same_limit(library, monkeypatch
     assert act(api, same, "accept")["accepted"] == 1
     row = app.read_catalogue(api.library)[1][0]
     assert row["corners_seen"] == "4"
-    assert not measurement_review.active(row, measurement_review.queue_records(api.library)["1"])
+    records = measurement_review.queue_records(api.library)
+    assert set(records) == {"2", "3"}
+    assert not measurement_review.active(row, records.get("1", {}))
 
 
 def test_guided_read_keep_separate_and_replaced_original(library):
@@ -364,7 +366,9 @@ def test_guided_ready_rechecks_pull_after_an_independent_link(library, monkeypat
     assert api.update_card("4", {"duplicate": "rescan"})["measurement_run"]["saved"] == 1
     original = app.read_catalogue(api.library)[1][0]
     assert original["corners_seen"] == original["back_corners_seen"] == "4"
-    assert not measurement_review.active(original, measurement_review.queue_records(api.library)["1"])
+    records = measurement_review.queue_records(api.library)
+    assert set(records) == {"2", "3"}
+    assert not measurement_review.active(original, records.get("1", {}))
     with pytest.raises(app.ApiError):
         rescan_center.prepare(api.library, dict(batch="a", second_look=True, rescan_target="1",
                                                 rescan_step=shown["step"]), feeder_settings=api.settings())

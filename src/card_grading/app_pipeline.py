@@ -379,6 +379,7 @@ class PipelineMixin:
             current = measurement_review.initial_sources(self.library, rows, set(results))
             valid = {cid for cid in current if current[cid] == sources.get(cid)}
             valid.difference_update(evidence_checks.holds(self.library, rows, valid))
+            valid.difference_update(measurement_review.pending_checks(self.library, rows, valid, cached=False))
             # An edit, a linked scan or a review may have finished while the images were being measured.
             if not valid:
                 return 0

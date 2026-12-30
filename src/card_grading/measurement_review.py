@@ -53,7 +53,7 @@ _REQUEST_FIELDS = (
     "reason", "locations", "priority", "limit", "revision", "manual",
     "grading_hold", "hold_run", "image", "binding", "signature", "group",
 )
-_HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request")
+_HIDDEN_CHANGE_FIELDS = ("signature", "before", "after", "_retired_request", "_retired_record", "_restored_request")
 ACTIONS = {"apply": ("pending", "saved"), "undo": ("saved", "undone"), "dismiss": ("pending", "dismissed")}
 STATES = ("pending", "protected", "saved", "undone", "dismissed")
 REMEASURE_CUT = ("The linked preview cannot verify the printed border on a clipped pass. "
@@ -572,6 +572,19 @@ def requests(library: Path, rows: list[dict]) -> dict[str, dict]:
     }
 
 
+def pending_checks(library: Path, rows: list[dict], wanted: set[str], *, cached: bool = True) -> set[str]:
+    """Automatic measurements must not clear an operator's open request, even for an unrated card."""
+    if not wanted:
+        return set()
+    records = queue_records(library)
+    ids = {cid for cid in wanted if records.get(cid, {}).get("reason")}
+    if not ids:
+        return set()
+    groups = _groups(rows)
+    return {cid for cid in ids if cid in groups
+            and active(groups[cid][0], records[cid], library=library, group=groups[cid], cached=cached)}
+
+
 def save_record(db, cid: str, record: dict) -> None:
     db.execute("INSERT OR REPLACE INTO rescan_queue VALUES (?, ?)", (cid, json.dumps(record)))
 
@@ -650,46 +663,53 @@ def clear_requests(db, card_ids) -> None:
         _clear_request(db, cid)
 
 
-def _clear_request(db, cid: str) -> dict:
+def _clear_request(db, cid: str, *, retiring: dict | None = None) -> None:
     """Retire just the measurement request, keeping the card's physical pull-list state."""
     row = db.execute("SELECT record FROM rescan_queue WHERE card_id=?", (cid,)).fetchone()
     if not row:
-        return {}
+        return
     record = _decision_data(row[0], dict)
     retired = {k: record.pop(k) for k in _REQUEST_FIELDS if k in record}
     if not retired:
-        return {}
+        return
     if "stamp" in record:
         retired["stamp"] = record["stamp"]
-    if record:
+    if retiring is not None:
+        # Earlier activity guards hash the original serialized record, including
+        # key order. Keep it privately so undo can restore an unchanged record exactly.
+        retiring["_retired_record"] = row[0]
+        retiring["_retired_request"] = retired
+    if record.keys() - {"stamp"}:
         save_record(db, cid, record)
     else:
         db.execute("DELETE FROM rescan_queue WHERE card_id=?", (cid,))
-    return retired
 
 
 def _retire_request(db, change: dict, was_active: bool) -> None:
-    """Only a request still in effect at apply time may be restored on undo."""
-    retired = _clear_request(db, change["card_id"])
-    if was_active and retired:
-        change["_retired_request"] = retired
+    """Leave inactive records bound to their original image edit and its undo guard."""
+    if was_active:
+        _clear_request(db, change["card_id"], retiring=change)
 
 
 def _restore_retired_request(db, change: dict) -> None:
     """Restore a queue request retired when this measurement review was applied."""
     retired = change.pop("_retired_request", None)
+    original = change.pop("_retired_record", None)
     if not isinstance(retired, dict) or not retired:
         return
     cid = change["card_id"]
     row = db.execute("SELECT record FROM rescan_queue WHERE card_id=?", (cid,)).fetchone()
     current = _decision_data(row[0], dict) if row else {}
-    if current.get("reason"):
-        return
     stamp = retired.get("stamp")
-    if stamp and current.get("stamp") and current["stamp"] != stamp:
-        return
+    if current.get("reason") or (stamp and current.get("stamp") and current["stamp"] != stamp):
+        raise ApiError("A newer scan request changed this review. Check the rescan list.", HTTPStatus.CONFLICT)
     restored = current | retired
-    save_record(db, cid, restored)
+    if original and _decision_data(original, dict) == restored:
+        db.execute("INSERT OR REPLACE INTO rescan_queue VALUES (?, ?)", (cid, original))
+    else:
+        # An intervening change of physical storage takes precedence.
+        save_record(db, cid, restored)
+    change["_restored_request"] = True
 
 
 def _record_protected(db, run: dict, groups: dict, *, library: Path | None = None,
@@ -737,9 +757,13 @@ def _check(library: Path, change: dict, group: list[dict], undo_id: str = "", *,
     # A later protected attempt can leave every saved measurement unchanged.
     # Neither an old preview nor undo can clear that newer warning.
     if group:
-        current = _hold_id(group[0], queue_records(library) if records is None else records,
-                           library=library, group=group, cached=listing)
-        if current != ("" if undo_id else change.get("hold_run", "")):
+        records = queue_records(library) if records is None else records
+        if undo_id:
+            changed = active(group[0], records.get(change["card_id"], {}), library=library, group=group, cached=listing)
+        else:
+            changed = (_hold_id(group[0], records, library=library, group=group, cached=listing)
+                       != change.get("hold_run", ""))
+        if changed:
             raise ApiError("A newer measurement check changed this review. Preview it again.", HTTPStatus.CONFLICT)
     if ({r["card_id"]: _snapshot(r) for r in group} != expected
             or _signature(library, group, cached=listing) != change["signature"]):
@@ -758,7 +782,8 @@ def _assign(change: dict, group: list[dict], run_id: str, undo: bool = False) ->
         grader.bind_legacy_estimate(row)
         if undo:
             row.update(change["before"][row["card_id"]])
-            _mark_first_undo(row, run_id)
+            if not change.get("_retired_request"):
+                _mark_first_undo(row, run_id)
         else:
             row.update(change["after"], measurement_revision=run_id)
     change["state"] = "undone" if undo else "saved"
@@ -948,7 +973,7 @@ def _kept_decisions(library: Path, wanted: set[str]):
                         or not change.get("signature") or not isinstance(change.get("before"), dict)
                         or not change["before"] or not all(isinstance(v, dict) for v in change["before"].values())):
                     continue
-                if change["state"] == "undone":
+                if change["state"] == "undone" and not change.get("_restored_request"):
                     for before in change["before"].values():
                         _mark_first_undo(before, run_id)
                 yield change

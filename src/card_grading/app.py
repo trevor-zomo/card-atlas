@@ -565,6 +565,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
                          and not grader.completed(row)
                          and row["card_id"] not in gave_up_grading],
         }
+        if candidates[STEP_MEASURE]:
+            paused = measurement_review.pending_checks(
+                self.library, rows, {r["card_id"] for r in candidates[STEP_MEASURE]})
+            candidates[STEP_MEASURE] = [r for r in candidates[STEP_MEASURE] if r["card_id"] not in paused]
         if holds is None:
             ids = {r["card_id"] for group in candidates.values() for r in group}
             holds = evidence_checks.holds(self.library, rows, ids, grading=True) if ids else {}

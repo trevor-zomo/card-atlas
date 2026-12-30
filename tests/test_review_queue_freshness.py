@@ -22,6 +22,7 @@ from card_grading import (
     guided,
     measurement_review,
     rescan_center,
+    scan_backing,
     scans,
     storage,
 )
@@ -1077,3 +1078,151 @@ def test_protected_peer_is_not_a_source_for_an_independent_hold(tmp_path, monkey
         rows = app.read_catalogue(tmp_path)[1]
         assert measurement_review.requests(tmp_path, rows)["source1"] == existing
         assert evidence_checks.holds(tmp_path, rows, grading=True)["source1"] == "measurement_hold"
+
+
+@pytest.mark.parametrize("pull", [True, False])
+def test_ordinary_edit_stays_undoable_after_measurement_apply_and_undo(tmp_path, monkeypatch, pull):
+    row = _make_card_row(
+        tmp_path, "u1", front_clip="", back_clip="",
+        centering_worst="52", condition_grade="9", scan_grade="9",
+        corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]",
+        measured_sites="", measurement_revision="",
+    )
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "u1")
+        if pull:
+            rescan_center.pull(api, {"card_id": "u1", "stamp": row["scanned_at"], "pulled": True})
+            edit_id = activity.history(tmp_path)["items"][0]["id"]
+        else:
+            edit_id = api.update_card("u1", {"own_grade": "8"})["activity_id"]
+        query = "SELECT record FROM rescan_queue WHERE card_id='u1'"
+        before = catalogue.review_data(tmp_path, query)
+        r2 = _preview(api, scope="card", card_id="u1")
+        measurement_review.decide(api, dict(run_id=r2["id"], action="apply", card_ids=["u1"]))
+        measurement_review.decide(api, dict(run_id=r2["id"], action="undo", card_ids=["u1"]))
+        assert catalogue.review_data(tmp_path, query) == before
+        activity.undo(api, {"id": edit_id})
+        assert not measurement_review.queue_records(tmp_path)["u1"].get("pulled")
+        assert app.read_catalogue(tmp_path)[1][0]["own_grade"] == ""
+
+
+def test_first_measurement_undo_and_clear_request_keep_queue_consistent(tmp_path, monkeypatch):
+    row = _make_card_row(tmp_path, "fu1", front_clip="", back_clip="")
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        with monkeypatch.context() as patch:
+            patch.setattr(app, "measured_row", lambda *a: {scan_backing.COLUMN: "scale"})
+            assert _preview(api, scope="card", card_id="fu1")["protected"] == 1
+        r2 = _preview(api, scope="card", card_id="fu1")
+        measurement_review.decide(api, dict(run_id=r2["id"], action="apply", card_ids=["fu1"]))
+        # An empty request should leave no row behind.
+        assert catalogue.review_data(tmp_path, "SELECT record FROM rescan_queue WHERE card_id='fu1'") == []
+        measurement_review.decide(api, dict(run_id=r2["id"], action="undo", card_ids=["fu1"]))
+        restored = app.read_catalogue(tmp_path)[1][0]
+        assert measurement_review.active(restored, measurement_review.queue_records(tmp_path)["fu1"])
+        assert restored not in api.waiting([restored])[app.STEP_MEASURE]
+        assert not api._measure_waiting(app.Job("Measure", False))
+    with closing(_open_app(tmp_path, monkeypatch)) as reopened:
+        rows = app.read_catalogue(tmp_path)[1]
+        assert set(measurement_review.requests(tmp_path, rows)) == {"fu1"}
+        assert not reopened.waiting(rows)[app.STEP_MEASURE]
+
+
+def test_stale_rotation_request_does_not_break_activity_undo(tmp_path, monkeypatch):
+    row = _make_card_row(
+        tmp_path, "rt1", upside_down=True,
+        centering_worst="52", condition_grade="9", scan_grade="9",
+        corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]", measured_sites="",
+    )
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "rt1")
+        t1 = api.rotate_card("rt1", "front", 180)
+        t2 = api.rotate_card("rt1", "back", 180)
+        query = "SELECT record FROM rescan_queue WHERE card_id='rt1'"
+        stale = catalogue.review_data(tmp_path, query)
+        with monkeypatch.context() as patch:
+            read = app.measured_row
+            patch.setattr(app, "measured_row", lambda *a: read(*a) | {"centering_worst": "55"})
+            r2 = _preview(api, scope="card", card_id="rt1")
+        assert r2["pending"] == 1
+        for action in ("apply", "undo"):
+            measurement_review.decide(api, dict(run_id=r2["id"], action=action, card_ids=["rt1"]))
+            assert not measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])
+        assert catalogue.review_data(tmp_path, query) == stale
+        activity.undo(api, {"id": t2["activity_id"]})
+        activity.undo(api, {"id": t1["activity_id"]})
+        assert set(measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])) == {"rt1"}
+
+
+def _unrated_warning(api, monkeypatch, cid):
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "measured_row", lambda *a: {scan_backing.COLUMN: "scale"})
+        failed = _preview(api, scope="card", card_id=cid)
+        assert failed["protected"] == 1
+        record = measurement_review.queue_records(api.library)[cid]
+        assert not record["grading_hold"]
+        return record
+
+
+def test_new_unrated_warning_blocks_undo_without_losing_either_request(tmp_path, monkeypatch):
+    row = _make_card_row(tmp_path, "rh1", corners_seen="4", back_corners_seen="4", centering_worst="54")
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        first = _unrated_warning(api, monkeypatch, "rh1")
+        with monkeypatch.context() as patch:
+            plain = dict(corners_seen="4", back_corners_seen="4", centering_worst="53",
+                         feed_edge_ceilings="[]", measured_sites=ALL_SITES)
+            patch.setattr(app, "measured_row", lambda *a: plain)
+            r2 = _preview(api, scope="card", card_id="rh1")
+        assert r2["pending"] == 1
+        measurement_review.decide(api, dict(run_id=r2["id"], action="apply", card_ids=["rh1"]))
+        later = _unrated_warning(api, monkeypatch, "rh1")
+        with pytest.raises(app.ApiError, match="newer"):
+            measurement_review.decide(api, dict(run_id=r2["id"], action="undo", card_ids=["rh1"]))
+        saved = measurement_review._load(tmp_path, r2["id"])["changes"][0]
+        assert saved["state"] == "saved"
+        assert saved["_retired_request"]["hold_run"] == first["hold_run"]
+        assert measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])["rh1"] == later
+
+
+def test_unrated_warning_during_automatic_measurement_blocks_stale_write(tmp_path, monkeypatch):
+    row = _make_card_row(tmp_path, "race1")
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        from card_grading import app_pipeline
+
+        def intervening(library, todo, rows, *, stop, on_progress):
+            _unrated_warning(api, monkeypatch, "race1")
+            todo[0].update(corners_seen="4", back_corners_seen="4", scan_grade="10")
+            on_progress(1, 1)
+
+        monkeypatch.setattr(app_pipeline, "measure_centering", intervening)
+        assert api._measure_waiting(app.Job("Measure", False)) == 0
+        current = app.read_catalogue(tmp_path)[1][0]
+        assert not current.get("corners_seen")
+        assert measurement_review.active(current, measurement_review.queue_records(tmp_path)["race1"])
+    with closing(_open_app(tmp_path, monkeypatch)) as reopened:
+        assert set(measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])) == {"race1"}
+        assert not reopened._measure_waiting(app.Job("Measure", False))
+
+
+
+def test_measurement_undo_keeps_new_pulls_and_hides_undo_record_from_history(tmp_path, monkeypatch):
+    row = _make_card_row(tmp_path, "place1")
+    app_cards.measure_centering(tmp_path, [row])
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "place1")
+        request = measurement_review.queue_records(tmp_path)["place1"]
+        run = _preview(api, scope="card", card_id="place1")
+        options = dict(run_id=run["id"], card_ids=["place1"])
+        measurement_review.decide(api, options | {"action": "apply"})
+        shown = measurement_review.history(tmp_path, run["id"])["changes"][0]
+        assert not any(key.startswith("_") for key in shown)
+        rescan_center.pull(api, {"card_id": "place1", "stamp": row["scanned_at"], "pulled": True})
+        measurement_review.decide(api, options | {"action": "undo"})
+        restored = measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])["place1"]
+        assert restored == request | {"pulled": True, "pulled_revision": run["id"]}
+        assert not any(key.startswith("_") for key in measurement_review.history(tmp_path, run["id"])["changes"][0])
