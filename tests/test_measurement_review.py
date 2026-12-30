@@ -271,13 +271,21 @@ def test_stale_raise_rejects_the_batch_but_keeps_selective_dismiss_and_undo(coll
 
 
 @pytest.mark.parametrize("prior,grade", [("", "8"), ("6", "6"), ("6", "5")])
-def test_ordinary_review_keeps_partial_scanner_evidence_and_explicit_holds(collection, prior, grade):
+def test_ordinary_review_keeps_partial_scanner_evidence_and_explicit_holds(collection, prior, grade, monkeypatch):
     columns, rows = app.read_catalogue(collection.library)
+    # A six-corner observation needs both images. Generate the proposed
+    # findings with the measurement instead of changing a finished review.
+    folder = collection.library / "images"
+    folder.mkdir(exist_ok=True)
+    for side, color in (("front", "blue"), ("back", "green")):
+        Image.new("RGB", (130, 180), color).save(folder / f"{side}.png")
+        rows[0][side + "_file"] = f"images/{side}.png"
     rows[0].update(condition_grade=prior, scan_grade=prior)
+    reading = measured(**SIX_BACKED, scan_grade=grade, condition_grade=grade)
+    monkeypatch.setattr(app, "measured_row", lambda *args: linked_reading(reading, *args))
     app.write_catalogue(collection.library, columns, rows)
     run = review._load(collection.library, run_review(collection, scope="card", card_id="0")["id"])
-    run["changes"][0]["after"].update(SIX_BACKED, scan_grade=grade, condition_grade=grade)
-    catalogue.commit_review(collection.library, lambda db: review._store(run, db))
+    assert run["changes"][0]["after"][scan_backing.MEASURE_MEDIA]
     assert act(collection, run, ["0"])["saved"] == 1
     saved = app.read_catalogue(collection.library)[1][0]
     assert saved["scan_grade"] == grade and saved["own_grade"] == "7"

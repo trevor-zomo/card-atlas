@@ -370,22 +370,38 @@ def _load(library: Path, run_id: str) -> dict:
     return json.loads(summary) | {"changes": json.loads(changes)}
 
 
+def _valid_readings(values, fields) -> bool:
+    return (isinstance(values, dict) and values.keys() <= set(fields)
+            and all(isinstance(value, str) for value in values.values()))
+
+
+def _valid_change(change: dict) -> bool:
+    """Undo can only restore the recorded measurement fields of the original participants."""
+    before = change.get("before")
+    return (_valid_readings(change.get("after"), MEASURE_COLUMNS)
+            and isinstance(before, dict) and change.get("card_id") in before
+            and all(isinstance(cid, str) and _valid_readings(values, FIELDS)
+                    and set(_OPTIONAL_DEFAULTS | values) == set(FIELDS) for cid, values in before.items()))
+
+
 def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
     """Reject stale perimeter measurements before projecting or applying a proposal."""
+    if not _valid_change(change):
+        return True
     if not group or _protected_hold(change):
         return False
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
-    if not isinstance(change.get("after"), dict) or not change["after"].keys() <= set(MEASURE_COLUMNS):
-        return True
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
-    if not all(isinstance(proposed.get(k), str) for k in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)):
-        return True
     if len(group) == 1:
         # A dismissal or undo only retires the method actually reviewed.
         row = group[0] | proposed
         if not row.get("back_file"):
-            return False
+            # Front-only captures have no pair receipt. Reproduce every
+            # reading from the one available image, without prior grades.
+            current = group[0] | dict.fromkeys(MEASURE_COLUMNS, "")
+            measure_centering(library, [current], [current])
+            return any((current.get(key) or "") != proposed[key] for key in MEASURE_COLUMNS)
         if not proposed.get(scan_backing.MEASURE_MEDIA) and (
             grader.archived_pair(row) and not capture.intake_cut(row)
             and (row.get("front_backing") or row.get("back_backing"))
@@ -1198,6 +1214,9 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
             for c in chosen:
                 c["state"] = dst
         else:
+            if not all(_valid_change(change) for change in chosen):
+                raise ApiError("This saved measurement review is incomplete. Measure again using the original files.",
+                               HTTPStatus.CONFLICT)
             columns, rows = read_catalogue(app.library)
             if action == "undo":
                 from card_grading import copy_positions
