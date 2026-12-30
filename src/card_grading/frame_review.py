@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image
 
 from card_grading import (
+    assess,
     capture,
     centering,
     condition,
@@ -58,7 +59,7 @@ def _measure(item):
     view, outline, plan, front = condition.measure_boundary(image, dpi, "front", cut)
     back = condition.measure_boundary(images["back"], dpi, "back", cut)[3]
     looks = {"front": front, "back": back}
-    original = outline.centring if outline else centering.measure_centering(image, view["cut_edge"] or "")
+    original = outline.centring if outline else assess.front_measurement(image, tuple(view["cut_edge_candidates"]))
     baseline = severity.scan_ceiling(looks, original, dpi, cut)
     if "scan_ceiling" in pair and str(baseline or "") != pair["scan_ceiling"]:
         raise ValueError(f"Baseline changed for {row['card_id']}")
@@ -67,7 +68,8 @@ def _measure(item):
     record = {**{k: pair[k] for k in ("card_id", "year", "brand", "number", "front_sha256", "back_sha256")},
               "player": row.get("player", ""), "dpi": dpi, "width": image.width, "height": image.height,
               "original": round(original.worst, 3) if original else None, "baseline": baseline,
-              "front_corners": view["corners_seen"], "feed": candidates, "result": result,
+              "front_corners": view.get("confirmed_corners_seen", view["corners_seen"]),
+              "feed": candidates, "result": result,
               "difference": None, "conflict": False, "trial": None}
     if original is None:
         record["trial"] = _trial(result, looks, dpi, cut, candidates)

@@ -261,7 +261,7 @@ def _readings(pages: list[dict], optional: tuple) -> bytes:
     # Session ordering and manual notes changed over time. Only compare measured quantities.
     fields = ("number", "pixels", "status", "feed", "raw", "saved", "tight_mm", "saved_mm", "margins_mm",
               "flagged", "end", "skew_deg", "side", "size", "corners", "reasons", "excluded_edge",
-              "fingerprint", "rotated", "protection")
+              "fingerprint", "rotated", "protection", "cut_edge_candidates")
     measurements = [[_bands(p, recorded), *[p.get(key) for key in fields + extra]]
                     for p, (extra, recorded) in zip(pages, optional, strict=True)]
     return hashlib.sha256(json.dumps(measurements, sort_keys=True, allow_nan=False).encode()).digest()

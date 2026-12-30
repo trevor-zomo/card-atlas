@@ -30,6 +30,9 @@ def difference(card: dict, a: dict, b: dict) -> dict:
         row[f"delta_{name}"] = _delta(_axis(a[name]), _axis(b[name]))
     for name in ("front_feed", "back_feed", "front_corners", "back_corners", "level", "edge_status"):
         row[f"{name}_changed"] = a[name] != b[name]
+    for name in ("front_feed", "back_feed"):
+        if a[name] is None and b[name] is None:
+            row[f"{name}_changed"] = a.get(name + "_candidates") != b.get(name + "_candidates")
     row["fixed_feed_ceiling"] = b.get("fixed_feed_ceiling")
     row["scan_repeat_error"] = b["case"] == "repeat" and any(
         a[k] != b[k] for k in a if k not in ("case", "prediction", "expected", "probs"))

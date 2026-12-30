@@ -191,6 +191,8 @@ def infer(library: Path, cards: list[dict], state: dict, path: Path) -> None:
 def _padding_control(front: Image.Image, back: Image.Image, original: dict) -> int | None:
     """On the untouched card inside the larger canvas, hold only the excluded edges fixed."""
     edges = (original["front_feed"], original["back_feed"])
+    if None in edges:  # No single baseline edge can be held fixed.
+        return None
     dpi = original["dpi"]
     centre = centering.measure_centering(front, edges[0])
     scan = (front, back, bool(edges[0]), centre, dpi)
@@ -206,11 +208,14 @@ def _measure(library: Path, card: dict) -> list[dict]:
         columns = app_cards.measure_images([(front, back, card["cut"], dpi)], dpi)
         evidence = confidence.review(columns | {"front_file": card["front_file"], "back_file": card["back_file"],
                                                 "dpi": dpi}, dpi, {})
-        feed = [centering.scan_start(face) for face in (front, back)] if card["cut"] else ["", ""]
+        candidates = [sorted(centering.scan_start_candidates(face)) if card["cut"] else []
+                      for face in (front, back)]
+        feed = [None if len(opts) > 1 else opts[0] if opts else "" for opts in candidates]
         records.append({"card_id": card["card_id"], "case": case, "dpi": dpi,
                         "ceiling": prices.scan_grade(columns), "level": evidence["level"],
                         "front_corners": evidence["front_corners"], "back_corners": evidence["back_corners"],
                         "front_feed": feed[0], "back_feed": feed[1], "edge_status": evidence["edge_status"],
+                        "front_feed_candidates": candidates[0], "back_feed_candidates": candidates[1],
                         "left_right": columns.get("centering_left_right"),
                         "top_bottom": columns.get("centering_top_bottom"),
                         "centering": prices.centring_grade(columns), "condition": prices.condition_grade(columns),
