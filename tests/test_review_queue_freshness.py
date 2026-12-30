@@ -951,3 +951,129 @@ def test_latest_request_only_reads_history_that_could_supersede_it(tmp_path, mon
     catalogue.commit_review(tmp_path, lambda db: measurement_review._store(recent, db))
     assert not measurement_review.active(row, measurement_review.queue_records(tmp_path)["current"])
     assert set(inspected) == {recent["id"], current["id"]}
+
+
+def _force_warning(api, monkeypatch, cid):
+    partial = dict(corners_seen="2", back_corners_seen="4", condition_grade="9",
+                   centering_worst="52", feed_edge_ceilings="[]",
+                   measured_sites="front top-left corner|front top-right corner")
+    with monkeypatch.context() as patch:
+        patch.setattr(app, "measured_row", lambda *a: partial)
+        assert _preview(api, scope="card", card_id=cid)["protected"] == 1
+
+
+def test_protected_linked_peer_never_leaves_phantom_measurement_hold(tmp_path, monkeypatch):
+    orig = _make_card_row(tmp_path, "p1", front_clip="", back_clip="", upside_down=False)
+    app_cards.measure_centering(tmp_path, [orig])
+    peer = _make_card_row(
+        tmp_path, "p2", front_clip="bottom", back_clip="", upside_down=True, shade=2,
+        scanned_at="2026-02-02T12:00:00", duplicate="rescan", same_as="p1",
+    )
+    app.write_catalogue(tmp_path, [], [orig, peer])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "p1")
+        marked = api.update_card("p2", {"protection": "manual"})
+        _, rows = app.read_catalogue(tmp_path)
+        assert evidence_checks.holds(tmp_path, rows, grading=True) == {}
+        assert api.state()["stale_measurements"] == 0
+        cleared = api.update_card("p2", {"protection": ""})
+        assert not measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])
+        activity.undo(api, {"id": cleared["activity_id"]})
+        activity.undo(api, {"id": marked["activity_id"]})
+        assert set(measurement_review.requests(tmp_path, app.read_catalogue(tmp_path)[1])) == {"p1"}
+
+
+@pytest.mark.parametrize("strip_hold_run", [False, True])
+def test_legacy_protected_hold_survives_harmless_identity_edit(tmp_path, monkeypatch, strip_hold_run):
+    row = _make_card_row(tmp_path, "id1", front_clip="", back_clip="")
+    app_cards.measure_centering(tmp_path, [row])
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "id1")
+        legacy = _strip_new_queue_fields(tmp_path, "id1")
+        if strip_hold_run:
+            legacy.pop("hold_run", None)
+            legacy.pop("grading_hold", None)
+            legacy["priority"] = 0
+            catalogue.commit_review(tmp_path, lambda db: measurement_review.save_record(db, "id1", legacy))
+        edited = api.update_card("id1", {"player": "NEW NAME", "card_number": "11"})
+        _, after = app.read_catalogue(tmp_path)
+        assert measurement_review.active(after[0], measurement_review.queue_records(tmp_path)["id1"])
+        assert evidence_checks.holds(tmp_path, after, grading=True).get("id1") == "measurement_hold"
+        activity.undo(api, {"id": edited["activity_id"]})
+        assert measurement_review.queue_records(tmp_path)["id1"] == legacy
+
+
+def test_brand_mini_correction_does_not_silently_drop_protected_hold(tmp_path, monkeypatch):
+    row = _make_card_row(
+        tmp_path, "mn1", front_clip="", back_clip="", mini=True,
+        year="1975", brand="TOPPS", card_code="1975-TOPPS-10-PLAYER", card_size="",
+    )
+    app_cards.measure_centering(tmp_path, [row])
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "mn1")
+        api.update_card("mn1", {"brand": "TOPPS MINI"})
+        _, after = app.read_catalogue(tmp_path)
+        assert evidence_checks.holds(tmp_path, after, grading=True).get("mn1") == "measurement_hold"
+
+
+def test_identity_detach_retires_an_unbound_legacy_request_but_keeps_pull_state(tmp_path, monkeypatch):
+    root = _make_card_row(tmp_path, "dt1")
+    peer = _make_card_row(tmp_path, "dt2", shade=2, duplicate="rescan", same_as="dt1")
+    app_cards.measure_centering(tmp_path, [root, peer])
+    app.write_catalogue(tmp_path, [], [root, peer])
+    pulled = dict(stamp=root["scanned_at"], pulled=True, personal=True)
+    record = pulled | dict(reason="older check", locations=["front bottom-left corner"], priority=0, limit="9")
+    catalogue.commit_review(tmp_path, lambda db: measurement_review.save_record(db, "dt1", record))
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        assert measurement_review.active(root, measurement_review.queue_records(tmp_path)["dt1"])
+        edited = api.update_card("dt2", {"card_number": "99"})
+        assert app.read_catalogue(tmp_path)[1][1].get("duplicate") != "rescan"
+        assert measurement_review.queue_records(tmp_path)["dt1"] == pulled
+        activity.undo(api, {"id": edited["activity_id"]})
+        assert measurement_review.queue_records(tmp_path)["dt1"] == record
+
+
+@pytest.mark.parametrize("mismatch", ["protected", "flagged", "unlinked", "different_target", "duplicate"])
+def test_supplied_group_must_contain_eligible_distinct_linked_members(mismatch):
+    root = dict(card_id="r")
+    peer = dict(card_id="p", duplicate="rescan", same_as="r")
+    by_issue = {
+        "protected": {"protection": "manual"}, "flagged": {"note": capture.MISSING_PAGE},
+        "unlinked": {"duplicate": "copy"}, "different_target": {"same_as": "other"}, "duplicate": {},
+    }
+    peer.update(by_issue[mismatch])
+    group = [root, peer, peer] if mismatch == "duplicate" else [root, peer]
+    assert measurement_review._resolve_group_scans(None, root, ["r", "p"], group) is None
+
+
+
+
+def test_code_correction_cannot_revalidate_a_legacy_request_for_replaced_bytes(tmp_path, monkeypatch):
+    row = _make_card_row(tmp_path, "stale1")
+    app_cards.measure_centering(tmp_path, [row])
+    app.write_catalogue(tmp_path, [], [row])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "stale1")
+        legacy = _strip_new_queue_fields(tmp_path, "stale1")
+        _save_jpeg(tmp_path / row["front_file"], _card_image("front", shade=9))
+        api.update_card("stale1", {"card_number": "11"})
+        current = measurement_review.queue_records(tmp_path)["stale1"]
+        assert current == legacy
+        assert not measurement_review.active(app.read_catalogue(tmp_path)[1][0], current)
+
+
+def test_protected_peer_is_not_a_source_for_an_independent_hold(tmp_path, monkeypatch):
+    original = _make_card_row(tmp_path, "source1")
+    app_cards.measure_centering(tmp_path, [original])
+    peer = _make_card_row(tmp_path, "source2", duplicate="rescan", same_as="source1", protection="manual", shade=3)
+    app.write_catalogue(tmp_path, [], [original, peer])
+    with closing(_open_app(tmp_path, monkeypatch)) as api:
+        _force_warning(api, monkeypatch, "source1")
+        existing = measurement_review.queue_records(tmp_path)["source1"]
+        assert existing["group"] == ["source1"]
+        api.update_card("source2", {"protection": ""})
+        rows = app.read_catalogue(tmp_path)[1]
+        assert measurement_review.requests(tmp_path, rows)["source1"] == existing
+        assert evidence_checks.holds(tmp_path, rows, grading=True)["source1"] == "measurement_hold"

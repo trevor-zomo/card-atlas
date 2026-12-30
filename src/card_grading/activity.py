@@ -567,19 +567,19 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 from card_grading import copy_positions
 
                 copy_positions.check_spreadsheet(library, old, new, deltas)
-        before = _metadata(db, ids)
-        # Clearing a protection mark can recreate an earlier, empty measurement
-        # revision. Retire requests at the edit itself, including old requests
-        # without signatures. Undo restores the exact request with the edit.
-        changed_protection = {cid for cid, fields in deltas.items()
-                              if cid in old and cid in new and "protection" in fields}
-        if changed_protection:
-            from card_grading import measurement_review
+        from card_grading import measurement_review
 
-            measurement_review.clear_requests(db, changed_protection)
+        requests = measurement_review.edited_requests(library, db, old, new, deltas)
+        ids.update(requests)
+        before = _metadata(db, ids)
+        for cid, record in requests.items():
+            if record is None:
+                measurement_review.clear_requests(db, [cid])
+            else:
+                measurement_review.save_record(db, cid, record)
         if review:
             review(db)
-        after = _metadata(db, ids) if review or changed_protection else before
+        after = _metadata(db, ids) if review or requests else before
         photos = _images(library, images) if images else {}
         readonly = []
         if images:

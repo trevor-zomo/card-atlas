@@ -108,12 +108,15 @@ def _signature(library: Path, scans: list[dict], *, cached: bool = False) -> str
     return digest.hexdigest()
 
 
+def _mini(row: dict) -> bool:
+    return row.get(capture.SIZE_COLUMN) == scan_images.MINI or (row.get("brand") or "").upper().endswith(" MINI")
+
+
 def _scan_signature(library: Path, scans: list[dict], *, cached: bool = False) -> str:
     """Bind queue holds and guided requests to exact scan bytes, orientation and backing."""
     digest = hashlib.sha256()
     for row in scans:
-        mini = (row.get(capture.SIZE_COLUMN) == scan_images.MINI
-                or (row.get("brand") or "").upper().endswith(" MINI"))
+        mini = _mini(row)
         info = [row.get(k) or "" for k in ("card_id", "scanned_at", "image_revision",
                                            "front_file", "back_file", "dpi", capture.SIZE_COLUMN)]
         if capture.keeps_uploads(row) or any(row.get(k) for k in ("source_digest", "front_backing", "back_backing")):
@@ -358,7 +361,10 @@ class _QueueRecord(dict):
         self._context = context
 
 
-def _queue_context(library: Path, parsed: dict[str, dict]) -> _QueueContext:
+def _queue_context(library: Path, parsed: dict[str, dict], *, db=None) -> _QueueContext:
+    def read(query, args=()):
+        return db.execute(query, args) if db is not None else catalogue.review_data(library, query, args)
+
     request_ids = {cid for cid, rec in parsed.items() if rec.get("reason")}
     runs_by_id: dict[tuple[str, str], tuple[int, dict]] = {}
     latest_saved: dict[str, int] = {}
@@ -375,8 +381,7 @@ def _queue_context(library: Path, parsed: dict[str, dict]) -> _QueueContext:
     # superseded a current request. Unanchored records need the full history.
     unanchored = any(not parsed[cid].get("hold_run") for cid in request_ids)
     remaining = hold_runs.copy()
-    for run_id, summary_raw in catalogue.review_data(
-            library, "SELECT id, summary FROM measurement_runs ORDER BY rowid DESC"):
+    for run_id, summary_raw in read("SELECT id, summary FROM measurement_runs ORDER BY rowid DESC"):
         if not remaining and not unanchored:
             break
         if not run_id:
@@ -392,7 +397,7 @@ def _queue_context(library: Path, parsed: dict[str, dict]) -> _QueueContext:
         placeholders = ",".join("?" for _ in batch)
         query = (f"SELECT rowid, id, changes FROM measurement_runs "
                  f"WHERE id IN ({placeholders}) ORDER BY rowid DESC")
-        for rowid, run_id, changes_raw in catalogue.review_data(library, query, batch):
+        for rowid, run_id, changes_raw in read(query, batch):
             for change in _decision_data(changes_raw, list):
                 if not isinstance(change, dict):
                     continue
@@ -412,31 +417,34 @@ def _queue_context(library: Path, parsed: dict[str, dict]) -> _QueueContext:
 
 def _resolve_group_scans(library: Path | None, row: dict, expected_ids: list[str],
                          group: list[dict] | None) -> list[dict] | None:
+    """Resolve the scans a warning used. A pending additional pass cannot dismiss the warning."""
     cid = row.get("card_id") or ""
-    if not cid or cid not in expected_ids:
+    if (not cid or not expected_ids or expected_ids[0] != cid
+            or not all(isinstance(key, str) and key for key in expected_ids)
+            or len(set(expected_ids)) != len(expected_ids)
+            or protection.held(row) or capture.pair_flagged(row)):
         return None
     if len(expected_ids) == 1:
         return [row]
-    if group is not None:
-        by_id = {s["card_id"]: s for s in group}
-        if not all(member_id in by_id for member_id in expected_ids):
+    peer_ids = expected_ids[1:]
+    if group is None:
+        if library is None:
             return None
-        return [row if member_id == cid else by_id[member_id] for member_id in expected_ids]
-    if library is None:
+        placeholders = ",".join("?" for _ in peer_ids)
+        peer_rows = catalogue.review_data(
+            library, f"SELECT card_id, data_json FROM cards WHERE card_id IN ({placeholders})", tuple(peer_ids))
+        group = [row, *(_decision_data(raw, dict) for _, raw in peer_rows)]
+    by_id = {s.get("card_id"): s for s in group}
+    if len(by_id) != len(group) or cid not in by_id:
         return None
-    peer_ids = [member_id for member_id in expected_ids if member_id != cid]
-    placeholders = ",".join("?" for _ in peer_ids)
-    peer_rows = catalogue.review_data(
-        library, f"SELECT card_id, data_json FROM cards WHERE card_id IN ({placeholders})", tuple(peer_ids))
-    peers = {}
-    for peer_id, raw in peer_rows:
-        peer = _decision_data(raw, dict)
-        if (peer.get("duplicate") == duplicates.RESCAN and peer.get("same_as") == cid
-                and not protection.held(peer) and not capture.pair_flagged(peer)):
-            peers[peer_id] = peer
-    if not all(peer_id in peers for peer_id in peer_ids):
-        return None
-    return [row if member_id == cid else peers[member_id] for member_id in expected_ids]
+    scans = [row]
+    for peer_id in peer_ids:
+        peer = by_id.get(peer_id, {})
+        if (peer.get("duplicate") != duplicates.RESCAN or peer.get("same_as") != cid
+                or protection.held(peer) or capture.pair_flagged(peer)):
+            return None
+        scans.append(peer)
+    return scans
 
 
 def _matches_run(library: Path | None, change: dict, row: dict, group: list[dict] | None, *,
@@ -456,6 +464,18 @@ def _matches_run(library: Path | None, change: dict, row: dict, group: list[dict
     if library is not None and _signature(library, scans, cached=cached) != signature:
         return False
     return True
+
+
+def _request_run(ctx: _QueueContext, cid: str, record: dict):
+    if record.get("hold_run"):
+        return ctx.runs_by_id.get((record["hold_run"], cid))
+    if not record.get("manual"):
+        for rowid, change in ctx.legacy_protected.get(cid, ()):
+            if (change.get("reason") == record.get("reason")
+                    and change.get("locations", []) == record.get("locations", [])
+                    and change.get("old") == record.get("limit")):
+                return rowid, change
+    return None
 
 
 def active(row: dict, record: dict, *, library: Path | None = None,
@@ -492,44 +512,24 @@ def active(row: dict, record: dict, *, library: Path | None = None,
                 return False
 
     if ctx is not None and cid:
-        hold_run = record.get("hold_run")
-        if hold_run:
-            entry = ctx.runs_by_id.get((hold_run, cid))
-            if entry is None:
+        entry = _request_run(ctx, cid, record)
+        if entry is None:
+            if record.get("hold_run") or (not (row.get(REVISION) or "") and ctx.latest_saved.get(cid, 0)):
                 return False
-            run_rowid, change = entry
-            if ctx.latest_saved.get(cid, 0) > run_rowid:
+            return "image" in record or not (row.get("image_revision") or "")
+        run_rowid, change = entry
+        if ctx.latest_saved.get(cid, 0) > run_rowid:
+            return False
+        if "binding" not in record:
+            if not _matches_run(library, change, row, group, cached=cached):
                 return False
-            if "binding" not in record:
-                if not _matches_run(library, change, row, group, cached=cached):
-                    return False
-            elif resolved_scans and len(resolved_scans) > 1:
-                before = change.get("before")
-                if not isinstance(before, dict):
-                    return False
-                for peer in resolved_scans[1:]:
-                    expected = before.get(peer["card_id"])
-                    if not isinstance(expected, dict) or _snapshot(peer) != (_OPTIONAL_DEFAULTS | expected):
-                        return False
-        else:
-            matched_run = None
-            if not record.get("manual"):
-                for run_rowid, change in ctx.legacy_protected.get(cid, ()):
-                    if (change.get("reason") == record.get("reason")
-                            and change.get("locations", []) == record.get("locations", [])
-                            and change.get("old") == record.get("limit")):
-                        matched_run = (run_rowid, change)
-                        break
-            if matched_run is not None:
-                run_rowid, change = matched_run
-                if ctx.latest_saved.get(cid, 0) > run_rowid:
-                    return False
-                if "binding" not in record and not _matches_run(library, change, row, group, cached=cached):
-                    return False
-            else:
-                if not (row.get(REVISION) or "") and ctx.latest_saved.get(cid, 0):
-                    return False
-                if "image" not in record and (row.get("image_revision") or ""):
+        elif resolved_scans and len(resolved_scans) > 1:
+            before = change.get("before")
+            if not isinstance(before, dict):
+                return False
+            for peer in resolved_scans[1:]:
+                expected = before.get(peer["card_id"])
+                if not isinstance(expected, dict) or _snapshot(peer) != (_OPTIONAL_DEFAULTS | expected):
                     return False
     elif "hold_run" not in record and "image" not in record and (row.get("image_revision") or ""):
         return False
@@ -574,6 +574,74 @@ def requests(library: Path, rows: list[dict]) -> dict[str, dict]:
 
 def save_record(db, cid: str, record: dict) -> None:
     db.execute("INSERT OR REPLACE INTO rescan_queue VALUES (?, ?)", (cid, json.dumps(record)))
+
+
+def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> dict[str, dict | None]:
+    """Plan queue changes against the pre-edit catalogue. Activity saves their exact undo records."""
+    def original(row):
+        return row.get("same_as") if row.get("duplicate") == duplicates.RESCAN else None
+
+    protected = {}
+    detached = set()
+    relabelled = set()
+    for cid, fields in deltas.items():
+        if cid not in old:
+            continue
+        parent = original(old[cid])
+        if parent and parent != original(new.get(cid, {})):
+            detached.add(parent)
+        if cid not in new:
+            continue
+        if "protection" in fields:
+            for subject in (cid, parent, original(new[cid])):
+                if subject:
+                    protected.setdefault(subject, set()).add(cid)
+        elif "card_code" in fields or _mini(old[cid]) != _mini(new[cid]):
+            relabelled.add(parent or cid)
+    affected = protected.keys() | detached | relabelled
+    if not affected:
+        return {}
+    records = {cid: _decision_data(raw, dict) for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue")
+               if cid in affected and cid in old and cid in new}
+    # A bare request predates membership checks. After detaching a pass its
+    # empty revision could match the original's new single-pass measurement.
+    changes = {}
+    for cid, rec in records.items():
+        if not rec.get("reason"):
+            continue
+        members = rec.get("group")
+        if cid in protected and (not isinstance(members, list) or cid in protected[cid]
+                                 or any(isinstance(key, str) and key in protected[cid] for key in members)):
+            changes[cid] = None
+        elif cid in detached and not members and not rec.get("hold_run"):
+            changes[cid] = None
+    candidates = {cid: rec for cid, rec in records.items()
+                  if cid in relabelled and cid not in changes and rec.get("reason")}
+    if not candidates:
+        return changes
+    ctx = _queue_context(library, candidates, db=db)
+    previous, current = _groups(list(old.values())), _groups(list(new.values()))
+    for cid, rec in candidates.items():
+        entry = _request_run(ctx, cid, rec)
+        if not entry or cid not in previous or cid not in current:
+            continue
+        # Legacy signatures included the printed code. Modern ones also
+        # include the MINI size hint. Neither is a new physical observation.
+        source = entry[1].get("before")
+        members = rec.get("group", list(source) if isinstance(source, dict) else None)
+        if not isinstance(members, list):
+            continue
+        before = _resolve_group_scans(library, old[cid], members, previous[cid])
+        after = _resolve_group_scans(library, new[cid], members, current[cid])
+        if not before or not after or any(row_binding(a) != row_binding(b) for a, b in zip(before, after, strict=True)):
+            continue
+        if "binding" in rec and all(_mini(a) == _mini(b) for a, b in zip(before, after, strict=True)):
+            continue
+        signature = _scan_signature(library, after)
+        if active(old[cid], _QueueRecord(rec, ctx), group=previous[cid], cached=False):
+            changes[cid] = rec | {"binding": row_binding(new[cid]), "image": new[cid].get("image_revision") or "",
+                                  "group": members, "signature": signature}
+    return changes
 
 
 def clear_requests(db, card_ids) -> None:
