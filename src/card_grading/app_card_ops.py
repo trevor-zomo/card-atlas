@@ -634,6 +634,10 @@ class CardOpsMixin:
                          price_issues=prices.price_issues(self.library, [row], holds={cid: hold},
                                                           catalogue_rows=rows), hold=hold)
         specimens.enrich(self.library, rows, [view], settings)
+        # Clients replace the complete card from an edit response. Keep
+        # physical ownership warnings even when protection changes the action.
+        if notice := identity_review.review_notices(self.library, rows).get(cid):
+            view.update(notice.detail())
         rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,
                              library=self.library)
         copies.explain(view, row)

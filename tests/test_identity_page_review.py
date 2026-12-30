@@ -44,6 +44,30 @@ def item(api):
     return next(i for i in api.state()["identity_queue"]["items"] if i["card_id"] == SUBJECT)
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_single_card_edits_keep_the_ownership_notice_from_the_full_library(tmp_path, shared):
+    make_unread(tmp_path, delayed=shared)
+    if shared:
+        columns, rows = app.read_catalogue(tmp_path)
+        target = next(r for r in rows if r["card_id"] == SUBJECT)
+        other = next(r for r in rows if r["card_id"] != SUBJECT and r.get("front_file"))
+        target["front_file"] = other["front_file"]
+        app.write_catalogue(tmp_path, columns, rows)
+    with closing(_open_app(tmp_path)) as api:
+        def current():
+            return next(r for r in api.state()["cards"] if r["card_id"] == SUBJECT)
+
+        initial = current()
+        assert initial["shared_image"]
+        assert initial.get("shared_faces") if shared else initial.get("page_dispute")
+        for fields in (dict(note="Check ownership"), dict(protection="manual")):
+            saved = api.update_card(SUBJECT, fields)
+            expected = current()
+            assert expected["shared_image"]
+            assert saved.get("shared_image") and all(saved.get(k) == expected.get(k)
+                                                     for k in ("shared_faces", "page_dispute"))
+
+
 def test_rewrapped_source_has_no_read_or_quick_confirm_action(tmp_path):
     make_unread(tmp_path)
     before = app.read_catalogue(tmp_path)
