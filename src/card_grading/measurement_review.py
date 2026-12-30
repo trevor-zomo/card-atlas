@@ -399,7 +399,7 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
     # The grade limit is derived and is not one of the sealed physical
     # readings. Check it before displaying or copying a saved proposal.
-    if proposed["scan_grade"] and proposed["scan_grade"] != str(prices.scan_grade(group[0] | proposed) or ""):
+    if proposed["scan_grade"] != str(prices.scan_grade(group[0] | proposed) or ""):
         return True
     if len(group) == 1:
         # A dismissal or undo only retires the method actually reviewed.

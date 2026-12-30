@@ -68,7 +68,7 @@ def test_matching_single_face_preview_can_still_be_reviewed_and_undone(tmp_path)
 
 
 @pytest.mark.parametrize("problem", ["null", "list", "sites", "grade", "metadata", "invalid prior", "wrong prior",
-                                     "omit scan_grade", "omit condition_grade", "omit back_corners_seen"])
+                                     "blank", "omit scan_grade", "omit condition_grade", "omit back_corners_seen"])
 def test_malformed_review_never_applies_or_overwrites_other_fields(tmp_path, problem):
     row = _plain_passes(tmp_path, clipped=False)[0]
     row.update(status="ok")
@@ -78,6 +78,9 @@ def test_malformed_review_never_applies_or_overwrites_other_fields(tmp_path, pro
     def mutate(change):
         if problem in ("null", "list"):
             change["after"] = None if problem == "null" else ["scan_grade"]
+        elif problem == "blank":
+            assert change["after"]["scan_grade"] == "8"
+            change["after"]["scan_grade"] = ""
         elif problem == "invalid prior":
             change["before"][cid] = None
         elif problem == "wrong prior":

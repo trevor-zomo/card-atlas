@@ -195,8 +195,8 @@ def test_the_linked_measurement_receipt_follows_intake_through_note_edits():
 
 
 @pytest.mark.parametrize("prior", [
-    *(f"linked-frame-v{v}:cut-border-v{v+1}" for v in range(2, 7)),
-    *(f"cut-border-v{v}" for v in range(3, 8)),
+    *(f"linked-frame-v{v}:cut-border-v{v+1}" for v in range(2, 8)),
+    *(f"cut-border-v{v}" for v in range(3, 9)),
     "linked-frame-v1:cut-border-v2", "cut-border-v2", "cut-border-v1", "stock-frame-v9",
 ])
 def test_previous_cut_border_receipt_pauses_a_combined_estimate(tmp_path, prior):

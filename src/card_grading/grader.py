@@ -167,7 +167,9 @@ def measurement_source(library: Path, row: dict) -> str:
 
 # Linked v1 used cut v2 and stock v9. A change to the physical outline
 # advances all three receipts together. Retain older readings for review.
-_LINKED_GEOMETRY_VERSION = 7
+# A tied feed can change the limiting wear and the clipped centering
+# bound even when the number of confirmed corners stays the same.
+_LINKED_GEOMETRY_VERSION = 8
 
 
 def _measurement_tokens(source: str, row: dict, readings: dict, *, linked: bool = False) -> tuple[str, ...]:
