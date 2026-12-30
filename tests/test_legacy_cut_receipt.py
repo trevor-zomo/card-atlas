@@ -17,6 +17,15 @@ def single(root):
     return row
 
 
+def test_fresh_clipped_intake_does_not_start_in_the_old_measurement_queue(tmp_path):
+    row = _plain_passes(tmp_path, clipped=True)[0]
+    row["status"] = "ok"
+    assert not row.get("scan_grade") and not row.get(scan_backing.MEASURE_MEDIA)
+    app.write_catalogue(tmp_path, [], [row])
+    _, fresh = app.read_catalogue(tmp_path)
+    assert not evidence_checks.holds(tmp_path, fresh, grading=True)
+
+
 @pytest.mark.parametrize("receipt", ["stock-frame-v9", "cut-border-v1", "stock-frame-v5", "unversioned"])
 def test_prior_single_feed_measurement_needs_review_even_without_a_second_scan(tmp_path, receipt):
     row = single(tmp_path)

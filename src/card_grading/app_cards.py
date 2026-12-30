@@ -635,6 +635,35 @@ def _checked_face(previous: list[Image.Image], image: Image.Image) -> Image.Imag
     return aligned
 
 
+def compatible_spans(first: float, second: float) -> bool:
+    """Retain the feeder's existing tolerance for differing working crops."""
+    low, high = sorted((first, second))
+    return low > 0 and high / low <= 1.15
+
+
+def feed_dimensions(image: Image.Image, edge: str) -> tuple[int, int]:
+    """Leading span, then distance along the transport."""
+    return image.size if edge in ("top", "bottom") else image.size[::-1]
+
+
+def contradictory_pass(front: Image.Image, back: Image.Image) -> bool:
+    """Both marked sensor images must report the same leading paper span.
+
+    Only veto a difference supported by a matching perpendicular dimension.
+    With missing DPI compare the native pixel spans without converting one face
+    in isolation. Such a comparison cannot establish scale or prove a match.
+    """
+    if not (f := scans.feed_edge(front)) or not (b := scans.feed_edge(back)):
+        return False
+    lf, ff = feed_dimensions(front, f)
+    lb, fb = feed_dimensions(back, b)
+    if (fd := scans.stated_dpi(front)) and (bd := scans.stated_dpi(back)):
+        lf, ff, lb, fb = lf / fd, ff / fd, lb / bd, fb / bd
+    if compatible_spans(lf, lb):
+        return False
+    return compatible_spans(lf, fb) or compatible_spans(ff, lb)
+
+
 def _feed_orientation(front: Image.Image, back: Image.Image | None) -> int | None:
     """A physical turn moves the two aligned feed markers by equal angles in opposite directions.
 
@@ -660,7 +689,7 @@ def duplex_conflict(pairs: dict, changes: list[int]) -> bool:
         return False
     a, b = pairs["front"]
     c, d = pairs["back"]
-    return crossed_sides.crossed_sides(a, c, b, d)
+    return contradictory_pass(a, c) or contradictory_pass(b, d) or crossed_sides.crossed_sides(a, c, b, d)
 
 
 def comparison_files(library: Path, first: dict, second: dict) -> tuple:
@@ -841,6 +870,8 @@ def measured_row(library: Path, row: dict, rescans: tuple[dict, ...] = ()) -> di
             resolution, known = card_dpi(scan, front, back)
             fine = {"front"} if known and resolution >= condition.FINE_DPI else set()
             if back is not None:
+                if contradictory_pass(front, back):
+                    raise _Unaligned
                 duplex.append((front, back))
                 back_dpi, stated = card_dpi(scan, back, front)
                 if stated and min(resolution, back_dpi) >= condition.FINE_DPI:

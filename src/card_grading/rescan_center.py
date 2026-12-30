@@ -42,8 +42,10 @@ from card_grading.app_cards import (
     borders_apart,
     cards_of,
     comparison_files,
+    compatible_spans,
     duplex_conflict,
     feed_change,
+    feed_dimensions,
     open_comparison,
     remeasure_groups,
     same_card,
@@ -52,7 +54,6 @@ from card_grading.app_settings import ApiError, Job, _safe_card_id, read_catalog
 
 TARGET_MISMATCH = "The identity does not match the selected original. Check the set and card number."
 NO_ORIGINAL = "No original found. Check the identity or keep separately."
-_FEED_SPAN_TOLERANCE = 0.15
 _NEAR_SQUARE_RATIO = 0.88
 
 
@@ -120,42 +121,17 @@ def alignment(app, card_id: str, target_id: str, *, corner_sources: bool = False
     return result
 
 
-def _leading_px(image: Image.Image, edge: str) -> int:
-    return image.width if edge in ("top", "bottom") else image.height
-
-
-def _feed_px(image: Image.Image, edge: str) -> int:
-    return image.height if edge in ("top", "bottom") else image.width
-
-
 def _near_square(image: Image.Image) -> bool:
     short, long = sorted(image.size)
     return not long or short / long >= _NEAR_SQUARE_RATIO
 
 
-def _spans_compatible(first: float, second: float) -> bool:
-    low, high = (first, second) if first <= second else (second, first)
-    return low > 0 and high / low <= 1 + _FEED_SPAN_TOLERANCE
-
-
 def _pass_spans(front: Image.Image, front_edge: str, back: Image.Image, back_edge: str) -> tuple[float, float]:
-    f_px, b_px = _leading_px(front, front_edge), _leading_px(back, back_edge)
+    f_px, b_px = feed_dimensions(front, front_edge)[0], feed_dimensions(back, back_edge)[0]
     f_dpi, b_dpi = scans.stated_dpi(front), scans.stated_dpi(back)
     if f_dpi and b_dpi:
         return f_px / f_dpi, b_px / b_dpi
     return float(f_px), float(b_px)
-
-
-def _pass_orthogonal_conflict(front: Image.Image, front_edge: str, back: Image.Image, back_edge: str) -> bool:
-    """Detect a single calibrated duplex pass whose front and back claim perpendicular leading edges."""
-    f_dpi, b_dpi = scans.stated_dpi(front), scans.stated_dpi(back)
-    if not (f_dpi and b_dpi):
-        return False
-    lf, ff = _leading_px(front, front_edge) / f_dpi, _feed_px(front, front_edge) / f_dpi
-    lb, fb = _leading_px(back, back_edge) / b_dpi, _feed_px(back, back_edge) / b_dpi
-    if _spans_compatible(lf, lb):
-        return False
-    return _spans_compatible(lf, fb) or _spans_compatible(ff, lb)
 
 
 def _same_file_digest(paths: tuple[Path, Path], stamps: tuple[tuple, tuple]) -> bool:
@@ -182,11 +158,9 @@ def _unregistered_feed_conflict(files: tuple, pairs: dict, registered: dict[str,
     fa, fb = pairs["front"]
     ba, bb = pairs["back"]
     (ef1, ef2), (eb1, eb2) = edges["front"], edges["back"]
-    if _pass_orthogonal_conflict(fa, ef1, ba, eb1) or _pass_orthogonal_conflict(fb, ef2, bb, eb2):
-        return True
     lf1, lb1 = _pass_spans(fa, ef1, ba, eb1)
     lf2, lb2 = _pass_spans(fb, ef2, bb, eb2)
-    cross_compatible = _spans_compatible(lf2 * lb1, lb2 * lf1)
+    cross_compatible = compatible_spans(lf2 * lb1, lb2 * lf1)
 
     meta = {side: (paths, stamps) for side, paths, stamps in files}
     options = {}
@@ -203,8 +177,8 @@ def _unregistered_feed_conflict(files: tuple, pairs: dict, registered: dict[str,
         delta = (scan_backing.AXES.index(eb) - scan_backing.AXES.index(ea)) % 4
         even_shape = (a.width < a.height) == (b.width < b.height)
         # Leading-edge clipping past square can flip a portrait crop's orientation while preserving leading span.
-        clipped_past_square = cross_compatible and (
-            _feed_px(a, ea) < _leading_px(a, ea) or _feed_px(b, eb) < _leading_px(b, eb)
+        clipped_past_square = cross_compatible and any(
+            length < width for width, length in (feed_dimensions(a, ea), feed_dimensions(b, eb))
         )
         if _near_square(a) or _near_square(b) or clipped_past_square:
             options[side] = {0, 1, 2, 3}

@@ -325,7 +325,11 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             # A previous measurement could treat the visible fragment as a
             # complete border, even with just one pass. Keep the history and
             # require a fresh reading before projecting a grade or ceiling.
-            if legacy and capture.intake_cut(row):
+            # Linked passes have their own receipt check below, after checking
+            # for contradictory faces. Fresh intakes have no result to withhold.
+            if (legacy and root not in joined and capture.intake_cut(row)
+                    and (seal or any(row.get(name) for name in app_cards.MEASURE_COLUMNS)
+                         or row.get("ai_grade") or row.get(grader.AI_MEDIA))):
                 blocked.setdefault(root, scan_backing.RECHECK)
             if legacy and blocked.get(root, scan_backing.RECHECK) == scan_backing.RECHECK:
                 if findings := edge_review.legacy_findings(library, row):
