@@ -206,7 +206,8 @@ def pair_issue(row: dict, *, has_photo: bool = False) -> CaptureIssue | None:
         return CaptureIssue("inspect", "Resolve the conflicting or unverified scanner evidence before grading.")
     if any(scan_backing.read(row, side).get("shadows") for side in ("front", "back")):
         return CaptureIssue("inspect", "Check the shadow at the paper edge before grading.")
-    if row.get(scan_backing.MERGED_TIPS) or not scan_backing.pair_supported(row):
+    if (row.get(scan_backing.MERGED_TIPS) or row.get(scan_backing.UNVERIFIED_TIPS)
+            or not scan_backing.pair_supported(row)):
         return CaptureIssue("inspect", "Check all eight corners on the two images being graded.")
     if capture.is_cut_off(row) or row.get("centering_inferred") or row.get("centering_cropped"):
         return CaptureIssue("inspect", "Check the full printed border and all four edges of each image before grading.")
@@ -242,6 +243,7 @@ _SCAN_TRACES = (
     "load_id", "dpi", "card_size", "read_source", "read_media_sha256", "scan_pairing", "manifest_sha256",
     "ai_grade", "ai_expected", "ai_probs", "ai_model", "ai_media_sha256", "ai_evidence_sha256",
     EDGE_COLUMN, scan_backing.COLUMN, scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT,
+    scan_backing.MERGED_TIPS, scan_backing.UNVERIFIED_TIPS,
     *(side + "_" + key for side in ("front", "back")
       for key in ("original", "crop_sha256", "input_sha256", "backing_sha256", "fragment", "fragment_sha256")),
 )

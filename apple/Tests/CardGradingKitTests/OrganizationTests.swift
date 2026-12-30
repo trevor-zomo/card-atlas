@@ -578,6 +578,7 @@ struct SubmissionEligibilityTests {
         for cause: [String: Any] in [
             ["submission_eligible": false], ["price_unconfirmed": true], ["price_product": ""],
             ["protection": "manual"], ["miscut": "review"], ["measurement_hold": "pending"],
+            ["merged_corner_sites": "front top-left"], ["corner_sites_unverified": "back top-right"],
             ["back_corners_seen": "4"], ["condition_grade": "6"], ["scan_grade": "6"], ["centering_worst": "61"],
             ["back_file": "b.jpg"], ["front_original": "f.tif"], ["dpi": "600"], ["ai_grade": "8"],
             ["grade_review": ["action": "verify", "ai_paused": true]]

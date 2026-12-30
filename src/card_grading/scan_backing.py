@@ -43,7 +43,9 @@ REVIEW_SIGNALS = {
 }
 MEASURE_MEDIA = "measurement_media_sha256"
 MERGED_TIPS = "merged_corner_sites"
-OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS)
+UNVERIFIED_TIPS = "corner_sites_unverified"
+OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS,
+                     UNVERIFIED_TIPS)
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
 UNCLEAR_MARGIN = "backing_clearance_review"
@@ -64,6 +66,13 @@ REPEATED_ADVICE = "The saved image shows a repeating pattern at the border. Chec
 RECHECK_ADVICE = "The current scans do not confirm the saved measurements. Check the findings and measure again."
 _READINGS = (COLUMN, EXTRA, CONFLICT, "measured_sites", "centering_left_right", "centering_top_bottom",
              "centering_worst", "feed_edge_ceilings", *condition.CONDITION_COLUMNS)
+
+
+def linked_tips(absent, observed) -> dict:
+    """Split the first pair's gaps by actual corner observations. Border readings never supply a tip."""
+    seen = {name.removesuffix(" corner") for name in observed if name.endswith(" corner")}
+    return {key: "|".join(sorted(sites)) for key, sites in (
+        (MERGED_TIPS, absent & seen), (UNVERIFIED_TIPS, absent - seen)) if sites}
 
 
 def review_advice(row: dict) -> str:

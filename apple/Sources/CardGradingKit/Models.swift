@@ -904,6 +904,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case capture = "capture_source", checks = "capture_checks", source = "source_digest"
         case originals = "folder_originals", manifest = "manifest_sha256", recovery = "recovery_position"
         case reader = "read_source", limits = "feed_edge_ceilings", merged = "merged_corner_sites"
+        case unverifiedCorners = "corner_sites_unverified"
         case measured = "measured_sites", margin = "repeated_margin_review", probabilities = "ai_probs"
         case media = "ai_media_sha256", evidence = "ai_evidence_sha256", limit = "scan_limit"
     }

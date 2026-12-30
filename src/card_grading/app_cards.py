@@ -290,6 +290,11 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
                               "front_crop_sha256", "back_crop_sha256", "front_backing_sha256", "back_backing_sha256",
                               scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA, reader_images.MEDIA,
                               "inherited_set", duplicates.MOVED_COLUMN)}
+    if view.get(scan_backing.MERGED_TIPS) and not view.get(scan_backing.UNVERIFIED_TIPS):
+        # Older rows labelled every gap in the first pair as supplied by a
+        # rescan. Correct the display without changing the saved readings or seal.
+        absent = set(view.pop(scan_backing.MERGED_TIPS).split("|"))
+        view.update(scan_backing.linked_tips(absent, (row.get("measured_sites") or "").split("|")))
     view["location"] = storage.describe(row)
     view["edit_version"] = version
     if protection.held(row) or capture.pair_flagged(row):
@@ -543,9 +548,8 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
     columns.update(assessed.columns())
     columns["measured_sites"] = "|".join(assessed.observed)
     if len(assessed.pass_corners) > 1:
-        borrowed = scan_backing.SITES - assessed.pass_corners[0]
-        if borrowed:
-            columns[scan_backing.MERGED_TIPS] = "|".join(sorted(borrowed))
+        absent = scan_backing.SITES - assessed.pass_corners[0]
+        columns.update(scan_backing.linked_tips(absent, assessed.observed))
     if sources:
         columns.update(scan_backing.coverage(sources, images, assessed.pass_corners))
     if support:
