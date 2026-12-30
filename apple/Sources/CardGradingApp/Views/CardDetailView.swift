@@ -80,23 +80,26 @@ struct CardDetailView: View {
         return idx + 1 < cardIds.count
     }
 
+    private var hasLinkedScans: Bool {
+        card?.hasLinkedScans(in: store.state.cards) ?? false
+    }
+
     private var geometryTaskKey: [String] {
-        let card = self.card
-        return [store.collectionSource, currentId, String(store.imageVersions[currentId] ?? 0),
-                store.connectionStatus.isOnline ? "online" : "offline", card?.captureID ?? "",
-                card?.imageRevision ?? "", card?.frontFile ?? "", card?.backFile ?? "",
-                card?.currentCentering?.label ?? ""]
+        [store.collectionSource, currentId, String(store.imageVersions[currentId] ?? 0),
+         store.connectionStatus.isOnline ? "online" : "offline"]
+            + (card?.inspectOverlayKey(hasLinkedScans: hasLinkedScans) ?? [])
     }
 
     /// A hold can appear while the overlay or lightbox is open, before the next task runs.
     private var inspectGeometry: CardInspectGeometry? {
         guard let sample = geometrySample, sample.key == geometryTaskKey else { return nil }
-        return card?.currentCentering?.checkedOverlay(sample.value)
+        return card?.checkedOverlay(sample.value)
     }
 
     private var overlayNotice: String? {
-        guard let sample = geometrySample, sample.key == geometryTaskKey else { return nil }
-        return card?.currentCentering?.overlayNotice(sample.value)
+        guard let card else { return nil }
+        let sample = geometrySample.flatMap { $0.key == geometryTaskKey ? $0.value : nil }
+        return card.overlayNotice(for: sample, hasLinkedScans: hasLinkedScans)
     }
 
     var body: some View {
@@ -180,7 +183,7 @@ struct CardDetailView: View {
                                     collectionPage = .history(cardID: card.cardId)
                                 }
                             }
-                            if store.state.scanRepairs != nil && !CardLogic.isRescan(card) {
+                            if store.state.scanRepairs != nil && card.canRepairScans {
                                 Button("Repair scans", systemImage: "viewfinder") {
                                     collectionPage = .repairs(cardID: card.cardId)
                                 }
@@ -259,17 +262,25 @@ struct CardDetailView: View {
             .task(id: geometryTaskKey) {
                 let key = geometryTaskKey
                 geometrySample = nil
-                if card?.currentCentering == nil {
-                    if card?.isProtected == true || stageMode == .centering { stageMode = .card }
-                    return
+                if card?.currentCentering == nil, card?.isProtected == true || stageMode == .centering {
+                    stageMode = .card
                 }
-                guard card?.frontFile.isEmpty == false, store.connectionStatus.isOnline else { return }
+                guard card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true,
+                      store.connectionStatus.isOnline else { return }
                 let geometry = await store.loadInspectGeometry(cardId: currentId)
                 guard !Task.isCancelled, key == geometryTaskKey else { return }
-                if let geometry { geometrySample = (key, geometry) }
+                if let geometry {
+                    geometrySample = (key, geometry)
+                    if card?.checkedOverlay(geometry) == nil && stageMode == .centering {
+                        stageMode = .card
+                    }
+                } else if stageMode == .centering {
+                    stageMode = .card
+                }
             }
             .onChange(of: store.collectionSource) { _, _ in dismiss() }
             .onChange(of: currentId) { _, _ in
+                geometrySample = nil
                 pendingDeletion = nil
                 activeStageSide = "front"
                 stageMode = .card
@@ -404,7 +415,7 @@ struct CardDetailView: View {
     }
 
     private func showCentering(proxy: ScrollViewProxy) {
-        if inspectGeometry?.measured == true {
+        if inspectGeometry?.canProjectGuides == true {
             activeStageSide = "front"
             stageMode = .centering
             reveal(.image, proxy: proxy)
@@ -414,7 +425,9 @@ struct CardDetailView: View {
     private func performGradeAction(_ action: GradeAction) {
         guard let card else { return }
         switch action {
-        case .verify: collectionPage = .repairs(cardID: card.cardId)
+        case .verify:
+            guard card.canRepairScans else { return }
+            collectionPage = .repairs(cardID: card.cardId)
         case .measure: measureCard(card.cardId)
         case .rescan: preparingRescan = true
         case .inspect: inspect(.all)
@@ -551,8 +564,9 @@ struct CardDetailView: View {
                     Text("Plastic can hide wear or add glare. You can still identify the card and check its prices.")
                         .font(.note).foregroundStyle(AppColors.muted).fixedSize(horizontal: false, vertical: true)
                     FlowLayout(spacing: 8) {
-                        if let item = store.state.identityQueue?.items.first(where: { $0.id == card.cardId }) {
+                        if let item = store.reviewableIdentity(for: card.id) {
                             Button("Review identity") {
+                                guard store.reviewableIdentity(for: card.id) == item else { return }
                                 collectionPage = .identity(kind: item.status == .later ? "later" : nil, cardID: card.id)
                             }
                             .disabled(!store.connectionStatus.isOnline)
@@ -563,7 +577,7 @@ struct CardDetailView: View {
                         if !card.backOriginal.isEmpty {
                             Button("Original back") { zoomedSide = "original back" }
                         }
-                        if card.gradeReview?.action == "verify" {
+                        if card.gradeAction(expanded: false) == .verify {
                             Button("Verify both faces") { performGradeAction(.verify) }
                         }
                         Button("Edit protection") { showEditSheet = true }
@@ -697,7 +711,7 @@ struct CardDetailView: View {
                     Button { collectionPage = .history(cardID: card.cardId) } label: {
                         Text("Card history").frame(maxWidth: .infinity)
                     }
-                    if store.state.scanRepairs != nil && !CardLogic.isRescan(card) {
+                    if store.state.scanRepairs != nil && card.canRepairScans {
                         Button { collectionPage = .repairs(cardID: card.cardId) } label: {
                             Text("Repair scans").frame(maxWidth: .infinity)
                         }
@@ -832,12 +846,17 @@ struct CardDetailView: View {
 
     private func reloadGeometry() {
         geometrySample = nil
-        guard card?.currentCentering != nil, store.connectionStatus.isOnline else { return }
+        if card?.currentCentering == nil && stageMode == .centering { stageMode = .card }
+        guard card?.canInspectFrontOverlay(hasLinkedScans: hasLinkedScans) == true,
+              store.connectionStatus.isOnline else { return }
         let cardId = currentId, key = geometryTaskKey
         Task {
             guard let geometry = await store.loadInspectGeometry(cardId: cardId),
                   currentId == cardId, key == geometryTaskKey else { return }
             geometrySample = (key, geometry)
+            if card?.checkedOverlay(geometry) == nil && stageMode == .centering {
+                stageMode = .card
+            }
         }
     }
 

@@ -229,6 +229,11 @@ extension Card {
 }
 
 extension AppStore {
+    public func reviewableIdentity(for id: String) -> IdentityItem? {
+        guard let card = card(withId: id), card.canRepairScans, sharedImageIssue(for: id) == nil else { return nil }
+        return state.identityQueue?.items.first { $0.id == id && $0.sharedImage != true }
+    }
+
     /// A queue refresh can change ownership without changing either card record.
     public func sharedImageIssue(for id: String) -> String? {
         let item = state.home?.inbox?.items.first { $0.id == id && $0.needsSeparateImages }

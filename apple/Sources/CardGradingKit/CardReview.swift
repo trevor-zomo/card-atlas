@@ -244,11 +244,18 @@ public extension Card {
         }
     }
 
+    /// Repair accepts originals only. A position decision can change counting,
+    /// but cannot turn a pending or linked scan into the original.
+    var canRepairScans: Bool {
+        !hasPositionConflict && duplicate != "rescan" && secondLook != "yes" && secondLook != "review"
+            && !CardLogic.isRescan(self)
+    }
+
     /// The overview and expanded explanation should always agree on the next useful step.
     func gradeAction(expanded: Bool) -> GradeAction? {
         if hasGradingConflict || hasPositionConflict { return nil }
         let action = gradeReview?.action
-        if action == "verify" { return .verify }
+        if action == "verify" { return canRepairScans ? .verify : nil }
         if isProtected { return nil }
         if hasCutFlag { return expanded ? .inspect : nil }
         if !frontFile.isEmpty && (action == "measure" || (action == nil && scanGrade.isEmpty && conditionNote.isEmpty)) {

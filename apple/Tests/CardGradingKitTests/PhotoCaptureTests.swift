@@ -513,4 +513,350 @@ struct CurrentCenteringTests {
         let held = try card(["grade_review": ["ai_paused": true, "front_corners": 4, "back_corners": 4]])
         #expect(held.currentCentering?.checkedOverlay(fresh) == nil)
     }
+
+    private func decodeInspect(_ payload: [String: Any]) throws -> CardInspectGeometry {
+        try JSONDecoder().decode(CardInspectGeometry.self, from: JSONSerialization.data(withJSONObject: payload))
+    }
+
+    @Test("Modern observed_borders uses exact canonical Python splits for display and comparison")
+    func canonicalModernSplitsAndNearTies() throws {
+        // Exact half-percent ties from test_inspection_guides.py (Python round-half-to-even)
+        // plus pre-rounded near-ties where 1-decimal top_ratio alone is ambiguous.
+        let cases: [(top: Int, bottom: Int, ratio: Double, canonical: String, wrong: String)] = [
+            (105, 95, 52.5, "52/48", "53/47"),
+            (121, 79, 60.5, "60/40", "61/39"),
+            (123, 77, 61.5, "62/38", "61/39"),
+            (1210, 789, 60.5, "61/39", "60/40"),
+            (1209, 790, 60.5, "60/40", "61/39"),
+            (1050, 949, 52.5, "53/47", "52/48"),
+            (1049, 950, 52.5, "52/48", "53/47"),
+        ]
+        for entry in cases {
+            let height = max(2128, entry.top + entry.bottom + 400)
+            let payload: [String: Any] = [
+                "measured": true, "width": 1528, "height": height,
+                "observed_borders": true,
+                "left": 100, "right": 100, "top": entry.top, "bottom": entry.bottom,
+                "left_right": "50/50", "top_bottom": entry.canonical,
+                "left_ratio": 50.0, "top_ratio": entry.ratio,
+            ]
+            let geom = try decodeInspect(payload)
+            #expect(geom.measured && geom.canProjectGuides && !geom.hasFabricatedBorders)
+            #expect(geom.displayLeftRight == "50/50" && geom.displayTopBottom == entry.canonical)
+            let roundTripped = try JSONDecoder().decode(CardInspectGeometry.self, from: JSONEncoder().encode(geom))
+            #expect(roundTripped == geom)
+
+            let worst = String(entry.canonical.split(separator: "/")[0])
+            let matching = try card([
+                "centering_left_right": "50/50", "centering_top_bottom": entry.canonical, "centering_worst": worst,
+            ])
+            let approved = try #require(matching.checkedOverlay(geom))
+            #expect(approved.displayTopBottom == entry.canonical)
+            #expect(matching.overlayNotice(for: geom) == nil)
+
+            let neighborWorst = String(entry.wrong.split(separator: "/")[0])
+            let mismatched = try card([
+                "centering_left_right": "50/50", "centering_top_bottom": entry.wrong, "centering_worst": neighborWorst,
+            ])
+            #expect(mismatched.checkedOverlay(geom) == nil)
+            #expect(mismatched.overlayNotice(for: geom)?.contains("cannot verify") == true)
+        }
+
+        // Framed near-ties can pre-round 1-decimal top_ratio to 60.5 for either 60/40 or 61/39.
+        for (canonical, wrong) in [("60/40", "61/39"), ("61/39", "60/40")] {
+            let geom = try decodeInspect([
+                "measured": true, "width": 720, "height": 1000,
+                "observed_borders": true, "framed": true,
+                "left": 24, "right": 24, "top": 120, "bottom": 20,
+                "left_right": "50/50", "top_bottom": canonical,
+                "left_ratio": 50.0, "top_ratio": 60.5,
+            ])
+            #expect(geom.measured && geom.canProjectGuides && geom.displayTopBottom == canonical)
+            let worst = String(canonical.split(separator: "/")[0])
+            let ok = try card(["centering_left_right": "50/50", "centering_top_bottom": canonical, "centering_worst": worst])
+            #expect(ok.checkedOverlay(geom) == geom && ok.overlayNotice(for: geom) == nil)
+            let wrongWorst = String(wrong.split(separator: "/")[0])
+            let bad = try card(["centering_left_right": "50/50", "centering_top_bottom": wrong, "centering_worst": wrongWorst])
+            #expect(bad.checkedOverlay(geom) == nil)
+        }
+    }
+
+    @Test("Malformed modern inspect payloads and contradictory edge metadata are rejected")
+    func malformedModernInspectPayloads() throws {
+        let validBase: [String: Any] = [
+            "measured": true, "width": 1528, "height": 2128,
+            "observed_borders": true,
+            "left": 100, "right": 100, "top": 105, "bottom": 95,
+            "left_right": "50/50", "top_bottom": "52/48",
+            "left_ratio": 50.0, "top_ratio": 52.5,
+        ]
+        let ok = try decodeInspect(validBase)
+        #expect(ok.measured && ok.canProjectGuides)
+        var legacy = CardInspectGeometry(leftRatio: 52.5, topRatio: 61.5)
+        #expect(legacy.displayLeftRight == "52/48" && legacy.displayTopBottom == "62/38")
+        legacy.leftRatio = .nan
+        legacy.topRatio = .infinity
+        #expect(legacy.displayLeftRight.isEmpty && legacy.displayTopBottom.isEmpty)
+        let matching = try card(["centering_left_right": "50/50", "centering_top_bottom": "52/48", "centering_worst": "52"])
+
+        let badOverrides: [[String: Any]] = [
+            ["left": Int.max], ["bottom": Int.max],
+            ["measured": "true"], ["measured": 1],
+            ["observed_borders": false], ["observed_borders": "true"], ["observed_borders": 1], ["observed_borders": NSNull()],
+            ["left_right": "50/49"], ["left_right": "50.0/50.0"], ["left_right": "05/95"],
+            ["left_right": "-1/101"], ["left_right": " 50/50"], ["left_right": ""], ["left_right": NSNull()], ["left_right": 50],
+            ["top_bottom": "53/47"], // Exact plain pixel ratio 105/200 = 52.5 must be 52/48
+            ["left_ratio": 51.0], ["top_ratio": 52.0], ["top_ratio": 52.54], ["top_ratio": 0.525], ["top_ratio": -1.0], ["top_ratio": 101.0],
+            ["framed": "true"], ["framed": 1], ["framed": NSNull()],
+            ["framed": true, "top_ratio": 60.4, "top_bottom": "61/39"],
+            ["framed": true, "top_ratio": 60.6, "top_bottom": "60/40"],
+            ["uncertain_edge": "true"], ["uncertain_edge": 1], ["uncertain_edge": NSNull()],
+            ["uncertain_edge": true, "feed_edge": "top"],
+            ["uncertain_edge": true, "cropped_edge": "top"],
+            ["uncertain_edge": true, "framed": true, "inferred_edge": "top"],
+            ["feed_edge": "diagonal"], ["feed_edge": " "], ["feed_edge": NSNull()], ["feed_edge": true],
+            ["feed_edge": "top"], // Non-framed feed_edge without cropped_edge cannot be assumed intact
+            ["feed_edge": "top", "cropped_edge": "bottom"],
+            ["cropped_edge": "top"], // Modern cropped_edge requires matching feed_edge
+            ["framed": true, "feed_edge": "top", "cropped_edge": "top"],
+            ["framed": true, "feed_edge": "top", "inferred_edge": "bottom"],
+            ["framed": true, "inferred_edge": "top"], // Modern inferred_edge requires matching feed_edge
+            ["feed_edge": "top", "inferred_edge": "top"], // Modern inferred_edge requires framed: true
+            ["framed": true, "feed_edge": "top", "inferred_edge": "top", "cropped_edge": "top"],
+            ["left": -1], ["left": 0, "right": 0], ["left": 900, "right": 700],
+        ]
+        for override in badOverrides {
+            var body = validBase
+            for (k, v) in override { body[k] = v }
+            let decoded = try decodeInspect(body)
+            #expect(!decoded.measured && !decoded.canProjectGuides && matching.checkedOverlay(decoded) == nil)
+        }
+
+        // Missing canonical split when observed_borders is true.
+        for missingKey in ["left_right", "top_bottom"] {
+            var body = validBase
+            body.removeValue(forKey: missingKey)
+            let decoded = try decodeInspect(body)
+            #expect(!decoded.measured && matching.checkedOverlay(decoded) == nil)
+        }
+
+        // Legacy payload with only one canonical split present is also malformed.
+        let oneSplit = try decodeInspect([
+            "measured": true, "width": 750, "height": 1050,
+            "left": 46, "right": 54, "top": 51, "bottom": 49,
+            "left_ratio": 46.0, "top_ratio": 51.0, "left_right": "46/54",
+        ])
+        #expect(!oneSplit.measured && !oneSplit.canProjectGuides)
+    }
+
+    @Test("Legacy inferred width never projects, modern inferred warns provisional, intact framed feed_edge passes, uncertain_edge never guesses")
+    func inferredFeedAndUncertainEdgeSemantics() throws {
+        let reading = try #require(try card([
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+        ]).currentCentering)
+
+        // 1. Legacy inferred_edge estimate carries a fabricated width: never project.
+        let legacyInferred = try decodeInspect([
+            "measured": true, "width": 720, "height": 950,
+            "left": 34, "right": 46, "top": 148, "bottom": 75,
+            "left_ratio": 50.0, "top_ratio": 50.0,
+            "inferred_edge": "top",
+        ])
+        #expect(legacyInferred.measured && legacyInferred.hasFabricatedBorders && !legacyInferred.canProjectGuides)
+        #expect(reading.checkedOverlay(legacyInferred) == nil)
+        let legacyNotice = try #require(reading.overlayNotice(legacyInferred))
+        #expect(legacyNotice.contains("estimated") && legacyNotice.contains("hidden"))
+
+        // 2. Modern observed_borders:true inferred_edge has real visible strip (top: 35) and provisional design ratio.
+        let modernInferred = try decodeInspect([
+            "measured": true, "width": 720, "height": 950,
+            "observed_borders": true, "framed": true,
+            "feed_edge": "top", "inferred_edge": "top",
+            "left": 34, "right": 46, "top": 35, "bottom": 75,
+            "left_right": "50/50", "top_bottom": "50/50",
+            "left_ratio": 50.0, "top_ratio": 50.0,
+        ])
+        #expect(modernInferred.measured && !modernInferred.hasFabricatedBorders && !modernInferred.canProjectGuides)
+        #expect(modernInferred.top == 35)
+        #expect(reading.checkedOverlay(modernInferred) == nil)
+        let modernNotice = try #require(reading.overlayNotice(modernInferred))
+        #expect(modernNotice.contains("top") && modernNotice.contains("provisional") && modernNotice.contains("estimated"))
+
+        // 3. Intact framed card with feed_edge (no cropped_edge/inferred_edge/uncertain_edge) is allowed.
+        let intactFramed = try decodeInspect([
+            "measured": true, "width": 720, "height": 1000,
+            "observed_borders": true, "framed": true, "feed_edge": "top",
+            "left": 24, "right": 24, "top": 120, "bottom": 20,
+            "left_right": "50/50", "top_bottom": "50/50",
+            "left_ratio": 50.0, "top_ratio": 50.0,
+        ])
+        #expect(intactFramed.measured && intactFramed.canProjectGuides)
+        #expect(reading.checkedOverlay(intactFramed) == intactFramed)
+        #expect(reading.overlayNotice(intactFramed) == nil)
+
+        // 4. uncertain_edge:true never projects and never guesses which edge was clipped,
+        // even when a legacy card row still carries centering_cropped = "top".
+        let uncertain = try decodeInspect([
+            "measured": true, "width": 1500, "height": 2100,
+            "observed_borders": true, "uncertain_edge": true,
+            "left": 100, "right": 100, "top": 100, "bottom": 100,
+            "left_right": "50/50", "top_bottom": "50/50",
+            "left_ratio": 50.0, "top_ratio": 50.0,
+        ])
+        #expect(uncertain.measured && !uncertain.canProjectGuides)
+        #expect(reading.checkedOverlay(uncertain) == nil)
+        let uncertainNotice = try #require(reading.overlayNotice(uncertain))
+        #expect(uncertainNotice.contains("Could not determine which edge"))
+        for side in ["top", "bottom", "left", "right"] {
+            #expect(!uncertainNotice.lowercased().contains(" \(side) "))
+        }
+        let legacyTagged = try card([
+            "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+            "centering_cropped": "top",
+            "grade_review": ["ai_paused": true, "action": "inspect", "front_corners": 4, "back_corners": 4],
+        ])
+        #expect(legacyTagged.currentCentering == nil && legacyTagged.canInspectFrontOverlay())
+        #expect(legacyTagged.checkedOverlay(uncertain) == nil)
+        let heldUncertain = try #require(legacyTagged.overlayNotice(for: uncertain))
+        #expect(heldUncertain.contains("Could not determine which edge") && !heldUncertain.lowercased().contains("top"))
+    }
+
+    @Test("Real linked clipped pairs surface accurate held notices on both passes without approving ratios or unpausing grading")
+    func linkedClippedPairPausedNoticesAndGates() throws {
+        let pass1 = try card([
+            "card_id": "Box-0001", "front_file": "images/first_front.jpg", "back_file": "images/first_back.jpg",
+            "centering_left_right": "50/50", "centering_top_bottom": "66/34", "centering_worst": "66",
+            "corners_seen": "4", "back_corners_seen": "4",
+            "note": "the edge of the card that went into the scanner first is at the very start of the scan, or cut off",
+            "merged_corner_sites": "front top-left|front top-right",
+            "grade_review": [
+                "ai_paused": true, "action": "inspect", "front_corners": 4, "back_corners": 4,
+                "advice": "Check all eight corners on the two images being graded.",
+            ],
+        ])
+        let pass2 = try card([
+            "card_id": "Box-0002", "front_file": "images/second_front.jpg", "back_file": "images/second_back.jpg",
+            "duplicate": "rescan", "same_as": "Box-0001",
+            "centering_left_right": "50/50", "centering_top_bottom": "66/34", "centering_worst": "66",
+            "corners_seen": "4", "back_corners_seen": "4",
+            "merged_corner_sites": "front top-left|front top-right",
+            "grade_review": [
+                "ai_paused": true, "action": "inspect", "front_corners": 4, "back_corners": 4,
+                "advice": "Check all eight corners on the two images being graded.",
+            ],
+        ])
+        let pass1Inspect = try decodeInspect([
+            "measured": true, "width": 1528, "height": 2030, "observed_borders": true,
+            "left": 100, "right": 100, "top": 52, "bottom": 64,
+            "left_right": "50/50", "top_bottom": "45/55", "left_ratio": 50.0, "top_ratio": 44.8,
+            "feed_edge": "top", "cropped_edge": "top",
+        ])
+        let pass2Inspect = try decodeInspect([
+            "measured": true, "width": 1528, "height": 2128, "observed_borders": true,
+            "left": 100, "right": 100, "top": 132, "bottom": 68,
+            "left_right": "50/50", "top_bottom": "66/34", "left_ratio": 50.0, "top_ratio": 66.0,
+        ])
+
+        // Both passes stay paused for AI grading and withhold approved currentCentering.
+        for item in [pass1, pass2] {
+            #expect(item.aiGradingPaused && !item.canRequestAIGrade && !item.canBatchAIGrade)
+            #expect(item.hasMergedCornerSites && item.currentCentering == nil)
+            #expect(item.canInspectFrontOverlay(hasLinkedScans: true))
+            #expect(item.canInspectFrontOverlay(hasLinkedScans: false))
+        }
+
+        // Pass 1: clipped exposure notice is reachable, never approves a ratio, works offline too.
+        #expect(pass1.checkedOverlay(pass1Inspect) == nil)
+        let notice1 = try #require(pass1.overlayNotice(for: pass1Inspect, hasLinkedScans: true))
+        #expect(notice1.contains("clipped") && notice1.contains("top") && notice1.contains("linked scans"))
+        #expect(!notice1.contains("66/34") && !notice1.contains("45/55"))
+        let offline1 = try #require(pass1.overlayNotice(for: nil, hasLinkedScans: true))
+        #expect(offline1.contains("linked scans") && offline1.contains("paused") && !offline1.contains("top"))
+
+        // Pass 2: complete rescan explains linked hold without falsely claiming Pass 2 is clipped or approving 66/34.
+        #expect(pass2.checkedOverlay(pass2Inspect) == nil)
+        let notice2 = try #require(pass2.overlayNotice(for: pass2Inspect, hasLinkedScans: true))
+        #expect(notice2.contains("linked scans") && notice2.contains("paused") && !notice2.contains("clipped"))
+        #expect(!notice2.contains("66/34"))
+
+        // Switched cards and hold transitions invalidate inspectOverlayKey; unrelated edits do not.
+        #expect(pass1.inspectOverlayKey(hasLinkedScans: true) != pass2.inspectOverlayKey(hasLinkedScans: true))
+        var triaged = pass1
+        triaged.triage = "evaluate"
+        triaged.player = "NOLAN RYAN"
+        #expect(triaged.inspectOverlayKey(hasLinkedScans: true) == pass1.inspectOverlayKey(hasLinkedScans: true))
+        var protectedCopy = pass1
+        protectedCopy.protection = "manual"
+        #expect(protectedCopy.inspectOverlayKey(hasLinkedScans: true) != pass1.inspectOverlayKey(hasLinkedScans: true))
+        #expect(pass1.inspectOverlayKey(hasLinkedScans: false) != pass1.inspectOverlayKey(hasLinkedScans: true))
+
+        // Protection, miscut, position, grading conflict, verify, pending match, stale/unmeasured and incomplete gates remain closed.
+        let blockedOverrides: [[String: Any]] = [
+            ["protection": "manual"],
+            ["miscut": "review"],
+            ["position_conflict": true],
+            ["grading_status": "conflict", "grading_conflict": "Mismatch"],
+            ["second_look": "yes"],
+            ["back_file": ""],
+            ["front_file": ""],
+            ["measurement_hold": "recheck"],
+            ["backing_conflicts": "front"],
+            ["centering_conflict": "front"],
+            ["grade_review": ["ai_paused": true, "action": "verify", "front_corners": 4, "back_corners": 4]],
+            ["grade_review": ["ai_paused": true, "action": "measure", "front_corners": 4, "back_corners": 4]],
+        ]
+        for override in blockedOverrides {
+            var fields: [String: Any] = [
+                "card_id": "Box-0001", "front_file": "images/first_front.jpg", "back_file": "images/first_back.jpg",
+                "centering_left_right": "50/50", "centering_top_bottom": "66/34", "centering_worst": "66",
+                "merged_corner_sites": "front top-left",
+                "grade_review": ["ai_paused": true, "action": "inspect", "front_corners": 4, "back_corners": 4],
+            ]
+            fields.merge(override) { _, new in new }
+            let blocked = try card(fields)
+            #expect(!blocked.canInspectFrontOverlay(hasLinkedScans: true))
+            #expect(blocked.checkedOverlay(pass2Inspect) == nil)
+            #expect(blocked.overlayNotice(for: pass1Inspect, hasLinkedScans: true) == nil)
+            #expect(blocked.overlayNotice(for: nil, hasLinkedScans: true) == nil)
+        }
+    }
+
+    @Test("Default model fields and malformed hold signals never release grading or centering gates")
+    func defaultsAndMalformedHoldSignals() throws {
+        let blankCard = Card(cardId: "blank")
+        #expect(blankCard.mergedCornerSites == nil && blankCard.unverifiedCornerSites == nil)
+        #expect(!blankCard.hasMergedCornerSites && !blankCard.hasUnverifiedCornerSites)
+        #expect(!blankCard.aiGradingPaused && blankCard.currentCentering == nil)
+        #expect(!blankCard.canInspectFrontOverlay() && blankCard.overlayNotice(for: nil) == nil)
+
+        let blankGeom = CardInspectGeometry()
+        #expect(!blankGeom.measured && !blankGeom.canProjectGuides && !blankGeom.hasFabricatedBorders)
+        #expect(blankGeom.observedBorders == nil && blankGeom.leftRight == nil && blankGeom.topBottom == nil)
+        #expect(blankGeom.framed == nil && blankGeom.feedEdge == nil && blankGeom.uncertainEdge == nil)
+        #expect(blankGeom.inferredEdge == nil && blankGeom.croppedEdge == nil)
+
+        // Merged or unverified corner sites keep AI grading paused even without a grade_review block,
+        // and survive Codable round-trips.
+        for key in ["merged_corner_sites", "corner_sites_unverified"] {
+            let item = try card([key: "front top-left"])
+            let reopened = try JSONDecoder().decode(Card.self, from: JSONEncoder().encode(item))
+            for value in [item, reopened] {
+                #expect(value.aiGradingPaused && !value.canRequestAIGrade && value.currentCentering == nil)
+            }
+        }
+
+        // Malformed non-string or explicit-null hold fields cannot silently clear holds to nil.
+        for bad: [String: Any] in [
+            ["centering_cropped": true], ["centering_cropped": NSNull()], ["centering_inferred": 1], ["centering_inferred": NSNull()],
+            ["merged_corner_sites": true], ["merged_corner_sites": NSNull()], ["corner_sites_unverified": 1], ["corner_sites_unverified": NSNull()],
+            ["measurement_hold": true], ["measurement_hold": NSNull()], ["centering_conflict": 1], ["backing_conflicts": true],
+        ] {
+            let item = try card(bad)
+            #expect(item.currentCentering == nil)
+            if bad["merged_corner_sites"] != nil || bad["corner_sites_unverified"] != nil ||
+                bad["measurement_hold"] != nil || bad["centering_conflict"] != nil || bad["backing_conflicts"] != nil {
+                #expect(item.aiGradingPaused)
+            }
+        }
+    }
 }

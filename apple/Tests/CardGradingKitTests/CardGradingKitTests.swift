@@ -720,12 +720,21 @@ struct CardGradingKitTests {
              "can_read":false,"shared_image":false,"shared_faces":"A front · B back"}]}
             """
             store.state.identityQueue = try JSONDecoder().decode(IdentityQueue.self, from: Data(shared.utf8))
+            #expect(store.sharedImageIssue(for: id) != nil)
+            #expect(store.reviewableIdentity(for: id) == nil)
             let held = try #require(store.copyReview(pending, earlier: earlier))
             #expect(held != pair)
             #expect(held.linkIssue?.contains("Restore separate images") == true)
             #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
         }
-        store.state.identityQueue = nil
+        let unshared = """
+        {"confirmed":0,"items":[
+         {"card_id":"A","version":"v","status":"review","read":false,"can_read":true},
+         {"card_id":"B","version":"v","status":"review","read":false,"can_read":true}]}
+        """
+        store.state.identityQueue = try JSONDecoder().decode(IdentityQueue.self, from: Data(unshared.utf8))
+        #expect(store.reviewableIdentity(for: "A")?.id == "A")
+        #expect(store.reviewableIdentity(for: "B") == nil)
         let alert = """
         "inbox":{"items":[{"card_id":"A","target_id":"","version":"v","reason":"Pair","kind":"pair",
          "later":false,"shared_image":true,"shared_faces":"A front · C back"}],
@@ -734,10 +743,13 @@ struct CardGradingKitTests {
         var changedHome = try JSONDecoder().decode(AppState.self, from: Data(fixture.replacingOccurrences(
             of: "\"source\":", with: alert + "\"source\":").utf8))
         swap(&store.state.home, &changedHome.home)
+        #expect(store.reviewableIdentity(for: "A") == nil)
         let conflict = try #require(store.copyReview(pending, earlier: earlier))
         #expect(conflict.linkIssue?.contains("A front · C back") == true)
         #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
         swap(&store.state.home, &changedHome.home)
+        #expect(store.reviewableIdentity(for: "A")?.id == "A")
+        store.state.identityQueue = nil
         try store.checkCopyReview(pair, using: api)
 
         let path = pending.backFile
@@ -1901,6 +1913,18 @@ struct CardGradingKitTests {
         #expect(explanation.factors.last?.side == "back")
         #expect(card.gradeAction(expanded: false) == .verify)
         #expect(card.gradeAction(expanded: true) == .verify)
+        for protection in ["", "manual"] {
+            var original = card
+            original.protection = protection
+            #expect(original.gradeAction(expanded: false) == .verify)
+            for secondLook in ["yes", "review", ""] {
+                var other = original
+                other.secondLook = secondLook
+                other.duplicate = secondLook.isEmpty ? "rescan" : ""
+                #expect(other.gradeAction(expanded: false) == nil)
+                #expect(other.gradeAction(expanded: true) == nil)
+            }
+        }
         #expect(try saved("measure").gradeAction(expanded: true) == .measure)
         #expect(try saved("optional").gradeAction(expanded: false) == nil)
         #expect(try saved("optional").gradeAction(expanded: true) == .rescan)

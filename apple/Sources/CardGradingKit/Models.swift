@@ -550,8 +550,11 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     /// A review can pause predictions without changing the rules for handling the physical card.
     public var aiGradingPaused: Bool {
         automaticGradingPaused || hasGradingConflict || gradeReview?.action == "verify" || gradeReview?.aiPaused == true ||
-            !edgeReview.isEmpty || !cornerTipReview.isEmpty || backingHeld
+            !edgeReview.isEmpty || !cornerTipReview.isEmpty || backingHeld ||
+            hasMergedCornerSites || hasUnverifiedCornerSites
     }
+    public var hasMergedCornerSites: Bool { mergedCornerSites?.isEmpty == false }
+    public var hasUnverifiedCornerSites: Bool { unverifiedCornerSites?.isEmpty == false }
     public var canRequestAIGrade: Bool { !aiGradingPaused && !frontFile.isEmpty }
     public var canBatchAIGrade: Bool { canRequestAIGrade && !CardLogic.isRescan(self) }
     public var hasCutFlag: Bool { miscut == "review" || miscut == "marked" }
@@ -605,6 +608,8 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
     public var backingConflicts: String?
     public var centeringConflict: String?
     var centeringInferred, centeringCropped: String?
+    public var mergedCornerSites: String?
+    public var unverifiedCornerSites: String?
     public var measurementHold: String?
     public var closerLook: String
     public var ladder: [LadderRow]
@@ -707,6 +712,7 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         case backingConflicts = "backing_conflicts"
         case centeringConflict = "centering_conflict"
         case centeringInferred = "centering_inferred", centeringCropped = "centering_cropped"
+        case mergedCornerSites = "merged_corner_sites", unverifiedCornerSites = "corner_sites_unverified"
         case measurementHold = "measurement_hold"
         case closerLook = "closer_look"
     }
@@ -1093,15 +1099,21 @@ public struct Card: Codable, Sendable, Equatable, Identifiable {
         gradingNote = c.decodeFlexibleString(.gradingNote)
         cornersSeen = c.decodeFlexibleString(.cornersSeen)
         backCornersSeen = c.decodeFlexibleString(.backCornersSeen)
+        func optionalHold(_ key: CodingKeys, fallback: String = "review") -> String? {
+            guard c.contains(key) else { return nil }
+            return (try? c.decode(String.self, forKey: key)) ?? fallback
+        }
         frontBacking = try? c.decode(String.self, forKey: .frontBacking)
         backBacking = try? c.decode(String.self, forKey: .backBacking)
         backingSites = try? c.decode(String.self, forKey: .backingSites)
         backingReview = try? c.decode(String.self, forKey: .backingReview)
-        backingConflicts = try? c.decode(String.self, forKey: .backingConflicts)
-        centeringConflict = try? c.decode(String.self, forKey: .centeringConflict)
-        centeringInferred = try? c.decode(String.self, forKey: .centeringInferred)
-        centeringCropped = try? c.decode(String.self, forKey: .centeringCropped)
-        measurementHold = try? c.decode(String.self, forKey: .measurementHold)
+        backingConflicts = optionalHold(.backingConflicts)
+        centeringConflict = optionalHold(.centeringConflict)
+        centeringInferred = optionalHold(.centeringInferred)
+        centeringCropped = optionalHold(.centeringCropped)
+        mergedCornerSites = optionalHold(.mergedCornerSites)
+        unverifiedCornerSites = optionalHold(.unverifiedCornerSites)
+        measurementHold = optionalHold(.measurementHold)
         closerLook = c.decodeFlexibleString(.closerLook)
         ladder = (try? c.decode([LadderRow].self, forKey: .ladder)) ?? []
         aiGrade = c.decodeFlexibleString(.aiGrade)

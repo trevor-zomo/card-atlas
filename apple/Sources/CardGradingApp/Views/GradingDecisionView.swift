@@ -181,7 +181,7 @@ struct GradingDecisionView: View {
             if card.gradeReview?.action == "measure", item.group != "hold" {
                 Button("Measure scans") { present(.rescan(.preview(.card(card.id)))) }
             }
-            if ["rescan", "hold"].contains(item.group) {
+            if ["rescan", "hold"].contains(item.group), card.canRepairScans {
                 Button("Check scans") { present(.repairs(cardID: card.id)) }
             }
             if item.group == "rescan" { PrepareCopyRescan(card: card, leave: leave).disabled(dirty) }

@@ -16,9 +16,8 @@ struct CardImageStageView: View {
 
     var body: some View {
         let hasBack = !card.backFile.isEmpty
-        let hasMeasuredGeometry = inspectGeometry?.measured == true
-            && (inspectGeometry?.width ?? 0) > 0
-            && (inspectGeometry?.height ?? 0) > 0
+        let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
+        let hasMeasuredGeometry = inspectGeometry?.canProjectGuides == true
 
         VStack(spacing: 12) {
             // Keep the side, overlay and original scan together.
@@ -44,7 +43,7 @@ struct CardImageStageView: View {
 
                     Spacer(minLength: 6)
 
-                    if stageMode == .centering, let geom = inspectGeometry, geom.measured {
+                    if stageMode == .centering, let geom = inspectGeometry, geom.canProjectGuides {
                         centeringMethodBadge(geom)
                     }
                 }
@@ -98,7 +97,7 @@ struct CardImageStageView: View {
                             .disabled(card.frontFile.isEmpty && !hasBack)
                         }
                     }
-                    if let overlayNotice, activeStageSide == "front" {
+                    if let overlayNotice, shownSide == "front" {
                         Text(overlayNotice)
                             .font(.note)
                             .foregroundStyle(.white.opacity(0.85))
@@ -108,7 +107,6 @@ struct CardImageStageView: View {
             }
 
             // Stage artwork presentation
-            let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
             let shownPath = shownSide == "front" ? card.frontFile : card.backFile
             stageImagePanel(
                 side: shownSide,
@@ -177,13 +175,13 @@ struct CardImageStageView: View {
         maxHeight: CGFloat
     ) -> some View {
         let ratio: CGFloat? = {
-            guard let g = geometry, g.measured, g.width > 0, g.height > 0 else { return nil }
+            guard let g = geometry, g.canProjectGuides else { return nil }
             return CGFloat(g.width) / CGFloat(g.height)
         }()
 
         return ZStack {
             Group {
-                if let ratio, let g = geometry, g.measured {
+                if let ratio, let g = geometry, g.canProjectGuides {
                     CachedCardImage(
                         relativePath: path,
                         width: 960,
@@ -382,13 +380,9 @@ struct CenteringOverlayShape: View {
                 }.stroke(lineColor, lineWidth: 1.75)
 
                 // L/R and T/B ratio badge at top-center
-                // The checked overlay is already in percent, including small genuine margins.
-                let lPct = Int(geometry.leftRatio.rounded())
-                let rPct = max(0, 100 - lPct)
-                let tPct = Int(geometry.topRatio.rounded())
-                let bPct = max(0, 100 - tPct)
-
-                Text("L/R \(lPct)/\(rPct)  \u{00b7}  T/B \(tPct)/\(bPct)")
+                // Use canonical Python splits when present so 52.5 -> 52/48, 60.5 -> 60/40
+                // and pre-rounded near-ties match saved centering exactly.
+                Text("L/R \(geometry.displayLeftRight)  \u{00b7}  T/B \(geometry.displayTopBottom)")
                     .font(.fine.weight(.bold).monospacedDigit())
                     .foregroundStyle(.white)
                     .padding(.horizontal, 8)
@@ -444,7 +438,7 @@ struct ZoomableImageSheet: View {
     }
 
     var body: some View {
-        let hasGeom = geometry?.measured == true && (geometry?.width ?? 0) > 0 && (geometry?.height ?? 0) > 0
+        let hasGeom = geometry?.canProjectGuides == true
 
         NavigationStack {
             ScrollView([.horizontal, .vertical]) {
