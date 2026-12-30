@@ -120,6 +120,11 @@ def _make_three_card_gap_load(
         r.update(year="", brand="", card_number="", player="", read_by="", card_code="", price_product="")
     row_a["note"] = capture.MISSING_PAGE
     app.write_catalogue(lib, [], [row_a, row_b, row_c])
+    _stage_gap(lib, row_a, row_b, row_c)
+    return lib, (row_a, row_b, row_c), (a_f, a_b, b_f, b_b, c_f, c_b)
+
+
+def _stage_gap(lib, row_a, row_b, row_c):
     brett = ROSE | dict(player="GEORGE BRETT", card_number="228")
     with closing(_open_app(lib)) as api:
         for cid, front, back in (
@@ -143,7 +148,6 @@ def _make_three_card_gap_load(
                     version=identity_review.detail(api, cid)["version"],
                 ),
             )
-    return lib, (row_a, row_b, row_c), (a_f, a_b, b_f, b_b, c_f, c_b)
 
 
 def _apply_gap_shift(api, row_a, row_b, row_c, photo_encoded: str) -> dict:
@@ -838,3 +842,52 @@ def test_ambiguous_originals_and_tampered_scoped_receipts_fall_back_conservative
         {"prior_pages": "not-json"},  # corrupt prior_pages
     ):
         assert page_identity.protected_inputs(scoped | tamper) is None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_manual_exchange_does_not_declare_a_replacement_of_a_loose_side_protected(tmp_path, empty):
+    lib = tmp_path
+    app.save_settings(lib, {"auto": False, "notify": False})
+    a = make_photo(lib, 1, 1, paper(72), paper(74, reverse=True))
+    donor = make_photo(lib, 1, 2, paper(110), paper(130, reverse=True), status=protection.MANUAL)
+    b = make_photo(lib, 1, 3, paper(62), paper(64, reverse=True))
+    fresh = paper(90)
+    loose = _graded_loose(lib, 2, 1, fresh)
+    app.write_catalogue(lib, [], [a, donor, b, loose])
+    with closing(_open_app(lib)) as api:
+        _exchange(api, a, donor, side="back")
+        if empty:
+            _exchange(api, donor, b, side="front")
+        cid = (donor if empty else a)["card_id"]
+        scope = set() if empty else {donor["back_input_sha256"]}
+        assert page_identity.protected_inputs(_by_id(lib)[cid]) == scope
+        version = repairs.detail(api, cid)["card"]["version"]
+        request = dict(card_id=cid, side="front", version=version, photo=encode_img(fresh))
+        proposal = repairs._prepare(api, request)
+        assert not proposal.protected
+        repairs.apply(api, request | dict(preview=proposal.key, verified=True))
+        after = _by_id(lib)
+        assert after[cid]["protection"] == protection.MANUAL
+        assert page_identity.protected_inputs(after[cid]) == scope
+        assert not after[loose["card_id"]]["protection"]
+        assert after[loose["card_id"]]["scan_grade"] == "9"
+
+
+def test_manual_hold_moves_with_outgoing_back_without_marking_gap_replacement(tmp_path):
+    lib, (a, b, c), _ = _make_three_card_gap_load(tmp_path)
+    donor = make_photo(lib, 1, 4, paper(121), paper(122, reverse=True), status=protection.MANUAL)
+    fresh = paper(120, reverse=True)
+    loose = _graded_loose(lib, 2, 1, fresh)
+    cols, rows = app.read_catalogue(lib)
+    app.write_catalogue(lib, cols, [*rows, donor, loose])
+    with closing(_open_app(lib)) as api:
+        _exchange(api, c, donor, side="back")
+    _stage_gap(lib, a, b, _by_id(lib)[c["card_id"]])
+    with closing(_open_app(lib)) as api:
+        _apply_gap_shift(api, a, b, _by_id(lib)[c["card_id"]], encode_img(fresh))
+        after = _by_id(lib)
+        assert page_identity.protected_inputs(after[b["card_id"]]) == {donor["back_input_sha256"]}
+        assert after[c["card_id"]]["protection"] == protection.MANUAL
+        assert page_identity.protected_inputs(after[c["card_id"]]) == set()
+        assert not after[loose["card_id"]]["protection"]
+        assert after[loose["card_id"]]["scan_grade"] == "9"

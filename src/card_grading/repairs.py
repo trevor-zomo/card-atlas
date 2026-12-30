@@ -404,6 +404,16 @@ def _check_partners(library, rows, selected, sources, side, replacement):
                        "choose an independent image of the correct side.", HTTPStatus.CONFLICT)
 
 
+def _declared_retake(library: Path, row: dict, side: str, moved: set[str]) -> bool:
+    """A manual card remains paused, but an exchanged hold follows only its own photo."""
+    if row.get("protection") != protection.MANUAL:
+        return False
+    marked = page_identity.protected_inputs(row)
+    if marked is None or not _verified_side(library, row, side):
+        return True
+    return row["card_id"] not in moved and row[side + "_input_sha256"] in marked
+
+
 def _prepare(app, options) -> Proposal:
     side = options.get("side")
     if side not in SIDES or ("plan" not in options and bool(options.get("photo")) == bool(options.get("other_id"))):
@@ -428,7 +438,9 @@ def _prepare(app, options) -> Proposal:
         # Only an explicit manual hold declares the replacement photo protected
         # when it has no physical scale. Detected or reused marks belong to
         # existing faces, never to an independent loose retake.
-        declared = any(r.get("protection") == protection.MANUAL for r in selected if sources[r["card_id"]] is None)
+        moved = {donor["card_id"] for donor in sources.values() if donor}
+        declared = any(_declared_retake(app.library, row, side, moved)
+                       for row in selected if sources[row["card_id"]] is None)
         replacement = capture_quality.decode_image(options["photo"], side, source=True)
         # A retired crop can still carry the scanner marker after its catalogue hash has changed.
         with Image.open(io.BytesIO(replacement)) as source:

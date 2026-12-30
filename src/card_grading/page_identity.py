@@ -416,7 +416,11 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
                 # pairing history here. A retired retake still belongs here.
                 if (not face.retired and face.raw not in raw) or (scoped is not None and face.raw not in scoped):
                     continue
-                for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw)):
+                # A retake can retire the last rotation of a protected page.
+                # Earlier crops still belong to that exact input, even after
+                # an exchange moved the input to a different card.
+                for key in (face.source, face.crop, face.raw, index.aliases.get(face.raw),
+                            *crops_by_input.get(face.raw, ())):
                     record_owner(key, cid)
     copies = {}
     if not owners:

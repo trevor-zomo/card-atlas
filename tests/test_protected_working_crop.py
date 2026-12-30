@@ -161,3 +161,44 @@ def test_earlier_crop_moves_with_an_exchanged_back_and_never_with_its_former_fro
         assert saved[b["card_id"]]["protection"] == protection.REUSED
         assert page_identity.protected_inputs(saved[b["card_id"]]) == {a["back_input_sha256"]}
         assert not saved[a["card_id"]].get("protection")
+
+
+@pytest.mark.parametrize("move", [False, True])
+def test_earlier_protected_crop_survives_rotation_swap_and_retirement(tmp_path, move):
+    from card_grading import repairs
+    from test_protected_exchange import _exchange
+
+    def image(seed):
+        return _jpeg_bytes(_sharp_full_page(seed))
+
+    def rows():
+        return {row["card_id"]: row for row in app.read_catalogue(tmp_path)[1]}
+
+    with closing(_open_app(tmp_path)) as api:
+        api.start = lambda title, fn, **kw: fn(app.Job(title, False))
+        cards = [dict(front=base64.b64encode(image(i)).decode(), back=base64.b64encode(image(i + 1)).decode())
+                 for i in (401, 404)]
+        api.upload_cards(dict(batch="Box1", upload_id="retirement", protected=False, preserve_sides=True,
+                              cards=cards))
+        owner, peer = rows().values()
+        api.update_card(owner["card_id"], {"protection": protection.MANUAL})
+        earlier = (tmp_path / owner["back_file"]).read_bytes()
+        _upload(api, "Box2", image(403), earlier, protected=False)
+        copy = "Box2-0001"
+        assert rows()[copy]["protection"] == protection.REUSED
+        api.rotate_card(owner["card_id"], "back", 90)
+        if move:
+            _exchange(api, owner, peer)
+            api.update_card(owner["card_id"], {"protection": ""})
+            owner = peer
+        cid = owner["card_id"]
+        api.swap_card(cid)
+        version = repairs.detail(api, cid)["card"]["version"]
+        request = dict(card_id=cid, side="front", version=version, photo=base64.b64encode(image(406)).decode())
+        shown = repairs.preview(api, request)
+        repairs.apply(api, request | dict(preview=shown["preview"], verified=True))
+        assert protection.shared(tmp_path, list(rows().values()))[copy] == cid
+        with pytest.raises(app.ApiError, match="Check the protected image"):
+            api.update_card(copy, {"protection": ""})
+        _upload(api, "Box4", image(407), earlier, protected=False)
+        assert rows()["Box4-0001"]["protection"] == protection.REUSED
