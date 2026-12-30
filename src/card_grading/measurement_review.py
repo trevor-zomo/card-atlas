@@ -228,7 +228,8 @@ def backing_issue(before: dict, after: dict) -> str:
     return ""
 
 
-def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False) -> tuple[str, list[str]]:
+def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
+             unverified_prior: bool = False) -> tuple[str, list[str]]:
     before, after = _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
     lost = [site for site in _limit_sites(old) if site not in coverage]
@@ -248,8 +249,13 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False) 
         return "The earlier finding at the " + " and ".join(lost) + " is no longer measurable.", lost
     if issue := confidence.location_issue(new):
         return issue.advice, lost
-    if before and any((confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
-                      for k in ("corners_seen", "back_corners_seen")):
+    # A disputed count alone cannot veto a conservative replacement. The recorded
+    # damage locations above, backing checks below and the old limit still stand.
+    if before and unverified_prior and after > before:
+        return "Check the earlier findings before raising this limit.", lost
+    if before and not unverified_prior and any(
+            (confidence._count(old.get(k)) or 0) > (confidence._count(new.get(k)) or 0)
+            for k in ("corners_seen", "back_corners_seen")):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
     # A brand-new card still gets its initial inspection, including an honest 'unrated' result.
     if (not receipt_only and review["action"] == "rescan"
@@ -314,7 +320,16 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         and all((row.get(k) or "") == v for k, v in after.items()
                 if k not in (scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA))
     )
-    blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only))
+    # Keep legitimate earlier receipt versions in force. Only the current,
+    # independently measured single pass can replace an unverifiable reading.
+    prior = row.get(scan_backing.MEASURE_MEDIA)
+    updated = after.get(scan_backing.MEASURE_MEDIA)
+    unverified_prior = bool(
+        len(scans) == 1 and not guided and prior and updated
+        and grader.measurement_key(library, row) not in scan_backing.receipt_parts(prior)
+        and grader.measurement_binding(library, new) == (updated, False)
+    )
+    blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior)
     sites = lost or missing_sites(new)
     hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
             and all(not value for key, value in after.items() if key != scan_backing.COLUMN)
@@ -337,9 +352,13 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
                 blocked = blocked or "There is still too little evidence for a scan limit."
     if repair:
         blocked = REPAIR_LINK
+    reason = linked_issue.advice if linked_issue else review["limiter"]
+    if unverified_prior:
+        reason = ("The earlier result could not be verified. Compare the saved images "
+                  "before accepting this measurement. " + reason)
     return {"card_id": row["card_id"], "batch": row.get("batch") or "", "player": row.get("player") or "",
             "old": _limit(row), "new": _limit(new),
-            "reason": blocked or (linked_issue.advice if linked_issue else review["limiter"]),
+            "reason": blocked or reason, "unverified_prior": unverified_prior,
             "previous_reason": previous["limiter"], "previous_level": previous["level"],
             "old_front": row.get("corners_seen") or "", "old_back": row.get("back_corners_seen") or "",
             "front": new.get("corners_seen") or "", "back": new.get("back_corners_seen") or "",
@@ -1441,7 +1460,7 @@ def measure(app, rows: list[dict], wanted: set[str], label: str, job: Job | None
             group = fresh.get(change["card_id"], [])
             _check(app.library, change, group, records=current_records)
             if (not preview and change["card_id"] not in guided and change["state"] == "pending"
-                    and change["card_id"] not in undone_first
+                    and not change.get("unverified_prior") and change["card_id"] not in undone_first
                     and not _cut_preview_outdated(app.library, change, group)
                     and (change["old"] == change["new"] or not any(change["before"][change["card_id"]].values())
                          or (linked and change["old"] is None))):
