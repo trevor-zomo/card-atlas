@@ -638,7 +638,7 @@ def _undone_first(library: Path, groups: dict[str, list[dict]], wanted: set[str]
     if not remaining:
         return set()
     paused = set()
-    for change in _kept_decisions(library, remaining, states=("undone",), cached=cached):
+    for _, _, change in _kept_decisions(library, remaining, states=("undone",), cached=cached):
         cid = change["card_id"]
         if cid not in remaining:
             continue
@@ -708,6 +708,53 @@ def preserved_decisions(library: Path, selected: list[dict]) -> set[str]:
     return kept | _undone_first(library, candidates, candidates.keys() - kept, records, cached=False)
 
 
+def carry_undos(library: Path, db, old: dict, new: dict, changed) -> None:
+    """Migrate a still-current first undo before its legacy label binding is lost."""
+    wanted = set()
+    for cid in changed:
+        if cid not in old or cid not in new:
+            continue
+        row = old[cid]
+        if row.get("card_code") == new[cid].get("card_code") and _mini(row) == _mini(new[cid]):
+            continue
+        owner = row.get("same_as") if row.get("duplicate") == duplicates.RESCAN else cid
+        if owner in old and owner in new and not any(old[owner].get(k) for k in MEASURE_COLUMNS):
+            wanted.add(owner)
+    if not wanted:
+        return
+
+    updates = {}
+    previous = current = records = None
+    for rid, index, change in _kept_decisions(library, wanted, states=("undone",), cached=False):
+        cid = change["card_id"]
+        if previous is None:
+            previous, current = _groups(list(old.values())), _groups(list(new.values()))
+            records = queue_records(library)
+        before, after = previous.get(cid), current.get(cid)
+        if (not before or not after or restrictions(before) != restrictions(after)
+                or [r["card_id"] for r in before] != [r["card_id"] for r in after]
+                or [row_binding(r) for r in before] != [row_binding(r) for r in after]):
+            continue
+        if change.get("_undone_sources") and all(_mini(a) == _mini(b) for a, b in zip(before, after, strict=True)):
+            continue
+        signature = _scan_signature(library, after)
+        try:
+            _check(library, change, before, records=records)
+        except ApiError:
+            continue
+        if signature == _scan_signature(library, after):
+            updates.setdefault(rid, {})[index] = signature
+            wanted.remove(cid)
+            if not wanted:
+                break
+    for rid, signatures in updates.items():
+        raw, = db.execute("SELECT changes FROM measurement_runs WHERE id=?", (rid,)).fetchone()
+        changes = json.loads(raw)
+        for index, signature in signatures.items():
+            changes[index]["_undone_sources"] = signature
+        db.execute("UPDATE measurement_runs SET changes=? WHERE id=?", (json.dumps(changes), rid))
+
+
 def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> dict[str, dict | None]:
     """Plan queue changes against the pre-edit catalogue. Activity saves their exact undo records."""
     def original(row):
@@ -733,6 +780,7 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
     affected = protected.keys() | detached | relabelled
     if not affected:
         return {}
+    carry_undos(library, db, old, new, deltas)
     records = {cid: _decision_data(raw, dict) for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue")
                if cid in affected and cid in old and cid in new}
     ctx = _queue_context(library, records, db=db)
@@ -781,7 +829,8 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
 
 def update_requests(library: Path, db, snapshot: list[dict], current: list[dict]) -> None:
     """Migrate surviving holds during an ordered, non-Activity identity rewrite inside its transaction."""
-    if not db.execute("SELECT 1 FROM rescan_queue LIMIT 1").fetchone():
+    if (not db.execute("SELECT 1 FROM rescan_queue LIMIT 1").fetchone()
+            and not db.execute("SELECT 1 FROM measurement_runs LIMIT 1").fetchone()):
         return
     old = {cid: json.loads(raw)
            for raw_cid, raw in db.execute("SELECT card_id, data_json FROM cards ORDER BY seq")
@@ -1153,7 +1202,7 @@ def _decision_order(library: Path, wanted: set[str]) -> dict[str, dict[str, int]
 
 def _kept_decisions(library: Path, wanted: set[str], *, states: tuple[str, ...] = ("dismissed", "undone"),
                     cached: bool = True):
-    """Use each card's decision order, falling back to run order for older records without Activity."""
+    """Yield (run, offset, decision) in card decision order, or run order without Activity."""
     newer: dict[str, int] = {}
     saved = []
     for run_id, data in catalogue.review_data(library, "SELECT id, summary FROM measurement_runs ORDER BY rowid DESC"):
@@ -1194,7 +1243,7 @@ def _kept_decisions(library: Path, wanted: set[str], *, states: tuple[str, ...] 
         query = ("SELECT id, changes FROM measurement_runs WHERE id IN ("
                  + ",".join("?" for _ in batch) + ") ORDER BY rowid DESC")
         for run_id, data in catalogue.review_data(library, query, batch):
-            for change in _decision_data(data, list):
+            for index, change in enumerate(_decision_data(data, list)):
                 if not isinstance(change, dict):
                     continue
                 cid = change.get("card_id")
@@ -1205,10 +1254,10 @@ def _kept_decisions(library: Path, wanted: set[str], *, states: tuple[str, ...] 
                         or not change["before"] or not all(isinstance(v, dict) for v in change["before"].values())
                         or superseded(cid, run_id)):
                     continue
-                yield change
+                yield run_id, index, change
                 if (cid in wanted and state == "undone" and not change.get("_restored_request")
                         and (legacy := _legacy_first_undo(change["before"], run_id))):
-                    yield change | {"before": legacy}
+                    yield run_id, index, change | {"before": legacy}
 
 
 def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
@@ -1228,7 +1277,7 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
             wanted.add(cid)
     if not wanted:
         return wanted
-    for change in _kept_decisions(library, wanted):
+    for _, _, change in _kept_decisions(library, wanted):
         if groups is None:
             groups = _groups(rows)
         cid = change["card_id"]

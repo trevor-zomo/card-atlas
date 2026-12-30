@@ -838,9 +838,12 @@ def undo(app, options: dict) -> dict:
         restored = event["kind"] == "delete"
 
         def save(db):
+            from card_grading import measurement_review
+
+            if not saved["images"] and any({"card_code", "brand"} & c["values"].keys() for c in cards.values()):
+                measurement_review.carry_undos(library, db, current | earlier, current, cards)
             if event["kind"] == "link":
                 # Old measurement proposals cannot be applied after the physical link is gone.
-                from card_grading import measurement_review
                 run = measurement_review._load(library, event["run_id"])
                 for item in run["changes"]:
                     item["state"] = "undone" if item["state"] in ("saved", "undone") else "dismissed"
