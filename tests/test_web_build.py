@@ -16,6 +16,10 @@ from card_grading.web_assets import web_assets
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_centering_guides_match_the_visible_borders_and_hold_disputed_ratios(js_runtime):
+    subprocess.run([js_runtime, "tests/detail_centering_test.js"], cwd=ROOT, check=True, timeout=30)
+
+
 @pytest.mark.skipif(importlib.util.find_spec("setuptools") is None, reason="Wheel check needs the build backend")
 def test_wheel_contains_the_app_and_the_standalone_review_assets(tmp_path):
     # Build from the same inputs as the container, without an editable checkout or stale egg-info.

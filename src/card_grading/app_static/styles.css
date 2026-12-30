@@ -647,6 +647,8 @@ body.detail-open { overflow: hidden; }
 .frame-preview { margin-top: 9px; padding: 10px 12px; background: var(--accent-soft); border-radius: 8px;
   color: var(--ink); font-size: 12px; line-height: 1.45; font-variant-numeric: tabular-nums; }
 .frame-preview strong { color: var(--accent); }
+.overlay-hud.warn, .frame-preview.warn { background: var(--warn-soft); box-shadow: inset 0 0 0 1px var(--warn-ring); }
+.frame-preview.warn strong { color: var(--warn); }
 .frame-preview div { margin-top: 4px; }
 .frame-preview div:last-child { color: var(--muted); }
 .inspecting .scan-wrap {

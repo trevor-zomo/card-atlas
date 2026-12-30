@@ -2051,6 +2051,7 @@ async function verifyPaperGuides() {
     changed({card_id:"other", duplicate:"", same_as:"copy-A"})];
   run('state.cards = paperCards; selected = "pass 2"; stageMode = "card"; reviewPanel = "review"; loupeSide = "back"');
   const dialog = $("lightbox"), image = $("lightboximg"), media = $("lightbox-media"), panel = $("original-data");
+  const wasOpen = dialog.open, showDialog = dialog.showModal;
   dialog.showModal = () => { dialog.open = true; };
   media.style.setProperty = (name, value) => { media.style[name] = value; };
   media.querySelector = selector => {
@@ -2157,15 +2158,122 @@ async function verifyPaperGuides() {
     run('drawOverlay(clipTest.conflictInspect, clipTest.linkedPass)');
     assert.match($("overlay-hud").textContent, /Check orientation · Centering disputed/);
     assert.doesNotMatch($("overlay-hud").textContent, /42\/58|58\/42/);
+    for (const extra of [
+      {grade_review:{ai_paused:true, action:"inspect", edge_status:"clear"}},
+      {grade_review:{action:"rescan"}},
+      {backing_review:"back bottom-left|back bottom-right"},
+    ]) {
+      page.clipTest.paused = {...linkedPass, ...extra};
+      run('renderCenteringBars(clipTest.paused)');
+      const summary = words($("centering-panel"));
+      assert.doesNotMatch(summary, /PSA|Centering allows/);
+      assert.match(summary, /Grading paused/);
+      assert.match(summary, /66\s*\/\s*34/);
+      assert.ok(!find($("centering-panel"), "DIV").some(d => /\bband-(8|9|10)\b/.test(d.className)));
+    }
     for (const heldCard of [
+      {...linkedPass, shared_image:true},
       {...clippedSingle, protection:"manual"},
       {...clippedSingle, centering_conflict:"front"},
       {...clippedSingle, measurement_hold:"yes"},
       {...clippedSingle, centering_cropped:"invalid"},
+      {...linkedPass, centring_grade:""},
+      {...linkedPass, edge_review:"front top edge at 50% from left"},
+      {...linkedPass, corner_tip_review:"front top-left corner"},
+      {...linkedPass, repeated_margin_review:"yes"},
+      {...linkedPass, backing_clearance_review:"yes"},
+      {...linkedPass, backing_conflicts:"front centering"},
+      {...linkedPass, rescan_blocked:"Check feeder positions"},
+      {...linkedPass, second_look:"review"},
     ]) {
       page.clipTest.heldCard = heldCard;
       run('renderCenteringBars(clipTest.heldCard)');
-      assert.doesNotMatch(words($("centering-panel")), /PSA 10 ok|Centering allows/);
+      assert.doesNotMatch(words($("centering-panel")), /PSA 10 ok|PSA 9 max|PSA 8 max|Centering allows/);
+      assert.match(words($("centering-panel")), heldCard.protection ? /paused for protected cards/ : /Under review/);
+    }
+    // Validate canonical splits, observed widths, feed markers and uncertain edges.
+    {
+      const tieCard = {card_id:"tie-525", front_file:"images/f.jpg", back_file:"images/b.jpg",
+        centering_left_right:"52/48", centering_top_bottom:"60/40", centering_worst:"60", centring_grade:"10"};
+      const tieInspect = {measured:true, observed_borders:true, width:1528, height:2128,
+        left:105, right:95, top:121, bottom:79, left_ratio:52.5, top_ratio:60.5,
+        left_right:"52/48", top_bottom:"60/40"};
+      page.clipTest.tieCard = tieCard;
+      page.clipTest.tieInspect = tieInspect;
+      run('inspectCache[inspectCacheKey(clipTest.tieCard)] = clipTest.tieInspect');
+      run('drawOverlay(clipTest.tieInspect, clipTest.tieCard); renderCenteringBars(clipTest.tieCard)');
+      assert.match($("overlay-hud").textContent, /L\/R 52\/48.*T\/B 60\/40/);
+      assert.doesNotMatch($("overlay-hud").textContent, /This scan|Saved|53\/47|61\/39/);
+      assert.doesNotMatch(words($("centering-panel")), /This scan differs/);
+
+      // Near-tie rounded before 1-decimal display (104/94 -> 52.525 -> 53/47, left_ratio 52.5).
+      page.clipTest.nearTie = {measured:true, observed_borders:true, width:1528, height:2128,
+        left:104, right:94, top:100, bottom:100, left_ratio:52.5, top_ratio:50.0,
+        left_right:"53/47", top_bottom:"50/50"};
+      run('drawOverlay(clipTest.nearTie, {...clipTest.tieCard, centering_left_right:"53/47", centering_top_bottom:"50/50"})');
+      assert.match($("overlay-hud").textContent, /L\/R 53\/47/);
+      assert.doesNotMatch($("overlay-hud").textContent, /This scan|Saved/);
+      run('drawOverlay(clipTest.nearTie, {...clipTest.tieCard, centering_left_right:"52/48", centering_top_bottom:"50/50"})');
+      assert.match($("overlay-hud").textContent, /This scan.*L\/R 53\/47.*Saved L\/R 52\/48/);
+
+      // Legacy inferred_edge never projects its estimated border onto SVG; modern inferred_edge projects visible pixels in amber.
+      const framedCard = {card_id:"framed-1", front_file:"images/f.jpg", centering_left_right:"50/50",
+        centering_top_bottom:"50/50", centering_inferred:"top", centring_grade:"10"};
+      page.clipTest.framedCard = framedCard;
+      page.clipTest.legacyInferred = {measured:true, width:770, height:880, left:30, right:30, top:215, bottom:35,
+        left_ratio:50.0, top_ratio:50.0, framed:true, inferred_edge:"top"};
+      run('inspectCache[inspectCacheKey(clipTest.framedCard)] = clipTest.legacyInferred');
+      run('drawOverlay(clipTest.legacyInferred, clipTest.framedCard); renderCenteringBars(clipTest.framedCard)');
+      assert.equal($("center-svg").children.length, 0);
+      assert.match($("overlay-hud").textContent, /Adjusted for the printed frame.*est\. 215px.*Guides omitted/);
+
+      page.clipTest.modernInferred = {measured:true, observed_borders:true, framed:true,
+        width:770, height:880, left:30, right:30, top:35, bottom:35,
+        left_ratio:50.0, top_ratio:50.0, left_right:"50/50", top_bottom:"50/50",
+        feed_edge:"top", inferred_edge:"top"};
+      run('inspectCache[inspectCacheKey(clipTest.framedCard)] = clipTest.modernInferred');
+      run('drawOverlay(clipTest.modernInferred, clipTest.framedCard); renderCenteringBars(clipTest.framedCard)');
+      const infLines = find($("center-svg"), "line");
+      assert.equal(infLines.filter(l => l.stroke === "#ffbf62").length, 1);
+      assert.equal(infLines.filter(l => l.stroke === "#3ecf9a").length, 3);
+      assert.match(words($("centering-panel")), /Estimated top margin · provisional design-based ratio.*visible 35 \/ 35 px.*printed-frame design adjustment/i);
+
+      // Modern feed_edge on intact printed frame ignores stale saved centering_cropped; uncertain_edge never guesses a side.
+      const staleCard = {card_id:"stale-1", front_file:"images/f.jpg", centering_left_right:"50/50",
+        centering_top_bottom:"50/50", centering_cropped:"top", centring_grade:"10"};
+      page.clipTest.staleCard = staleCard;
+      page.clipTest.intactFeed = {measured:true, observed_borders:true, framed:true,
+        width:770, height:1062, left:30, right:30, top:215, bottom:35,
+        left_ratio:50.0, top_ratio:50.0, left_right:"50/50", top_bottom:"50/50", feed_edge:"right"};
+      run('inspectCache[inspectCacheKey(clipTest.staleCard)] = clipTest.intactFeed');
+      run('drawOverlay(clipTest.intactFeed, clipTest.staleCard); renderCenteringBars(clipTest.staleCard)');
+      assert.match(words($("centering-panel")), /Printed frame intact · right feed edge.*printed-frame design adjustment/i);
+      assert.doesNotMatch(words($("centering-panel")), /Visible borders only · top edge may be clipped/);
+
+      page.clipTest.uncertain = {measured:true, observed_borders:true, width:1500, height:2100,
+        left:100, right:100, top:100, bottom:100, left_ratio:50.0, top_ratio:50.0,
+        left_right:"50/50", top_bottom:"50/50", uncertain_edge:true};
+      run('inspectCache[inspectCacheKey(clipTest.staleCard)] = clipTest.uncertain');
+      run('drawOverlay(clipTest.uncertain, clipTest.staleCard); renderCenteringBars(clipTest.staleCard)');
+      assert.ok(find($("center-svg"), "line").every(l => l.stroke === "#ffbf62"));
+      assert.doesNotMatch($("overlay-hud").textContent, /top edge|bottom edge|left edge|right edge/i);
+      assert.match(words($("centering-panel")), /Feed edge uncertain/);
+
+      // Reject malformed modern metadata.
+      for (const badModern of [
+        {...tieInspect, observed_borders:false},
+        {...tieInspect, left_right:undefined},
+        {...tieInspect, left_right:"53/47"},
+        {...tieInspect, uncertain_edge:true, feed_edge:"top"},
+        {...tieInspect, feed_edge:"top"},
+        {...page.clipTest.modernInferred, cropped_edge:"top"},
+        {...page.clipTest.modernInferred, feed_edge:"bottom"},
+      ]) {
+        page.clipTest.badModern = badModern;
+        run('drawOverlay(clipTest.badModern, clipTest.tieCard)');
+        assert.equal($("center-svg").children.length, 0);
+        assert.match($("overlay-hud").textContent, /invalid geometry/i);
+      }
     }
     assert.notEqual(run('inspectCacheKey(clipTest.clippedSingle)'),
       run('inspectCacheKey({...clipTest.clippedSingle, note:"edited"})'));
@@ -2456,6 +2564,8 @@ async function verifyPaperGuides() {
   renderInspection({front_file:"legacy.jpg", grade_review:{front_corners:2}});
   assert.ok($("scan-backing").hidden && !$("scan-backing").children.length);
   page.savedPaperState = saved;
+  dialog.open = wasOpen;
+  dialog.showModal = showDialog;
   run("state.cards = savedPaperState.cards; ({selected, stageMode, reviewPanel, loupeSide} = savedPaperState)");
   return {measured:8, supported:6, unverified:211};
 }
@@ -3461,10 +3571,21 @@ function checkGuideTitles(run) {
     result.hidden = getElementById("protected-choice").hidden && !run('protectedImport()');
     result.regularAuto = getElementById("auto-label").textContent;
     page.fetch = ordinary;
+    if (sample && flags.includes("--rescan")) {
+      // A protected folder persists across tabs, even after a successful
+      // import. Use the actual Clear control before a separate loose scan.
+      assert.equal(run("protectedDraft()"), "folder");
+      assert.ok(getElementById("scan").disabled);
+      run('chooseSource("folder")');
+      getElementById("clear-folder").onclick();
+      assert.equal(run("protectedDraft()"), "");
+      run('chooseSource("feeder")');
+    }
   }
   if (flags.includes("--review") && !errors.length) {
     const run = script => vm.runInContext(script, page);
     const result = report.review = {posts: []};
+    const previousFetch = page.fetch, previousImage = page.Image;
     run("selected = state.cards[0].card_id");
     run('renderCardReview({...current(), review_summary: {source:"scan",grade:7,reason:"Check the corners."}})');
     result.limit = words(getElementById("review-summary"));
@@ -3546,6 +3667,8 @@ function checkGuideTitles(run) {
     result.cleared = words(getElementById("findings-panel"));
     run('resetCardReview()');
     result.closed = getElementById("findings-panel").hidden && run('activeEvidence === null');
+    page.fetch = previousFetch;
+    page.Image = previousImage;
   }
   if (flags.includes("--rescan") && !errors.length) {
     const run = script => vm.runInContext(script, page);
@@ -4665,7 +4788,8 @@ function checkGuideTitles(run) {
       return {ok:true,json:async () => ({})};
     };
     page.holdCards = [card,allowed];
-    run('state.cards = holdCards; selected = "held"; $("tbatch").value = "A"; renderPipeline()');
+    page.beforeHoldFixture = run('({state, selected, ids:[...selectedIds], box:$("tbatch").value})');
+    run('state = {...state, cards:holdCards}; selected = "held"; $("tbatch").value = "A"; renderPipeline()');
     assert.ok($("aigrade").disabled && $("aigradeall").disabled);
     assert.equal(run('comparableLeaders({leaders:["held","allowed"]}).length'),0);
     assert.equal(run('comparableLeaders({leaders:["allowed"]}).length'),1);
@@ -5083,7 +5207,9 @@ function checkGuideTitles(run) {
     }
     center.close();
     page.previousConnection = previousConnection;
-    run("state=beforeGrade;selected=null;({libraryChanged,refreshPending}=previousConnection)");
+    run("({state,selected}=beforeHoldFixture);({libraryChanged,refreshPending}=previousConnection);" +
+        'selectedIds.clear(); beforeHoldFixture.ids.forEach(id=>selectedIds.add(id)); $("tbatch").value=beforeHoldFixture.box');
+    delete page.beforeHoldFixture;
     page.fetch = ordinary;
     report.positionReview = {held:refused.length,aborted:7,requests:moves.length};
   }
