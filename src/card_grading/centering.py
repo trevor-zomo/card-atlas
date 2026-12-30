@@ -9,7 +9,7 @@ border of 1971 Topps with a white line around the picture (see ``measure_dark_fr
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 from math import isclose
 
@@ -74,6 +74,39 @@ DARK_FRAMED_TOP_SHARE = 0.86
 
 
 @dataclass(frozen=True)
+class VisibleBorders:
+    """One exposure only. Each pair is the visible width and the picture line from that side.
+
+    Both readings are in the same prepared raster, before adjusting for the
+    design. Their difference locates the outside edge of the visible strip.
+    """
+
+    left: tuple[int, int]
+    right: tuple[int, int]
+    top: tuple[int, int]
+    bottom: tuple[int, int]
+
+    def clockwise(self) -> VisibleBorders:
+        return VisibleBorders(self.bottom, self.top, self.left, self.right)
+
+    def guides(self, size: tuple[int, int], plan: boundary.Alignment | None) -> dict:
+        """Place the visible strips back on the original image, excluding backing and deskew guards."""
+        width, height = plan.size if plan else size
+        left, right, top, bottom = (line - span for span, line in (self.left, self.right, self.top, self.bottom))
+        if plan:
+            a, b, _, c, d, _ = plan.matrix
+            x, y = plan.source_point(left, top)
+            matrix = [a, c, b, d, x, y]
+        else:
+            matrix = [1, 0, 0, 1, left, top]
+        result = {"left": self.left[0], "right": self.right[0], "top": self.top[0], "bottom": self.bottom[0]}
+        if plan or left or top or right or bottom:
+            result["alignment"] = {"width": width - left - right, "height": height - top - bottom,
+                                   "matrix": matrix}
+        return result
+
+
+@dataclass(frozen=True)
 class Centering:
     """The widths, in pixels, of the four borders of a card.
 
@@ -100,12 +133,14 @@ class Centering:
     landmark_conflict: bool = False
     cropped: str = ""
     cropped_min: float = 0.0
+    # Never transfer this exposure's pixel coordinates to a scaled or combined estimate.
+    visible: VisibleBorders | None = field(default=None, compare=False, repr=False)
 
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
         return replace(self, left=self.left * factor, right=self.right * factor,
                        top=self.top * factor, bottom=self.bottom * factor,
-                       cropped_min=self.cropped_min * factor)
+                       cropped_min=self.cropped_min * factor, visible=None)
 
     @staticmethod
     def _shares(first: float, second: float) -> tuple[float, float]:
@@ -208,7 +243,7 @@ def combined(centrings: list[Centering], *, support: list[set[str]] | None = Non
             made_up = side
             borders[side] = float(np.mean([getattr(c, side) for c in centrings]))
     return replace(first, **borders, made_up=made_up, cropped=cropped, cropped_min=cropped_min,
-                   landmark_conflict=any(c.landmark_conflict for c in centrings))
+                   landmark_conflict=any(c.landmark_conflict for c in centrings), visible=None)
 
 
 def _plain_border(profile: np.ndarray, inset: float | None = None) -> tuple[int, int] | None:
@@ -389,7 +424,8 @@ def _measure_frame(face: BorderAnalysis, start: str,
             if not sideways:
                 return borders
             return Centering(borders.bottom, borders.top, borders.left, borders.right,
-                             left_share=1 - borders.top_share, made_up=start if borders.made_up else "")
+                             left_share=1 - borders.top_share, made_up=start if borders.made_up else "",
+                             visible=borders.visible.clockwise() if borders.visible else None)
     return None
 
 
@@ -423,7 +459,7 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
     white = frame.white(WHITE_BLUE)
     card = ((frame.spread > CARD_COLOUR) | (frame.brightest < CARD_DARK)) & (frame.brightest >= FILL_DARK)
     across, down = slice(int(width * 0.3), int(width * 0.7)), slice(int(height * 0.25), int(height * 0.75))
-    borders = {}
+    borders, marks = {}, {}
     for side, (white_share, card_share) in _profiles(down, across, white, card):
         surround, limit = int(len(card_share) * MAX_SURROUND_FRACTION), int(len(card_share) * FRAME_SEARCH_FRACTION)
         edge = next((at for at in range(surround) if card_share[at] >= 0.5), None)
@@ -434,6 +470,7 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
         narrowest = 0 if side == start else max(MIN_BORDER_LINES, round(len(card_share) * MIN_BORDER_FRACTION))
         if line is None or line - edge < narrowest:
             return None
+        marks[side] = (line - edge, line)
         borders[side] = float(line - edge)
 
     # the scan did not show one edge whole: its border is what is missing of the design's proportions
@@ -449,7 +486,7 @@ def _framed(frame: BorderAnalysis, start: str) -> Centering | None:
             or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
         return None
     return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
-                     top_share=top_share, made_up=start)
+                     top_share=top_share, made_up=start, visible=VisibleBorders(**marks))
 
 
 def _sloping_frame(white: np.ndarray, dark: np.ndarray, edge: int, limit: int) -> int | None:
@@ -506,7 +543,7 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
     backing = (frame.spread < CARD_COLOUR) & (frame.darkest >= DARK_BACKING_MIN) & ~white
     down, across = slice(int(height * 0.25), int(height * 0.80)), slice(int(width * 0.15), int(width * 0.85))
     profiles = _profiles(down, across, white, dark, zero, backing)
-    borders, edges = {}, {}
+    borders, marks = {}, {}
     strong_frame = True
     for side, (white_share, dark_share, zero_share, backing_share) in profiles:
         white_threshold = DARK_SIDE_WHITE_FRACTION if side in ("left", "right") else DARK_END_WHITE_FRACTION
@@ -537,11 +574,11 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
         span = max(2, round(width * .004))
         strong_frame &= (line >= 2 * span and dark_share[line - 2 * span:line].mean() >= .65
                          and white_share[line:line + span].mean() >= .95)
-        edges[side] = edge
+        marks[side] = (line - edge, line)
         borders[side] = float(line - edge)
 
     # Only reconstruct the scan-start border when the card actually touched the edge of the image
-    made_up = start if start and edges[start] == 0 else ""
+    made_up = start if start and marks[start][0] == marks[start][1] else ""
     sides, ends = borders["left"] + borders["right"], borders["top"] + borders["bottom"]
     if made_up in ("left", "right"):
         borders[made_up] += max(0.0, DARK_FRAMED_SIDES_TO_ENDS * ends - sides)
@@ -560,7 +597,7 @@ def _dark_framed(frame: BorderAnalysis, start: str) -> Centering | None:
             or abs(borders["top"] / ends - top_share) > FRAMED_TOP_FIT):
         return None
     return Centering(*(round(borders[side]) for side in ("left", "right", "top", "bottom")),
-                     top_share=top_share, made_up=made_up)
+                     top_share=top_share, made_up=made_up, visible=VisibleBorders(**marks))
 
 
 def measure_centering(image: Image.Image, start: str = "") -> Centering | None:
@@ -651,7 +688,8 @@ def _measure_plain(face: BorderAnalysis, border_color: np.ndarray, start: str) -
             return None
 
     # Recovering one narrow strip says nothing about backing or print on the other sides.
-    result = Centering(**{side: mark[0] for side, mark in marks.items()}, cropped=start)
+    result = Centering(**{side: mark[0] for side, mark in marks.items()}, cropped=start,
+                       visible=VisibleBorders(**marks))
     if _backing_counted(pixels, border_color, marks):
         return replace(result, landmark_conflict=True)
     # On light stock, skip the full frame check unless the picture gives

@@ -541,7 +541,7 @@ def measure_images(images: list[tuple[Image.Image, Image.Image | None, bool, flo
         columns["centering_inferred"] = centring.made_up
     elif centring and centring.cropped:
         columns["centering_cropped"] = centring.cropped
-    elif starts and starts[0] and len(set(starts)) == 1:
+    elif centring and not centring.framed and starts and starts[0] and len(set(starts)) == 1:
         # The visible plain border can end at the scanner boundary. Its true
         # width is unknown until an aligned scan shows that edge from the other end.
         columns["centering_cropped"] = starts[0]

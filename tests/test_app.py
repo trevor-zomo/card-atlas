@@ -2642,6 +2642,7 @@ def test_corner_loupe_inspect_geometry_and_submission_csv(server, library):
         "measured": True, "width": 750, "height": 1050,
         "left": 30, "right": 50, "top": 40, "bottom": 40,
         "left_ratio": 37.5, "top_ratio": 50.0,
+        "observed_borders": True, "left_right": "38/62", "top_bottom": "50/50",
     }
     assert call(server + "/api/card/box01-9999/inspect")[0] == 404
 

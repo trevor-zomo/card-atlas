@@ -441,37 +441,39 @@ class CardOpsMixin:
                 raise ApiError("Check the original pages and scanner resolution before measuring.", HTTPStatus.CONFLICT)
             if scans.scale_conflict(row, front) or evidence_checks.inconsistent_scale(self.library, row):
                 raise ApiError(scan_backing.SCALE_ADVICE, HTTPStatus.CONFLICT)
-            candidates = scan_start_candidates(front) if capture.is_cut_off(row) else ()
+            # A saved combined ratio can be in another pass's orientation. A
+            # legacy warning prompts a fresh check, never a copied edge label.
+            clipped = capture.is_cut_off(row) or row.get("centering_cropped") or row.get("centering_inferred")
+            candidates = scan_start_candidates(front) if clipped else ()
             start = candidates[0] if candidates else ""
             measured, plan = measure_scan(front, start, for_review=True)
             check = print_frame.check_front(front, plan, candidates, measured)
             extra = {"print_frame": check} if check and check.get("paths") else {}
-            if measured is not None and not measured.landmark_conflict and not (check and check.get("conflict")):
+            if (measured is not None and measured.visible and not measured.landmark_conflict
+                    and not (check and check.get("conflict"))):
                 left_ratio = round(Centering._shares(*measured._sides())[0], 1)
                 top_ratio = round(Centering._shares(*measured._ends())[0], 1)
                 result = {
                     "measured": True,
                     "width": width,
                     "height": height,
-                    "left": measured.left,
-                    "right": measured.right,
-                    "top": measured.top,
-                    "bottom": measured.bottom,
+                    "observed_borders": True,
+                    **measured.visible.guides(front.size, plan),
+                    "left_right": measured.left_right,
+                    "top_bottom": measured.top_bottom,
                     "left_ratio": left_ratio,
                     "top_ratio": top_ratio,
                 }
-                if measured.made_up:
-                    result["inferred_edge"] = measured.made_up
-                elif cropped := measured.cropped or start or (row.get("centering_cropped") or "").strip():
-                    result["cropped_edge"] = cropped
+                if len(candidates) > 1:
+                    result["uncertain_edge"] = True
+                elif start:
+                    result["feed_edge"] = start
+                    if measured.made_up:
+                        result["inferred_edge"] = measured.made_up
+                    elif measured.cropped:
+                        result["cropped_edge"] = measured.cropped
                 if measured.framed:
                     result["framed"] = True
-                if plan:
-                    a, b, _, c, d, _ = plan.matrix
-                    x, y = plan.source_point(plan.guard, plan.guard)
-                    result["alignment"] = {"width": plan.size[0] - 2 * plan.guard,
-                                           "height": plan.size[1] - 2 * plan.guard,
-                                           "matrix": [a, c, b, d, x, y]}
                 return result | extra
         return {"measured": False, "width": width, "height": height, **extra}
 
