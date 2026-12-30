@@ -495,12 +495,19 @@ def test_update_card_protection_clears_stale_revision_and_ai_grade_on_clean_orig
         assert restored["mr2"]["protection"] == ""
 
 
-def test_update_card_detected_to_manual_upgrade_withdraws_second_face_peer_and_original(tmp_path):
+@pytest.mark.parametrize("same_back", [True, False])
+def test_update_card_detected_to_manual_upgrade_withdraws_second_face_peer_and_original(tmp_path, same_back):
     root = tmp_path / "lib"
     root.mkdir()
     run, rows = _setup_joint_pair(root, with_donor=True)
     by_id = {r["card_id"]: r for r in rows}
-    # mr3 starts as detected on its BACK only; mr2 shares mr3's FRONT.
+    # Detection marks only the back. Both scans always share the front.
+    # The original same-shade fixture also created a byte-identical back.
+    if not same_back:
+        back = root / by_id["mr3"]["back_file"]
+        back.write_bytes(capture_quality.jpeg(repair_card(41)))
+        by_id["mr3"]["back_input_sha256"] = capture.scanner_evidence.digest(back)
+    assert (by_id["mr3"]["back_input_sha256"] == by_id["mr2"]["back_input_sha256"]) == same_back
     by_id["mr3"]["protection"] = protection.DETECTED
     by_id["mr3"]["protected_input_sha256"] = by_id["mr3"]["back_input_sha256"]
     app.write_catalogue(root, list(rows[0]), rows)
@@ -514,10 +521,17 @@ def test_update_card_detected_to_manual_upgrade_withdraws_second_face_peer_and_o
         _assert_withdrawn(after["mr2"])
         assert after["mr1"]["corners_seen"] == "2"
         assert after["mr1"]["ai_grade"] == "" and after["mr1"]["measurement_revision"] == ""
+        if same_back:
+            with pytest.raises(app.ApiError, match="protected image") as error:
+                activity.undo(api, {"id": edit["activity_id"]})
+            assert error.value.status == 409
+            assert {r["card_id"]: r for r in app.read_catalogue(root)[1]} == after
+            return
         activity.undo(api, {"id": edit["activity_id"]})
         restored = {r["card_id"]: r for r in app.read_catalogue(root)[1]}
         assert restored["mr1"]["corners_seen"] == "4" and restored["mr1"]["measurement_revision"] == run["id"]
         assert restored["mr2"]["protection"] == "" and restored["mr3"]["protection"] == protection.DETECTED
+        assert "mr2" not in protection.shared(root, list(restored.values()))
 
 
 def test_update_card_original_becomes_protected_withdraws_derived_loose_rescan(tmp_path):
@@ -797,6 +811,14 @@ def test_protected_copies_and_mark_repeats_not_shadowed_by_earlier_protected_row
             assert copies_all["c0"][c0["front_input_sha256"]] == "c2"
             assert copies_all["c1"][c0["front_input_sha256"]] == "c2"
             assert protection.shared(root, rows) == {"c0": "c2", "c1": "c2"}
+        else:
+            # A second manual owner still excludes c1 even after unmarking c2.
+            with pytest.raises(app.ApiError, match="protected image on c0") as error:
+                activity.undo(api, {"id": edit["activity_id"]})
+            assert error.value.status == 409
+            assert app.read_catalogue(root)[1] == rows
+            _assert_withdrawn(by_id["c1"])
+            return
 
         activity.undo(api, {"id": edit["activity_id"]})
         restored = {r["card_id"]: r for r in app.read_catalogue(root)[1]}

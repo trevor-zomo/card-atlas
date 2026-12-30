@@ -738,7 +738,8 @@ def test_missing_back_name_with_correct_number_is_not_a_donor(library):
     assert not repairs.detail(api, B)["suggestion"]["moves"]
 
 
-def test_exchanging_a_protected_face_transfers_its_source_and_holds_grading_until_review(library):
+@pytest.mark.parametrize("stale_grade", [False, True])
+def test_exchanging_a_protected_face_transfers_its_source_and_holds_grading_until_review(library, stale_grade):
     api = library
     columns, current = app.read_catalogue(api.library)
     original = f"originals/box/{A}_source_2.jpg"
@@ -746,6 +747,8 @@ def test_exchanging_a_protected_face_transfers_its_source_and_holds_grading_unti
     path.parent.mkdir(exist_ok=True, parents=True)
     path.write_bytes(quality.jpeg(card(79)))
     current[0].update(protection="detected", back_original=original)
+    if not stale_grade:
+        current[0]["ai_grade"] = ""
     capture.write_catalogue(api.library / "cards.csv", columns, current)
     before = rows(api)
     result = repairs.apply(api, checked(api, options(api)))
@@ -755,6 +758,16 @@ def test_exchanging_a_protected_face_transfers_its_source_and_holds_grading_unti
     for key in (A, B):
         assert after[key]["protection"] == "detected"
         assert not after[key].get("ai_grade") and not after[key].get("corners_seen")
+    if stale_grade:
+        # The old fixture restored a 9.0 onto a protected face. Unsafe
+        # histories must refuse the whole undo, including the file exchange.
+        assert before[A]["ai_grade"] == "9.0"
+        files = pics(api)
+        with pytest.raises(app.ApiError, match="marked protected") as error:
+            activity.undo(api, {"id": result["activity_id"]})
+        assert error.value.status == 409
+        assert rows(api) == after and pics(api) == files and api.original_image(B, "back")
+        return
     activity.undo(api, {"id": result["activity_id"]})
     assert rows(api) == before and api.original_image(A, "back")
 

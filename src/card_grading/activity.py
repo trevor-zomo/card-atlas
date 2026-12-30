@@ -777,6 +777,118 @@ def _restore_review(db, cid, records):
             db.execute(f"DELETE FROM {table} WHERE card_id=?", (cid,))
 
 
+_MEDIA_FIELDS = (
+    "front_file", "back_file", "front_original", "back_original",
+    "front_input_sha256", "back_input_sha256", "front_crop_sha256", "back_crop_sha256",
+    "front_page_pixels", "back_page_pixels",
+)
+
+
+def _check_protection(library: Path, before_rows: dict[str, dict], rows: list[dict],
+                      cards: dict, changing: set[str], *, restored: bool = False) -> None:
+    """Refuse an undo that would unprotect a known protected image or reintroduce plastic-derived grades."""
+    from card_grading import app_cards, page_identity, protection
+
+    post_by_id = {r["card_id"]: r for r in rows}
+    finding_fields = (*app_cards.MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS)
+    grade_fields = (*finding_fields, "measurement_revision")
+
+    check_copy_targets, check_owner_triggers = set(), set()
+    check_grade_targets, check_link_targets = set(), set()
+    for cid in cards:
+        post = post_by_id.get(cid)
+        if post is None:
+            continue
+        pre = before_rows.get(cid, {})
+
+        def changed(fields, pre=pre, post=post):
+            return not pre or any((pre.get(k) or "") != (post.get(k) or "") for k in fields)
+
+        files = {r.get(k) for r in (pre, post) for k in ("front_file", "back_file")}
+        media = changed(_MEDIA_FIELDS) or not files.isdisjoint(changing)
+        link = changed(("duplicate", "same_as"))
+        label = changed(("protection", "protected_input_sha256", "protected_pair_sha256"))
+        grades = any(post.get(k) for k in finding_fields) and changed(grade_fields)
+        if link:
+            check_link_targets.add(cid)
+        if protection.held(post):
+            if (label or media or grades) and any(post.get(k) for k in finding_fields):
+                raise ApiError(
+                    f"{cid} is marked protected. Keep measurements and AI grades cleared "
+                    "instead of undoing this change.",
+                    HTTPStatus.CONFLICT,
+                )
+            if label or media:
+                check_owner_triggers.add(cid)
+        else:
+            if label or media or link or grades:
+                check_copy_targets.add(cid)
+            if grades or media:
+                check_grade_targets.add(cid)
+
+    if not (check_copy_targets or check_owner_triggers or check_grade_targets or check_link_targets):
+        return
+
+    has_primary = any(protection.held(r) and r["protection"] != protection.REUSED for r in rows)
+    if not has_primary:
+        deleted = page_history.deleted_owners(library)
+        has_primary = any(protection.held(r) and r["protection"] != protection.REUSED for r in deleted.values())
+
+    post_copies: dict[str, dict[str, str]] = {}
+    if has_primary and rows:
+        post_copies = page_identity.protected_copies(
+            library, rows, prefer=check_owner_triggers or None,
+        )
+
+    for cid in sorted(check_copy_targets):
+        matches = post_copies.get(cid)
+        if not matches:
+            continue
+        owner = next(iter(matches.values()))
+        verb = "restoring" if restored and cid not in before_rows else "undoing this change on"
+        raise ApiError(
+            f"Check the protected image on {owner} before {verb} {cid}.",
+            HTTPStatus.CONFLICT,
+        )
+
+    if check_owner_triggers and post_copies:
+        for cid in sorted(post_copies):
+            row = post_by_id.get(cid)
+            if row is None or protection.held(row):
+                continue
+            owners = set(post_copies[cid].values()) & check_owner_triggers
+            if owners:
+                owner = min(owners)
+                raise ApiError(
+                    f"{cid} is currently marked loose for the same image as {owner}. "
+                    f"Undo the newer change on {cid} or mark {owner} protected directly instead.",
+                    HTTPStatus.CONFLICT,
+                )
+
+    all_protected = {r["card_id"] for r in rows if protection.held(r)} | set(post_copies)
+    if not all_protected:
+        return
+    groups = app_cards.same_card(rows)
+    if not groups:
+        return
+
+    # A new exclusion or changed link can invalidate any dependent peer.
+    # Restored grades alone can only add a dependency to the restored row.
+    peers = check_grade_targets | {
+        r["card_id"] for cid in check_owner_triggers | check_link_targets for r in groups.get(cid, ())
+    }
+    blocked = {r["card_id"] for cid in peers for r in groups.get(cid, ())} & all_protected
+    derived = protection.derived_peers(library, rows, blocked, groups=groups) & peers
+    if derived:
+        peer = min(derived)
+        source = min(r["card_id"] for r in groups[peer] if r["card_id"] in blocked)
+        raise ApiError(
+            f"{peer} has measurements or an AI grade derived from protected scan {source}. "
+            f"Clear or re-measure {peer} before undoing this change.",
+            HTTPStatus.CONFLICT,
+        )
+
+
 def undo(app, options: dict) -> dict:
     """Restore the whole decision or refuse. Never accept replacement values from a client."""
     with app.lock:
@@ -805,6 +917,7 @@ def undo(app, options: dict) -> dict:
                 raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
         # Re-insert adjacent deletions in original scan order, independent of selection and card ID order.
         order = list(current)
+        before_rows = {cid: dict(current[cid]) for cid in cards if cid in current}
         undo_record = {"reverses": event["id"]}
         # Reversing a repair can retire its replacement. Remember it before
         # restoring files. Do not retire a face transferred between two rows.
@@ -828,6 +941,9 @@ def undo(app, options: dict) -> dict:
                     undo_record.setdefault("retired_pages", {})[cid] = [
                         row.get("load_id") or "", row.get("scanned_at") or "", previous[page_history.COLUMN]]
                 grader.clear_grade_from_row(row)   # what the AI gave since is of the scans that go
+            elif row and not row.get("protection") and change["values"].get("protection", ("", ""))[0]:
+                # An AI estimate produced while a card was temporarily unmarked cannot survive returning to protected.
+                grader.clear_grade_from_row(row)
             row.update({key: values[0] for key, values in change["values"].items()})
             if "index" in change:
                 index = (order.index(change["next"]) if change["next"] in order else
@@ -870,6 +986,7 @@ def undo(app, options: dict) -> dict:
             restored_links = {cid for cid, change in cards.items()
                               if "index" in change or change["values"].keys() & {"same_as", "duplicate"}}
             copy_positions.require(library, rows, restored_links)
+            _check_protection(library, before_rows, rows, cards, changing, restored=restored)
             # An undo restores catalogue values, but leaves later imports in the guide.
             # Recheck after restoring the actual pictures for decisions that depend on size.
             terms = {*identify.CODE_FIELDS, "read_by", *prices.PRICE_COLUMNS}
