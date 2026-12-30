@@ -28,7 +28,6 @@ from card_grading import (
     duplicates,
     evidence_checks,
     finding_reviews,
-    grade_explanation,
     grader,
     identify,
     identify_media,
@@ -641,7 +640,15 @@ class CardOpsMixin:
         """Keep the copy label and any protected findings when the UI replaces a single row."""
         settings = self.settings()
         cid = row["card_id"]
-        hold = evidence_checks.problem(self.library, rows, cid, grading=True)
+        direct = activity.shared_issues(self.library, rows)
+        shared = set(direct)
+        notices = identity_review.review_notices(self.library, rows, direct=direct)
+        # A repeated-file hint needs the first matching scan and every exclusion
+        # in catalogue order. Ordinary edits only need grades for the edited card.
+        compare = row.get("same_as") and not row.get("duplicate") and not duplicates.pending(row)
+        holds = evidence_checks.holds(self.library, rows, None if compare else {cid}, grading=True,
+                                     shared_images=shared)
+        hold = holds.get(cid, "")
         copies = copy_positions.Inventory(self.library, rows, {cid})
         current = next((r for r in copies.rows if r["card_id"] == cid), row) if copies.plans else row
         view = card_view(current, settings, load_places(rows, self.library), finest_scans(copies.rows),
@@ -649,15 +656,9 @@ class CardOpsMixin:
                          price_issues=prices.price_issues(self.library, [row], holds={cid: hold},
                                                           catalogue_rows=rows), hold=hold)
         specimens.enrich(self.library, rows, [view], settings)
-        # Clients replace the complete card from an edit response. Keep
-        # physical ownership warnings even when protection changes the action.
-        if notice := identity_review.review_notices(self.library, rows).get(cid):
-            view.update(notice.detail())
-        rescan_center.center([row], [view], measurement_review.queue_records(self.library), catalogue_rows=rows,
-                             library=self.library)
-        copies.explain(view, row)
-        if duplicates.original(row) and identity_review.needs_pair_check(self.library, row):
-            grade_explanation.require_pair(view)
+        self._review_details([row], [view], copies, holds, shared, notices, catalogue_rows=rows)
+        if compare and (other := duplicates.file_comparisons(rows, holds=holds).get(cid)):
+            view["same_files_as"] = other
         return view
 
     def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,

@@ -66,6 +66,8 @@ def test_single_card_edits_keep_the_ownership_notice_from_the_full_library(tmp_p
             assert expected["shared_image"]
             assert saved.get("shared_image") and all(saved.get(k) == expected.get(k)
                                                      for k in ("shared_faces", "page_dispute"))
+            for key in ("grade_review", "review_summary", "unread", "needs_look"):
+                assert saved.get(key) == expected.get(key), key
 
 
 def test_rewrapped_source_has_no_read_or_quick_confirm_action(tmp_path):

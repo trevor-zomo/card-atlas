@@ -423,15 +423,19 @@ class CardApp(CardOpsMixin, PipelineMixin):
         cards = [card_view(row, settings, places, finest, has_photo=row["card_id"] in photos,
                            hold=holds.get(row["card_id"], ""), price_issues=price_issues) for row in copies.rows]
         specimens.enrich(self.library, rows, cards, settings, price_issues=price_issues)
-        records = measurement_review.queue_records(self.library)
         if notices is None:
             notices = identity_review.review_notices(self.library, rows)
+        return self._review_details(rows, cards, copies, holds, shared, notices)
+
+    def _review_details(self, rows, cards, copies, holds, shared, notices, *, catalogue_rows=None):
+        """Apply the same holds and actions to a complete snapshot or one replacement card."""
+        records = measurement_review.queue_records(self.library)
         identities = identity_review.queue(self.library, rows, cards, guide=self.guide_at_hand, shared=shared,
-                                           notices=notices)
+                                           notices=notices, catalogue_rows=catalogue_rows)
         for view in cards:
             if notice := notices.get(view["card_id"]):
                 view.update(notice.detail())
-        rescans = rescan_center.center(rows, cards, records, library=self.library)
+        rescans = rescan_center.center(rows, cards, records, library=self.library, catalogue_rows=catalogue_rows)
         for saved, view in zip(rows, cards, strict=True):
             copies.explain(view, saved)
         checks = repairs.queue(rows, identities, holds=holds, shared=shared)

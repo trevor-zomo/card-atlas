@@ -49,10 +49,12 @@ def test_comparison_follows_full_current_archive_without_changing_the_decision(t
         assert cards[replay]["same_files_as"] == earlier and cards[replay]["same_as"] == first
         assert "same_files_as" not in cards[first] and "same_files_as" not in cards[earlier]
         assert not any(r.get("duplicate") or "same_files_as" in r for r in app.read_catalogue(library)[1])
+        assert api.update_card(replay, {"note": "Compare the two copies"})["same_files_as"] == earlier
         path = library / rows[1]["back_original"]
         data = path.read_bytes()
         path.write_bytes(data + b"changed")
         assert all("same_files_as" not in c for c in api.state()["cards"])
+        assert "same_files_as" not in api.update_card(replay, {"note": "Review the changed original"})
         path.write_bytes(data)
         assert [c["same_files_as"] for c in api.state()["cards"] if "same_files_as" in c] == [earlier]
     unchanged = deepcopy(rows)
