@@ -22,6 +22,7 @@ from card_grading import (
     repairs,
     scan_backing,
 )
+from independent_faces import independent_faces
 
 
 @pytest.fixture
@@ -162,6 +163,7 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
                  status="ok", front_file="images/f.jpg", back_file="images/b.jpg", position=i, card_code=f"A{i}",
                  corners_seen="4", back_corners_seen="4", condition_grade="8", feed_edge_ceilings="[]", dpi="600")
             for i in range(1, 23)]
+    rows = [independent_faces(tmp_path, row) for row in rows]
     rows[0].update(corners_seen="0", back_corners_seen="1", value="7")
     rows[1].update(corners_seen="", back_corners_seen="0")
     rows[2].update(corners_seen="invalid", back_corners_seen="", back_file="")
@@ -182,7 +184,7 @@ def test_twenty_cards_in_the_browser_with_repeated_passes_and_a_saved_load(tmp_p
     rows[6].update(backing_sites="|".join(sorted(scan_backing.SITES - {extra})), backing_review=extra)
     for row in rows[5:20]:
         row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, row)
-    other = rows[0] | dict(card_id="other", load_id="separate")
+    other = independent_faces(tmp_path, rows[0] | dict(card_id="other", load_id="separate"))
     app.write_catalogue(tmp_path, [], [other, *reversed(rows)])
     activity.added(tmp_path, rows)
     for side in ("front", "back"):
@@ -251,6 +253,7 @@ def test_review_resolution_does_not_clear_the_evidence_or_change_the_other_load(
                  backing_sites="|".join(sorted(scan_backing.SITES - {extra})), backing_review=extra),
             dict(common, card_id="pass", load_id="two", position=3, same_as="first", duplicate="rescan"),
             dict(common, card_id="pending", load_id="two", position=4, second_look="review")]
+    rows = [independent_faces(tmp_path, row) for row in rows]
     app.write_catalogue(tmp_path, [], rows)
     activity.added(tmp_path, rows[:1])
     activity.added(tmp_path, rows[1:])
@@ -306,6 +309,7 @@ def test_receipt_query_is_shared_across_500_positions(tmp_path, monkeypatch, rec
                   corners_seen="4", back_corners_seen="2", backing_sites="front top-left", dpi="600")
     rows = [dict(common, card_id=f"card-{i}", load_id=f"load-{i // 10}", position=i, card_code=f"X{i}")
             for i in range(500)]
+    rows = [independent_faces(tmp_path, row) for row in rows]
     app.write_catalogue(tmp_path, [], list(reversed(rows)))
     catalogue.commit_review(tmp_path, lambda db: [activity.record_added(db, rows[i:i + 10]) for i in range(0, 500, 10)])
     api = app.CardApp(tmp_path)

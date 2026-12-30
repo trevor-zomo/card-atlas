@@ -231,6 +231,8 @@ def test_losing_another_linked_original_during_prediction_blocks_publication(sav
     columns, (row,) = app.read_catalogue(api.library)
     peer = row | dict(card_id="Box-0002", duplicate="rescan", same_as=row["card_id"], triage="")
     # Keep the queued card's own files unchanged throughout the model call.
+    peer["front_file"] = "images/peer-front.jpg"
+    shutil.copyfile(api.library / row["front_file"], api.library / peer["front_file"])
     source = api.library / "images" / "peer.jpg"
     shutil.copyfile(api.library / row["back_file"], source)
     peer["back_file"] = "images/peer.jpg"

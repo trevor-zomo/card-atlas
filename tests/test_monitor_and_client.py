@@ -60,7 +60,8 @@ assert.ok(!firstRow().includes("%"));
 
 def test_authenticated_web_requests_retry_once_after_login(js_runtime):
     source = (ROOT / "src/card_grading/app_static/js/core.js").read_text()
-    api = source[source.index("async function api("):source.index("function toast(")]
+    session = source[source.index("let awaitingState ="):source.index("let opening =")]
+    api = session + source[source.index("async function api("):source.index("function toast(")]
     subprocess.run([js_runtime, "-"], input=api + """
 const assert = require("node:assert/strict");
 const state = {home:{source:{key:"the-original-library"}}};

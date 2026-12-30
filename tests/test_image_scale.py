@@ -4,6 +4,7 @@ import pytest
 from PIL import Image
 
 from card_grading import app_card_ops, app_cards, app_settings, capture, evidence_checks, grader, scan_backing, scans
+from independent_faces import independent_faces
 
 
 def scanner_row(tmp_path):
@@ -28,10 +29,10 @@ def test_replaced_back_retracts_a_group_until_the_original_is_restored(tmp_path,
     row = scanner_row(tmp_path) | dict(ai_grade="10", scan_grade="10", condition_grade="10",
                                        centering_worst="50", corners_seen="4", back_corners_seen="4",
                                        feed_edge_ceilings="[]", price_psa10="600")
-    other = row | dict(card_id="again", duplicate="rescan", same_as="old", back_file="images/rescan.png")
+    other = independent_faces(tmp_path, row | dict(card_id="again", duplicate="rescan", same_as="old"))
     path = tmp_path / other["back_file"]
     original = (tmp_path / row["back_file"]).read_bytes()
-    path.write_bytes(original)
+    assert path.read_bytes() == original
     rows = [row, other]
     app_settings.write_catalogue(tmp_path, list(other), rows)
     assert not evidence_checks.holds(tmp_path, rows)

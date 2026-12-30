@@ -734,8 +734,15 @@ module.exports = {
         "a preview of measurements": () => { const [, words, bar, , stop] = $("center-content").children; return [words, bar, stop]; },
       };
       $("identity-review").open = $("scan-center").open = true;
-      run("centerState.job = 5");
+      const openPreview = () => run("centerState.job = " + JSON.stringify(job));
       for (const [name, parts] of Object.entries(progress)) {
+        // Identify and Preview are separate jobs, each with its own Stop target.
+        if (name === "a preview of measurements") {
+          job.kind = "preview";
+          job.number = 6;
+          job.request_id = "work:preview";
+          openPreview();
+        }
         await poll(1);
         const stop = parts()[2];
         await poll(2);
@@ -746,16 +753,21 @@ module.exports = {
         check(parts()[0].textContent.includes("2 of 9"), "a poll moved on during a press, in " + name);
         await letGo();
         check(parts()[0].textContent.includes("3 of 9"), "and did not after it, in " + name);
+        if (name === "Identify cards") {
+          let left = false;
+          stop.blur = () => { left = true; };
+          job.state = "done";
+          await poll(9);
+          check(stop.hidden && left, "Stop is still there, or has the keyboard, when nothing is being read");
+          job.state = "running";
+        }
       }
-      run('centerPage("history"); centerState.job = 5');
+      run('centerPage("history")');
+      openPreview();
       await poll(4);
       check(progress["a preview of measurements"]()[0]?.textContent.includes("4 of 9"), "a preview that is opened once more shows nothing");
-      let left = false;
-      const stop = $("identity-progress").children[2];
-      stop.blur = () => { left = true; };
       job.state = "done";
       await poll(9);
-      check(stop.hidden && left, "Stop is still there, or has the keyboard, when nothing is being read");
       run('showTab("home")');
       const card = $("home-content").children[0];
       pointer("pointerdown");
