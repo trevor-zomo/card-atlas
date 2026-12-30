@@ -887,7 +887,10 @@ def _measure_face(image: Image.Image, dpi: float, side: str, centring: Centering
                  or (len(measured_vals) > 1
                      and any(not same_border_model(measured_vals[0], m) for m in measured_vals[1:])))
         )
-        face_centring = None if back_uncertain_model else resolved
+        if back_uncertain_model:
+            resolved = replace(resolved, header_options=frozenset(m.border_model for m in measured_vals))
+            outline_centring = resolved
+        face_centring = resolved
         outlines: dict[str, _Outline | None] = {}
         tied_looks: dict[str, Look | None] = {}
         for edge in candidates:
@@ -1156,7 +1159,17 @@ def _together(looks: list[Look], support: list[set[str]] | None = None) -> Look:
     edges = [s for look, s in zip(looks, support, strict=True) if look.centring is not None] if support else None
     wear = mean([look.wear for look in looks])
     provisional = frozenset(wear).difference(*(look.confirmed_corners for look in looks))
-    return Look(combined(centrings, support=edges), starts.pop() if len(starts) == 1 else "",
+    merged = combined(centrings, support=edges)
+    if any(c.header_options for c in centrings):
+        # Averaging two different guesses can lose both limits. Only a
+        # complete observation of a matching header resolves that uncertainty.
+        complete = {c.border_model for c in centrings if not (c.tied_edges or c.made_up or c.cropped)}
+        unresolved = [c for c in centrings if c.header_options and c.header_options.isdisjoint(complete)]
+        if unresolved:
+            if merged:
+                unresolved.append(merged)
+            merged = max(unresolved, key=_back_centring_key)
+    return Look(merged, starts.pop() if len(starts) == 1 else "",
                 wear, mean([look.corner_marks for look in looks]), mean([look.edge_marks for look in looks]),
                 provisional=provisional)
 
@@ -1366,6 +1379,7 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
     landmark_conflicts = set()
     mixed_models = set()
     models: dict[str, Centering] = {}
+    back_families: set[tuple[float, float]] | None = None
     for i, (scan, resolution) in enumerate(zip(scans, resolutions, strict=True)):
         # Use a separate result per face. A hypothetical feed edge is never another observation.
         checks = None
@@ -1376,7 +1390,13 @@ def assess_scans(scans: list[tuple], dpi: float = 300.0, *,
         pair = _look_pair(scan, resolution, feed_edges[i] if feed_edges is not None else None, checks)
         fronts.append(pair["front"][0] if "front" in pair else None)
         for side, (centring, look, options) in pair.items():
-            if centring and not same_border_model(models.setdefault(side, centring), centring):
+            if centring and side == "back":
+                possible = centring.border_families
+                back_families = possible if back_families is None else back_families & possible
+                if not back_families:
+                    mixed_models.add(side)
+            if (centring and not centring.header_options
+                    and not same_border_model(models.setdefault(side, centring), centring)):
                 mixed_models.add(side)
             if centring and (centring.landmark_conflict or side in mixed_models):
                 landmark_conflicts.add(side)

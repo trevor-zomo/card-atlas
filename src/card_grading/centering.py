@@ -138,6 +138,21 @@ class Centering:
     # Tied feed-edge candidates on an exposure so linked scans never average an uncertain edge into a complete one.
     tied_edges: frozenset[str] = field(default=frozenset(), compare=False, repr=False)
 
+    # Alternative back header directions from tied feeds, in the aligned
+    # image axes. They can contradict a different design without locating
+    # any additional paper edge.
+    header_options: frozenset[tuple[float, float]] = field(default_factory=frozenset, compare=False, repr=False)
+
+    @property
+    def border_model(self) -> tuple[float, float]:
+        return round(self.top_share, 9), round(self.left_share, 9)
+
+    @property
+    def border_families(self) -> set[tuple[float, float]]:
+        """Axis and size of a printed header, independent of which end it occupies."""
+        return {(min(top, round(1 - top, 9)), min(left, round(1 - left, 9)))
+                for top, left in self.header_options or {self.border_model}}
+
     def scaled(self, factor: float) -> Centering:
         """Keep fractional pixels so the choice of reference dpi cannot change the ratio."""
         return replace(self, left=self.left * factor, right=self.right * factor,
