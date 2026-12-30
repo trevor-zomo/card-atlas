@@ -123,14 +123,14 @@ def _check_change_snapshot(library: Path, change: dict, group: list[dict], *,
             or not all(isinstance(v, dict) for v in before.values())
             or not isinstance(signature, str) or not signature):
         return False
-    expected = {}
-    for member_id, values in before.items():
-        snap = measurement_review._OPTIONAL_DEFAULTS | values
-        if undo_first:
-            measurement_review._mark_first_undo(snap, undo_first)
-        expected[member_id] = snap
+    expected = {cid: measurement_review._OPTIONAL_DEFAULTS | values for cid, values in before.items()}
+    current = {r["card_id"]: measurement_review._snapshot(r) for r in group}
+    if current != expected:
+        # Only earlier versions stamped a first undo on otherwise empty
+        # rows. Match one complete version of the group and the exact run.
+        if not undo_first or current != measurement_review._legacy_first_undo(expected, undo_first):
+            return False
     return (measurement_review.restrictions(group) == change.get("_restrictions", {})
-            and {r["card_id"]: measurement_review._snapshot(r) for r in group} == expected
             and measurement_review._signature(library, group, cached=cached) == signature)
 
 

@@ -5,6 +5,7 @@ from PIL import Image
 
 from card_grading import app, app_cards, capture, catalogue, evidence_checks, scan_backing
 from card_grading import measurement_review as review
+from independent_faces import linked_reading
 from test_folder_integrity import local as local
 from test_measurement_provenance import _archive
 from test_measurement_review import act, measured, run_review
@@ -57,7 +58,7 @@ def test_unbound_complete_measurement_needs_review_not_background_work(api):
 
 
 def cards(api, monkeypatch, *fields):
-    monkeypatch.setattr(app, "measured_row", lambda *a: measured())
+    monkeypatch.setattr(app, "measured_row", lambda *a: linked_reading(measured(), *a))
     folder = api.library / "images"
     folder.mkdir()
     rows = []
