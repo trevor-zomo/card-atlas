@@ -536,24 +536,29 @@ struct RescanCenterView: View {
                 Button("Compare side by side") { page = .compareCopies(id) }.buttonStyle(.tonal)
             }
             ForEach(copies) { card in
+                let sharedIssue = store.sharedImageIssue(for: card)
+                let limitReason = store.scanLimitReason(for: card)
+                let positionTarget = store.positionConflictTargetID(for: card)
                 SectionCard(padding: 14) {
                     HStack(alignment: .top, spacing: 12) {
                         RescanThumb(card: card, open: open)
                         VStack(alignment: .leading, spacing: 5) {
                             Text(card.copyLabel.isEmpty ? card.cardId : card.copyLabel).font(.heading)
                             Text(card.boxLocation).font(.fine).foregroundStyle(AppColors.muted)
-                            Text(card.scanSummary(in: store.state.cards)).font(.item.weight(.medium))
-                            Text(card.scanLimitReason).font(.note)
+                            Text(store.scanSummary(for: card)).font(.item.weight(.medium))
+                            if sharedIssue == nil && !limitReason.isEmpty {
+                                Text(limitReason).font(.note)
+                            }
                         }
                     }
-                    if let issue = store.sharedImageIssue(for: card) {
-                        NoticeBanner(text: issue, tone: .warn)
+                    if let sharedIssue {
+                        NoticeBanner(text: sharedIssue, tone: .warn)
                     }
                     FlowLayout(spacing: 8) {
                         Button("Open card") { open(card) }.buttonStyle(.tonal)
-                        if card.hasPositionConflict {
-                            Button("Review feeder positions") { page = .pair(card.id) }.buttonStyle(.tonal)
-                        } else if store.canPrepareRescan(card) {
+                        if let positionTarget {
+                            Button("Review feeder positions") { page = .pair(positionTarget) }.buttonStyle(.tonal)
+                        } else if !store.hasVerifyHold(for: card) && store.canPrepareRescan(card) {
                             Button("Prepare rescan") { prepare(card) }.buttonStyle(.primary)
                                 .disabled(store.isScanLaneBusy)
                         }
@@ -579,24 +584,6 @@ extension Card {
 
     var boxLocation: String {
         [storageTitle, cardId].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
-
-    func scanSummary(in cards: [Card]) -> String {
-        if hasPositionConflict { return "Review feeder positions · grading paused" }
-        if hasGradingConflict { return "Check PSA history" }
-        var facts = [String]()
-        if !ownGrade.isEmpty { facts.append("Your grade \(ownGrade)") }
-        if aiGradingPaused {
-            facts.append("AI grading paused")
-        } else {
-            if hasAIGrade { facts.append("AI estimate \(aiGrade)") }
-            facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
-        }
-        if !hasLinkedScans(in: cards) && !isProtected && gradeReview?.action != "verify" {
-            if !cornersSeen.isEmpty { facts.append("\(cornersSeen)/4 front corners") }
-            if let back = gradeReview?.backCorners { facts.append("\(back)/4 back corners") }
-        }
-        return facts.joined(separator: " · ")
     }
 }
 

@@ -229,6 +229,149 @@ extension Card {
         }
         return notice + "Verify the physical card before linking."
     }
+
+    /// A legacy row may omit a count. When both sources provide one, they must agree.
+    private func validCornerCount(_ value: String, review: Int?, hasImage: Bool) -> Bool {
+        let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let review, !(0...4).contains(review) { return false }
+        if raw.isEmpty { return hasImage || (review ?? 0) == 0 }
+        guard let count = Int(raw), (0...4).contains(count), count == 0 || hasImage else { return false }
+        return review == nil || review == count
+    }
+
+    internal var measurementAdvice: String {
+        if hasInvalidMeasurementState && !isProtected && !hasCutFlag
+            && (gradeReview?.aiPaused != true || gradeReview?.action == "measure") {
+            return "Check the saved images and measure again before using these readings."
+        }
+        return gradeReviewAdvice
+    }
+
+    /// True when the card's saved scan measurements themselves are missing, conflicting,
+    /// or explicitly held for re-measurement (distinct from clean incomplete AI-paused corners).
+    internal var hasInvalidMeasurementState: Bool {
+        let front = frontFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let back = backFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return front.isEmpty
+            || (!back.isEmpty && front == back)
+            || !validCornerCount(cornersSeen, review: gradeReview?.frontCorners, hasImage: !front.isEmpty)
+            || !validCornerCount(backCornersSeen, review: gradeReview?.backCorners, hasImage: !back.isEmpty)
+            || gradeReview?.action == "measure"
+            || measurementHold?.isEmpty == false
+            || backingConflicts?.isEmpty == false
+            || repeatedMarginReview?.isEmpty == false
+            || backingClearanceReview?.isEmpty == false
+            || submissionEvidenceReview?.isEmpty == false
+            || hasUnverifiedCornerSites
+            || (backingSites?.isEmpty == false && measuredBackingCount == nil)
+    }
+
+    /// Keep rescan links distinct from different copies of the same printing. The
+    /// optional detail row may be newer than the library snapshot.
+    fileprivate static func linkedOwnershipIDs(for id: String, in cards: [Card], extra: Card?) -> [String] {
+        guard !id.isEmpty else { return [] }
+        var ordered = [id]
+        var seen: Set<String> = [id]
+        var index = 0
+        while index < ordered.count {
+            let current = ordered[index]
+            index += 1
+            func include(_ row: Card) {
+                guard row.duplicate == "rescan", !row.cardId.isEmpty, !row.sameAs.isEmpty else { return }
+                if row.cardId == current && seen.insert(row.sameAs).inserted {
+                    ordered.append(row.sameAs)
+                } else if row.sameAs == current && seen.insert(row.cardId).inserted {
+                    ordered.append(row.cardId)
+                }
+            }
+            for row in cards where row.duplicate == "rescan" { include(row) }
+            if let extra { include(extra) }
+        }
+        return ordered
+    }
+
+    /// Compact scan status summary for copy lists and comparisons, suppressing stale grades
+    /// and corner counts whenever this card or a linked rescan peer is held.
+    public func scanSummary(
+        in cards: [Card],
+        sharedIssue: String? = nil,
+        positionIssue: String? = nil,
+        verifyHold: Bool = false
+    ) -> String {
+        let ids = Set(Card.linkedOwnershipIDs(for: cardId, in: cards, extra: self))
+        let members = [self] + cards.filter { ids.contains($0.cardId) }
+        if positionIssue != nil || members.contains(where: \.hasPositionConflict) {
+            return "Review feeder positions · grading paused"
+        }
+        if hasGradingConflict || cards.contains(where: { $0.cardId == cardId && $0.hasGradingConflict }) {
+            return "Check PSA history"
+        }
+        let hasShared = sharedIssue != nil || members.contains(where: \.hasSharedImage)
+        let hasVerify = verifyHold || members.contains(where: { $0.gradeReview?.action == "verify" })
+        if hasShared || hasVerify {
+            let originalPair = members.contains(where: { $0.pageDispute == true })
+                || sharedIssue?.contains("original image") == true
+            return originalPair ? "Check original pair · grading paused" : "Check both faces · grading paused"
+        }
+        var facts = [String]()
+        if !ownGrade.isEmpty { facts.append("Your grade \(ownGrade)") }
+        if aiGradingPaused || hasInvalidMeasurementState {
+            facts.append("AI grading paused")
+        } else {
+            if hasAIGrade { facts.append("AI estimate \(aiGrade)") }
+            facts.append(scanGrade.isEmpty ? "No scan limit" : "Scan limit \(scanGrade)")
+        }
+        if !hasLinkedScans(in: cards) && !isProtected && !hasCutFlag && !hasInvalidMeasurementState {
+            let seen = Int(cornersSeen.trimmingCharacters(in: .whitespacesAndNewlines))
+            if let seen, gradeReview?.frontCorners == nil || seen == gradeReview?.frontCorners {
+                facts.append("\(seen)/4 front corners")
+            }
+            if let back = gradeReview?.backCorners,
+               backCornersSeen.isEmpty || Int(backCornersSeen.trimmingCharacters(in: .whitespacesAndNewlines)) == back {
+                facts.append("\(back)/4 back corners")
+            }
+        }
+        return facts.joined(separator: " · ")
+    }
+}
+
+/// Presentation state for the 4-corner loupe section. Keeps real corner magnification
+/// available while hiding stale measurements whenever ownership or scan measurements are unavailable.
+public struct CornerLoupePresentation: Equatable, Sendable {
+    public let measurementsAvailable: Bool
+    public let subtitle: String
+    public let cornersSeenText: String?
+    public let cornersComplete: Bool
+}
+
+/// Presentation state for front-face metrics shown beside scan comparison images.
+public struct ScanMetricsPresentation: Equatable, Sendable {
+    public let cardSizeLabel: String?
+    public let leftRight: String?
+    public let topBottom: String?
+    public let cornerWearLabel: String?
+    public let borderMarksLabel: String?
+    public var centeringAvailable: Bool { leftRight != nil || topBottom != nil }
+}
+
+/// Presentation state for the expanded grade review panel, differentiating invalid ownership
+/// or unavailable measurements from clean incomplete AI-paused scans with partial evidence.
+public struct GradeReviewPresentation: Equatable, Sendable {
+    public struct FactorDisplay: Equatable, Sendable, Identifiable {
+        public let factor: GradeExplanation.Factor
+        public let paused: Bool
+        public let detail: String
+        public let isBinding: Bool
+        public var id: String { factor.id }
+    }
+
+    public let paused: Bool
+    public let showScores: Bool
+    public let showTipCounts: Bool
+    public let backingCount: Int?
+    public let visibleEvidenceLimit: Int?
+    public let advice: String
+    public let factors: [FactorDisplay]
 }
 
 extension AppStore {
@@ -238,24 +381,7 @@ extension AppStore {
     }
 
     private func linkedOwnershipIDs(for id: String, extraCard: Card? = nil) -> [String] {
-        guard !id.isEmpty else { return [] }
-        var rows = state.cards
-        if let extraCard, !extraCard.cardId.isEmpty { rows.append(extraCard) }
-        var ordered = [id]
-        var seen: Set<String> = [id]
-        var index = 0
-        while index < ordered.count {
-            let current = ordered[index]
-            index += 1
-            for row in rows where row.duplicate == "rescan" && !row.cardId.isEmpty && !row.sameAs.isEmpty {
-                if row.cardId == current && seen.insert(row.sameAs).inserted {
-                    ordered.append(row.sameAs)
-                } else if row.sameAs == current && seen.insert(row.cardId).inserted {
-                    ordered.append(row.cardId)
-                }
-            }
-        }
-        return ordered
+        Card.linkedOwnershipIDs(for: id, in: state.cards, extra: extraCard)
     }
 
     private func sharedOwnershipStatus(for id: String, card extraCard: Card? = nil) -> (held: Bool, pageDispute: Bool, faces: String?, detailMessage: String?) {
@@ -328,9 +454,209 @@ extension AppStore {
         return "\(label) · Restore separate images before confirming the identity or linking scans."
     }
 
+    internal func linkedMembers(for id: String, card extraCard: Card? = nil) -> [Card] {
+        let ids = linkedOwnershipIDs(for: id, extraCard: extraCard)
+        var members = [Card]()
+        for memberID in ids {
+            if let extraCard, extraCard.cardId == memberID {
+                members.append(extraCard)
+            }
+            if let stored = card(withId: memberID), stored != extraCard {
+                members.append(stored)
+            }
+        }
+        return members
+    }
+
+    public func positionConflictIssue(for id: String) -> String? {
+        positionConflictIssue(for: id, card: nil)
+    }
+
+    public func positionConflictIssue(for card: Card) -> String? {
+        positionConflictIssue(for: card.cardId, card: card)
+    }
+
+    internal func positionConflictIssue(for id: String, card extraCard: Card?) -> String? {
+        if let issue = extraCard?.positionIssue { return issue }
+        for member in linkedMembers(for: id, card: extraCard) {
+            if let issue = member.positionIssue { return issue }
+        }
+        return nil
+    }
+
+    public func positionConflictTargetID(for card: Card) -> String? {
+        if card.hasPositionConflict { return card.cardId }
+        return linkedMembers(for: card.cardId, card: card).first(where: \.hasPositionConflict)?.cardId
+    }
+
+    public func hasVerifyHold(for id: String) -> Bool {
+        hasVerifyHold(for: id, card: nil)
+    }
+
+    public func hasVerifyHold(for card: Card) -> Bool {
+        hasVerifyHold(for: card.cardId, card: card)
+    }
+
+    internal func hasVerifyHold(for id: String, card extraCard: Card?) -> Bool {
+        if extraCard?.gradeReview?.action == "verify" { return true }
+        return linkedMembers(for: id, card: extraCard).contains { $0.gradeReview?.action == "verify" }
+    }
+
+    /// True when the card or a linked rescan has an ownership, pair, position or PSA return hold.
+    /// Distinct from clean incomplete AI-paused scans with valid ownership.
+    public func hasMeasurementHold(for card: Card) -> Bool {
+        positionConflictIssue(for: card) != nil
+            || card.hasGradingConflict
+            || self.card(withId: card.cardId)?.hasGradingConflict == true
+            || sharedImageIssue(for: card) != nil
+            || card.hasSharedImage
+            || hasVerifyHold(for: card)
+            || card.hasInvalidMeasurementState
+    }
+
+    public func scanLimitReason(for card: Card) -> String {
+        if let issue = positionConflictIssue(for: card) {
+            return FeederReview.displayAdvice(issue)
+        }
+        if let issue = card.gradingIssue ?? self.card(withId: card.cardId)?.gradingIssue {
+            return FeederReview.displayAdvice(issue)
+        }
+        if let issue = sharedImageIssue(for: card) {
+            return FeederReview.displayAdvice(issue)
+        }
+        if hasVerifyHold(for: card) {
+            if card.gradeReview?.action == "verify" {
+                return FeederReview.displayAdvice(card.gradeReviewAdvice)
+            }
+            if let stored = self.card(withId: card.cardId), stored.gradeReview?.action == "verify" {
+                return FeederReview.displayAdvice(stored.gradeReviewAdvice)
+            }
+            return "Compare both images with the physical card before relying on these measurements."
+        }
+        return card.hasInvalidMeasurementState ? FeederReview.displayAdvice(card.measurementAdvice) : card.scanLimitReason
+    }
+
+    public func scanSummary(for card: Card) -> String {
+        card.scanSummary(
+            in: state.cards,
+            sharedIssue: sharedImageIssue(for: card),
+            positionIssue: positionConflictIssue(for: card),
+            verifyHold: hasVerifyHold(for: card)
+        )
+    }
+
+    public func cornerLoupePresentation(for card: Card) -> CornerLoupePresentation {
+        let held = hasMeasurementHold(for: card) || card.isProtected || card.hasCutFlag
+        guard !held else {
+            return CornerLoupePresentation(
+                measurementsAvailable: false,
+                subtitle: "Tap any corner to magnify",
+                cornersSeenText: nil,
+                cornersComplete: false
+            )
+        }
+        let canSize = card.gradeReview?.explanation == nil || card.gradeReview?.dpi != nil
+        let stats = [
+            (!canSize || card.cornerWear.isEmpty) ? nil : "Worst corner \(card.cornerWear) mm",
+            card.borderShare.map { "Border marks \($0)" },
+        ].compactMap { $0 }.joined(separator: " \u{00b7} ")
+        let seenCount = Int(card.cornersSeen.trimmingCharacters(in: .whitespacesAndNewlines))
+        let reviewedFront = card.gradeReview?.frontCorners
+        let countMatches = seenCount != nil && (reviewedFront == nil || seenCount == reviewedFront)
+        let seenText = countMatches ? CardLogic.cornersSeenText(card) : nil
+        return CornerLoupePresentation(
+            measurementsAvailable: true,
+            subtitle: stats.isEmpty ? "Tap any corner to magnify" : stats,
+            cornersSeenText: seenText,
+            cornersComplete: countMatches && seenCount == 4
+        )
+    }
+
+    public func scanMetrics(for card: Card, turned: Bool = false) -> ScanMetricsPresentation {
+        let held = hasMeasurementHold(for: card) || card.isProtected || card.hasCutFlag
+        let size = card.cardSize.isEmpty ? nil : "\(CardLogic.nice(card.cardSize)) size"
+        guard !held else {
+            return ScanMetricsPresentation(
+                cardSizeLabel: size,
+                leftRight: nil,
+                topBottom: nil,
+                cornerWearLabel: nil,
+                borderMarksLabel: nil
+            )
+        }
+        let axes = card.currentCentering?.oriented(halfTurn: turned)
+        let lr = axes.flatMap { $0.leftRight.isEmpty ? nil : $0.leftRight }
+        let tb = axes.flatMap { $0.topBottom.isEmpty ? nil : $0.topBottom }
+        let showWear = card.hasCompleteFaces
+        let wear = showWear && !card.cornerWear.isEmpty ? "Corner wear \(card.cornerWear) mm" : nil
+        let marks = showWear ? card.borderShare.map { "Border marks \($0)" } : nil
+        return ScanMetricsPresentation(
+            cardSizeLabel: size,
+            leftRight: lr,
+            topBottom: tb,
+            cornerWearLabel: wear,
+            borderMarksLabel: marks
+        )
+    }
+
+    public func gradeReviewPresentation(for card: Card, review: GradeReview) -> GradeReviewPresentation {
+        let posIssue = positionConflictIssue(for: card)
+        let gradingIssue = card.gradingIssue ?? self.card(withId: card.cardId)?.gradingIssue
+        let sharedIssue = sharedImageIssue(for: card)
+        let verifyHold = review.action == "verify" || hasVerifyHold(for: card)
+        let ownershipHeld = posIssue != nil || gradingIssue != nil || sharedIssue != nil || card.hasSharedImage || verifyHold
+        let measurementsUnavailable = ownershipHeld
+            || card.isProtected
+            || card.hasCutFlag
+            || review.action == "measure"
+            || card.hasInvalidMeasurementState
+
+        let paused = card.aiGradingPaused || measurementsUnavailable
+        let verifyAdvice = (review.action == "verify" || card.gradeReview?.action == "verify")
+            ? card.gradeReviewAdvice
+            : "Compare both images with the physical card before relying on these measurements."
+        let rawAdvice = posIssue ?? gradingIssue ?? sharedIssue ?? (verifyHold ? verifyAdvice : card.measurementAdvice)
+        let advice = FeederReview.displayAdvice(rawAdvice)
+
+        let visibleLimit = measurementsUnavailable ? nil : card.visibleEvidenceLimit
+        let backingCount = (paused && !measurementsUnavailable) ? card.measuredBackingCount : nil
+
+        let factors: [GradeReviewPresentation.FactorDisplay]
+        if measurementsUnavailable {
+            factors = []
+        } else if let why = review.explanation {
+            factors = why.factors.map { factor in
+                let centeringHeld = factor.area == "centering" && card.currentCentering == nil
+                let factorPaused = paused || centeringHeld
+                let detail = centeringHeld
+                    ? "Check both faces and the saved border measurements before using a split."
+                    : card.currentEvidenceNote(factor.detail)
+                return GradeReviewPresentation.FactorDisplay(
+                    factor: factor,
+                    paused: factorPaused,
+                    detail: detail,
+                    isBinding: !factorPaused && factor.binding
+                )
+            }
+        } else {
+            factors = []
+        }
+
+        return GradeReviewPresentation(
+            paused: paused,
+            showScores: !paused,
+            showTipCounts: !measurementsUnavailable,
+            backingCount: backingCount,
+            visibleEvidenceLimit: visibleLimit,
+            advice: advice,
+            factors: factors
+        )
+    }
+
     public func gradeAction(for card: Card, expanded: Bool) -> GradeAction? {
-        if card.hasGradingConflict || card.hasPositionConflict { return nil }
-        if sharedImageIssue(for: card) != nil || card.gradeReview?.action == "verify" {
+        if card.hasGradingConflict || self.card(withId: card.cardId)?.hasGradingConflict == true
+            || positionConflictIssue(for: card) != nil { return nil }
+        if sharedImageIssue(for: card) != nil || hasVerifyHold(for: card) {
             return card.canRepairScans ? .verify : nil
         }
         return card.gradeAction(expanded: expanded)

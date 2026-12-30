@@ -1246,14 +1246,372 @@ struct VerifiedPricingTests {
         let malformedScan = try decodeScan(["shared_image": true, "shared_faces": 99, "shared_retake": "back"])
         #expect(malformedScan.needsSeparateImages && !malformedScan.canReplace(.back))
 
-        // Stale GradeDecision moves to hold for shared_image, page_dispute, verify or ownershipHeld.
+        // Stale GradeDecision moves to hold for shared_image, page_dispute, position_conflict, verify or ownershipHeld.
         let decision = try JSONDecoder().decode(GradeDecision.self, from: Data(#"""
         {"card_id":"A1","edit_version":"v1","group":"ready","reason":"Ready","queued":false,"in_focus":true,
          "inspection":{"checks":{},"note":"","stale":false},"cost":2000,"gain":7500,"ladder":[]}
         """#.utf8))
+        let positionHeld = try decodeCard(["position_conflict": true])
         #expect(decision.matches("ready", card: legacy) && decision.matches("focus", card: legacy))
         #expect(decision.matches("hold", card: reused) && !decision.matches("ready", card: reused) && !decision.matches("focus", card: reused))
         #expect(decision.matches("hold", card: disputed) && !decision.matches("ready", card: disputed))
+        #expect(decision.matches("hold", card: positionHeld) && !decision.matches("ready", card: positionHeld) && !decision.matches("focus", card: positionHeld))
         #expect(decision.matches("hold", card: legacy, ownershipHeld: true) && !decision.matches("ready", card: legacy, ownershipHeld: true))
+    }
+
+    @Test("Active measurement surfaces suppress stale loupe, summary, metrics and review detail on held cards while preserving clean partial evidence and returns")
+    @MainActor func heldMeasurementSurfacesAndCleanControls() throws {
+        let suite = "OrganizationMeasurements.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults, startDisconnected: true)
+
+        let fullBacking = "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right|back bottom-left|back bottom-right"
+        let cleanReview: [String: Any] = [
+            "ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+            "prediction": 9, "ceiling": 9, "front_corners": 4, "back_corners": 4,
+            "edge_status": "clear", "conflict": false,
+            "limiter": "Limited to 9 by 0.12 mm of wear on the front top-left corner.",
+            "explanation": [
+                "basis": "The image model estimated 9.",
+                "support": "All eight corners were measured at high resolution.",
+                "outlook": "Check gloss and fine scratches in hand.",
+                "factors": [
+                    ["name": "Front centering", "limit": 10, "binding": false,
+                     "detail": "The widest split is 52/48, within the 55/45 threshold.", "area": "centering", "side": "front"],
+                    ["name": "Condition", "limit": 9, "binding": true,
+                     "detail": "0.12 mm of wear on the front top-left corner.", "area": "corners", "side": "front"],
+                ],
+            ],
+        ]
+        func makeCard(_ id: String, extra: [String: Any] = [:]) throws -> Card {
+            var base: [String: Any] = [
+                "card_id": id, "batch": "box01", "card_code": "1989-UD-1-GRIFFEY",
+                "year": "1989", "brand": "UD", "card_number": "1", "player": "KEN GRIFFEY JR",
+                "front_file": "\(id)_f.jpg", "back_file": "\(id)_b.jpg", "dpi": "600",
+                "status": "ok", "sides": "checked", "card_size": "standard", "edit_version": "v1",
+                "corners_seen": "4", "back_corners_seen": "4",
+                "centering_left_right": "52/48", "centering_top_bottom": "50/50", "centering_worst": "52",
+                "centring_grade": "10", "condition_grade": "9", "scan_grade": "9",
+                "corner_wear": "0.12", "border_marks": "0.04",
+                "own_grade": "8", "ai_grade": "9", "backing_sites": fullBacking,
+                "grade_review": cleanReview,
+            ]
+            base.merge(extra) { _, new in new }
+            return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: base))
+        }
+
+        let clean = try makeCard("clean")
+        let returned = try makeCard("returned", extra: [
+            "grading_status": "returned", "grading_conflict": "",
+            "specimen_id": "spec-1", "capture_id": "cap-1",
+        ])
+        let partialReview: [String: Any] = [
+            "ai_paused": true, "action": "rescan", "level": "low", "dpi": 600,
+            "ceiling": 6, "evidence_limit": 6, "front_corners": 2, "back_corners": 2,
+            "edge_status": "clear", "conflict": false,
+            "advice": "Check the saved originals. Look for 600 dpi images of both sides with all corners visible.",
+            "warnings": ["Only 2 of 4 front corners were measured."],
+            "explanation": [
+                "basis": "A partial scan sets a ceiling of 6.",
+                "support": "Some corners could not be measured.",
+                "outlook": "A different feed edge could reveal hidden corners.",
+                "factors": [
+                    ["name": "Front centering", "limit": 10, "binding": false,
+                     "detail": "The widest split is 52/48.", "area": "centering", "side": "front"],
+                    ["name": "Condition", "limit": 6, "binding": true,
+                     "detail": "0.45 mm of wear on the front bottom-left corner.", "area": "corners", "side": "front"],
+                ],
+            ],
+        ]
+        let partial = try makeCard("partial", extra: [
+            "corners_seen": "2", "back_corners_seen": "2",
+            "scan_grade": "6", "condition_grade": "6", "corner_wear": "0.45", "border_marks": "0.12",
+            "own_grade": "7", "backing_sites": "front bottom-left|back top-right",
+            "grade_review": partialReview,
+        ])
+        let copyClean = try makeCard("copy1", extra: ["duplicate": "copy", "same_as": "clean"])
+        store.state.cards = [clean, returned, partial, copyClean]
+
+        // Positive controls: clean complete scan and verified professional return keep all measurements.
+        for control in [clean, returned] {
+            let loupe = store.cornerLoupePresentation(for: control)
+            #expect(loupe.measurementsAvailable && loupe.cornersComplete)
+            #expect(loupe.cornersSeenText == "4 of 4 corners seen")
+            #expect(loupe.subtitle == "Worst corner 0.12 mm · Border marks 4%")
+
+            let summary = store.scanSummary(for: control)
+            #expect(summary.contains("Your grade 8") && summary.contains("AI estimate 9") && summary.contains("Scan limit 9"))
+            #expect(summary.contains("4/4 front corners") && summary.contains("4/4 back corners"))
+            #expect(store.scanLimitReason(for: control).contains("Limited to 9"))
+
+            let metrics = store.scanMetrics(for: control, turned: false)
+            #expect(metrics.centeringAvailable && metrics.leftRight == "52/48" && metrics.topBottom == "50/50")
+            #expect(metrics.cornerWearLabel == "Corner wear 0.12 mm" && metrics.borderMarksLabel == "Border marks 4%")
+            let turned = store.scanMetrics(for: control, turned: true)
+            #expect(turned.leftRight == "48/52")
+
+            let review = try #require(control.gradeReview)
+            let gradePanel = store.gradeReviewPresentation(for: control, review: review)
+            #expect(!gradePanel.paused && gradePanel.showScores && gradePanel.showTipCounts)
+            #expect(gradePanel.factors.count == 2 && gradePanel.factors[1].detail == "0.12 mm of wear on the front top-left corner.")
+            #expect(gradePanel.factors[1].isBinding)
+        }
+
+        // Positive control: clean incomplete AI-paused scan differentiates incomplete corners from invalid ownership.
+        let partialLoupe = store.cornerLoupePresentation(for: partial)
+        #expect(partialLoupe.measurementsAvailable && !partialLoupe.cornersComplete)
+        #expect(partialLoupe.cornersSeenText == "2 of 4 corners seen")
+        #expect(partialLoupe.subtitle == "Worst corner 0.45 mm · Border marks 12%")
+        let partialSummary = store.scanSummary(for: partial)
+        #expect(partialSummary.contains("Your grade 7") && partialSummary.contains("AI grading paused"))
+        #expect(!partialSummary.contains("AI estimate") && !partialSummary.contains("Scan limit"))
+        #expect(partialSummary.contains("2/4 front corners") && partialSummary.contains("2/4 back corners"))
+        let partialMetrics = store.scanMetrics(for: partial)
+        #expect(!partialMetrics.centeringAvailable && partialMetrics.cornerWearLabel == nil && partialMetrics.borderMarksLabel == nil)
+        let partialPanel = store.gradeReviewPresentation(for: partial, review: try #require(partial.gradeReview))
+        #expect(partialPanel.paused && !partialPanel.showScores && partialPanel.showTipCounts)
+        #expect(partialPanel.backingCount == 2 && partialPanel.visibleEvidenceLimit == 6)
+        #expect(partialPanel.factors.count == 2)
+        #expect(partialPanel.factors[0].detail.contains("Check both faces"))
+        #expect(partialPanel.factors[1].paused && !partialPanel.factors[1].isBinding)
+        #expect(partialPanel.factors[1].detail == "0.45 mm of wear on the front bottom-left corner.")
+
+        // Held controls: direct holds and linked-peer-only holds suppress loupe badges/wear, summary, metrics, limit reason, tips and factors.
+        func assertHeldSurfaces(_ card: Card, expectedSummaryToken: String) throws {
+            let loupe = store.cornerLoupePresentation(for: card)
+            #expect(!loupe.measurementsAvailable && loupe.cornersSeenText == nil && !loupe.cornersComplete)
+            #expect(loupe.subtitle == "Tap any corner to magnify")
+
+            let summary = store.scanSummary(for: card)
+            #expect(summary.contains(expectedSummaryToken))
+            #expect(!summary.contains("Your grade") && !summary.contains("AI estimate") && !summary.contains("Scan limit"))
+            #expect(!summary.contains("front corners") && !summary.contains("back corners"))
+            let directSummary = card.scanSummary(in: store.state.cards,
+                                                 sharedIssue: store.sharedImageIssue(for: card),
+                                                 positionIssue: store.positionConflictIssue(for: card),
+                                                 verifyHold: store.hasVerifyHold(for: card))
+            #expect(directSummary == summary)
+
+            let reason = store.scanLimitReason(for: card)
+            #expect(!reason.contains("Limited to 9") && !reason.isEmpty)
+
+            let metrics = store.scanMetrics(for: card)
+            #expect(!metrics.centeringAvailable && metrics.leftRight == nil && metrics.topBottom == nil)
+            #expect(metrics.cornerWearLabel == nil && metrics.borderMarksLabel == nil)
+
+            let review = try #require(card.gradeReview)
+            let gradePanel = store.gradeReviewPresentation(for: card, review: review)
+            #expect(gradePanel.paused && !gradePanel.showScores && !gradePanel.showTipCounts)
+            #expect(gradePanel.backingCount == nil && gradePanel.visibleEvidenceLimit == nil)
+            #expect(gradePanel.factors.isEmpty)
+        }
+
+        // Direct shared_image, page_dispute, verify (with stale factors/counts), position_conflict, grading_conflict, measurement_hold.
+        let directReused = try makeCard("d_shared", extra: ["shared_image": true, "shared_faces": "d_shared front · x back"])
+        let directDispute = try makeCard("d_page", extra: ["page_dispute": true, "shared_faces": "d_page front · x front"])
+        var verifyReview = cleanReview
+        verifyReview["action"] = "verify"
+        verifyReview["ai_paused"] = true
+        let directVerify = try makeCard("d_verify", extra: ["grade_review": verifyReview])
+        let directPosition = try makeCard("d_pos", extra: ["position_conflict": true, "rescan_blocked": "Two positions in one pass."])
+        let directReturnConflict = try makeCard("d_ret", extra: ["grading_status": "conflict", "grading_conflict": "Check PSA submission."])
+        store.state.cards = [directReused, directDispute, directVerify, directPosition, directReturnConflict]
+        try assertHeldSurfaces(directReused, expectedSummaryToken: "Check both faces")
+        try assertHeldSurfaces(directDispute, expectedSummaryToken: "Check original pair")
+        try assertHeldSurfaces(directVerify, expectedSummaryToken: "Check both faces")
+        try assertHeldSurfaces(directPosition, expectedSummaryToken: "Review feeder positions")
+        try assertHeldSurfaces(directReturnConflict, expectedSummaryToken: "Check PSA history")
+
+        // Measurement-unavailable holds (measurement_hold and action == "measure") hide loupe wear/badges, tips and factors.
+        let measHeld = try makeCard("m_hold", extra: ["measurement_hold": "recheck"])
+        var measureReview = cleanReview
+        measureReview["action"] = "measure"
+        let needsMeasure = try makeCard("m_action", extra: ["grade_review": measureReview])
+        let impossible = try makeCard("impossible", extra: ["corners_seen": "5", "backing_sites": ""])
+        let crossedCounts = try makeCard("crossed", extra: ["back_corners_seen": "2"])
+        let missingBack = try makeCard("no-back", extra: ["back_file": ""])
+        let heldRows = [measHeld, needsMeasure, impossible, crossedCounts, missingBack]
+        store.state.cards = heldRows
+        for card in heldRows {
+            let loupe = store.cornerLoupePresentation(for: card)
+            #expect(!loupe.measurementsAvailable && loupe.cornersSeenText == nil && loupe.subtitle == "Tap any corner to magnify")
+            let panel = store.gradeReviewPresentation(for: card, review: try #require(card.gradeReview))
+            #expect(!panel.showTipCounts && panel.factors.isEmpty && panel.visibleEvidenceLimit == nil)
+            #expect(panel.paused && !panel.showScores)
+            #expect(!panel.advice.contains("Limited to 9") && !panel.advice.contains("0.12 mm"))
+            let summary = store.scanSummary(for: card)
+            #expect(!summary.contains("front corners") && !summary.contains("back corners"))
+            #expect(!summary.contains("AI estimate") && !summary.contains("Scan limit"))
+            #expect(!store.scanLimitReason(for: card).contains("Limited to 9"))
+        }
+
+        // Linked-peer-only holds: owner `clean` has completely clean fields while linked rescan peer is disputed.
+        let linkedVariants: [([String: Any], String)] = [
+            (["shared_image": true, "shared_faces": "peer back · z front"], "Check both faces"),
+            (["page_dispute": true, "shared_faces": "peer front · z front"], "Check original pair"),
+            (["grade_review": verifyReview], "Check both faces"),
+            (["position_conflict": true, "rescan_blocked": "Conflicting feeder positions."], "Review feeder positions"),
+        ]
+        for (peerExtra, token) in linkedVariants {
+            let peer = try makeCard("peer", extra: peerExtra.merging(["duplicate": "rescan", "same_as": "clean"]) { _, v in v })
+            store.state.cards = [clean, peer, copyClean]
+            try assertHeldSurfaces(clean, expectedSummaryToken: token)
+            // Pure Card.scanSummary(in:) without store also catches linked rescan peer disputes.
+            let cardOnlySummary = clean.scanSummary(in: store.state.cards)
+            #expect(cardOnlySummary.contains(token) && !cardOnlySummary.contains("Your grade") && !cardOnlySummary.contains("Scan limit"))
+            // Separate physical copy (`duplicate == "copy"`) stays unaffected.
+            let sepLoupe = store.cornerLoupePresentation(for: copyClean)
+            #expect(sepLoupe.measurementsAvailable && sepLoupe.cornersSeenText == "4 of 4 corners seen")
+            #expect(store.scanSummary(for: copyClean).contains("Your grade 8"))
+            #expect(store.scanMetrics(for: copyClean).centeringAvailable)
+        }
+
+        // Queue-only inbox page dispute on linked owner suppresses active surfaces via store.sharedImageIssue.
+        store.state.cards = [clean]
+        let inboxJSON = #"""
+        {"source":{"key":"lib-q","label":"Mac","host":"local","name":"Cards"},
+         "tasks":[],"boxes":[],"batch":"box01","recent":[],
+         "inbox":{"items":[{"card_id":"clean","target_id":"","kind":"pair","reason":"Check","later":false,"version":"v1",
+                           "page_dispute":true,"shared_faces":"clean front · other front"}],
+                  "identified":1,"opportunities":[],"resume":"","resume_version":""}}
+        """#
+        store.state.home = try JSONDecoder().decode(LibraryHome.self, from: Data(inboxJSON.utf8))
+        try assertHeldSurfaces(clean, expectedSummaryToken: "Check original pair")
+    }
+
+    @Test("Grading center decisions, rows and copy comparison stay in hold on live position conflicts and reject stale projections")
+    @MainActor func gradingDecisionsLivePositionAndStaleComparison() throws {
+        let suite = "OrganizationGrading.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = AppStore(userDefaults: defaults, startDisconnected: true)
+
+        let fullBacking = "front top-left|front top-right|front bottom-left|front bottom-right|back top-left|back top-right|back bottom-left|back bottom-right"
+        func makeCopy(_ id: String, ceiling: Int, limiter: String, extra: [String: Any] = [:]) throws -> Card {
+            var base: [String: Any] = [
+                "card_id": id, "batch": "box01", "card_code": "1989-UD-1-GRIFFEY",
+                "year": "1989", "brand": "UD", "card_number": "1", "player": "KEN GRIFFEY JR",
+                "front_file": "\(id)_f.jpg", "back_file": "\(id)_b.jpg", "dpi": "600",
+                "status": "ok", "sides": "checked", "edit_version": "v1",
+                "corners_seen": "4", "back_corners_seen": "4",
+                "centering_left_right": "50/50", "centering_top_bottom": "50/50", "centering_worst": "50",
+                "scan_grade": String(ceiling), "own_grade": "8", "ai_grade": "9",
+                "backing_sites": fullBacking,
+                "location": ["box": "Box 1", "row": "", "divider": "", "binder": "", "page": "", "slot": "",
+                             "title": "Box 1", "container": "box:Box 1", "custom": false],
+                "grade_review": [
+                    "ai_paused": false, "action": "inspect", "level": "high", "dpi": 600,
+                    "prediction": 9, "ceiling": ceiling, "front_corners": 4, "back_corners": 4,
+                    "edge_status": "clear", "conflict": false, "limiter": limiter,
+                ],
+            ]
+            base.merge(extra) { _, new in new }
+            return try JSONDecoder().decode(Card.self, from: JSONSerialization.data(withJSONObject: base))
+        }
+
+        let decisionJSON = #"""
+        {"card_id":"C1","edit_version":"v1","group":"ready","reason":"Ready to submit","queued":false,"in_focus":true,
+         "inspection":{"checks":{},"note":"","stale":false},"cost":2500,"raw":1000,"gain":11500,"ladder":[]}
+        """#
+        let readyDecision = try JSONDecoder().decode(GradeDecision.self, from: Data(decisionJSON.utf8))
+        let recordedDecision = try JSONDecoder().decode(GradeDecision.self, from: Data(#"""
+        {"card_id":"R1","edit_version":"v1","group":"recorded","reason":"Returned from PSA","queued":false,"in_focus":false,
+         "inspection":{"checks":{},"note":"","stale":false},"cost":2500,"ladder":[]}
+        """#.utf8))
+        let partialDecision = try JSONDecoder().decode(GradeDecision.self, from: Data(#"""
+        {"card_id":"P1","edit_version":"v1","group":"rescan","reason":"Rescan for missing corners","queued":false,"in_focus":false,
+         "inspection":{"checks":{},"note":"","stale":false},"cost":2500,"ladder":[]}
+        """#.utf8))
+
+        let c1 = try makeCopy("C1", ceiling: 9, limiter: "Limited to 9 by minor corner wear.")
+        let c2 = try makeCopy("C2", ceiling: 7, limiter: "Limited to 7 by top-left wear.")
+        let returnedClean = try makeCopy("R1", ceiling: 9, limiter: "Limited to 9 by minor corner wear.", extra: [
+            "grading_status": "returned", "grading_conflict": "",
+            "specimen_id": "spec-r1", "capture_id": "cap-r1",
+        ])
+        let partialClean = try makeCopy("P1", ceiling: 6, limiter: "Limited to 6 by front corner wear.", extra: [
+            "corners_seen": "2", "back_corners_seen": "2", "backing_sites": "front bottom-left|back top-right",
+            "grade_review": [
+                "ai_paused": true, "action": "rescan", "level": "low", "dpi": 600,
+                "ceiling": 6, "evidence_limit": 6, "front_corners": 2, "back_corners": 2,
+                "edge_status": "clear", "conflict": false, "advice": "Check originals for missing corners.",
+            ],
+        ])
+        store.state.cards = [c1, c2, returnedClean, partialClean]
+
+        // Positive controls: clean ready, verified professional return and clean incomplete AI-paused scan stay in their groups.
+        #expect(store.matchesDecision(readyDecision, group: "ready") && store.matchesDecision(readyDecision, group: "focus"))
+        #expect(!store.matchesDecision(readyDecision, group: "hold"))
+        let cleanRow = store.gradingRowPresentation(for: readyDecision, card: c1)
+        #expect(cleanRow.group == "ready" && !cleanRow.held && cleanRow.showQuoteSummary)
+        #expect(store.matchesDecision(recordedDecision, group: "recorded") && !store.matchesDecision(recordedDecision, group: "hold"))
+        #expect(store.matchesDecision(partialDecision, group: "rescan") && !store.matchesDecision(partialDecision, group: "hold"))
+
+        let copies = PhysicalCopies(cardIDs: ["C1", "C2"], leaders: ["C1"], measured: 2, limit: 9)
+        let cleanComp = store.copyComparisonPresentation(for: copies, currentCard: c1)
+        #expect(cleanComp.title == "Highest measured limit · 9" && cleanComp.leaders == ["C1"] && cleanComp.limit == 9)
+        #expect(cleanComp.measuredCount == 2 && cleanComp.totalCount == 2)
+        #expect(cleanComp.entries.first(where: { $0.id == "C1" })?.isLeader == true)
+        #expect(cleanComp.entries.first(where: { $0.id == "C1" })?.subtitle == "Box 1 · Limited to 9 by minor corner wear.")
+
+        // Verified professional return remains comparable alongside a clean copy.
+        let returnCopies = PhysicalCopies(cardIDs: ["R1", "C2"], leaders: ["R1"], measured: 2, limit: 9)
+        let returnComp = store.copyComparisonPresentation(for: returnCopies, currentCard: returnedClean)
+        #expect(returnComp.leaders == ["R1"] && returnComp.limit == 9 && returnComp.measuredCount == 2)
+
+        // Live position conflict with unassigned member drops C1 out of keptCards yet keeps it in hold (not ready/focus).
+        let posPlan = PositionReview(members: ["C1", "C3", "C4"], counted: ["C3", "C4"], unassigned: ["C1"])
+        var c1Pos = c1
+        c1Pos.positionConflict = true
+        c1Pos.positionReview = posPlan
+        c1Pos.rescanBlocked = "Different feeder positions cannot share one card."
+        store.state.cards = [c1Pos, c2]
+        #expect(!store.keptCards.contains(where: { $0.id == "C1" }))
+        #expect(readyDecision.matches("hold", card: c1Pos) && !readyDecision.matches("ready", card: c1Pos) && !readyDecision.matches("focus", card: c1Pos))
+        #expect(store.matchesDecision(readyDecision, group: "hold"))
+        #expect(!store.matchesDecision(readyDecision, group: "ready") && !store.matchesDecision(readyDecision, group: "focus"))
+        let posRow = store.gradingRowPresentation(for: readyDecision)
+        #expect(posRow.group == "hold" && posRow.held && !posRow.showQuoteSummary)
+        #expect(posRow.reason.contains("Different feeder positions"))
+        #expect(store.gradingBlockReason(for: .add("C1"), proposed: []) != nil)
+        #expect(store.gradingBlockReason(for: .remove("C1"), proposed: []) == nil)
+
+        // Stale copy comparison drops leaders, limit, measured count and replaces stale scanLimitReason when a copy is position-held.
+        let posComp = store.copyComparisonPresentation(for: copies, currentCard: c2)
+        #expect(posComp.title == "Compare copies" && posComp.leaders.isEmpty && posComp.limit == nil && posComp.measuredCount == 1)
+        let c1Entry = try #require(posComp.entries.first(where: { $0.id == "C1" }))
+        #expect(!c1Entry.isLeader && c1Entry.subtitle.contains("Different feeder positions") && !c1Entry.subtitle.contains("Limited to 9"))
+
+        // Linked-peer-only verify or shared/page dispute on C1 moves ready decision to hold and invalidates comparison projection.
+        let verifyPeer = try makeCopy("C1_rescan", ceiling: 9, limiter: "Stale", extra: [
+            "duplicate": "rescan", "same_as": "C1",
+            "grade_review": ["ai_paused": true, "action": "verify", "advice": "Compare both faces before grading."],
+        ])
+        store.state.cards = [c1, verifyPeer, c2]
+        #expect(store.matchesDecision(readyDecision, group: "hold") && !store.matchesDecision(readyDecision, group: "ready"))
+        let verifyRow = store.gradingRowPresentation(for: readyDecision, card: c1)
+        #expect(verifyRow.group == "hold" && verifyRow.held && !verifyRow.showQuoteSummary && !verifyRow.reason.contains("Ready to submit"))
+        #expect(store.gradingBlockReason(for: .add("C1"), proposed: []) != nil)
+        let verifyComp = store.copyComparisonPresentation(for: copies, currentCard: c2)
+        #expect(verifyComp.leaders.isEmpty && verifyComp.limit == nil && verifyComp.measuredCount == 1)
+        #expect(verifyComp.entries.first(where: { $0.id == "C1" })?.subtitle.contains("Limited to 9") == false)
+
+        // Non-leader C2 becoming held drops measuredCount below 2 and clears stale leader C1.
+        let c2PeerShared = try makeCopy("C2_rescan", ceiling: 7, limiter: "Stale", extra: [
+            "duplicate": "rescan", "same_as": "C2",
+            "page_dispute": true, "shared_faces": "C2_rescan front · other front",
+        ])
+        store.state.cards = [c1, c2, c2PeerShared]
+        let peerComp = store.copyComparisonPresentation(for: copies, currentCard: c1)
+        #expect(peerComp.title == "Compare copies" && peerComp.leaders.isEmpty && peerComp.limit == nil && peerComp.measuredCount == 1)
+        #expect(peerComp.entries.first(where: { $0.id == "C2" })?.subtitle.contains("original image") == true)
+        #expect(peerComp.entries.first(where: { $0.id == "C2" })?.subtitle.contains("Limited to 7") == false)
+
+        // Stale ceiling projection (C2 improved to 9 so C1 is no longer the sole leader) clears stale leader projection.
+        let c2Tied = try makeCopy("C2", ceiling: 9, limiter: "Limited to 9 by top-left wear.")
+        store.state.cards = [c1, c2Tied]
+        let staleTieComp = store.copyComparisonPresentation(for: copies, currentCard: c1)
+        #expect(staleTieComp.title == "Compare copies" && staleTieComp.leaders.isEmpty && staleTieComp.limit == nil && staleTieComp.measuredCount == 2)
     }
 }

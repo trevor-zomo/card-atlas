@@ -142,7 +142,8 @@ public struct GradeDecision: Identifiable, Decodable, Sendable {
     }
 
     public func matches(_ key: String, card: Card? = nil, ownershipHeld: Bool = false) -> Bool {
-        if card?.hasGradingConflict == true || card?.hasSharedImage == true || ownershipHeld || card?.gradeReview?.action == "verify" {
+        if card?.hasGradingConflict == true || card?.hasPositionConflict == true
+            || card?.hasSharedImage == true || ownershipHeld || card?.gradeReview?.action == "verify" {
             return key == "all" || key == "hold"
         }
         return key == "all" || (key == "focus" ? inFocus : key == group)
@@ -220,6 +221,32 @@ public enum GradingCenterAction: Sendable {
     }
 }
 
+/// Presentation state for one row in the Grading Center list or draft.
+public struct GradingRowPresentation: Equatable, Sendable {
+    public let group: String
+    public let held: Bool
+    public let reason: String
+    public let showQuoteSummary: Bool
+}
+
+/// Live copy-comparison projection for GradingDecisionView, discarding stale leaders,
+/// limits, measured counts and limit reasons whenever a member copy becomes held or changes.
+public struct CopyComparisonPresentation: Equatable, Sendable {
+    public struct Entry: Equatable, Sendable, Identifiable {
+        public let id: String
+        public let isCurrent: Bool
+        public let isLeader: Bool
+        public let subtitle: String
+    }
+
+    public let title: String
+    public let leaders: [String]
+    public let limit: Int?
+    public let measuredCount: Int
+    public let totalCount: Int
+    public let entries: [Entry]
+}
+
 extension AppStore {
     public func gradingBlockReason(for action: GradingCenterAction, proposed: [String]) -> String? {
         let ids = action.affectedIDs(proposed: proposed)
@@ -229,11 +256,146 @@ extension AppStore {
         }
         for id in ids {
             if let issue = sharedImageIssue(for: id) { return issue }
-            if card(withId: id)?.gradeReview?.action == "verify" {
+            if hasVerifyHold(for: id) {
                 return "Compare both faces in Scan repair before changing this grading plan."
             }
-            if let issue = card(withId: id)?.positionIssue { return issue }
+            if let issue = positionConflictIssue(for: id) { return issue }
         }
         return nil
+    }
+
+    public func decisionHoldReason(for id: String) -> String? {
+        decisionHoldReason(for: id, card: nil)
+    }
+
+    public func decisionHoldReason(for card: Card) -> String? {
+        decisionHoldReason(for: card.cardId, card: card)
+    }
+
+    private func decisionHoldReason(for id: String, card extraCard: Card?) -> String? {
+        let current = extraCard ?? card(withId: id)
+        if let issue = positionConflictIssue(for: id, card: extraCard) { return issue }
+        if let issue = current?.gradingIssue ?? card(withId: id)?.gradingIssue { return issue }
+        if let issue = extraCard.flatMap({ sharedImageIssue(for: $0) }) ?? sharedImageIssue(for: id) { return issue }
+        if hasVerifyHold(for: id, card: extraCard) {
+            if let current, current.gradeReview?.action == "verify" {
+                return current.gradeReviewAdvice
+            }
+            if let stored = card(withId: id), stored.gradeReview?.action == "verify" {
+                return stored.gradeReviewAdvice
+            }
+            return "Compare both images with the physical card before relying on these measurements."
+        }
+        return nil
+    }
+
+    public func hasDecisionHold(for id: String) -> Bool {
+        decisionHoldReason(for: id) != nil
+    }
+
+    public func hasDecisionHold(for card: Card) -> Bool {
+        decisionHoldReason(for: card) != nil
+    }
+
+    /// Evaluates a cached decision against the live library row (including cards moved out of
+    /// `keptCards` by a live position conflict) and store-linked ownership/verify/position holds.
+    public func matchesDecision(_ item: GradeDecision, group key: String) -> Bool {
+        let live = card(withId: item.id)
+        return item.matches(key, card: live, ownershipHeld: hasDecisionHold(for: item.id))
+    }
+
+    public func gradingRowPresentation(for item: GradeDecision, card: Card? = nil) -> GradingRowPresentation {
+        let live = self.card(withId: item.id) ?? card
+        let holdReason = live.flatMap { decisionHoldReason(for: $0) } ?? decisionHoldReason(for: item.id)
+        let held = holdReason != nil
+        let group = held ? "hold" : item.group
+        let reason: String
+        if let holdReason {
+            reason = FeederReview.displayAdvice(holdReason)
+        } else if let live, live.editVersion == item.editVersion, item.group == "inspect",
+                  live.review.comparison?.aboveLimit == true, let detail = live.gradeReview?.limiter,
+                  !detail.isEmpty {
+            reason = FeederReview.displayAdvice(live.currentEvidenceNote(detail))
+        } else {
+            reason = FeederReview.displayAdvice(live?.currentEvidenceNote(item.reason) ?? item.reason)
+        }
+        return GradingRowPresentation(
+            group: group,
+            held: held,
+            reason: reason,
+            showQuoteSummary: !held
+        )
+    }
+
+    public func copyComparisonPresentation(for copies: PhysicalCopies, currentCard: Card) -> CopyComparisonPresentation {
+        var liveMeasured = [String: Int]()
+        var entries = [CopyComparisonPresentation.Entry]()
+        for id in copies.cardIDs {
+            guard let other = card(withId: id) else { continue }
+            let otherHeld = hasDecisionHold(for: other)
+            if !otherHeld, !other.aiGradingPaused, !CardLogic.isRescan(other),
+               !other.hasInvalidMeasurementState, other.gradeReview?.conflict != true {
+                let scanCap = Int(other.scanGrade.trimmingCharacters(in: .whitespacesAndNewlines))
+                let reviewCap = other.gradeReview?.ceiling
+                if let ceiling = reviewCap ?? scanCap, (1...10).contains(ceiling),
+                   reviewCap == nil || scanCap == nil || reviewCap == scanCap {
+                    liveMeasured[id] = ceiling
+                }
+            }
+            let limitNote = scanLimitReason(for: other)
+            let subtitle = [other.location?.title, limitNote.isEmpty ? nil : limitNote]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            entries.append(CopyComparisonPresentation.Entry(
+                id: id,
+                isCurrent: id == currentCard.id,
+                isLeader: false,
+                subtitle: subtitle
+            ))
+        }
+
+        let measuredCount = min(copies.measured, liveMeasured.count)
+        let validLeaders: [String]
+        let validLimit: Int?
+        if let limit = copies.limit, (1...10).contains(limit),
+           measuredCount >= 2, !copies.leaders.isEmpty,
+           Set(copies.leaders).count == copies.leaders.count,
+           Set(copies.leaders).isSubset(of: Set(copies.cardIDs)),
+           copies.leaders.allSatisfy({ liveMeasured[$0] == limit }),
+           liveMeasured.values.max() == limit,
+           Set(liveMeasured.filter { $0.value == limit }.keys) == Set(copies.leaders) {
+            validLeaders = copies.leaders
+            validLimit = limit
+        } else {
+            validLeaders = []
+            validLimit = nil
+        }
+
+        let leaderSet = Set(validLeaders)
+        let finalizedEntries = entries.map { entry in
+            CopyComparisonPresentation.Entry(
+                id: entry.id,
+                isCurrent: entry.isCurrent,
+                isLeader: leaderSet.contains(entry.id),
+                subtitle: entry.subtitle
+            )
+        }
+
+        let title: String
+        if let validLimit, !validLeaders.isEmpty {
+            title = validLeaders.count > 1 ? "Tied at \(validLimit)" : "Highest measured limit · \(validLimit)"
+        } else {
+            title = "Compare copies"
+        }
+
+        return CopyComparisonPresentation(
+            title: title,
+            leaders: validLeaders,
+            limit: validLimit,
+            measuredCount: measuredCount,
+            totalCount: copies.cardIDs.count,
+            entries: finalizedEntries
+        )
     }
 }

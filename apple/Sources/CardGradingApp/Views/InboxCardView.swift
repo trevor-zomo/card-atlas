@@ -375,7 +375,7 @@ private struct CopyComparison: View {
             Text(card.rescanTitle).font(.note)
             Text(card.id).font(.note.bold()).textSelection(.enabled)
             if let location = card.location { Text(location.title).font(.note) }
-            Text(card.scanSummary(in: store.state.cards)).font(.note).foregroundStyle(AppColors.muted)
+            Text(store.scanSummary(for: card)).font(.note).foregroundStyle(AppColors.muted)
         }.multilineTextAlignment(.center).frame(maxWidth: .infinity)
     }
 

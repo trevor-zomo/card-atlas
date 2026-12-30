@@ -17,7 +17,10 @@ struct CardImageStageView: View {
     var body: some View {
         let hasBack = !card.backFile.isEmpty
         let shownSide = hasBack && card.frontFile.isEmpty ? "back" : hasBack ? activeStageSide : "front"
-        let hasMeasuredGeometry = inspectGeometry?.canProjectGuides == true
+        let measurementHeld = store.hasMeasurementHold(for: card)
+        let verifiedGeometry = measurementHeld ? nil : inspectGeometry
+        let effectiveNotice = measurementHeld ? nil : overlayNotice
+        let hasMeasuredGeometry = verifiedGeometry?.canProjectGuides == true
 
         VStack(spacing: 12) {
             // Keep the side, overlay and original scan together.
@@ -43,7 +46,7 @@ struct CardImageStageView: View {
 
                     Spacer(minLength: 6)
 
-                    if stageMode == .centering, let geom = inspectGeometry, geom.canProjectGuides {
+                    if stageMode == .centering, let geom = verifiedGeometry, geom.canProjectGuides {
                         centeringMethodBadge(geom)
                     }
                 }
@@ -84,7 +87,7 @@ struct CardImageStageView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isDisabled)
-                                .help(isDisabled ? overlayNotice ?? "Centering guides unavailable" : "Switch stage view to \(mode.label)")
+                                .help(isDisabled ? effectiveNotice ?? "Centering guides unavailable" : "Switch stage view to \(mode.label)")
                             }
                             Button(action: onFindings) {
                                 Label("Findings", systemImage: "scope")
@@ -97,8 +100,8 @@ struct CardImageStageView: View {
                             .disabled(card.frontFile.isEmpty && !hasBack)
                         }
                     }
-                    if let overlayNotice, shownSide == "front" {
-                        Text(overlayNotice)
+                    if let effectiveNotice, shownSide == "front" {
+                        Text(effectiveNotice)
                             .font(.note)
                             .foregroundStyle(.white.opacity(0.85))
                             .fixedSize(horizontal: false, vertical: true)
@@ -111,7 +114,7 @@ struct CardImageStageView: View {
             stageImagePanel(
                 side: shownSide,
                 path: shownPath,
-                geometry: (shownSide == "front" && stageMode == .centering) ? inspectGeometry : nil,
+                geometry: (shownSide == "front" && stageMode == .centering) ? verifiedGeometry : nil,
                 maxHeight: stageHeight
             )
 
@@ -242,6 +245,7 @@ struct CardCornerLoupeSectionView: View {
         let effectiveSide = hasBack && (loupeSide == "back" || card.frontFile.isEmpty) ? "back" : "front"
         let corners: [CornerPosition] = [.tl, .tr, .bl, .br]
         let version = store.imageVersions[card.cardId] ?? 0
+        let loupe = store.cornerLoupePresentation(for: card)
 
         SectionCard {
             #if os(macOS)
@@ -255,11 +259,7 @@ struct CardCornerLoupeSectionView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Corners, up close")
                         .font(.heading)
-                    let stats = [
-                        card.cornerWear.isEmpty ? nil : "Worst corner \(card.cornerWear) mm",
-                        card.borderShare.map { "Border marks \($0)" },
-                    ].compactMap { $0 }.joined(separator: " \u{00b7} ")
-                    Text(stats.isEmpty ? "Tap any corner to magnify" : stats)
+                    Text(loupe.subtitle)
                         .font(.note)
                         .foregroundStyle(AppColors.muted)
                 }
@@ -268,12 +268,12 @@ struct CardCornerLoupeSectionView: View {
                 Spacer()
                 #endif
 
-                // How much of the front's corners a scan showed, as the server counted them.
-                if let seenText = CardLogic.cornersSeenText(card) {
+                // How much of the front's corners a scan showed, when measurements are available.
+                if let seenText = loupe.cornersSeenText {
                     PillBadge(
                         text: seenText,
-                        tone: card.cornersSeen == "4" ? .good : .warn,
-                        systemImage: card.cornersSeen == "4" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
+                        tone: loupe.cornersComplete ? .good : .warn,
+                        systemImage: loupe.cornersComplete ? "checkmark.circle.fill" : "exclamationmark.triangle.fill",
                         compact: true
                     )
                 }

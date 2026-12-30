@@ -244,7 +244,7 @@ struct RescanPairView: View {
                 Text(setName.isEmpty ? "Set unknown" : setName).font(.note.weight(.medium))
                 Text(card.cardId).font(.fine).textSelection(.enabled)
                 if !compareCopies && !card.copyLabel.isEmpty { Text(card.copyLabel).font(.note).foregroundStyle(AppColors.accent) }
-                Text(card.scanSummary(in: store.state.cards)).font(.note).foregroundStyle(AppColors.muted)
+                Text(store.scanSummary(for: card)).font(.note).foregroundStyle(AppColors.muted)
                 if !back { metrics(card, turned: rotated) }
                 Button("Open card") { open(card) }.buttonStyle(.tonal)
             } else {
@@ -268,18 +268,17 @@ struct RescanPairView: View {
     }
 
     private func metrics(_ card: Card, turned: Bool) -> some View {
-        VStack(spacing: 3) {
-            if !card.cardSize.isEmpty { Text("\(CardLogic.nice(card.cardSize)) size") }
-            if let axes = card.currentCentering?.oriented(halfTurn: turned) {
-                if !axes.leftRight.isEmpty { Text("Left/right \(axes.leftRight)") }
-                if !axes.topBottom.isEmpty { Text("Top/bottom \(axes.topBottom)") }
+        let presentation = store.scanMetrics(for: card, turned: turned)
+        return VStack(spacing: 3) {
+            if let size = presentation.cardSizeLabel { Text(size) }
+            if presentation.centeringAvailable {
+                if let leftRight = presentation.leftRight { Text("Left/right \(leftRight)") }
+                if let topBottom = presentation.topBottom { Text("Top/bottom \(topBottom)") }
             } else {
                 Text("Centering unavailable")
             }
-            if card.hasCompleteFaces {
-                if !card.cornerWear.isEmpty { Text("Corner wear \(card.cornerWear) mm") }
-                if let marks = card.borderShare { Text("Border marks \(marks)") }
-            }
+            if let wear = presentation.cornerWearLabel { Text(wear) }
+            if let marks = presentation.borderMarksLabel { Text(marks) }
         }.font(.note).foregroundStyle(AppColors.muted).monospacedDigit()
     }
 
