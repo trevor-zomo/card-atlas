@@ -39,6 +39,7 @@ from card_grading import (
     measurement_review,
     miscut,
     page_history,
+    page_identity,
     prices,
     print_frame,
     protection,
@@ -116,7 +117,7 @@ def _guide_quote(row: dict) -> tuple[str, ...]:
     return tuple(row.get(col) or "" for col in prices.PRICE_COLUMNS)
 
 
-def _withdraw_disputed(rows: list[dict], owners: set[str], changed: set[str], approved) -> None:
+def _withdraw_disputed_turn(rows: list[dict], owners: set[str], changed: set[str], approved) -> None:
     """A repeat's orientation cannot clear warnings expressed in the original's unchanged axes."""
     keep = set()
     originals = {r["card_id"] for r in rows if duplicates.original(r)}
@@ -140,10 +141,31 @@ def _remeasure_after_turn(library: Path, rows: list[dict], changed: set[str], ow
     the changed readings empty. If we did measure, check again at commit.
     """
     if owners & identify_media.disputed_pages(library, rows):
-        _withdraw_disputed(rows, owners, changed, turned_groups)
+        _withdraw_disputed_turn(rows, owners, changed, turned_groups)
         return False
     remeasure_groups(library, rows, changed, turned_groups=turned_groups)
     return True
+
+
+def _withdraw_disputed(library: Path, rows: list[dict], affected: set[str], disputed: set[str], *,
+                       protected: set[str], derived: set[str]) -> set[str]:
+    """Keep already-disputed cards out of remeasurement without retaining stale joint readings."""
+    held = affected & disputed
+    if held:
+        candidates = [r for r in rows if r["card_id"] in held]
+        kept = measurement_review.preserved_decisions(
+            library, candidates, rows=rows, protected=protected, altered=derived)
+        protection.withdraw_measurements(rows, held - kept)
+    return affected - held
+
+
+def _media_guard_state(library: Path, rows: list[dict], subjects: set[str]):
+    """Snapshot file bytes and source integrity for healthy targets before remeasuring."""
+    if not subjects:
+        return None, ()
+    files = reader_images.snapshot_files(library, rows, subjects)
+    intact = tuple(r.copy() for r in rows if r["card_id"] in subjects and intact_sources(library, r))
+    return files, intact
 
 
 class CardOpsMixin:
@@ -646,7 +668,9 @@ class CardOpsMixin:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
-            m_before = measurement_group_ids(self.library, rows) if before else {}
+            protected_before = set(protection.shared(self.library, rows)) if before else set()
+            m_before = measurement_group_ids(self.library, rows, protected=protected_before) if before else {}
+            before_rows = [dict(r) for r in rows] if before else []
             prior = {s["card_id"]: dict(s) for s in before.get(card_id, ()) if duplicates.original(s)}
             before_quotes = {other["card_id"]: _guide_quote(other) for other in before.get(card_id, [row])}
             was_cut = capture.is_cut_off(row)
@@ -654,10 +678,11 @@ class CardOpsMixin:
             previous_cut = row.get("miscut", "")
             was_protected = protection.held(row)
             previous_protection = row.get("protection")
+            shared_before: set[str] | None = None
             distinct = set()
             if separate and row.get("same_as"):
-                distinct = (identity_review.linked_owners(rows, {card_id})
-                            - activity.shared_images(self.library, rows))
+                shared_before = activity.shared_images(self.library, rows)
+                distinct = identity_review.linked_owners(rows, {card_id}) - shared_before
                 rescan_center.check_separate(self.library, row, rows)
             change(row)
             protection_changed = was_protected != protection.held(row)
@@ -685,6 +710,11 @@ class CardOpsMixin:
             if new_code:
                 duplicates.mark_same_codes(rows)
             after = same_card(rows)
+            sep_derived, departed_protected = protection.separated_derived_peers(
+                self.library, before_rows, rows, before, after, protected_before=protected_before)
+            if sep_derived:
+                protection.withdraw_measurements(rows, sep_derived)
+                derived |= sep_derived
             if row.get("miscut", "") != previous_cut:
                 for other in after.get(card_id, []):
                     if other is not row:
@@ -699,7 +729,9 @@ class CardOpsMixin:
             if (not protection.held(row) and (was_cut != capture.is_cut_off(row)
                     or (was_disputed != capture.pair_flagged(row) and card_id in after))):
                 recheck.update(scan["card_id"] for scan in after.get(card_id, [row]))
-            m_after = measurement_group_ids(self.library, rows) if after else {}
+            protected_after = (set(protection.shared(self.library, rows))
+                               if (protection_changed or protection_updated) else set(protected_before))
+            m_after = measurement_group_ids(self.library, rows, protected=protected_after) if after else {}
             changed_groups = [
                 other for other in rows
                 if other["card_id"] in recheck
@@ -708,8 +740,11 @@ class CardOpsMixin:
                     and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], []))
             ]
             measured = set()
-            if changed_groups or unprotected:
-                shared_before = activity.shared_images(self.library, rows)
+            disputed_after = set()
+            pre_files, intact_rows = None, ()
+            if changed_groups or unprotected or distinct:
+                if shared_before is None:
+                    shared_before = activity.shared_images(self.library, rows)
                 changed_ids = {r["card_id"] for r in changed_groups}
                 # A collector may report a clipped edge on a repeat even
                 # when a disputed original rules out a new assessment.
@@ -717,24 +752,36 @@ class CardOpsMixin:
                         and row.get("duplicate") == duplicates.RESCAN and card_id in changed_ids
                         and card_id in identify_media.disputed_pages(self.library, rows)):
                     affected = identity_review.linked_owners(rows, {card_id})
-                    _withdraw_disputed(rows, affected, {card_id}, approved_turns(self.library, rows, {card_id}))
+                    _withdraw_disputed_turn(rows, affected, {card_id}, approved_turns(self.library, rows, {card_id}))
                     changed_ids -= affected
+                if (separate or newly_protected) and (changed_ids or distinct):
+                    disputed_after = identify_media.disputed_pages(self.library, rows)
+                    if changed_ids and disputed_after:
+                        changed_ids = _withdraw_disputed(
+                            self.library, rows, changed_ids, disputed_after,
+                            protected=protected_after, derived=derived)
+                snapshot_targets = (
+                    distinct | identity_review.linked_owners(rows, changed_ids | ({card_id} if unprotected else set()))
+                ) - shared_before
+                pre_files, intact_rows = _media_guard_state(self.library, rows, snapshot_targets)
                 if changed_ids:
+                    by_id = {r["card_id"]: r for r in rows}
                     # Preserve an independent first-pass review. Never reinstate
                     # measurements that used a newly protected face.
-                    keep = {r["card_id"] for r in changed_groups
-                            if (old := prior.get(r["card_id"])) and r["card_id"] not in shared_before
-                            and r["card_id"] not in derived
-                            and measurement_review.independent_review(self.library, old, r)}
-                    remeasure_groups(self.library, rows, changed_ids, preserve=keep)
-                    measured = identity_review.measured_targets(rows, changed_ids, shared_before)
+                    keep = {cid for cid in changed_ids
+                            if (old := prior.get(cid)) and cid not in shared_before
+                            and cid not in derived
+                            and measurement_review.independent_review(self.library, old, by_id[cid])}
+                    remeasure_groups(
+                        self.library, rows, changed_ids, preserve=keep,
+                        protected=protected_after, altered=derived)
+                    measured = identity_review.measured_targets(rows, changed_ids, shared_before) - protected_after
                 if unprotected and card_id not in measured and card_id not in changed_ids:
-                    protected_shared = set(protection.shared(self.library, rows))
                     # A protection correction may stand on its own. A
                     # disputed pairing must not trigger a fresh grade.
-                    if (card_id not in protected_shared
+                    if (card_id not in protected_after
                             and card_id not in identify_media.disputed_pages(self.library, rows)):
-                        measure_centering(self.library, [row], [], shared=shared_before, protected=protected_shared)
+                        measure_centering(self.library, [row], [], shared=shared_before, protected=protected_after)
                         if (card_id not in shared_before and row.get("front_file")
                                 and not capture.pair_flagged(row) and not match_evidence.pair_hold(row)):
                             measured.add(card_id)
@@ -748,13 +795,31 @@ class CardOpsMixin:
                 # note or protection repair can refresh the independent
                 # first pass without certifying the shared rescan.
                 guarded.update(identity_review.linked_owners(rows, measured) - shared_before)
+            if separate and distinct:
+                guarded.update(distinct - disputed_after)
             if identity_edit:
                 guarded.update(identity_review.linked_owners(rows, {card_id}))
             if repriced:
                 guarded.update(identity_review.linked_owners(rows, repriced))
-            verify = identity_review.commit_guard(self.library, rows, guarded, review_pages=True, distinct=distinct)
+            verify = identity_review.commit_guard(
+                self.library, rows, guarded, review_pages=True, distinct=distinct,
+                files=pre_files, intact=intact_rows)
+            stale_subjects = (
+                protection.stale_request_targets(
+                    self.library, before, departed_protected, sep_derived, clear_protected=False)
+                if (departed_protected or sep_derived) else set()
+            )
+            review_cb = None
+            if queued or departed_protected or sep_derived:
+                def review_cb(db):
+                    if queued:
+                        storage.queued_again({card_id})(db)
+                    if departed_protected or sep_derived:
+                        protection.clear_stale_requests(
+                            self.library, db, before, departed_protected, sep_derived, clear_protected=False)
             change_id = activity.commit(self.library, title, (columns, rows), focus=card_id,
-                                        review=storage.queued_again({card_id}) if queued else None,
+                                        subjects=sorted(stale_subjects),
+                                        review=review_cb,
                                         before_commit=verify)
             return self._card_result(row, rows) | {"activity_id": change_id}
 
@@ -1148,17 +1213,32 @@ class CardOpsMixin:
                 raise ApiError(f"No card {card_id}", HTTPStatus.NOT_FOUND)
             activity.check_version(row, version)
             copy_positions.check_change(self.library, rows, {card_id})
-            activity.require_unshared(self.library, rows, identity_review.linked_owners(rows, {card_id}))
+            before_owners = identity_review.linked_owners(rows, {card_id})
+            activity.require_unshared(self.library, rows, before_owners)
             if not intact_sources(self.library, row) or not grader.pair_digest(self.library, row):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
+            before = same_card(rows)
+            protected_before = set(protection.shared(self.library, rows)) if before else set()
+            m_before = measurement_group_ids(self.library, rows, protected=protected_before) if before else {}
+            derived: set[str] = set()
+            departed_protected: set[str] = set()
+            if (before and row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN
+                    and row.get(duplicates.SAME_AS_COLUMN)):
+                # Evaluate derived peers while the rescan's pre-swap images and
+                # receipts are still on disk, before swap_sides exchanges them.
+                before_rows = [dict(r) for r in rows]
+                simulated_after = same_card([r for r in before_rows if r["card_id"] != card_id])
+                derived, departed_protected = protection.separated_derived_peers(
+                    self.library, before_rows, before_rows, before, simulated_after,
+                    protected_before=protected_before)
+                derived.discard(card_id)
             with activity.media(self.library, activity.image_paths([row]), editing=rows) as saved:
                 activity.require_editable(self.library, saved, rows, subjects={card_id})
                 try:
                     capture.swap_sides(self.library, row)
                 except capture.CaptureError as error:
                     raise ApiError(str(error)) from error
-                m_before = measurement_group_ids(self.library, rows)
                 sides_changed(row, read_again=False)
                 if row.get(reader_images.MEDIA):
                     reader_images.bind(self.library, row)
@@ -1166,15 +1246,49 @@ class CardOpsMixin:
                 row[capture.SIDES_COLUMN] = capture.SIDES_BY_HAND
                 duplicates.mark_look_alikes(self.library, rows, again=True)
                 duplicates.mark_same_codes(rows)
-                m_after = measurement_group_ids(self.library, rows)
-                to_measure = {row["card_id"], *m_before.get(card_id, ()), *m_after.get(card_id, ())}
-                guarded = identity_review.linked_owners(rows, to_measure)
-                measured = _remeasure_after_turn(self.library, rows, to_measure, guarded)
+                if derived:
+                    protection.withdraw_measurements(rows, derived)
+                protected_after = set(protection.shared(self.library, rows))
+                m_after = measurement_group_ids(self.library, rows, protected=protected_after)
+                to_measure = {row["card_id"], *m_before.get(card_id, ()), *m_after.get(card_id, ()), *derived}
+                after_owners = identity_review.linked_owners(rows, to_measure)
+                distinct = before_owners | after_owners
+                disputed_after = identify_media.disputed_pages(self.library, rows)
+                healthy_targets = _withdraw_disputed(
+                    self.library, rows, to_measure, disputed_after,
+                    protected=protected_after, derived=derived)
+                snapshot_targets = distinct | identity_review.linked_owners(rows, healthy_targets)
+                pre_files, intact_rows = _media_guard_state(self.library, rows, snapshot_targets)
+                measured_cards = set()
+                if healthy_targets:
+                    remeasure_groups(
+                        self.library, rows, healthy_targets,
+                        protected=protected_after, altered=derived)
+                    measured_cards = identity_review.measured_targets(rows, healthy_targets, set()) - protected_after
+                review_guarded = (distinct | identity_review.linked_owners(rows, measured_cards)) - disputed_after
+                verify = identity_review.commit_guard(
+                    self.library, rows, review_guarded,
+                    review_pages=bool(review_guarded),
+                    distinct=distinct,
+                    files=pre_files,
+                    intact=intact_rows,
+                    extra=lambda: activity.require_editable(self.library, saved, rows, subjects={card_id}),
+                )
+                stale_subjects = (
+                    protection.stale_request_targets(
+                        self.library, before, departed_protected, derived, clear_protected=False)
+                    if (departed_protected or derived) else set()
+                )
+                review_cb = (
+                    (lambda db: protection.clear_stale_requests(
+                        self.library, db, before, departed_protected, derived, clear_protected=False))
+                    if (departed_protected or derived) else None
+                )
                 receipt = activity.commit(
                     self.library, "Swapped front and back", (columns, rows), focus=card_id,
-                    subjects=[card_id], images=saved,
-                    before_commit=identity_review.commit_guard(
-                        self.library, rows, guarded, edited=saved, review_pages=measured))
+                    subjects=sorted({card_id} | stale_subjects), images=saved,
+                    review=review_cb,
+                    before_commit=verify)
             return self._card_result(row, rows) | {"activity_id": receipt}
 
     def measure_card(self, card_id: str) -> dict:
@@ -1300,8 +1414,10 @@ class CardOpsMixin:
             wanted = set(ids)
             copy_positions.check_change(self.library, rows, wanted)
             before = same_card(rows)
+            before_linked = identity_review.linked_owners(rows, wanted) - wanted
             protected = set(protection.shared(self.library, rows)) if before else set()
             m_before = measurement_group_ids(self.library, rows, protected=protected) if before else {}
+            before_rows = [dict(r) for r in rows] if before else []
             removed = [r for r in rows if r["card_id"] in wanted]
             remaining = [r for r in rows if r["card_id"] not in wanted]
             for other in remaining:
@@ -1311,19 +1427,53 @@ class CardOpsMixin:
             duplicates.take_back(remaining, removed)
             duplicates.mark_same_codes(remaining)
             after = same_card(remaining)
+            derived, departed_protected = protection.separated_derived_peers(
+                self.library, before_rows, remaining, before, after, protected_before=protected)
+            if derived:
+                protection.withdraw_measurements(remaining, derived)
             # A removed owner becomes historical only at commit. Keep
             # every protected reuse excluded throughout this transition.
             if after:
                 protected.update(protection.shared(self.library, remaining))
             m_after = measurement_group_ids(self.library, remaining, protected=protected) if after else {}
-            affected = [
-                other for other in remaining
-                if [scan["card_id"] for scan in before.get(other["card_id"], [])]
-                != [scan["card_id"] for scan in after.get(other["card_id"], [])]
-                and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], [])
-            ]
-            if affected:
-                remeasure_groups(self.library, remaining, {r["card_id"] for r in affected}, protected=protected)
+            affected_ids = {
+                other["card_id"] for other in remaining
+                if other["card_id"] in derived
+                or ([scan["card_id"] for scan in before.get(other["card_id"], [])]
+                    != [scan["card_id"] for scan in after.get(other["card_id"], [])]
+                    and m_before.get(other["card_id"], []) != m_after.get(other["card_id"], []))
+            }
+            shared_before = (
+                activity.shared_images(self.library, remaining) if (affected_ids or before_linked) else set()
+            )
+            disputed_before = set()
+            if affected_ids or before_linked:
+                remaining_ids = {r["card_id"] for r in remaining}
+                disputed_before = identify_media.disputed_pages(self.library, remaining)
+                direct_disputed = page_identity.disputed(self.library, rows) & remaining_ids
+                if direct_disputed:
+                    disputed_before |= identity_review.linked_owners(remaining, direct_disputed)
+            healthy_affected = _withdraw_disputed(
+                self.library, remaining, affected_ids, disputed_before,
+                protected=protected, derived=derived)
+            distinct = before_linked - shared_before
+            snapshot_targets = (distinct | identity_review.linked_owners(remaining, healthy_affected)) - shared_before
+            pre_files, intact_rows = _media_guard_state(self.library, remaining, snapshot_targets)
+            measured = set()
+            if healthy_affected:
+                remeasure_groups(self.library, remaining, healthy_affected, protected=protected, altered=derived)
+                measured = identity_review.measured_targets(remaining, healthy_affected, shared_before) - protected
+            guarded = (
+                (identity_review.linked_owners(remaining, measured) | distinct) - shared_before - disputed_before
+            )
+            verify = identity_review.commit_guard(
+                self.library, remaining, guarded, review_pages=bool(guarded),
+                distinct=distinct, files=pre_files, intact=intact_rows)
+            stale_subjects = (
+                protection.stale_request_targets(
+                    self.library, before, departed_protected, derived, exclude=wanted, clear_protected=False)
+                if (departed_protected or derived) else set()
+            )
             paths = set()
             for row in removed:
                 sides = [side for side in ("front", "back")
@@ -1341,6 +1491,9 @@ class CardOpsMixin:
             def forget(db):
                 for table in activity.REVIEWS:
                     db.executemany(f"DELETE FROM {table} WHERE card_id=?", [(cid,) for cid in ids])
+                if departed_protected or derived:
+                    protection.clear_stale_requests(
+                        self.library, db, before, departed_protected, derived, clear_protected=False)
 
             # A surviving card can use any one of these files under a different
             # spelling or role. Keep those files and guard their bytes on Undo.
@@ -1351,7 +1504,9 @@ class CardOpsMixin:
                         (self.library / rel).unlink(missing_ok=True)
                 title = "Deleted card" if len(ids) == 1 else f"Deleted {len(ids)} cards"
                 receipt = activity.commit(self.library, title, (columns, remaining), focus=ids[0],
-                                          review=forget, images=saved, kind="delete")
+                                          subjects=sorted(stale_subjects),
+                                          review=forget, images=saved, kind="delete",
+                                          before_commit=verify)
             with self._thumbnails_lock:
                 self._thumbnails.clear()
         return receipt
@@ -1396,7 +1551,9 @@ class CardOpsMixin:
                 waiting = sum(duplicates.pending(row) for row in changed)
             else:
                 before = same_card(rows)
-                m_before = measurement_group_ids(self.library, rows) if before else {}
+                protected_before = set(protection.shared(self.library, rows)) if before else set()
+                m_before = measurement_group_ids(self.library, rows, protected=protected_before) if before else {}
+                before_rows = [dict(r) for r in rows] if before else []
                 shared_before = activity.shared_images(self.library, rows)
                 distinct = identity_review.linked_owners(rows, {r["card_id"] for r in changed}) - shared_before
                 for row in changed:
@@ -1405,22 +1562,45 @@ class CardOpsMixin:
                     row[duplicates.DUPLICATE_COLUMN] = decision
                 duplicates.take_back(rows)
                 after = same_card(rows)
-                m_after = measurement_group_ids(self.library, rows) if after else {}
-                again = [
-                    row for row in rows
-                    if [other["card_id"] for other in before.get(row["card_id"], [])]
-                    != [other["card_id"] for other in after.get(row["card_id"], [])]
-                    and m_before.get(row["card_id"], []) != m_after.get(row["card_id"], [])
-                ]
-                again_ids = {r["card_id"] for r in again}
+                derived, departed_protected = protection.separated_derived_peers(
+                    self.library, before_rows, rows, before, after, protected_before=protected_before)
+                if derived:
+                    protection.withdraw_measurements(rows, derived)
+                m_after = measurement_group_ids(self.library, rows, protected=protected_before) if after else {}
+                again_ids = {
+                    row["card_id"] for row in rows
+                    if row["card_id"] in derived
+                    or ([other["card_id"] for other in before.get(row["card_id"], [])]
+                        != [other["card_id"] for other in after.get(row["card_id"], [])]
+                        and m_before.get(row["card_id"], []) != m_after.get(row["card_id"], []))
+                }
+                disputed_after = identify_media.disputed_pages(self.library, rows) if (again_ids or distinct) else set()
+                healthy_again = _withdraw_disputed(
+                    self.library, rows, again_ids, disputed_after,
+                    protected=protected_before, derived=derived)
+                snapshot_targets = (distinct | identity_review.linked_owners(rows, healthy_again)) - shared_before
+                pre_files, intact_rows = _media_guard_state(self.library, rows, snapshot_targets)
                 measured = set()
-                if again_ids:
-                    remeasure_groups(self.library, rows, again_ids)
-                    measured = identity_review.measured_targets(rows, again_ids, shared_before)
-                guarded = identity_review.linked_owners(rows, measured) - shared_before
+                if healthy_again:
+                    remeasure_groups(self.library, rows, healthy_again, protected=protected_before, altered=derived)
+                    measured = identity_review.measured_targets(rows, healthy_again, shared_before) - protected_before
+                guarded = ((identity_review.linked_owners(rows, measured) | distinct) - shared_before) - disputed_after
+                stale_subjects = (
+                    protection.stale_request_targets(
+                        self.library, before, departed_protected, derived, clear_protected=False)
+                    if (departed_protected or derived) else set()
+                )
+                review_cb = (
+                    (lambda db: protection.clear_stale_requests(
+                        self.library, db, before, departed_protected, derived, clear_protected=False))
+                    if (departed_protected or derived) else None
+                )
                 receipt = activity.commit(self.library, "Changed copy decision", (columns, rows),
+                                          subjects=sorted(stale_subjects),
+                                          review=review_cb,
                                           before_commit=identity_review.commit_guard(
-                                              self.library, rows, guarded, review_pages=True, distinct=distinct))
+                                              self.library, rows, guarded, review_pages=bool(guarded),
+                                              distinct=distinct, files=pre_files, intact=intact_rows))
         reply = {"changed": len(changed) - waiting}
         if waiting:
             reply["to_confirm"] = waiting

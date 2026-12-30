@@ -250,11 +250,14 @@ def missing_contributor(library, row: dict, group: list[dict]) -> bool:
 
 
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
-                          surviving: list[dict], blocked_ids: set[str]) -> bool:
+                          surviving: list[dict], blocked_ids: set[str], *,
+                          preserve_tampered_own: bool = False) -> bool:
     from card_grading import scan_backing
 
     rev = member.get("measurement_revision") or ""
     rev_excludes_blocked = False
+    surviving_ids = {r["card_id"] for r in surviving}
+    run_before = None
     if rev:
         if any((s.get("measurement_revision") or "") == rev for s in blocked_prior):
             return True
@@ -262,32 +265,49 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
         if run_before is not None:
             if blocked_ids & run_before:
                 return True
-            rev_excludes_blocked = matches_saved
+            rev_excludes_blocked = matches_saved and run_before <= surviving_ids
 
-    # Match the actual remaining participants, not a pool of every
-    # historical stamp each of them could have earned. The backing and
-    # working receipts must describe the same set of contributors.
-    if not receipts_within_group(library, member, surviving, check_individual=True):
+    raw_media = member.get(scan_backing.MEASURE_MEDIA, "")
+    raw_backing = member.get(scan_backing.ASSESSMENT, "")
+    if not isinstance(raw_media, str) or not isinstance(raw_backing, str):
         return True
-    media = scan_backing.receipt_parts(member.get(scan_backing.MEASURE_MEDIA))
+    media = scan_backing.receipt_parts(raw_media)
+    backing = scan_backing.receipt_parts(raw_backing)
+    if (raw_media and not media) or (raw_backing and not backing):
+        return True
+
     if media:
         linked = len(media) > 1
         if any(tok in media for s in blocked_prior
                for tok in _measurement_tokens_for(library, s, member, linked=linked)):
             return True
-        if any(s.get(scan_backing.MEASURE_MEDIA) == member.get(scan_backing.MEASURE_MEDIA) for s in blocked_prior):
+        if any(s.get(scan_backing.MEASURE_MEDIA) == raw_media for s in blocked_prior):
             return True
 
-    backing = scan_backing.receipt_parts(member.get(scan_backing.ASSESSMENT))
     if backing:
         if any(scan_backing.assessment_key(s, member) in backing for s in blocked_prior):
             return True
-        if any(s.get(scan_backing.ASSESSMENT) == member.get(scan_backing.ASSESSMENT) for s in blocked_prior):
+        if any(s.get(scan_backing.ASSESSMENT) == raw_backing for s in blocked_prior):
             return True
 
     if (len(backing) > 1 or member.get(scan_backing.MERGED_TIPS) or member.get(scan_backing.UNVERIFIED_TIPS)):
         if len(media) < 2:
             return True
+
+    # Match the actual remaining participants, not a pool of every
+    # historical stamp each of them could have earned. The backing and
+    # working receipts must describe the same set of contributors.
+    if not receipts_within_group(library, member, surviving, check_individual=True):
+        # When a protected peer departs, do not mistake a tampered working file
+        # on an independently sealed scan for a grade derived from that peer;
+        # withdrawing and remeasuring it would silently reaffirm the altered file.
+        if preserve_tampered_own and (
+            (rev_excludes_blocked and (not media or len(media) == len(run_before))
+             and (not backing or len(backing) == len(run_before)))
+            or (len(media) == 1 and len(backing) <= 1 and not rev)
+        ):
+            return False
+        return True
 
     if media or backing or rev_excludes_blocked:
         return False
@@ -331,26 +351,63 @@ def derived_peers(library, rows: list[dict], newly_protected: set[str], *,
     return derived
 
 
+def separated_derived_peers(library, before_rows: list[dict], surviving_rows: list[dict],
+                            before_groups: dict[str, list[dict]], after_groups: dict[str, list[dict]], *,
+                            protected_before: set[str] | None = None) -> tuple[set[str], set[str]]:
+    """Find surviving loose scans whose measurements or grades may derive from a departed protected peer.
+
+    Returns ``(derived_ids, departed_protected_ids)``.
+    """
+    if not before_groups:
+        return set(), set()
+    shared_before = set(shared(library, before_rows)) if protected_before is None else set(protected_before)
+    blocked_before = shared_before | {r["card_id"] for r in before_rows if held(r)}
+    if not blocked_before:
+        return set(), set()
+    by_id = {r["card_id"]: r for r in before_rows}
+    surviving_by_id = {r["card_id"]: r for r in surviving_rows}
+    derived: set[str] = set()
+    departed_protected: set[str] = set()
+    for cid, row in surviving_by_id.items():
+        if cid in blocked_before or cid not in before_groups or cid not in by_id:
+            continue
+        before_ids = {s["card_id"] for s in before_groups[cid] if s["card_id"] in by_id}
+        after_ids = {s["card_id"] for s in after_groups.get(cid, (row,))}
+        left_protected = (before_ids - after_ids) & blocked_before
+        if not left_protected:
+            continue
+        departed_protected.update(left_protected)
+        if not _has_measurement_or_grade(row):
+            continue
+        remaining_loose = [by_id[mid] for mid in sorted(after_ids & before_ids)
+                           if mid in by_id and mid not in blocked_before]
+        if not remaining_loose:
+            remaining_loose = [by_id[cid]]
+        all_group_blocked = before_ids & blocked_before
+        blocked = [by_id[mid] for mid in sorted(all_group_blocked)]
+        if _derived_from_blocked(library, by_id[cid], blocked, remaining_loose, all_group_blocked,
+                                 preserve_tampered_own=True):
+            derived.add(cid)
+    return derived, departed_protected
+
+
 _DERIVED_REQUEST_FIELDS = ("grading_hold", "hold_run", "group", "binding", "signature", "revision", "image")
 
 
-def clear_stale_requests(library, db, groups, newly_protected: set[str], derived: set[str]) -> None:
-    """Retire dependent reviews in the same transaction as the protected import."""
+def _stale_request_updates(library, queued: dict[str, dict], newly_protected: set[str],
+                           derived: set[str], *, db=None, clear_protected: bool = True) -> dict[str, dict | None]:
     from card_grading import measurement_review
 
-    touched = newly_protected | derived
-    for cid in newly_protected:
-        touched.update(member["card_id"] for member in groups.get(cid, ()))
-    queued = {cid: measurement_review._decision_data(raw, dict)
-              for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue") if cid in touched}
     if not queued:
-        return
+        return {}
     ctx = measurement_review._queue_context(library, queued, db=db)
+    updates: dict[str, dict | None] = {}
     for cid, rec in queued.items():
         if not rec.get("reason"):
             continue
         if cid in newly_protected:
-            measurement_review.clear_requests(db, [cid])
+            if clear_protected:
+                updates[cid] = None
             continue
         members = measurement_review._request_members(ctx, cid, rec)
         if cid not in derived and (not isinstance(members, list) or
@@ -360,9 +417,52 @@ def clear_stale_requests(library, db, groups, newly_protected: set[str], derived
             # A collector's own request remains useful without a grade binding.
             updated = {k: v for k, v in rec.items() if k not in _DERIVED_REQUEST_FIELDS}
             if updated != rec:
-                measurement_review.save_record(db, cid, updated)
+                updates[cid] = updated
         else:
+            updates[cid] = None
+    return updates
+
+
+def stale_request_targets(library, groups, newly_protected: set[str], derived: set[str], *,
+                          exclude=(), clear_protected: bool = True) -> set[str]:
+    """Identify cards whose rescan_queue records will be updated by ``clear_stale_requests``."""
+    from card_grading import catalogue, measurement_review
+
+    touched = (set(newly_protected) if clear_protected else set()) | set(derived)
+    for cid in newly_protected:
+        touched.update(member["card_id"] for member in groups.get(cid, ()))
+    if not clear_protected:
+        touched.difference_update(newly_protected)
+    touched.difference_update(exclude)
+    if not touched:
+        return set()
+    queued = {cid: measurement_review._decision_data(raw, dict)
+              for cid, raw in catalogue.review_data(library, "SELECT card_id, record FROM rescan_queue")
+              if cid in touched}
+    return set(_stale_request_updates(library, queued, newly_protected, derived, clear_protected=clear_protected))
+
+
+def clear_stale_requests(library, db, groups, newly_protected: set[str], derived: set[str], *,
+                         clear_protected: bool = True) -> None:
+    """Retire dependent reviews in the same transaction as the protected import."""
+    from card_grading import measurement_review
+
+    touched = (set(newly_protected) if clear_protected else set()) | set(derived)
+    for cid in newly_protected:
+        touched.update(member["card_id"] for member in groups.get(cid, ()))
+    if not clear_protected:
+        touched.difference_update(newly_protected)
+    if not touched:
+        return
+    queued = {cid: measurement_review._decision_data(raw, dict)
+              for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue") if cid in touched}
+    for cid, updated in _stale_request_updates(
+        library, queued, newly_protected, derived, db=db, clear_protected=clear_protected
+    ).items():
+        if updated is None:
             measurement_review.clear_requests(db, [cid])
+        else:
+            measurement_review.save_record(db, cid, updated)
 
 
 def check_image(library, rows: list[dict], row: dict) -> bool:
