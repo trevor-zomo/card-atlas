@@ -1188,7 +1188,22 @@ def remeasure_groups(library: Path, rows: list[dict], changed: set[str], *,
     kept = measurement_review.preserved_decisions(
         library, candidates, rows=rows, prior=prior, protected=protected_shared, altered=altered,
     )
-    kept.update(measurement_review.unverified_separations(library, candidates, rows, prior))
+    unverified = measurement_review.unverified_inputs(library, candidates, rows, prior)
+    if unverified:
+        # Contradictory feed directions can invalidate an earlier reading
+        # even when the replacement images cannot establish a new one.
+        conflict = {r["card_id"] for r in candidates if r["card_id"] in unverified
+                    and evidence_checks.inconsistent_feed(library, r)}
+        for group in turned_groups:
+            if group & conflict:
+                conflict.update(group)
+        for row in candidates:
+            if row["card_id"] in conflict and row["card_id"] not in preserve:
+                for key in (*MEASURE_COLUMNS, *grader.AI_OUTPUTS, grader.AI_EVIDENCE):
+                    if key != scan_backing.MEASURE_MEDIA:
+                        row[key] = ""
+                row[scan_backing.COLUMN] = "alignment"
+        kept.update(unverified | conflict)
     selected = [r for r in candidates if r["card_id"] not in preserve and r["card_id"] not in kept]
     if not selected:
         return

@@ -453,6 +453,7 @@ def test_a_reader_turn_refreshes_only_the_previously_approved_group(tmp_path, re
         identify.identify_library(tmp_path, workers=1, redo=True)
     _, current = app.read_catalogue(tmp_path)
     assert current[1]["front_crop_sha256"] != original
+    assert current[1].get("image_revision") and current[1]["image_revision"] != rows[1].get("image_revision")
     assert evidence_checks.joint_measurement(tmp_path, current)
     assert all(row["edge_review"].startswith("front ") and not row["scan_grade"] for row in current)
 

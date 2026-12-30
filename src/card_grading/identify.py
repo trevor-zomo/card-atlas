@@ -43,6 +43,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http import HTTPStatus
 from http.client import HTTPException
@@ -1026,6 +1027,9 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     raise IdentifyError(f"An image of {cid} could not be turned ({error})") from error
                 if row.get(reader_images.MEDIA):
                     reader_images.bind(library, row)
+                # As with device and manual turns, distinguish these verified
+                # replacements from edits made outside the catalogue.
+                row["image_revision"] = uuid.uuid4().hex
                 # The old prediction referred to different image bytes. Remeasure with
                 # the same feed-edge check and linked scans as a manual rotation.
                 grader.clear_grade_from_row(row)
@@ -1062,6 +1066,8 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         changed_ids = {row["card_id"] for row, old in zip(current, before, strict=True) if filled(row) != filled(old)}
         if turns or changed_ids:
             added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
+            if turns:
+                added.append("image_revision")
             if to_measure:
                 added.extend(app_cards.MEASURE_COLUMNS)
             columns = columns + [column for column in added if column not in columns]

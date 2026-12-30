@@ -419,6 +419,8 @@ def test_changed_record_superseded_authority_and_alignment_still_remeasure(tmp_p
         sep_by_id = {r["card_id"]: r for r in separate}
         assert not sep_by_id["Box2-0002"].get("scan_grade")
         assert sep_by_id["Box2-0002"].get(scan_backing.COLUMN) == "alignment"
+        stamp = scan_backing.MEASURE_MEDIA
+        assert rows[1][stamp] and sep_by_id["Box2-0002"][stamp] == rows[1][stamp]
         assert "|" not in (sep_by_id["Box2-0001"].get(scan_backing.MEASURE_MEDIA) or "")
         # With joint turn authority, both passes are rechecked together and both receive the alignment hold.
         app_cards.remeasure_groups(

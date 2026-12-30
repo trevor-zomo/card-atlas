@@ -839,8 +839,12 @@ def _prior_by_id(library: Path, prior: list[dict] | dict[str, dict] | None) -> d
     return {row["card_id"]: row for row in prior if row.get("card_id")}
 
 
-def unverified_separations(library, candidates: list[dict], rows: list[dict], prior) -> set[str]:
-    """A split is not confirmation of a working image that no longer matches its receipt."""
+def unverified_inputs(library, candidates: list[dict], rows: list[dict], prior) -> set[str]:
+    """An unrelated edit must not authorize new readings from changed working files.
+
+    Check every affected input, including single cards and peers that remain linked.
+    Retain the binding alone if a withdrawal has already removed the estimate.
+    """
     if not candidates:
         return set()
     previous = _prior_by_id(library, prior)
@@ -850,22 +854,26 @@ def unverified_separations(library, candidates: list[dict], rows: list[dict], pr
     for row in candidates:
         cid = row["card_id"]
         old = previous.get(cid)
-        if not old or cid not in earlier_groups or protection.held(row) or protection.held(old):
+        if not old or protection.held(row) or protection.held(old):
             continue
         seal = old.get(scan_backing.MEASURE_MEDIA)
         current = row.get(scan_backing.MEASURE_MEDIA)
-        if not seal or (current and seal != current):
+        if current and seal != current:
             continue
         # A deliberate change of face, rotation or scale can require a new
         # measurement. Keep the normal alignment checks for intact groups.
         if any((row.get(k) or "") != (old.get(k) or "")
                for k in ("front_file", "back_file", "dpi", "image_revision")):
             continue
-        earlier = earlier_groups[cid]
-        staying = {peer["card_id"]: peer for peer in current_groups.get(cid, (row,))}
-        if all(peer["card_id"] in staying and (protection.held(peer) or not protection.held(staying[peer["card_id"]]))
-               for peer in earlier):
+        if not seal:
+            # Some earlier readings predate measurement receipts. The model
+            # receipt still binds both working files, even after its grade is gone.
+            if (digest := old.get(grader.AI_MEDIA)) and digest != grader.pair_digest(library, old):
+                row[grader.AI_MEDIA] = digest
+                held.add(cid)
             continue
+        earlier = earlier_groups.get(cid, (old,))
+        staying = {peer["card_id"]: peer for peer in current_groups.get(cid, (row,))}
         parts = scan_backing.receipt_parts(seal)
         if grader.measurement_key(library, old) in parts:
             continue
