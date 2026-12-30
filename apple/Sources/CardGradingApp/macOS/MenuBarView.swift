@@ -169,10 +169,7 @@ struct MenuBarView: View {
                     .controlSize(.small)
                 Spacer()
                 Button("Quit") {
-                    Task {
-                        guard await server.stopIfIdle(store: store) else { return }
-                        NSApplication.shared.terminate(nil)
-                    }
+                    NSApplication.shared.terminate(nil)
                 }
                 .disabled(server.changingServerWouldInterruptJobs(store: store))
                 .buttonStyle(.tonal)

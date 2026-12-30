@@ -14,6 +14,11 @@ private final class EnginePingReply: URLProtocol, @unchecked Sendable {
         #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
         #expect(request.value(forHTTPHeaderField: "Cache-Control") == "no-cache")
         #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
+        if let port = url.port, let code = [8768: URLError.Code.cannotConnectToHost,
+                                            8769: .timedOut, 8770: .networkConnectionLost][port] {
+            client?.urlProtocol(self, didFailWithError: URLError(code))
+            return
+        }
         let status = url.port == 8766 ? 307 : 200
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
                                        headerFields: status == 307 ? ["Location": "/other"] : nil)!
@@ -45,6 +50,17 @@ struct LocalEnginePingTests {
             _ = try await conflict.localEnginePing()
             Issue.record("Accepted a contradictory success")
         } catch APIError.decodeError {}
+        for port in [8768, 8769, 8770] {
+            let probe = APIClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, session: session)
+            do {
+                _ = try await probe.localEnginePing()
+                Issue.record("Treated an unavailable server as a live reader")
+            } catch is LocalConnectionRefused {
+                #expect(port == 8768)
+            } catch APIError.networkError {
+                #expect(port != 8768)
+            }
+        }
         for invalid in [APIClient(baseURL: first.baseURL, token: "secret", session: session),
                         APIClient(baseURL: URL(string: "http://example.invalid")!, session: session)] {
             do {

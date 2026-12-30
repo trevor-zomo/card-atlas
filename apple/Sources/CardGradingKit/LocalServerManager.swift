@@ -53,7 +53,7 @@ struct LocalServerLaunch: Equatable {
             // Even an apparently compatible server belongs to someone else.
             if macReaderOnly { return .occupied }
             return ping.ok ? .attach(ping) : .start
-        } catch APIError.networkError {
+        } catch is LocalConnectionRefused {
             return .start
         } catch {
             return macReaderOnly ? .occupied : .start
@@ -144,6 +144,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
         didSet { defaults.set(macReaderOnly, forKey: Keys.macReaderOnly) }
     }
     @Published public private(set) var runningMacReaderOnly = false
+    @Published public private(set) var confirmedReaderFolder = ""
     @Published public var modelURLs: String {
         didSet { defaults.set(modelURLs, forKey: Keys.modelURLs) }
     }
@@ -160,7 +161,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
     /// How often a server that was just started is asked whether it is there.
     var answerPause: Duration = .milliseconds(200)
     private var netService: NetService?
-    private var terminationObserver: NSObjectProtocol?
+    private var decidingQuit = false
 
     private enum Keys {
         static let backendMode = "cardgrading.mac.backendMode"
@@ -209,15 +210,6 @@ public final class LocalServerManager: NSObject, ObservableObject {
         }
 
         self.lanURLs = Self.detectLANURLs(port: self.port)
-        self.terminationObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.stop()
-            }
-        }
     }
 
     /// Whether the app has a server of its own running here, which it can stop.
@@ -345,11 +337,12 @@ public final class LocalServerManager: NSObject, ObservableObject {
         switch action {
         case .wait: return
         case .occupied:
-            let message = "Port \(plan.port) is in use. Stop that server where it was started, then start again."
+            let message = "Could not confirm port \(plan.port) is free. Check the existing service before starting."
             status = .error(message)
             appendLog(message)
         case .attach(let ping):
             runningMacReaderOnly = ping.macReaderOnly
+            confirmedReaderFolder = ping.macReaderOnly ? ping.library : ""
             status = .running(external: true)
             appendLog("Attached to existing CardAtlas server at \(plan.address) (\(ping.libraryName))")
             if plan.shared && !ping.macReaderOnly { publishBonjour(libraryName: ping.libraryName) }
@@ -499,6 +492,7 @@ public final class LocalServerManager: NSObject, ObservableObject {
             store.openMacReader(at: plan.address, token: plan.token, confirmed: ping)
         }
         runningMacReaderOnly = ping.macReaderOnly
+        confirmedReaderFolder = ping.macReaderOnly ? ping.library : ""
         status = .running(external: false)
         if plan.shared && !ping.macReaderOnly { publishBonjour(libraryName: ping.libraryName) }
         await store.refresh()
@@ -511,10 +505,32 @@ public final class LocalServerManager: NSObject, ObservableObject {
         }
         readerStore = nil
         runningMacReaderOnly = false
+        confirmedReaderFolder = ""
     }
 
     public func changingServerWouldInterruptJobs(store: AppStore) -> Bool {
         store.changingServerWouldInterruptCapture || store.startingMacRead || (ownsServer && store.isWorkLaneBusy)
+    }
+
+    /// AppKit asks before ordinary Dock, shortcut or system quits. By
+    /// willTerminate it is already too late to check a remote job submission.
+    public func requestQuit(store: AppStore, reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
+        if decidingQuit { return .terminateLater }
+        if changingServerWouldInterruptJobs(store: store) {
+            store.showToast("Finish or stop the active job before quitting.")
+            return .terminateCancel
+        }
+        if !ownsServer {
+            stop()
+            return .terminateNow
+        }
+        decidingQuit = true
+        Task {
+            let approved = await stopIfIdle(store: store)
+            decidingQuit = false
+            reply(approved)
+        }
+        return .terminateLater
     }
 
     @discardableResult

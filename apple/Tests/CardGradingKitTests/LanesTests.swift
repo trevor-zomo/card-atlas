@@ -218,11 +218,32 @@ struct LanesTests {
         LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (200, idle) : (404, "{}") }
         store.startingMacRead = true
         #expect(await manager.stopIfIdle(store: store) == false)
+        let pendingQuit = manager.requestQuit(store: store) { _ in Issue.record("Busy quit returned a deferred result") }
+        #expect(pendingQuit == .terminateCancel)
         store.startingMacRead = false
         store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(read.utf8))
         await manager.switchMode(.remote, store: store)
         #expect(manager.backendMode == .local && manager.ownsServer)
         store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(finished.utf8))
+        // A Dock quit reaches the same idle check even after a stale UI poll.
+        var replies: [Bool] = []
+        var pending = LaneServer.delayNext("/api/jobs").makeAsyncIterator()
+        let deferred = manager.requestQuit(store: store) { replies.append($0) }
+        #expect(deferred == .terminateLater)
+        let finish = try #require(await pending.next())
+        #expect(manager.requestQuit(store: store) { _ in Issue.record("Duplicate quit callback") } == .terminateLater)
+        finish(200, #"{"scan":null,"work":\#(read)}"#)
+        for _ in 0..<100 where replies.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(replies == [false] && manager.ownsServer)
+
+        var idleProbe = LaneServer.delayNext("/api/jobs").makeAsyncIterator()
+        #expect(manager.requestQuit(store: store) { replies.append($0) } == .terminateLater)
+        let answer = try #require(await idleProbe.next())
+        store.startingMacRead = true
+        answer(200, idle)
+        for _ in 0..<100 where replies.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(replies == [false, false] && manager.ownsServer)
+        store.startingMacRead = false
         for work in [read, "{}", "false", finished.replacingOccurrences(of: "done", with: "unknown")] {
             LaneServer.handler = { _, path, _ in
                 path == "/api/jobs" ? (200, #"{"scan":null,"work":\#(work)}"#) : (404, "{}")
@@ -238,6 +259,7 @@ struct LanesTests {
         LaneServer.handler = { _, path, _ in path == "/api/jobs" ? (200, #"{"scan":null}"#) : (404, "{}") }
         #expect(await manager.stopIfIdle(store: store))
         #expect(!manager.ownsServer)
+        #expect(manager.requestQuit(store: store) { _ in Issue.record("Deferred quit after stop") } == .terminateNow)
     }
 
     @Test("A local server that is slow to start is waited for, and one from outside the app is not said to be restarted")

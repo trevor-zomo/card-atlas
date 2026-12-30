@@ -61,7 +61,11 @@ struct MacReaderLaunchTests {
         }
         let refusal = await reader.action(intentional: true) { throw APIError.httpError(403, "Busy") }
         #expect(refusal == .occupied)
-        let free = await reader.action(intentional: true) { throw APIError.networkError("Unavailable") }
+        let unknown = await reader.action(intentional: true) { throw APIError.networkError("Unavailable") }
+        #expect(unknown == .occupied)
+        let timedOut = await reader.action(intentional: true) { throw URLError(.timedOut) }
+        #expect(timedOut == .occupied)
+        let free = await reader.action(intentional: true) { throw LocalConnectionRefused() }
         #expect(free == .start)
         let attached = await regular.action(intentional: false) { active }
         #expect(attached == .attach(active))

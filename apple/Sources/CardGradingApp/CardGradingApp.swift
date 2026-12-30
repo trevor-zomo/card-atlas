@@ -3,6 +3,19 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
+
+@MainActor
+final class CardAtlasAppDelegate: NSObject, NSApplicationDelegate {
+    var server: LocalServerManager?
+    var store: AppStore?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let server, let store else { return .terminateNow }
+        return server.requestQuit(store: store) { approved in
+            sender.reply(toApplicationShouldTerminate: approved)
+        }
+    }
+}
 #else
 import UIKit
 #endif
@@ -12,6 +25,7 @@ struct CardGradingApp: App {
     @StateObject private var store: AppStore
     #if os(macOS)
     @StateObject private var server: LocalServerManager
+    @NSApplicationDelegateAdaptor(CardAtlasAppDelegate.self) private var appDelegate
     #else
     @Environment(\.scenePhase) private var scenePhase
     #endif
@@ -39,6 +53,8 @@ struct CardGradingApp: App {
                 .onChange(of: store.appearance) { _, mode in Self.applyAppearance(mode) }
                 .task {
                     #if os(macOS)
+                    appDelegate.server = server
+                    appDelegate.store = store
                     await server.ensureRunning(store: store)
                     #endif
                     await store.bootstrap()
@@ -57,10 +73,7 @@ struct CardGradingApp: App {
         .commands {
             CommandGroup(replacing: .appTermination) {
                 Button("Quit CardAtlas") {
-                    Task {
-                        guard await server.stopIfIdle(store: store) else { return }
-                        NSApplication.shared.terminate(nil)
-                    }
+                    NSApplication.shared.terminate(nil)
                 }
                 .keyboardShortcut("q", modifiers: .command)
                 .disabled(server.changingServerWouldInterruptJobs(store: store))

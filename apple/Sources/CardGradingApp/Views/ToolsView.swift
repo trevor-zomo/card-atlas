@@ -1318,7 +1318,9 @@ struct ToolsView: View {
                 .disabled(server.status == .starting)
             if server.macReaderOnly {
                 if server.runningMacReaderOnly {
-                    Text("Mac reader mode confirmed. Wi-Fi sharing and external models are off.")
+                    Text(store.connectionStatus.isOnline
+                         ? "Mac reader mode confirmed. Wi-Fi sharing and external models are off."
+                         : "Reader disconnected. Check the server and library before continuing.")
                 } else {
                     Text(server.backendMode == .remote
                          ? "Choose This Mac to set up the library and program, then start the reader. This switch leaves the current connection alone."
@@ -1333,6 +1335,11 @@ struct ToolsView: View {
                      ? "The current server still uses the Mac reader only. A regular local start restores your usual sharing and model settings."
                      : "Select before starting on This Mac to use the local reader without Wi-Fi sharing or external models.")
                     .font(.fine)
+            }
+            if server.runningMacReaderOnly && !server.confirmedReaderFolder.isEmpty {
+                Text("Server library · " + server.confirmedReaderFolder)
+                    .font(.fine.monospaced()).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text("Changes to the folder and program apply to the next start.")
             }
         }
         .font(.note)
@@ -1471,12 +1478,14 @@ struct ToolsView: View {
                         }
                         .buttonStyle(.tonal)
                     }
+                    .disabled(server.status == .starting)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
                     fieldLabel("Server program (card-grading-app)")
                     TextField(".venv/bin/card-grading-app", text: $server.executablePath)
                         .fieldSurface()
+                        .disabled(server.status == .starting)
                 }
 
                 if !server.macReaderOnly {

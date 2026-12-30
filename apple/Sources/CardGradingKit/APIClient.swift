@@ -24,6 +24,10 @@ private struct ErrorEnvelope: Decodable {
     let error: String?
 }
 
+/// Only a failed connection to the selected loopback port permits a reader
+/// launch. A timeout or a dropped reply could belong to an occupied listener.
+struct LocalConnectionRefused: Error {}
+
 private struct RestoredScan: Decodable {
     let name: String
     enum CodingKeys: String, CodingKey { case restored }
@@ -278,11 +282,14 @@ public struct APIClient: Sendable {
         return try await execute(request, delegate: FeederRedirectPolicy())
     }
 
-    private func execute<T: Decodable>(_ request: URLRequest, delegate: URLSessionTaskDelegate? = nil) async throws -> T {
+    private func execute<T: Decodable>(_ request: URLRequest, delegate: URLSessionTaskDelegate? = nil,
+                                       localProbe: Bool = false) async throws -> T {
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: request, delegate: delegate)
+        } catch let error as URLError where localProbe && error.code == .cannotConnectToHost {
+            throw LocalConnectionRefused()
         } catch {
             throw APIError.networkError(error.localizedDescription)
         }
@@ -320,7 +327,9 @@ public struct APIClient: Sendable {
         guard baseURL.scheme == "http", baseURL.host == "127.0.0.1", token == nil else {
             throw APIError.invalidURL("Expected a local engine probe without credentials.")
         }
-        return try await captureServer().info
+        let result: CaptureServer = try await execute(makeRequest(path: "/api/ping", timeout: 5),
+                                                      delegate: FeederRedirectPolicy(), localProbe: true)
+        return result.info
     }
     #endif
 
