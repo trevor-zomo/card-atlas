@@ -197,7 +197,7 @@ struct ScanRepairView: View {
             if current.manual {
                 Text("Your manually saved identity will be kept.").font(.note).foregroundStyle(AppColors.muted)
             }
-            if current.sharedImage != true { reviewIdentity(current.id) }
+            if !current.needsSeparateImages { reviewIdentity(current.id) }
         }.disabled(loading)
         if let plan = detail.suggestion {
             SectionCard(tone: .accent, padding: 14) {
@@ -247,7 +247,7 @@ struct ScanRepairView: View {
                                 } label: {
                                     Text("Exchange \(side.rawValue)s").frame(maxWidth: .infinity)
                                 }
-                                .disabled(current.sharedImage == true || other.sharedImage == true ||
+                                .disabled(current.needsSeparateImages || other.needsSeparateImages ||
                                           !hasPhoto(other, side) || !hasPhoto(current, side))
                             }
                         }.buttonStyle(.tonal).controlSize(.small)
@@ -418,7 +418,7 @@ struct ScanRepairView: View {
 
     @ViewBuilder private func reviewIdentity(_ id: String, multiple: Bool = false) -> some View {
         if cleanup == nil, let item = store.state.identityQueue?.items.first(where: { $0.id == id }),
-           item.sharedImage != true {
+           item.sharedImage != true, store.sharedImageIssue(for: id) == nil {
             Button(multiple ? "Review \(id)" : "Review identity") {
                 page = .identity(kind: item.status == .later ? "later" : nil, cardID: id)
             }.buttonStyle(.tonal(.accent))

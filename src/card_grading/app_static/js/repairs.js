@@ -218,7 +218,8 @@ function repairFace(entry, side, options = {}) {
   const figure = h("figure", {className:changed ? "changed-face" : ""}, face,
     h("figcaption", {}, h("b", {}, label), name && h("span", {}, !replacement && !compact ? "Read as " + name : name),
       proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
-  if (!compact && !proposed && !options.readOnly && (!sharedScan(entry) || entry.shared_retake === side)) {
+  if (!compact && !proposed && !options.readOnly &&
+      (!sharedScan(entry) || (entry.shared_image === true && entry.shared_retake === side))) {
     const serial = repairState.version;
     const replace = camera => chooseRepairPhoto(file => {
       if (serial !== repairState.version || !repairDialog.open) return;

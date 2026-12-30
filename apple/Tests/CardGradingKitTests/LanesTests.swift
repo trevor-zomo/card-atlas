@@ -3818,6 +3818,17 @@ struct LanesTests {
         #expect(scan.canReplace(.back) && !scan.canReplace(.front))
         scan.sharedRetake = nil
         #expect(!scan.canReplace(.front) && !scan.canReplace(.back))
+        for value in ["null", "0", #""false""#, #"false,"shared_faces":"A1 back · B2 front""#] {
+            let disputed = base.dropLast() + ",\"shared_image\":\(value),\"shared_retake\":\"front\"}"
+            let held = try decoder.decode(RepairScan.self, from: Data(disputed.utf8))
+            #expect(held.needsSeparateImages)
+            #expect(!held.canReplace(.front) && !held.canReplace(.back))
+            let saved = try decoder.decode(RepairScan.self, from: JSONEncoder().encode(held))
+            #expect(!saved.canReplace(.front) && !saved.canReplace(.back))
+        }
+        let single = base.dropLast() + #","shared_image":false}"#
+        let free = try decoder.decode(RepairScan.self, from: Data(single.utf8))
+        #expect(free.canReplace(.front) && free.canReplace(.back))
     }
 
     @Test("A replacement back is checked as a pair even when the original had no back")

@@ -714,6 +714,32 @@ struct CardGradingKitTests {
         #expect(pair.linkIssue == nil)
         try store.checkCopyReview(pair, using: api)
 
+        for id in ["A", "B"] {
+            let shared = """
+            {"confirmed":0,"items":[{"card_id":"\(id)","version":"v","status":"review","read":false,
+             "can_read":false,"shared_image":false,"shared_faces":"A front · B back"}]}
+            """
+            store.state.identityQueue = try JSONDecoder().decode(IdentityQueue.self, from: Data(shared.utf8))
+            let held = try #require(store.copyReview(pending, earlier: earlier))
+            #expect(held != pair)
+            #expect(held.linkIssue?.contains("Restore separate images") == true)
+            #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
+        }
+        store.state.identityQueue = nil
+        let alert = """
+        "inbox":{"items":[{"card_id":"A","target_id":"","version":"v","reason":"Pair","kind":"pair",
+         "later":false,"shared_image":true,"shared_faces":"A front · C back"}],
+         "identified":0,"opportunities":[],"resume":"","resume_version":""},
+        """
+        var changedHome = try JSONDecoder().decode(AppState.self, from: Data(fixture.replacingOccurrences(
+            of: "\"source\":", with: alert + "\"source\":").utf8))
+        swap(&store.state.home, &changedHome.home)
+        let conflict = try #require(store.copyReview(pending, earlier: earlier))
+        #expect(conflict.linkIssue?.contains("A front · C back") == true)
+        #expect(throws: APIError.self) { try store.checkCopyReview(pair, using: api) }
+        swap(&store.state.home, &changedHome.home)
+        try store.checkCopyReview(pair, using: api)
+
         let path = pending.backFile
         await cache.saveImage(Data([5]), etag: "stale", relativePath: store.imageCacheKey(path), width: 1080)
         MockURLProtocol.handler = { request in

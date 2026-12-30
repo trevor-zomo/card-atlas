@@ -107,6 +107,7 @@ struct CleanupView: View {
 
     private func card(_ step: CleanupPass.Step) -> some View {
         let scan = step.scan
+        let shared = scan.needsSeparateImages || store.sharedImageIssue(for: step.cardID) != nil
         let record = store.card(withId: step.cardID)
         let title = record.flatMap { $0.cardCode.isEmpty || $0.player.isEmpty ? nil : CardLogic.displayTitle($0) }
         let facts = [title == nil ? "" : step.title, record?.batch ?? "", scan.stackPosition?.title ?? StackPosition.unverified,
@@ -116,7 +117,7 @@ struct CleanupView: View {
                 Text(title ?? step.title).font(.heading)
                 Text(facts.filter { !$0.isEmpty }.joined(separator: " · ")).font(.note).foregroundStyle(AppColors.muted)
             }
-            if let clue = step.clue {
+            if !shared, let clue = step.clue {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Compare with the checklist").font(.note).foregroundStyle(AppColors.muted)
                     Text("\(clue.setAndNumber) · \(CardLogic.nice(clue.player))")
@@ -131,7 +132,7 @@ struct CleanupView: View {
                 }
             }
             Text(FeederReview.displayAdvice(step.reason)).font(.reading).fixedSize(horizontal: false, vertical: true)
-            if scan.sharedImage == true {
+            if shared {
                 if let faces = scan.sharedFaces {
                     Text(faces).font(.item.weight(.semibold)).textSelection(.enabled)
                 }
@@ -187,7 +188,7 @@ struct CleanupView: View {
                 primary("Start cleanup") { update(.start, pass) }
             } else if let step = pass.current {
                 let pending = store.state.identityQueue?.items.first { $0.id == step.cardID }
-                let shared = step.scan.sharedImage == true || pending?.sharedImage == true
+                let shared = step.scan.needsSeparateImages || store.sharedImageIssue(for: step.cardID) != nil
                 switch shared ? .pair : step.kind {
                 case .pair:
                     primary("Compare and repair") { editor = .repair(step.cardID) }

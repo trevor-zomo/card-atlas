@@ -370,10 +370,17 @@ function storageHand(body,actions,data,{cid,returning}) {
     body.append(scanPair(card),centerText(item?.reason || "Compare the scans with the card you’re holding."));
   }
   const controls = h("div",{className:"hand-tools"});
-  if (item?.kind === "match") controls.append(centerButton("Compare scans", () => showPair(card)));
-  controls.append(centerButton("Compare & repair",() => openRepairs(cid,item?.kind)),
-    centerButton("Prepare rescan", () => showRescanSetup(card)));
-  if (identity) controls.append(centerButton("Verify identity",() => openIdentities(identity.status === "later" ? "later" : "active",cid)));
+  const shared = (item && sharedScan(item)) || (identity && sharedScan(identity));
+  if (item?.kind === "match") {
+    controls.append(centerButton("Compare scans", () => showPair(card)));
+  } else {
+    controls.append(centerButton("Compare & repair",() => openRepairs(cid,shared ? "pair" : item?.kind)));
+    if (!shared) {
+      controls.append(centerButton("Prepare rescan", () => showRescanSetup(card)));
+      if (identity) controls.append(centerButton("Verify identity",() =>
+        openIdentities(identity.status === "later" ? "later" : "active",cid)));
+    }
+  }
   if (state.home.grading_center && card.card_code) controls.append(centerButton("Inspect for grading",() => openGradingCenter(cid)));
   if (item && !item.later) controls.append(storageCommand("Review later",async () => {
     let saved = false;

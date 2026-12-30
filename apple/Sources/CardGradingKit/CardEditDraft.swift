@@ -118,6 +118,7 @@ public struct CopyReview: Sendable, Hashable {
     let libraryKey: String
     let scanVersion, earlierVersion: Int
     let candidates: [String]
+    private let ownershipIssue: String?
     private let source: Source?
 
     private struct Source: Equatable, Sendable {
@@ -126,8 +127,9 @@ public struct CopyReview: Sendable, Hashable {
     }
 
     init(_ scan: Card, earlier: Card, client: APIClient, scanVersion: Int, earlierVersion: Int,
-         candidates: [String], store: AppStore? = nil) {
+         candidates: [String], store: AppStore? = nil, ownershipIssue: String? = nil) {
         source = store.map(Source.init)
+        self.ownershipIssue = ownershipIssue
         self.scan = scan
         self.earlier = earlier
         clientID = client.instanceID
@@ -150,10 +152,12 @@ public struct CopyReview: Sendable, Hashable {
         hasher.combine(earlier.id)
         hasher.combine(earlier.editVersion)
         hasher.combine(earlierVersion)
+        hasher.combine(ownershipIssue)
     }
 
     public var linkIssue: String? {
         if let issue = scan.positionIssue ?? earlier.positionIssue { return issue }
+        if let ownershipIssue { return ownershipIssue }
         if let block = scan.rescanBlocked, !block.isEmpty { return block }
         if let block = earlier.rescanBlocked, !block.isEmpty { return block }
         guard scan.id != earlier.id, !scan.id.isEmpty, !earlier.id.isEmpty, scan.duplicate.isEmpty,
@@ -225,12 +229,23 @@ extension Card {
 }
 
 extension AppStore {
+    /// A queue refresh can change ownership without changing either card record.
+    public func sharedImageIssue(for id: String) -> String? {
+        let item = state.home?.inbox?.items.first { $0.id == id && $0.needsSeparateImages }
+        guard item != nil || state.identityQueue?.items.contains(where: {
+            $0.id == id && $0.sharedImage == true
+        }) == true else { return nil }
+        let label = item?.sharedFaces.flatMap { $0.isEmpty ? nil : $0 } ?? id
+        return "\(label) · Restore separate images before confirming the identity or linking scans."
+    }
+
     public func copyReview(_ scan: Card, earlier: Card) -> CopyReview? {
         guard let client, connectionStatus.isOnline, card(withId: scan.id) == scan,
               card(withId: earlier.id) == earlier else { return nil }
         let match = state.rescanCenter?.first { $0.id == scan.id && $0.kind == .match }
         return CopyReview(scan, earlier: earlier, client: client, scanVersion: imageVersions[scan.id] ?? 0,
-                          earlierVersion: imageVersions[earlier.id] ?? 0, candidates: match?.candidates ?? [], store: self)
+                          earlierVersion: imageVersions[earlier.id] ?? 0, candidates: match?.candidates ?? [], store: self,
+                          ownershipIssue: sharedImageIssue(for: scan.id) ?? sharedImageIssue(for: earlier.id))
     }
 
     /// Check again inside the queued write, including face versions and the current match list.

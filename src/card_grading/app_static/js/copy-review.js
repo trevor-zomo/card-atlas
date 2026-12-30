@@ -15,6 +15,9 @@ const verifyCopy = (scan, earlier) => "Confirm only if " + scan.card_id + " and 
 function copyIssue(scan, earlier, candidates) {
   for (const card of [scan,earlier]) {
     if (!card) return "Choose the original to compare.";
+    const shared = entry => entry.card_id === card.card_id && sharedScan(entry);
+    if (state.home?.inbox?.items?.some(shared) || identityQueue().items.some(shared))
+      return "These scans share a file. Keep them separate and check the images in Scan repair.";
     if (positionConflict(card) || card.rescan_blocked)
       return card.rescan_blocked || "Check the feeder positions first.";
     if (!card.card_id || typeof card.edit_version !== "string" || !card.edit_version.trim()) return copyChanged;

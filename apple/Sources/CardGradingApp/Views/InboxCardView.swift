@@ -153,6 +153,9 @@ struct InboxCardView: View {
                 decide(other: original, approval: approval)
             }.disabled(save.busy)
         } else {
+            if let issue = store.sharedImageIssue(for: item.id) {
+                NoticeBanner(text: issue, tone: .warn)
+            }
             CatalogPair(card: card)
             Text("No matching original is available. Check the card details.").font(.reading)
         }
@@ -160,7 +163,7 @@ struct InboxCardView: View {
 
     @ViewBuilder private var actions: some View {
         if comparing {
-            if let original, store.state.identityQueue?.items.contains(where: {
+            if let original, store.sharedImageIssue(for: original.id) == nil, store.state.identityQueue?.items.contains(where: {
                 $0.id == original.id && $0.sharedImage != true
             }) == true {
                 Button("Verify earlier card") { editor = InboxEditor(id: original.id) }.buttonStyle(.primary)
@@ -270,6 +273,9 @@ struct InboxComparison: View {
         if let review = store.copyReview(scan, earlier: earlier) {
             CopyComparison(review: review, confirm: confirm).id(review)
         } else {
+            if let issue = store.sharedImageIssue(for: scan.id) ?? store.sharedImageIssue(for: earlier.id) {
+                NoticeBanner(text: issue, tone: .warn)
+            }
             Text("Earlier card · \(earlier.id)").font(.item.bold())
             CatalogPair(card: earlier)
             Text("New scan · \(scan.id)").font(.item.bold())

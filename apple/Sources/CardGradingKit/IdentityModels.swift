@@ -57,6 +57,8 @@ public struct IdentityItem: Codable, Sendable, Equatable, Identifiable {
 }
 
 extension IdentityItem {
+    private enum Ownership: String, CodingKey { case faces = "shared_faces" }
+
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         cardID = try c.decode(String.self, forKey: .cardID)
@@ -66,7 +68,12 @@ extension IdentityItem {
         canRead = try c.decode(Bool.self, forKey: .canRead)
         checkPair = try c.decodeIfPresent(Bool.self, forKey: .checkPair)
         // Earlier servers omit this flag. A malformed ownership claim must stay on hold.
-        sharedImage = c.contains(.sharedImage) ? (try? c.decode(Bool.self, forKey: .sharedImage)) != false : nil
+        let faces = try decoder.container(keyedBy: Ownership.self)
+        if faces.contains(.faces), (try? faces.decode(String.self, forKey: .faces))?.isEmpty == false {
+            sharedImage = true
+        } else {
+            sharedImage = c.contains(.sharedImage) ? (try? c.decode(Bool.self, forKey: .sharedImage)) != false : nil
+        }
         canReadLocal = c.contains(.canReadLocal) ? (try? c.decode(Bool.self, forKey: .canReadLocal)) == true : nil
     }
 }

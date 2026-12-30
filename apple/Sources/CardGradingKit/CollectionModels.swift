@@ -179,8 +179,10 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
     public var sharedFaces: String?
     public var sharedRetake: String?
 
+    public var needsSeparateImages: Bool { sharedImage == true || sharedFaces?.isEmpty == false }
+
     public func canReplace(_ side: RepairSide) -> Bool {
-        sharedImage != true || sharedRetake == side.rawValue
+        !needsSeparateImages || (sharedImage == true && sharedRetake == side.rawValue)
     }
 
     /// An explicit empty path means this face is missing. Only earlier servers omit the paths.
@@ -199,6 +201,33 @@ public struct RepairScan: Codable, Sendable, Identifiable, Equatable {
         case frontName = "front_name", backName = "back_name"
         case frontFile = "front_file", backFile = "back_file", imageRevision = "image_revision"
         case frontRotation = "front_rotation", backRotation = "back_rotation"
+    }
+}
+
+extension RepairScan {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        cardID = try c.decode(String.self, forKey: .cardID)
+        version = try c.decode(String.self, forKey: .version)
+        frontName = try c.decode(String.self, forKey: .frontName)
+        backName = try c.decode(String.self, forKey: .backName)
+        number = try c.decode(String.self, forKey: .number)
+        warning = try c.decode(String.self, forKey: .warning)
+        frontFile = try c.decodeIfPresent(String.self, forKey: .frontFile)
+        backFile = try c.decodeIfPresent(String.self, forKey: .backFile)
+        imageRevision = try c.decodeIfPresent(String.self, forKey: .imageRevision)
+        protectedCards = try c.decodeIfPresent(Bool.self, forKey: .protectedCards)
+        place = try c.decode(Int.self, forKey: .place)
+        total = try c.decode(Int.self, forKey: .total)
+        frontRotation = try c.decode(Int.self, forKey: .frontRotation)
+        backRotation = try c.decode(Int.self, forKey: .backRotation)
+        manual = try c.decode(Bool.self, forKey: .manual)
+        // A missing field is valid on earlier servers. A malformed flag or an
+        // ownership conflict must never unlock either replacement button.
+        let flag = try? c.decode(Bool.self, forKey: .sharedImage)
+        sharedFaces = try c.decodeIfPresent(String.self, forKey: .sharedFaces)
+        sharedImage = sharedFaces?.isEmpty == false || (c.contains(.sharedImage) && flag == nil) ? true : flag
+        sharedRetake = flag == true ? try? c.decode(String.self, forKey: .sharedRetake) : nil
     }
 }
 

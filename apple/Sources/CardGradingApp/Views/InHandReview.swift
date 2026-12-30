@@ -92,19 +92,24 @@ struct InHandReview: View {
     }
 
     private func controls(_ card: Card) -> some View {
-        FlowLayout(spacing: 10) {
+        let issue = store.sharedImageIssue(for: id)
+        return FlowLayout(spacing: 10) {
             if item?.kind == "match" {
+                if let issue { NoticeBanner(text: issue, tone: .warn) }
                 Button("Compare scans") { presented = .rescan(.pair(id)) }
+            } else {
+                Button("Compare & repair") { editor = InboxEditor(id: id, repairKind: item?.kind ?? "all") }
             }
-            Button("Compare & repair") { editor = InboxEditor(id: id, repairKind: item?.kind ?? "all") }
-            if store.state.identityQueue?.items.contains(where: { $0.id == id }) == true {
+            if issue == nil, store.state.identityQueue?.items.contains(where: { $0.id == id }) == true {
                 Button("Verify identity") { editor = InboxEditor(id: id) }
             }
             if !CardLogic.isRescan(card) {
-                if store.state.home?.gradingCenter != nil, !card.cardCode.isEmpty {
-                    Button("Inspect for grading") { presented = .grading(id) }
+                if issue == nil {
+                    if store.state.home?.gradingCenter != nil, !card.cardCode.isEmpty {
+                        Button("Inspect for grading") { presented = .grading(id) }
+                    }
+                    PrepareCopyRescan(card: card) { dismiss() }
                 }
-                PrepareCopyRescan(card: card) { dismiss() }
                 Button("Find this card") { presented = .storage(.card(id)) }
             }
             if let item, !item.later {

@@ -141,8 +141,20 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
   assert.equal(posts.length, 0);
 
   wrong = {};
+  await open();
+  button("Edit details").onclick();
+  const cancel = button("Cancel");
+  const oldChoices = find(n => n.id === "identity-choices");
+  assert.ok(oldChoices.hidden);
   first.shared_image = true;
   wrong = {warning:"These scans share a file.", shared_faces:"A front · B back", facts:["Unconfirmed reading"], can_read:true};
+  run("refreshIdentities()");
+  assert.ok(button("Save & continue").disabled);
+  cancel.onclick();
+  await flush();
+  assert.ok(oldChoices.hidden && !pick());
+  assert.equal(oldChoices.children.length, 0);
+  assert.equal(posts.length, 0);
   await open();
   assert.equal(images().length, 2);
   assert.ok(button("Compare scans"));
@@ -165,6 +177,14 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
   assert.doesNotMatch(words(page.sharedReviewFixture.body), /before confirming/);
   assert.match(words(page.sharedReviewFixture.actions), /Compare and repair.*Review later/);
   assert.doesNotMatch(words(page.sharedReviewFixture.actions), /Verify identity|Check details|Confirm/);
+  page.sharedReviewFixture.step.kind = "match";
+  page.sharedReviewFixture.body = create("div");
+  page.sharedReviewFixture.actions = create("div");
+  run("reviewOne(sharedReviewFixture.body,sharedReviewFixture.actions,sharedReviewFixture.step,state.cards[0],reviewFlow.serial)");
+  assert.match(words(page.sharedReviewFixture.body), /A front · B back/);
+  assert.match(words(page.sharedReviewFixture.actions), /Compare scans.*Review later/);
+  assert.doesNotMatch(words(page.sharedReviewFixture.actions), /repair|Verify identity|Confirm/);
+  assert.match(run("copyIssue(state.cards[1],state.cards[0],null)"), /share a file/);
   delete page.sharedReviewFixture;
   const face = side => run('repairFace({...idReview.data,shared_retake:"back",front_file:"front.jpg",back_file:"back.jpg"},"' + side + '")');
   assert.doesNotMatch(words(face("front")), /Replace|Retake|Choose photo/);
@@ -177,6 +197,9 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
   await run('identityDecision("later")');
   assert.ok(!find(n => n.tagName === "FORM"));
   assert.equal(posts.length, 0);
+  // The next card has independent files. Do not reuse the previous
+  // shared-face warning in its server response.
+  wrong = {};
   press("ArrowRight");
   await flush();
   assert.equal(run("idReview.data.card_id"), other.card_id);
@@ -187,6 +210,9 @@ module.exports = async ({page, getElementById:$, words, timers, settled, run}) =
     assert.ok(button("Reload") && !box() && !pick());
   }
   delete first.shared_image;
+  wrong = {shared_faces:"A front · B back"};
+  await open();
+  assert.ok(button("Reload") && !box() && !pick());
   wrong = {};
   card.protection = "sleeve";
   card.back_file = card.front_file;

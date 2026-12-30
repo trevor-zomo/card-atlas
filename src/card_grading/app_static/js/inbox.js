@@ -476,7 +476,17 @@ function reviewOne(body,actions,item,card,serial) {
     body.append(evidence,reason);
     const pending = identityQueue().items.find(i => i.card_id === cid);
     const shared = sharedScan(item) || !!item.shared_faces || (pending && sharedScan(pending));
-    if (shared || ["pair","identity","suggested","waiting"].includes(kind)) {
+    if (kind === "match") {
+      // Repair requires the pending match to be resolved first.
+      const match = centerMatches().find(m => m.card_id === cid);
+      if (match) reason.textContent = match.reason;
+      if (shared) {
+        const note = h("div", {});
+        showSharedFaces(note, item);
+        body.append(note);
+      }
+      actions.append(centerButton("Compare scans", () => showPair(card), "primary"));
+    } else if (shared || ["pair","identity","suggested","waiting"].includes(kind)) {
       const full = centerButton(kind === "pair" ? "Verify identity" : "Check details", () => openIdentities("active",cid),
         kind === "pair" ? "" : "primary");
       const note = h("div", {});
@@ -490,10 +500,6 @@ function reviewOne(body,actions,item,card,serial) {
         if (!shared) actions.append(full);
         if (!disconnected()) reviewEvidence({serial, card, pending, evidence, reason, full, kind, shared, note});
       }
-    } else if (kind === "match") {
-      const match = centerMatches().find(m => m.card_id === cid);
-      if (match) reason.textContent = match.reason;
-      actions.append(centerButton("Compare scans", () => showPair(card), "primary"));
     } else if (kind === "rescan") {
       const current = state.rescan_session?.current;
       if (current && current.card_id !== cid) body.append(centerText("Finish the rescan for " + current.card_id + " first."));
@@ -635,7 +641,7 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
     draw("front");
     hint.textContent = review.issue;
     actions.append(copyButton("Separate copy", () => save("copy")));
-    if (identityQueue().items.some(i => i.card_id === other.card_id)) {
+    if (identityQueue().items.some(i => i.card_id === other.card_id && !sharedScan(i))) {
       actions.append(centerButton("Verify earlier card", () => openIdentities("active",other.card_id),"primary"));
     }
     return;

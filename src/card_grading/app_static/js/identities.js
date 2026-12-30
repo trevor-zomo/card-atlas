@@ -254,7 +254,7 @@ function identityFilters() {
 // A queue refresh can replace either face independently of the open draft.
 const identitySource = card => card && JSON.stringify([identityKey(), state.library, card.card_id,
   card.front_file, card.back_file, scanVersion(card), card.protection]);
-const sharedScan = item => item.shared_image !== undefined && item.shared_image !== false;
+const sharedScan = item => !!item.shared_faces || (item.shared_image !== undefined && item.shared_image !== false);
 
 function currentIdentity(data, item = identityItems().find(i => i.card_id === idReview.card)) {
   return identityDialog.open && data.card_id === idReview.card && typeof data.version === "string" &&
@@ -275,6 +275,7 @@ function refreshIdentities() {
   const changed = !current || (idReview.data && !currentIdentity(idReview.data, current));
   if (idReview.editing && changed) {
     idReview.pair?.sync();
+    for (const button of identityDialog.querySelectorAll('[data-decision="confirm"]')) button.disabled = true;
     identityMessage("This card changed. Reload before confirming.");
     return;
   }
@@ -543,8 +544,13 @@ function editIdentity(fields, data = idReview.data) {
   save.dataset.decision = "confirm";
   form.append(h("div", {className:"center-actions"}, save,
     centerButton("Cancel", () => {
+      if (data !== idReview.data || !identityDialog.open) return;
       idReview.editing = false;
       $("id-editor").replaceChildren();
+      if (!currentIdentity(data)) {
+        $("identity-choices").replaceChildren();
+        return refreshIdentities();
+      }
       $("identity-choices").hidden = $("id-search").hidden = false;
     })));
   $("identity-choices").hidden = $("id-search").hidden = true;
