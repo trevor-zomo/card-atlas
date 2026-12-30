@@ -177,6 +177,64 @@ def _site_findings(row: dict) -> dict[tuple[str, str], float]:
     return findings
 
 
+def _prior_limit(row: dict) -> int | None:
+    """An ineligible 10 may hide a stricter measured centering limit in the old record."""
+    if (limit := _limit(row)) is None and prices.recorded_condition(row) == 10:
+        return prices.centring_grade(row)
+    return limit
+
+
+def _withdrawn_signals(library: Path, group: list[dict], after: dict, rows: list[dict] | None = None) -> str:
+    """Retain small historical readings after excluding one protected pass.
+
+    This is never an automatic change. There must be no earlier condition
+    finding, both original receipts must still verify, the printed ratios
+    must be unchanged and the loose assessment must be strictly less favorable.
+    """
+    if len(group) != 1:
+        return ""
+    old = group[0]
+    new = old | after
+    media = scan_backing.MEASURE_MEDIA
+    if (old.get("condition_grade") != "10" or old.get("condition_note") != "seen in 2 scans"
+            or len(scan_backing.receipt_parts(old.get(media))) != 2
+            or not (0 < (_limit(new) or 0) <= (_prior_limit(old) or 0))
+            or not (0 < (prices.recorded_condition(new) or 0) < 10)
+            or not prices.centring_grade(old)
+            or any(not old.get(k) or old[k] != new.get(k) for k in (
+                "centering_left_right", "centering_top_bottom", "centering_worst"))
+            or not capture.intake_cut(old) or not _lost_corners(old, new)
+            or any(old.get(k) != "4" or (confidence._count(new.get(k)) or 0) < 2
+                   for k in ("corners_seen", "back_corners_seen"))
+            or old.get("capture_source") == "photo" or not confidence.ai_issue(new)):
+        return ""
+    # At two decimal places a value rounded *to* the boundary is ambiguous.
+    # Only readings strictly below even the stricter edge limit can qualify.
+    values = {}
+    for name, boundary in (("corner_wear", condition.CORNER_LIMITS[10]),
+                           ("border_marks", min(condition.CORNER_MARK_LIMITS[10], condition.EDGE_MARK_LIMITS[10]))):
+        try:
+            earlier, current = float(old.get(name)), float(after.get(name))
+        except (TypeError, ValueError, OverflowError):
+            return ""
+        if not (0 <= earlier < boundary and 0 <= current < boundary):
+            return ""
+        values[name] = earlier
+    if not _weaker_condition(old, new):
+        return ""
+    if rows is None:
+        rows = read_catalogue(library)[1]
+    peers = [r for r in rows if r.get("same_as") == old["card_id"] and r.get("duplicate") == duplicates.RESCAN]
+    if (len(peers) != 1 or not protection.held(peers[0])
+            or not all(intact_sources(library, r) for r in (old, *peers))
+            or not evidence_checks.joint_measurement(library, [old, *peers])
+            or not evidence_checks.joint_measurement(library, [new])):
+        return ""
+    return (f"The earlier pair recorded {values['corner_wear']:.2f} mm of corner wear and "
+            f"{values['border_marks']:.0%} border marks, both below the reporting limits. "
+            "Those readings stay in history. Only the loose scan contributes to this correction.")
+
+
 def _weaker_condition(old: dict, new: dict) -> bool:
     """A tighter centering limit cannot compensate for discarded condition evidence."""
     for field in ("corner_wear", "border_marks", "condition_grade"):
@@ -268,8 +326,9 @@ def _replayed_receipt(old: dict, new: dict) -> bool:
 
 
 def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
-             unverified_prior: bool = False, verified_archive: bool = False) -> tuple[str, list[str]]:
-    before, after = _limit(old), _limit(new)
+             unverified_prior: bool = False, verified_archive: bool = False,
+             withdrawn: str = "") -> tuple[str, list[str]]:
+    before, after = _prior_limit(old) if unverified_prior else _limit(old), _limit(new)
     coverage = set((new.get("measured_sites") or "").split("|"))
     lost = list(dict.fromkeys(site for site, _ in _site_findings(old) if site not in coverage))
     if new.get(scan_backing.COLUMN) == "scale":
@@ -292,7 +351,7 @@ def _protect(old: dict, new: dict, review: dict, *, receipt_only: bool = False,
     # damage locations above, backing checks below and the old limit still stand.
     if before and unverified_prior and after > before:
         return KEEP_EARLIER, lost
-    if unverified_prior and _weaker_condition(old, new):
+    if unverified_prior and not withdrawn and _weaker_condition(old, new):
         return "The new reading would drop an earlier condition finding. Inspect the original scans.", lost
     if before and _lost_corners(old, new) and (not unverified_prior or _replayed_receipt(old, new)):
         return "Fewer corners are visible than before. Keep the earlier measurement.", lost
@@ -397,14 +456,14 @@ def _verified_archive(library: Path, scans: list[dict], after: dict) -> bool:
                 and evidence_checks.joint_measurement(library, members))
 
 
-def _loses_prior_evidence(group: list[dict], after: dict) -> bool:
+def _loses_prior_evidence(group: list[dict], after: dict, *, withdrawn: str = "") -> bool:
     """A shared change replaces the findings on every contributing scan."""
     for scan in group:
-        if old := _limit(scan):
+        if old := _prior_limit(scan):
             current = _limit(scan | after)
             if not current or current > old:
                 return True
-        if _weaker_condition(scan, after) or backing_issue(scan, after):
+        if (not withdrawn and _weaker_condition(scan, after)) or backing_issue(scan, after):
             return True
     return False
 
@@ -492,8 +551,9 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     # absent receipt, before offering a lower, still incomplete count.
     verified_archive = (unverified_prior and review["action"] == "rescan"
                         and _verified_archive(library, scans, after))
+    withdrawn = _withdrawn_signals(library, scans, after, rows) if unverified_prior else ""
     blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior,
-                             verified_archive=verified_archive)
+                             verified_archive=verified_archive, withdrawn=withdrawn)
     if not blocked and unverified_prior and _loses_prior_evidence(scans[1:], after):
         blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
     sites = lost or missing_sites(new)
@@ -524,6 +584,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     reason = linked_issue.advice if linked_issue else review["limiter"]
     if retained:
         reason = retained + " " + reason
+    if withdrawn:
+        reason = withdrawn + " " + reason
     if unverified_prior:
         reason = ("The earlier result could not be verified. Compare the saved images "
                   "before accepting this measurement. " + reason)
@@ -596,7 +658,7 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     # evidence and all participating rows again before display and apply.
     if (change.get("state") == "pending"
             and (change.get("unverified_prior") or _corrective_measurement(library, group, proposed))
-            and _loses_prior_evidence(group, proposed)):
+            and _loses_prior_evidence(group, proposed, withdrawn=_withdrawn_signals(library, group, proposed))):
         return True
     if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
         return True

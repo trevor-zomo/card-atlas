@@ -626,6 +626,10 @@ def test_feeder_scan_endpoint_rejects_stale_membership_without_calling_scanner(
         columns, rows = app.read_catalogue(tmp_path)
         cheap = dict(price_product=prices.BY_HAND, price_ungraded="0.50", price_psa9="", price_psa10="")
         rows[0].update(scan_grade="6", condition_grade="6")
+        # The ready feeder control starts from a bound individual reading.
+        media = scan_backing.MEASURE_MEDIA
+        rows[0][media] = grader.measurement_key(tmp_path, rows[0])
+        assert grader.measurement_binding(tmp_path, rows[0]) == (rows[0][media], False)
         p_new = _make_card_row(
             tmp_path, "p_new", front_clip="bottom", back_clip="", upside_down=False, shade=5,
             scanned_at="2026-02-01T10:00:05", duplicate="copy", same_as="c1", **cheap,
