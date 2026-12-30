@@ -176,7 +176,7 @@ struct CardDetailView: View {
                             .fixedSize()
                     }
 
-                    if let card, !card.hasPositionConflict {
+                    if let card, store.positionConflictIssue(for: card) == nil {
                         Button {
                             showEditSheet = true
                         } label: {
@@ -300,7 +300,7 @@ struct CardDetailView: View {
             .onChange(of: store.state.cards) { _, _ in
                 if store.card(withId: currentId) == nil {
                     dismiss()
-                } else if card?.hasPositionConflict == true {
+                } else if store.positionConflictIssue(for: currentId) != nil {
                     pendingDeletion = nil
                     preparingRescan = nil
                     showEditSheet = false
@@ -1066,7 +1066,8 @@ private struct DuplicateNotice: View {
                         .disabled(!store.connectionStatus.isOnline || save.busy || card.editVersion?.isEmpty != false)
                 }
             }
-            if CardLogic.isUndecidedDuplicate(card) {
+            if CardLogic.isUndecidedDuplicate(card), store.positionConflictIssue(for: card) == nil,
+               store.positionConflictIssue(for: card.sameAs) == nil {
                 if let earlier = store.card(withId: card.sameAs) {
                     InboxComparison(earlier: earlier, scan: card) { approval in
                         save.decideCopy(card, earlier: earlier, in: store, approval: approval)

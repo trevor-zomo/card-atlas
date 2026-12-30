@@ -144,7 +144,7 @@ struct GradingCenterView: View {
                     Button("Remove from draft") { request(.remove(focus)) }.buttonStyle(.tonal)
                         .disabled(dirty || !store.connectionStatus.isOnline)
                 }
-            } else if let card = store.card(withId: focus), let issue = card.gradingIssue {
+            } else if let card = store.card(withId: focus), let issue = store.activeGradingConflictIssue(for: card) {
                 NoticeBanner(text: issue, tone: .warn)
                 Button("Check PSA history") { present(.history(cardID: focus)) }.buttonStyle(.primary)
                 if data.plan.ids.contains(focus) {

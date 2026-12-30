@@ -164,32 +164,11 @@ extension AppStore {
     }
 
     internal func activePositionConflictIssue(for id: String, card extraCard: Card?) -> String? {
-        if let issue = positionConflictIssue(for: id, card: extraCard) { return issue }
-        let memberIDs = Set([id] + linkedMembers(for: id, card: extraCard).map(\.cardId))
-        if let extraCard, extraCard.hasPositionConflict,
-           extraCard.positionReview?.members.contains(where: memberIDs.contains) == true {
-            return extraCard.positionIssue
-        }
-        if let source = state.cards.first(where: { row in
-            row.hasPositionConflict && (
-                memberIDs.contains(row.cardId)
-                    || row.positionReview?.members.contains(where: memberIDs.contains) == true
-            )
-        }) {
-            return source.positionIssue
-        }
-        return nil
+        positionConflictIssue(for: id, card: extraCard)
     }
 
     public func activePositionConflictTargetID(for card: Card) -> String? {
-        if let target = positionConflictTargetID(for: card) { return target }
-        let memberIDs = Set([card.cardId] + linkedMembers(for: card.cardId, card: card).map(\.cardId))
-        return state.cards.first { row in
-            row.hasPositionConflict && (
-                memberIDs.contains(row.cardId)
-                    || row.positionReview?.members.contains(where: memberIDs.contains) == true
-            )
-        }?.cardId
+        positionConflictTargetID(for: card)
     }
 
     public func activeGradingConflictIssue(for id: String) -> String? {
@@ -214,18 +193,10 @@ extension AppStore {
 
     public func hasActiveMeasurementHold(for card: Card) -> Bool {
         hasMeasurementHold(for: card)
-            || activePositionConflictIssue(for: card) != nil
-            || activeGradingConflictIssue(for: card) != nil
     }
 
     public func activeScanLimitReason(for card: Card) -> String {
-        if let issue = activePositionConflictIssue(for: card) {
-            return FeederReview.displayAdvice(issue)
-        }
-        if let issue = activeGradingConflictIssue(for: card) {
-            return FeederReview.displayAdvice(issue)
-        }
-        return scanLimitReason(for: card)
+        scanLimitReason(for: card)
     }
 
     public func cardReview(for card: Card) -> CardReviewSummary {
@@ -561,11 +532,13 @@ extension AppStore {
     }
 
     public var undecidedDuplicatesCount: Int {
-        keptCards.filter(CardLogic.isUndecidedDuplicate).count
+        let holds = linkedHolds
+        return keptCards.filter { CardLogic.isUndecidedDuplicate($0, holds: holds) }.count
     }
 
     public var attentionCount: Int {
-        keptCards.filter { $0.needsLook || CardLogic.isUndecidedDuplicate($0) }.count
+        let holds = linkedHolds
+        return keptCards.filter { $0.needsLook || CardLogic.isUndecidedDuplicate($0, holds: holds) }.count
     }
 
     public var worthGradingCount: Int {
@@ -1003,20 +976,19 @@ extension AppStore {
     }
 
     public func canMeasureCard(_ card: Card) -> Bool {
-        !card.hasPositionConflict && !card.isProtected && !card.frontFile.isEmpty
-            && sharedImageIssue(for: card) == nil && card.gradeReview?.action != "verify"
+        !card.isProtected && !card.frontFile.isEmpty && !hasDecisionHold(for: card)
     }
 
     public func canRequestAIGrade(for card: Card) -> Bool {
-        card.canRequestAIGrade && !card.pendingMatch && sharedImageIssue(for: card) == nil
+        card.canRequestAIGrade && !card.pendingMatch && !hasDecisionHold(for: card)
     }
 
     public func canBatchAIGrade(for card: Card) -> Bool {
-        card.canBatchAIGrade && !card.pendingMatch && sharedImageIssue(for: card) == nil
+        card.canBatchAIGrade && !card.pendingMatch && !hasDecisionHold(for: card)
     }
 
     public func canTransformScan(_ card: Card) -> Bool {
-        !card.hasPositionConflict && sharedImageIssue(for: card) == nil
+        positionConflictIssue(for: card) == nil && sharedImageIssue(for: card) == nil
             && pendingReadIssue(for: card.cardId) == nil
     }
 
@@ -1115,9 +1087,7 @@ extension AppStore {
     /// Check the displayed selection and the current library, including a refresh during confirmation.
     private func canEdit(_ cards: [Card]) -> Bool {
         guard !cards.isEmpty else { return false }
-        let ids = Set(cards.map(\.id))
-        guard !cards.contains(where: \.hasPositionConflict),
-              !state.cards.contains(where: { ids.contains($0.id) && $0.hasPositionConflict }) else {
+        guard !cards.contains(where: { positionConflictIssue(for: $0) != nil }) else {
             showToast("Review feeder positions in Rescan Center before editing these cards.")
             return false
         }
@@ -1132,12 +1102,12 @@ extension AppStore {
     public func cardEditWarning(for cardID: String, displayedCard: Card? = nil) -> String? {
         let live = card(withId: cardID)
         let current = live ?? displayedCard
-        if let issue = current?.positionIssue ?? displayedCard?.positionIssue { return issue }
+        if let issue = positionConflictIssue(for: cardID, card: displayedCard) { return issue }
         if let issue = pendingReadIssue(for: cardID) { return issue }
         if let issue = current.flatMap({ sharedImageIssue(for: $0) }) ?? displayedCard.flatMap({ sharedImageIssue(for: $0) }) {
             return issue
         }
-        if current?.gradeReview?.action == "verify" || displayedCard?.gradeReview?.action == "verify" {
+        if hasVerifyHold(for: cardID, card: displayedCard) {
             return "Compare both faces before confirming identity changes. Notes, protection, miscut flags and manual prices remain available."
         }
         if let current, current.pendingMatch && current.readBy != "hand" && !current.productConflict,
@@ -1156,16 +1126,15 @@ extension AppStore {
         guard let current = live ?? displayedCard else {
             return "This card is no longer available. Refresh before editing."
         }
-        if current.hasPositionConflict || displayedCard?.hasPositionConflict == true {
+        if let issue = positionConflictIssue(for: cardID, card: displayedCard) {
             let onlyProtect = changes == ["protection": "manual"] && !current.isProtected
             guard onlyProtect, current.editVersion?.isEmpty == false else {
-                return current.positionIssue ?? displayedCard?.positionIssue
-                    ?? "Review feeder positions in Rescan Center before editing this card."
+                return issue
             }
             return nil
         }
         let shared = sharedImageIssue(for: current) ?? displayedCard.flatMap { sharedImageIssue(for: $0) }
-        let verify = current.gradeReview?.action == "verify" || displayedCard?.gradeReview?.action == "verify"
+        let verify = hasVerifyHold(for: cardID, card: displayedCard)
         let identityEdit = changes.keys.contains(where: Self.identityFields.contains)
         let settingOwnGrade = changes["own_grade"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let submittingTriage = changes["triage"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "submit"
@@ -1187,12 +1156,12 @@ extension AppStore {
         if settingOwnGrade {
             if let shared { return shared }
             if verify { return "Check the scan pair before setting a grade." }
-            if let issue = current.gradingIssue ?? displayedCard?.gradingIssue { return issue }
+            if let issue = activeGradingConflictIssue(for: cardID, card: displayedCard) { return issue }
         }
         if submittingTriage {
             if let shared { return shared }
             if verify { return "Check the scan pair before adding to the PSA queue." }
-            if let issue = current.gradingIssue ?? displayedCard?.gradingIssue { return issue }
+            if let issue = activeGradingConflictIssue(for: cardID, card: displayedCard) { return issue }
             if current.gradingStatus == "submitted" || displayedCard?.gradingStatus == "submitted" {
                 return "This card is already recorded as at PSA."
             }
@@ -1202,10 +1171,8 @@ extension AppStore {
 
     public func triageBlockReason(cards: [Card], status: TriageStatus) -> String? {
         guard !cards.isEmpty else { return "Select at least one card first." }
-        let ids = Set(cards.map(\.id))
-        if let conflict = cards.first(where: \.hasPositionConflict)
-            ?? state.cards.first(where: { ids.contains($0.id) && $0.hasPositionConflict }) {
-            return conflict.positionIssue ?? "Review feeder positions in Rescan Center before editing these cards."
+        for card in cards {
+            if let issue = positionConflictIssue(for: card) { return issue }
         }
         guard status == .submit else { return nil }
         for displayed in cards {
@@ -1276,6 +1243,7 @@ extension AppStore {
         }
         if let issue = activePositionConflictIssue(for: current) { return issue }
         if let issue = pendingReadIssue(for: cardID) { return issue }
+        if let issue = activeGradingConflictIssue(for: current) { return issue }
         if current.isProtected { return "Automatic grading and scan findings are paused for protected cards." }
         if let issue = sharedImageIssue(for: current) { return issue }
         if hasVerifyHold(for: current) {
@@ -1542,9 +1510,9 @@ extension AppStore {
             return "Reload Quick Review to check the latest cards before confirming."
         }
         if let issue = pendingReadIssue(for: cardID) { return issue }
-        if let issue = card.positionIssue { return issue }
+        if let issue = positionConflictIssue(for: card) { return issue }
         if let issue = sharedImageIssue(for: card) { return issue }
-        if card.gradeReview?.action == "verify" {
+        if hasVerifyHold(for: card) {
             return "Check both faces of \(cardID) before confirming this match."
         }
         if let item = state.identityQueue?.items.first(where: { $0.cardID == cardID && $0.checkPair == true }) {

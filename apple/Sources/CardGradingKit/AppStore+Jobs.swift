@@ -353,7 +353,9 @@ extension AppStore {
         switch step {
         case "measure": return cards.filter { !CardLogic.isRescan($0) && !$0.isProtected && !$0.frontFile.isEmpty && $0.cornersSeen.isEmpty }.count
         case "read": return cards.filter(\.unread).count
-        case "grade": return cards.filter { canBatchAIGrade(for: $0) && !$0.hasAIGrade }.count
+        case "grade":
+            let holds = linkedHolds
+            return cards.filter { $0.canBatchAIGrade && !$0.pendingMatch && !holds.decisionHeld($0.id) && !$0.hasAIGrade }.count
         default: return 0
         }
     }
@@ -617,19 +619,19 @@ extension AppStore {
 
     public func rescanBlockReason(for card: Card) -> String? {
         let current = self.card(withId: card.cardId)
-        if card.hasPositionConflict || current?.hasPositionConflict == true {
+        if positionConflictIssue(for: card) != nil {
             return "Review feeder positions in Rescan Center before preparing a rescan."
         }
         if let issue = sharedImageIssue(for: card) {
             return issue
         }
-        if card.gradeReview?.action == "verify" || current?.gradeReview?.action == "verify" {
+        if hasVerifyHold(for: card) || pendingReadIssue(for: card.id) != nil {
             return "Check the scan pair before preparing a rescan."
         }
         if card.isProtected || current?.isProtected == true {
             return "Grading rescans require loose-card images."
         }
-        if card.hasGradingConflict || current?.hasGradingConflict == true
+        if activeGradingConflictIssue(for: card) != nil
             || card.gradingStatus?.isEmpty == false || current?.gradingStatus?.isEmpty == false {
             return "Submitted or graded cards can’t have a grading rescan."
         }
@@ -1648,8 +1650,9 @@ extension AppStore {
 
     public func duplicateBatchIssue(for cards: [Card]) -> String? {
         for card in cards {
-            if let issue = pendingReadIssue(for: card.id) { return issue }
-            if !card.sameAs.isEmpty, let issue = pendingReadIssue(for: card.sameAs) { return issue }
+            if let issue = positionConflictIssue(for: card) ?? pendingReadIssue(for: card.id) { return issue }
+            if !card.sameAs.isEmpty,
+               let issue = positionConflictIssue(for: card.sameAs) ?? pendingReadIssue(for: card.sameAs) { return issue }
         }
         return nil
     }
@@ -1951,9 +1954,11 @@ extension AppStore {
         guard requireToolsBox(batch) else { return }
         guard canDispatchReaderWork(batch: batch) else { showToast("Finish the on-device pair review first."); return }
         let held = Set((state.identityQueue?.items ?? []).filter { $0.checkPair == true }.map(\.id))
+        let holds = linkedHolds
         guard state.cards.contains(where: {
             !held.contains($0.id) && (batch.isEmpty || $0.batch == batch)
-                && canBatchAIGrade(for: $0) && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
+                && $0.canBatchAIGrade && !$0.pendingMatch && !holds.decisionHeld($0.id)
+                && (redo || !$0.hasAIGrade || $0.aiProbMap.isEmpty)
         }) else { return }
         await startTool("AI grade cards") { try await $0.startAIGrade(batch: batch, redo: redo) }
     }

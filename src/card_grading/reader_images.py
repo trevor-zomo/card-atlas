@@ -41,8 +41,10 @@ def file_state(root: Path, rel: str) -> tuple[str, str]:
             return "symlink", ""
         if path.resolve() != path:
             return "redirect", ""
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode):
             return "other", ""
+        if info.st_nlink > 1:
+            return "shared", ""
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             finfo = os.fstat(stream.fileno())
@@ -297,8 +299,12 @@ class ReadPair:
     def check(self) -> None:
         for name, digest in self.expected.items():
             path = self.root / name
-            if (not path.is_relative_to(self.root / "images")
-                    or path.resolve() != path or file_state(self.root, name) != ("file", digest)):
+            if not path.is_relative_to(self.root / "images") or path.resolve() != path:
+                raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
+            current = file_state(self.root, name)
+            if current[0] == "shared":
+                raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+            if current != ("file", digest):
                 raise ApiError(_CHANGED, HTTPStatus.CONFLICT)
         for kept, state in self.kept.items():
             path = self.root / kept

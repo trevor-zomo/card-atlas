@@ -1656,6 +1656,256 @@ struct VerifiedPricingTests {
         return try JSONDecoder().decode(AppState.self, from: JSONSerialization.data(withJSONObject: snapshot)).cards[0]
     }
 
+    private func reviewCard(_ id: String, extra: [String: Any] = [:]) throws -> Card {
+        var base: [String: Any] = [
+            "card_id": id,
+            "batch": "box01",
+            "year": "1989",
+            "brand": "UD",
+            "card_number": "1",
+            "player": "KEN GRIFFEY JR",
+            "card_code": "1989-UD-1-GRIFFEY",
+            "front_file": "images/\(id)_f.jpg",
+            "back_file": "images/\(id)_b.jpg",
+            "scanned_at": "2026-12-20T10:00:00Z",
+            "edit_version": "ev-\(id)",
+            "status": "ok",
+            "sides": "checked",
+            "dpi": "600",
+            "corners_seen": "4",
+            "back_corners_seen": "4",
+            "centering_left_right": "52/48",
+            "centering_top_bottom": "54/46",
+            "centering_worst": "54",
+            "centring_grade": "10",
+            "scan_grade": "9",
+            "condition_grade": "9",
+            "corner_wear": "0.12",
+            "border_marks": "0.03",
+            "ai_grade": "9",
+            "ai_expected": "8.90",
+            "ai_model": "model-v1",
+            "ai_prob_map": ["9": 1.0],
+            "price_product": "price guide: KEN GRIFFEY JR #1",
+            "price_unconfirmed": false,
+            "submission_eligible": true,
+            "worth": "120.00",
+            "price_ungraded": "120.00",
+            "price_psa9": "300.00",
+            "grade_review": [
+                "ai_paused": false,
+                "action": "inspect",
+                "level": "high",
+                "dpi": 600,
+                "front_corners": 4,
+                "back_corners": 4,
+                "ceiling": 9,
+                "prediction": 9,
+                "edge_status": "clear",
+                "conflict": false,
+                "limiter": "Limited to 9 by minor corner wear.",
+                "advice": "Inspect corners under light.",
+                "explanation": [
+                    "basis": "AI estimate 9 within scan limit 9.",
+                    "support": "All 8 corners observed at 600 dpi.",
+                    "outlook": "Another scan is unlikely to change the limit.",
+                    "factors": [
+                        [
+                            "name": "Corners",
+                            "limit": 9,
+                            "binding": true,
+                            "detail": "Minor wear at top-left.",
+                            "area": "corners",
+                            "side": "front",
+                        ]
+                    ],
+                ],
+            ],
+        ]
+        for (k, v) in extra { base[k] = v }
+        let data = try JSONSerialization.data(withJSONObject: base)
+        return try JSONDecoder().decode(Card.self, from: data)
+    }
+
+    @Test("A feeder position dispute or linked PSA conflict pauses measurements and rescan preparation")
+    @MainActor func measurementAndReviewSurfacesUnderProjectedPositionAndLinkedPSAConflict() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Clean controls: healthy linked pair + separate copy.
+        let cleanOwner = try reviewCard("clean_owner")
+        let cleanRescan = try reviewCard("clean_rescan", extra: [
+            "duplicate": "rescan", "same_as": "clean_owner",
+        ])
+        let separateCopy = try reviewCard("sep_copy", extra: [
+            "duplicate": "copy", "same_as": "proj_owner",
+        ])
+
+        // Projected position conflict: copy_positions.Inventory clears duplicate/same_as and puts both in positionReview.members.
+        let projOwner = try reviewCard("proj_owner")
+        var projPeer = try reviewCard("proj_peer", extra: [
+            "position_conflict": true,
+            "rescan_blocked": "proj_owner was in position 1 and proj_peer in position 2 of the same feeder pass.",
+        ])
+        projPeer.positionReview = PositionReview(
+            members: ["proj_owner", "proj_peer"],
+            counted: ["proj_owner", "proj_peer"],
+            unassigned: []
+        )
+
+        // Linked PSA grading conflict on a confirmed rescan peer (owner card itself still carries stale clean fields).
+        let psaOwner = try reviewCard("psa_owner")
+        let psaRescan = try reviewCard("psa_rescan", extra: [
+            "duplicate": "rescan",
+            "same_as": "psa_owner",
+            "grading_status": "conflict",
+            "grading_conflict": "Linked scans have separate PSA returns.",
+        ])
+
+        store.state.cards = [cleanOwner, cleanRescan, separateCopy, projOwner, projPeer, psaOwner, psaRescan]
+
+        // Clean controls stay operational.
+        for control in [cleanOwner, separateCopy] {
+            let rev = try #require(control.gradeReview)
+            let panel = store.gradeReviewPresentation(for: control, review: rev)
+            #expect(!panel.paused && panel.showScores && panel.showTipCounts && !panel.factors.isEmpty)
+            #expect(store.cornerLoupePresentation(for: control).measurementsAvailable)
+            #expect(store.scanMetrics(for: control).centeringAvailable)
+            #expect(store.scanSummary(for: control).contains("AI estimate 9"))
+            #expect(store.gradeAction(for: control, expanded: true) == .inspect)
+            #expect(store.canPrepareRescan(control))
+        }
+
+        for held in [projOwner, psaOwner] {
+            let rev = try #require(held.gradeReview)
+            let panel = store.gradeReviewPresentation(for: held, review: rev)
+            #expect(panel.paused)
+            #expect(!panel.showScores)
+            #expect(!panel.showTipCounts)
+            #expect(panel.factors.isEmpty)
+
+            let loupe = store.cornerLoupePresentation(for: held)
+            #expect(!loupe.measurementsAvailable)
+            #expect(loupe.cornersSeenText == nil)
+
+            let metrics = store.scanMetrics(for: held)
+            #expect(!metrics.centeringAvailable)
+            #expect(metrics.cornerWearLabel == nil)
+            #expect(metrics.borderMarksLabel == nil)
+
+            let summary = store.scanSummary(for: held)
+            #expect(!summary.contains("AI estimate"))
+            #expect(!summary.contains("Scan limit"))
+            #expect(!summary.contains("4/4 front corners"))
+
+            #expect(store.gradeAction(for: held, expanded: true) == nil)
+            #expect(store.rescanBlockReason(for: held) != nil)
+            #expect(store.findingSaveIssue(for: held.id) != nil)
+            #expect(!store.canRequestAIGrade(for: held))
+            #expect(!store.canBatchAIGrade(for: held))
+            #expect(!store.canMeasureCard(held))
+        }
+    }
+
+    @Test("Linked and projected disputes block grading choices while keeping plan removal available")
+    @MainActor func gradingBlockReasonCoversProjectedPositionAndLinkedPSAConflict() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let cleanOwner = try reviewCard("clean_owner")
+        let projOwner = try reviewCard("proj_owner")
+        var projPeer = try reviewCard("proj_peer", extra: ["position_conflict": true])
+        projPeer.positionReview = PositionReview(
+            members: ["proj_owner", "proj_peer"], counted: ["proj_owner", "proj_peer"], unassigned: []
+        )
+        let psaOwner = try reviewCard("psa_owner")
+        let psaRescan = try reviewCard("psa_rescan", extra: [
+            "duplicate": "rescan", "same_as": "psa_owner",
+            "grading_status": "conflict", "grading_conflict": "Linked scans have separate PSA returns.",
+        ])
+        store.state.cards = [cleanOwner, projOwner, projPeer, psaOwner, psaRescan]
+
+        #expect(store.gradingBlockReason(for: .add("clean_owner"), proposed: []) == nil)
+        #expect(store.gradingBlockReason(for: .remove("proj_owner"), proposed: []) == nil)
+        #expect(store.gradingBlockReason(for: .remove("psa_owner"), proposed: []) == nil)
+
+        #expect(store.gradingBlockReason(for: .queue(["proj_owner"]), proposed: []) != nil)
+        #expect(store.gradingBlockReason(for: .add("proj_owner"), proposed: []) != nil)
+        #expect(store.gradingBlockReason(for: .queue(["psa_owner"]), proposed: []) != nil)
+        #expect(store.gradingBlockReason(for: .add("psa_owner"), proposed: []) != nil)
+    }
+
+    @Test("Quick Review, card edits and turns respect the current copy and its peers")
+    @MainActor func quickReviewEditsAndTransformsEnforceLinkedAndProjectedHolds() throws {
+        let (store, dir, suite) = try makeOfflineStore()
+        defer {
+            store.defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let clean = try reviewCard("clean")
+        let unrelatedDup = try reviewCard("dup_other", extra: [
+            "duplicate": "", "same_as": "clean",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        let verifyOwner = try reviewCard("verify_owner")
+        let verifyPeer = try reviewCard("verify_peer", extra: [
+            "duplicate": "rescan", "same_as": "verify_owner",
+            "grade_review": ["ai_paused": true, "action": "verify"],
+        ])
+        let projOwner = try reviewCard("proj_owner")
+        var projPeer = try reviewCard("proj_peer", extra: ["position_conflict": true])
+        projPeer.positionReview = PositionReview(
+            members: ["proj_owner", "proj_peer"], counted: ["proj_owner", "proj_peer"], unassigned: []
+        )
+        let psaOwner = try reviewCard("psa_owner")
+        let psaPeer = try reviewCard("psa_peer", extra: [
+            "duplicate": "rescan", "same_as": "psa_owner",
+            "grading_status": "conflict", "grading_conflict": "Return conflict on linked scan.",
+        ])
+
+        store.state.cards = [clean, unrelatedDup, verifyOwner, verifyPeer, projOwner, projPeer, psaOwner, psaPeer]
+
+        // A possible duplicate on a separate record does not hold the clean card.
+        #expect(store.quickReviewConfirmIssue(for: "clean") == nil)
+        #expect(store.canTransformScan(clean))
+        #expect(store.cardEditBlockReason(for: "clean", changes: ["player": "KEN GRIFFEY JR"]) == nil)
+
+        // Linked verify & projected positionReview.members must block Quick Review confirmation.
+        #expect(store.quickReviewConfirmIssue(for: "verify_owner") != nil)
+        #expect(store.quickReviewConfirmIssue(for: "proj_owner") != nil)
+
+        // Linked holds & projected positionReview.members must block edits and transforms.
+        #expect(!store.canTransformScan(projOwner))
+        #expect(store.triageBlockReason(cards: [projOwner], status: .submit) != nil)
+        #expect(store.triageBlockReason(cards: [psaOwner], status: .submit) != nil)
+        #expect(store.cardEditBlockReason(for: "verify_owner", changes: ["note": "check both sides"]) == nil)
+        #expect(store.cardEditBlockReason(for: "psa_owner", changes: ["own_grade": ""]) == nil)
+        #expect(store.cardEditBlockReason(for: "proj_owner", changes: ["protection": "manual"]) == nil)
+        #expect(store.rescanBlockReason(for: verifyOwner) != nil)
+
+        // A disputed location can be recorded only on the peer. Neither endpoint
+        // of a duplicate choice may be assigned another position.
+        let candidate = try reviewCard("candidate", extra: ["duplicate": "", "same_as": "proj_owner"])
+        let assigned = try reviewCard("proj_owner", extra: ["duplicate": "", "same_as": "clean"])
+        store.state.cards = [clean, candidate, assigned, projPeer, unrelatedDup]
+        store.selectedFilter = .undecided
+        #expect(store.duplicateBatchIssue(for: [candidate]) != nil)
+        #expect(store.duplicateBatchIssue(for: [assigned]) != nil)
+        #expect(store.undecidedDuplicatesCount == 1)
+        #expect(store.filteredCards.map(\.id) == ["dup_other"])
+        #expect(store.positionConflictTargetID(for: assigned) == projPeer.id)
+        #expect(store.cardEditBlockReason(for: "proj_owner", changes: ["note": "edit"]) != nil)
+        #expect(store.cardEditBlockReason(for: "verify_owner", changes: ["player": "PETE ROSE"]) != nil)
+        #expect(store.cardEditBlockReason(for: "psa_owner", changes: ["own_grade": "9"]) != nil)
+        #expect(store.cardEditBlockReason(for: "psa_owner", changes: ["triage": "submit"]) != nil)
+    }
     @MainActor private func makeOfflineStore() throws -> (AppStore, URL, String) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = "OrganizationTests.\(UUID().uuidString)"

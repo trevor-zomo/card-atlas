@@ -219,6 +219,11 @@ public enum CardLogic {
         !card.hasPositionConflict && !card.sameAs.isEmpty && card.duplicate.isEmpty && !card.pendingMatch
     }
 
+    static func isUndecidedDuplicate(_ card: Card, holds: LinkedCardHolds) -> Bool {
+        isUndecidedDuplicate(card) && !holds.positionConflict.contains(card.id)
+            && !holds.positionConflict.contains(card.sameAs)
+    }
+
     /// Reads a money string from the server ("12.00"); `nil` when it is empty.
     public static func amount(_ money: String) -> Double? {
         Double(Card.normalizedQuote(money).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -603,7 +608,7 @@ public enum CardLogic {
             case .worth: !gradeHeld && card.meetsGradingTarget
             case .longshot: !gradeHeld && card.meetsHigherTarget
             case .alert: !watchedAlert(card).isEmpty
-            case .undecided: isUndecidedDuplicate(card)
+            case .undecided: isUndecidedDuplicate(card, holds: holds)
             case .priced: (!valueHeld || (card.hasManualPrices && !card.hasUnconfirmedPrice)) && hasAnyPrice(card)
             case .novalue: card.value.isEmpty
             case .graded: !card.ownGrade.isEmpty

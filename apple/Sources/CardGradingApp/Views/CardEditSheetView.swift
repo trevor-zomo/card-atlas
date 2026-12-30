@@ -11,16 +11,15 @@ struct CardQuickGradeSectionView: View {
 
     var body: some View {
         let live = store.card(withId: card.cardId) ?? card
-        let sharedIssue = store.sharedImageIssue(for: live) ?? store.sharedImageIssue(for: card)
-        let held = live.hasPositionConflict || live.hasGradingConflict
-            || live.gradeReview?.action == "verify" || sharedIssue != nil
-        let canClear = !live.ownGrade.isEmpty && !live.hasPositionConflict && store.connectionStatus.isOnline
+        let issue = store.decisionHoldReason(for: card) ?? store.pendingReadIssue(for: live.id)
+        let held = issue != nil
+        let canClear = !live.ownGrade.isEmpty && store.positionConflictIssue(for: card) == nil && store.connectionStatus.isOnline
         SectionCard(padding: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("My own grade")
                         .font(.heading)
-                    Text(held ? (sharedIssue ?? live.gradingIssue ?? live.positionIssue ?? "Check the scan pair before setting a grade.") :
+                    Text(held ? (issue ?? "Check the scan pair before setting a grade.") :
                          live.aiGradingPaused ? "Your grade is a personal record. Automatic grading stays paused." :
                          "Your grade takes priority in the value comparison. Clear it to use the estimate again.")
                         .font(.note)
@@ -97,7 +96,7 @@ struct EditCardDetailsSheet: View {
         store.cardEditWarning(for: card.id, displayedCard: card)
     }
     private var pair: IdentityItem? {
-        guard sharedIssue == nil, liveCard?.hasPositionConflict != true, !card.hasPositionConflict else { return nil }
+        guard sharedIssue == nil, store.positionConflictIssue(for: card) == nil else { return nil }
         return store.state.identityQueue?.items.first {
             $0.cardID == card.id && $0.checkPair == true && $0.sharedImage != true && $0.pageDispute != true
         }

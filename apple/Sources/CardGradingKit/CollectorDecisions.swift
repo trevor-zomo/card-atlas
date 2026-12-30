@@ -252,7 +252,7 @@ extension AppStore {
     public func gradingBlockReason(for action: GradingCenterAction, proposed: [String]) -> String? {
         let ids = action.affectedIDs(proposed: proposed)
         guard !ids.isEmpty else { return nil }
-        if state.cards.contains(where: { ids.contains($0.cardId) && $0.hasGradingConflict }) {
+        if ids.contains(where: { activeGradingConflictIssue(for: $0) != nil }) {
             return "Check the original PSA submission before changing this grading plan."
         }
         for id in ids {

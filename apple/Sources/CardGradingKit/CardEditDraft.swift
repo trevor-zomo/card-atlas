@@ -313,7 +313,7 @@ extension Card {
         if positionIssue != nil || members.contains(where: \.hasPositionConflict) {
             return "Review feeder positions · grading paused"
         }
-        if hasGradingConflict || cards.contains(where: { $0.cardId == cardId && $0.hasGradingConflict }) {
+        if members.contains(where: \.hasGradingConflict) {
             return "Check PSA history"
         }
         let hasShared = sharedIssue != nil || members.contains(where: \.hasSharedImage)
@@ -486,17 +486,25 @@ extension AppStore {
         positionConflictIssue(for: card.cardId, card: card)
     }
 
-    internal func positionConflictIssue(for id: String, card extraCard: Card?) -> String? {
-        if let issue = extraCard?.positionIssue { return issue }
-        for member in linkedMembers(for: id, card: extraCard) {
-            if let issue = member.positionIssue { return issue }
+    /// A conflict may be reported only on a different member after the server
+    /// removes a disputed rescan link from the displayed inventory.
+    private func positionConflictSource(for id: String, card extraCard: Card?) -> Card? {
+        let members = linkedMembers(for: id, card: extraCard)
+        if let direct = members.first(where: \.hasPositionConflict) { return direct }
+        let memberIDs = Set([id] + members.map(\.cardId))
+        return state.cards.first { row in
+            row.hasPositionConflict && row.positionReview?.members.contains {
+                memberIDs.contains($0) || memberIDs.contains($0.trimmingCharacters(in: .whitespacesAndNewlines))
+            } == true
         }
-        return nil
+    }
+
+    internal func positionConflictIssue(for id: String, card extraCard: Card?) -> String? {
+        positionConflictSource(for: id, card: extraCard)?.positionIssue
     }
 
     public func positionConflictTargetID(for card: Card) -> String? {
-        if card.hasPositionConflict { return card.cardId }
-        return linkedMembers(for: card.cardId, card: card).first(where: \.hasPositionConflict)?.cardId
+        positionConflictSource(for: card.cardId, card: card)?.cardId
     }
 
     public func hasVerifyHold(for id: String) -> Bool {
@@ -516,8 +524,7 @@ extension AppStore {
     /// Distinct from clean incomplete AI-paused scans with valid ownership.
     public func hasMeasurementHold(for card: Card) -> Bool {
         positionConflictIssue(for: card) != nil
-            || card.hasGradingConflict
-            || self.card(withId: card.cardId)?.hasGradingConflict == true
+            || activeGradingConflictIssue(for: card) != nil
             || sharedImageIssue(for: card) != nil
             || card.hasSharedImage
             || hasVerifyHold(for: card)
@@ -528,7 +535,7 @@ extension AppStore {
         if let issue = positionConflictIssue(for: card) {
             return FeederReview.displayAdvice(issue)
         }
-        if let issue = card.gradingIssue ?? self.card(withId: card.cardId)?.gradingIssue {
+        if let issue = activeGradingConflictIssue(for: card) {
             return FeederReview.displayAdvice(issue)
         }
         if let issue = sharedImageIssue(for: card) {
@@ -611,7 +618,7 @@ extension AppStore {
 
     public func gradeReviewPresentation(for card: Card, review: GradeReview) -> GradeReviewPresentation {
         let posIssue = positionConflictIssue(for: card)
-        let gradingIssue = card.gradingIssue ?? self.card(withId: card.cardId)?.gradingIssue
+        let gradingIssue = activeGradingConflictIssue(for: card)
         let sharedIssue = sharedImageIssue(for: card)
         let verifyHold = review.action == "verify" || hasVerifyHold(for: card)
         let ownershipHeld = posIssue != nil || gradingIssue != nil || sharedIssue != nil || card.hasSharedImage || verifyHold
@@ -664,7 +671,7 @@ extension AppStore {
     }
 
     public func gradeAction(for card: Card, expanded: Bool) -> GradeAction? {
-        if card.hasGradingConflict || self.card(withId: card.cardId)?.hasGradingConflict == true
+        if activeGradingConflictIssue(for: card) != nil
             || positionConflictIssue(for: card) != nil { return nil }
         if sharedImageIssue(for: card) != nil || hasVerifyHold(for: card) {
             return card.canRepairScans ? .verify : nil
@@ -679,7 +686,7 @@ extension AppStore {
         let match = state.rescanCenter?.first { $0.id == scan.id && $0.kind == .match }
         return CopyReview(scan, earlier: earlier, client: client, scanVersion: imageVersions[scan.id] ?? 0,
                           earlierVersion: imageVersions[earlier.id] ?? 0, candidates: match?.candidates ?? [], store: self,
-                          ownershipIssue: sharedImageIssue(for: scan) ?? sharedImageIssue(for: earlier))
+                          ownershipIssue: decisionHoldReason(for: scan) ?? decisionHoldReason(for: earlier))
     }
 
     /// Check again inside the queued write, including face versions and the current match list.
