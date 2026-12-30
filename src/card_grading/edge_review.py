@@ -407,10 +407,18 @@ def legacy_findings(library: Path, row: dict) -> set[str]:
         evidence = tuple((key, str(row[key])) for key in fields if row.get(key))
         original = row | {"note": ""} if row.get("feed_cut_before_edit") == "clear" else row
         cut = capture.is_cut_off(original)
-        findings = _legacy_warning(pages, stamps, evidence, cut)
+        findings, unavailable = _legacy_warning(pages, stamps, evidence, cut)
         if any(scanner_evidence.file_stamp(p) != stamp for p, stamp in zip(pages, stamps, strict=True)):
             return {"missing"}
         new = {signal for signal, _ in findings if not row.get(signal)}
+        # Fitting an edge to a surround can invalidate the entire outline
+        # without a print or wear warning. A single pass that lost that
+        # face cannot retain its old corner result. Joint receipts are
+        # checked as a group, never against one constituent in isolation.
+        if all("|" not in str(row.get(k) or "") for k in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)):
+            for key in unavailable:
+                if row.get(key) in ("1", "2", "3", "4"):
+                    new.add(scan_backing.RECHECK)
         for signal, detail in findings:
             if signal == scan_backing.PRINT_CONFLICT:
                 new.update(set(detail.split("|")) - set((row.get(signal) or "").split("|")))
@@ -439,4 +447,6 @@ def _legacy_warning(pages: tuple, stamps: tuple, evidence: tuple, cut: bool) -> 
         checked = app_cards.measure_images([(front, back, cut, dpi)], dpi, sources=[row])
     if any(scanner_evidence.file_stamp(p) != stamp for p, stamp in zip(pages, stamps, strict=True)):
         raise OSError("The working pair changed during review.")
-    return tuple((k, checked[k]) for k in scan_backing.REVIEW_SIGNALS if checked.get(k))
+    signals = tuple((k, checked[k]) for k in scan_backing.REVIEW_SIGNALS if checked.get(k))
+    unavailable = tuple(k for k in ("corners_seen", "back_corners_seen") if checked.get(k) == "0")
+    return signals, unavailable

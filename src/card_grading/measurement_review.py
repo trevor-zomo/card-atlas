@@ -376,21 +376,27 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
         return False
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
-    if not isinstance(change.get("after"), dict):
+    if not isinstance(change.get("after"), dict) or not change["after"].keys() <= set(MEASURE_COLUMNS):
         return True
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
+    if not all(isinstance(proposed.get(k), str) for k in (scan_backing.MEASURE_MEDIA, scan_backing.ASSESSMENT)):
+        return True
     if len(group) == 1:
-        # Only pending single-pass previews can introduce an obsolete
-        # estimate. A previous undo remains a decision on its own evidence.
+        # A dismissal or undo only retires the method actually reviewed.
         row = group[0] | proposed
-        if change.get("state") != "pending" or not row.get("back_file"):
+        if not row.get("back_file"):
             return False
         if not proposed.get(scan_backing.MEASURE_MEDIA) and (
             grader.archived_pair(row) and not capture.intake_cut(row)
             and (row.get("front_backing") or row.get("back_backing"))
         ):
-            from card_grading import edge_review
-            return bool(edge_review.legacy_findings(library, row))
+            # The backing receipt alone does not establish which version
+            # of the perimeter detector produced an archived proposal.
+            if proposed[scan_backing.ASSESSMENT] != scan_backing.assessment_key(row, proposed):
+                return True
+            current = group[0] | dict.fromkeys(MEASURE_COLUMNS, "")
+            measure_centering(library, [current], [current])
+            return any((current.get(key) or "") != proposed[key] for key in MEASURE_COLUMNS)
         token = proposed.get(scan_backing.MEASURE_MEDIA) or ""
         if (not token and _OPTIONAL_DEFAULTS.keys().isdisjoint(change["after"])
                 and not capture.intake_cut(row)):

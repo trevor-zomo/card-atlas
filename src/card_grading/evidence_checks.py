@@ -345,7 +345,13 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             # A single archived scan can have only a backing receipt.
             legacy = True
             if seal := row.get(scan_backing.MEASURE_MEDIA):
-                measured.setdefault(root, set()).update(seal.split("|"))
+                if not isinstance(seal, str):
+                    blocked.setdefault(root, scan_backing.RECHECK)
+                    continue
+                parts = seal.split("|")
+                if len(parts) != participants[root] or parts != sorted(set(parts)) or not parts[0]:
+                    blocked.setdefault(root, scan_backing.RECHECK)
+                measured.setdefault(root, set()).update(parts)
                 key, legacy = grader.measurement_binding(library, row)
                 if not key:
                     blocked.setdefault(root, scan_backing.RECHECK)
@@ -383,10 +389,12 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
             if keys != actual[root]:
                 blocked.setdefault(root, scan_backing.RECHECK)
         for root, members in linked.items():
-            if len(members) > 1 and root not in blocked:
+            # A stale measurement should never conceal a stronger reason
+            # to separate faces. Keep custody and unreadable-file vetoes.
+            if len(members) > 1 and (root not in blocked or blocked[root] in scan_backing.MEASUREMENT_RECHECKS):
                 if issue := rescan_center.group_disagreement(library, members):
                     blocked[root] = issue
-                elif not joint_measurement(library, members):
+                elif root not in blocked and not joint_measurement(library, members):
                     blocked[root] = scan_backing.RECHECK
             if root not in blocked:
                 for row in members:

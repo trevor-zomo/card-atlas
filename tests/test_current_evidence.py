@@ -4,6 +4,7 @@ import csv
 import io
 import shutil
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -33,7 +34,7 @@ def forbidden(*args, **kwargs):
 
 
 @pytest.fixture
-def saved(tmp_path, monkeypatch):
+def saved(tmp_path, monkeypatch, request):
     for name in ("find_scanner", "inspect_scanner", "list_scanners", "scan_pages"):
         monkeypatch.setattr(capture, name, forbidden)
     monkeypatch.setattr(capture, "scanner_installed", lambda: False)
@@ -47,7 +48,15 @@ def saved(tmp_path, monkeypatch):
         card.paste(color, (45, 40, 710, 990))
         for y in range(60, 851, 18 + i):
             card.paste((242, 221, 81), (75, y, 500 + i * 50, y + 7))
-        card.save(source / f"page_{i:04d}.tif", dpi=(300, 300))
+        # Keep the positive example measurable after folder import.
+        # The original, edge-to-edge frame is the negative control below.
+        if getattr(request, "param", "visible") == "visible":
+            noise = np.random.default_rng(i).integers(36, 59, (1082, 782), dtype="uint8")
+            page = Image.fromarray(noise).convert("RGB")
+            page.paste(card, (16, 16))
+        else:
+            page = card
+        page.save(source / f"page_{i:04d}.tif", dpi=(300, 300))
     files = {p.name: {"sha256": scanner_evidence.digest(p)} for p in source.glob("*.tif")}
     scanner_evidence.atomic_json(source / "transfer.json", {"files": files})
     lib = tmp_path / "library"
@@ -67,10 +76,22 @@ def saved(tmp_path, monkeypatch):
     api.grader_state = lambda *a, **k: dict(reachable=True, model="stub", url=api.settings()["grader_url"])
     api.reader_state = lambda *a, **k: dict(reachable=False, model="", url="")
     try:
-        assert api.state()["submission"]["net"] == "171.00"
+        if getattr(request, "param", "visible") == "visible":
+            assert api.state()["submission"]["net"] == "171.00"
         yield api
     finally:
         api.close()
+
+
+@pytest.mark.parametrize("saved", ["cropped"], indirect=True)
+def test_old_archived_grade_cannot_survive_loss_of_both_outlines(saved):
+    _, (row,) = app.read_catalogue(saved.library)
+    assert row["condition_grade"] == "9" and row["corners_seen"] == row["back_corners_seen"] == "4"
+    assert evidence_checks.problem(saved.library, [row], row["card_id"], grading=True) == scan_backing.RECHECK
+    state = saved.state()
+    assert state["submission"]["net"] == "-25.00"
+    assert not state["cards"][0]["scan_grade"] and not state["cards"][0]["ai_grade"]
+    assert app.read_catalogue(saved.library)[1] == [row]
 
 
 def check_hold(api, *, disputed_prices=False, disputed_pair=False):

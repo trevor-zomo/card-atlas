@@ -198,8 +198,13 @@ def measurement_seal(source: str, row: dict, readings: dict, *, linked: bool = F
 
 def measurement_binding(library: Path, row: dict) -> tuple[str, bool]:
     """Return the expected stamp and whether the images still need a local review."""
+    receipt = row.get(scan_backing.MEASURE_MEDIA, "")
+    if not isinstance(receipt, str):
+        return "", True
+    stored = receipt.split("|")
+    if len(stored) > 1 and (not stored[0] or stored != sorted(set(stored))):
+        return "", True
     current, *earlier = _measurement_tokens(measurement_source(library, row), row, row)
-    stored = (row.get(scan_backing.MEASURE_MEDIA) or "").split("|")
     for prior in earlier:
         if prior in stored:
             return prior, True
