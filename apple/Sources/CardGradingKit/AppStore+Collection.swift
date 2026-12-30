@@ -97,6 +97,42 @@ extension AppStore {
         await refreshJobs()
     }
 
+    public struct QualityReminder: Equatable, Sendable {
+        fileprivate let scan: RepairScan
+        fileprivate let card: Card
+        fileprivate let source: String
+        fileprivate let clientID: UUID
+    }
+
+    /// A detail that arrived while ownership was disputed must be loaded again.
+    /// A later dispute on a linked capture also invalidates an earlier dismissal.
+    public func qualityReminder(for detail: RepairDetail) -> QualityReminder? {
+        guard detail.canDismiss == true else { return nil }
+        return availableReminder(for: detail.card)
+    }
+
+    private func availableReminder(for scan: RepairScan) -> QualityReminder? {
+        guard let client, connectionStatus.isOnline, !scan.version.isEmpty, !scan.needsSeparateImages,
+              let card = card(withId: scan.id), !card.hasPositionConflict,
+              sharedImageIssue(for: card) == nil, pendingReadIssue(for: card.id) == nil,
+              scan.path(.front, fallback: card) == card.frontFile,
+              scan.path(.back, fallback: card) == card.backFile,
+              scan.imageRevision == nil || scan.imageRevision == (card.imageRevision ?? "") else { return nil }
+        return QualityReminder(scan: scan, card: card, source: collectionSource, clientID: client.instanceID)
+    }
+
+    public func dismissQualityReminder(_ review: QualityReminder) async throws -> RepairResult {
+        guard let client, !Task.isCancelled, availableReminder(for: review.scan) == review else {
+            throw APIError.httpError(409, "Scan ownership or the photos changed. Reload before dismissing the reminder.")
+        }
+        let result = try await client.dismissQualityReminder(review.scan)
+        guard isCurrent(client), collectionSource == review.source, !Task.isCancelled else { throw CancellationError() }
+        guard availableReminder(for: review.scan) == review else {
+            throw APIError.httpError(409, "The card changed while saving. Refresh to check the quality reminder.")
+        }
+        return result
+    }
+
     /// Call again when the confirmation is accepted. A refresh can put a card
     /// or a linked scan on hold while a measurement dialog is open.
     public func measurementDecisionIssue(_ action: MeasurementDecision, cardIDs: [String]) -> String? {

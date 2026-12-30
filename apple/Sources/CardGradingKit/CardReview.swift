@@ -643,7 +643,7 @@ public struct ScanEvidence: Decodable, Sendable, Equatable {
     public func comparisonNote(savedLimit: Int?, needsMeasurement: Bool, savedCorners: Int? = nil,
                                gradingPaused: Bool = false) -> String? {
         var notes: [String] = []
-        if let savedCorners, cornersSeen != savedCorners {
+        if !gradingPaused, let savedCorners, cornersSeen != savedCorners {
             notes.append("This scan shows \(cornersSeen) of 4 \(side) corners. The saved result used \(savedCorners) of 4.")
         }
         if !gradingPaused && (edgeReview ?? "").isEmpty && (cornerTipReview ?? "").isEmpty && ceiling != savedLimit {

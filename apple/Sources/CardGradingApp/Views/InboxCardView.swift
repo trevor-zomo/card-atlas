@@ -19,6 +19,7 @@ struct InboxCardView: View {
     let showSummary: () -> Void
 
     @State private var detail: IdentityDetail?
+    @State private var detailSource: String?
     @State private var ready = Set<RepairSide>()
     @State private var chosen = ""
     @State private var evidenceError: String?
@@ -39,7 +40,9 @@ struct InboxCardView: View {
     private var comparing: Bool { item.kind == "duplicate" || item.kind == "match" }
 
     private var quick: IdentityFields? {
-        guard !shared, item.kind == "suggested", let detail, identity?.canEdit(detail.item) == true,
+        guard !shared, item.kind == "suggested", let detail, detailSource == store.collectionSource,
+              detail.item.id == item.id, store.card(withId: item.id) == card,
+              store.identityConfirmationIssue(for: detail.item) == nil, identity?.canEdit(detail.item) == true,
               detail.item.checkPair != true, detail.warning.isEmpty, !card.frontFile.isEmpty,
               !card.backFile.isEmpty else { return nil }
         return detail.quick
@@ -214,7 +217,10 @@ struct InboxCardView: View {
             if let quick, let detail {
                 Button("Confirm \(CardLogic.nice(quick.player))") {
                     save.perform(store) { client in
-                        let reply = try await client.decideIdentity(detail.item, decision: .confirm(quick))
+                        guard detailSource == store.collectionSource, store.card(withId: item.id) == card else {
+                            throw APIError.httpError(409, "The card changed. Check both images again.")
+                        }
+                        let reply = try await store.confirmIdentity(detail.item, fields: quick, using: client)
                         let price = Double(reply.price).map(CardLogic.formatMoney) ?? "No local price"
                         return ("\(CardLogic.nice(quick.player)) confirmed · \(price)", reply.activityID)
                     }
@@ -228,18 +234,21 @@ struct InboxCardView: View {
     }
 
     private func loadDetail() async {
+        let source = store.collectionSource
+        detailSource = nil
         detail = nil
         evidenceError = nil
         guard !card.hasPositionConflict, !comparing, let identity, store.connectionStatus.isOnline, let client = store.client else { return }
         do {
             let result = try await client.identityDetail(item.id)
-            guard !Task.isCancelled, store.isCurrent(client) else { return }
+            guard !Task.isCancelled, store.isCurrent(client), source == store.collectionSource else { return }
             guard result.item.id == item.id, identity.matchesDetail(result.item) else {
                 if result.item.id == item.id, result.item.sharedImage == true { detail = result }
                 evidenceError = "This reading changed. Reload before checking the identity."
                 return
             }
             detail = result
+            detailSource = source
         } catch {
             if !Task.isCancelled, store.isCurrent(client) { evidenceError = error.localizedDescription }
         }

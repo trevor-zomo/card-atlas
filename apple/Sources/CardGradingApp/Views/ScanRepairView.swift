@@ -13,6 +13,7 @@ struct ScanRepairView: View {
     @State private var query = ""
     @State private var sequence = [String]()
     @State private var detail: RepairDetail?
+    @State private var reminder: AppStore.QualityReminder?
     @State private var loadedOwnershipIssues: [String: String?] = [:]
     @State private var proposal: Proposal?
     @State private var pendingPhoto: PendingPhoto?
@@ -192,10 +193,10 @@ struct ScanRepairView: View {
                 NoticeBanner(text: "An original image may belong to more than one pair. Compare both sides and check the original files.", tone: .warn)
             }
             CaptureIssuesView(issues: detail.issues)
-            if detail.canDismiss == true && !current.needsSeparateImages {
+            if let reminder, store.qualityReminder(for: detail) == reminder {
                 Text("Happy with the photos? Dismiss the quality reminder. Pairing and missing-side checks stay open.")
                     .font(.note).foregroundStyle(AppColors.muted)
-                Button("Dismiss quality reminder") { dismissReminder(current) }
+                Button("Dismiss quality reminder") { dismissReminder(reminder) }
                     .buttonStyle(.tonal).disabled(!store.connectionStatus.isOnline)
             }
             if current.manual {
@@ -437,6 +438,7 @@ struct ScanRepairView: View {
         verified = false
         detail = nil
         loadedOwnershipIssues = [:]
+        reminder = nil
         saved = nil
         proposal = nil
         pendingPhoto = nil
@@ -465,13 +467,15 @@ struct ScanRepairView: View {
         do {
             let data = try await client.repairDetail(id, around: around)
             if data.card.frontFile == nil { await store.refresh() }
-            guard !Task.isCancelled, ticket == generation, source == store.collectionSource else { return }
+            guard !Task.isCancelled, ticket == generation, source == store.collectionSource,
+                  store.isCurrent(client), data.card.id == id else { return }
             var issues = [String: String?]()
             let scans = [data.card] + data.neighbors + (data.suggestion?.moves.map(\.target) ?? [])
             for scan in scans {
                 issues[scan.id] = store.sharedImageIssue(for: scan.id)
             }
             loadedOwnershipIssues = issues
+            reminder = store.qualityReminder(for: data)
             detail = data
             error = nil
         } catch {
@@ -532,18 +536,20 @@ struct ScanRepairView: View {
         }
     }
 
-    private func dismissReminder(_ card: RepairScan) {
-        guard !saving, let client = store.client, store.connectionStatus.isOnline else { return }
+    private func dismissReminder(_ review: AppStore.QualityReminder) {
+        guard !saving, !loading, let detail, reminder == review,
+              store.qualityReminder(for: detail) == review else { return }
         saving = true
         error = nil
         let source = store.collectionSource
         Task {
             defer { saving = false }
             do {
-                let result = try await client.dismissQualityReminder(card)
-                guard source == store.collectionSource else { return }
+                guard self.reminder == review else { return }
+                let result = try await store.dismissQualityReminder(review)
+                guard source == store.collectionSource, self.reminder == review else { return }
                 await store.refresh()
-                guard source == store.collectionSource else { return }
+                guard source == store.collectionSource, self.reminder == review else { return }
                 finish(result)
             } catch { self.error = error.localizedDescription }
         }

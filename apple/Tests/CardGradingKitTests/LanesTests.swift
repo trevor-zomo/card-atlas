@@ -6377,6 +6377,87 @@ struct LanesTests {
         }
     }
 
+    @MainActor @Test("A loaded quality reminder and a quick identity confirmation expire when ownership changes")
+    func guardedReminderAndIdentity() async throws {
+        try await withStore { store in
+            let snapshot = #"""
+            {"library":"/test","cards":[{"card_id":"A1","batch":"one","position":1,"edit_version":"card-v1",
+             "device_review_version":"pair-v1","front_file":"f.jpg","back_file":"b.jpg"}],
+             "identity_queue":{"confirmed":0,"items":[{"card_id":"A1","version":"draft-v1","can_read":false,
+              "read":true,"status":"suggested","check_pair":false}]},
+             "home":{"source":{"key":"A","label":"Mac","host":"local","name":"test"},
+                     "tasks":[],"boxes":[],"batch":"one","recent":[]}}
+            """#
+            let repair = #"""
+            {"card":{"card_id":"A1","version":"repair-v1","front_name":"","back_name":"","number":"","warning":"",
+              "front_file":"f.jpg","back_file":"b.jpg","place":1,"total":1,"front_rotation":0,"back_rotation":0,
+              "manual":false},"neighbors":[],"issues":[],"previous":"","next":"","can_dismiss":true}
+            """#
+            let data = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            let detail = try JSONDecoder().decode(RepairDetail.self, from: Data(repair.utf8))
+            store.state = data
+            store.connectionStatus = .online
+            let client = try #require(store.client)
+            let review = try #require(store.qualityReminder(for: detail))
+            let item = try #require(data.identityQueue?.items.first)
+            let fields = IdentityFields(year: "1975", brand: "Topps", number: "320", player: "Pete Rose")
+            let dismiss = "/api/repairs/dismiss"
+            let decide = "/api/identities/decide"
+            let result = #"{"card_ids":["A1"],"manual":[],"needs_read":[],"activity_id":"a","reviewed":true}"#
+            LaneServer.handler = { _, path, _ in
+                if path == dismiss { return (200, result) }
+                if path == decide { return (200, #"{"confirmed":true,"price":"","price_note":""}"#) }
+                return (404, "{}")
+            }
+            for variant in ["position", "page", "linked", "unsaved"] {
+                store.state = data
+                switch variant {
+                case "position": store.state.cards[0].positionConflict = true
+                case "page": store.state.cards[0].pageDispute = true
+                case "linked":
+                    store.state.cards.append(Card(cardId: "A2", batch: "one", sameAs: "A1", duplicate: "rescan",
+                                                  sharedImage: true, sharedFaces: "A2 back · other front"))
+                default:
+                    let card = data.cards[0]
+                    store.unsavedPairReviews["A1"] = AppStore.UnsavedPairReview(
+                        imageStamp: card.imageStamp, frontFile: card.frontFile, backFile: card.backFile, pending: false,
+                        editVersion: card.editVersion, deviceReviewVersion: card.deviceReviewVersion, readBy: "Mac")
+                }
+                #expect(store.qualityReminder(for: detail) == nil)
+                #expect(store.identityConfirmationIssue(for: item) != nil)
+                await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(review) }
+                await #expect(throws: APIError.self) { _ = try await store.confirmIdentity(item, fields: fields, using: client) }
+                store.unsavedPairReviews.removeAll()
+            }
+            let held = snapshot.replacingOccurrences(of: #""position":1"#,
+                                                       with: #""position":1,"grade_review":{"action":"verify","ai_paused":true}"#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(held.utf8))
+            #expect(store.identityConfirmationIssue(for: item, checkedPair: true) != nil)
+            await #expect(throws: APIError.self) { _ = try await store.confirmIdentity(item, fields: fields, using: client) }
+            let checked = held.replacingOccurrences(of: #""check_pair":false"#, with: #""check_pair":true"#)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(checked.utf8))
+            let dispute = try #require(store.state.identityQueue?.items.first)
+            #expect(store.identityConfirmationIssue(for: dispute) != nil)
+            #expect(store.identityConfirmationIssue(for: dispute, checkedPair: true) == nil)
+            #expect(store.identityConfirmationIssue(for: item, checkedPair: true) != nil)
+            store.state = data
+            store.state.cards[0].imageRevision = "new"
+            await #expect(throws: APIError.self) { _ = try await store.dismissQualityReminder(review) }
+            #expect(LaneServer.requests(to: dismiss).isEmpty && LaneServer.requests(to: decide).isEmpty)
+            store.state = data
+            var pending = LaneServer.delayNext(dismiss).makeAsyncIterator()
+            let attempt = Task { try await store.dismissQualityReminder(review) }
+            let reply = try #require(await pending.next())
+            store.state.cards[0].positionConflict = true
+            reply(200, result)
+            await #expect(throws: APIError.self) { _ = try await attempt.value }
+            store.state = data
+            #expect(try await store.dismissQualityReminder(review).reviewed == true)
+            #expect(try await store.confirmIdentity(item, fields: fields, using: client).confirmed)
+            #expect(LaneServer.requests(to: dismiss).count == 2 && LaneServer.requests(to: decide).count == 1)
+        }
+    }
+
     @Test("Saving scan findings is blocked on held cards before and during a refresh while clean cards still save")
     @MainActor func guardedScanFindingSaves() async throws {
         try await withStore { store in
@@ -6423,6 +6504,26 @@ struct LanesTests {
             // Positive: once clean again, saving a scan finding succeeds.
             store.state.cards.removeAll { $0.cardId == "clean_rescan" }
             #expect(store.findingSaveIssue(for: "clean") == nil)
+            #expect(report.comparisonNote(savedLimit: 9, needsMeasurement: true, savedCorners: 2,
+                                          gradingPaused: true) == nil)
+            #expect(report.comparisonNote(savedLimit: 9, needsMeasurement: true, savedCorners: 2)?
+                .contains("2 of 4") == true)
+            for changed in [
+                snapshot.replacingOccurrences(of: "f1.jpg", with: "repaired.jpg"),
+                snapshot.replacingOccurrences(of: "b1.jpg", with: "other.jpg"),
+                snapshot.replacingOccurrences(of: #""front_file":"f1.jpg""#, with: #""front_file":"f1.jpg","image_revision":"v2""#)
+            ] {
+                var waiting = LaneServer.delayNext("/api/card/clean/evidence").makeAsyncIterator()
+                let write = Task {
+                    try await store.saveFinding("clean", report: report, findingID: "f1", decision: .print)
+                }
+                let respond = try #require(await waiting.next())
+                LaneServer.handler = { _, path, _ in path == "/api/state" ? (200, changed) : (404, "{}") }
+                await store.refresh()
+                respond(200, #"{"revision":"r3","decisions":{"f1":"print"}}"#)
+                await #expect(throws: APIError.self) { _ = try await write.value }
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(snapshot.utf8))
+            }
             LaneServer.handler = { _, path, _ in
                 path == "/api/card/clean/evidence" ? (200, #"{"revision":"r2","decisions":{"f1":"wear"}}"#) : (404, "{}")
             }

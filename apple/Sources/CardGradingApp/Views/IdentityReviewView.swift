@@ -133,7 +133,8 @@ struct IdentityReviewView: View {
     }
     private var shortcut: Bool { canSave && !searching && correction == nil }
     private var canConfirm: Bool {
-        canSave && (detail?.item.checkPair != true || detail?.item.version == checkedVersion)
+        guard canSave, let item = detail?.item else { return false }
+        return store.identityConfirmationIssue(for: item, checkedPair: item.version == checkedVersion) == nil
     }
 
     var body: some View {
@@ -604,9 +605,15 @@ struct IdentityReviewView: View {
         Task {
             defer { busy = false }
             do {
+                guard source == store.collectionSource, store.isCurrent(client), !Task.isCancelled else { return }
                 if let issue = store.card(withId: item.id)?.positionIssue { throw APIError.httpError(409, issue) }
                 if let issue = store.sharedImageIssue(for: item.id) { throw APIError.httpError(409, issue) }
-                let saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
+                let saved: IdentityResult
+                if case .confirm(let fields) = decision {
+                    saved = try await store.confirmIdentity(item, fields: fields, using: client, checkedPair: checkedPair)
+                } else {
+                    saved = try await client.decideIdentity(item, decision: decision, checkedPair: checkedPair)
+                }
                 guard source == store.collectionSource else { return }
                 reset()
                 selection = next

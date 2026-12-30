@@ -609,6 +609,7 @@ extension AppStore {
             return "This card is no longer available. Reload before saving findings."
         }
         if let issue = current.positionIssue { return issue }
+        if let issue = pendingReadIssue(for: cardID) { return issue }
         if current.isProtected { return "Automatic grading and scan findings are paused for protected cards." }
         if let issue = sharedImageIssue(for: current) { return issue }
         if current.gradeReview?.action == "verify" {
@@ -627,16 +628,55 @@ extension AppStore {
             throw APIError.httpError(409, issue)
         }
         let source = collectionSource
+        guard let before = card(withId: cardId) else {
+            throw APIError.httpError(409, "Reload the card before saving findings.")
+        }
         let beforeImage = imageVersions[cardId] ?? 0
         let updates = try await client.saveFinding(cardId, report: report, findingID: findingID, decision: decision)
         guard isCurrent(client), source == collectionSource else { throw CancellationError() }
         if let issue = findingSaveIssue(for: cardId) {
             throw APIError.httpError(409, issue)
         }
-        if (imageVersions[cardId] ?? 0) != beforeImage {
+        guard let current = card(withId: cardId), current.imageStamp == before.imageStamp,
+              current.frontFile == before.frontFile, current.backFile == before.backFile,
+              (imageVersions[cardId] ?? 0) == beforeImage else {
             throw APIError.httpError(409, "The scan changed. Reload the findings.")
         }
         return updates
+    }
+
+    /// Recheck the displayed item at dispatch. Only the full comparison
+    /// screen can supply an explicit check of a persisted pair warning.
+    public func identityConfirmationIssue(for item: IdentityItem, checkedPair: Bool = false) -> String? {
+        guard let card = card(withId: item.id), let items = state.identityQueue?.items,
+              items.filter({ $0.id == item.id }).count == 1,
+              items.first(where: { $0.id == item.id })?.matchesDetail(item) == true,
+              !item.version.isEmpty else {
+            return "This reading changed. Reload Identify cards before confirming."
+        }
+        if let issue = card.positionIssue ?? sharedImageIssue(for: card) ?? pendingReadIssue(for: item.id) {
+            return issue
+        }
+        if item.sharedImage == true || item.pageDispute == true {
+            return item.imageHoldMessage ?? "Check who owns both images before confirming."
+        }
+        if (item.checkPair == true || card.gradeReview?.action == "verify")
+            && !(item.checkPair == true && checkedPair) {
+            return "Compare both faces before confirming this identity."
+        }
+        return nil
+    }
+
+    public func confirmIdentity(_ item: IdentityItem, fields: IdentityFields, using client: APIClient,
+                                checkedPair: Bool = false) async throws -> IdentityResult {
+        guard isCurrent(client), connectionStatus.isOnline, !Task.isCancelled else { throw CancellationError() }
+        if let issue = identityConfirmationIssue(for: item, checkedPair: checkedPair) {
+            throw APIError.httpError(409, issue)
+        }
+        let source = collectionSource
+        let reply = try await client.decideIdentity(item, decision: .confirm(fields), checkedPair: checkedPair)
+        guard isCurrent(client), source == collectionSource, !Task.isCancelled else { throw CancellationError() }
+        return reply
     }
 
     /// Quick Review confirms checklist identities in batches. Check the latest store state
