@@ -614,7 +614,7 @@ class CardOpsMixin:
 
     def _edit(self, card_id: str, change, new_code: bool = False, request_link: bool = False,
               *, title="Edited card", version=None, separate=False, mark_protected=False,
-              identity_edit=False) -> dict:
+              identity_edit=False, mark_both=False) -> dict:
         """Apply ``change`` to the row of a card and save the catalogue. Returns the row.
 
         ``new_code`` says that the card's code may have changed, and with it which cards are the same.
@@ -650,8 +650,11 @@ class CardOpsMixin:
                 rescan_center.check_separate(self.library, row, rows)
             change(row)
             protection_changed = was_protected != protection.held(row)
-            protection_updated = protection.held(row) and row["protection"] != previous_protection
-            if protection_changed or row.get("protection") == protection.MANUAL:
+            # An exchanged photo can be the only protected face on a
+            # manually held card. An unrelated edit must keep that scope.
+            broadened = mark_both and bool(row.get("protected_input_sha256") or row.get("protected_pair_sha256"))
+            protection_updated = protection.held(row) and (row["protection"] != previous_protection or broadened)
+            if protection_changed or protection_updated:
                 for field in ("protected_input_sha256", "protected_pair_sha256"):
                     if row.get(field):
                         row[field] = ""
@@ -825,7 +828,8 @@ class CardOpsMixin:
                  "Edited prices" if set(cleaned) & {*prices.PRICE_FIELDS, "value"} else "Edited card")
         mark_only = changes.keys() == {"protection"} and protection.held(cleaned)
         return self._edit(card_id, change, new_code=new_code, request_link=request_link, title=title, version=version,
-                          separate="duplicate" in cleaned, mark_protected=mark_only, identity_edit=identity_edit)
+                          separate="duplicate" in cleaned, mark_protected=mark_only, identity_edit=identity_edit,
+                          mark_both=cleaned.get("protection") == protection.MANUAL)
 
     def device_read_card(self, card_id: str, reading: dict, *, library_key: str | None = None,
                          observed: reader_images.ReadPair | None = None) -> dict:

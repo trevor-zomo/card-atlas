@@ -42,7 +42,7 @@ def mark_repeats(library, rows: list[dict], changed: set[str]) -> set[str]:
         from card_grading.page_history import deleted_owners
         if not rows or not deleted_owners(library):
             return set()
-    from card_grading.page_identity import protected_copies
+    from card_grading.page_identity import protected_copies, protected_pair_key
     marked = set()
     copies = protected_copies(library, rows, include_repeats=True, prefer=changed)
     for row in rows:
@@ -55,6 +55,9 @@ def mark_repeats(library, rows: list[dict], changed: set[str]) -> set[str]:
         # A shared front does not turn a different back into a protected source.
         if len(matches) == 1:
             row["protected_input_sha256"] = next(iter(matches))
+        elif len(matches) == 2 and set(matches) == {row.get("front_input_sha256"), row.get("back_input_sha256")}:
+            if pair_key := protected_pair_key(row):
+                row["protected_pair_sha256"] = pair_key
     return marked
 
 

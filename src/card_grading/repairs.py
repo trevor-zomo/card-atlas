@@ -417,9 +417,10 @@ def _prepare(app, options) -> Proposal:
         _check_ownership(app.library, rows, selected, sources, side, destinations)
         photos = {r["card_id"]: {s: _bytes(app.library, r, s) for s in SIDES} for r in selected}
     if options.get("photo"):
-        # A multi-card repair may replace just one missing face. Use that
-        # destination's protection setting when the photo has no physical scale.
-        declared = any(protection.held(r) for r in selected if sources[r["card_id"]] is None)
+        # Only an explicit manual hold declares the replacement photo protected
+        # when it has no physical scale. Detected or reused marks belong to
+        # existing faces, never to an independent loose retake.
+        declared = any(r.get("protection") == protection.MANUAL for r in selected if sources[r["card_id"]] is None)
         replacement = capture_quality.decode_image(options["photo"], side, source=True)
         # A retired crop can still carry the scanner marker after its catalogue hash has changed.
         with Image.open(io.BytesIO(replacement)) as source:
@@ -606,18 +607,67 @@ def _check_ownership(library: Path, rows: list[dict], selected: list[dict],
     activity.require_unshared(library, projected, involved)
 
 
+def _verified_side(library: Path, row: dict, side: str) -> bool:
+    digest = row.get(side + "_input_sha256") or ""
+    return (bool(page_identity._HEX64.fullmatch(digest))
+            and bool(page_identity._recorded(row, side) or page_identity._source(library, row, side)))
+
+
+def _known_protected_inputs(library: Path, row: dict, *, persist: dict | None = None) -> set[str] | None:
+    """Resolve the complete protected digest set of a held row when every source is verified."""
+    scoped = page_identity.protected_inputs(row)
+    if scoped is not None:
+        return scoped
+    if not protection.held(row):
+        return set()
+    if row.get("protected_input_sha256") or row.get("protected_pair_sha256"):
+        return None
+    current = set()
+    for side in SIDES:
+        if row.get(side + "_file") or row.get(side + "_input_sha256"):
+            if not _verified_side(library, row, side):
+                return None
+            current.add(row[side + "_input_sha256"])
+    if not current:
+        return None
+    try:
+        stored = page_history.decode(row.get(page_history.COLUMN) or "")
+    except page_history.CaptureError:
+        return None
+    retired = {face.raw for face in stored if face.retired}
+    journal_faces = page_history._journal(library)[0].get(page_history._binding(row), ())
+    extra_retired = [face for face in journal_faces
+                     if face.retired and face.raw not in retired and face.raw not in current]
+    if extra_retired:
+        if persist is None:
+            return None
+        # Snapshot current faces first so page_history.snapshot's prior_pages
+        # shortcut retains their crops, then carry journaled retired faces into
+        # prior_pages so protected_inputs() stays self-contained.
+        snap = dict(row)
+        page_history.remember(library, snap, retiring=())
+        known_faces = list(page_history.decode(snap.get(page_history.COLUMN) or ""))
+        for face in extra_retired:
+            if face not in known_faces:
+                known_faces.append(face)
+            retired.add(face.raw)
+        persist[page_history.COLUMN] = json.dumps(known_faces, separators=(",", ":"))
+    return current | retired
+
+
 def _protect_replacement(row: dict, side: str, incoming: bool, status: str, *,
-                         previous: dict | None = None, exchange=False) -> None:
+                         previous: dict | None = None, exchange=False,
+                         known: set[str] | None = None) -> None:
     """Pause the repaired card while transferring only the implicated source images."""
     before = previous if previous is not None else row.copy()
-    marked = page_identity.protected_inputs(before)
-    if (not protection.held(row) or status == protection.MANUAL
-            or (incoming and row["protection"] == protection.REUSED)):
+    marked = set(known) if known is not None else page_identity.protected_inputs(before)
+    if incoming and (not protection.held(row) or status == protection.MANUAL
+                     or row["protection"] == protection.REUSED):
         row["protection"] = status
     for field in ("protected_input_sha256", "protected_pair_sha256"):
         if row.get(field):
             row[field] = ""
-    if marked is None or row["protection"] == protection.MANUAL:
+    if not protection.held(row) or marked is None:
         return
     key = side + "_input_sha256"
     other = "back" if side == "front" else "front"
@@ -628,46 +678,67 @@ def _protect_replacement(row: dict, side: str, incoming: bool, status: str, *,
             return
         marked.add(row[key])
     current = {row.get(s + "_input_sha256") for s in ("front", "back")}
-    if len(marked) == 1:
-        row["protected_input_sha256"] = next(iter(marked))
-    elif marked and marked == current:
-        row["protected_pair_sha256"] = page_identity.protected_pair_key(row)
-    elif not marked:
-        # Neither input can spread this hold. A stale receipt or an older
-        # reader will still conservatively treat both as protected.
-        row["protected_pair_sha256"] = page_identity.protected_pair_key(row, transferred=True)
+    if row["protection"] != protection.MANUAL:
+        if len(marked) == 1:
+            row["protected_input_sha256"] = next(iter(marked))
+            return
+        if marked and marked == current and (pair_key := page_identity.protected_pair_key(row)):
+            row["protected_pair_sha256"] = pair_key
+            return
+        if not marked and (pair_key := page_identity.protected_pair_key(row, transferred=True)):
+            # Neither input can spread this hold. A stale receipt or an older
+            # reader will still conservatively treat both as protected.
+            row["protected_pair_sha256"] = pair_key
+            return
+    if pair_key := page_identity.protected_pair_key(row, marked=marked):
+        row["protected_input_sha256"] = "|".join(sorted(marked))
+        row["protected_pair_sha256"] = pair_key
 
 
 def _repair_sources(library, selected, proposal):
     """Move the source reference with an exchanged face. Never silently opt a card back into grading."""
     writes = {}
     key = proposal.side + "_original"
+    moved = {donor["card_id"] for donor in proposal.sources.values() if donor}
+    pre_by_id = {r["card_id"]: r for r in proposal.rows}
     for row in selected:
         if proposal.side == "back" and row.get("direct_front_only"):
             row["direct_front_only"] = ""
-        donor = proposal.sources[row["card_id"]]
+        cid = row["card_id"]
+        donor = proposal.sources[cid]
+        outgoing_moved = cid in moved
+        before = pre_by_id.get(cid, row) | {page_history.COLUMN: row.get(page_history.COLUMN, "")}
         for field in ("_backing", "_backing_sha256", "_page_pixels"):
             backing = proposal.side + field
             if row.get(backing) or (donor and donor.get(backing)):
                 row[backing] = donor.get(backing, "") if donor else ""
         digest = proposal.side + "_input_sha256"
-        before = row.copy()
         if donor:
             if row.get(digest) or capture.keeps_uploads(row) or donor.get(digest):
                 row[digest] = donor.get(digest, "")
             if row.get(key) or donor.get(key):
                 row[key] = donor.get(key) or ""
             if protection.held(donor) or protection.held(row):
-                marked = page_identity.protected_inputs(donor)
-                incoming = marked is None or donor.get(digest) in marked
-                _protect_replacement(row, proposal.side, incoming, donor.get("protection") or row["protection"],
-                                     previous=before, exchange=True)
+                if protection.held(donor):
+                    donor_marked = page_identity.protected_inputs(donor)
+                    incoming = (donor_marked is None or not _verified_side(library, donor, proposal.side)
+                                or donor.get(digest) in donor_marked)
+                else:
+                    incoming = False
+                if incoming or protection.held(row):
+                    known = (_known_protected_inputs(library, before, persist=row)
+                             if protection.held(before) and (not incoming or outgoing_moved) else None)
+                    _protect_replacement(row, proposal.side, incoming, donor.get("protection") or row["protection"],
+                                         previous=before, exchange=outgoing_moved, known=known)
         else:
             # A retake belongs to this library even if the original load did
             # not archive its pages. Keep the exact upload apart from the crop.
             row[digest] = hashlib.sha256(proposal.replacement).hexdigest()
             if proposal.protected or protection.held(row):
-                _protect_replacement(row, proposal.side, proposal.protected, protection.DETECTED, previous=before)
+                known = (_known_protected_inputs(library, before, persist=row)
+                         if protection.held(before) and (not proposal.protected or outgoing_moved) else None)
+                _protect_replacement(row, proposal.side, proposal.protected, protection.DETECTED,
+                                     previous=before, exchange=outgoing_moved, known=known)
             with Image.open(io.BytesIO(proposal.replacement)) as image:
                 suffix = capture.SOURCE_EXTENSIONS[image.format]
                 row[proposal.side + "_page_pixels"] = row[digest] + ":" + page_identity.raster(image)
@@ -796,8 +867,9 @@ def apply(app, options) -> dict:
         destinations = _destinations(app.library, rows, selected, side)
         _check_ownership(app.library, rows, selected, current, side, destinations)
         neighbors = page_history.surviving_pairs(app.library, rows, selected, current, side)
+        moved = {donor["card_id"] for donor in current.values() if donor}
         for row in selected:
-            if not current[row["card_id"]]:
+            if row["card_id"] not in moved:
                 page_history.remember(app.library, row, retiring=(side,))
             row[side + "_file"] = destinations[row["card_id"]]
         before_groups = same_card(rows)

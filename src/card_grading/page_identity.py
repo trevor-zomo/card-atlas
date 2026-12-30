@@ -279,13 +279,48 @@ class _Index:
                 if crop and key and crop != key}
 
 
-def protected_pair_key(row: dict, *, transferred=False) -> str:
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def protected_pair_key(row: dict, *, transferred=False,
+                       marked: set[str] | frozenset[str] | None = None) -> str:
     """Bind both confirmed inputs, or the two left after the last marked input moved away."""
+    if marked is not None:
+        status = row.get("protection") or ""
+        if not status:
+            return ""
+        keys = []
+        for side in SIDES:
+            key = row.get(side + "_input_sha256") or ""
+            if row.get(side + "_file") and not key:
+                return ""
+            if key and not _HEX64.fullmatch(key):
+                return ""
+            keys.append(key)
+        if not any(keys):
+            return ""
+        ordered = sorted(marked)
+        if any(not _HEX64.fullmatch(digest) for digest in ordered):
+            return ""
+        payload = f"scoped:{status}:{','.join(sorted(keys))}:{'|'.join(ordered)}"
+        return hashlib.sha256(payload.encode()).hexdigest()
     keys = [row.get(side + "_input_sha256") or "" for side in SIDES]
-    if any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in keys):
+    if any(not _HEX64.fullmatch(key) for key in keys):
         return ""
     prefix = b"transferred:" if transferred else b""
     return hashlib.sha256(prefix + "".join(sorted(keys)).encode()).hexdigest()
+
+
+def _retired_inputs(row: dict) -> set[str] | None:
+    from card_grading import page_history
+
+    text = row.get(page_history.COLUMN) or ""
+    if not text:
+        return set()
+    try:
+        return {face.raw for face in page_history.decode(text) if face.retired}
+    except page_history.CaptureError:
+        return None
 
 
 def protected_inputs(row: dict) -> set[str] | None:
@@ -294,24 +329,38 @@ def protected_inputs(row: dict) -> set[str] | None:
 
     if not protection.held(row):
         return set()
+    marked = row.get("protected_input_sha256") or ""
+    pair = row.get("protected_pair_sha256") or ""
+    if not isinstance(marked, str) or not isinstance(pair, str):
+        return None
+    if pair and _HEX64.fullmatch(pair):
+        # Scoped binding covers multi-digest sets (including retired sources),
+        # single-sided transfers, and scoped manual holds from exchanges.
+        if marked:
+            parts = marked.split("|")
+            valid = bool(parts[0]) and parts == sorted(set(parts)) and all(_HEX64.fullmatch(d) for d in parts)
+            digests = set(parts) if valid else None
+        else:
+            digests = set()
+        if digests is not None and pair == protected_pair_key(row, marked=digests):
+            current = {d for side in SIDES if (d := row.get(side + "_input_sha256") or "") and _HEX64.fullmatch(d)}
+            retired = _retired_inputs(row)
+            if retired is not None and digests <= (current | retired):
+                return digests
+            return None
     if row["protection"] == protection.MANUAL:
         return None
-    marked = row.get("protected_input_sha256")
-    pair = row.get("protected_pair_sha256")
     if pair and not marked:
         if pair == protected_pair_key(row):
             return {row[side + "_input_sha256"] for side in SIDES}
         if pair == protected_pair_key(row, transferred=True):
             return set()
-    if marked and not pair and re.fullmatch(r"[0-9a-f]{64}", marked):
+    if marked and not pair and _HEX64.fullmatch(marked):
         if any(row.get(side + "_input_sha256") == marked for side in SIDES):
             return {marked}
-        from card_grading import page_history
-        try:
-            if any(face.retired and face.raw == marked for face in page_history.decode(row.get(page_history.COLUMN))):
-                return {marked}
-        except page_history.CaptureError:
-            pass
+        retired = _retired_inputs(row)
+        if retired is not None and marked in retired:
+            return {marked}
     return None
 
 

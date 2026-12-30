@@ -2472,11 +2472,6 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                    "back_file": "", "load_id": load_id, "scanned_at": scanned_at, "dpi": "", SIZE_COLUMN: ""}
             if protected or any(p and p.protected for p in sides):
                 row["protection"] = protection.MANUAL if protected else protection.DETECTED
-                detected = [p.input_sha256 for p in sides if p and p.protected]
-                if not protected and len(detected) == 1:
-                    # The whole pair pauses, but only the observed side can
-                    # carry this detection to a different capture.
-                    row["protected_input_sha256"] = detected[0]
             if not archived and (folder_upload or index in direct or row.get("protection")):
                 _keep_sources(library, row, loaded[index], swaps[index], publish)
                 if folder_upload:
@@ -2539,6 +2534,14 @@ def _import_cards(card_scans: list[CardScan], library: Path, batch: str, fallbac
                     cut_off = True
                 elif note:
                     notes.append(f"{side}: {note}")
+            if row.get("protection") == protection.DETECTED:
+                detected = list(dict.fromkeys(p.input_sha256 for p in sides if p and p.protected and p.input_sha256))
+                if len(detected) == 1:
+                    # The whole pair pauses, but only the observed side can
+                    # carry this detection to a different capture.
+                    row["protected_input_sha256"] = detected[0]
+                elif len(detected) == 2 and (pair_key := page_identity.protected_pair_key(row)):
+                    row["protected_pair_sha256"] = pair_key
             # (a scan with a photo as its other side has no one resolution: see ``app_cards.card_dpi``)
             stated = {round(side[2]) if side[2] else "" for side in sides if side is not None and side[0] is not None}
             row["dpi"] = stated.pop() if len(stated) == 1 else ""
