@@ -260,6 +260,8 @@ def test_corroborated_isolated_glyph_variants_block_symmetrically():
         ("5_vs_6", _checklist_face("105"), _checklist_face("106")),
         ("1_vs_7", _checklist_face("101"), _checklist_face("107")),
         ("middle_digit", _checklist_face("191"), s101),
+        # Independently repeated glyphs on both cards corroborate both adjacent changes.
+        ("adjacent_two_digits", s101, _checklist_face("189")),
         ("letters_E_vs_F", _letter_card("E"), _letter_card("F")),
         ("letters_C_vs_G", _letter_card("C"), _letter_card("G")),
         ("inverted_full", inv101, inv109),
@@ -401,7 +403,6 @@ def test_adverse_local_changes_scuffs_wear_patches_edges_and_bounds_abstain():
         ("ink_bleed", s109, Image.fromarray(bleed)),
         ("pasted_patch_neg12", s101, Image.fromarray(seam_neg)),
         ("pasted_patch_pos15", s101, Image.fromarray(seam_pos)),
-        ("adjacent_two_digits", s101, _checklist_face("189")),
         ("torn_right_edge", s101, Image.fromarray(torn_edge)),
         ("missing_bottom_edge", s101.crop((0, 0, 750, 800)), s109.crop((0, 0, 750, 800))),
         ("uncorroborated_X", s101, Image.fromarray(uniq_x)),
