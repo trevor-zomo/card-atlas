@@ -19,6 +19,21 @@ struct MacReaderLaunchTests {
         return try JSONDecoder().decode(PingInfo.self, from: Data(json.utf8))
     }
 
+    @Test("A child that would inherit different credentials needs an explicit access token before launch")
+    func inheritedToken() {
+        for strict in [false, true] {
+            let blank = LocalServerLaunch(program: program, library: library, port: 8765, token: "",
+                                          shareOnLAN: false, modelURLs: "", macReaderOnly: strict)
+            let env = ["CARD_GRADING_APP_TOKEN": "test-value-only"]
+            let issue = blank.tokenIssue(in: env)
+            #expect(issue?.contains("access token") == true)
+            #expect(issue?.contains("test-value-only") == false)
+            #expect(blank.tokenIssue(in: [:]) == nil)
+            #expect(blank.tokenIssue(in: ["CARD_GRADING_APP_TOKEN": "  \n"]) == nil)
+            #expect(plan(strict).tokenIssue(in: env) == nil)
+        }
+    }
+
     @Test("No network defaults or saved sharing on a Mac reader launch")
     func arguments() {
         let reader = plan(true)

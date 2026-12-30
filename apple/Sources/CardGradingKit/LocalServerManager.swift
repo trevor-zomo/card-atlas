@@ -29,6 +29,15 @@ struct LocalServerLaunch: Equatable {
         return args
     }
 
+    func tokenIssue(in environment: [String: String]) -> String? {
+        // The Python CLI defaults to this environment value when --token is
+        // absent. Public ping would succeed but this manager could never
+        // confirm the jobs are idle before Stop, Restart, or Quit.
+        guard token.isEmpty, let inherited = environment["CARD_GRADING_APP_TOKEN"],
+              !inherited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return "The server requires an access token. Enter one under This Mac in Tools before starting."
+    }
+
     /// Match the release product path used by reader_pipe.installed(). A
     /// successful check is only a prerequisite. The server must confirm the mode.
     func readerSetupIssue(executable: (String) -> Bool) -> String? {
@@ -378,6 +387,12 @@ public final class LocalServerManager: NSObject, ObservableObject {
 
     private func launch(_ plan: LocalServerLaunch, store: AppStore) async {
         guard !Task.isCancelled, process?.isRunning != true else { return }
+        var env = ProcessInfo.processInfo.environment
+        if let issue = plan.tokenIssue(in: env) {
+            status = .error(issue)
+            appendLog(issue)
+            return
+        }
         lanURLs = Self.detectLANURLs(port: port)
         status = .starting
 
@@ -396,7 +411,6 @@ public final class LocalServerManager: NSObject, ObservableObject {
         proc.arguments = plan.arguments
 
         // Ensure Homebrew / SANE scanimage is on PATH when launched as a double-clicked .app
-        var env = ProcessInfo.processInfo.environment
         let extraPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
         let currentPath = env["PATH"] ?? ""
         let combinedPath = (extraPaths + [currentPath]).filter { !$0.isEmpty }.joined(separator: ":")
