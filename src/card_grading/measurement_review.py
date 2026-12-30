@@ -70,6 +70,7 @@ KEEP_EARLIER = ("Check the originals before raising the earlier limit. The previ
 REMEASURE_CUT = ("The preview cannot verify the paper edges and printed borders with the current checks. "
                  "Measure again using the saved scans before applying this change.")
 SITE = re.compile(r"((?:front|back) (?:top|bottom|left|right)(?:-left|-right)? (?:corner|border)) ")
+BACK_CENTRING = re.compile(r"back off centre \((\d+)/(\d+) or (\d+)/(\d+)\)")
 SCOPES = {"stale": "Older measurements", "waiting": "Waiting cards", "all": "All cards", "card": "One card"}
 
 
@@ -251,6 +252,15 @@ def _withdrawn_signals(library: Path, group: list[dict], after: dict, rows: list
             "Those readings stay in history. Only the loose scan contributes to this correction.")
 
 
+def _back_centring_grade(row: dict) -> int:
+    """Highest grade permitted by a recorded back-centering limit."""
+    worst = 0
+    for note in (row.get("condition_note") or "").split(";"):
+        if match := BACK_CENTRING.fullmatch(note.strip()):
+            worst = max(worst, int(match[1]), int(match[2]), int(match[3]), int(match[4]))
+    return condition._allowed(float(worst), condition.BACK_CENTRING_LIMITS) if worst else 10
+
+
 def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bool:
     """A tighter centering limit cannot compensate for discarded condition evidence."""
     for field in ("corner_wear", "border_marks", "condition_grade"):
@@ -268,6 +278,8 @@ def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bo
                 return True
         elif current < earlier:
             return True
+    if _back_centring_grade(old) < _back_centring_grade(new):
+        return True
     readings = _site_findings(new)
     return any(key not in readings or readings[key] < value for key, value in _site_findings(old).items())
 
@@ -460,6 +472,8 @@ def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) ->
             or any(scan.get(side + suffix) for side in ("front", "back") for suffix in (
                 "_input_sha256", "_crop_sha256", "_original"))):
         if _lost_corners(scan, after):
+            if scan is not group[0]:
+                return True
             return bool(scan.get(scan_backing.ASSESSMENT) and _verified_archive(library, group, after)
                         and not evidence_checks.joint_measurement(library, group))
         return _loses_prior_evidence([scan], after)
@@ -596,7 +610,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior,
                              verified_archive=verified_archive, withdrawn=withdrawn)
     if not blocked and ((unverified_prior and _loses_prior_evidence(scans[1:], after))
-                        or any(_weaker_condition(s, after, include_grade=_limit(s) is None) for s in scans[1:])):
+                        or any(_weaker_condition(s, after, include_grade=_limit(s) is None) for s in scans[1:])
+                        or (not verified_archive and any(_lost_corners(s, after) for s in scans[1:]))):
         blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
     sites = lost or missing_sites(new)
     hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
@@ -620,7 +635,8 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
                 blocked = blocked or "There is still too little evidence for a scan limit."
     if repair:
         blocked = REPAIR_LINK
-    if _changed_legacy_pair(library, scans) or (guided and any(not intact_measure_media(library, s) for s in scans)):
+    if (_changed_legacy_pair(library, scans)
+            or any(not intact_measure_media(library, s) and (guided or not _prior_limit(s)) for s in scans)):
         blocked = ("The saved images no longer match the earlier grading record. "
                    "Check both original files in Scan repair before measuring again.")
     reason = linked_issue.advice if linked_issue else review["limiter"]
@@ -691,7 +707,9 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
         return True
     if not group or _protected_hold(change):
         return False
-    if change.get("state") == "pending" and _changed_legacy_pair(library, group):
+    if change.get("state") == "pending" and (
+            _changed_legacy_pair(library, group)
+            or any(not intact_measure_media(library, s) and not _prior_limit(s) for s in group)):
         return True
     # The old proposal must supply its own receipts. Never borrow an omitted
     # column from a later measurement that is already in the catalogue.
@@ -704,6 +722,9 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
             if _loses_prior_evidence(group, proposed, withdrawn=withdrawn):
                 return True
         elif any(_weaker_condition(s, proposed, include_grade=_limit(s) is None) for s in group):
+            return True
+        if (any(_lost_corners(s, proposed) for s in group[1:])
+                and not _verified_archive(library, group, proposed)):
             return True
     if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
         return True
@@ -1123,12 +1144,13 @@ def unverified_inputs(library, candidates: list[dict], rows: list[dict], prior) 
         if any((row.get(k) or "") != (old.get(k) or "")
                for k in ("front_file", "back_file", "dpi", "image_revision")):
             continue
+        # Some earlier readings predate measurement receipts, and a withdrawn
+        # joint measurement may also leave a mismatching model receipt behind.
+        # Keep that digest so reopening still requires an explicit review.
+        if (digest := old.get(grader.AI_MEDIA)) and digest != grader.pair_digest(library, old):
+            row[grader.AI_MEDIA] = digest
+            held.add(cid)
         if not seal:
-            # Some earlier readings predate measurement receipts. The model
-            # receipt still binds both working files, even after its grade is gone.
-            if (digest := old.get(grader.AI_MEDIA)) and digest != grader.pair_digest(library, old):
-                row[grader.AI_MEDIA] = digest
-                held.add(cid)
             continue
         earlier = earlier_groups.get(cid, (old,))
         staying = {peer["card_id"]: peer for peer in current_groups.get(cid, (row,))}

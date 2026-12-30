@@ -851,8 +851,6 @@ def intact_measure_media(library: Path, row: dict) -> bool:
     """True unless a stored measurement or model media seal disagrees with the current working files."""
     if row.get(grader.AI_MEDIA) and row[grader.AI_MEDIA] != grader.pair_digest(library, row):
         return False
-    if protection.held(row):
-        return True
     seal = row.get(scan_backing.MEASURE_MEDIA)
     if not seal:
         return True

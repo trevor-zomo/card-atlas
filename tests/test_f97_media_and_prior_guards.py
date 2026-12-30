@@ -639,24 +639,270 @@ def test_protection_toggle_cannot_launder_tampered_media_seals(tmp_path, seal_mo
     assert _snapshot(lib) == before
 
 
-def test_protected_card_with_tampered_ai_and_measure_media_is_blocked(tmp_path):
+@pytest.mark.parametrize("has_ai", [True, False])
+def test_protected_card_with_tampered_ai_and_measure_media_is_blocked(tmp_path, has_ai):
     lib = tmp_path / "lib"
     _init_library(lib)
-    row = _measured_loose_row(lib, "Box1-0001", identified=True, has_ai=True, harsh_wear=True)
+    row = _measured_loose_row(lib, "Box1-0001", identified=True, has_ai=has_ai, harsh_wear=True)
     row["protection"] = protection.MANUAL
     app.write_catalogue(lib, [], [row])
     _tweak(lib / row["front_file"])
     before = _snapshot(lib)
     with closing(_open_app(lib)) as api:
+        st = api.state()
         for fn in (
             lambda: api.rotate_card("Box1-0001", "front", 90),
             lambda: api.swap_card("Box1-0001"),
             lambda: api.update_card("Box1-0001", {"protection": ""}),
+            lambda: api.device_read_card(
+                "Box1-0001",
+                _stage_body(lib, row) | {"front_rotation": 90},
+                library_key=st["home"]["source"]["key"],
+            ),
         ):
             with pytest.raises(app.ApiError) as err:
                 fn()
             assert err.value.status == 409
     assert _snapshot(lib) == before
+    # Unidentified protected row with tampered seal must also be rejected by identify_library(turn_images=True).
+    lib_id = tmp_path / "lib_id"
+    _init_library(lib_id)
+    row_id = _measured_loose_row(lib_id, "Box1-0001", identified=False, has_ai=has_ai, harsh_wear=True)
+    row_id["protection"] = protection.MANUAL
+    app.write_catalogue(lib_id, [], [row_id])
+    _tweak(lib_id / row_id["front_file"])
+    before_front = (lib_id / row_id["front_file"]).read_bytes()
+    with pytest.raises(identify.IdentifyError):
+        with patch.object(identify, "_identify_row", side_effect=_fake_identify_row(rot=90)):
+            identify.identify_library(lib_id, redo=True, workers=1, turn_images=True)
+    cur_id = app.read_catalogue(lib_id)[1][0]
+    assert cur_id["card_code"] == "" and cur_id["scan_grade"] == "5" and cur_id["corner_wear"] == "0.35"
+    assert cur_id[MEDIA] == row_id[MEDIA]
+    assert (lib_id / row_id["front_file"]).read_bytes() == before_front
+
+
+@pytest.mark.parametrize("layout", ["two_part_ai", "two_part_measure_only", "one_part_solo_ai"])
+def test_marking_intact_linked_peer_protected_cannot_launder_tampered_owner(tmp_path, layout):
+    lib = tmp_path / "lib"
+    _init_library(lib)
+    l1, l2 = _plain_passes(lib, clipped=False)
+    l1.update(card_id="Box1-0001", batch="Box1", status="ok", read_by="hand", card_code=CARD_CODE, **CARD)
+    l2.update(card_id="Box1-0002", batch="Box1", status="ok", read_by="hand", card_code=CARD_CODE,
+              same_as="Box1-0001", duplicate=duplicates.RESCAN, **CARD)
+    if layout == "one_part_solo_ai":
+        app_cards.measure_centering(lib, [l1], [l1])
+        targets = [l1]
+    else:
+        app_cards.measure_centering(lib, [l1, l2], [l1, l2])
+        targets = [l1, l2]
+    for r in targets:
+        r.update(condition_grade="5", scan_grade="5", corner_wear="0.35",
+                 condition_note="front top-left corner worn back 0.35 mm")
+    if layout == "one_part_solo_ai":
+        l1[MEDIA] = grader.measurement_seal(grader.measurement_source(lib, l1), l1, l1)
+    else:
+        seal = "|".join(sorted(grader.measurement_seal(grader.measurement_source(lib, r), r, r, linked=True)
+                               for r in (l1, l2)))
+        l1[MEDIA] = l2[MEDIA] = seal
+    if layout != "two_part_measure_only":
+        l1.update(ai_grade="5", ai_probs=grader.format_probs({5: 1.0}), ai_model="stub",
+                  ai_media_sha256=grader.pair_digest(lib, l1))
+        l1[grader.AI_EVIDENCE] = grader._evidence(l1, result=True)
+    app.write_catalogue(lib, [], [l1, l2])
+    _tweak(lib / l1["front_file"], delta=47)
+    with closing(_open_app(lib)) as api:
+        api.update_card("Box1-0002", {"protection": protection.MANUAL})
+        run = api.measure_card("Box1-0001")["measurement_run"]
+        assert run["protected"] == 1 and run["pending"] == run["saved"] == 0
+        with pytest.raises(app.ApiError) as err:
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=["Box1-0001"]))
+        assert err.value.status == 409
+    after_rows = app.read_catalogue(lib)[1]
+    assert evidence_checks.problem(lib, after_rows, "Box1-0001", grading=True) in {
+        scan_backing.RECHECK, scan_backing.PROTECTED_PEER,
+    }
+    after_owner = _by_id(lib)["Box1-0001"]
+    assert after_owner["scan_grade"] != "8"
+    if layout == "one_part_solo_ai":
+        assert after_owner["scan_grade"] == "5" and after_owner["corner_wear"] == "0.35"
+    if layout != "two_part_measure_only":
+        assert after_owner.get(grader.AI_MEDIA)
+
+
+@pytest.mark.parametrize("action", ["delete", "split_update", "split_bulk", "swap"])
+@pytest.mark.parametrize("has_ai", [True, False])
+def test_departing_protected_peer_cannot_launder_tampered_two_part_owner(tmp_path, action, has_ai):
+    lib = tmp_path / "lib"
+    _init_library(lib)
+    l1, l2 = _plain_passes(lib, clipped=False)
+    l1.update(card_id="Box1-0001", batch="Box1", status="ok", read_by="hand", card_code=CARD_CODE, **CARD)
+    l2.update(card_id="Box1-0002", batch="Box1", status="ok", read_by="hand", card_code=CARD_CODE,
+              same_as="Box1-0001", duplicate=duplicates.RESCAN, **CARD)
+    app_cards.measure_centering(lib, [l1, l2], [l1, l2])
+    l1.update(condition_grade="5", scan_grade="5", corner_wear="0.35",
+              condition_note="front top-left corner worn back 0.35 mm")
+    l2.update(condition_grade="5", scan_grade="5", corner_wear="0.35",
+              condition_note="front top-left corner worn back 0.35 mm")
+    seal = "|".join(sorted(grader.measurement_seal(grader.measurement_source(lib, r), r, r, linked=True)
+                           for r in (l1, l2)))
+    l1[MEDIA] = seal
+    l2["protection"] = protection.MANUAL
+    l2[MEDIA] = ""
+    if has_ai:
+        l1.update(ai_grade="5", ai_probs=grader.format_probs({5: 1.0}), ai_model="stub",
+                  ai_media_sha256=grader.pair_digest(lib, l1))
+        l1[grader.AI_EVIDENCE] = grader._evidence(l1, result=True)
+    app.write_catalogue(lib, [], [l1, l2])
+    _tweak(lib / l1["front_file"], delta=53)
+    with closing(_open_app(lib)) as api:
+        if action == "delete":
+            api.delete_card("Box1-0002")
+        elif action == "split_update":
+            api.update_card("Box1-0002", {"duplicate": duplicates.COPY})
+        elif action == "split_bulk":
+            api.decide_duplicates({"card_ids": ["Box1-0002"], "duplicate": duplicates.COPY})
+        else:
+            api.swap_card("Box1-0002")
+        run = api.measure_card("Box1-0001")["measurement_run"]
+        assert run["protected"] == 1 and run["pending"] == run["saved"] == 0
+        with pytest.raises(app.ApiError) as err:
+            measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=["Box1-0001"]))
+        assert err.value.status == 409
+    after_rows = app.read_catalogue(lib)[1]
+    assert evidence_checks.problem(lib, after_rows, "Box1-0001", grading=True) in {
+        scan_backing.RECHECK, scan_backing.PROTECTED_PEER,
+    }
+    assert _by_id(lib)["Box1-0001"]["scan_grade"] != "8"
+
+
+def _back_centered_pair(back_left: int, seed: int = 70) -> tuple[Image.Image, Image.Image]:
+    rng = np.random.default_rng(seed)
+    w, h, m = 1612, 2212, 56
+    bg = np.clip(np.array([198, 207, 215], dtype=np.int16) + rng.integers(-6, 7, size=(h, w, 3)), 0, 255).astype(
+        np.uint8)
+    front = Image.fromarray(bg.copy(), "RGB")
+    front.paste((245, 245, 238), (m, m, m + 1500, m + 2100))
+    front.paste((190, 55, 65), (m + 100, m + 100, m + 1400, m + 2000))
+    back = Image.fromarray(bg.copy(), "RGB")
+    back.paste((245, 245, 238), (m, m, m + 1500, m + 2100))
+    back.paste((65, 115, 190), (m + back_left, m + 100, m + back_left + 1200, m + 2000))
+    front.paste((50, 165, 85), (m + 672, m + 928, m + 1132, m + 1348))
+    front.paste((240, 232, 210), (m + 282, m + 1522, m + 832, m + 1662))
+    back.paste((50, 165, 85), (m + back_left + 500, m + 928, m + back_left + 960, m + 1348))
+    back.paste((240, 232, 210), (m + back_left + 120, m + 1522, m + back_left + 670, m + 1662))
+    return front, back
+
+
+@pytest.mark.parametrize("mode", ["non_guided", "guided"])
+def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, mode):
+    lib = tmp_path / "lib"
+    (lib / "images/box").mkdir(parents=True)
+    app.save_settings(lib, {"auto": False, "notify": False})
+    owner = dict(card_id=OWNER, batch="Box1", status="ok", read_by="hand", dpi="600",
+                 card_code=CODE, scanned_at="2026-01-01", note=capture.NOTE_CUT_OFF, **FIELDS)
+    peer = dict(card_id=PEER, batch="Box1", status="ok", read_by="hand", dpi="600",
+                card_code=CODE, scanned_at="2026-01-02", note=capture.NOTE_CUT_OFF, **FIELDS)
+    for i, (r, bleft) in enumerate(((owner, 274), (peer, 262)), 1):
+        front, back = _back_centered_pair(bleft, seed=70 + i)
+        for side, img in (("front", front), ("back", back)):
+            img = img.crop((0, 42, img.width, img.height)) if i == 1 else img.crop((0, 0, img.width, img.height - 42))
+            scans.mark_edge(img, "top" if i == 1 else "bottom")
+            name = f"images/box/{i}_{side}.jpg"
+            img.save(lib / name, quality=95, dpi=(600, 600), comment=img.info.get("comment", b""))
+            r[side + "_file"] = name
+    app_cards.measure_centering(lib, [owner], [owner])
+    assert owner["scan_grade"] == "8" and "back off centre (91/9" in owner["condition_note"]
+    if mode == "non_guided":
+        peer.update(same_as=OWNER, duplicate=duplicates.RESCAN)
+        app.write_catalogue(lib, [], [owner, peer])
+        with closing(_open_app(lib)) as api:
+            run = api.measure_card(OWNER)["measurement_run"]
+            assert run["protected"] == 1 and run["pending"] == run["saved"] == 0
+            with pytest.raises(app.ApiError) as err:
+                measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=[OWNER]))
+            assert err.value.status == 409
+    else:
+        app.write_catalogue(lib, [], [owner])
+        with closing(_open_app(lib)) as api:
+            sess = guided.update(api, {"action": "start", "card_ids": [OWNER]})["session"]
+            meta = rescan_center.prepare(lib, dict(batch="Box1", second_look=True,
+                                                   rescan_target=OWNER, rescan_step=sess["step"]))
+            peer.update(meta, duplicate="", same_as="")
+            cols, cur = app.read_catalogue(lib)
+            app.write_catalogue(lib, cols, cur + [peer])
+            rescan_center.join(api, app.Job("Combine", False))
+            by = _by_id(lib)
+            rescan_center.resolve(api, dict(
+                card_id=PEER, stamp=by[PEER]["scanned_at"], decision="link",
+                target_id=OWNER, target_stamp=by[OWNER]["scanned_at"], code=CODE,
+            ))
+            shown = guided.view(lib, app.read_catalogue(lib)[1])
+            assert not shown["current"].get("ok")
+            with pytest.raises(app.ApiError) as err:
+                guided.update(api, {"action": "accept", "version": shown["version"]})
+            assert err.value.status == 409
+    assert _by_id(lib)[OWNER]["scan_grade"] == "8"
+
+
+@pytest.mark.parametrize("mode", ["non_guided", "guided"])
+def test_unsealed_peer_with_input_digest_losing_corners_cannot_raise_grade(tmp_path, mode):
+    lib = tmp_path / "lib"
+    (lib / "images/box").mkdir(parents=True)
+    app.save_settings(lib, {"auto": False, "notify": False})
+    owner = dict(card_id=OWNER, batch="Box1", status="ok", read_by="hand", dpi="600",
+                 card_code=CODE, scanned_at="2026-01-01", note=capture.NOTE_CUT_OFF, **FIELDS)
+    peer = dict(card_id=PEER, batch="Box1", status="ok", read_by="hand", dpi="600",
+                card_code=CODE, scanned_at="2026-01-02", note=capture.NOTE_CUT_OFF, **FIELDS)
+    for i, r in enumerate((owner, peer), 1):
+        front, back = _textured_pair(100, seed=90 + i)
+        if i == 2:
+            # Obscure back top-right corner with black rotation fill so combined back sees 3 corners (4/3 total).
+            ImageDraw.Draw(back).polygon([(back.width - 260, 0), (back.width, 0), (back.width, 260)], fill=(0, 0, 0))
+        for side, img in (("front", front), ("back", back)):
+            img = img.crop((0, 42, img.width, img.height)) if i == 1 else img.crop((0, 0, img.width, img.height - 42))
+            scans.mark_edge(img, "top" if i == 1 else "bottom")
+            name = f"images/box/{i}_{side}.jpg"
+            img.save(lib / name, quality=95, dpi=(600, 600), comment=img.info.get("comment", b""))
+            r[side + "_file"] = name
+        r["front_input_sha256"] = hashlib.sha256((lib / r["front_file"]).read_bytes()).hexdigest()
+    app_cards.measure_centering(lib, [owner], [owner])
+    assert owner["corners_seen"] == "2" and owner["back_corners_seen"] == "2"
+    peer.update(
+        corners_seen="4", back_corners_seen="4", condition_grade="5", scan_grade="5",
+        centering_worst="50", measured_sites="",
+    )
+    peer[MEDIA] = ""
+    peer[scan_backing.ASSESSMENT] = ""
+    if mode == "non_guided":
+        peer.update(same_as=OWNER, duplicate=duplicates.RESCAN)
+        app.write_catalogue(lib, [], [owner, peer])
+        with closing(_open_app(lib)) as api:
+            run = api.measure_card(OWNER)["measurement_run"]
+            assert run["protected"] == 1 and run["pending"] == run["saved"] == 0
+            with pytest.raises(app.ApiError) as err:
+                measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=[OWNER]))
+            assert err.value.status == 409
+    else:
+        app.write_catalogue(lib, [], [owner])
+        with closing(_open_app(lib)) as api:
+            sess = guided.update(api, {"action": "start", "card_ids": [OWNER]})["session"]
+            meta = rescan_center.prepare(lib, dict(batch="Box1", second_look=True,
+                                                   rescan_target=OWNER, rescan_step=sess["step"]))
+            peer.update(meta, duplicate="", same_as="")
+            cols, cur = app.read_catalogue(lib)
+            app.write_catalogue(lib, cols, cur + [peer])
+            rescan_center.join(api, app.Job("Combine", False))
+            by = _by_id(lib)
+            rescan_center.resolve(api, dict(
+                card_id=PEER, stamp=by[PEER]["scanned_at"], decision="link",
+                target_id=OWNER, target_stamp=by[OWNER]["scanned_at"], code=CODE,
+            ))
+            shown = guided.view(lib, app.read_catalogue(lib)[1])
+            assert not shown["current"].get("ok")
+            with pytest.raises(app.ApiError) as err:
+                guided.update(api, {"action": "accept", "version": shown["version"]})
+            assert err.value.status == 409
+    assert _by_id(lib)[PEER]["scan_grade"] == "5"
 
 
 @pytest.mark.parametrize("mutation", ["add_peer", "target_kept_created", "stripped_base_after_peer_face"])

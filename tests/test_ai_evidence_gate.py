@@ -1010,7 +1010,8 @@ def test_protected_peer_only_blocks_grading_for_a_pair_dispute(api, monkeypatch,
 
     columns, (row,) = app.read_catalogue(api.library)
     row["card_code"] = ""
-    peer = row | dict(card_id="A-0002", protection=protection.MANUAL, capture_source="photo", triage="")
+    peer = (row | dict.fromkeys(app_cards.MEASURE_COLUMNS, "")
+            | dict(card_id="A-0002", protection=protection.MANUAL, capture_source="photo", triage=""))
     assert evidence_checks.problem(api.library, [row, peer], CID) == "pair"
     peer = independent_faces(api.library, peer)
     if signal == "raw":

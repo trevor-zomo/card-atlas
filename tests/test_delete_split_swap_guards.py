@@ -465,7 +465,12 @@ def test_protected_peer_departure_does_not_reaffirm_tampered_independently_seale
         if action == "delete":
             api.delete_card("Box1-0002")
         elif action == "swap":
-            api.swap_card("Box1-0002")
+            if copy_seal:
+                with pytest.raises(app.ApiError) as err:
+                    api.swap_card("Box1-0002")
+                assert err.value.status == 409
+            else:
+                api.swap_card("Box1-0002")
         elif action == "split_update":
             api.update_card("Box1-0002", {"duplicate": duplicates.COPY})
         else:

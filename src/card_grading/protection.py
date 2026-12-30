@@ -358,7 +358,8 @@ def derived_peers(library, rows: list[dict], newly_protected: set[str], *,
         for member in surviving:
             if not _has_measurement_or_grade(member):
                 continue
-            if _derived_from_blocked(library, member, blocked_prior, surviving, blocked_ids):
+            if _derived_from_blocked(library, member, blocked_prior, surviving, blocked_ids,
+                                     preserve_tampered_own=True):
                 derived.add(member["card_id"])
     return derived
 
