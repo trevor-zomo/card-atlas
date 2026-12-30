@@ -81,6 +81,35 @@ def measured_targets(rows: list[dict], changed: set[str], shared_before: set[str
     return measured
 
 
+def broken_reader_groups(library: Path, rows: list[dict], selected: set[str]) -> set[str]:
+    """A missing pass at the start of a read cannot become its accepted baseline.
+
+    Check only existing members of the selected physical copies. A pending
+    directed rescan names its comparison card separately. Printing matches
+    and unrelated copies do not participate.
+    """
+    groups = duplicates.copy_groups(rows)
+    checking = {cid for cid in selected if cid in groups}
+    if not checking:
+        return set()
+    broken: set[str] = set()
+    for row in rows:
+        cid = row["card_id"]
+        group = groups.get(cid)
+        if not group or group.isdisjoint(checking) or cid in broken:
+            continue
+        if reader_images.managed_pair(row):
+            problem = bool(reader_images.working_pair_issue(library, row))
+        else:
+            # Older and front-only records may legitimately have no back.
+            problem = (not intact_sources(library, row)
+                       or any(reader_images.file_state(library.resolve(), path)[0] != "file"
+                              for key in ("front_file", "back_file") if (path := row.get(key))))
+        if problem:
+            broken.update(group)
+    return broken
+
+
 def require_reader_pages(library: Path, rows: list[dict], subjects: set[str]) -> None:
     """Distinct working files can still carry the same page with conflicting partners."""
     if subjects & identify_media.disputed_pages(library, rows):

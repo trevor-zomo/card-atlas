@@ -1003,6 +1003,9 @@ class CardOpsMixin:
                 return self._card_result(row, rows)
             if capture.pair_flagged(row):
                 raise ApiError(capture_quality.PAIR, HTTPStatus.CONFLICT)
+            if identity_review.broken_reader_groups(self.library, rows, {card_id}):
+                raise ApiError("Check the images and originals for every linked scan before saving this reading.",
+                               HTTPStatus.CONFLICT)
             if not intact_sources(self.library, row):
                 raise ApiError("Restore both original images before saving this reading.", HTTPStatus.CONFLICT)
             if card_id in identity_drafts.held_ids(self.library, [row]):
