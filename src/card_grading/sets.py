@@ -43,7 +43,6 @@ import contextlib
 import csv
 import datetime
 import difflib
-import json
 import operator
 import os
 import re
@@ -56,7 +55,7 @@ from collections.abc import Iterable
 from functools import lru_cache
 from pathlib import Path
 
-from card_grading import capture, duplicates, identify, identity_drafts, pricedb, prices, scans
+from card_grading import capture, duplicates, identify, identify_media, identity_drafts, pricedb, prices, scans
 from card_grading.capture import CATALOGUE_FILE, catalogue_lock, read_catalogue
 from card_grading.loads import load_key
 
@@ -879,11 +878,12 @@ def _load_sets(rows: list[dict], checklist: Checklist) -> dict[tuple[str, str], 
     """Compute dominant feeder-load sets from already ownership-filtered rows."""
     from card_grading import match_evidence
 
+    held = duplicates.linked_owners(rows, {r["card_id"] for r in rows if match_evidence.pair_hold(r)})
     counted: dict[tuple[str, str], dict[tuple[str, str], int]] = {}
     for row in rows:
         if (row.get("card_code") and prices._key(row)[:2] in checklist.sets and not _unlisted_read(row, checklist)
-                and not product_warning(row, checklist) and not _repeated_image(row)
-                and not capture.pair_flagged(row) and not match_evidence.pair_hold(row)):
+                and not product_warning(row, checklist)
+                and not capture.pair_flagged(row) and row["card_id"] not in held):
             of_load = counted.setdefault(load_key(row), {})
             of_set = (row.get("year") or "", row.get("brand") or "")
             of_load[of_set] = of_load.get(of_set, 0) + 1
@@ -898,13 +898,9 @@ def _load_sets(rows: list[dict], checklist: Checklist) -> dict[tuple[str, str], 
 def load_sets(rows: list[dict], checklist: Checklist, *,
               library: Path | None = None) -> dict[tuple[str, str], tuple[str, str]]:
     """For every feeder load that is mostly of one set of the checklist: the year and the maker of that set."""
-    from card_grading import match_evidence
-
     root = library if library is not None else getattr(checklist, "library", None)
     probed = _probe_rows(rows)
     held = _held_for_check(root, probed, None, include_drafts=False)
-    if pair_held := {row["card_id"] for row in probed if match_evidence.pair_hold(row)}:
-        held |= duplicates.linked_owners(probed, pair_held)
     return _load_sets([row for row in probed if row["card_id"] not in held], checklist)
 
 
@@ -1062,71 +1058,6 @@ def _probe_rows(rows: list[dict]) -> list[dict]:
             for i, row in enumerate(rows)]
 
 
-def _repeated_image(row: dict) -> bool:
-    """True when one row reuses the same image path, original path, or media digest on both sides."""
-    from card_grading import confidence
-
-    if confidence.repeated_image(row):
-        return True
-    front, back = (row.get(side + "_original") or "" for side in ("front", "back"))
-    if not front or not back:
-        return False
-    return (unicodedata.normalize("NFD", os.path.normpath(front)).casefold()
-            == unicodedata.normalize("NFD", os.path.normpath(back)).casefold())
-
-
-def _same_card_original_aliases(root: Path, rows: list[dict]) -> set[str]:
-    """Catch a single row whose front_original and back_original resolve to the same file."""
-    from card_grading import activity
-
-    identities: dict[Path, tuple] = {}
-    held: set[str] = set()
-    for row in rows:
-        front, back = row.get("front_original") or "", row.get("back_original") or ""
-        if not front or not back:
-            continue
-        keys = []
-        for raw in (front, back):
-            names = activity._names(root, "", raw)
-            if not names:
-                break
-            name = names[0][0]
-            if name not in identities:
-                identities[name] = activity._file_identity(root, name)
-            keys.append(identities[name])
-        if len(keys) == 2 and keys[0] == keys[1]:
-            held.add(row["card_id"])
-    return held
-
-
-def _disputed_pages(root: Path, probed: list[dict], counts: Counter[str]) -> set[str]:
-    """Archived page disputes (including re-wrapped originals and page history) and reused recovery crops."""
-    from card_grading import evidence_checks, page_identity
-
-    if not probed:
-        return set()
-    aliases: dict[str, str] = {}
-    if any(count > 1 for count in counts.values()):
-        seen: set[str] = set()
-        unique_rows: list[dict] = []
-        for index, row in enumerate(probed):
-            cid = row["card_id"]
-            if cid in seen:
-                synth = f"\0dup/{index}"
-                aliases[synth] = cid
-                unique_rows.append(row | {"card_id": synth})
-            else:
-                seen.add(cid)
-                unique_rows.append(row)
-    else:
-        unique_rows = probed
-    disputed, _ = page_identity.review(root, unique_rows)
-    reused = {cid for cid, _ in evidence_checks.reused_photos(root, unique_rows)}
-    if not aliases:
-        return disputed | reused
-    return {aliases.get(cid, cid) for cid in disputed | reused}
-
-
 def _path_stamp(root: Path, rel: str) -> tuple:
     """Stat-only media state matching reader_images.file_state path boundaries without hashing bytes."""
     if not rel:
@@ -1204,14 +1135,14 @@ def _held_for_check(library: Path | None, rows: list[dict], batch: str | None, *
     groups = duplicates.copy_groups(probed)
     counts = Counter(row["card_id"] for row in probed)
     held = {cid for cid, count in counts.items() if count > 1}
-    held.update(row["card_id"] for row in probed if _repeated_image(row) or capture.pair_flagged(row))
+    held.update(row["card_id"] for row in probed if capture.pair_flagged(row))
     if library is None:
+        held.update(row["card_id"] for row in probed if identify_media.repeated_image(row))
         held.update(_lexical_shared_images(probed))
     else:
         root = library.resolve()
         held.update(activity.shared_images(root, probed))
-        held.update(_same_card_original_aliases(root, probed))
-        held.update(_disputed_pages(root, probed, counts))
+        held.update(identify_media.disputed_pages(root, probed))
         if groups:
             held.update(copy_positions.Positions(root, probed).blocked)
         if include_drafts:
@@ -1251,7 +1182,7 @@ def _evaluate_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | N
                    root: Path | None = None) -> tuple[dict[int, dict], dict[str, tuple]]:
     from card_grading import reader_images
 
-    of_loads = _load_sets([row for i, row in enumerate(rows) if _row_key(row, i) not in held], checklist)
+    of_loads = _load_sets([row for row in _probe_rows(rows) if row["card_id"] not in held], checklist)
     proposed: dict[int, dict] = {}
     observed_stamps: dict[str, tuple] = {}
     for index, row in enumerate(rows):
@@ -1339,7 +1270,7 @@ def check_rows(rows: list[dict], checklist: Checklist, rules: list[dict] | None 
 def check_library(library: Path, *, lock=None, batch: str | None = None,
                   extra_columns: Iterable[str] = ()) -> int:
     """Read and publish under the library lock, with slow list matching outside it."""
-    from card_grading import activity, catalogue, measurement_review, offline, reader_images
+    from card_grading import catalogue, measurement_review, offline, reader_images
 
     path = library / CATALOGUE_FILE
     root = library.resolve()
@@ -1402,26 +1333,7 @@ def check_library(library: Path, *, lock=None, batch: str | None = None,
         def prepare_commit(db):
             if catalogue._get_meta(db).get("revision", "") != revision:
                 raise _CheckRetry
-            old = {cid: json.loads(raw)
-                   for raw_cid, raw in db.execute("SELECT card_id, data_json FROM cards ORDER BY seq")
-                   if (cid := (raw_cid or "").strip())}
-            counts = Counter((row.get("card_id") or "").strip() for row in working)
-            new = {cid: row for row in working if (cid := (row.get("card_id") or "").strip())}
-            deltas: dict[str, dict[str, list[str]]] = {}
-            for before, after in zip(snapshot, working, strict=True):
-                cid = (before.get("card_id") or "").strip()
-                if not cid or cid != (after.get("card_id") or "").strip() or counts[cid] != 1:
-                    continue
-                a, b = activity._sparse(old.get(cid, {})), activity._sparse(new.get(cid, {}))
-                if a != b:
-                    deltas[cid] = {k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys())
-                                   if a.get(k) != b.get(k)}
-            requests = measurement_review.edited_requests(library, db, old, new, deltas)
-            for cid, record in requests.items():
-                if record is None:
-                    measurement_review.clear_requests(db, [cid])
-                else:
-                    measurement_review.save_record(db, cid, record)
+            measurement_review.update_requests(library, db, snapshot, working)
 
         def verify_files():
             if (catalogue._mirror_hash(path) != mirror or offline.signature(library) != guide

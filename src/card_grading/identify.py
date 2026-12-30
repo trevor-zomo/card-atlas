@@ -804,6 +804,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         grader,
         identity_review,
         match_evidence,
+        measurement_review,
         prices,
         reader_images,
         sets,
@@ -884,7 +885,7 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                 mirror = catalogue._mirror_hash(catalogue_path)
                 shared_now, held_now = identify_media.holds(library, current)
                 immutable = held_now
-                of_loads = sets.load_sets([row for row in current if row["card_id"] not in held_now], checklist)
+                of_loads = sets._load_sets([row for row in current if row["card_id"] not in held_now], checklist)
                 applied: dict[str, dict] = {}
                 turns: dict[str, dict[str, int]] = {}
                 turn_seen: dict[str, dict[str, str]] = {}
@@ -1043,7 +1044,10 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         if any(peer_photos.get(cid) != digest for cid, digest in linked_versions.items()):
             raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
         if to_measure:
-            app_cards.remeasure_groups(library, current, to_measure, turned_groups=approvals)
+            keep = {old["card_id"] for old, new in zip(before, current, strict=True)
+                    if old["card_id"] in to_measure and old["card_id"] not in turns and duplicates.original(old)
+                    and measurement_review.independent_review(library, old, new)}
+            app_cards.remeasure_groups(library, current, to_measure, turned_groups=approvals, preserve=keep)
 
         def filled(row: dict) -> dict:
             return {column: value for column, value in row.items() if value}
@@ -1082,7 +1086,13 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                         if rel not in turned_digests and (state, digest) != (exp_state, exp_digest):
                             raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
 
+                # A peer's original can be restored during recognition or even
+                # during publication. Recompute the load using the full index.
+                if identify_media.disputed_pages(library, current) - immutable:
+                    raise catalogue.CatalogueChanged("Scan pairing changed during identification. Review both sides.")
+
             def finalize(db) -> None:
+                measurement_review.update_requests(library, db, before, current)
                 if turns:
                     db.execute("DELETE FROM image_recovery")
 

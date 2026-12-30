@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -284,8 +285,83 @@ def check_observed(library: Path, row: dict, observed: Observed | None) -> tuple
     return True, expected
 
 
+def repeated_image(row: dict) -> bool:
+    """True when one row reuses the same image path, original path, or media digest on both sides."""
+    from card_grading import confidence
+
+    if confidence.repeated_image(row):
+        return True
+    front, back = (row.get(side + "_original") or "" for side in ("front", "back"))
+    if not front or not back:
+        return False
+    return (unicodedata.normalize("NFD", os.path.normpath(front)).casefold()
+            == unicodedata.normalize("NFD", os.path.normpath(back)).casefold())
+
+
+def _same_card_original_aliases(root: Path, rows: list[dict]) -> set[str]:
+    """Catch a single row whose front_original and back_original resolve to the same file."""
+    from card_grading import activity
+
+    identities: dict[Path, tuple] = {}
+    held: set[str] = set()
+    for row in rows:
+        front, back = row.get("front_original") or "", row.get("back_original") or ""
+        if not front or not back:
+            continue
+        keys = []
+        for raw in (front, back):
+            names = activity._names(root, "", raw)
+            if not names:
+                break
+            name = names[0][0]
+            if name not in identities:
+                identities[name] = activity._file_identity(root, name)
+            keys.append(identities[name])
+        if len(keys) == 2 and keys[0] == keys[1]:
+            held.add(row["card_id"])
+    return held
+
+
+def _disputed_pages(root: Path, probed: list[dict], counts: Counter[str]) -> set[str]:
+    """Archived page disputes (including re-wrapped originals and page history) and reused recovery crops."""
+    from card_grading import evidence_checks, page_identity
+
+    if not probed:
+        return set()
+    aliases: dict[str, str] = {}
+    if any(count > 1 for count in counts.values()):
+        seen: set[str] = set()
+        unique_rows: list[dict] = []
+        for index, row in enumerate(probed):
+            cid = row["card_id"]
+            if cid in seen:
+                synth = f"\0dup/{index}"
+                aliases[synth] = cid
+                unique_rows.append(row | {"card_id": synth})
+            else:
+                seen.add(cid)
+                unique_rows.append(row)
+    else:
+        unique_rows = probed
+    disputed, _ = page_identity.review(root, unique_rows)
+    reused = {cid for cid, _ in evidence_checks.reused_photos(root, unique_rows)}
+    if not aliases:
+        return disputed | reused
+    return {aliases.get(cid, cid) for cid in disputed | reused}
+
+
+def disputed_pages(library: Path, rows: list[dict]) -> set[str]:
+    """Use the full catalogue, even when only one batch is being read or corrected."""
+    root = library.resolve()
+    counts = Counter(row["card_id"] for row in rows)
+    disputed = {row["card_id"] for row in rows if repeated_image(row)}
+    disputed.update(_same_card_original_aliases(root, rows))
+    disputed.update(_disputed_pages(root, rows, counts))
+    return duplicates.linked_owners(rows, disputed)
+
+
 def holds(library: Path, rows: list[dict]) -> tuple[set[str], set[str]]:
-    """Return ``(shared_peers, held_all)`` across direct shares, drafts, duplicates, and linked peers."""
+    """Return shared owners and all holds, including disputed pages, drafts and linked peers."""
     from card_grading import activity, copy_positions
 
     direct_shared = activity.shared_images(library, rows)
@@ -297,4 +373,4 @@ def holds(library: Path, rows: list[dict]) -> tuple[set[str], set[str]]:
     if any(row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN or row.get(duplicates.MOVED_COLUMN)
            for row in rows):
         position_held = duplicates.linked_owners(rows, set(copy_positions.Positions(library, rows).blocked))
-    return shared_peers, shared_peers | dup_ids | draft_held | position_held
+    return shared_peers, shared_peers | dup_ids | draft_held | position_held | disputed_pages(library, rows)

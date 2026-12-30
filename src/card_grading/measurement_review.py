@@ -757,6 +757,32 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
     return changes
 
 
+def update_requests(library: Path, db, snapshot: list[dict], current: list[dict]) -> None:
+    """Migrate surviving holds during an ordered, non-Activity identity rewrite inside its transaction."""
+    if not db.execute("SELECT 1 FROM rescan_queue LIMIT 1").fetchone():
+        return
+    old = {cid: json.loads(raw)
+           for raw_cid, raw in db.execute("SELECT card_id, data_json FROM cards ORDER BY seq")
+           if (cid := (raw_cid or "").strip())}
+    counts = Counter((row.get("card_id") or "").strip() for row in current)
+    new = {cid: row for row in current if (cid := (row.get("card_id") or "").strip())}
+    deltas: dict[str, dict[str, list[str]]] = {}
+    for before, after in zip(snapshot, current, strict=True):
+        cid = (before.get("card_id") or "").strip()
+        if not cid or cid != (after.get("card_id") or "").strip() or counts[cid] != 1:
+            continue
+        a, b = activity._sparse(old.get(cid, {})), activity._sparse(new.get(cid, {}))
+        if a != b:
+            deltas[cid] = {k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys())
+                           if a.get(k) != b.get(k)}
+    requests = edited_requests(library, db, old, new, deltas)
+    for cid, record in requests.items():
+        if record is None:
+            clear_requests(db, [cid])
+        else:
+            save_record(db, cid, record)
+
+
 def clear_requests(db, card_ids) -> None:
     """Remove outdated scan requests as part of the same reversible card edit."""
     for cid in set(card_ids):
