@@ -262,6 +262,11 @@ def for_review(row: dict, hold: str = "") -> dict:
         # protected or reuse readings that may come from a holder.
         return (row | dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
                 | {scan_backing.RECHECK: hold})
+    if hold in scan_backing.UNBOUND_FRAME_RECHECKS:
+        # Preserve the earlier report of wear as a warning. An unbound
+        # reading cannot establish counts, a ratio or an intact corner.
+        fields = dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")
+        return row | fields | {scan_backing.RECHECK: hold, "corner_wear": row.get("corner_wear") or ""}
     if disputed := scan_backing.FRAME_RECHECKS.get(hold):
         # An outline that may be a scanner bed or a printed frame cannot
         # supply current corner counts, even if the old row recorded four.

@@ -339,6 +339,7 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         participants = Counter(groups.values())
         measured, actual, linked, disputed = {}, {}, {}, {}
         pending_single: set[str] = set()
+        unverified: set[str] = set()
         for row in rows:
             cid = row["card_id"]
             if cid not in groups:
@@ -373,7 +374,8 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                 # after a new peer joins. Keep the group on hold above,
                 # without re-running its individual measurement as legacy.
                 legacy = legacy or len(parts) not in (1, participants[root])
-                if not key:
+                if not key or key not in parts:
+                    unverified.add(root)
                     blocked.setdefault(root, scan_backing.RECHECK)
                 actual.setdefault(root, set()).add(key)
             elif edge_review.loose_scan_pair(row) and (row.get("corners_seen") or row.get(grader.AI_MEDIA)):
@@ -412,11 +414,16 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
                     blocked[root] = scan_backing.RECHECK
                     if faces := findings & {"front", "back"}:
                         disputed.setdefault(root, set()).update(faces)
-        for root, faces in disputed.items():
-            blocked[root] = next(key for key, sides in scan_backing.FRAME_RECHECKS.items() if sides == faces)
         for root, keys in measured.items():
             if keys != actual[root]:
+                unverified.add(root)
                 blocked.setdefault(root, scan_backing.RECHECK)
+        # The receipt binds both faces. Narrow a hold to just the disputed
+        # frame only if the rest of the saved assessment is still accounted for.
+        for root, faces in disputed.items():
+            if blocked.get(root) == scan_backing.RECHECK:
+                reasons = scan_backing.UNBOUND_FRAME_RECHECKS if root in unverified else scan_backing.OUTLINE_RECHECKS
+                blocked[root] = next(key for key, sides in reasons.items() if sides == faces)
         # A label that predates the current editor may have left a joint
         # result on the loose scan. Require the remaining evidence to stand
         # alone even before the operator separates or deletes the repeat.

@@ -99,6 +99,9 @@ def test_bad_media_stamp_cannot_keep_false_centering_visible(tmp_path, malformed
     row[scan_backing.MEASURE_MEDIA] = {"list": [token], "number": 12, "duplicate": token + "|" + token,
                                        "trailing": token + "|"}[malformed]
     holds = evidence_checks.holds(tmp_path, [row], grading=True)
-    assert holds == {"ws1": "front_frame_recheck"}
+    assert holds == {"ws1": "front_frame_source_recheck"}
+    assert scan_backing.FRAME_RECHECKS[holds["ws1"]] == {"front"}
     shown = app_cards.card_view(row, hold=holds["ws1"])
+    assert not shown["corners_seen"] and not shown["back_corners_seen"]
+    assert shown["grade_review"]["ai_paused"] and not shown["scan_grade"]
     assert not shown["centering_worst"] and not shown["centering_left_right"]

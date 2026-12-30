@@ -54,11 +54,19 @@ UNCLEAR_MARGIN = "backing_clearance_review"
 RETURN_REVIEW = "submission_evidence_review"
 # A new conflict in a rechecked historical image withdraws that face's
 # saved ratios and tip counts from the current view. History remains intact.
-FRAME_RECHECKS = {
+OUTLINE_RECHECKS = {
     "front_frame_recheck": {"front"},
     "back_frame_recheck": {"back"},
     "both_frames_recheck": {"front", "back"},
 }
+# A frame finding still identifies which outline needs inspection when
+# the entire measurement has also lost its source binding.
+UNBOUND_FRAME_RECHECKS = {
+    "front_frame_source_recheck": {"front"},
+    "back_frame_source_recheck": {"back"},
+    "both_frames_source_recheck": {"front", "back"},
+}
+FRAME_RECHECKS = OUTLINE_RECHECKS | UNBOUND_FRAME_RECHECKS
 MEASUREMENT_RECHECKS = (RECHECK, PROTECTED_PEER, *FRAME_RECHECKS)
 PROJECTION_HOLDS = (*MEASUREMENT_RECHECKS, REPEATED_MARGIN, UNCLEAR_MARGIN, RETURN_REVIEW)
 RETURN_ADVICE = "Check the physical copy and the original PSA submission in Card history before grading."
@@ -84,6 +92,9 @@ def review_advice(row: dict) -> str:
     if row.get(RECHECK) == PROTECTED_PEER:
         return ("A linked image is protected. Measure the saved loose-card images again "
                 "to confirm which observations belong to them.")
+    if row.get(RECHECK) in UNBOUND_FRAME_RECHECKS:
+        return (FRAME_ADVICE + " The saved result could not be verified against the images. "
+                "Check both original faces and measure again.")
     if row.get(RECHECK) in FRAME_RECHECKS:
         return FRAME_ADVICE + " Measure again to review any change."
     if row.get(RECHECK):
