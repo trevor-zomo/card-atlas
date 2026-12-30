@@ -585,6 +585,7 @@ class CardOpsMixin:
                 copy_positions.check_change(self.library, rows, {card_id})
             was_triage = row.get(TRIAGE_COLUMN)
             before = same_card(rows)
+            prior = {s["card_id"]: dict(s) for s in before.get(card_id, ()) if duplicates.original(s)}
             before_quotes = {other["card_id"]: _guide_quote(other) for other in before.get(card_id, [row])}
             was_cut = capture.is_cut_off(row)
             was_disputed = capture.pair_flagged(row)
@@ -631,7 +632,15 @@ class CardOpsMixin:
             if changed_groups:
                 changed_ids = {r["card_id"] for r in changed_groups}
                 shared_before = activity.shared_images(self.library, rows)
-                remeasure_groups(self.library, rows, changed_ids)
+                # Keep the original's active single-scan check when the changed
+                # peer never supplied it. Never restore withdrawn measurements.
+                keep = {r["card_id"] for r in changed_groups
+                        if (old := prior.get(r["card_id"])) and r["card_id"] not in shared_before
+                        and not protection.held(r) and not capture.pair_flagged(r)
+                        and "|" not in (r.get(scan_backing.MEASURE_MEDIA) or "")
+                        and measurement_review.row_binding(old) == measurement_review.row_binding(r)
+                        and measurement_review.independent_review(self.library, old)}
+                remeasure_groups(self.library, rows, changed_ids, preserve=keep)
                 measured = identity_review.measured_targets(rows, changed_ids, shared_before)
             repriced = {
                 other["card_id"] for other in after.get(card_id, [row])

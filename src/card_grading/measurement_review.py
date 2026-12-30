@@ -659,6 +659,28 @@ def save_record(db, cid: str, record: dict) -> None:
     db.execute("INSERT OR REPLACE INTO rescan_queue VALUES (?, ?)", (cid, json.dumps(record)))
 
 
+def _request_members(ctx: _QueueContext, cid: str, record: dict):
+    """Recover the contributing IDs from a legacy decision before assuming all peers supplied it."""
+    if "group" in record:
+        return record["group"]
+    entry = _request_run(ctx, cid, record)
+    source = entry[1].get("before") if entry else None
+    if isinstance(source, dict) and cid in source:
+        return list(source)
+    if record.get("manual") and not record.get("hold_run"):
+        return [cid]
+    return None
+
+
+def independent_review(library: Path, row: dict) -> bool:
+    """A peer edit cannot approve a pending check on the untouched original."""
+    cid = row["card_id"]
+    record = queue_records(library).get(cid)
+    return bool(record and record.get("reason") and not record.get("manual")
+                and _request_members(record._context, cid, record) == [cid]
+                and active(row, record, library=library, group=[row], cached=False))
+
+
 def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> dict[str, dict | None]:
     """Plan queue changes against the pre-edit catalogue. Activity saves their exact undo records."""
     def original(row):
@@ -686,15 +708,14 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
         return {}
     records = {cid: _decision_data(raw, dict) for cid, raw in db.execute("SELECT card_id, record FROM rescan_queue")
                if cid in affected and cid in old and cid in new}
-    # A bare request predates membership checks. After detaching a pass its
-    # empty revision could match the original's new single-pass measurement.
+    ctx = _queue_context(library, records, db=db)
     changes = {}
     for cid, rec in records.items():
         if not rec.get("reason"):
             continue
-        members = rec.get("group")
-        # Older requests have no member list. An already-protected peer
-        # could not have supplied the parent's earlier physical measurements.
+        members = _request_members(ctx, cid, rec)
+        # An unbound older request cannot show which loose peers supplied
+        # the measurement. A previously protected one cannot have done so.
         if cid in protected:
             touched = protected[cid]
             contributors = ({key for key in members if isinstance(key, str)} if isinstance(members, list)
@@ -707,7 +728,6 @@ def edited_requests(library: Path, db, old: dict, new: dict, deltas: dict) -> di
                   if cid in relabelled and cid not in changes and rec.get("reason")}
     if not candidates:
         return changes
-    ctx = _queue_context(library, candidates, db=db)
     previous, current = _groups(list(old.values())), _groups(list(new.values()))
     for cid, rec in candidates.items():
         entry = _request_run(ctx, cid, rec)
