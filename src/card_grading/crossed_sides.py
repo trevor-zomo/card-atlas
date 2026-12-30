@@ -8,6 +8,8 @@ or belong to the same physical card.
 from __future__ import annotations
 
 import math
+from functools import lru_cache
+from itertools import product
 
 import cv2
 import numpy as np
@@ -20,6 +22,10 @@ MIN_SIDE = 32
 BLUR_SIGMA = 1.2
 BORDER_TRIM = 0.08
 NEAR_SQUARE_RATIO = 0.88
+# Isotropic rescaling hypothesis for uniformly tight-cropped (or loose-surround) passes.
+# Combined with [MIN_SINGULAR_VALUE, MAX_SINGULAR_VALUE] = [0.9, 1.1], 0.86 overlaps
+# 1.0 cleanly (<= 4.5% per side) and covers ~4%-12% per-side tight crops without upsampling.
+TIGHT_CROP_SCALE = 0.86
 
 SUBTEMPLATE_WIDTH = 0.60
 SUBTEMPLATE_HEIGHT = 0.50
@@ -451,7 +457,7 @@ def _refine_skew_warps(
     cx: float,
     cy: float,
 ) -> list[np.ndarray]:
-    """Straight-side-only bounded-skew refinement (rigid Euclidean + Euclidean-seeded affine)."""
+    """Straight-side-only bounded-skew refinement (rigid Euclidean + bounded affine)."""
     coarse_ok = lambda w: _valid_skew_affine(  # noqa: E731
         w, tx0, ty0, cx, cy,
         max_angle_deg=_COARSE_STRAIGHT_SKEW_DEG, min_sv=_COARSE_MIN_SV,
@@ -468,6 +474,11 @@ def _refine_skew_warps(
             )
             if seeded is not None and _valid_skew_affine(seeded, tx0, ty0, cx, cy):
                 warps.append(seeded)
+            affine = _ecc_coarse_to_fine(
+                fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok
+            )
+            if affine is not None and _valid_skew_affine(affine, tx0, ty0, cx, cy):
+                warps.append(affine)
         return warps
     affine = _ecc_coarse_to_fine(fixed_ch, moving_ch, tx0, ty0, motion=cv2.MOTION_AFFINE, coarse_valid=coarse_ok)
     return [affine] if affine is not None and _valid_skew_affine(affine, tx0, ty0, cx, cy) else []
@@ -574,91 +585,56 @@ def _straight_precludes_swap(first: np.ndarray, other: np.ndarray) -> bool:
     return False
 
 
-def _detail_eligible(hp_quad: _Quad) -> bool:
-    """Fast whole-interior pre-screen before running high-pass matching."""
-    min_global_rms = MIN_DETAIL_RMS_LAB * math.sqrt(MIN_OVERLAP_AREA)
-    min_global_struct = MIN_DETAIL_STRUCTURE * 0.5
-    min_global_autocorr = MIN_DETAIL_AUTOCORR * 0.6
-    for arr, _ in hp_quad:
-        if _rms_lab(arr.reshape(-1, 3)) < min_global_rms:
-            return False
-        if _lag_autocorr(arr) < min_global_autocorr:
-            return False
-        if _structure_min_grad(arr, np.ones(arr.shape[:2], dtype=bool)) < min_global_struct:
-            return False
-    return True
+_Mode = tuple[str, str, str, str]
+_STD_MODE: _Mode = ("std", "std", "std", "std")
+_PAST_SQUARE_RATIO_DIFF = 0.04
 
 
-def _quad_is_crossed_with(
-    quad: _Quad,
-    *,
-    sim,
-    min_cross_score: float,
-    min_margin: float,
-    skew_sim,
-) -> tuple[bool, bool]:
-    """Return (is_crossed, aligned_not_crossed) symmetrically across both sides."""
-    fa, ba, fb, bb = quad
-    cross_ab = sim(fa, bb)
-    if cross_ab is None or cross_ab < min_cross_score:
-        return False, False
-    cross_ba = sim(ba, fb)
-    if cross_ba is None or cross_ba < min_cross_score:
-        return False, False
-    min_cross = min(cross_ab, cross_ba)
-
-    straight_f = sim(fa, fb)
-    if straight_f is None:
-        return False, False
-    if min_cross - straight_f < min_margin:
-        return False, True
-    straight_b = sim(ba, bb)
-    if straight_b is None:
-        return False, False
-    if min_cross - straight_b < min_margin:
-        return False, True
-
-    skew_f = skew_sim(fa, fb)
-    if skew_f is None:
-        return False, False
-    if min_cross - skew_f < min_margin:
-        return False, True
-    skew_b = skew_sim(ba, bb)
-    if skew_b is None:
-        return False, False
-    if min_cross - skew_b < min_margin:
-        return False, True
-    return True, False
+def _unrefined_best_turn(first: np.ndarray, other: np.ndarray) -> tuple[float, int] | None:
+    """Best unrefined integer-translation score and turn across 0 and 180 degrees."""
+    best: tuple[float, int] | None = None
+    for k in (0, 2):
+        ab = _candidate_offsets(first, np.ascontiguousarray(np.rot90(other, k)))
+        if not ab:
+            continue
+        ba = _candidate_offsets(other, np.ascontiguousarray(np.rot90(first, -k)))
+        if not ba:
+            continue
+        score = 0.5 * (ab[0][2] + ba[0][2])
+        if best is None or score > best[0]:
+            best = (score, k)
+    return best
 
 
-def _quad_is_straight_with(
-    quad: _Quad,
-    *,
-    sim,
-    skew_sim,
-    min_straight_score: float,
-    min_margin: float,
-) -> bool:
-    """Return True when both straight-side matches decisively beat both cross-side matches."""
-    fa, ba, fb, bb = quad
-    straight_f = sim(fa, fb)
-    if straight_f is None or straight_f < min_straight_score:
-        straight_f = skew_sim(fa, fb)
-    if straight_f is None or straight_f < min_straight_score:
-        return False
-    straight_b = sim(ba, bb)
-    if straight_b is None or straight_b < min_straight_score:
-        straight_b = skew_sim(ba, bb)
-    if straight_b is None or straight_b < min_straight_score:
-        return False
-    min_straight = min(straight_f, straight_b)
-    cross_ab = sim(fa, bb)
-    if cross_ab is None or min_straight - cross_ab < min_margin:
-        return False
-    cross_ba = sim(ba, fb)
-    if cross_ba is None or min_straight - cross_ba < min_margin:
-        return False
-    return True
+def _pair_exceeds_raw(a: _Prepared, b: _Prepared, limit: float, first_turn: int = 0) -> bool:
+    """True iff _pair_similarity(a, b) > limit, checking the most promising turn first."""
+    arr_a, ratio_a = a
+    arr_b, ratio_b = b
+    base_turns = (0, 1, 2, 3) if max(ratio_a, ratio_b) >= NEAR_SQUARE_RATIO else (0, 2)
+    turns = (first_turn, *(k for k in base_turns if k != first_turn)) if first_turn in base_turns else base_turns
+    for k in turns:
+        s_ab = _directed_turn(arr_a, arr_b, k)
+        if s_ab is None or 0.5 * (s_ab + 1.0) <= limit:
+            continue
+        s_ba = _directed_turn(arr_b, arr_a, (-k) % 4)
+        if s_ba is not None and 0.5 * (s_ab + s_ba) > limit:
+            return True
+    return False
+
+
+_DEFAULT_PAIR_SIMILARITY = _pair_similarity
+
+
+def _detail_rep(rep: _Prepared) -> _Prepared | None:
+    """High-pass interior gated by whole-interior contrast, structure, and autocorrelation."""
+    hp = _highpass(rep[0])
+    if _rms_lab(hp.reshape(-1, 3)) < MIN_DETAIL_RMS_LAB * math.sqrt(MIN_OVERLAP_AREA):
+        return None
+    if _lag_autocorr(hp) < MIN_DETAIL_AUTOCORR * 0.6:
+        return None
+    if _structure_min_grad(hp, np.ones(hp.shape[:2], dtype=bool)) < MIN_DETAIL_STRUCTURE * 0.5:
+        return None
+    return (hp, rep[1])
 
 
 def _detail_sim(u: _Prepared, v: _Prepared, *, allow_skew: bool = False) -> float | None:
@@ -671,100 +647,91 @@ def _detail_sim(u: _Prepared, v: _Prepared, *, allow_skew: bool = False) -> floa
     )
 
 
-def _detail_quad_if_needed(quad: _Quad) -> _Quad | None:
-    if not any(_rms_lab(arr.reshape(-1, 3)) < MIN_RMS_LAB for arr, _ in quad):
+def _quad_cross_score(
+    quad: _Quad,
+    *,
+    sim,
+    skew_sim,
+    min_cross_score: float,
+    min_margin: float,
+) -> float | None:
+    """Return min(cross) when both cross-side matches decisively beat both straight sides."""
+    fa, ba, fb, bb = quad
+    cross_ab = sim(fa, bb)
+    if cross_ab is None or cross_ab < min_cross_score:
         return None
-    hp_quad: _Quad = tuple((_highpass(arr), ratio) for arr, ratio in quad)  # type: ignore[assignment]
-    return hp_quad if _detail_eligible(hp_quad) else None
+    cross_ba = sim(ba, fb)
+    if cross_ba is None or cross_ba < min_cross_score:
+        return None
+    min_cross = min(cross_ab, cross_ba)
+
+    straight_f = sim(fa, fb)
+    if straight_f is None or min_cross - straight_f < min_margin:
+        return None
+    straight_b = sim(ba, bb)
+    if straight_b is None or min_cross - straight_b < min_margin:
+        return None
+
+    skew_f = skew_sim(fa, fb)
+    if skew_f is None or min_cross - skew_f < min_margin:
+        return None
+    skew_b = skew_sim(ba, bb)
+    if skew_b is None or min_cross - skew_b < min_margin:
+        return None
+    return min_cross
 
 
-def _straight_skew(a: _Prepared, b: _Prepared) -> float | None:
-    """Extra alignment can prevent a false veto, but cannot establish a cross-match."""
-    return _pair_similarity(a, b, allow_skew=True)
+@lru_cache(maxsize=32)
+def _hypothesis_modes(past_square: tuple[bool, ...], distinct: bool) -> tuple[tuple[_Mode, ...], tuple[_Mode, ...]]:
+    """Symmetric per-face past-square and tight-crop hypotheses filtered by diagonal balance.
+
+    Balanced modes (m0 == m1 or m2 == m3) apply the same mode-pair multiset to cross and
+    straight diagonals and cannot artificially favor either one. Same-side splits
+    (m0 == m2 and m1 == m3, m0 != m1) only disfavor cross and are safe in cross_modes
+    (handling e.g. one duplex sensor clipping past square on both passes), while
+    straight_modes uses balanced modes exclusively so refutation can never scale one
+    physical side of a swapped card across both passes to mimic the other side.
+    """
+    cross_modes: list[_Mode] = []
+    straight_modes: list[_Mode] = []
+    for mode in product(("std", "ps", "tight"), repeat=4):
+        if mode == _STD_MODE or mode == ("tight", "tight", "tight", "tight"):
+            continue
+        if any(m == "ps" and not past_square[idx] for idx, m in enumerate(mode)):
+            continue
+        if mode == ("ps", "ps", "ps", "ps") and not distinct:
+            continue
+        m0, m1, m2, m3 = mode
+        if any({u, v} == {"ps", "tight"} for u, v in ((m0, m3), (m1, m2), (m0, m2), (m1, m3))):
+            continue
+        if m0 == m1 or m2 == m3:
+            cross_modes.append(mode)
+            straight_modes.append(mode)
+        elif m0 == m2 and m1 == m3:
+            cross_modes.append(mode)
+    # Try simpler hypotheses (1-face asymmetric, then pass-level) first so confirmed swaps exit fast.
+    def complexity(mode):
+        return sum(k != "std" for k in mode), mode.count("tight")
+
+    return tuple(sorted(cross_modes, key=complexity)), tuple(sorted(straight_modes, key=complexity))
 
 
-def _quad_crossed(quad: _Quad) -> tuple[bool, bool]:
-    """Check raw Lab first; use structured 2D high-pass fallback symmetrically when contrast-limited."""
-    crossed, aligned = _quad_is_crossed_with(
-        quad, sim=_pair_similarity, min_cross_score=MIN_CROSS_SCORE, min_margin=MIN_MARGIN,
-        skew_sim=_straight_skew,
-    )
-    if crossed:
-        return True, False
-    hp_quad = _detail_quad_if_needed(quad)
-    if hp_quad is None:
-        return False, aligned
-    detail_crossed, detail_aligned = _quad_is_crossed_with(
-        hp_quad,
-        sim=_detail_sim,
-        min_cross_score=MIN_DETAIL_CROSS_SCORE,
-        min_margin=MIN_DETAIL_MARGIN,
-        skew_sim=lambda u, v: _detail_sim(u, v, allow_skew=True),
-    )
-    return detail_crossed, aligned or detail_aligned
-
-
-def _quad_straight(quad: _Quad) -> bool:
-    """Check whether a geometric hypothesis decisively confirms straight-side agreement."""
-    if _quad_is_straight_with(
-        quad, sim=_pair_similarity, skew_sim=_straight_skew,
-        min_straight_score=MIN_CROSS_SCORE, min_margin=MIN_MARGIN,
-    ):
+def _redundant_pair(ma: str, mb: str, ra: float, rb: float) -> bool:
+    """True when (ma, mb) has the same relative scale/orientation as ('std', 'std')."""
+    if ma == "tight" and mb == "tight":
         return True
-    hp_quad = _detail_quad_if_needed(quad)
-    if hp_quad is None:
-        return False
-    return _quad_is_straight_with(
-        hp_quad,
-        sim=_detail_sim,
-        skew_sim=lambda u, v: _detail_sim(u, v, allow_skew=True),
-        min_straight_score=MIN_DETAIL_CROSS_SCORE,
-        min_margin=MIN_DETAIL_MARGIN,
-    )
+    return ma == "ps" and mb == "ps" and abs(ra - rb) <= _PAST_SQUARE_RATIO_DIFF
 
 
-def _past_square_quads(
-    front_a: Image.Image,
-    back_a: Image.Image,
-    front_b: Image.Image,
-    back_b: Image.Image,
-    std_quad: _Quad,
-) -> list[_Quad]:
-    """Build physically consistent past-square-clipped rescaling hypotheses without inventing pixels."""
-    wa_f, _, ra_f = _standard_dims(*front_a.size)
-    wa_b, _, ra_b = _standard_dims(*back_a.size)
-    wb_f, _, rb_f = _standard_dims(*front_b.size)
-    wb_b, _, rb_b = _standard_dims(*back_b.size)
-    fa_std, ba_std, fb_std, bb_std = std_quad
-
-    def clipped_pair(
-        first: Image.Image, second: Image.Image, r1: float, r2: float, ref_w: int
-    ) -> tuple[_Prepared, _Prepared] | None:
-        if r1 >= 1.0 and r2 >= 1.0:
-            return None
-        p1 = _prepare_target(first, ref_w, round(ref_w * r1), rotate_past_square=True)
-        if p1 is None:
-            return None
-        p2 = _prepare_target(second, ref_w, round(ref_w * r2), rotate_past_square=True)
-        if p2 is None:
-            return None
-        return (p1, 1.0 if r1 >= 1.0 else 0.0), (p2, 1.0 if r2 >= 1.0 else 0.0)
-
-    quads: list[_Quad] = []
-    ref_w_a = round(0.5 * (wa_f + wa_b))
-    if (b_ps := clipped_pair(front_b, back_b, rb_f, rb_b, ref_w_a)) is not None:
-        quads.append((fa_std, ba_std, b_ps[0], b_ps[1]))
-    ref_w_b = round(0.5 * (wb_f + wb_b))
-    if (a_ps := clipped_pair(front_a, back_a, ra_f, ra_b, ref_w_b)) is not None:
-        quads.append((a_ps[0], a_ps[1], fb_std, bb_std))
-    if abs(0.5 * (ra_f + ra_b) - 0.5 * (rb_f + rb_b)) > 0.04:
-        std_short = round(TARGET_LONG * CARD_WIDTH_IN / CARD_HEIGHT_IN)
-        if (
-            (a_both := clipped_pair(front_a, back_a, ra_f, ra_b, std_short)) is not None
-            and (b_both := clipped_pair(front_b, back_b, rb_f, rb_b, std_short)) is not None
-        ):
-            quads.append((a_both[0], a_both[1], b_both[0], b_both[1]))
-    return quads
+def _best_straight_pair(u: _Prepared, v: _Prepared, *, sim, skew_sim, floor: float) -> float | None:
+    """Highest straight-side score across standard and bounded-skew alignment."""
+    score = sim(u, v)
+    if score is not None and score >= floor:
+        return score
+    skew = skew_sim(u, v)
+    if score is None:
+        return skew
+    return max(score, skew) if skew is not None else score
 
 
 def crossed_sides(
@@ -778,28 +745,323 @@ def crossed_sides(
     Requires all four pairwise scores to be valid over overlapping high-contrast interiors,
     min(cross) >= 0.75, and min(cross) - max(straight) >= 0.10.
     """
-    prepared = [_prepare(image) for image in (front_a, back_a, front_b, back_b)]
+    images = (front_a, back_a, front_b, back_b)
+    prepared = [_prepare(image) for image in images]
     if any(item is None for item in prepared):
         return False
     fa, ba, fb, bb = (item for item in prepared if item is not None)
     if _straight_precludes_swap(fa[0], fb[0]) or _straight_precludes_swap(ba[0], bb[0]):
         return False
 
-    # Preserve exact threshold-injection contract when tests substitute synthetic tokens.
     std_quad: _Quad = (fa, ba, fb, bb)
-    std_crossed, std_aligned = _quad_crossed(std_quad)
-    if std_crossed:
-        return True
-    if std_aligned and max(fa[1], ba[1], fb[1], bb[1]) < NEAR_SQUARE_RATIO:
-        return False
+    dims = [_standard_dims(*image.size) for image in images]
+    ws = tuple(item[0] for item in dims)
+    hs = tuple(item[1] for item in dims)
+    ratios: tuple[float, float, float, float] = (dims[0][2], dims[1][2], dims[2][2], dims[3][2])
+    std_short = round(TARGET_LONG * CARD_WIDTH_IN / CARD_HEIGHT_IN)
 
-    hyp_quads = _past_square_quads(front_a, back_a, front_b, back_b, std_quad)
-    crossed_idx = [idx for idx, hyp in enumerate(hyp_quads) if _quad_crossed(hyp)[0]]
-    if not crossed_idx:
-        return False
-    if _quad_straight(std_quad):
-        return False
-    for idx, hyp in enumerate(hyp_quads):
-        if idx not in crossed_idx and _quad_straight(hyp):
+    rep_cache: dict[tuple[int, str, int], _Prepared | None] = {
+        (idx, "std", 0): std_quad[idx] for idx in range(4)
+    }
+    rms_cache: dict[int, float] = {}
+    hp_cache: dict[int, _Prepared | None] = {}
+    raw_cache: dict[tuple[int, int, bool], float | None] = {}
+    detail_cache: dict[tuple[int, int, bool], float | None] = {}
+
+    def get_rep(idx: int, kind: str, ref_w: int) -> _Prepared | None:
+        key = (idx, kind, ref_w if kind == "ps" else 0)
+        if key not in rep_cache:
+            if kind == "ps":
+                arr = _prepare_target(images[idx], ref_w, round(ref_w * ratios[idx]), rotate_past_square=True)
+                rep_cache[key] = None if arr is None else (arr, 0.0)
+            else:
+                arr = _prepare_target(images[idx], round(ws[idx] * TIGHT_CROP_SCALE), round(hs[idx] * TIGHT_CROP_SCALE))
+                rep_cache[key] = None if arr is None else (arr, ratios[idx])
+        return rep_cache[key]
+
+    def get_rms(rep: _Prepared) -> float:
+        key = id(rep[0])
+        if key not in rms_cache:
+            rms_cache[key] = _rms_lab(rep[0].reshape(-1, 3))
+        return rms_cache[key]
+
+    def get_detail(rep: _Prepared) -> _Prepared | None:
+        key = id(rep[0])
+        if key not in hp_cache:
+            hp_cache[key] = _detail_rep(rep)
+        return hp_cache[key]
+
+    def detail_quad_if_needed(quad: _Quad) -> _Quad | None:
+        if not any(get_rms(rep) < MIN_RMS_LAB for rep in quad):
+            return None
+        hp_items = [get_detail(rep) for rep in quad]
+        if any(item is None for item in hp_items):
+            return None
+        return (hp_items[0], hp_items[1], hp_items[2], hp_items[3])  # type: ignore[return-value]
+
+    def sim_raw(u: _Prepared, v: _Prepared) -> float | None:
+        key = (id(u[0]), id(v[0]), False)
+        if key not in raw_cache:
+            raw_cache[key] = _pair_similarity(u, v)
+        return raw_cache[key]
+
+    def skew_raw(u: _Prepared, v: _Prepared) -> float | None:
+        key = (id(u[0]), id(v[0]), True)
+        if key not in raw_cache:
+            raw_cache[key] = _pair_similarity(u, v, allow_skew=True)
+        return raw_cache[key]
+
+    def sim_detail(u: _Prepared, v: _Prepared) -> float | None:
+        key = (id(u[0]), id(v[0]), False)
+        if key not in detail_cache:
+            detail_cache[key] = _detail_sim(u, v)
+        return detail_cache[key]
+
+    def skew_detail(u: _Prepared, v: _Prepared) -> float | None:
+        key = (id(u[0]), id(v[0]), True)
+        if key not in detail_cache:
+            detail_cache[key] = _detail_sim(u, v, allow_skew=True)
+        return detail_cache[key]
+
+    def mode_ref_w(mode: _Mode) -> int:
+        normal_ws = [ws[idx] for idx, kind in enumerate(mode) if kind == "std"]
+        return max(normal_ws) if normal_ws else std_short
+
+    def build_quad(mode: _Mode) -> _Quad | None:
+        ref_w = mode_ref_w(mode)
+        items = [get_rep(idx, kind, ref_w) for idx, kind in enumerate(mode)]
+        if any(item is None for item in items):
+            return None
+        return (items[0], items[1], items[2], items[3])  # type: ignore[return-value]
+
+    def fast_straight_precludes(quad: _Quad, *, sim, min_score: float, min_margin: float) -> bool:
+        q_fa, q_ba, q_fb, q_bb = quad
+        sf = sim(q_fa, q_fb)
+        if sf is None or sf < min_score:
             return False
-    return True
+        sb = sim(q_ba, q_bb)
+        if sb is None or sb < min_score:
+            return False
+        min_s = min(sf, sb)
+        if min_s > 1.0 - min_margin:
+            return True
+        cab = sim(q_fa, q_bb)
+        if cab is None or min_s - cab < min_margin:
+            return False
+        cba = sim(q_ba, q_fb)
+        return cba is not None and min_s - cba >= min_margin
+
+    raw_crossed: dict[_Mode, float] = {}
+    det_crossed: dict[_Mode, float] = {}
+
+    # Fast symmetric straight-alignment exit for ordinary skewed/slightly-cropped genuine pairs
+    # that narrowly missed the unrefined translation cutoff (e.g., 3.5-5 deg skew or 2-4% crop).
+    if _pair_similarity is _DEFAULT_PAIR_SIMILARITY and all(get_rms(rep) >= MIN_RMS_LAB for rep in std_quad):
+        uf = _unrefined_best_turn(fa[0], fb[0])
+        if uf is not None and uf[0] >= 0.70:
+            ub = _unrefined_best_turn(ba[0], bb[0])
+            if ub is not None and ub[0] >= 0.70:
+                limit = 1.0 - MIN_MARGIN
+                if _pair_exceeds_raw(fa, fb, limit, uf[1]) and _pair_exceeds_raw(ba, bb, limit, ub[1]):
+                    return False
+
+    # Preserve exact threshold-injection contract on the standard quad first.
+    std_raw = _quad_cross_score(
+        std_quad, sim=sim_raw, skew_sim=skew_raw, min_cross_score=MIN_CROSS_SCORE, min_margin=MIN_MARGIN
+    )
+    if std_raw is not None:
+        return True
+    hp_std = detail_quad_if_needed(std_quad)
+    if hp_std is not None:
+        std_det = _quad_cross_score(
+            hp_std,
+            sim=sim_detail,
+            skew_sim=skew_detail,
+            min_cross_score=MIN_DETAIL_CROSS_SCORE,
+            min_margin=MIN_DETAIL_MARGIN,
+        )
+        if std_det is not None:
+            return True
+        if fast_straight_precludes(
+            hp_std, sim=sim_detail, min_score=MIN_DETAIL_CROSS_SCORE, min_margin=MIN_DETAIL_MARGIN
+        ):
+            return False
+
+    std_raw_ab = sim_raw(fa, bb)
+
+    def std_cross_ok(pair_ab: bool, *, is_detail: bool) -> bool:
+        if is_detail:
+            if hp_std is None:
+                return False
+            u, v = (hp_std[0], hp_std[3]) if pair_ab else (hp_std[1], hp_std[2])
+            score = sim_detail(u, v)
+            return score is not None and score >= MIN_DETAIL_CROSS_SCORE
+        score = std_raw_ab if pair_ab else sim_raw(ba, fb)
+        return score is not None and score >= MIN_CROSS_SCORE
+
+    # Only five yes/no decisions select the mode list. Never cache images,
+    # scores or verdicts between different physical copies.
+    cross_modes, straight_modes = _hypothesis_modes(
+        tuple(r < 1.0 for r in ratios), max(ratios) - min(ratios) > _PAST_SQUARE_RATIO_DIFF,
+    )
+
+    def check_refuted(
+        raw_hits: dict[_Mode, float],
+        det_hits: dict[_Mode, float],
+    ) -> bool:
+        best_raw = max(raw_hits.values()) if raw_hits else None
+        best_det = max(det_hits.values()) if det_hits else None
+        raw_refuted = best_raw is None
+        det_refuted = best_det is None
+        crossed_set = set(raw_hits) | set(det_hits)
+
+        raw_bar = best_raw - MIN_MARGIN if best_raw is not None else None
+        det_bar = best_det - MIN_DETAIL_MARGIN if best_det is not None else None
+        std_only_floor = MIN_CROSS_SCORE
+        hyp_raw_floor = min(v for v in (raw_bar, det_bar) if v is not None)
+        need_std_raw = min(std_only_floor, hyp_raw_floor)
+        need_std_det = MIN_DETAIL_CROSS_SCORE if det_bar is None else min(MIN_DETAIL_CROSS_SCORE, det_bar)
+
+        std_sf_raw: float | None = None
+        std_sf_raw_done = False
+        std_sb_raw: float | None = None
+        std_sb_raw_done = False
+
+        def std_straight_ok(pair_f: bool, floor: float, *, is_detail: bool) -> bool:
+            nonlocal std_sf_raw, std_sf_raw_done, std_sb_raw, std_sb_raw_done
+            if is_detail:
+                if hp_std is None:
+                    return False
+                u, v = (hp_std[0], hp_std[2]) if pair_f else (hp_std[1], hp_std[3])
+                score = _best_straight_pair(u, v, sim=sim_detail, skew_sim=skew_detail, floor=floor)
+                return score is not None and score >= floor
+            if pair_f:
+                if not std_sf_raw_done:
+                    std_sf_raw = _best_straight_pair(fa, fb, sim=sim_raw, skew_sim=skew_raw, floor=floor)
+                    std_sf_raw_done = True
+                return std_sf_raw is not None and std_sf_raw >= floor
+            if not std_sb_raw_done:
+                std_sb_raw = _best_straight_pair(ba, bb, sim=sim_raw, skew_sim=skew_raw, floor=floor)
+                std_sb_raw_done = True
+            return std_sb_raw is not None and std_sb_raw >= floor
+
+        def straight_min(
+            quad: _Quad,
+            red_f: bool,
+            red_b: bool,
+            floor: float,
+            *,
+            is_detail: bool,
+        ) -> float | None:
+            sim, skew = (sim_detail, skew_detail) if is_detail else (sim_raw, skew_raw)
+            if red_f and not std_straight_ok(True, floor, is_detail=is_detail):
+                return None
+            sf = _best_straight_pair(quad[0], quad[2], sim=sim, skew_sim=skew, floor=floor)
+            if sf is None or sf < floor:
+                return None
+            if red_b and not std_straight_ok(False, floor, is_detail=is_detail):
+                return None
+            sb = _best_straight_pair(quad[1], quad[3], sim=sim, skew_sim=skew, floor=floor)
+            if sb is None or sb < floor:
+                return None
+            return min(sf, sb)
+
+        for mode in (_STD_MODE, *straight_modes):
+            if mode in crossed_set:
+                continue
+            is_std = mode == _STD_MODE
+            quad = std_quad if is_std else build_quad(mode)
+            if quad is None:
+                continue
+            m0, m1, m2, m3 = mode
+            red_f = not is_std and _redundant_pair(m0, m2, ratios[0], ratios[2])
+            red_b = not is_std and _redundant_pair(m1, m3, ratios[1], ratios[3])
+
+            min_s = straight_min(quad, red_f, red_b, need_std_raw if is_std else hyp_raw_floor, is_detail=False)
+            if min_s is not None:
+                if raw_bar is not None and min_s > raw_bar:
+                    raw_refuted = True
+                if det_bar is not None and min_s > det_bar:
+                    det_refuted = True
+                if is_std and min_s >= MIN_CROSS_SCORE:
+                    cab = sim_raw(quad[0], quad[3])
+                    cba = sim_raw(quad[1], quad[2])
+                    if cab is not None and cba is not None and min_s - max(cab, cba) >= MIN_MARGIN:
+                        return True
+                if raw_refuted and det_refuted:
+                    return True
+
+            if det_bar is None and not is_std:
+                continue
+            hp_quad = detail_quad_if_needed(quad)
+            if hp_quad is None:
+                continue
+            det_floor = need_std_det if is_std else det_bar
+            assert det_floor is not None
+            min_sd = straight_min(hp_quad, red_f, red_b, det_floor, is_detail=True)
+            if min_sd is not None:
+                if det_bar is not None and min_sd > det_bar:
+                    det_refuted = True
+                if is_std and min_sd >= MIN_DETAIL_CROSS_SCORE:
+                    cab_d = sim_detail(hp_quad[0], hp_quad[3])
+                    cba_d = sim_detail(hp_quad[1], hp_quad[2])
+                    if cab_d is not None and cba_d is not None and min_sd - max(cab_d, cba_d) >= MIN_DETAIL_MARGIN:
+                        return True
+                if raw_refuted and det_refuted:
+                    return True
+
+        return raw_refuted and det_refuted
+
+    for mode in cross_modes:
+        m0, m1, m2, m3 = mode
+        red_ab = _redundant_pair(m0, m3, ratios[0], ratios[3])
+        red_ba = _redundant_pair(m1, m2, ratios[1], ratios[2])
+        ref_w = mode_ref_w(mode)
+        r0 = get_rep(0, m0, ref_w)
+        r3 = get_rep(3, m3, ref_w)
+        if r0 is None or r3 is None:
+            continue
+
+        raw_ab_ok = (not red_ab or std_cross_ok(True, is_detail=False)) and (
+            (s_ab := sim_raw(r0, r3)) is not None and s_ab >= MIN_CROSS_SCORE
+        )
+        quad: _Quad | None = None
+        if raw_ab_ok and (not red_ba or std_cross_ok(False, is_detail=False)):
+            r1 = get_rep(1, m1, ref_w)
+            r2 = get_rep(2, m2, ref_w)
+            if r1 is None or r2 is None:
+                continue
+            quad = (r0, r1, r2, r3)
+            score = _quad_cross_score(
+                quad, sim=sim_raw, skew_sim=skew_raw, min_cross_score=MIN_CROSS_SCORE, min_margin=MIN_MARGIN
+            )
+            if score is not None:
+                raw_crossed[mode] = score
+                if not check_refuted(raw_crossed, det_crossed):
+                    return True
+                continue
+
+        if quad is None:
+            r1 = get_rep(1, m1, ref_w)
+            r2 = get_rep(2, m2, ref_w)
+            if r1 is None or r2 is None:
+                continue
+            quad = (r0, r1, r2, r3)
+        hp_quad = detail_quad_if_needed(quad)
+        if hp_quad is None:
+            continue
+        if (red_ab and not std_cross_ok(True, is_detail=True)) or (red_ba and not std_cross_ok(False, is_detail=True)):
+            continue
+        det_score = _quad_cross_score(
+            hp_quad,
+            sim=sim_detail,
+            skew_sim=skew_detail,
+            min_cross_score=MIN_DETAIL_CROSS_SCORE,
+            min_margin=MIN_DETAIL_MARGIN,
+        )
+        if det_score is not None:
+            det_crossed[mode] = det_score
+            if not check_refuted(raw_crossed, det_crossed):
+                return True
+
+    return False
