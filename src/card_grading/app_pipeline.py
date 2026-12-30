@@ -26,7 +26,7 @@ from card_grading import (
     evidence_checks,
     grader,
     identify,
-    identity_drafts,
+    identify_media,
     measurement_review,
     miscut,
     pricedb,
@@ -971,13 +971,11 @@ class PipelineMixin:
         read its cards has not done what it was for, though the rest of it is done all the same.
         """
         _, rows = read_catalogue(self.library)
-        held = identity_drafts.held_ids(self.library, rows)
-        shared = activity.shared_images(self.library, rows)
+        shared, held = identify_media.holds(self.library, rows)
         if any(r["card_id"] in shared and (batch is None or r["batch"] == batch) for r in rows):
             job.say(activity.SHARED_SCAN)
-        held.update(shared)
         scoped = [row for row in rows if row["card_id"] not in held and (batch is None or row["batch"] == batch)]
-        to_read = scoped if redo else [row for row in scoped if is_unread(row)]
+        to_read = [row for row in scoped if identify.needs_read(row, redo=redo)]
         if not to_read:
             return []
         settings = self.settings()
@@ -1071,7 +1069,8 @@ class PipelineMixin:
     def _unread(self, wanted: set[str]) -> int:
         """How many of some cards have not been read, as the catalogue is now."""
         _, rows = read_catalogue(self.library)
-        remaining = wanted - identity_drafts.held_ids(self.library, rows)
+        _, held = identify_media.holds(self.library, rows)
+        remaining = wanted - held
         return sum(1 for row in rows if row["card_id"] in remaining and is_unread(row))
 
     @property
@@ -1152,10 +1151,9 @@ class PipelineMixin:
         def work(job: Job) -> str:
             settings = self.settings()
             _, before = read_catalogue(self.library)
-            held = identity_drafts.held_ids(self.library, before)
+            _, held = identify_media.holds(self.library, before)
             wanted = {row["card_id"] for row in before if row["card_id"] not in held
-                      and (batch is None or row["batch"] == batch) and (
-                is_unread(row) or (redo and row.get(identify.READ_BY_COLUMN) != identify.BY_HAND))}
+                      and (batch is None or row["batch"] == batch) and identify.needs_read(row, redo=redo)}
             if wanted:
                 # asked first: a reader that is gone is found out in a moment, not by a timeout for every card
                 reader = self.reader_state(refresh=True)
@@ -1214,8 +1212,7 @@ class PipelineMixin:
                 unchecked = 0
                 if any(not row.get(capture.SIDES_COLUMN) for row in fresh):
                     # A background side correction would discard the draft tied to these scan bytes.
-                    held = identity_drafts.held_ids(self.library, fresh)
-                    held.update(activity.shared_images(self.library, rows))
+                    _, held = identify_media.holds(self.library, rows)
                     fresh = [row for row in fresh if row["card_id"] not in held]
                     unchecked = sum(not row.get(capture.SIDES_COLUMN) for row in fresh)
                 if unchecked:

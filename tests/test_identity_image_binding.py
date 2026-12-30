@@ -29,6 +29,7 @@ from card_grading import (
     rescan_center,
     sets,
 )
+from card_grading.identify import _identify_row as read_saved_files
 
 ROSE = dict(year="1975", brand="TOPPS MINI", card_number="320", player="PETE ROSE")
 AARON = dict(year="1975", brand="TOPPS MINI", card_number="1", player="HANK AARON")
@@ -279,6 +280,42 @@ def test_stage_device_pair_http_guards_linked_owner_bytes_and_preserves_valid_an
 
 
 # ---- F57 #1: read_missing pending branch (upright and rotated)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("face", ["front", "back"])
+def test_suggestion_must_describe_the_actual_photo_opened_by_the_reader(env, monkeypatch, pending, face):
+    from test_identify_ownership import _fake_model
+
+    api, rows = env
+    first, other, third = rows[:3]
+    if pending:
+        third.update(ROSE, card_code=ROSE_CODE, read_by=identify.BY_HAND)
+        first.update(second_look=duplicates.SECOND_LOOK_WAITING, rescan_target=third["card_id"], rescan_stamp="today")
+    app.write_catalogue(api.library, [], rows)
+    before = _snapshot(api.library)
+    api.reader_state = lambda **kw: {"reachable": True}
+    api.await_guide = lambda: None
+    api.start = lambda name, work, **kw: work(app.Job(name, False))
+    monkeypatch.setattr(rescan_center, "join", lambda *a, **kw: [])
+    calls = _fake_model(monkeypatch)
+    path = api.library / first[face + "_file"]
+    original = path.read_bytes()
+    replacement = (api.library / other[face + "_file"]).read_bytes()
+    assert original != replacement
+
+    def read_transient_copy(*args, **kwargs):
+        path.write_bytes(replacement)
+        try:
+            return read_saved_files(*args, **kwargs)
+        finally:
+            path.write_bytes(original)
+
+    monkeypatch.setattr(identify, "_identify_row", read_transient_copy)
+    result = identity_review.read_missing(api, {"card_id": first["card_id"]})
+    assert calls
+    assert "changed" in result
+    assert _snapshot(api.library) == before
 
 
 @pytest.mark.parametrize("mode", ["replace", "inplace_utime", "delete", "symlink_same_bytes"])

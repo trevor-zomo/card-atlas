@@ -44,22 +44,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from http import HTTPStatus
 from http.client import HTTPException
 from pathlib import Path
 
 from PIL import Image
 
-from card_grading import duplicates, identity_drafts, page_history, scanner_evidence
+from card_grading import duplicates, identify_media, page_history, scanner_evidence
 from card_grading.capture import (
     CATALOGUE_FILE,
     catalogue_exists,
     catalogue_lock,
     is_cut_off,
-    keep_original,
     pair_flagged,
     read_catalogue,
-    rotate_saved,
-    write_catalogue,
 )
 from card_grading.loads import load_key
 
@@ -168,6 +166,10 @@ class IdentifyError(Exception):
 
 class _Unread(Exception):
     """No model server answered a question about a card: the card is left to be read another time."""
+
+
+_SAVE_ATTEMPTS = 3
+_SKIPPED_MEDIA = object()
 
 
 def _data_url(image: Image.Image) -> str:
@@ -364,28 +366,13 @@ def likely_rotation(image: Image.Image, prompt: str, url: str, model: str, likel
     return None if _second_is_upright(image, prompt, url, model, other, likely) else other
 
 
-def _turn_file(library: Path, file: str, rotation: int) -> Image.Image:
-    """Turn an image file of the library (degrees, counter-clockwise). Returns the turned image.
-
-    The image as it was scanned is kept (see ``capture.keep_original``).
-    """
-    keep_original(library, file)
-    return rotate_saved(library / file, -rotation)
-
-
 def _as_read(library: Path, row: dict, ways: dict[str, tuple[int, str]] | None) -> dict[str, int]:
     """How far to turn the images of a card, by the columns of their files: only those that are still as they were read.
 
     Reading takes a while, and the owner may turn or replace a photo meanwhile.
     """
-    def digest(file: str) -> str:
-        try:
-            return hashlib.sha256((library / file).read_bytes()).hexdigest()
-        except OSError:
-            return ""
-
     return {column: rotation for column, (rotation, seen) in (ways or {}).items()
-            if row.get(column) and digest(row[column]) == seen}
+            if row.get(column) and identify_media.file_state(library, row[column]) == ("ok", seen)}
 
 
 def _schema(fields: list[str]) -> dict:
@@ -653,7 +640,8 @@ def alert_for(row: dict, rules: list[dict]) -> str:
 
 def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation: int | None,
                   turn_images: bool = True, likely: tuple[int, int] | None = None, verified=None,
-                  found: dict | None = None) -> tuple[dict | None, dict[str, tuple[int, str]], str]:
+                  found: dict | None = None, *, decoded: identify_media.Decoded | None = None
+                  ) -> tuple[dict | None, dict[str, tuple[int, str]], str]:
     """What the model reads on a card: its identity columns, how its images have to be turned, and a problem.
 
     The images themselves are left as they are. The second value names, for each one that does not lie the right
@@ -673,10 +661,19 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
     blank = dict.fromkeys(IDENTITY_COLUMNS, "")
     if not row.get("front_file"):
         return blank | {"identify_note": "no front image"}, {}, ""
-    seen: dict[str, str] = {}
+    seen = decoded.digests if decoded is not None else {}
+    if decoded is not None:
+        decoded.before_seq = identify_media.activity_seq(library)
 
     def opened(column: str) -> Image.Image:
-        data = (library / row[column]).read_bytes()
+        if decoded is not None:
+            state, data = identify_media.read_regular_bytes(library, row[column])
+            if state == "invalid":
+                raise identify_media.UnsafeMedia(row[column])
+            if state == "missing":
+                raise FileNotFoundError(library / row[column])
+        else:
+            data = (library / row[column]).read_bytes()
         seen[column] = hashlib.sha256(data).hexdigest()
         with Image.open(io.BytesIO(data)) as image:
             image.load()
@@ -687,6 +684,8 @@ def _identify_row(row: dict, library: Path, url: str, model: str, back_rotation:
         back = opened("back_file") if row.get("back_file") else None
     except OSError as error:   # that is the card's problem, not the model server's
         return blank | {"identify_note": f"an image of the card could not be opened ({error})"}, {}, ""
+    if decoded is not None:
+        decoded.after_seq = identify_media.activity_seq(library)
 
     def way(image: Image.Image, prompt: str, guess: int | None) -> tuple[int, bool]:
         """How far to turn an image, and whether that rests on the one question of ``likely_rotation``."""
@@ -798,15 +797,28 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     if not catalogue_exists(library):
         raise IdentifyError(f"{library} has no catalogue: scan or import cards first")
     rules = load_watchlist(library)
-    from card_grading import activity, app_cards, catalogue, grader, match_evidence, prices, sets
+    from card_grading import (
+        activity,
+        app_cards,
+        catalogue,
+        grader,
+        identity_review,
+        match_evidence,
+        prices,
+        reader_images,
+        sets,
+    )
+    from card_grading.app_settings import ApiError
+
     with catalogue_lock(library):
         activity.recover(library)
+        catalogue.refresh_mirror(library)
         _, rows = read_catalogue(catalogue_path)
-    held = identity_drafts.held_ids(library, rows)
-    shared = activity.shared_images(library, rows)
-    if any(r["card_id"] in shared and (batch is None or r["batch"] == batch) for r in rows):
+    shared_peers, held = identify_media.holds(library, rows)
+    announced_shared = False
+    if any(r["card_id"] in shared_peers and (batch is None or r["batch"] == batch) for r in rows):
         say(activity.SHARED_SCAN)
-    held.update(shared)
+        announced_shared = True
     todo = [row for row in rows
             if row["card_id"] not in held and (batch is None or row["batch"] == batch)
             and needs_read(row, redo=redo)]
@@ -858,67 +870,131 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
         return (max(set(front for front, _ in found), key=[front for front, _ in found].count),
                 max(set(backs), key=backs.count) if backs else 0)
 
-    def save(results: dict[str, tuple[dict | None, dict]], last: bool = False) -> list[dict]:
+    def save(results: dict[str, tuple[dict | None, dict, identify_media.Observed | None]],
+             last: bool = False) -> list[dict]:
         """Add what was read to the catalogue as it is now. Returns its rows."""
+        nonlocal announced_shared
+
         def add() -> list[dict]:
+            nonlocal announced_shared
             with catalogue_lock(library):
+                activity.recover(library)
+                catalogue.refresh_mirror(library)
                 columns, current = read_catalogue(catalogue_path)
-                turns, images = {}, set()
-                held_now = identity_drafts.held_ids(library, current)
-                held_now.update(activity.shared_images(library, current))
-                of_loads = sets.load_sets(current, checklist)
+                mirror = catalogue._mirror_hash(catalogue_path)
+                shared_now, held_now = identify_media.holds(library, current)
+                immutable = held_now
+                of_loads = sets.load_sets([row for row in current if row["card_id"] not in held_now], checklist)
+                applied: dict[str, dict] = {}
+                turns: dict[str, dict[str, int]] = {}
+                turn_seen: dict[str, dict[str, str]] = {}
+                expected_media: dict[str, dict[str, tuple[str, str]]] = {}
+                images: set[str] = set()
+                seen_ids = {row["card_id"] for row in current}
+                dropped_read: set[str] = {cid for cid in results if cid not in seen_ids}
+                new_changed_media: set[str] = set()
+                new_unread: list[str] = []
+                saw_shared = False
+
                 for row in current:
-                    result, to_turn = results.get(row["card_id"], (None, {}))
-                    if result is not None and (pair_flagged(row) or not app_cards.intact_sources(library, row)):
-                        results.pop(row["card_id"], None)
-                        if row["card_id"] in read:
-                            read.discard(row["card_id"])
-                            changed_media.add(row["card_id"])
-                            unread.append(restore)
+                    cid = row["card_id"]
+                    if cid not in results:
                         continue
-                    if row["card_id"] in held_now or row.get(READ_BY_COLUMN) == BY_HAND:
-                        results.pop(row["card_id"], None)
+                    result, to_turn, observed = results[cid]
+                    if cid in held_now or row.get(READ_BY_COLUMN) == BY_HAND:
+                        dropped_read.add(cid)
+                        if cid in shared_now:
+                            saw_shared = True
                         continue
-                    if result and keeps(row, result):   # (it may have been read on the phone meanwhile)
-                        results[row["card_id"]] = {}, {}
+                    if result is not None and (pair_flagged(row) or not identify_media.sources_intact(library, row)):
+                        if cid in read:
+                            dropped_read.add(cid)
+                            new_changed_media.add(cid)
+                            new_unread.append(restore)
                         continue
-                    if result and (result.get("read_source") == "reader" or row.get("card_code")):
+                    still_valid, expected_by_col = identify_media.check_observed(library, row, observed)
+                    if not still_valid:
+                        dropped_read.add(cid)
+                        continue
+                    candidate_result = result
+                    candidate_turn = to_turn or {}
+                    if candidate_result and keeps(row, candidate_result):
+                        continue   # (it may have been read on the phone meanwhile)
+                    if candidate_result and (candidate_result.get("read_source") == "reader" or row.get("card_code")):
                         # Reconcile before rotating. A list can supply a maker or sport, but a different
                         # printed name or number is a physical check, even if the raw code looked complete.
-                        listed = sets.as_listed(row | result, checklist, of_loads.get(load_key(row)))
-                        if result.get("read_source") == "reader" or listed.get("card_code") == row["card_code"]:
-                            result = result | listed
-                        if match_evidence.weaker_read(row, result):
-                            results[row["card_id"]] = {}, {}
+                        listed = sets.as_listed(row | candidate_result, checklist, of_loads.get(load_key(row)))
+                        if (candidate_result.get("read_source") == "reader"
+                                or listed.get("card_code") == row["card_code"]):
+                            candidate_result = candidate_result | listed
+                        if match_evidence.weaker_read(row, candidate_result):
                             continue
-                        if match_evidence.pair_hold(result):
-                            to_turn = {}
-                        results[row["card_id"]] = result, to_turn
-                    turn = _as_read(library, row, to_turn)
+                        if match_evidence.pair_hold(candidate_result):
+                            candidate_turn = {}
+                    if candidate_result:
+                        applied[cid] = candidate_result
+                    turn = _as_read(library, row, candidate_turn)
                     if turn:
-                        turns[row["card_id"]] = turn
+                        turns[cid] = turn
+                        turn_seen[cid] = {col: candidate_turn[col][1] for col in turn}
                         images |= activity.image_paths([row], [column.removesuffix("_file") for column in turn])
-                # the photos and what is known of them change together, or not at all: also when the app is closed
-                with activity.media(library, images, keep=False, editing=current):
-                    return add_to(columns, current, results, turns, last)
+                    if cid in applied or cid in turns:
+                        expected_media[cid] = expected_by_col
 
-        try:
-            return add()
-        except catalogue.CatalogueChanged:   # a spreadsheet saved cards.csv meanwhile: this goes on top of that
-            return add()
+                # The recovery journal itself commits before any rotation. A peer
+                # can change during that write, before we begin remeasurement.
+                related = duplicates.linked_owners(current, set(expected_media)) - set(expected_media)
+                linked = [r for r in current if r["card_id"] in related]
+                linked_versions = activity.image_versions(library, linked)
+                with activity.media(library, images, keep=False, editing=current) as saved:
+                    updated = add_to(
+                        columns, current, applied, turns, turn_seen, expected_media, linked_versions,
+                        saved, immutable, changed_media | new_changed_media, mirror, last,
+                    )
+                read.difference_update(dropped_read)
+                changed_media.update(new_changed_media)
+                unread.extend(new_unread)
+                if saw_shared and not announced_shared:
+                    say(activity.SHARED_SCAN)
+                    announced_shared = True
+                return updated
 
-    def add_to(columns: list[str], current: list[dict], results: dict[str, tuple[dict | None, dict]],
-               turns: dict[str, dict[str, int]], last: bool) -> list[dict]:
+        for attempt in range(_SAVE_ATTEMPTS):
+            try:
+                return add()
+            except catalogue.CatalogueChanged:   # a spreadsheet saved cards.csv meanwhile: this goes on top of that
+                if attempt + 1 == _SAVE_ATTEMPTS:
+                    raise
+        raise AssertionError("unreachable")
+
+    def add_to(
+        columns: list[str],
+        current: list[dict],
+        applied: dict[str, dict],
+        turns: dict[str, dict[str, int]],
+        turn_seen: dict[str, dict[str, str]],
+        expected_media: dict[str, dict[str, tuple[str, str]]],
+        linked_versions: dict[str, str],
+        saved: dict[str, str],
+        immutable: set[str],
+        changed_media_now: set[str],
+        mirror: str,
+        last: bool,
+    ) -> list[dict]:
         """What ``save`` does under the library's lock, with ``turns``: how far to turn which images of which cards."""
         before = [dict(row) for row in current]
         approvals = app_cards.approved_turns(library, current, set(turns))
-        to_measure = set()
+        shared_before = activity.shared_images(library, current)
+        to_measure: set[str] = set()
+        turned_digests: dict[str, str] = {}
         for row in current:
-            if (row["card_id"] in changed_media and not row.get("identify_note")
+            cid = row["card_id"]
+            if (cid in changed_media_now and cid not in immutable and row.get(READ_BY_COLUMN) != BY_HAND
+                    and not row.get("identify_note")
                     and not any(row.get(k) for k in (*CODE_FIELDS, READ_BY_COLUMN))
-                    and not app_cards.intact_sources(library, row)):
+                    and not identify_media.sources_intact(library, row)):
                 row["identify_note"] = restore
-            result = results.get(row["card_id"], (None, {}))[0]
+            result = applied.get(cid)
             if result:
                 conflict = match_evidence.pair_hold(result)
                 if not conflict and (warning := sets.product_warning(row | result, checklist)):
@@ -929,47 +1005,95 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     duplicates.hold(row, conflict)
                 row.update(result)
                 row[ALERT_COLUMN] = alert(row)
-            if row["card_id"] in turns:
+            if cid in turns:
                 page_history.remember(library, row)
                 try:
-                    for column, rotation in turns[row["card_id"]].items():
+                    for column, rotation in turns[cid].items():
                         side = column.removesuffix("_file")
                         scanner_evidence.require_crop(library, row, side)
-                        _turn_file(library, row[column], rotation)
+                        digest, original, kept = reader_images.turn_verified(
+                            library, row[column], rotation, turn_seen[cid][column], saved, current, cid,
+                        )
+                        turned_digests[row[column]] = digest
+                        turned_digests[original] = kept
                         scanner_evidence.record_crop(library, row, side)
                 except (OSError, scanner_evidence.CaptureError) as error:
-                    raise IdentifyError(f"An image of {row['card_id']} could not be turned ({error})") from error
+                    raise IdentifyError(f"An image of {cid} could not be turned ({error})") from error
+                if row.get(reader_images.MEDIA):
+                    reader_images.bind(library, row)
                 # The old prediction referred to different image bytes. Remeasure with
                 # the same feed-edge check and linked scans as a manual rotation.
                 grader.clear_grade_from_row(row)
                 if is_cut_off(row) or any(row.get(key) for key in app_cards.MEASURE_COLUMNS):
-                    to_measure.add(row["card_id"])
+                    to_measure.add(cid)
         if last:
             for row in current:
-                row[ALERT_COLUMN] = alert(row)
-        to_measure.update(duplicates.mark_same_codes(current))
+                if row["card_id"] not in immutable:
+                    row[ALERT_COLUMN] = alert(row)
+        working = [row.copy() if row["card_id"] in immutable else row for row in current]
+        to_measure.update(duplicates.mark_same_codes(working) - immutable)
+        # A new identity can detach a scan or change which peer measurements
+        # are used. Include both groupings, even when a peer was not a read target.
+        measured = identity_review.measured_targets(current, to_measure, shared_before)
+        updates = set(turns) | set(applied) | to_measure
+        affected = duplicates.linked_owners(before, updates)
+        affected.update(duplicates.linked_owners(current, updates | measured))
+        peers = [row for row in current if row["card_id"] in affected and row["card_id"] not in expected_media]
+        peer_photos = activity.image_versions(library, peers)
+        if any(peer_photos.get(cid) != digest for cid, digest in linked_versions.items()):
+            raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
         if to_measure:
             app_cards.remeasure_groups(library, current, to_measure, turned_groups=approvals)
 
         def filled(row: dict) -> dict:
             return {column: value for column, value in row.items() if value}
-        if turns or any(filled(row) != filled(old) for row, old in zip(current, before, strict=True)):
+        changed_ids = {row["card_id"] for row, old in zip(current, before, strict=True) if filled(row) != filled(old)}
+        if turns or changed_ids:
             added = [*IDENTITY_COLUMNS, ALERT_COLUMN, duplicates.SAME_AS_COLUMN, duplicates.DUPLICATE_COLUMN]
             if to_measure:
                 added.extend(app_cards.MEASURE_COLUMNS)
             columns = columns + [column for column in added if column not in columns]
-            if turns:
-                catalogue.commit_review(library, lambda db: db.execute("DELETE FROM image_recovery"),
-                                        (columns, current))
-            else:
-                write_catalogue(catalogue_path, columns, current)
+            touched = changed_ids | set(turns) | set(applied)
+            guarded = duplicates.linked_owners(before, touched)
+            guarded.update(duplicates.linked_owners(current, touched | measured))
+            base_guard = identity_review.commit_guard(library, current, guarded, edited=saved)
+            by_id = {row["card_id"]: row for row in current}
+
+            def verify_commit() -> None:
+                if catalogue._mirror_hash(catalogue_path) != mirror:
+                    raise catalogue.CatalogueChanged(
+                        f"{CATALOGUE_FILE} was changed by another program in the meantime. "
+                        "This change was not saved: try again"
+                    )
+                if base_guard is not None:
+                    base_guard()
+                if activity.image_versions(library, peers) != peer_photos:
+                    raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+                reader_images.verify_files(library, {rel: ("file", digest) for rel, digest in turned_digests.items()})
+                for cid, expected_by_col in expected_media.items():
+                    row = by_id[cid]
+                    if not identify_media.sources_intact(library, row):
+                        raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+                    for col, (exp_state, exp_digest) in expected_by_col.items():
+                        rel = row.get(col) or ""
+                        state, digest = identify_media.file_state(library, rel)
+                        if state == "invalid":
+                            raise ApiError(activity.SHARED_SCAN, HTTPStatus.CONFLICT)
+                        if rel not in turned_digests and (state, digest) != (exp_state, exp_digest):
+                            raise ApiError(reader_images._CHANGED, HTTPStatus.CONFLICT)
+
+            def finalize(db) -> None:
+                if turns:
+                    db.execute("DELETE FROM image_recovery")
+
+            catalogue.commit_review(library, finalize, (columns, current), before_commit=verify_commit)
         return current
 
     if workers is None:
         workers = DEFAULT_WORKERS * max(1, len(_servers(url)))
     read: set[str] = set()
     unread: list[str] = []
-    pending: dict[str, tuple[dict | None, dict]] = {}
+    pending: dict[str, tuple[dict | None, dict, identify_media.Observed | None]] = {}
     in_a_row = 0
     # set to end the run early: the cards that are being read are finished, the others are passed over
     ending = threading.Event()
@@ -977,15 +1101,30 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
     # the other cards gave has been saved
     failure: Exception | None = None
 
-    def read_card_of(row: dict, guess: tuple[int, int] | None) -> tuple[dict | None, dict, str] | None:
+    def read_card_of(
+        row: dict, guess: tuple[int, int] | None
+    ) -> tuple[object, dict, str, identify_media.Observed | None] | None:
         if ending.is_set():
             return None
-        if not app_cards.intact_sources(library, row):
-            return None, {}, restore
-        return _identify_row(row, library, url, model, back_rotation, turn_images, likely=guess, verified=verified,
-                             found=ways)
+        if not identify_media.sources_intact(library, row):
+            return None, {}, restore, None
+        observed = identify_media.observe_card(library, row)
+        if observed is None:
+            return _SKIPPED_MEDIA, {}, "", None
+        decoded = identify_media.Decoded()
+        try:
+            result, to_turn, problem = _identify_row(
+                row, library, url, model, back_rotation, turn_images,
+                likely=guess, verified=verified, found=ways, decoded=decoded,
+            )
+        except identify_media.UnsafeMedia:
+            return _SKIPPED_MEDIA, {}, "", None
+        if decoded.digests:
+            observed = observed.with_seen(decoded.before_seq, decoded.digests, decoded.after_seq)
+        return result, to_turn, problem, observed
 
     pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    aborted = False
     try:
         for rows_of_step in (first, later):
             if ending.is_set():
@@ -1001,7 +1140,13 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     continue
                 if outcome is None:
                     continue
-                result, to_turn, problem = outcome
+                result, to_turn, problem, observed = outcome
+                if result is _SKIPPED_MEDIA:
+                    if not announced_shared:
+                        say(activity.SHARED_SCAN)
+                        announced_shared = True
+                    progress(len(read) + len(unread), len(todo))
+                    continue
                 card_id = cards[card]["card_id"]
                 if result is not None and keeps(cards[card], result):
                     # (A card of which nothing was read counts as one that could not be read)
@@ -1017,18 +1162,22 @@ def identify_library(library: Path, url: str = DEFAULT_URL, model: str = DEFAULT
                     read.add(card_id)
                     in_a_row = 0
                 if result is not None or to_turn:
-                    pending[card_id] = (result, to_turn)
+                    pending[card_id] = (result, to_turn, observed)
                 progress(len(read) + len(unread), len(todo))
                 if len(pending) >= SAVE_EVERY:
-                    save(pending)
-                    pending = {}
+                    batch_pending, pending = pending, {}
+                    save(batch_pending)
                     say(f"{len(read)} of {len(todo)} cards read")
                 if in_a_row >= MAX_UNREAD_IN_A_ROW or stop():
                     ending.set()
+    except BaseException:
+        aborted = True
+        raise
     finally:
         ending.set()
         pool.shutdown(wait=True)
-        current = save(pending, last=True)
+        if not aborted:
+            current = save(pending, last=True)
     if failure is not None:
         raise failure
 
@@ -1066,11 +1215,13 @@ def main(argv: list[str] | None = None) -> None:
                              f"{DEFAULT_WORKERS} for every server)")
     args = parser.parse_args(argv)
 
+    from card_grading.app_settings import ApiError
+
     try:
         rows, alerts = identify_library(args.library, args.url, args.model, args.batch, args.redo, args.workers,
                                         args.back_rotation, not args.keep_images,
                                         say=lambda line: print(line, flush=True))
-    except (IdentifyError, OSError) as error:
+    except (IdentifyError, OSError, ApiError) as error:
         raise SystemExit(str(error)) from error
 
     if not rows:

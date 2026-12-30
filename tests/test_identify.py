@@ -7,7 +7,7 @@ from PIL import Image
 
 pytest.importorskip("cv2")
 
-from card_grading import assess, capture, catalogue, identify, sets  # noqa: E402
+from card_grading import assess, capture, catalogue, identify, reader_images, sets  # noqa: E402
 from independent_faces import linked_key
 
 # the check itself: conftest.py stands in for it in every test
@@ -558,20 +558,20 @@ def test_photos_and_what_was_read_change_together_when_the_app_is_closed_in_betw
     library, _ = make_library(tmp_path)
     fake_model(monkeypatch)
     before = photos(library)
-    real, turned = identify._turn_file, []
+    real, turned = reader_images.turn_verified, []
 
     with monkeypatch.context() as patch:
         def ended(*_):
             raise SystemExit
 
-        def turn(library, file, rotation):
+        def turn(library, file, rotation, *proof):
             if turned:   # the app is closed after the first photo was turned: nothing is tidied up any more
                 patch.setattr(activity, "recover", ended)
                 ended()
             turned.append(file)
-            return real(library, file, rotation)
+            return real(library, file, rotation, *proof)
 
-        patch.setattr(identify, "_turn_file", turn)
+        patch.setattr(reader_images, "turn_verified", turn)
         with pytest.raises(SystemExit):
             identify.identify_library(library, workers=1)
     assert photos(library) != before and not any(row.get("card_code") for row in read_catalogue(library))

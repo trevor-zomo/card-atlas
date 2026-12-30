@@ -17,6 +17,7 @@ from card_grading import (
     duplicates,
     grader,
     identify,
+    identify_media,
     identity_drafts,
     match_evidence,
     page_history,
@@ -948,9 +949,16 @@ def read_missing(app, options: dict) -> dict:
                     job.at(STEP_READ, index + 1, len(todo))
                     continue
             found = {}
-            reading, _, problem = identify._identify_row(row | {"_review_only": True}, app.library,
-                                                         settings[READER_URL], settings[READER_MODEL], None, False,
-                                                         found=found)
+            decoded = identify_media.Decoded()
+            try:
+                reading, _, problem = identify._identify_row(
+                    row | {"_review_only": True}, app.library, settings[READER_URL], settings[READER_MODEL],
+                    None, False, found=found, decoded=decoded,
+                )
+            except identify_media.UnsafeMedia:
+                changed += 1
+                job.at(STEP_READ, index + 1, len(todo))
+                continue
             if reading is None:
                 job.went_wrong(problem or "The reader did not answer.")
                 break
@@ -961,7 +969,7 @@ def read_missing(app, options: dict) -> dict:
                 records = identity_drafts.records(app.library, ids=[key])
                 current = identity_drafts.current(app.library, now, records) if now else {}
                 guarded = linked_owners(latest, {key}) if now else set()
-                if (not now or guarded != pre_owners
+                if (not now or guarded != pre_owners or not decoded.matches(row, pre_files)
                         or bool(guarded & activity.shared_images(app.library, latest))
                         or not reader_images.files_match(app.library, pre_files)
                         or identity_drafts.version(app.library, now, current) != version

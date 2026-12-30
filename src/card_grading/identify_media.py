@@ -1,0 +1,300 @@
+"""Evidence captured while an asynchronous card reading is in flight."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from card_grading import duplicates, identity_drafts
+
+
+class UnsafeMedia(Exception):
+    """A card image path is outside the library, a symlink, or hardlinked to another file."""
+
+
+_SOURCE_BINDING_FIELDS = (
+    "card_id", "scanned_at", "load_id", "front_file", "back_file",
+    "front_original", "back_original", "front_input_sha256", "back_input_sha256",
+    "source_digest", "manifest_sha256", "capture_source", "sides", "protection",
+    "dpi", "card_size",
+)
+
+
+@dataclass
+class Decoded:
+    """Receipts for the actual bytes opened, even when no rotation was requested."""
+
+    before_seq: int = 0
+    after_seq: int = 0
+    digests: dict[str, str] = field(default_factory=dict)
+
+    def matches(self, row: dict, expected: dict[str, tuple[str, str]]) -> bool:
+        return all(expected.get(row[col]) == ("file", sha) for col, sha in self.digests.items())
+
+
+@dataclass(frozen=True)
+class Observed:
+    """Immutable snapshot of a card's source bindings and on-disk image digests when reading started."""
+
+    before_seq: int
+    after_seq: int
+    sources: tuple[str, ...]
+    files: tuple[tuple[str, str, str], ...]
+
+    def with_seen(self, before_seq: int, seen: dict[str, str], after_seq: int) -> Observed:
+        updated = tuple(
+            (col, "ok", seen[col]) if col in seen else (col, state, digest)
+            for col, state, digest in self.files
+        )
+        known = {col for col, _, _ in updated}
+        extra = tuple((col, "ok", digest) for col, digest in seen.items() if col not in known)
+        return Observed(before_seq, after_seq, self.sources, updated + extra)
+
+
+def _source_binding(row: dict) -> tuple[str, ...]:
+    return tuple(str(row.get(field) or "") for field in _SOURCE_BINDING_FIELDS)
+
+
+def activity_seq(library: Path) -> int:
+    from card_grading import catalogue
+
+    found = catalogue.review_data(library, "SELECT COALESCE(MAX(seq), 0) FROM activity")
+    return int(found[0][0]) if found else 0
+
+
+def resolve_library_path(library: Path, relative: str) -> tuple[Path, Path] | None:
+    """Return ``(resolved_root, target_path)`` if ``relative`` stays inside ``library`` without symlinks."""
+    try:
+        root = library.resolve()
+        name = Path(os.path.normpath(relative))
+        if not name.parts or ".." in name.parts:
+            return None
+        if name.is_absolute():
+            if name.is_relative_to(root):
+                path = name
+            elif name.is_relative_to(library):
+                path = root / name.relative_to(library)
+            else:
+                return None
+        else:
+            path = root / name
+        if not path.is_relative_to(root):
+            return None
+        return root, path
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def read_regular_bytes(library: Path, relative: str) -> tuple[str, bytes]:
+    """Read an existing, unlinked regular file inside ``library`` without any stat cache.
+
+    Returns ``("ok", bytes)``, ``("missing", b"")``, or ``("invalid", b"")`` for symlinks,
+    external paths, non-regular files, or hardlinked files (``st_nlink > 1``).
+    """
+    resolved = resolve_library_path(library, relative)
+    if resolved is None:
+        return "invalid", b""
+    root, path = resolved
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        try:
+            parent = path.parent
+            if parent.resolve() != parent or not parent.is_relative_to(root):
+                return "invalid", b""
+        except (OSError, RuntimeError, ValueError):
+            return "invalid", b""
+        return "missing", b""
+    except (OSError, ValueError):
+        return "invalid", b""
+    try:
+        if (stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink > 1 or path.resolve() != path):
+            return "invalid", b""
+        with path.open("rb") as stream:
+            before = os.fstat(stream.fileno())
+            if (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino) or before.st_nlink > 1:
+                return "invalid", b""
+            data = stream.read()
+            after = os.fstat(stream.fileno())
+            if after.st_nlink > 1 or (after.st_dev, after.st_ino) != (info.st_dev, info.st_ino):
+                return "invalid", b""
+        return "ok", data
+    except (OSError, RuntimeError, ValueError):
+        return "invalid", b""
+
+
+def file_state(library: Path, relative: str) -> tuple[str, str]:
+    state, data = read_regular_bytes(library, relative)
+    if state == "ok":
+        return "ok", hashlib.sha256(data).hexdigest()
+    return state, ""
+
+
+def sources_intact(library: Path, row: dict) -> bool:
+    """Verify source provenance plus uncached working-crop SHA-256 digests."""
+    from card_grading import app_cards
+
+    if not app_cards.intact_sources(library, row):
+        return False
+    for side in ("front", "back"):
+        crop_sha = row.get(f"{side}_crop_sha256")
+        rel = row.get(f"{side}_file")
+        if crop_sha and rel and file_state(library, rel) != ("ok", crop_sha):
+            return False
+    return True
+
+
+def observe_card(library: Path, row: dict) -> Observed | None:
+    """Snapshot a card's source bindings and current image digests before reading."""
+    before_seq = activity_seq(library)
+    files: list[tuple[str, str, str]] = []
+    for side in ("front", "back"):
+        col = f"{side}_file"
+        rel = row.get(col) or ""
+        if not rel:
+            continue
+        state, digest = file_state(library, rel)
+        if state == "invalid":
+            return None
+        files.append((col, state, digest))
+    after_seq = activity_seq(library)
+    return Observed(before_seq, after_seq, _source_binding(row), tuple(files))
+
+
+def _verifiably_turned(library: Path, row: dict, side: str, before: str, after: str,
+                       before_seq: int, after_seq: int) -> bool:
+    """Whether ``before`` became ``after`` solely through recorded CardAtlas turns on this face."""
+    from card_grading import catalogue
+
+    if not before or not after or before == after:
+        return False
+    cid = row.get("card_id") or ""
+    path = row.get(f"{side}_file") or ""
+    if not cid or not path:
+        return False
+    events = catalogue.review_data(
+        library,
+        "SELECT a.seq, a.kind, a.title, a.payload FROM activity a "
+        "JOIN activity_cards c ON c.seq = a.seq "
+        "WHERE c.card_id = ? AND a.seq > ? ORDER BY a.seq ASC",
+        (cid, before_seq),
+    )
+    if not events:
+        return False
+    allowed_titles = {f"Rotated {side}", "Read card on device"}
+    transitions: list[tuple[int, str, str] | None] = []
+    for seq, kind, title, raw in events:
+        try:
+            event = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            return False
+        if not isinstance(event, dict):
+            return False
+        if kind == "undo":
+            reverses = event.get("reverses")
+            if not isinstance(reverses, str) or not reverses:
+                return False
+            prior = catalogue.review_data(
+                library, "SELECT kind, title, payload FROM activity WHERE id = ?", (reverses,))
+            if not prior:
+                return False
+            rev_kind, rev_title, rev_raw = prior[0]
+            try:
+                rev = json.loads(rev_raw)
+                images = rev.get("images") or {}
+                originals = rev.get("originals") or {}
+            except (AttributeError, ValueError, TypeError, RecursionError):
+                return False
+            old_hash, new_hash = originals.get(path), images.get(path)
+            if old_hash == new_hash:
+                continue
+            if (rev_kind != "edit" or rev_title not in allowed_titles
+                    or not isinstance(old_hash, str) or not old_hash
+                    or not isinstance(new_hash, str) or not new_hash):
+                transitions.append(None)
+            else:
+                transitions.append((seq, new_hash, old_hash))
+        else:
+            images = event.get("images")
+            originals = event.get("originals")
+            if not isinstance(images, dict) or not isinstance(originals, dict):
+                continue
+            old_hash, new_hash = originals.get(path), images.get(path)
+            if old_hash == new_hash:
+                continue
+            if (kind != "edit" or title not in allowed_titles
+                    or not isinstance(old_hash, str) or not old_hash
+                    or not isinstance(new_hash, str) or not new_hash):
+                transitions.append(None)
+            else:
+                transitions.append((seq, old_hash, new_hash))
+    if not transitions:
+        return False
+
+    def follows(start: int) -> bool:
+        digest = before
+        for item in transitions[start:]:
+            if item is None:
+                return False
+            _, src, dst = item
+            if src != digest:
+                return False
+            digest = dst
+        return digest == after
+
+    if follows(0):
+        return True
+    for index, item in enumerate(transitions):
+        if item is not None and item[0] <= after_seq and item[2] == before and follows(index + 1):
+            return True
+    return False
+
+
+def check_observed(library: Path, row: dict, observed: Observed | None) -> tuple[bool, dict[str, tuple[str, str]]]:
+    """Verify that ``row`` and its on-disk images still represent what the reader observed."""
+    if observed is None or _source_binding(row) != observed.sources:
+        return False, {}
+    expected: dict[str, tuple[str, str]] = {}
+    for col, seen_state, seen_digest in observed.files:
+        rel = row.get(col) or ""
+        state, digest = file_state(library, rel)
+        if seen_state == "missing":
+            if state != "missing":
+                return False, {}
+            expected[col] = ("missing", "")
+            continue
+        if state != "ok":
+            return False, {}
+        side = col.removesuffix("_file")
+        crop_sha = row.get(f"{side}_crop_sha256")
+        if crop_sha and digest != crop_sha:
+            return False, {}
+        if digest == seen_digest or _verifiably_turned(
+            library, row, side, seen_digest, digest, observed.before_seq, observed.after_seq
+        ):
+            expected[col] = ("ok", digest)
+        else:
+            return False, {}
+    return True, expected
+
+
+def holds(library: Path, rows: list[dict]) -> tuple[set[str], set[str]]:
+    """Return ``(shared_peers, held_all)`` across direct shares, drafts, duplicates, and linked peers."""
+    from card_grading import activity, copy_positions
+
+    direct_shared = activity.shared_images(library, rows)
+    shared_peers = duplicates.linked_owners(rows, direct_shared)
+    counts = Counter((row.get("card_id") or "").strip() for row in rows)
+    dup_ids = duplicates.linked_owners(rows, {cid for cid, count in counts.items() if cid and count > 1})
+    draft_held = duplicates.linked_owners(rows, identity_drafts.held_ids(library, rows))
+    position_held: set[str] = set()
+    if any(row.get(duplicates.DUPLICATE_COLUMN) == duplicates.RESCAN or row.get(duplicates.MOVED_COLUMN)
+           for row in rows):
+        position_held = duplicates.linked_owners(rows, set(copy_positions.Positions(library, rows).blocked))
+    return shared_peers, shared_peers | dup_ids | draft_held | position_held

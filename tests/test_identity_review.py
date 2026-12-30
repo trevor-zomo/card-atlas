@@ -114,7 +114,7 @@ def test_scoped_job_stages_and_confirmation_prices_without_overwriting(workspace
     original = (api.library / "cards.csv").read_bytes()
     calls = []
 
-    def reader(row, library, url, model, back_rotation, turn_images, found):
+    def reader(row, library, url, model, back_rotation, turn_images, found, *, decoded):
         assert not turn_images
         calls.append(row["card_id"])
         found[row["card_id"]] = (90, 180)
