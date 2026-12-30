@@ -813,6 +813,8 @@ struct LanesTests {
             (URLError.timedOut.rawValue, ""), (307, "{}"), (404, "{}"), (409, #"{"error":"Reload"}"#),
             (200, valid.replacingOccurrences(of: "{", with: #"{"ok":false,"#)),
             (200, valid.replacingOccurrences(of: #""number": 5"#, with: #""number": "5""#)),
+            (200, valid.replacingOccurrences(of: "{", with: #"{"request_id":"mac:abc","#)),
+            (200, valid.replacingOccurrences(of: "{", with: #"{"request_id":"feeder-1","#)),
             (200, valid.replacingOccurrences(of: #""log""#, with: #""missing""#)),
             (200, job(5, "Other", lane: "work", kind: "tool")), (200, job(4, "Old", lane: "work", kind: "identities"))
         ] {
@@ -886,6 +888,83 @@ struct LanesTests {
             #expect(store.jobs.work?.cancellable == true && store.isWorkLaneBusy)
             #expect(store.state.identityQueue?.items.map(\.id) == ["A"])
             #expect(LaneServer.routes == ["GET /api/state", "POST \(macReadRoute)", "GET /api/state"])
+        }
+    }
+
+    private func readJob(_ marker: String, state: String = "running") -> String {
+        let id = "mac:" + String(repeating: marker, count: 32)
+        return job(1, "Mac", lane: "work", kind: "identities", state: state)
+            .replacingOccurrences(of: "{", with: #"{"request_id":"\#(id)","#)
+    }
+
+    @MainActor @Test("A different read at the same number has its own Stop, activity and saved results")
+    func macIdentityAfterRestart() async throws {
+        try await withStore { store in
+            let first = readJob("a"), second = readJob("b")
+            let initial = macLibrary(work: first)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(initial.utf8))
+            store.takeLanes(of: store.state)
+            store.connectionStatus = .online
+            let old = try #require(store.jobs.work)
+            let stale = try #require(store.labelAndScoreRow())
+            let replacement = try JSONDecoder().decode(JobStatus.self, from: Data(second.utf8))
+            #expect(!old.sameRun(as: replacement))
+            store.jobs.work = replacement
+            let current = try #require(store.labelAndScoreRow())
+            #expect(current.signature != stale.signature)
+            await store.cancelJob(in: .work, signature: stale.signature)
+            await store.cancelJob(in: .work, matching: old)
+            try await store.stopIdentityRead(old, source: store.collectionSource)
+            #expect(LaneServer.routes.isEmpty)
+            LaneServer.handler = { _, _, _ in (200, first) }
+            do {
+                try await store.stopIdentityRead(replacement, source: store.collectionSource)
+                Issue.record("Accepted another read's Stop receipt")
+            } catch APIError.networkError {}
+            LaneServer.handler = { _, _, _ in (200, second) }
+            await store.cancelJob(in: .work, signature: current.signature)
+            let sent = LaneServer.requests(to: "/api/cancel")
+            #expect(sent.count == 2 && sent.allSatisfy { ($0["request_id"] as? String) == replacement.requestID })
+            let done = readJob("b", state: "done")
+            let prior = macLibrary(work: readJob("a", state: "done"))
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(prior.utf8))
+            store.takeLanes(of: store.state)
+            let oldNotice = try #require(store.labelAndScoreRow())
+            store.dismiss(oldNotice)
+            store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(done.utf8))
+            #expect(store.labelAndScoreRow()?.signature != oldNotice.signature)
+            #expect(store.labelAndScoreRow() != nil)
+            #expect(store.macIdentityRead() == nil)
+            store.state = try JSONDecoder().decode(AppState.self, from: Data(macLibrary(["A"], work: done).utf8))
+            #expect(store.macIdentityRead()?.targets.map(\.cardID) == ["A"])
+        }
+    }
+
+    @MainActor @Test("A restarted read may reuse a number but its receipt cannot overtake another request")
+    func macIdentityOvertakenRestart() async throws {
+        for overtake in [false, true] {
+            try await withStore { store in
+                let initial = macLibrary(work: readJob("a", state: "done"))
+                store.state = try JSONDecoder().decode(AppState.self, from: Data(initial.utf8))
+                store.takeLanes(of: store.state)
+                store.connectionStatus = .online
+                let plan = try #require(store.macIdentityRead())
+                var pending = LaneServer.delayNext(macReadRoute).makeAsyncIterator()
+                let read = Task { try await store.readOnMac(plan) }
+                let release = try #require(await pending.next())
+                let later = readJob("c")
+                let current = macLibrary(work: later)
+                LaneServer.handler = { _, _, _ in (200, current) }
+                if overtake { store.jobs.work = try JSONDecoder().decode(JobStatus.self, from: Data(later.utf8)) }
+                release(200, readJob("b"))
+                if overtake {
+                    await #expect(throws: APIError.self) { try await read.value }
+                } else {
+                    try await read.value
+                }
+                #expect(store.jobs.work?.requestID == "mac:" + String(repeating: overtake ? "c" : "b", count: 32))
+                #expect(LaneServer.requests(to: macReadRoute).count == 1)
+            }
         }
     }
 

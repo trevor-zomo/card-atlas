@@ -242,7 +242,7 @@ struct ActivityRowView: View {
                 switch action {
                 case .stop:
                     Button("Stop") {
-                        Task { await store.cancelJob(in: row.lane) }
+                        Task { await store.cancelJob(in: row.lane, signature: row.signature) }
                     }
                     .buttonStyle(.tonal)
                 case .checkNow:

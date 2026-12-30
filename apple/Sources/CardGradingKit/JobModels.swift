@@ -260,6 +260,19 @@ public struct JobStatus: Codable, Sendable, Equatable, Identifiable {
         kind == "scan" || kind == "calibration" || (kind.isEmpty && name.hasPrefix("Scan into "))
     }
 
+    /// A server restart can reuse both the job number and the displayed second.
+    /// Never downgrade a request-bound job to an older receipt without its ID.
+    public func sameRun(as displayed: JobStatus) -> Bool {
+        guard lane == displayed.lane, kind == displayed.kind, number > 0, number == displayed.number,
+              requestID == displayed.requestID, startedAt == displayed.startedAt else { return false }
+        return requestID?.isEmpty != true
+    }
+
+    var activitySignature: String {
+        let base = "job \(number) \(state)"
+        return requestID.map { base + " " + $0 } ?? base
+    }
+
     /// Job numbers restart at one whenever the server restarts. A missing request ID on
     /// either side of an upgrade cannot match an ID on the other. Legacy jobs can only
     /// be followed within one live connection, using the original kind and start time.

@@ -5,6 +5,7 @@ import copy
 import csv
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -357,6 +358,53 @@ def test_slow_read_does_not_replace_later_evidence_or_a_decision(enabled, monkey
         assert rows(enabled)[0]["player"] == "PLAYER"
 
 
+def test_mac_stop_requires_the_displayed_read_even_when_job_numbers_restart(enabled, monkeypatch):
+    # Simulate a process restart at the same address, with the same library and selection.
+    monkeypatch.setattr(app.Job, "_numbers", iter([1, 1]))
+    original = snapshot(enabled)
+    seen = []
+
+    def stop():
+        active = enabled.jobs["work"]
+        current = dict(lane="work", number=1, request_id=active.request_id)
+        assert re.fullmatch(r"mac:[0-9a-f]{32}", active.request_id)
+        assert current not in seen
+        assert current.items() <= request(enabled, "/api/jobs")[1]["work"].items()
+        for stale in [*seen, {}, {"lane": "work"}, {"lane": "work", "number": 1},
+                      {"lane": "work", "request_id": active.request_id}, current | {"number": True},
+                      current | {"number": 2}, current | {"request_id": None}, current | {"request_id": "feed-123"}]:
+            assert request(enabled, "/api/cancel", stale)[0] == 409
+            assert not active.stop.is_set() and not active.cancelled
+        status, reply = request(enabled, "/api/cancel", current)
+        assert status == 200 and current.items() <= reply.items()
+        seen.append(current)
+
+    answer(monkeypatch, callback=stop)
+    for _ in range(2):
+        status, receipt = post(enabled)
+        assert status == 200
+        job = wait(enabled)
+        assert job.cancelled and job.state == "done", job.as_dict()
+        assert seen[-1].items() <= receipt.items() and seen[-1].items() <= job.as_dict().items()
+        assert snapshot(enabled) == original
+    assert len(seen) == 2
+
+
+def test_read_stop_does_not_change_legacy_or_scan_lane_cancellation(enabled):
+    scan = app.Job("Scan", False, lane="scan", kind="scan", request_id="test-pass-1")
+    read = app.Job("Read", False, lane="work", kind="identities")
+    scan.stoppable = read.stoppable = True
+    enabled.jobs.update(scan=scan, work=read)
+    stale = {"lane": "work", "number": read.number, "request_id": "mac:" + "a" * 32}
+    assert request(enabled, "/api/cancel", stale)[0] == 409
+    assert not scan.stop.is_set() and not read.stop.is_set()
+    assert request(enabled, "/api/cancel", {"lane": "work", "number": read.number})[0] == 200
+    assert read.stop.is_set() and not scan.stop.is_set()
+    feed = {"lane": "scan", "number": scan.number, "request_id": scan.request_id}
+    assert request(enabled, "/api/cancel", feed)[0] == 200
+    assert scan.stop.is_set()
+
+
 def test_stop_interrupts_the_reader_process_and_does_not_reset_the_queue(enabled):
     marker = enabled.library / "ready"
     helper(enabled, HEADER + f"open({str(marker)!r},'w').close()\ntime.sleep(30)\n")
@@ -370,7 +418,8 @@ def test_stop_interrupts_the_reader_process_and_does_not_reset_the_queue(enabled
     assert active.stoppable and active.process
     process = active.process
     assert post(enabled)[0] == 409
-    assert request(enabled, "/api/cancel", {"lane": "work", "number": active.number})[0] == 200
+    stop = {"lane": "work", "number": active.number, "request_id": active.request_id}
+    assert request(enabled, "/api/cancel", stop)[0] == 200
     job = wait(enabled)
     assert job.state == "done" and job.cancelled and process.poll() is not None
     assert not job.done and snapshot(enabled) == original

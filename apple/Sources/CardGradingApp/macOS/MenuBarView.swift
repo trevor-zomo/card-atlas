@@ -204,7 +204,7 @@ struct MenuBarView: View {
                 }
                 Spacer(minLength: 4)
                 if row.actions.contains(.stop) {
-                    Button("Stop") { Task { await store.cancelJob(in: row.lane) } }
+                    Button("Stop") { Task { await store.cancelJob(in: row.lane, signature: row.signature) } }
                         .buttonStyle(.tonal)
                         .controlSize(.mini)
                 }

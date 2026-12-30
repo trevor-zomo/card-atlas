@@ -70,13 +70,18 @@ function waitForLocalCards() {
   idReview.readAfter = appliedRequest = ++stateRequest;
   refreshPending = true;
 }
+// The same number can identify a different read after a restart. Older servers omit request_id.
+function sameWorkJob(a, b) {
+  return !!a && !!b && a.lane === b.lane && a.kind === b.kind && a.number === b.number && a.request_id === b.request_id;
+}
+
 async function readLocalIdentities(plan, data) {
   if (!identityDialog.open || idReview.writing || secondClick || busy("work") || disconnected() ||
       idReview.readAfter >= appliedRequest) return;
   if (idReview.editing) return identityMessage("Finish editing before reading on the Mac.");
   if (JSON.stringify(plan) !== JSON.stringify(localReadPlan(data)))
     return identityMessage("The library, box or cards changed. Check the list before reading.");
-  const before = lanes.work?.number;
+  const before = lanes.work;
   idReview.writing = true;
   identityProgress();
   identityMessage("Starting the read on the library Mac…");
@@ -87,13 +92,14 @@ async function readLocalIdentities(plan, data) {
     if (!validEnvelope(job) || job.kind !== "identities" || job.lane !== "work" ||
         !Number.isSafeInteger(job.number) || job.number <= 0 || !Array.isArray(job.log) ||
         !["running","done","failed"].includes(job.state) ||
-        job.number === before || (lanes.work?.number !== before &&
-          (lanes.work?.number !== job.number || lanes.work.kind !== job.kind)))
+        (job.request_id !== undefined && (typeof job.request_id !== "string" || !/^mac:[a-f0-9]{32}$/.test(job.request_id))) ||
+        sameWorkJob(job, before) || (lanes.work !== before && !sameWorkJob(lanes.work, before) &&
+          !sameWorkJob(lanes.work, job)))
       throw new Error("Unexpected read receipt.");
     // A jobs poll can overtake this reply, including the final result.
-    if (lanes.work?.number === job.number && (!busy("work") || job.state === "running")) job = lanes.work;
-    idReview.readJob = job.number;
-    idReview.localJob = job.state === "running" ? job.number : null;
+    if (sameWorkJob(lanes.work, job) && (!busy("work") || job.state === "running")) job = lanes.work;
+    idReview.readJob = job;
+    idReview.localJob = job.state === "running";
     identityMessage("Reading on the library Mac. Clear matches will be saved and priced.");
     // A pending idle poll must not hide Stop. trackJob schedules the next poll.
     polling = null;
@@ -138,23 +144,26 @@ function identitySummary() {
   return {text, value, total:value + pending.length, label:"Cards identified"};
 }
 
-async function stopIdentityRead(number, library) {
-  const current = () => identityKey() === library && busy("work") && lanes.work.number === number &&
+async function stopIdentityRead(job, library, fromReview = true) {
+  const current = () => identityKey() === library && busy("work") && sameWorkJob(lanes.work, job) &&
     lanes.work.kind === "identities" && lanes.work.cancellable;
-  if (!identityDialog.open || !current() || idReview.stopping === number) return;
-  idReview.stopping = number;
-  identityProgress();
+  if ((fromReview && !identityDialog.open) || !current() || sameWorkJob(idReview.stopping, job)) return;
+  idReview.stopping = job;
+  if (identityDialog.open) identityProgress();
   try {
     // A jobs poll can finish this read or show a newer job while Stop is
     // in flight. Never replace live progress with a cancellation receipt.
     const receipt = await requestJSON("/api/cancel", {method:"POST", redirect:"error",
-      headers:{"Content-Type":"application/json"}, body:JSON.stringify({lane:"work", number}),
+      headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({lane:"work", number:job.number, request_id:job.request_id}),
       signal:window.AbortSignal?.timeout?.(30000)});
-    if (receipt?.number !== number || receipt.lane !== "work") throw new Error();
+    if (!sameWorkJob(receipt, job)) throw new Error();
   } catch (error) {
-    if (!current() || idReview.stopping !== number) return;
+    if (!current() || !sameWorkJob(idReview.stopping, job)) return;
     idReview.stopping = null;
-    identityMessage(error?.status === 409 && error.message ? error.message : "Couldn’t confirm Stop. Check Jobs.");
+    const message = error?.status === 409 && error.message ? error.message : "Couldn’t confirm Stop. Check Jobs.";
+    if (identityDialog.open) identityMessage(message);
+    else toast(message);
     if (identityDialog.open) identityProgress();
   }
 }
@@ -172,21 +181,21 @@ function identityProgress() {
   words.textContent = progress.text;
   Object.assign(bar, {max:progress.total || 1, value:progress.value, ariaLabel:progress.label});
   const library = identityKey();
-  if (!running || idReview.stopping !== job.number) idReview.stopping = null;
+  if (!running || !sameWorkJob(idReview.stopping, job)) idReview.stopping = null;
   stop.hidden = !running || !job.cancellable;
   stop.disabled = !!idReview.stopping;
   stop.textContent = stop.disabled ? "Stopping…" : "Stop";
-  stop.onclick = stop.hidden ? null : () => stopIdentityRead(job.number, library);
+  stop.onclick = stop.hidden ? null : () => stopIdentityRead(job, library);
   if (stop.hidden) stop.blur();
-  if (idReview.localJob && (job?.number !== idReview.localJob || job.kind !== "identities")) {
+  if (idReview.localJob && !sameWorkJob(job, idReview.readJob)) {
     idReview.readJob = idReview.localJob = null;
     waitForLocalCards();
     identityMessage("The Mac read is no longer the current job. Check Jobs and the refreshed list.");
-  } else if (idReview.readJob && !running && job?.number === idReview.readJob) {
+  } else if (!running && sameWorkJob(job, idReview.readJob)) {
     idReview.readJob = null;
-    if (idReview.localJob === job.number) {
+    if (idReview.localJob) {
       // The final jobs poll may precede the updated cards, or that state read may fail.
-      if (state.jobs?.work?.number !== job.number || state.jobs.work.state !== job.state) waitForLocalCards();
+      if (!sameWorkJob(state.jobs?.work, job) || state.jobs.work.state !== job.state) waitForLocalCards();
       idReview.localJob = null;
     }
     const summary = job.state === "done" && job.message && job.problem ?
@@ -606,7 +615,7 @@ async function readIdentities(scope) {
   idReview.writing = true;
   try {
     const job = await api("/api/identities/read", scope);
-    idReview.readJob = job.number;
+    idReview.readJob = job;
     identityMessage("Reading scans for review. Saved identities stay as they are.");
     trackJob(job);
   } catch (error) { identityMessage(error.message); }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import uuid
 from http import HTTPStatus
 from pathlib import Path
 
@@ -336,4 +337,6 @@ def start(app, body: dict, key: str | None) -> dict:
         _check_library(app, key)
         app._require_idle_writer()
         _current(app, batch, selected)
-        return app.start("Read on this Mac", work, writes_catalogue=False, kind="identities", stoppable=True)
+        # Job numbers restart with the server. Keep this receipt outside the feeder ID alphabet.
+        return app.start("Read on this Mac", work, writes_catalogue=False, kind="identities", stoppable=True,
+                         request_id="mac:" + uuid.uuid4().hex)

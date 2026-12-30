@@ -364,7 +364,7 @@ extension AppStore {
             let ended = JobLane.allCases.contains { lane in
                 guard let job = jobs[lane], !job.isRunning else { return before[lane]?.isRunning == true }
                 // it ended since the last look, or ran from start to end between two looks
-                return before[lane]?.isRunning == true || before[lane]?.number != job.number
+                return before[lane]?.isRunning == true || before[lane]?.sameRun(as: job) != true
             }
             let changed = (jobs.revision != nil && jobs.revision != state.jobs?.revision)
                 || jobs.feederRevision != state.jobs?.feederRevision
@@ -409,17 +409,18 @@ extension AppStore {
     }
 
     /// Stops the job that is running in a lane. What it has done so far is kept.
-    public func cancelJob(in lane: JobLane) async {
-        guard let client else { return }
+    public func cancelJob(in lane: JobLane, matching selected: JobStatus? = nil, signature: String? = nil) async {
+        guard let client, let displayed = jobs[lane], displayed.isRunning,
+              selected.map({ displayed.sameRun(as: $0) }) ?? true,
+              signature == nil || signature == displayed.activitySignature else { return }
         do {
-            let displayed = jobs[lane]
-            if lane == .work, let displayed, displayed.kind == "identities" {
+            if lane == .work, displayed.kind == "identities" {
                 try await stopIdentityRead(displayed, source: collectionSource)
                 return
             }
             let stopping = try await client.cancelJob(lane: lane, displayed: displayed)
-            guard isCurrent(client), jobs[lane]?.number == displayed?.number,
-                  jobs[lane]?.requestID == displayed?.requestID else { return }
+            guard isCurrent(client), jobs[lane]?.sameRun(as: displayed) == true,
+                  jobs[lane]?.isRunning == true, stopping.sameRun(as: displayed) else { return }
             started(stopping, in: lane)
         } catch {
             showError(error, from: client)
@@ -673,16 +674,15 @@ extension AppStore {
     /// Stop acknowledges a request. Only a jobs poll should update the card count or finish a read.
     public func stopIdentityRead(_ displayed: JobStatus, source: String) async throws {
         guard source == collectionSource, let client, let current = jobs.work,
-              displayed.kind == "identities", current.kind == displayed.kind, current.isRunning, current.cancellable,
-              displayed.number > 0, current.number == displayed.number, current.startedAt == displayed.startedAt,
-              current.requestID == displayed.requestID else { return }
+              displayed.kind == "identities", displayed.lane == "work", current.isRunning, current.cancellable,
+              current.sameRun(as: displayed) else { return }
         do {
             let receipt = try await client.cancelJob(lane: .work, displayed: displayed)
-            guard receipt.number == displayed.number, receipt.lane == "work", receipt.kind == displayed.kind else {
+            guard receipt.sameRun(as: displayed) else {
                 throw APIError.decodeError("Different job.")
             }
         } catch {
-            guard isCurrent(client), jobs.work?.number == displayed.number, jobs.work?.isRunning == true else { return }
+            guard isCurrent(client), jobs.work?.sameRun(as: displayed) == true, jobs.work?.isRunning == true else { return }
             throw APIError.networkError("Couldn’t confirm Stop. Check Jobs.")
         }
     }
@@ -696,7 +696,7 @@ extension AppStore {
         // A terminal poll can arrive before the queue containing the saved results.
         let saved = state.jobs?.work ?? state.job
         if let last = jobs.work, last.kind == "identities", !last.isRunning,
-           saved?.number != last.number || saved?.state != last.state { return nil }
+           saved?.sameRun(as: last) != true || saved?.state != last.state { return nil }
         let cards = state.cards
         let byID = Dictionary(grouping: cards.indices, by: { cards[$0].id })
         var seen = Set<String>()
@@ -738,11 +738,12 @@ extension AppStore {
         do {
             var job = try await client.readOnMac(plan)
             guard isCurrent(client) else { throw CancellationError() }
-            guard job.number != before?.number else { throw APIError.decodeError("Old job receipt.") }
+            guard job.number != before?.number || (job.requestID != nil && job.requestID != before?.requestID) else {
+                throw APIError.decodeError("Old job receipt.")
+            }
             if jobs.work != before {
                 // A poll may have already delivered progress or even the final result.
-                guard let current = jobs.work, current.number == job.number, current.kind == job.kind,
-                      current.lane == job.lane, current.startedAt == job.startedAt else {
+                guard let current = jobs.work, current.sameRun(as: job) else {
                     throw APIError.decodeError("Different job in progress.")
                 }
                 if current.isDone || current.isFailed || job.isRunning { job = current }

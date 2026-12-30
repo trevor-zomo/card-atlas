@@ -50,7 +50,8 @@ function laneRow(lane) {
   // A go that ended by leaving cards unread has said no more than the line of the cards that wait says, and
   // what it said of the reader may no longer be so: that line stands for it
   const stoodFor = !!note && !!job && job.kind === "pipeline" && job.state === "done" && !!job.problem;
-  const show = !!job && !stoodFor && (running || job.number !== dismissedJobs[lane]);
+  const stamp = job?.request_id ? job.number + " " + job.request_id : job?.number;
+  const show = !!job && !stoodFor && (running || stamp !== dismissedJobs[lane]);
   if (!show && !note) return null;
   const failed = show && job.state === "failed", warned = show && job.state === "done" && !!job.problem;
   const stopped = show && job.state === "done" && job.step === "stopped";
@@ -63,6 +64,8 @@ function laneRow(lane) {
   const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
   row.dataset.job = lane + " " + (show ? job.number : "");
+  // Never keep a focused Stop button from a different read with the same number.
+  if (show && lane === "work" && job.request_id) row.dataset.job += " " + job.request_id;
   const body = h("div", { className: "lane-body" }, h("div", { className: "lane-kicker" }, kicker));
   const actions = h("div", { className: "lane-actions" });
   row.append(body, actions);
@@ -98,15 +101,20 @@ function laneRow(lane) {
       const progress = progressOf(job);
       body.append(h("div", { className: "lane-bar" + (progress ? "" : " unknown") },
         h("i", { style: progress ? `width:${Math.min(100, 100 * progress[0] / Math.max(1, progress[1]))}%` : "" })));
-      if (job.cancellable && !job.quality_review) actions.append(h("button", { className: "small", type: "button",
-        onclick: () => run("/api/cancel", {lane, number:job.number, request_id:job.request_id}) }, "Stop"));
+      if (job.cancellable && !job.quality_review) {
+        const library = identityKey();
+        const onclick = lane === "work" && job.kind === "identities"
+          ? () => stopIdentityRead(job, library, false)
+          : () => run("/api/cancel", {lane, number:job.number, request_id:job.request_id});
+        actions.append(h("button", { className: "small", type: "button", onclick }, "Stop"));
+      }
     } else {
       actions.append(h("button", { className: "small ghost close", type: "button", title: "Dismiss", ariaLabel: "Dismiss",
-        onclick: () => { dismissedJobs[lane] = job.number; renderActivity(true); } }, "\u00d7"));
+        onclick: () => { dismissedJobs[lane] = stamp; renderActivity(true); } }, "\u00d7"));
     }
     // (what a job did is of use when it went wrong: what it is doing, and what came of it, is said above)
     if (failed || warned) {
-      if (failed && openedFailed[lane] !== job.number) { openedFailed[lane] = job.number; openLogs[lane] = true; }
+      if (failed && openedFailed[lane] !== stamp) { openedFailed[lane] = stamp; openLogs[lane] = true; }
       const details = h("details", { className: "more", open: openLogs[lane] },
         h("summary", {}, "What it did"), h("pre", {}, job.log.slice(-40).map(line => jobMessage(job, line)).join("\n")));
       details.addEventListener("toggle", () => { openLogs[lane] = details.open; });
@@ -164,7 +172,7 @@ function adopt(jobs) {
     throw new Error("Could not confirm the scanner job.");
   }
   const mark = () => JSON.stringify([scanStamp(lanes.scan),
-    lanes.work && [lanes.work.number, lanes.work.state], queue && queue.waiting]);
+    lanes.work && [lanes.work.number, lanes.work.request_id, lanes.work.state], queue && queue.waiting]);
   const before = mark();
   lanes = { scan: jobs.scan || null, work: jobs.work || null };
   // Never cover Stop with a stale approval if another client started a pass.

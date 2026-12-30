@@ -760,7 +760,7 @@ async function previewMeasurements(scope, extra = {}) {
     const job = await api("/api/measurements/preview", {scope, ...extra});
     trackJob(job);
     if (version === centerState.version && centerDialog.open) {
-      centerState.job = job.number;
+      centerState.job = job;
       reviewProgress(job);
     }
   } catch (e) {
@@ -769,7 +769,7 @@ async function previewMeasurements(scope, extra = {}) {
 }
 function reviewProgress(job) {
   if (!centerDialog.open || !centerState.job || !job) return;
-  if (centerState.job !== job.number) {
+  if (!sameWorkJob(centerState.job, job) || job.kind !== "preview" || centerState.job.started_at !== job.started_at) {
     centerState.job = null;
     openRun();
     return;
@@ -780,7 +780,11 @@ function reviewProgress(job) {
       const {words, bar} = centerState.checked = {words:centerText(""), bar:h("progress", {ariaLabel:"Measurements checked"})};
       centerContent.replaceChildren(h("h3", {className:"center-section"}, "Checking saved scans"), words, bar,
         centerText("Nothing is applied while you preview. You can close this window and return in History."),
-        centerButton("Stop preview", () => run("/api/cancel", {lane:"work"})));
+        centerButton("Stop preview", () => {
+          if (centerDialog.open && sameWorkJob(centerState.job, job) && sameWorkJob(lanes.work, job) &&
+              lanes.work.started_at === job.started_at && busy("work"))
+            return run("/api/cancel", {lane:"work", number:job.number, request_id:job.request_id});
+        }));
     }
     const {words, bar} = centerState.checked;
     words.textContent = job.total ? job.done + " of " + cardsOf(job.total) + " checked" : "Starting preview…";
@@ -809,8 +813,9 @@ async function openRun(id, preserve = false) {
     else {
       if (lanes.work?.kind === "preview" && busy("work")) {
         centerContent.append(centerButton("View running preview", () => {
-          centerState.job = lanes.work.number;
-          reviewProgress(lanes.work);
+          if (lanes.work?.kind !== "preview" || !busy("work")) return openRun();
+          centerState.job = lanes.work;
+          reviewProgress(centerState.job);
         }));
       }
       centerContent.append(centerText("Review changes before saving. Undo restores scan measurements only."));

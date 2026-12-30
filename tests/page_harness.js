@@ -4942,6 +4942,85 @@ function checkGuideTitles(run) {
     live.jobs.work = null;
     await run("tick()");
     assert.ok(!run("refreshPending") && !button(body).disabled);
+
+    // Same library, same work number, new server. Both Stop buttons belong to one receipt.
+    const read = letter => ({...job, number:1, request_id:"mac:" + letter.repeat(32)});
+    const stopBody = read => ({lane:"work", number:read.number, request_id:read.request_id});
+    const stripStop = () => all($("activity")).find(n => n.tagName === "BUTTON" && words(n) === "Stop");
+    const firstRead = read("a"), nextRead = read("b");
+    onPost = () => reply(live.jobs.work = firstRead);
+    await button(body).onclick();
+    const oldReviewStop = stop.onclick, oldStripStop = stripStop().onclick;
+    const oldRow = $("activity").children.find(n => n.dataset.job.startsWith("work ")).dataset.job;
+    const previousCount = stops.length;
+    onStop = () => new Promise(resolve => { acknowledge = resolve; });
+    const firstStop = oldReviewStop();
+    await oldStripStop();
+    assert.deepEqual(stops.slice(previousCount), [stopBody(firstRead)]);
+    live.jobs.work = nextRead;
+    await run("tick()");
+    assert.match(message(), /no longer the current job/);
+    assert.ok(!stop.disabled && !stop.hidden);
+    assert.ok(!$("activity").children.some(n => n.dataset.job === oldRow));
+    await oldReviewStop();
+    await oldStripStop();
+    assert.equal(stops.length, previousCount + 1);
+    acknowledge(reply(firstRead));
+    await firstStop;
+    assert.equal(run("lanes.work.request_id"), nextRead.request_id);
+    // A stale cancellation response cannot make the current Stop look accepted.
+    onStop = () => reply(firstRead);
+    await stop.onclick();
+    assert.match(message(), /confirm Stop/);
+    assert.ok(!stop.disabled);
+    assert.deepEqual(stops.at(-1), stopBody(nextRead));
+    modal.close();
+    onStop = () => new Promise(resolve => { acknowledge = resolve; });
+    const stripRequest = stripStop().onclick();
+    assert.deepEqual(stops.slice(previousCount + 1), [stopBody(nextRead), stopBody(nextRead)]);
+    live.jobs.work = {...nextRead, state:"done"};
+    await run("tick()");
+    acknowledge(reply(nextRead));
+    await stripRequest;
+    assert.equal(run("lanes.work.state"), "done");
+
+    // Dismissing one receipt must not hide another at the same job number.
+    const doneRow = $("activity").children.find(n => n.dataset.job.includes(nextRead.request_id));
+    assert.ok(doneRow);
+    all(doneRow).find(n => n.tagName === "BUTTON" && words(n) === "\u00d7").onclick();
+    assert.ok(!$("activity").children.some(n => n.dataset.job.includes(nextRead.request_id)));
+    live.jobs.work = {...firstRead, state:"done"};
+    await run("tick()");
+    assert.ok($("activity").children.some(n => n.dataset.job.includes(firstRead.request_id)));
+
+    // The preview button came from a different work job. Reusing #1 for a read
+    // between paint and click must not send Stop to the new job.
+    const stopCount = stops.length;
+    const preview = $("scan-center");
+    preview.showModal = () => { preview.open = true; };
+    preview.close = () => { preview.open = false; preview.onclose(); };
+    run('centerPage("history"); centerState.job = {number:1, kind:"preview", lane:"work", state:"running"}; reviewProgress(centerState.job)');
+    const previewStop = all(run("centerContent")).find(n => n.tagName === "BUTTON" && words(n) === "Stop preview");
+    assert.ok(previewStop);
+    run('lanes.work = {...lanes.work, state:"running"}');
+    onStop = () => reply(firstRead);
+    await previewStop.onclick();
+    assert.equal(stops.length, stopCount);
+    run("centerDialog.close()");
+    await run("tick()");
+
+    // A delayed start receipt cannot be merged with a different read of the same number.
+    await run('openIdentities("waiting","local-2")');
+    onPost = () => new Promise(resolve => { release = resolve; });
+    const slowStart = button().onclick();
+    live.jobs.work = read("c");
+    await run("tick()");
+    release(reply(read("d")));
+    await slowStart;
+    assert.match(message(), /confirm the Mac read/);
+    assert.equal(run("lanes.work.request_id"), live.jobs.work.request_id);
+    live.jobs.work = null;
+    await run("tick()");
     modal.close();
     queue.items = Array.from({length:501}, (_,i) => item(i+1));
     live.cards = queue.items.map(({card_id}) => ({...state.cards[0], card_id, batch:"A"}));

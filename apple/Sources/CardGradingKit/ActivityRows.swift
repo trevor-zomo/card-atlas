@@ -176,7 +176,7 @@ public enum Activity {
     /// `dismissed` are the signatures of the rows that were put away (see `ActivityRow.signature`).
     public static func scannerRow(job: JobStatus?, dismissed: Set<String> = [], disconnected: Bool = false) -> ActivityRow? {
         guard let job else { return nil }
-        let signature = "job \(job.number) \(job.state)"
+        let signature = job.activitySignature
 
         if job.isRunning {
             let line = plain(job.isFeederJob ? FeederReview.displayAdvice(job.latestLogLine) : job.latestLogLine)
@@ -244,7 +244,7 @@ public enum Activity {
         if let job, job.isRunning {
             return runningRow(job, queue: queue, disconnected: disconnected)
         }
-        let finished = job.flatMap { dismissed.contains("job \($0.number) \($0.state)") ? nil : $0 }
+        let finished = job.flatMap { dismissed.contains($0.activitySignature) ? nil : $0 }
 
         if let finished, finished.isFailed {
             let readerFailed = finished.name.hasPrefix("Identify")
@@ -256,7 +256,7 @@ public enum Activity {
             return ActivityRow(
                 lane: .work, tone: .failed, systemImage: "exclamationmark.octagon.fill",
                 title: "\(finished.name) failed", detail: sentence(finished.message),
-                actions: actions, log: finished.log, signature: "job \(finished.number) \(finished.state)"
+                actions: actions, log: finished.log, signature: finished.activitySignature
             )
         }
 
@@ -311,7 +311,7 @@ public enum Activity {
         }
 
         guard let finished else { return nil }
-        let signature = "job \(finished.number) \(finished.state)"
+        let signature = finished.activitySignature
         let said = parts(finished.message)
         if finished.finishedWithProblem {
             return ActivityRow(
@@ -348,7 +348,7 @@ public enum Activity {
             lane: .work, tone: .working, systemImage: "sparkles", title: title,
             detail: disconnected ? lostConnection : facts.joined(separator: " \u{00b7} "),
             fraction: job.progressFraction,
-            actions: job.cancellable ? [.stop] : [], signature: "job \(job.number) \(job.state)"
+            actions: job.cancellable ? [.stop] : [], signature: job.activitySignature
         )
     }
 

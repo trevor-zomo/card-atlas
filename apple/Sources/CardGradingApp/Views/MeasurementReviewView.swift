@@ -28,7 +28,7 @@ private struct PreviewProgress: View {
                 .font(.note).foregroundStyle(AppColors.muted)
             if job.cancellable {
                 Button("Stop preview") {
-                    if store.jobs.work?.number == job.number { Task { await store.cancelJob(in: .work) } }
+                    Task { await store.cancelJob(in: .work, matching: job) }
                 }.buttonStyle(.tonal)
             }
         }
@@ -40,7 +40,7 @@ struct MeasurementPreviewView: View {
     let scope: MeasurementScope
     let navigate: (RescanPage) -> Void
     @State private var started = false
-    @State private var number: Int?
+    @State private var previewJob: JobStatus?
     @State private var message: String?
 
     var body: some View {
@@ -48,7 +48,7 @@ struct MeasurementPreviewView: View {
             if let message {
                 NoticeBanner(text: message, tone: .warn)
                 Button("Measurement history") { navigate(.history) }.buttonStyle(.tonal)
-            } else if let job = store.jobs.work, job.number == number {
+            } else if let previewJob, let job = store.jobs.work, job.sameRun(as: previewJob) {
                 PreviewProgress(job: job)
             } else {
                 ProgressView("Starting preview…")
@@ -60,13 +60,13 @@ struct MeasurementPreviewView: View {
             do {
                 let job = try await store.startMeasurementPreview(scope)
                 guard !Task.isCancelled else { return }
-                number = job.number
+                previewJob = job
                 finish(job)
             } catch { message = error.localizedDescription }
         }
         .onChange(of: store.jobs.work) { _, job in
-            guard let number else { return }
-            if let job, job.number == number { finish(job) }
+            guard let previewJob else { return }
+            if let job, job.sameRun(as: previewJob) { finish(job) }
             else { navigate(.history) }
         }
     }

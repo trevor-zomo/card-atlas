@@ -68,7 +68,7 @@ struct GuidedSessionView: View {
     @State private var sessionFolder: FolderSelection?
     #endif
     @State private var error: String?
-    @State private var startedJob: Int?
+    @State private var startedJob: JobStatus?
     @StateObject private var reviewer = PhotoCheckController()
 
     private var busyJob: JobStatus? {
@@ -100,11 +100,12 @@ struct GuidedSessionView: View {
                     Text(FeederReview.displayAdvice(job.latestLogLine.isEmpty ? job.name : job.latestLogLine)).font(.note)
                     if job.cancellable {
                         Spacer()
-                        Button("Stop") { Task { await store.cancelJob(in: job.lane == "scan" ? .scan : .work) } }
+                        Button("Stop") { Task { await store.cancelJob(in: job.lane == "scan" ? .scan : .work, matching: job) } }
                             .buttonStyle(.tonal)
                     }
                 }
-            } else if let job = [store.jobs.scan, store.jobs.work].compactMap({ $0 }).first(where: { $0.number == startedJob }),
+            } else if let startedJob,
+                      let job = [store.jobs.scan, store.jobs.work].compactMap({ $0 }).first(where: { $0.sameRun(as: startedJob) }),
                       job.isFailed || job.finishedWithProblem {
                 let reason = job.problem.isEmpty ? job.message : job.problem
                 NoticeBanner(text: job.isFeederJob ? FeederReview.failureAdvice(reason) : reason, tone: .alert)
@@ -219,7 +220,7 @@ struct GuidedSessionView: View {
                             Button(store.state.identityQueue?.localReader == true ? "Use external model" : "Use library reader") {
                                 perform {
                                     try await store.readMissingIdentities(cardID: scan.cardId)
-                                    startedJob = store.jobs.work?.number
+                                    startedJob = store.jobs.work
                                 }
                             }.buttonStyle(.tonal).disabled(!canSave)
                         }
@@ -260,7 +261,7 @@ struct GuidedSessionView: View {
                 FeederButton(purpose: .guided(target)) { pass in
                     perform {
                         try await store.scanSessionCard(card, step: session.step, confirmed: pass)
-                        startedJob = store.jobs.scan?.number
+                        startedJob = store.jobs.scan
                     }
                 } label: {
                     Text(store.feederProfile == .ff680w ? "Review one-card FF-680W pilot…" : "Review 600 dpi feeder pass…")
@@ -301,7 +302,7 @@ struct GuidedSessionView: View {
                         let kept = try await store.startImportFolder(selected.path, draft: draft, singleSided: false) { cards, second, target in
                             await reviewer.review(cards, store: store, handling: handling, secondLook: second, target: target)
                         }
-                        if kept { sessionFolder = nil; startedJob = store.jobs.scan?.number }
+                        if kept { sessionFolder = nil; startedJob = store.jobs.scan }
                     }
                 }
                 .buttonStyle(.primary)

@@ -132,6 +132,11 @@ class PipelineMixin:
         job = self.running(lane) if lane else (self.running(SCAN_LANE) or self.running(WORK_LANE))
         if not job or job.state != "running" or not (job.process is not None or job.stoppable):
             raise ApiError("Nothing is running that can be stopped")
+        # A stale tab may still show the same job number after restarting this library.
+        # Only in-process cancellation has no displayed payload. Even an empty POST is a payload.
+        if (displayed is not None and job.lane == WORK_LANE and job.kind == "identities" and job.request_id
+                and (lane != WORK_LANE or "request_id" not in displayed or "number" not in displayed)):
+            raise ApiError("This read changed. Check Jobs before stopping it.", HTTPStatus.CONFLICT)
         if displayed and (displayed.get("request_id", job.request_id) != job.request_id
                           or type(displayed.get("number", job.number)) is not int
                           or displayed.get("number", job.number) != job.number):

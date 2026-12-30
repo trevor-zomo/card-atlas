@@ -1211,6 +1211,12 @@ public struct APIClient: Sendable {
                   job.isRunning || job.isDone || job.isFailed else {
                 throw APIError.decodeError("Check the Mac read in Jobs.")
             }
+            if let id = job.requestID {
+                guard id.hasPrefix("mac:"), id.utf8.count == 36,
+                      id.utf8.dropFirst(4).allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                    throw APIError.decodeError("Invalid Mac read receipt. Check Jobs.")
+                }
+            }
         }
     }
 
