@@ -271,10 +271,20 @@ def _path(library: Path, rel: str) -> Path:
     root = library.resolve()
     name = Path(rel)
     path = root / name
+    problem = "This image is outside the library or cannot be safely replaced."
     if (not name.parts or name.parts[0] not in ("images", "originals") or ".." in name.parts
-            or name.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff", ".png", ".webp", ".bmp")
-            or path.resolve() != path or (path.exists() and not path.is_file())):
-        raise ApiError("This image is outside the library or cannot be safely replaced.")
+            or name.suffix.lower() not in (".jpg", ".jpeg", ".tif", ".tiff", ".png", ".webp", ".bmp")):
+        raise ApiError(problem)
+    try:
+        if path.resolve() != path:
+            raise ApiError(problem)
+        # A new file or directory is fine. exists() also reports False for
+        # ENOTDIR, which would let us open a recovery journal we cannot replay.
+        with contextlib.suppress(FileNotFoundError):
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ApiError(problem)
+    except (OSError, RuntimeError) as error:
+        raise ApiError(problem) from error
     return path
 
 

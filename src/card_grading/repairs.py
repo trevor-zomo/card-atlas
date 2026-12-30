@@ -162,6 +162,8 @@ def _can_replace(library: Path, rows: list[dict], row: dict, side: str) -> bool:
             return False
         for face in SIDES:
             _working_path(library, row, face)
+        if retained and page_identity.conflicting_repair(library, rows, [row], {cid: None}, side, None):
+            return False
     except (ApiError, OSError, ValueError):
         return False
     return True

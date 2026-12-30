@@ -344,10 +344,12 @@ def incoming(library: Path, loaded: list, rows: list[dict]) -> set[int]:
 
 
 def conflicting_repair(library: Path, rows: list[dict], selected: list[dict], sources: dict,
-                       side: str, replacement: bytes) -> bool:
-    """Check the complete proposed exchange, retaining the original identity of every unmoved face."""
+                       side: str, replacement: bytes | None) -> bool:
+    """Check a proposed exchange. None preflights a new, independent photo before upload."""
     decoded = {}
-    key = ""
+    # A genuinely new photo has no current or historical partner. Use a
+    # distinct key so checks on the retained face see a complete pair.
+    key = object() if replacement is None else ""
     if replacement:
         with Image.open(io.BytesIO(replacement)) as image:
             key = raster(image)

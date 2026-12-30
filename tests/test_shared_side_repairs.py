@@ -1,10 +1,12 @@
 """Shared-file cards must not stage drafts, remeasure, or mutate unshared sides unless ownership resolves."""
 
+import json
 import os
 from contextlib import closing
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from card_grading import (
     activity,
@@ -16,6 +18,8 @@ from card_grading import (
     identify,
     identity_drafts,
     identity_review,
+    page_history,
+    page_identity,
     protection,
     quick_review,
     repairs,
@@ -537,6 +541,63 @@ def test_no_retake_control_when_the_replacement_cannot_be_saved_safely(env, tmp_
     with pytest.raises(app.ApiError) as error:
         repairs.preview(api, req)
     assert error.value.status == status
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("block", [
+    "same-raster", "reversed-raster", "retired", "working-copy", "file-images", "file-backup",
+    "new-raster", "separate-history", "fresh-path",
+])
+def test_shared_photo_needs_a_free_partner_and_usable_directories(env, block):
+    api, rows = env
+    root = api.library
+    first, second, third = rows[:3]
+    first["back_original"] = second["front_file"]
+    allowed = block in ("new-raster", "separate-history", "fresh-path")
+    if block in ("file-backup", "file-images", "fresh-path"):
+        if block == "file-images":
+            # No working image yet. A new one will be created under the current batch.
+            first.update(batch="NewBox", back_file="")
+            (root / "images/NewBox").write_bytes(b"blocking file")
+        else:
+            # Backups follow the working image's path, uploads follow its current batch.
+            moved = root / "images/OldBox/nested/back.jpg"
+            moved.parent.mkdir(parents=True)
+            (root / first["back_file"]).rename(moved)
+            first["back_file"] = str(moved.relative_to(root))
+            if block == "file-backup":
+                (root / "originals/OldBox").mkdir()
+                (root / "originals/OldBox/nested").write_bytes(b"blocking file")
+    else:
+        base, mate, different = (page_identity.raster(card(i)) for i in (70, 71, 72))
+        retained = base
+        if block in ("retired", "separate-history"):
+            prior = different if allowed else base
+            third[page_history.COLUMN] = json.dumps([["c" * 64, prior, "", mate, True]])
+        else:
+            left = different if allowed else base
+            if block == "working-copy":
+                with Image.open(root / third["front_file"]) as crop:
+                    retained = page_identity.raster(crop)
+            if block == "reversed-raster":
+                left, mate = mate, left
+            for side, digest, raster in (("front", "c" * 64, left), ("back", "d" * 64, mate)):
+                third[side + "_input_sha256"] = digest
+                third[side + "_page_pixels"] = f"{digest}:{raster}"
+        first.update(front_input_sha256="a" * 64, front_page_pixels="a" * 64 + ":" + retained)
+    app.write_catalogue(root, [], rows)
+    before = _snapshot(root)
+    item = repairs.detail(api, first["card_id"])["card"]
+    assert item["shared_image"]
+    req = dict(card_id=first["card_id"], side="back", version=item["version"], photo=encoded(card(99)))
+    if allowed:
+        assert item["shared_retake"] == "back"
+        repairs.preview(api, req)
+    else:
+        assert not item.get("shared_retake")
+        assert not identity_review.detail(api, first["card_id"]).get("shared_retake")
+        with pytest.raises(app.ApiError):
+            repairs.preview(api, req)
     assert _snapshot(root) == before
 
 
