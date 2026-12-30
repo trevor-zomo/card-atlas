@@ -323,14 +323,23 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
     index = index or _Index(library, rows)
     owners: dict[str, list[str]] = {}
     root = library.resolve()
+    # A JPEG rotation changes the decoded working image. Earlier crops
+    # follow the exact input even if a repair moved it to a different row.
+    # Never transfer a hold via the other face or a former partner.
+    crops_by_input = defaultdict(dict)
+    for history in index.earlier.owners.values():
+        for face in history:
+            if face.crop:
+                crops_by_input[face.raw][face.crop] = None
 
     def working(row: dict, i: int, sizes: set[str] | None = None) -> str:
         cid = row["card_id"]
-        if cid not in index.crops:
+        if cid not in index.sources or not row.get(SIDES[i] + "_input_sha256"):
             return ""
         # The shared review index can skip crops that cannot match any
-        # original. Two retained crops can still be the same protected photo.
-        return index.crops[cid][i] or _crop(root, row, SIDES[i], sizes)
+        # original. A legacy import may only have a working image. An
+        # exact pixel match can still exclude it from measurement.
+        return index.crops.get(cid, ("", ""))[i] or _crop(root, row, SIDES[i], sizes)
 
     def record_owner(key: str, owner: str) -> None:
         if not key:
@@ -351,7 +360,7 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
             for i in (0, 1):
                 if scoped is not None and raw[i] not in scoped:
                     continue
-                for key in (index.sources.get(cid, ("", ""))[i], working(row, i)):
+                for key in (index.sources.get(cid, ("", ""))[i], working(row, i), *crops_by_input.get(raw[i], ())):
                     record_owner(key, cid)
             for face in index.earlier.owners.get(cid, ()):
                 # An exchanged image that returned to its own row is only
@@ -373,7 +382,8 @@ def protected_copies(library: Path, rows: list[dict], *, include_repeats=False,
                     continue
                 key = index.sources[cid][i]
                 crop = working(row, i, owner_sizes) if owner_sizes else ""
-                candidates = (*owners.get(key, ()), *owners.get(crop, ()))
+                candidates = [owner for candidate in (key, crop, *crops_by_input.get(digest, ()))
+                              for owner in owners.get(candidate, ())]
                 if not candidates:
                     continue
                 owner = next((o for o in candidates if o != cid and o in prefer), None) if prefer else None

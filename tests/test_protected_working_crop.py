@@ -85,3 +85,79 @@ def test_protected_copy_of_a_crop_cannot_reactivate_source_grade(tmp_path, actio
     with closing(_open_app(tmp_path)) as again:
         for card in again.state()["cards"]:
             assert not card.get("scan_grade") and not card.get("ai_grade")
+
+
+@pytest.mark.parametrize("source", ["rotated", "legacy"])
+@pytest.mark.parametrize("deleted", [False, True])
+def test_protected_upload_of_an_earlier_crop_holds_the_current_or_restored_card(tmp_path, source, deleted):
+    with closing(_open_app(tmp_path)) as api:
+        api.start = lambda title, fn, **kw: fn(app.Job(title, False))
+        _upload(api, "Box1", _jpeg_bytes(_sharp_full_page(231)), _jpeg_bytes(_sharp_full_page(232)), protected=False)
+        cols, rows = app.read_catalogue(tmp_path)
+        first, = rows
+        cid = first["card_id"]
+        first.update(sides=capture.SIDES_CHECKED, status=capture.STATUS_OK, capture_source="", dpi="600",
+                     card_size=scans.STANDARD, year="1989", brand="TOPPS", card_number="1",
+                     player="PLAYER R", card_code="1989-TOPPS-1-PLAYERR", read_by="hand")
+        payload = (tmp_path / first["back_file"]).read_bytes()
+        before = page_identity.pixels(tmp_path / first["back_file"])
+        if source == "legacy":
+            first["scan_pairing"] = ""
+            for side in ("front", "back"):
+                for field in ("_original", "_page_pixels", "_crop_sha256"):
+                    first[side + field] = ""
+            assert page_identity.unarchived(rows) == rows
+        app.write_catalogue(tmp_path, list(dict.fromkeys(_catalogue_columns() + cols)), rows)
+        if source == "rotated":
+            api.rotate_card(cid, "back", 90)
+        cols, rows = app.read_catalogue(tmp_path)
+        first, = rows
+        if source == "rotated":
+            assert page_identity.pixels(tmp_path / first["back_file"]) != before
+        app_cards.measure_centering(tmp_path, rows, rows)
+        grader.apply_grade_to_row(first, _ai_result(9), media=grader.pair_digest(tmp_path, first))
+        app.write_catalogue(tmp_path, cols, rows)
+        assert first["scan_grade"] and first["ai_grade"] == "9"
+        if deleted:
+            edit = api.delete_card(cid, version=activity.version(app.read_catalogue(tmp_path)[1][0]))
+        _upload(api, "Box2", _jpeg_bytes(_sharp_full_page(233)), payload, protected=True)
+        if deleted:
+            snapshot = _snapshot_library(tmp_path)
+            with pytest.raises(app.ApiError, match="protected") as err:
+                activity.undo(api, {"id": edit["activity_id"]})
+            assert err.value.status == 409
+            assert _snapshot_library(tmp_path) == snapshot
+        else:
+            _, rows = app.read_catalogue(tmp_path)
+            saved = next(r for r in rows if r["card_id"] == cid)
+            assert saved["protection"] == protection.REUSED
+            assert page_identity.protected_inputs(saved) == {first["back_input_sha256"]}
+            assert not saved["scan_grade"] and not saved["ai_grade"]
+    with closing(_open_app(tmp_path)) as again:
+        assert all(not card.get("scan_grade") and not card.get("ai_grade") for card in again.state()["cards"])
+
+
+def test_earlier_crop_moves_with_an_exchanged_back_and_never_with_its_former_front(tmp_path):
+    from test_protected_exchange import _exchange
+
+    def payload(seed):
+        return base64.b64encode(_jpeg_bytes(_sharp_full_page(seed))).decode()
+
+    with closing(_open_app(tmp_path)) as api:
+        api.start = lambda title, fn, **kw: fn(app.Job(title, False))
+        api.upload_cards(dict(batch="Box1", upload_id="exchange-test", protected=False, preserve_sides=True,
+                              cards=[dict(front=payload(n), back=payload(n + 1)) for n in (301, 303)]))
+        a, b = app.read_catalogue(tmp_path)[1]
+        original = (tmp_path / a["back_file"]).read_bytes()
+        before = page_identity.pixels(tmp_path / a["back_file"])
+        api.rotate_card(a["card_id"], "back", 90)
+        _exchange(api, a, b)
+        moved = {row["card_id"]: row for row in app.read_catalogue(tmp_path)[1]}
+        target = moved[b["card_id"]]
+        assert target["back_input_sha256"] == a["back_input_sha256"]
+        assert page_identity.pixels(tmp_path / target["back_file"]) != before
+        _upload(api, "Box2", _jpeg_bytes(_sharp_full_page(305)), original, protected=True)
+        saved = {row["card_id"]: row for row in app.read_catalogue(tmp_path)[1]}
+        assert saved[b["card_id"]]["protection"] == protection.REUSED
+        assert page_identity.protected_inputs(saved[b["card_id"]]) == {a["back_input_sha256"]}
+        assert not saved[a["card_id"]].get("protection")
