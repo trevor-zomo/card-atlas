@@ -28,7 +28,7 @@ from card_grading import (
     scan_backing,
     specimens,
 )
-from card_grading.app_cards import card_view, finest_scans
+from card_grading.app_cards import card_view, finest_scans, intact_measure_media
 from card_grading.app_settings import SCAN_LANE, ApiError, load_settings, read_catalogue
 
 
@@ -140,13 +140,16 @@ def _start(app, rows: list[dict], ids: list[str]) -> dict:
         raise ApiError("Select one or more different cards from the pull list.")
     cards = {r["card_id"]: r for r in rows if duplicates.original(r)}
     selected = [cards[cid] for cid in ids if cid in cards]
-    if evidence_checks.holds(app.library, rows, set(ids)):
+    groups = measurement_review._groups(rows)
+    if evidence_checks.holds(app.library, rows, set(ids)) or any(
+        not intact_measure_media(app.library, scan)
+        for cid in ids for scan in groups.get(cid, ())
+    ):
         raise ApiError("Check the scans and their original files before preparing another pass.", HTTPStatus.CONFLICT)
     items = _requests(app.library, rows, selected, app.settings())
     if len(items) != len(ids):
         raise ApiError("The pull list changed. Refresh and select the cards again.", HTTPStatus.CONFLICT)
     by_id = {item["card_id"]: item for item in items}
-    groups = measurement_review._groups(rows)
     requests = []
     for row in selected:
         cid = row["card_id"]
@@ -172,7 +175,10 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
     if (not original or (original.get("scanned_at") or "") != request["stamp"]
             or (request["code"] and request["code"] != original.get("card_code"))):
         return current | {"phase": "changed", "message": "The original changed. Set it aside and check the card."}
-    if evidence_checks.problem(library, rows, cid):
+    original_group = measurement_review._groups(rows).get(cid, [original])
+    if evidence_checks.problem(library, rows, cid) or any(
+        not intact_measure_media(library, scan) for scan in original_group
+    ):
         return current | {"phase": "changed", "message": "Check the existing scans and original files first."}
     captures = [r for r in rows if r.get("rescan_step") == session["step"]]
     if protection.held(original) or any(protection.held(r) for r in captures):
@@ -252,7 +258,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
         pre_original = original
         if state == "pending":
             measurement_review._check(library, change, group, records=records, listing=cached)
-            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
+            if measurement_review._cut_preview_outdated(library, change, group):
                 # None of the requested areas can be cleared by an obsolete
                 # or altered proposal. Don't expose its grades or site claims.
                 return unavailable | {"message": measurement_review.REMEASURE_CUT,
@@ -261,7 +267,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
                 return changed_request
         elif state == "saved":
             measurement_review._check(library, change, group, run["id"], records=records, listing=cached)
-            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
+            if measurement_review._cut_preview_outdated(library, change, group):
                 return unavailable | {"message": measurement_review.REMEASURE_CUT}
             pre_original = original | (measurement_review._OPTIONAL_DEFAULTS | before[cid])
             if not _request_snapshot_matches(library, base_rows, pre_original, request,
@@ -270,7 +276,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
         elif state == "protected":
             if not _check_change_snapshot(library, change, group, cached=cached):
                 return unavailable
-            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
+            if measurement_review._cut_preview_outdated(library, change, group):
                 return unavailable | {"message": measurement_review.REMEASURE_CUT}
             record = records.get(cid, {})
             current_hold = measurement_review._hold_id(
@@ -295,7 +301,7 @@ def _current(library, rows, session, *, cached: bool = False) -> dict:
             )
             if current_hold != change.get("hold_run", ""):
                 return unavailable
-            if measurement_review._cut_preview_outdated(library, change, group, run_id=run["id"]):
+            if measurement_review._cut_preview_outdated(library, change, group):
                 return unavailable | {"message": measurement_review.REMEASURE_CUT}
             if not _request_snapshot_matches(library, base_rows, original, request,
                                              check_signature=True, cached=cached):

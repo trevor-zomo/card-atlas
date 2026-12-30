@@ -35,6 +35,7 @@ from card_grading.app_cards import (
     MEASURE_COLUMNS,
     cards_of,
     finest_scans,
+    intact_measure_media,
     intact_sources,
     is_stale,
     measure_centering,
@@ -441,13 +442,14 @@ def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) ->
             # An authenticated individual limit from an incomplete view
             # can change when the group supplies the missing corners. Never
             # raise a peer's stricter limit or average away an observed centering limit.
-            competing = scan is not group[0] or (
-                any(other is not scan and other.get(media) for other in group)
-                and (prices.centring_grade(scan) or 10) < (prices.centring_grade(after) or 0)
+            peer_limit, owner_limit = _prior_limit(scan), _prior_limit(group[0])
+            competing = (
+                (prices.centring_grade(scan) or 10) < (prices.centring_grade(after) or 0)
+                or (scan is not group[0] and peer_limit is not None
+                    and (owner_limit is None or peer_limit < owner_limit))
             )
             return not (len(parts) == 1 and grader.measurement_binding(library, scan) == (receipt, False)
-                        and after.get("corners_seen") == after.get("back_corners_seen") == "4"
-                        and _lost_corners(after, scan)
+                        and not _lost_corners(scan, after) and _lost_corners(after, scan)
                         and not _weaker_condition(scan, after, include_grade=False)
                         and not (competing and _loses_prior_evidence([scan], after)))
         return len(group) != 1 or not _unchanged_direct_replay(library, scan, after)
@@ -561,7 +563,7 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     if not repair and not guided and not reconfirm and all(
             all((s.get(k) or "") == v for k, v in after.items() if k != "measured_sites") for s in scans):
         return None
-    unverified_prior = not guided and _corrective_measurement(library, scans, after)
+    unverified_prior = _corrective_measurement(library, scans, after)
     retained = ""
     if len(scans) == 1 and not guided:
         retained = _carry_condition_limit(library, row, new, disputed=unverified_prior)
@@ -618,7 +620,7 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
                 blocked = blocked or "There is still too little evidence for a scan limit."
     if repair:
         blocked = REPAIR_LINK
-    if _changed_legacy_pair(library, scans):
+    if _changed_legacy_pair(library, scans) or (guided and any(not intact_measure_media(library, s) for s in scans)):
         blocked = ("The saved images no longer match the earlier grading record. "
                    "Check both original files in Scan repair before measuring again.")
     reason = linked_issue.advice if linked_issue else review["limiter"]
@@ -683,7 +685,7 @@ def _valid_change(change: dict) -> bool:
             and all(isinstance(cid, str) and _valid_readings(values, FIELDS) for cid, values in before.items()))
 
 
-def _cut_preview_outdated(library: Path, change: dict, group: list[dict], *, run_id: str = "") -> bool:
+def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> bool:
     """Reject stale perimeter measurements before projecting or applying a proposal."""
     if not _valid_change(change):
         return True
@@ -696,14 +698,8 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict], *, run
     proposed = dict.fromkeys(MEASURE_COLUMNS, "") | change["after"]
     # Older previews may predate the correction flag. Check the saved
     # evidence and all participating rows again before display and apply.
-    guided_run = bool(
-        run_id and len(group) > 1
-        and any(scan.get("rescan_run") == run_id and scan.get("rescan_step") for scan in group)
-        and all(_lost_corners(proposed, scan) and intact_sources(library, scan) for scan in group)
-    )
     if change.get("state") == "pending":
-        if (change.get("unverified_prior")
-                or (not guided_run and _corrective_measurement(library, group, proposed))):
+        if change.get("unverified_prior") or _corrective_measurement(library, group, proposed):
             withdrawn = _withdrawn_signals(library, group, proposed)
             if _loses_prior_evidence(group, proposed, withdrawn=withdrawn):
                 return True
@@ -782,7 +778,7 @@ def history(library: Path, run_id: str = "") -> dict:
             # Older clients recognize remeasure and will also suppress Apply.
             change.update(keep_only=True, remeasure=True, new=None, reason=KEEP_EARLIER,
                           level="unrated", front="", back="")
-        elif _cut_preview_outdated(library, change, group, run_id=run_id):
+        elif _cut_preview_outdated(library, change, group):
             # Only project the hold. The archived proposal stays intact and
             # dismissible, and a new measurement can be taken from the files.
             change.update(remeasure=True, new=None, reason=REMEASURE_CUT, level="unrated", front="", back="")
@@ -1270,7 +1266,7 @@ def preserved_decisions(library: Path, selected: list[dict], *, rows: list[dict]
 
     if unmeasured_roots:
         remaining = set(unmeasured_roots)
-        for kept_run_id, _, change in _kept_decisions(library, remaining, states=("undone", "pending"), cached=False):
+        for _, _, change in _kept_decisions(library, remaining, states=("undone", "pending"), cached=False):
             cid = change["card_id"]
             if cid not in remaining:
                 continue
@@ -1292,9 +1288,7 @@ def preserved_decisions(library: Path, selected: list[dict], *, rows: list[dict]
             else:
                 old_scans = new_scans
                 prior_group = None
-            if change.get("state") == "pending" and _cut_preview_outdated(
-                library, change, old_scans, run_id=kept_run_id
-            ):
+            if change.get("state") == "pending" and _cut_preview_outdated(library, change, old_scans):
                 continue
             try:
                 _check(library, change, old_scans, records=records, listing=False)
@@ -1740,7 +1734,7 @@ def decide(app, options: dict, *, on_commit=None) -> dict:
                                 raise ApiError("A requested area or its backing is still missing.", HTTPStatus.CONFLICT)
                     if reason := backing_issue(group[0], c["after"]):
                         raise ApiError(reason, HTTPStatus.CONFLICT)
-                    if _cut_preview_outdated(app.library, c, group, run_id=run["id"]):
+                    if _cut_preview_outdated(app.library, c, group):
                         raise ApiError(REMEASURE_CUT, HTTPStatus.CONFLICT)
                     was_active[c["card_id"]] = active(group[0], records.get(c["card_id"], {}),
                                                       library=app.library, group=group, cached=False)
@@ -2011,7 +2005,7 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
             wanted.add(cid)
     if not wanted:
         return wanted
-    for kept_run_id, _, change in _kept_decisions(library, wanted):
+    for _, _, change in _kept_decisions(library, wanted):
         if groups is None:
             groups = _groups(rows)
         cid = change["card_id"]
@@ -2022,7 +2016,7 @@ def review_ids(library: Path, rows: list[dict], records: dict, holds: dict, *,
         # Dismissing or undoing a pre-upgrade result is not a decision on
         # today's measured border. Preserve access to the saved-file recheck.
         if (holds.get(cid) in scan_backing.MEASUREMENT_RECHECKS
-                and _cut_preview_outdated(library, change, groups[cid], run_id=kept_run_id)):
+                and _cut_preview_outdated(library, change, groups[cid])):
             continue
         wanted.remove(cid)
         if not wanted:

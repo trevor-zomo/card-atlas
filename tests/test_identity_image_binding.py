@@ -116,7 +116,9 @@ def _pair_payload(api, row: dict) -> dict:
     if duplicates.pending(row):
         body["device_review_version"] = identity_drafts.signature(api.library, row)
     else:
-        body["version"] = identity_drafts.version(api.library, row, {})
+        body["version"] = identity_review.item_version(
+            api.library, app.read_catalogue(api.library)[1], row, {}, exact=True
+        )
     return body
 
 

@@ -783,6 +783,7 @@ class CardOpsMixin:
             previous_cut = row.get("miscut", "")
             was_protected = protection.held(row)
             previous_protection = row.get("protection")
+            row_before = dict(row)
             shared_before: set[str] | None = None
             distinct = set()
             if separate and row.get("same_as"):
@@ -795,6 +796,10 @@ class CardOpsMixin:
             # manually held card. An unrelated edit must keep that scope.
             broadened = mark_both and bool(row.get("protected_input_sha256") or row.get("protected_pair_sha256"))
             protection_updated = protection.held(row) and (row["protection"] != previous_protection or broadened)
+            if (protection_changed or protection_updated) and (
+                not intact_sources(self.library, row_before) or not intact_measure_media(self.library, row_before)
+            ):
+                raise ApiError("Restore the saved scan before changing protection.", HTTPStatus.CONFLICT)
             if protection_changed or protection_updated:
                 for field in ("protected_input_sha256", "protected_pair_sha256"):
                     if row.get(field):
@@ -1312,7 +1317,10 @@ class CardOpsMixin:
             if not row.get(f"{side}_file"):
                 raise ApiError(f"The card has no {side} image")
             files, intact = media_guard_state(self.library, rows, guarded)
-            if not any(r["card_id"] == card_id for r in intact) or not intact_measure_media(self.library, row):
+            if (not any(r["card_id"] == card_id for r in intact) or not intact_measure_media(self.library, row)
+                    or (not protection.held(row) and any(
+                        not intact_measure_media(self.library, r)
+                        for r in rows if r["card_id"] in guarded and not protection.held(r)))):
                 raise ApiError("Restore the saved scan before turning it.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             approvals = approved_turns(self.library, rows, {card_id})
@@ -1347,7 +1355,10 @@ class CardOpsMixin:
             before_owners = identity_review.linked_owners(rows, {card_id})
             activity.require_unshared(self.library, rows, before_owners)
             if (not intact_sources(self.library, row) or not intact_measure_media(self.library, row)
-                    or not grader.pair_digest(self.library, row)):
+                    or not grader.pair_digest(self.library, row)
+                    or (not protection.held(row) and any(
+                        not intact_measure_media(self.library, r)
+                        for r in rows if r["card_id"] in before_owners and not protection.held(r)))):
                 raise ApiError("Restore both saved scans before swapping them.", HTTPStatus.CONFLICT)
             identity_review.retain_pair_check(self.library, row)
             before = same_card(rows)

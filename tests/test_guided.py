@@ -7,9 +7,11 @@ from PIL import Image
 
 from card_grading import (
     app,
+    app_cards,
     capture,
     catalogue,
     evidence_checks,
+    grader,
     guided,
     measurement_review,
     rescan_center,
@@ -31,12 +33,14 @@ def library(tmp_path, monkeypatch):
         for name, color in ((img, (40, int(n), 10)), (back, (20, 50, int(n)))):
             Image.new("RGB", (1500, 2100), color).save(tmp_path / name, dpi=(600, 600))
         # Guided passes keep separate image files and require an explicit copy decision.
-        rows.append(dict(card_id=n, batch="a", front_file=img, back_file=back, scanned_at=n, status="ok",
-                         front_input_sha256=hashlib.sha256((tmp_path / img).read_bytes()).hexdigest(),
-                         back_input_sha256=hashlib.sha256((tmp_path / back).read_bytes()).hexdigest(),
-                         player="SAMPLE", card_code="code-" + n, corners_seen="2", back_corners_seen="2",
-                         feed_edge_ceilings="[]", centering_worst="53", condition_grade="6", scan_grade="6",
-                         own_grade="7", dpi="600"))
+        row = dict(card_id=n, batch="a", front_file=img, back_file=back, scanned_at=n, status="ok",
+                   front_input_sha256=hashlib.sha256((tmp_path / img).read_bytes()).hexdigest(),
+                   back_input_sha256=hashlib.sha256((tmp_path / back).read_bytes()).hexdigest(),
+                   player="SAMPLE", card_code="code-" + n, corners_seen="2", back_corners_seen="2",
+                   feed_edge_ceilings="[]", centering_worst="53", condition_grade="6", scan_grade="6",
+                   own_grade="7", dpi="600")
+        row[scan_backing.MEASURE_MEDIA] = grader.measurement_key(tmp_path, row)
+        rows.append(row)
     app.write_catalogue(tmp_path, [], rows)
 
     def seed(db):
@@ -76,8 +80,10 @@ def add(api, state, code=True):
     row = next(r for r in rows if r["card_id"] == cid)
     scan = independent_faces(
         api.library,
-        row | metadata | {"card_id": str(len(rows) + 1), "scanned_at": "new",
-                          "card_code": row["card_code"] if code else ""},
+        row | dict.fromkeys(app_cards.MEASURE_COLUMNS, "") | metadata | {
+            "card_id": str(len(rows) + 1), "scanned_at": "new",
+            "card_code": row["card_code"] if code else "",
+        },
     )
     app.write_catalogue(api.library, columns, rows + [scan])
     return scan
@@ -374,6 +380,7 @@ def test_guided_ready_rechecks_pull_after_an_independent_link(library, monkeypat
     extra = rows[0] | dict(card_id="4", scanned_at="again", same_as="1")
     assert evidence_checks.problem(api.library, rows + [extra], "1") == "pair"
     extra = independent_faces(api.library, extra)
+    extra[scan_backing.MEASURE_MEDIA] = grader.measurement_key(api.library, extra)
     app.write_catalogue(api.library, columns, rows + [extra])
     shown = start(api, ["1"])
     monkeypatch.setattr(app, "measured_row", lambda *a: measured(*a, condition_grade="6"))
@@ -501,6 +508,7 @@ def test_guided_price_guard_remains_active_when_sorting_is_off(library, value):
 def test_warnings_on_a_confirmed_rescan_protect_only_its_copy(library, signal):
     columns, rows = app.read_catalogue(library.library)
     rows[1].update(card_code="code-1", same_as="1", duplicate="rescan", **signal)
+    rows[1][scan_backing.MEASURE_MEDIA] = grader.measurement_key(library.library, rows[1])
     rows[2].update(card_code="code-1", same_as="1", duplicate="copy")
     app.write_catalogue(library.library, columns, rows)
     settings = library.settings()

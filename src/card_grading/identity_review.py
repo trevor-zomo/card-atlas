@@ -614,14 +614,7 @@ def _find(app, rows: list[dict], cid: str, *, version: str | None = None,
     if version is not None:
         expected = item_version(app.library, rows, row, record, signature=signature, exact=True)
         if version != expected:
-            base = identity_drafts.version_for(signature, record)
-            kept_missing = all(
-                not (rel := identify_media.kept_original_rel(row.get(side + "_file") or ""))
-                or reader_images.file_state(app.library.resolve(), rel)[0] == "missing"
-                for side in ("front", "back")
-            )
-            if strict_version or version != base or linked_owners(rows, {cid}) != {cid} or not kept_missing:
-                raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
+            raise ApiError(CONFLICT, HTTPStatus.CONFLICT)
     return row, record, signature
 
 
@@ -948,9 +941,7 @@ def stage_device_pair(app, card_id: str, options: dict, library_key: str | None,
             fresh = "version" not in options and options.get("device_review_version") == checked_sig
         else:
             expected_ver = item_version(app.library, rows, row, {}, signature=checked_sig, exact=True)
-            base_ver = identity_drafts.version_for(checked_sig, {})
-            valid = (expected_ver,) if observed is not None else (expected_ver, base_ver)
-            fresh = "device_review_version" not in options and options.get("version") in valid
+            fresh = "device_review_version" not in options and options.get("version") == expected_ver
         root = app.library.resolve()
         images = [root / (row.get(side + "_file") or "") for side in ("front", "back")]
         if (not fresh or not intact_sources(app.library, row)
