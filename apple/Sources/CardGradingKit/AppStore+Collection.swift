@@ -97,6 +97,25 @@ extension AppStore {
         await refreshJobs()
     }
 
+    /// Call again when the confirmation is accepted. A refresh can put a card
+    /// or a linked scan on hold while a measurement dialog is open.
+    public func measurementDecisionIssue(_ action: MeasurementDecision, cardIDs: [String]) -> String? {
+        for id in cardIDs {
+            let card = card(withId: id)
+            if card?.hasPositionConflict == true {
+                return "Review feeder positions before changing these measurements."
+            }
+            // Keeping or undoing an estimate is still possible on an individual held row.
+            guard action == .apply || cardIDs.count > 1 else { continue }
+            if let issue = sharedImageIssue(for: id) { return issue }
+            guard let card else { return "Reload this review to check the card before applying measurements." }
+            if card.gradeReview?.action == "verify" {
+                return "Compare both faces of \(id) in Scan repair before changing these measurements."
+            }
+        }
+        return nil
+    }
+
     /// Use the new bytes and the exact, unmodified opposite face. Never train or confirm a match here.
     public func repairScans(_ request: RepairRequest, preview: RepairPreview, verified: Bool,
                             checkedIDs: Set<String> = []) async throws -> RepairResult {
@@ -109,6 +128,16 @@ extension AppStore {
         }
         guard verified, request.suggestion == nil || Set(request.scans.map(\.id)) == checkedIDs else {
             throw APIError.decodeError("Check the physical cards first.")
+        }
+        // The repair endpoint can specifically authorize a replacement of a
+        // shared side. Keep that exception bound to the reviewed scan, including
+        // any ownership warning inherited from a linked pass.
+        let reviewed = try request.scans.map { scan in
+            let card = card(withId: scan.id)
+            if card?.pageDispute == true || (card?.hasSharedImage == true && !scan.needsSeparateImages) {
+                throw APIError.httpError(409, "Reload the images for \(scan.id) before changing these scans.")
+            }
+            return (id: scan.id, card: card, image: imageVersions[scan.id], issue: sharedImageIssue(for: scan.id))
         }
         let source = collectionSource
         let matcher = guideMatcher, engine = visionEngine, cards = keptCards, device = deviceReaderName
@@ -140,13 +169,21 @@ extension AppStore {
             }
         }
         try Task.checkCancellation()
-        guard source == collectionSource else { throw CancellationError() }
-        if let held = request.scans.first(where: { card(withId: $0.id)?.hasPositionConflict == true }) {
-            throw APIError.httpError(409, "Review the feeder positions for \(held.id) before changing any of these scans.")
-        }
+        guard source == collectionSource, isCurrent(client) else { throw CancellationError() }
         if checkPair {
             try await client.requireDeviceReview()
-            guard isCurrent(client), !Task.isCancelled else { throw CancellationError() }
+        }
+        try Task.checkCancellation()
+        guard source == collectionSource, isCurrent(client) else { throw CancellationError() }
+        for review in reviewed {
+            let current = card(withId: review.id)
+            if current?.hasPositionConflict == true {
+                throw APIError.httpError(409, "Review the feeder positions for \(review.id) before changing any of these scans.")
+            }
+            guard review.card == current, review.image == imageVersions[review.id],
+                  review.issue == sharedImageIssue(for: review.id) else {
+                throw APIError.httpError(409, "The images or their ownership changed. Reload the scans before repairing.")
+            }
         }
         let result = try await client.applyRepair(request, preview: preview, verified: verified,
                                                   readings: readings, checkedIDs: checkedIDs)

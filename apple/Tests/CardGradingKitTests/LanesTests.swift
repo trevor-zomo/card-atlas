@@ -5654,6 +5654,59 @@ struct LanesTests {
             #expect(LaneServer.routes.isEmpty)
         }
     }
+
+    @Test("An open measurement decision observes the latest owner and permits individual recovery")
+    @MainActor func measurementOwnershipChanges() async throws {
+        try await withStore { store in
+            try prepareRead(store, Self.crossed())
+            let ids = ["A1", "A2"]
+            var peer = store.state.cards[0]
+            peer.cardId = "A2"
+            store.state.cards.append(peer)
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ids) == nil)
+            store.state.cards[1].gradeReview = try JSONDecoder().decode(
+                GradeReview.self, from: Data(#"{"action":"verify","ai_paused":true}"#.utf8))
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ids) != nil)
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ["A2"]) != nil)
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ["A1"]) == nil)
+            store.state.cards[1].gradeReview = nil
+            store.state.cards[1].duplicate = "rescan"
+            store.state.cards[1].sameAs = "A1"
+            store.state.cards[1].sharedImage = true
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ["A1"]) != nil)
+            #expect(store.measurementDecisionIssue(.dismiss, cardIDs: ["A1"]) == nil)
+            #expect(store.measurementDecisionIssue(.undo, cardIDs: ["A1"]) == nil)
+            #expect(store.measurementDecisionIssue(.undo, cardIDs: ids) != nil)
+            store.state.cards.removeLast()
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ids) != nil)
+            #expect(store.measurementDecisionIssue(.apply, cardIDs: ["A1"]) == nil)
+        }
+    }
+
+    @Test("A repair cannot write through an ownership change while loading a face or checking the reader")
+    @MainActor func repairOwnershipChanges() async throws {
+        try await withStore { store in
+            let card = RepairScan(cardID: "A1", version: "v", frontName: "", backName: "", number: "", warning: "",
+                                  frontFile: "f.jpg", backFile: "b.jpg", imageRevision: nil,
+                                  place: 1, total: 1, frontRotation: 0, backRotation: 0, manual: false)
+            let change = RepairRequest(card: card, side: .back, source: .replacement(Data([1, 2, 3])))
+            let preview = RepairPreview(preview: "reviewed", checks: [.init(cardID: "A1", issues: [])], thumbnail: nil)
+            for step in ["/image/f.jpg", "/api/ping"] {
+                LaneServer.forget()
+                try prepareRead(store, Self.crossed())
+                var pending = LaneServer.delayNext(step).makeAsyncIterator()
+                let task = Task { try await store.repairScans(change, preview: preview, verified: true) }
+                let reply = try #require(await pending.next())
+                store.state.cards[0].pageDispute = true
+                reply(200, step == "/api/ping" ? Self.reviewPing : "scan")
+                do {
+                    _ = try await task.value
+                    Issue.record("The repair used an outdated ownership decision during \(step)")
+                } catch APIError.httpError(409, _) {}
+                #expect(LaneServer.requests(to: "/api/repairs/apply").isEmpty)
+            }
+        }
+    }
 }
 
 /// A count that the mock server's answers go by.

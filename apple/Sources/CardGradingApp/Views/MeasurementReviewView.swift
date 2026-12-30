@@ -184,6 +184,9 @@ struct MeasurementRunView: View {
             } message: { _ in
                 Text("Your own grades, prices and decisions stay the same.")
             }
+            .onChange(of: batch.flatMap { store.measurementDecisionIssue($0.action, cardIDs: $0.ids) }) { _, issue in
+                if let issue { batch = nil; failure = issue }
+            }
             if let failure { NoticeBanner(text: failure, tone: .alert) }
             if let message { NoticeBanner(text: message, tone: .good) }
             if let data, data.id == id {
@@ -324,9 +327,8 @@ struct MeasurementRunView: View {
         failure = nil
         message = nil
         do {
-            let ids = Set(decision.ids)
-            guard !store.state.cards.contains(where: { ids.contains($0.id) && $0.hasPositionConflict }) else {
-                throw APIError.httpError(409, "Review feeder positions before changing these measurements.")
+            if let issue = store.measurementDecisionIssue(decision.action, cardIDs: decision.ids) {
+                throw APIError.httpError(409, issue)
             }
             _ = try await client.decideMeasurements(decision.action, runID: id, cardIDs: decision.ids)
             await store.refresh()
