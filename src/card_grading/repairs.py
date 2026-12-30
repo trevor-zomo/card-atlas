@@ -153,6 +153,13 @@ def _can_replace(library: Path, rows: list[dict], row: dict, side: str) -> bool:
         _require_recovery(library, [row])
         destinations = _destinations(library, rows, [row], side)
         _check_ownership(library, rows, [row], {cid: None}, side, destinations)
+        # A new photo cannot be an independent partner for a retained
+        # page already paired elsewhere, even if the paths are different.
+        opposite = "front" if side == "back" else "back"
+        retained = row.get(opposite + "_input_sha256")
+        if retained and retained in capture.known_pairs([r for r in rows if r["card_id"] != cid],
+                                                        include_disputed=True):
+            return False
         for face in SIDES:
             _working_path(library, row, face)
     except (ApiError, OSError, ValueError):
@@ -572,6 +579,11 @@ def _check_ownership(library: Path, rows: list[dict], selected: list[dict],
                 capture.check_batch_name(row.get("batch") or "")
             except capture.CaptureError as error:
                 raise ApiError("Check the box name before replacing a scan.") from error
+            # The untouched upload goes under the current batch, which
+            # can differ from the folder that contains the working JPEG.
+            folder = library / capture.ORIGINALS_DIR / row["batch"]
+            if any(p.is_symlink() or (p.exists() and not p.is_dir()) for p in (folder.parent, folder)):
+                raise ApiError("Check the originals folder for this box before replacing a scan.")
         if donor:
             if updated.get(key) or donor.get(key):
                 updated[key] = donor.get(key) or ""
@@ -795,8 +807,13 @@ def apply(app, options) -> dict:
                     affected.add(row["card_id"])
             duplicates.mark_look_alikes(app.library, rows)
             affected.update(duplicates.mark_same_codes(rows))
-            if affected - set(ids):
-                affected -= activity.shared_images(app.library, rows)
+            shared = activity.shared_images(app.library, rows)
+            affected -= shared
+            # A detached rescan can be measured independently here. Its
+            # files can change during the repair just like the selected pair.
+            related = (affected | identity_review.measured_targets(rows, affected, shared)) - set(ids)
+            peers = [r for r in rows if r["card_id"] in related]
+            before_measure = activity.image_versions(app.library, peers)
             remeasure_groups(app.library, rows, affected)
 
             quotes = _quotes(app, rows, selected, drafts)
@@ -809,7 +826,9 @@ def apply(app, options) -> dict:
                 _check_direct_exchange(app.library, selected, proposal.sources, side, previewed=proposal.pictures)
                 for rel, digest in expected.items():
                     _verify_file(app.library, rel, digest)
-                activity.require_unshared(app.library, rows, set(ids))
+                activity.require_unshared(app.library, rows, set(ids) | related)
+                if activity.image_versions(app.library, peers) != before_measure:
+                    raise ApiError(CHANGED, HTTPStatus.CONFLICT)
 
             title = f"Exchanged {side} scans" if len(ids) > 1 else f"Replaced {side} scan"
             if proposal.suggestions:

@@ -149,19 +149,14 @@ def _references(library: Path, rows: list[dict]):
                 yield identities[name], (row["card_id"], side, role), name
 
 
-def _collisions(library: Path, rows: list[dict]):
+def image_conflicts(library: Path, rows: list[dict]) -> list[set[tuple[str, str, str]]]:
     """A working image or its pre-edit copy cannot establish two independent faces."""
     seen, repeated = {}, {}
-    for key, owner, name in _references(library.resolve(), rows):
-        first, _ = seen.setdefault(key, (owner, name))
+    for key, owner, _ in _references(library.resolve(), rows):
+        first = seen.setdefault(key, owner)
         if first != owner:
             repeated.setdefault(key, {first}).add(owner)
-    return [(key, group, seen[key][1]) for key, group in repeated.items()
-            if any(role != "original" for _, _, role in group)]
-
-
-def image_conflicts(library: Path, rows: list[dict]) -> list[set[tuple[str, str, str]]]:
-    return [group for _, group, _ in _collisions(library, rows)]
+    return [group for group in repeated.values() if any(role != "original" for _, _, role in group)]
 
 
 class SharedIssue(NamedTuple):
@@ -172,18 +167,31 @@ class SharedIssue(NamedTuple):
         return {"shared_image": True, "shared_faces": self.faces}
 
 
+def image_versions(library: Path, rows: list[dict]) -> dict[str, str]:
+    """Bind both faces and retained files of just the participating cards."""
+    root = library.resolve()
+    sources = {r["card_id"]: [] for r in rows}
+    for key, (cid, side, role), name in _references(root, rows):
+        digest = identity_drafts.file_digest(root, name) if key[0] is not None else ""
+        sources[cid].append((side, role, str(name), key, digest))
+    return {cid: _hash(parts) for cid, parts in sources.items()}
+
+
 def shared_issues(library: Path, rows: list[dict]) -> dict[str, SharedIssue]:
     """Bind Later to the exact files and owners, including peers outside a filtered selection."""
-    versions = {r["card_id"]: (r.get("scanned_at"), r.get("load_id"), r.get("image_revision")) for r in rows}
     issues: dict[str, list[str]] = {}
     affected = {}
-    root = library.resolve()
-    for key, group, name in _collisions(root, rows):
+    collisions = image_conflicts(library, rows)
+    if not collisions:
+        return {}
+    disputed = {cid for group in collisions for cid, _, _ in group}
+    owners = [r for r in rows if r["card_id"] in disputed]
+    media = image_versions(library, owners)
+    versions = {r["card_id"]: (r.get("scanned_at"), r.get("load_id"), r.get("image_revision"),
+                               media[r["card_id"]]) for r in owners}
+    for group in collisions:
         members = sorted({cid for cid, _, _ in group})
-        # The same inode can hold a different scan after an in-place edit.
-        # Hash only disputed files, never the whole collection for a deferral.
-        content = identity_drafts.file_digest(root, name) if key[0] is not None else ""
-        issue = _hash([key, content, sorted(group), [versions[cid] for cid in members]])
+        issue = _hash([sorted(group), [versions[cid] for cid in members]])
         for cid in members:
             issues.setdefault(cid, []).append(issue)
             affected.setdefault(cid, []).append(group)

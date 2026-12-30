@@ -571,13 +571,14 @@ def test_later_identifies_the_exact_shared_faces_even_across_other_owners(worksp
 
 
 @pytest.mark.parametrize("in_place", [False, True])
-def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace, in_place):
+@pytest.mark.parametrize("name", ["A_front", "A_back", "B_front"])
+def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace, in_place, name):
     api = workspace
     _share_a_and_b(api, "dot")
     inbox.update(api, _inbox_req(api.state(), "A", "later"))
     old = api.state()
     assert _inbox_item(old, "A")["later"]
-    target = api.library / "images/box/A_front.jpg"
+    target = api.library / f"images/box/{name}.jpg"
     other = target.with_name("new.jpg")
     _face(other, (15, 30, 90))
     if in_place:
@@ -587,6 +588,22 @@ def test_later_does_not_follow_a_replacement_at_the_same_paths(workspace, in_pla
     assert not _inbox_item(api.state(), "A")["later"]
     with pytest.raises(app.ApiError) as error:
         inbox.update(api, _inbox_req(old, "A", "resume"))
+    assert error.value.status == 409
+
+
+@pytest.mark.parametrize("changed", ["A_back", "B_front"])
+def test_cleanup_skip_expires_when_either_other_face_changes(workspace, changed):
+    api = workspace
+    _stage_clue_draft(api, "A")
+    _cleanup_act(api, api.state(), "start")
+    _share_a_and_b(api, "dot")
+    skipped = _cleanup_act(api, api.state()["home"]["cleanup"], "skip")
+    assert skipped["skipped"] == 1
+    _face(api.library / f"images/box/{changed}.jpg", (25, 100, 202))
+    now = api.state()["home"]["cleanup"]
+    assert now["current"]["card_id"] == "A" and now["skipped"] == 0
+    with pytest.raises(app.ApiError) as error:
+        _cleanup_act(api, skipped, "finish")
     assert error.value.status == 409
 
 
@@ -617,7 +634,7 @@ def test_cleanup_skip_is_scoped_to_the_visible_conflict_and_its_owners(workspace
 
 
 @pytest.mark.parametrize("where", ["inbox", "cleanup"])
-@pytest.mark.parametrize("in_place", [False, True])
+@pytest.mark.parametrize("in_place", ["", "A_front", "A_back", "B_front"])
 def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where, in_place):
     api = workspace
     _stage_clue_draft(api, "A")
@@ -631,7 +648,7 @@ def test_late_alias_rolls_back_defer_or_skip(workspace, monkeypatch, where, in_p
         def record(db):
             callback(db)
             if in_place:
-                _face(library / "images/box/A_front.jpg", (25, 100, 202))
+                _face(library / f"images/box/{in_place}.jpg", (25, 100, 202))
                 return
             replaced = library / "images/box/B_front.jpg"
             replaced.unlink()

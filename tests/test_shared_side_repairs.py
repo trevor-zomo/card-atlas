@@ -538,3 +538,76 @@ def test_no_retake_control_when_the_replacement_cannot_be_saved_safely(env, tmp_
         repairs.preview(api, req)
     assert error.value.status == status
     assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("block", ["retained", "other-side", "directory-link", "directory-file"])
+def test_impossible_fresh_photo_is_not_offered_for_a_shared_original(env, block):
+    api, rows = env
+    first, second, third = rows[:3]
+    root = api.library
+    first["back_original"] = second["front_file"]
+    if block in ("retained", "other-side"):
+        first["front_input_sha256"] = "a" * 64
+        third["front_input_sha256"] = ("a" if block == "retained" else "b") * 64
+        third["back_input_sha256"] = ("b" if block == "retained" else "a") * 64
+    else:
+        # The working image can live in a previous box. A new upload
+        # belongs to originals/<current batch> whichever box that was.
+        old = root / "images/OldBox/back.jpg"
+        old.parent.mkdir()
+        (root / first["back_file"]).rename(old)
+        first["back_file"] = str(old.relative_to(root))
+        folder = root / "originals/Box"
+        folder.rmdir()
+        if block == "directory-link":
+            folder.symlink_to(root.parent)
+        else:
+            folder.write_bytes(b"other file")
+    app.write_catalogue(root, [], rows)
+    before = _snapshot(root)
+    shown = repairs.detail(api, first["card_id"])["card"]
+    assert shown["shared_image"] and not shown.get("shared_retake")
+    assert _snapshot(root) == before
+    with pytest.raises(app.ApiError):
+        repairs.preview(api, dict(card_id=first["card_id"], side="back", version=shown["version"],
+                                  photo=encoded(card(93))))
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("mutation", ["link", "overwrite"])
+def test_repair_rechecks_the_detached_scan_before_publishing_its_measurement(env, monkeypatch, mutation):
+    api, rows = env
+    parent, rescan, outsider = rows[:3]
+    root = api.library
+    rescan.update(duplicate=duplicates.RESCAN, same_as=parent["card_id"])
+    app.write_catalogue(root, [], rows)
+    detail = repairs.detail(api, parent["card_id"])
+    req = dict(card_id=parent["card_id"], side="back", version=detail["card"]["version"], photo=encoded(card(99)))
+    shown = repairs.preview(api, req)
+    snapshot = _snapshot(root)
+    original, changed = activity._event, []
+
+    def after_measure(*args, **kwargs):
+        original(*args, **kwargs)
+        if not changed:
+            target = root / rescan["front_file"]
+            if mutation == "link":
+                dst = root / outsider["back_file"]
+                dst.unlink()
+                dst.hardlink_to(target)
+            else:
+                target.write_bytes((root / outsider["front_file"]).read_bytes())
+            changed.append(target.read_bytes())
+
+    monkeypatch.setattr(activity, "_event", after_measure)
+    with pytest.raises(app.ApiError) as error:
+        repairs.apply(api, req | dict(preview=shown["preview"], verified=True))
+    assert error.value.status == 409 and changed
+    after = _snapshot(root)
+    assert after[:3] == snapshot[:3]
+    for key in ("front_file", "back_file"):
+        path = Path(parent[key])
+        assert after[3][path] == snapshot[3][path]
+    assert (root / rescan["front_file"]).read_bytes() == changed[0]
+    if mutation == "link":
+        assert (root / rescan["front_file"]).samefile(root / outsider["back_file"])
