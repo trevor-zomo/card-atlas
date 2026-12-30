@@ -253,8 +253,18 @@ def for_review(row: dict, hold: str = "") -> dict:
         # cannot supply the current inventory, price, or submission decision.
         row = row | {"card_code": "", "identify_note": reader_images.REVIEW,
                      "status": "needs_review", "price_unconfirmed": True}
-    if hold in scan_backing.FRAME_RECHECKS:
-        return row | {scan_backing.RECHECK: hold}
+    if disputed := scan_backing.FRAME_RECHECKS.get(hold):
+        # An outline that may be a scanner bed or a printed frame cannot
+        # supply current corner counts, even if the old row recorded four.
+        # Preserve the saved measurements, wear notes and source receipts.
+        shown = row | {scan_backing.RECHECK: hold}
+        for face in disputed:
+            shown["corners_seen" if face == "front" else "back_corners_seen"] = ""
+        for name in ("measured_sites", scan_backing.MERGED_TIPS, scan_backing.UNVERIFIED_TIPS,
+                     scan_backing.COLUMN, scan_backing.EXTRA):
+            if isinstance(value := row.get(name), str) and value:
+                shown[name] = "|".join(site for site in value.split("|") if site.partition(" ")[0] not in disputed)
+        return shown
     if hold in scan_backing.PROJECTION_HOLDS:
         return row | {hold: "yes"}
     fields = dict.fromkeys((*MEASURE_COLUMNS, *grader.AI_GRADE_COLUMNS), "")

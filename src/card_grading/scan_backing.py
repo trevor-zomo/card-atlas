@@ -51,8 +51,8 @@ RECHECK = "measurement_hold"  # Projection only. Never write this over the saved
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.
 UNCLEAR_MARGIN = "backing_clearance_review"
 RETURN_REVIEW = "submission_evidence_review"
-# Only a new conflict in a rechecked historical image withdraws that face's
-# saved ratios from the current view. The original measurements remain available.
+# A new conflict in a rechecked historical image withdraws that face's
+# saved ratios and tip counts from the current view. History remains intact.
 FRAME_RECHECKS = {
     "front_frame_recheck": {"front"},
     "back_frame_recheck": {"back"},
@@ -733,6 +733,10 @@ def advice(row: dict) -> tuple[str, str] | None:
         return "inspect", "This card has one photo and one scan. Automatic grading needs two calibrated scans."
     if moved_pair(row):
         return "verify", POSITION_ADVICE
+    if row.get(RECHECK) in FRAME_RECHECKS:
+        # Missing sites in this projection call for reviewing the saved
+        # outline first. Do not direct the owner to feed the card again.
+        return "inspect", review_advice(row)
     if sites == "unverified" or unverified(row):
         return "inspect", "No matching original Epson transfer. Check the page and its source before grading."
     if not sites:
