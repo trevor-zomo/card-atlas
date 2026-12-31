@@ -32,7 +32,10 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   ai_prob_map: Record<string, number>;
   long_grade: string; ai_model: string; ai_ev: {expected_net: number; p_covered: number; fully_quoted?: boolean} | null;
   centering_worst: string; centering_left_right: string; centering_top_bottom: string; receipt_order?: number;
-  review_summary?: {reason: string; interval?: unknown};
+  review_summary?: ReviewSummary;
+  border_marks?: string; front_original?: string; back_original?: string;
+  measurement_hold?: string; repeated_margin_review?: string; backing_clearance_review?: string;
+  submission_evidence_review?: string; feed_cut_before_edit?: string;
 }
 interface ActivityEntry {
   seq: number; id: string; created: string; kind: string; title: string; card_id: string;

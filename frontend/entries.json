@@ -13,7 +13,7 @@
     "saved-pilot.ts",
     "inspection.ts",
     "detail.js",
-    "review.js",
+    "review.ts",
     "tools.ts",
     "intake.ts",
     "copy-review.js",
@@ -60,7 +60,7 @@
       "severity.js",
       "defects.js",
       "workbench.js",
-      "findings.js"
+      "findings.ts"
     ],
     "organize": [
       "storage.ts",

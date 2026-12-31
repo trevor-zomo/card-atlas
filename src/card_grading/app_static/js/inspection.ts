@@ -25,7 +25,7 @@ interface InspectionCard extends RimChecks {
   miscut?: string;
   protection?: string;
   grade_review?: {
-    action: string;
+    action: string; dpi?: number | null; within_one?: number | null;
     ceiling?: number | null; prediction?: number | null;
     level?: string; limiter?: string; edge_status?: string; conflict?: boolean; warnings?: string[];
     ai_paused?: boolean;
@@ -33,9 +33,7 @@ interface InspectionCard extends RimChecks {
     front_corners: number | null;
     back_corners: number | null;
     explanation?: {
-      factors: readonly {
-        area: ConditionArea; side: ScanFace | ""; corner?: ScanCorner; binding: boolean; limit: number | null;
-      }[];
+      basis: string; support: string; outlook: string; factors: readonly GradeFactor[];
     };
   };
 }

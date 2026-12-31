@@ -8,7 +8,6 @@ interface BoundaryReport extends TipMeasurements {
 }
 interface BoundaryColumn {cells: HTMLTableCellElement[]; data: BoundaryReport}
 type BoundaryRequests = Map<string, BoundaryReport | Promise<BoundaryReport>>;
-type LinkedEvidence = NonNullable<ReturnType<typeof backingCoverage>> & {review: string[]; supported: string[]};
 type CopySelection = Pick<FrozenCards, "library_key" | "_versions">;
 
 // Image analysis and corner measurements share the cache but use distinct keys.

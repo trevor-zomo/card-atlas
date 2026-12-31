@@ -1,18 +1,51 @@
+type GradeSource = "owner" | "ai" | "scan" | "none";
+interface ReviewQuote {
+  grade: number | null; price: number | null; raw: number | null; fee: number; net: number | null;
+  gain: number | null; break_even: number | null; above_limit?: boolean;
+}
+interface ReviewSummary {
+  source: GradeSource; grade: string | number | null; comparison?: ReviewQuote | null;
+  recommendation: string; reason: string; hypothetical?: boolean;
+  interval?: {low: number; high: number; share: number} | null;
+}
+interface GradeFactor {
+  area: ConditionArea; side: ScanFace | ""; corner?: ScanCorner; binding: boolean; limit: number | null;
+  name: string; detail: string;
+}
+type ScanBacking = NonNullable<ReturnType<typeof backingCoverage>>;
+type LinkedEvidence = ScanBacking & {review: string[]; supported: string[]};
+type ImagePoint = [number, number];
+interface ScanFinding {
+  id: string; category: string; title: string; detail: string; impact: string;
+  limited: boolean; confidence?: string; point: ImagePoint; path: ImagePoint[];
+}
+interface FindingsReport extends RimChecks {
+  findings: ScanFinding[]; decisions: Record<string, string>; revision: string; side: ScanFace;
+  image_sha256: string; height: number; width: number; corners_seen: number; edges_seen: number;
+  ceiling: number | null; other_limited?: boolean; centering_limited?: boolean;
+}
+interface FindingSession {
+  card: CardView; side: ScanFace; figure: HTMLElement; category: string; saving: boolean;
+  report?: FindingsReport; image?: HTMLImageElement; layer?: HTMLElement; observer?: ResizeObserver;
+  visible: (ScanFinding & {number: number})[]; markers: HTMLButtonElement[]; index: number;
+  guide?: boolean; magnified?: boolean; fromRow?: boolean; hideMarks?: boolean;
+}
+
 // The saved judgment and the inspection of this particular scan are separate.
 // Looking at findings never changes a grade or a price.
 function resetCardReview() {
   resetEvidence();
   if (!selected) stageMode = "card";
-  for (const id of /** @type {const} */ (["grade-details", "owner-panel", "centering-details"])) $(id).open = false;
-  for (const id of /** @type {const} */ (["compare-dialog", "rescan-dialog"])) if ($(id).open) $(id).close();
+  for (const id of ["grade-details", "owner-panel", "centering-details"] as const) $(id).open = false;
+  for (const id of ["compare-dialog", "rescan-dialog"] as const) if ($(id).open) $(id).close();
 }
 
-function borderShare(card) {
+function borderShare(card: CardView) {
   const share = amount(card.border_marks);
   return share == null || !Number.isFinite(share) ? "" : Math.round(100 * share) + "%";
 }
 
-function gradeSummary(card) {
+function gradeSummary(card: CardView): ReviewSummary {
   if (disputedReturn(card)) return {source:"none", grade:null, comparison:null,
     recommendation:card.grading_status === "submitted" ? "At PSA · Check PSA history" : "Check PSA history",
     reason:card.grading_conflict || "Check the physical copy and the original submission in Card history."};
@@ -25,7 +58,7 @@ function gradeSummary(card) {
         "Review both images and check the saved measurements.")};
   }
   const saved = card.review_summary;
-  const fallback = {
+  const fallback: ReviewSummary = {
     source: card.own_grade ? "owner" : card.ai_grade ? "ai" : card.scan_grade ? "scan" : "none",
     grade: card.own_grade || card.ai_grade || card.scan_grade || null,
     recommendation: "Review before grading", reason: "Check the scans and available prices before deciding."
@@ -36,14 +69,14 @@ function gradeSummary(card) {
   if (card.grading_status && saved) return saved.recommendation === "Consider grading" ?
     {...fallback, recommendation:"Check grading status"} : {...saved, comparison:null};
   const quote = saved?.comparison;
-  if (quote?.grade != null) {
+  if (saved && quote?.grade != null) {
     const grade = Number(card.own_grade || card.ai_grade);
     const current = quoteComparison(card, grade);
     if (saved.source !== fallback.source || saved.grade !== grade || quote.grade !== grade ||
         quote.raw !== quoteCents(rawQuote(card)) || quote.price !== quoteCents(priceAt(card, grade)) ||
         quote.fee !== quoteCents(state.settings?.fee) ||
-        ["gain", "net"].some(key => quote[key] != null && quote[key] !== current?.[key]) ||
-        (quote.break_even != null && quote.break_even !== quote.raw + quote.fee))
+        (["gain", "net"] as const).some(key => quote[key] != null && quote[key] !== current?.[key]) ||
+        (quote.break_even != null && (quote.raw == null || quote.break_even !== quote.raw + quote.fee)))
       return {...fallback, comparison:gain(card) !== null ? current : null};
   }
   if ((saved?.comparison?.gain != null || saved?.recommendation === "Consider grading") && !quotedGrade(card)) {
@@ -52,51 +85,51 @@ function gradeSummary(card) {
       return {...saved, hypothetical:true, recommendation:"Hypothetical comparison", reason};
     return {...fallback, recommendation:"Grade needed", reason};
   }
-  if (["Consider grading","Below your target"].includes(saved?.recommendation) ||
-      /^Across the AI estimates/.test(saved?.reason)) {
+  if (saved && (["Consider grading","Below your target"].includes(saved.recommendation) ||
+      /^Across the AI estimates/.test(saved.reason))) {
     if (productConflict(card)) return {...fallback, comparison:quote, reason:"Check the sport and series before choosing the set."};
-    const model = !card.own_grade && modelQuote(card);
-    const net = card.own_grade ? gain(card) : model?.current ? model.net / 100 : null;
+    const model = card.own_grade ? null : modelQuote(card);
+    const net = card.own_grade ? gain(card) : model?.current && model.net != null ? model.net / 100 : null;
     if (model && !model.complete) return {...fallback, comparison:quote,
       recommendation:model.above ? "Check the grade" : "Check graded prices",
       reason:model.above ? "The model includes grades above the scan limit." :
         "Some grades in the estimate have no confirmed price."};
+    if (net == null) return {...fallback, comparison:quote};
     const advice = net <= 0 ? "Keep raw" : meetsTarget(net) ? "Consider grading" : "Below your target";
-    if (net == null || saved.recommendation !== advice) return {...fallback, comparison:quote};
+    if (saved.recommendation !== advice) return {...fallback, comparison:quote};
   }
   return saved || fallback;
 }
-function scanLimitReason(card) {
+function scanLimitReason(card: CardView) {
   return aiGradingPaused(card) ? gradeSummary(card).reason : card.grade_review?.limiter || card.condition_note;
 }
-function comparableLeaders(copies) {
+function comparableLeaders(copies: CopyGroup) {
   const cards = centerCards();
-  return copies.leaders.every(id => cards.has(id) && !aiGradingPaused(cards.get(id))) ? copies.leaders : [];
+  return copies.leaders.every(id => cards.has(id) && !aiGradingPaused(cards.get(id)!)) ? copies.leaders : [];
 }
 const gradeNames = {owner: "Your grade", ai: "AI estimate", scan: "Scan limit", none: "No grade yet"};
-const reviewPrice = price => amount(price) > 0 ? money(price) : "—";
-function modelRangeText(interval) {
+const reviewPrice = (price?: number | string | null) => price != null && (amount(price) ?? 0) > 0 ? money(price) : "—";
+function modelRangeText(interval: ReviewSummary["interval"]) {
   if (!interval) return "";
   const grades = interval.low === interval.high ? "Grade " + interval.low : "Grades " + interval.low + "–" + interval.high;
   return grades + " · " + modelPercent(interval.share) + " of model probability";
 }
-const reviewButton = (title, action, className = "small") =>
+const reviewButton = (title: string, action: ButtonAction, className = "small") =>
   h("button", {type: "button", className, onclick: action}, title);
 
-function revealReview(id) {
+function revealReview(id: string) {
   const panel = id === "price-details" ? "prices" : id === "owner-panel" ? "review" : "inspect";
   selectReviewPanel(panel);
   const block = $(id);
-  if (block.tagName === "DETAILS") block.open = true;
+  if (block.tagName === "DETAILS" && "open" in block) block.open = true;
   block.scrollIntoView({block: "start"});
-  const focus = block.querySelector("summary, button:not(:disabled)");
+  const focus = block.querySelector<HTMLElement>("summary, button:not(:disabled)");
   if (focus) focus.focus({preventScroll:true});
   else $("panel-" + panel).focus({preventScroll:true});
 }
-/** @param {ScanFace | ""} [preferredSide] */
-function inspectArea(mode, category = "all", preferredSide = "") {
+function inspectArea(mode: string, category = "all", preferredSide: ScanFace | "" = "") {
   const card = current();
-  if (!card || (preferredSide && !card[preferredSide + "_file"])) return;
+  if (!card || (preferredSide && !card[preferredSide === "front" ? "front_file" : "back_file"])) return;
   const side = preferredSide || loupeSide;
   const already = stageMode === mode && side === loupeSide;
   if (preferredSide === side) detailFace = side;
@@ -109,13 +142,13 @@ function inspectArea(mode, category = "all", preferredSide = "") {
   $("stage-" + mode).focus({preventScroll: true});
 }
 
-function inspectCondition(area, side) {
+function inspectCondition(area: ConditionArea, side: ScanFace) {
   if (area === "centering") inspectArea("centering", "all", "front");
   else inspectArea("findings", area === "findings" ? "all" : area, side);
 }
 
 // Keep the compact condition panel and the full explanation on the same next step.
-function gradeActionButton(card, expanded = false) {
+function gradeActionButton(card: CardView, expanded = false) {
   const action = card.grade_review?.action;
   if (action === "verify") {
     if (isRescan(card) || positionConflict(card)) return null;
@@ -131,7 +164,7 @@ function gradeActionButton(card, expanded = false) {
   return null;
 }
 
-function gradeFactor(card, factor) {
+function gradeFactor(card: CardView, factor: GradeFactor) {
   const {name, area, side, detail, binding, limit} = factor;
   const target = scanTarget(card, area, side || loupeSide);
   const canOpen = !card.miscut && target.available;
@@ -151,7 +184,7 @@ function gradeFactor(card, factor) {
 }
 
 // Quotes are in cents. The scan limit alone can never select a sale price.
-function gradingComparison(c) {
+function gradingComparison(c: ReviewQuote) {
   const facts = [["Raw", gradeCash(c.raw)]];
   if (c.grade != null) facts.push(["If grade " + c.grade, gradeCash(c.price)]);
   facts.push(["Grading fee", gradeCash(c.fee)]);
@@ -163,7 +196,7 @@ function gradingComparison(c) {
 
 // Keep the full arithmetic and the guide ladder together. On Review a
 // single line answers what the quoted grade would change after the fee.
-function renderReviewPrices(card, summary, held) {
+function renderReviewPrices(card: CardView, summary: ReviewSummary, held: boolean) {
   const preview = $("value-preview"), prices = $("price-summary");
   preview.replaceChildren();
   if (held) {
@@ -171,13 +204,13 @@ function renderReviewPrices(card, summary, held) {
     return;
   }
   const comparison = !card.miscut && summary.comparison;
-  const personal = amount(card.value) > 0 ? "Your value " + money(card.value) : "";
-  const quotes = [["Raw", rawQuote(card)], ...[8,9,10].map(g => ["PSA " + g, priceAt(card, g)])];
-  const hasQuotes = quotes.some(([, value]) => amount(value) > 0);
+  const personal = (amount(card.value) ?? 0) > 0 ? "Your value " + money(card.value) : "";
+  const quotes: [string, number | null][] = [["Raw", rawQuote(card)], ...[8,9,10].map<[string, number | null]>(g => ["PSA " + g, priceAt(card, g)])];
+  const hasQuotes = quotes.some(([, value]) => (amount(value) ?? 0) > 0);
   const large = quotes.some(([, value]) => reviewPrice(value).length > 7);
   const footer = comparison ? "Before shipping and selling fees" :
     card.miscut ? (hasQuotes ? "Your prices" : "Check sales of similar miscuts") :
-    quotes.some(([, value]) => !(amount(value) > 0)) ? "— Price unavailable" : "Guide prices";
+    quotes.some(([, value]) => !((amount(value) ?? 0) > 0)) ? "— Price unavailable" : "Guide prices";
   prices.replaceChildren(h("h3", {}, summary.recommendation || "Grading costs"),
     h("p", {className:"review-note"}, summary.reason || ""),
     comparison ? gradingComparison(comparison) :
@@ -186,7 +219,7 @@ function renderReviewPrices(card, summary, held) {
     h("p", {className:"review-note"}, [personal, footer].filter(Boolean).join(" · ")));
   if (card.miscut) return;
   const data = comparison && comparison.grade != null && comparison.price != null;
-  const metric = (label, value) => h("span", {}, h("span", {}, label), h("strong", {}, value));
+  const metric = (label: string, value: PageChild) => h("span", {}, h("span", {}, label), h("strong", {}, value));
   preview.append(h("button", {className:"value-link", type:"button", onclick:() => revealReview("price-details")},
     data ? [summary.hypothetical && h("span", {}, "Hypothetical"), metric("If PSA " + comparison.grade, gradeCash(comparison.price)),
       metric("After " + gradeCash(comparison.fee) + " fee", gradeCash(comparison.net)),
@@ -196,15 +229,15 @@ function renderReviewPrices(card, summary, held) {
 
 // A saved limit can come from another pass. The magnifier always opens
 // the corresponding corner on this copy and describes this scan's pixels.
-function openSavedTip(tip) {
+function openSavedTip(tip: NonNullable<ReturnType<typeof limitingTip>>) {
   setLoupeSide(tip.side);
   if (stageMode !== "boundary") setStageMode("boundary");
-  const cell = /** @type {HTMLButtonElement | null} */ ($("loupe-grid").querySelector(`[data-corner="${tip.code}"]`));
+  const cell = $("loupe-grid").querySelector<HTMLButtonElement>(`[data-corner="${tip.code}"]`);
   if (cell && !cell.disabled) cell.click();
 }
 
-function originalButtons(card, evidence = null) {
-  return SCAN_FACES.filter(side => card[side + "_original"]).map(side => {
+function originalButtons(card: CardView, evidence: ScanBacking | null = null) {
+  return SCAN_FACES.filter(side => card[side === "front" ? "front_original" : "back_original"]).map(side => {
     const page = card.protection ? null : evidence ? evidence[side] : incomingPage(card, side);
     const extra = extraRows(page);
     const button = reviewButton("Original " + side, () => openOriginal(card, side, page));
@@ -215,26 +248,29 @@ function originalButtons(card, evidence = null) {
 
 // Only confirmed rescans share axes. A possible duplicate can also have a
 // same_as value and must keep its own measurements and original pages.
-const primaryScanId = card => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id;
-function backingUnderReview(card) {
+type RimCard = RimChecks & Partial<Pick<CardView, "card_id" | "duplicate" | "same_as" | "protection" | "grade_review">>;
+const primaryScanId = (card: RimCard) => card.duplicate === "rescan" && card.same_as ? card.same_as : card.card_id || "";
+function backingUnderReview(card?: CardView) {
   return !!(card?.measurement_hold || card?.repeated_margin_review || card?.backing_clearance_review ||
     card?.submission_evidence_review || card?.feed_cut_before_edit);
 }
-function linkedBacking(card, first) {
+function hasAlignedBacking(evidence: ScanBacking | null): evidence is LinkedEvidence {
+  return !!evidence?.supported && !!evidence.review && !evidence.inconsistent && !evidence.conflicts?.length &&
+    [evidence.front, evidence.back].every(page => page?.paired === true && !page.issue);
+}
+function linkedBacking(card?: CardView, first?: CardView): LinkedEvidence | null {
   if (!card || !first || isRescan(first) || primaryScanId(card) !== first.card_id ||
       backingUnderReview(card) || backingUnderReview(first) || hasSharedScan(card) ||
       card.protection || awaitingMatch(card) || cardEdits.has(card.card_id) || card.capture_source === "photo" ||
       card.rescan_blocked || positionConflict(card) || !card.grade_review?.action ||
       card.backing_sites !== first.backing_sites || card.backing_review !== first.backing_review) return null;
   const evidence = backingCoverage(card);
-  if (!evidence?.supported || evidence.inconsistent || evidence.conflicts?.length ||
-      [evidence.front,evidence.back].some(page => page?.paired !== true || page.issue)) return null;
-  return evidence;
+  return hasAlignedBacking(evidence) ? evidence : null;
 }
 
 // Extra rows belong to individual JPEGs. A combined result can ask for
 // inspection even when the selected scan has no extra rows on either face.
-function linkedReviewPages(card, evidence, includeCurrent = false) {
+function linkedReviewPages(card: CardView, evidence: ScanBacking, includeCurrent = false) {
   if (!evidence?.review?.length) return [];
   const primary = primaryScanId(card), first = centerCards().get(primary);
   if (!linkedBacking(first, first) || !linkedBacking(card, first)) return [];
@@ -246,9 +282,9 @@ function linkedReviewPages(card, evidence, includeCurrent = false) {
     const ids = [...new Set([primary, card.card_id, scan.card_id])], selection = freezeCards(ids);
     if (!sameSelection(selection, ids)) continue;
     for (const face of SCAN_FACES) {
-      if (!scan[face + "_original"] || !evidence.review.some(site => site.startsWith(face + " "))) continue;
+      if (!scan[face === "front" ? "front_original" : "back_original"] || !evidence.review.some(site => site.startsWith(face + " "))) continue;
       const page = saved[face], extra = extraRows(page);
-      if (!extra || !paperGuides(page, page.retained + extra)) continue;
+      if (!extra || !page?.retained || !paperGuides(page, page.retained + extra)) continue;
       const button = reviewButton(scan.card_id + " · " + nice(face), () => {
         const current = centerCards();
         if (!sameSelection(selection, ids) || ids.some(id => !linkedBacking(current.get(id), first)))
@@ -262,17 +298,17 @@ function linkedReviewPages(card, evidence, includeCurrent = false) {
   return links;
 }
 
-function rimNotice(card, report, backingShown = false) {
-  if (card.protection || card.grade_review?.action === "verify" || !hasRimChecks(card) && !hasRimChecks(report)) return null;
-  const primary = primaryScanId(card), {saved, current, sides} = rimLocations(card, report);
-  const locations = (sites, title) => sites.length > 0 && h("div", {}, h("b", {}, title),
+function rimNotice(card: RimCard, report?: RimChecks | null, backingShown = false) {
+  if (card.protection || card.grade_review?.action === "verify" || !hasRimChecks(card) && !hasRimChecks(report ?? undefined)) return null;
+  const primary = primaryScanId(card), {saved, current, sides} = rimLocations(card, report ?? undefined);
+  const locations = (sites: string[], title: string) => sites.length > 0 && h("div", {}, h("b", {}, title),
     h("ul", {}, sites.map(site => h("li", {}, site))));
   // The first scan sets the orientation. It need not be the scan that
   // supplied the warning. The original viewer can switch between passes.
   const scans = state.cards.filter(scan => primaryScanId(scan) === primary && !scan.protection &&
     scan.grade_review?.action !== "verify");
   const originals = sides.flatMap(side => {
-    const available = scan => scan[side + "_original"];
+    const available = (scan: CardView) => scan[side === "front" ? "front_original" : "back_original"];
     const reference = saved.some(site => site.startsWith(side + " ")) ? primary : card.card_id;
     const scan = scans.find(s => s.card_id === reference && available(s)) || scans.find(available);
     // The adjacent backing panel already opens this pass's originals.
@@ -289,7 +325,7 @@ function rimNotice(card, report, backingShown = false) {
     originals.length > 0 && h("div", {className:"original-actions"}, originals));
 }
 
-function siteNames(sites) {
+function siteNames(sites: string[]) {
   return ["front", "back"].map(side => {
     const names = sites.filter(site => site.startsWith(side + " ")).map(site => site.slice(side.length + 1));
     if (names.length === 4 && names.every(name => name.includes("-"))) return "All four " + side + " corners";
@@ -297,13 +333,13 @@ function siteNames(sites) {
   }).filter(Boolean).join(" · ");
 }
 
-function backingAdvice(card, evidence, linked) {
+function backingAdvice(card: CardView, evidence: ScanBacking, linked: boolean) {
   const {front, back, supported, unsupported, review, conflicts, inconsistent, held} = evidence;
   if (card.backing_sites === "missing") return "Restore the missing or changed original transfer before measuring.";
   if (card.backing_sites === "scale") return "Check the resolution of both faces and the card size before measuring.";
   if (card.backing_sites === "alignment") return "Check the artwork on both sides of the linked scans.";
   if (card.backing_sites === "print") return "Printed details disagree. Check both faces and each card number before linking.";
-  for (const [side, page] of [["front", front], ["back", back]]) {
+  for (const [side, page] of [["front", front], ["back", back]] as const) {
     if (!page) continue;
     if (page.issue === "dpi") return "Check the " + side + " original. Its scanner resolution is inconsistent.";
     if (page.issue === "padding") return "Check the " + side + " original for padding or repeated rows.";
@@ -313,8 +349,8 @@ function backingAdvice(card, evidence, linked) {
     if (page.paired !== true) return "Check the " + side + " page against its original Epson transfer.";
   }
   if (card.backing_sites === "unverified") return "Check both pages against the original Epson transfer.";
-  if (inconsistent || !supported && card.backing_sites) return "Check the saved corner records and measure again.";
-  if (!supported) return "Measure the saved scans to check corner support.";
+  if (inconsistent || !review || !conflicts || !supported && card.backing_sites) return "Check the saved corner records and measure again.";
+  if (!supported || !unsupported) return "Measure the saved scans to check corner support.";
   const compare = [];
   if (conflicts.length) compare.push("Compare conflicting measurements · " + siteNames(conflicts) + ".");
   if (review.length) {
@@ -327,7 +363,7 @@ function backingAdvice(card, evidence, linked) {
   return held ? "This pair alone lacks complete backing. Compare the linked scans." : "";
 }
 
-function scanBacking(card, includeRescan = false) {
+function scanBacking(card: CardView, includeRescan = false) {
   const evidence = backingCoverage(card);
   if (!evidence) return null;
   const {supported, unsupported, held} = evidence;
@@ -337,7 +373,7 @@ function scanBacking(card, includeRescan = false) {
     const n = savedTips(card, side) ?? card[side === "front" ? "corners_seen" : "back_corners_seen"];
     return (typeof n === "number" || typeof n === "string") && /^[0-4]$/.test(String(n)) ? Number(n) : null;
   });
-  const measured = counts.every(n => n !== null) ? (counts[0] + counts[1]) + "/8 measured" :
+  const measured = counts.every(n => n !== null) ? (counts[0]! + counts[1]!) + "/8 measured" :
     counts.map((n, i) => n !== null ? n + "/4 " + (i ? "back" : "front") + " measured" : "").filter(Boolean).join("") ||
     "Measurement unknown";
   const originals = originalButtons(card, evidence);
@@ -349,19 +385,19 @@ function scanBacking(card, includeRescan = false) {
         supported ? supported.length + "/8 supported" : "Support unknown")),
     h("div", {className:"muted"}, linked ? "Sites on primary " + primary + " · 0.5 mm backing required" :
       "Support requires 0.5 mm backing and a clear crop."),
-    unsupported?.length > 0 && h("div", {}, "Unsupported · ", siteNames(unsupported)),
+    unsupported && unsupported.length > 0 && h("div", {}, "Unsupported · ", siteNames(unsupported)),
     advice && h("div", {className:"paper-advice"}, held && h("b", {}, "AI grading paused. "), advice),
     originals.length ? h("div", {className:"original-actions"}, originals) :
       h("div", {className:"muted"}, "No originals available for this scan."),
     includeRescan && card.grade_review?.action === "rescan" && gradeActionButton(card));
 }
 
-function renderCardReview(card) {
-  const summary = gradeSummary(card), r = card.grade_review || {};
+function renderCardReview(card: CardView) {
+  const summary = gradeSummary(card), r: Partial<NonNullable<CardView["grade_review"]>> = card.grade_review || {};
   const needsPair = r.action === "verify", paused = aiGradingPaused(card), shared = hasSharedScan(card);
   const {source, interval} = summary;
   const grade = needsPair ? null : summary.grade;
-  const score = (label, value) => h("div", {className:"grade-reading"},
+  const score = (label: string, value: PageChild) => h("div", {className:"grade-reading"},
     h("span", {}, label), h("strong", {}, value));
   const title = needsPair ? "Check the scan pair" : card.protection && !grade ? "Protected card" :
     card.miscut && !grade ? "Cut review" : gradeNames[source];
@@ -410,15 +446,15 @@ function renderCardReview(card) {
     tip && reason ? h("button", {type:"button", className:"limiting-link", onclick:() => openSavedTip(tip),
       title:"Enlarge the " + tip.side + " corner"}, h("span", {}, reason), collectionIcon("search")) :
       reason && h("p", {}, reason),
-    card.protection && !needsPair && !card.miscut && h("p", {className:"review-note"}, captureAdvice(r.advice)),
+    card.protection && !needsPair && !card.miscut && h("p", {className:"review-note"}, captureAdvice(r.advice || "")),
     rimNotice(card, null, !!paper), immediate));
   renderReviewPrices(card, summary, needsPair);
-  const area = (key, label, value) => {
+  const area = (key: ConditionArea, label: string, value: string) => {
     const {side, available, limit, limitSide} = inspectionTarget(card, key, loupeSide);
     const button = reviewButton("", () => inspectCondition(key, inspectionTarget(card, key, loupeSide).side), "condition-link");
     button.dataset.area = key;
     button.disabled = !available || key === "centering" && !!card.miscut;
-    const wear = available && key === "corners" && !card.miscut && r.dpi > 0 && card.corner_wear;
+    const wear = available && key === "corners" && !card.miscut && (r.dpi ?? 0) > 0 && card.corner_wear;
     button.replaceChildren(h("span", {}, label,
       limit != null && h("small", {className:"sets-limit"}, (limitSide ? nice(limitSide) + " · limit " : "Limit ") + limit)),
       h("strong", {}, available ? value : "No " + side + " scan",
@@ -432,7 +468,7 @@ function renderCardReview(card) {
   $("condition-overview").replaceChildren(
     h("div", {className: "icard-head"}, h("h3", {}, "Condition"), reviewButton(confidence + " ›", () => revealReview("grade-details"), "small ghost confidence-note")),
     h("p", {className: "review-limit"}, reason || "Check the corners, edges and centering."),
-    ...[rimNotice(card, null, !!paper)].filter(Boolean),
+    ...[rimNotice(card, null, !!paper)].filter(node => node !== null),
     !paused && r.conflict && source === "owner" ? h("p", {className: "attention"}, "The AI estimate exceeds the scan limit.") : "",
     h("div", {className: "condition-links"},
       area("centering", "Centering", card.miscut ? "Paused" : ratios || "Check borders"),
@@ -444,7 +480,7 @@ function renderCardReview(card) {
   if (card.protection) {
     $("condition-overview").replaceChildren(
       h("h3", {}, card.protection === "detected" ? "Possible sleeve or holder detected" : "Protected card"),
-      h("p", {}, r.limiter), h("p", {className:"review-note"}, captureAdvice(r.advice)),
+      h("p", {}, r.limiter), h("p", {className:"review-note"}, captureAdvice(r.advice || "")),
       h("div", {className:"review-actions"}, ...originalButtons(card),
         reviewButton("Review protection", () => {
           selectReviewPanel("details");
@@ -456,7 +492,7 @@ function renderCardReview(card) {
   renderCopyLinks(card, $("copy-links"));
 }
 
-function compareName(card) {
+function compareName(card: CardView) {
   return [nice(card.player), card.year, nice(card.brand), card.card_number && "#" + card.card_number,
     card.card_id].filter(Boolean).join(" · ");
 }
@@ -472,16 +508,16 @@ function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed
   const face = !fronts || preferred === "back" && backs ? "back" : "front";
   $("compare-side").hidden = !fronts || !backs;
   for (const side of SCAN_FACES) $("compare-" + side).setAttribute("aria-pressed", String(side === face));
-  const picture = c => {
+  const picture = (c: CardView) => {
     const label = compareName(c) + " · " + face;
     return h("div", {className: "comparison-art"},
-      c[face + "_file"] ? h("button", {type: "button", ariaLabel: "Enlarge " + label,
+      c[face === "front" ? "front_file" : "back_file"] ? h("button", {type: "button", ariaLabel: "Enlarge " + label,
         onclick: () => openLightbox(imageUrl(c, face), label)},
         h("img", {src: imageUrl(c, face, 490), alt: label})) : h("p", {}, "No " + face + " scan"),
       h("strong", {}, nice(c.player) || c.card_id),
       h("small", {className: "muted"}, [c.year, nice(c.brand), c.card_number && "#" + c.card_number].filter(Boolean).join(" ")));
   };
-  const row = (title, get) => h("tr", {}, h("th", {scope: "row"}, title), ...pair.map(c => h("td", {}, get(c) || "—")));
+  const row = (title: string, get: (card: CardView) => PageChild) => h("tr", {}, h("th", {scope: "row"}, title), ...pair.map(c => h("td", {}, get(c) || "—")));
   $("compare-result").replaceChildren(h("div", {className: "comparison-pair"}, ...pair.map(picture)),
     h("table", {ariaLabel: "Card measurements and prices"},
       h("thead", {}, h("tr", {}, h("th", {scope: "col"}, "Card"), ...pair.map(c => h("th", {scope: "col"}, c.card_id)))),
@@ -492,10 +528,11 @@ function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed
 }
 function compareChoices() {
   const card = current(), query = $("compare-search").value.trim().toLowerCase().split(/\s+/);
+  if (!card) return;
   const candidates = state.cards.filter(c => c.card_id !== card.card_id &&
     query.every(term => term.startsWith("#") ? String(c.card_number).replace(/^#/, "").toLowerCase() === term.slice(1)
       : compareName(c).toLowerCase().includes(term)));
-  const rank = c => card.same_as === c.card_id || c.same_as === card.card_id ? 0
+  const rank = (c: CardView) => card.same_as === c.card_id || c.same_as === card.card_id ? 0
     : card.card_code && c.card_code === card.card_code ? 1 : c.batch === card.batch ? 2 : 3;
   candidates.sort((a,b) => rank(a) - rank(b));
   $("compare-choice").replaceChildren(...candidates.map(c => h("option", {value: c.card_id}, compareName(c))));
@@ -514,10 +551,10 @@ $("compare-front").onclick = () => compareDisplay("front");
 $("compare-back").onclick = () => compareDisplay("back");
 $("compare-close").onclick = () => $("compare-dialog").close();
 
-let setupCard = null, setupLibrary = "";
+let setupCard: CardView | null = null, setupLibrary = "";
 $("rescan-card").onclick = () => showRescanSetup(current());
-function showRescanSetup(card) {
-  if (positionConflict(card)) return showPositions(card);
+function showRescanSetup(card?: CardView) {
+  if (card && positionConflict(card)) return showPositions(card);
   if (!card || isRescan(card)) return;
   setupCard = card;
   setupLibrary = state.home?.source?.key;
@@ -537,9 +574,9 @@ function showRescanSetup(card) {
     (kind === "feeder" && (!!protectedSource || filesOnly || !!feedRecovery));
   $("rescan-dialog").showModal();
 }
-function prepareRescan(source, sessionCard, step) {
+function prepareRescan(source: AddSource, sessionCard?: CardView, step?: string) {
   const card = sessionCard || setupCard || current();
-  if (positionConflict(card)) return showPositions(card);
+  if (card && positionConflict(card)) return showPositions(card);
   if (!card || !sources.includes(source) || submitting || feedPosting || feedReview || preparedRescan?.job) return;
   const target = {...rescanTarget(card, step), source};
   if (!sessionCard && setupCard) target.library = setupLibrary;
@@ -600,7 +637,7 @@ $("rescan-dialog").onclose = () => { setupCard = null; };
 
 // Only the open face owns the active report. Changes of card, side or image
 // invalidate late responses, including a crop that is still decoding.
-let activeEvidence = null;
+let activeEvidence: FindingSession | null = null;
 function resetEvidence() {
   if ($("finding-detail").open) $("finding-detail").close();
   activeEvidence?.observer?.disconnect();
@@ -609,12 +646,12 @@ function resetEvidence() {
   $("findings-panel").hidden = true;
   $("findings-panel").replaceChildren();
 }
-function findingUrl(session) {
+function findingUrl(session: FindingSession) {
   return "/api/card/" + encodeURIComponent(session.card.card_id) + "/evidence";
 }
-async function loadFindings(card, side, figure, category = "all") {
+async function loadFindings(card: CardView, side: ScanFace, figure: HTMLElement, category = "all") {
   resetEvidence();
-  const session = {card, side, figure, category, saving: false};
+  const session: FindingSession = {card, side, figure, category, saving: false, visible: [], markers: [], index: 0};
   activeEvidence = session;
   const panel = $("findings-panel");
   panel.hidden = false;
@@ -622,7 +659,7 @@ async function loadFindings(card, side, figure, category = "all") {
   try {
     if (!loadedFeatures.has("inspection")) await ensureFeature("inspection");
     if (activeEvidence !== session) return;
-    const report = await api(findingUrl(session) + "?side=" + side);
+    const report: FindingsReport = await api(findingUrl(session) + "?side=" + side);
     if (session !== activeEvidence) return;
     if (report.side !== side) throw new Error("Scan side changed");
     // Use the exact file that was inspected, including for the magnifier.
@@ -636,7 +673,8 @@ async function loadFindings(card, side, figure, category = "all") {
     session.report = report;
     session.image = image;
     image.alt = nice(card.player) + " · " + side + " scan";
-    const wrap = figure.querySelector(".scan-wrap");
+    const wrap = figure.querySelector<HTMLElement>(".scan-wrap");
+    if (!wrap) return;
     wrap.replaceChildren(image);
     wrap.onclick = () => openLightbox(src, image.alt);
     if (typeof ResizeObserver !== "undefined") {

@@ -1,12 +1,12 @@
 const findingNames = {all: "All", corners: "Corners", edges: "Edges", surface: "Surface"};
-const reviewLabels = {confirmed: "Confirmed", clear: "No damage", print: "Printed detail", scan: "Scan artifact",
+const reviewLabels: Record<string, string> = {confirmed: "Confirmed", clear: "No damage", print: "Printed detail", scan: "Scan artifact",
   wear: "Wear", scratch: "Scratch", crease: "Crease"};
 
 // The on-demand inspection is for one image. A saved grade can use an older
 // measurement or several scans, even when the resulting limits are the same.
-function findingComparison(card, report) {
+function findingComparison(card: CardView, report: FindingsReport) {
   const savedLimit = Number(card.scan_grade) || null;
-  const savedCorners = card.grade_review?.[report.side + "_corners"];
+  const savedCorners = card.grade_review?.[report.side === "front" ? "front_corners" : "back_corners"];
   const notes = [];
   if (Number.isInteger(savedCorners) && Number.isInteger(report.corners_seen) && savedCorners !== report.corners_seen)
     notes.push("This scan shows " + report.corners_seen + " of 4 " + report.side +
@@ -20,8 +20,8 @@ function findingComparison(card, report) {
   return notes.join(" ");
 }
 
-function drawFindings(session) {
-  if (session !== activeEvidence) return;
+function drawFindings(session: FindingSession) {
+  if (session !== activeEvidence || !session.report) return;
   const {report, side, figure, category, card} = session;
   const panel = $("findings-panel");
   // A pin has the same number in the full list, a filtered list and the magnifier.
@@ -45,19 +45,19 @@ function drawFindings(session) {
       return button;
     }));
   const other = side === "front" ? "back" : "front";
-  const opposite = report.other_limited && card[other + "_file"]
+  const opposite = report.other_limited && card[other === "front" ? "front_file" : "back_file"]
     ? reviewButton("View limiting " + other + " scan", () => setLoupeSide(other)) : null;
   const centering = report.centering_limited && side === "front"
     ? reviewButton("See limiting centering", () => inspectArea("centering")) : null;
   const note = findingComparison(card, report);
   const menu = h("div", {className: "finding-list"});
   session.layer?.remove();
-  session.layer = h("div", {id:"scan-marks", className:"marker-layer", hidden:!!session.hideMarks});
+  const layer = session.layer = h("div", {id:"scan-marks", className:"marker-layer", hidden:!!session.hideMarks});
   figure.append(session.layer);
   if (list.length) {
     const toggle = reviewButton(session.hideMarks ? "Show marks" : "Hide marks", () => {
       session.hideMarks = !session.hideMarks;
-      session.layer.hidden = session.hideMarks;
+      layer.hidden = session.hideMarks;
       toggle.textContent = session.hideMarks ? "Show marks" : "Hide marks";
       toggle.setAttribute("aria-expanded", String(!session.hideMarks));
       if (!session.hideMarks) positionMarkers(session);
@@ -76,15 +76,15 @@ function drawFindings(session) {
     const row = reviewButton("", select, "finding-row");
     row.replaceChildren(h("span", {className: "marker-number"}, String(finding.number)), h("span", {}, finding.title),
       h("small", {}, status), h("span", {ariaHidden: "true"}, "›"));
-    row.classList.toggle("limiting", !assessment && finding.limited);
-    const dismissed = ["clear", "scan", "print"].includes(assessment);
-    for (const [node, other] of [[marker,row], [row,marker]]) {
+    row.classList.toggle("limiting", !assessment && !!finding.limited);
+    const dismissed = ["clear", "scan", "print"].includes(assessment || "");
+    for (const [node, other] of [[marker,row], [row,marker]] as const) {
       node.classList.toggle("dismissed", dismissed);
       node.onfocus = node.onpointerenter = () => other.classList.add("linked");
       node.onblur = node.onpointerleave = () => other.classList.remove("linked");
     }
     menu.append(row);
-    session.layer.append(marker);
+    layer.append(marker);
     return marker;
   });
   const rim = rimNotice(card, report);
@@ -96,21 +96,21 @@ function drawFindings(session) {
     "No marked areas here. A scan can miss subtle damage.";
   panel.replaceChildren(header, ...(rim ? [rim] : []), chooser, h("p", {className: "review-note", role: "status"},
     [note, list.length ? (note ? "" : "Select a number to magnify the original pixels.") : empty].filter(Boolean).join(" ")),
-    ...(list.length ? [menu] : []), ...[opposite, centering].filter(Boolean));
+    ...(list.length ? [menu] : []), ...[opposite, centering].filter(button => button !== null));
   positionMarkers(session);
 }
 
 // Keep touch targets separate, with a leader back to the measured pixel.
-function positionMarkers(session) {
-  if (activeEvidence !== session || !session.layer) return;
+function positionMarkers(session: FindingSession) {
+  if (activeEvidence !== session || !session.layer || !session.report) return;
   const {report, layer, markers, visible} = session;
   const w = layer.clientWidth, hgt = layer.clientHeight;
   if (!(w && hgt)) return;
   layer.querySelector("svg")?.remove();
   const svg = svgEl("svg", {viewBox: "0 0 " + w + " " + hgt, "aria-hidden": "true"});
-  const point = ([x,y]) => [x * w / report.width, y * hgt / report.height];
-  const placed = [];
-  function position(x, y) {
+  const point = ([x,y]: ImagePoint): ImagePoint => [x * w / report.width, y * hgt / report.height];
+  const placed: ImagePoint[] = [];
+  function position(x: number, y: number): ImagePoint {
     for (let radius = 0; radius <= Math.max(w, hgt); radius += 33) {
       const count = Math.max(1, Math.ceil(2 * Math.PI * radius / 26));
       for (let i = 0; i < count; i++) {
@@ -124,6 +124,7 @@ function positionMarkers(session) {
   }
   markers.forEach((marker, index) => {
     const finding = visible[index];
+    if (!finding) return;
     const [x,y] = point(finding.point), [u,v] = position(x,y);
     placed.push([u,v]);
     marker.style.left = u + "px";
@@ -134,19 +135,20 @@ function positionMarkers(session) {
   layer.prepend(svg);
 }
 
-function openFinding(session, index) {
-  if (session !== activeEvidence || session.saving) return;
+function openFinding(session: FindingSession, index: number) {
+  if (session !== activeEvidence || !session.report || session.saving) return;
+  const finding = session.visible[index];
+  if (!finding) return;
   session.index = index;
   session.magnified = false;
   session.guide = true;
   const dialog = $("finding-detail");
   if (!dialog.open) {
-    session.fromRow = document.activeElement.classList.contains("finding-row");
+    session.fromRow = document.activeElement?.classList.contains("finding-row");
     $("finding-close").disabled = false;
     dialog.showModal();
   }
   dialog.scrollTop = 0;
-  const finding = session.visible[index];
   $("finding-context").textContent = nice(session.side) + " · Mark " + finding.number +
     " · " + (index + 1) + " of " + session.visible.length;
   $("finding-title").textContent = finding.title;
@@ -166,8 +168,11 @@ function drawCrop() {
   const session = activeEvidence;
   if (!$("finding-detail").open || !session?.report) return;
   const {index, visible, image, guide, magnified, report} = session;
-  const finding = visible[index], [x,y] = finding.point;
+  const finding = visible[index];
+  if (!image || !finding) return;
+  const [x,y] = finding.point;
   const canvas = $("finding-crop"), ctx = canvas.getContext("2d");
+  if (!ctx) return;
   const w = canvas.width = Math.max(200, Math.round(canvas.clientWidth * 2));
   const hgt = canvas.height = Math.max(160, Math.round(canvas.clientHeight * 2));
   canvas.setAttribute("aria-label", "Magnified " + session.side + " · " + finding.title);
@@ -177,8 +182,7 @@ function drawCrop() {
   const scale = w / span;
   const sx = Math.max(-span * .08, Math.min(x - span / 2, report.width - .92 * span));
   const sy = Math.max(-hgt * .08 / scale, Math.min(y - hgt / (2 * scale), report.height - .92 * hgt / scale));
-  /** @returns {[number, number]} */
-  const screen = p => [(p[0]-sx)*scale, (p[1]-sy)*scale];
+  const screen = (p: ImagePoint): ImagePoint => [(p[0]-sx)*scale, (p[1]-sy)*scale];
   ctx.imageSmoothingEnabled = !magnified;
   ctx.drawImage(image, -sx * scale, -sy * scale, report.width * scale, report.height * scale);
   if (guide) {
@@ -197,16 +201,17 @@ function drawCrop() {
   $("finding-zoom").textContent = magnified ? "Zoom out" : "Zoom in";
 }
 
-async function saveFinding(session, decision) {
-  if (session !== activeEvidence || session.saving) return;
+async function saveFinding(session: FindingSession, decision: string) {
+  if (session !== activeEvidence || !session.report || session.saving) return;
   const {report, index, visible} = session;
   const finding = visible[index];
+  if (!finding) return;
   const field = $("finding-decision"), note = $("finding-save");
   session.saving = true;
   field.disabled = $("finding-close").disabled = $("finding-prev").disabled = $("finding-next").disabled = true;
   note.textContent = "Saving…";
   try {
-    const saved = await api(findingUrl(session), {
+    const saved: Pick<FindingsReport, "decisions" | "revision"> = await api(findingUrl(session), {
       side: session.side, image_sha256: report.image_sha256, revision: report.revision, finding_id: finding.id, decision
     });
     if (session !== activeEvidence) return;
@@ -216,7 +221,7 @@ async function saveFinding(session, decision) {
   } catch (error) {
     if (session !== activeEvidence) return;
     field.value = report.decisions[finding.id] || "";
-    note.replaceChildren(h("span", {role: "alert"}, error.message + " "),
+    note.replaceChildren(h("span", {role: "alert"}, errorMessage(error) + " "),
       reviewButton("Retry", () => saveFinding(session, decision)),
       reviewButton("Reload findings", () => loadFindings(session.card, session.side, session.figure, session.category)));
     if (!$("finding-detail").open) toast("Review could not be saved. Reopen the finding to try again.");
@@ -238,12 +243,12 @@ $("finding-detail").onclose = () => {
   // Saving replaces the row and pin. Return keyboard users to the new control.
   const session = activeEvidence;
   if (!session?.report || $("finding-detail").open) return;
-  const items = session.fromRow ? $("findings-panel").querySelectorAll(".finding-row") : session.markers;
+  const items = session.fromRow ? $("findings-panel").querySelectorAll<HTMLButtonElement>(".finding-row") : session.markers;
   items[session.index]?.focus({preventScroll: !session.fromRow});
 };
-$("finding-prev").onclick = () => openFinding(activeEvidence, activeEvidence.index - 1);
-$("finding-next").onclick = () => openFinding(activeEvidence, activeEvidence.index + 1);
-$("finding-zoom").onclick = () => { activeEvidence.magnified = !activeEvidence.magnified; drawCrop(); };
-$("finding-guide").onclick = () => { activeEvidence.guide = !activeEvidence.guide; drawCrop(); };
-$("finding-decision").onchange = () => saveFinding(activeEvidence, $("finding-decision").value);
+$("finding-prev").onclick = () => activeEvidence && openFinding(activeEvidence, activeEvidence.index - 1);
+$("finding-next").onclick = () => activeEvidence && openFinding(activeEvidence, activeEvidence.index + 1);
+$("finding-zoom").onclick = () => { if (!activeEvidence) return; activeEvidence.magnified = !activeEvidence.magnified; drawCrop(); };
+$("finding-guide").onclick = () => { if (!activeEvidence) return; activeEvidence.guide = !activeEvidence.guide; drawCrop(); };
+$("finding-decision").onchange = () => activeEvidence && saveFinding(activeEvidence, $("finding-decision").value);
 window.addEventListener("resize", drawCrop);
