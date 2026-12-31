@@ -15,6 +15,7 @@ from card_grading import (
     app,
     app_cards,
     capture,
+    condition,
     dashboard,
     duplicates,
     evidence_checks,
@@ -793,13 +794,7 @@ def _back_centered_pair(back_left: int, seed: int = 70) -> tuple[Image.Image, Im
     return front, back
 
 
-@pytest.mark.parametrize("pair_lefts,expected_note", [
-    ((274, 262), "back off centre (91/9"),
-    ((271, 265), "back off centre (90/10"),
-])
-@pytest.mark.parametrize("mode", ["non_guided", "guided"])
-def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, pair_lefts, expected_note, mode):
-    lib = tmp_path / "lib"
+def _complementary_passes(lib, pair_lefts, *, worn=False):
     (lib / "images/box").mkdir(parents=True)
     app.save_settings(lib, {"auto": False, "notify": False})
     owner = dict(card_id=OWNER, batch="Box1", status="ok", read_by="hand", dpi="600",
@@ -808,6 +803,8 @@ def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, 
                 card_code=CODE, scanned_at="2026-01-02", note=capture.NOTE_CUT_OFF, **FIELDS)
     for i, (r, bleft) in enumerate(((owner, pair_lefts[0]), (peer, pair_lefts[1])), 1):
         front, back = _back_centered_pair(bleft, seed=70 + i)
+        if worn:
+            ImageDraw.Draw(front).polygon(((56, 2155), (61, 2155), (56, 2150)), fill=(198, 207, 215))
         for side, img in (("front", front), ("back", back)):
             img = img.crop((0, 42, img.width, img.height)) if i == 1 else img.crop((0, 0, img.width, img.height - 42))
             scans.mark_edge(img, "top" if i == 1 else "bottom")
@@ -815,16 +812,38 @@ def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, 
             img.save(lib / name, quality=95, dpi=(600, 600), comment=img.info.get("comment", b""))
             r[side + "_file"] = name
     app_cards.measure_centering(lib, [owner], [owner])
+    return owner, peer
+
+
+@pytest.mark.parametrize("pair_lefts,expected_note,combined_cap", [
+    ((274, 262), "back off centre (91/9", "9"),
+    ((271, 265), "back off centre (90/10", "9"),
+    ((274, 268), "back off centre (91/9", "8"),  # 91.33% to 90.33%, displayed as 91/9 to 90/10
+    ((274, 270), "back off centre (91/9", "8"),  # 91.33% to 90.67%, displayed as 91/9 throughout
+])
+@pytest.mark.parametrize("mode", ["non_guided", "guided"])
+def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(
+        tmp_path, pair_lefts, expected_note, combined_cap, mode):
+    lib = tmp_path / "lib"
+    owner, peer = _complementary_passes(lib, pair_lefts)
     assert owner["scan_grade"] == "8" and expected_note in owner["condition_note"]
+    assert owner[condition.BACK_CENTERING_GRADE] == "8"
     if mode == "non_guided":
         peer.update(same_as=OWNER, duplicate=duplicates.RESCAN)
         app.write_catalogue(lib, [], [owner, peer])
         with closing(_open_app(lib)) as api:
             run = api.measure_card(OWNER)["measurement_run"]
-            assert run["protected"] == 1 and run["pending"] == run["saved"] == 0
-            with pytest.raises(app.ApiError) as err:
-                measurement_review.decide(api, dict(action="apply", run_id=run["id"], card_ids=[OWNER]))
-            assert err.value.status == 409
+            change, = measurement_review._load(lib, run["id"])["changes"]
+            assert change["after"][condition.BACK_CENTERING_GRADE] == combined_cap
+            decision = dict(action="apply", run_id=run["id"], card_ids=[OWNER])
+            if combined_cap == "8":
+                if not run["saved"]:
+                    measurement_review.decide(api, decision)
+            else:
+                assert run["protected"] == 1 and run["pending"] == run["saved"] == 0
+                with pytest.raises(app.ApiError) as err:
+                    measurement_review.decide(api, decision)
+                assert err.value.status == 409
     else:
         app.write_catalogue(lib, [], [owner])
         with closing(_open_app(lib)) as api:
@@ -841,11 +860,19 @@ def test_back_centering_limit_not_averaged_up_in_non_guided_or_guided(tmp_path, 
                 target_id=OWNER, target_stamp=by[OWNER]["scanned_at"], code=CODE,
             ))
             shown = guided.view(lib, app.read_catalogue(lib)[1])
-            assert not shown["current"].get("ok")
-            with pytest.raises(app.ApiError) as err:
-                guided.update(api, {"action": "accept", "version": shown["version"]})
-            assert err.value.status == 409
-    assert _by_id(lib)[OWNER]["scan_grade"] == "8"
+            decision = {"action": "accept", "version": shown["version"]}
+            if combined_cap == "8":
+                assert shown["current"]["ok"]
+                guided.update(api, decision)
+            else:
+                assert not shown["current"].get("ok")
+                with pytest.raises(app.ApiError) as err:
+                    guided.update(api, decision)
+                assert err.value.status == 409
+    saved = _by_id(lib)[OWNER]
+    assert saved["scan_grade"] == saved[condition.BACK_CENTERING_GRADE] == "8"
+    if combined_cap == "8":
+        assert saved["corners_seen"] == saved["back_corners_seen"] == "4"
 
 
 def test_back_centering_boundary_controls_preserve_75_25_and_allow_unchanged_grade9(tmp_path):

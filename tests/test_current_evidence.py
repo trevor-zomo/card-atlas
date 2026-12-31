@@ -190,9 +190,13 @@ def test_identification_conflict_is_a_real_hold_before_any_model_or_export(saved
     app.write_catalogue(api.library, columns, [row])
     row, = app.read_catalogue(api.library)[1]
     cid = row["card_id"]
-    identity_review.decide(api, dict(action="stage", card_id=cid,
-                                    version=identity_drafts.version(api.library, row, {}),
-                                    reading={"evidence": {"front": "ALPHA AARON", "back": "BRAVO BROWN"}}))
+    item = next(i for i in api.state()["identity_queue"]["items"] if i["card_id"] == cid)
+    change = dict(action="stage", card_id=cid,
+                  reading={"evidence": {"front": "ALPHA AARON", "back": "BRAVO BROWN"}})
+    with pytest.raises(app.ApiError) as err:
+        identity_review.decide(api, change | {"version": identity_drafts.version(api.library, row, {})})
+    assert err.value.status == 409
+    identity_review.decide(api, change | {"version": item["version"]})
     assert identity_review.needs_pair_check(api.library, row)
     check_hold(api, disputed_prices=not hand)
     with pytest.raises(app.ApiError):

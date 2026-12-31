@@ -128,7 +128,12 @@ def test_a_review_draft_does_not_adopt_an_already_broken_peer(prepared, issue):
     api = prepared
     path = _linked(api, "review", issue)
     data = payload(api)
+    item = next(i for i in api.state()["identity_queue"]["items"] if i["card_id"] == "A")
     source = dashboard.source(api.library)["key"]
+    with pytest.raises(app.ApiError) as err:
+        api.device_read_card("A", data, library_key=source)
+    assert err.value.status == 409
+    data["version"] = item["version"]
     original = path.read_bytes()
     path.unlink()
     before = snapshot(api)

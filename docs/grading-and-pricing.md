@@ -216,6 +216,10 @@ These rule-based review labels indicate evidence quality (they are not calibrate
 
 ### Preview, Undo & Finding Reviews
 
+Two backs can both display **90/10** even when one falls just above the 90% limit. CardAtlas saves the back grade limit before rounding and checks it separately from corner wear. When an older result is ambiguous, CardAtlas tries to reproduce the original measurement from the saved images before allowing a grade 9 back. If it cannot verify the earlier limit, the change stays blocked.
+
+For linked scans, a fresh measurement can correct an unsupported corner count after manual review. A verified count, a stricter grade limit or a recorded defect on either pass still takes precedence. CardAtlas checks the contributing scans again when you apply the change.
+
 - **Preview measurements:** Use **Measure scans** on a card or **Tools → Preview** to test updated measurement logic without touching saved grades or hardware. The *older-measurements* notice targets only cards still needing updated corner/edge checks (skipping cards already awaiting a rescan).
 - **Measurement history:** Open **Tools → Measurement history** to inspect previous vs. proposed ceilings, findings, confidence, and corner counts. **Apply** saves a proposal; **Keep current** dismisses it. Proposals that lose critical evidence are marked **Protected**, added to the pull list, and blocked even in batch apply. **Undo** reverses single cards or entire batches (clear filters to reveal whole-batch controls) without altering your personal grade, AI estimate, prices, or triage.
 - **Finding reviews:** Select **Findings** to jump to numbered regions on original pixels (**Hide guide** toggles overlays). **Limits grade** marks measurements setting the ceiling; possible creases, scratches, or print marks prompt in-hand checks without automatically lowering the ceiling. Record labels under **Your assessment** (**Unreviewed** clears them)—saved in `<library>/finding-reviews/` keyed by card, side, image SHA-256, and finding without touching images, grades, or training labels.
@@ -323,6 +327,7 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 | `year`, `brand`, `card_number`, `player`, `card_code` | Canonical card identity |
 | `team`, `player_position`, `identify_note`, `read_by`, `alert` | Normalized team/position, unread notes, `hand` override flag, and watchlist alerts |
 | `centering_left_right`, `centering_top_bottom`, `centering_worst` | Front border ratios (e.g., `45/55`) and worst side percentage |
+| `back_centering_grade` | When the back border limits the grade, the scan records 8 or 9 before rounding the displayed percentages. Older scans can have a blank value. |
 | `condition_grade`, `condition_note`, `corner_wear`, `border_marks` | Condition ceiling, limiting notes, worst corner wear (mm), and border marks |
 | `corners_seen`, `back_corners_seen`, `scan_grade` | Measurable front/back corner counts (`0`–`4` or blank) and combined scan ceiling |
 | `feed_edge_ceilings` | JSON list of distinct ceilings across tied feed edges (primary first; `null` element = missing; `[]` = no tie; standalone `null` = too many combinations; blank = unchecked) |

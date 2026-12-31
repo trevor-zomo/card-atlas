@@ -316,7 +316,8 @@ def card_view(row: dict, settings: dict | None = None, places: dict | None = Non
     # the fingerprints are only of use to the duplicate check
     view = {column: value for column, value in row.items()
             if column not in storage.COLUMNS and column not in (duplicates.FINGERPRINT_COLUMN, confidence.EDGE_COLUMN,
-                              "measured_sites", "measurement_revision", "rescan_step", "rescan_run", "rescan_sites",
+                              "measured_sites", "measurement_revision", condition.BACK_CENTERING_GRADE,
+                              "rescan_step", "rescan_run", "rescan_sites",
                               "front_input_sha256", "back_input_sha256", "source_digest", "manifest_sha256",
                               "front_page_pixels", "back_page_pixels", "protected_input_sha256",
                               "protected_pair_sha256", "prior_pages",

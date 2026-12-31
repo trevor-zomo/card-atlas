@@ -113,7 +113,7 @@ def _run_local_reader(api, cid: str, *, rescan: bool, decision: str = "identify"
         ver = local_reader._rescan_versions(api.library, cur, {cid})[cid]
     else:
         row = next(r for r in cur if r["card_id"] == cid)
-        ver = identity_review._item(api.library, row, {})["version"]
+        ver = identity_review._item(api.library, row, {}, rows=cur)["version"]
     payload_reading = reading or (
         CARD | dict(team="", player_position="", read_by="Mac", identify_note="", evidence=PROOF_MATCH)
     )

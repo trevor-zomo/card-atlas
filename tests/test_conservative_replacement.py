@@ -173,3 +173,29 @@ def test_newly_lost_corner_count_cannot_override_an_authenticated_older_measurem
         assert run["protected"] == 1 and not change["unverified_prior"]
         assert "Fewer corners" in change["reason"]
         assert app.read_catalogue(tmp_path)[1] == before
+
+
+@pytest.mark.parametrize("evidence", ["receipt", "sites", "input"])
+@pytest.mark.parametrize("index", [0, 1], ids=["original", "repeat"])
+def test_disputed_count_cannot_erase_a_supported_count_on_either_pass(tmp_path, evidence, index):
+    rows = _prior(tmp_path, "two")
+    supported = rows[index]
+    if evidence == "receipt":
+        supported[MEDIA] = grader.measurement_key(tmp_path, supported)
+        assert supported[MEDIA] and app_cards.intact_measure_media(tmp_path, supported)
+    elif evidence == "sites":
+        supported["measured_sites"] = "front top-left corner"
+    else:
+        supported["front_input_sha256"] = scanner_evidence.digest(tmp_path / supported["front_file"])
+    app.write_catalogue(tmp_path, [], rows)
+    before = app.read_catalogue(tmp_path)[1]
+    with closing(_open_app(tmp_path)) as service:
+        run = service.measure_card(OWNER)["measurement_run"]
+        assert run["protected"] == 1
+        change, = measurement_review._load(tmp_path, run["id"])["changes"]
+        # A pending decision created by an older version must fail the same check on apply.
+        assert measurement_review._cut_preview_outdated(tmp_path, change | {"state": "pending"}, before)
+        with pytest.raises(app.ApiError) as err:
+            measurement_review.decide(service, dict(action="apply", run_id=run["id"], card_ids=[OWNER]))
+        assert err.value.status == 409
+    assert app.read_catalogue(tmp_path)[1] == before

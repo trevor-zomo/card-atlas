@@ -208,4 +208,5 @@ def test_a_damaged_source_list_cannot_recertify_an_altered_pass(tmp_path, form, 
         shown = api._card_result(rows[0], rows)
         assert not shown["corners_seen"] and not shown["back_corners_seen"]
         assert not shown["scan_grade"] and not shown["ai_grade"]
+        assert shown["grade_review"]["ai_paused"] and not shown.get("submission_eligible")
         assert rows[0][scan_backing.MEASURE_MEDIA] == form.format(own=own)

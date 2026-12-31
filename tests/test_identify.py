@@ -424,9 +424,8 @@ def test_what_is_scanned_and_changed_meanwhile_is_kept(tmp_path, monkeypatch):
     assert rows[0]["note"] == "mine" and rows[0]["card_code"] and not rows[1]["card_code"]
 
 
-@pytest.mark.parametrize("approved", ["remaining", "all", "other", "unreviewed"])
-def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_scans(tmp_path, monkeypatch, approved):
-    from card_grading import app, scan_backing
+def _reader_group(tmp_path, monkeypatch, indices, *, misplaced=False):
+    from card_grading import scan_backing
 
     library, _ = make_library(tmp_path, cards=3)
     fake_model(monkeypatch, upright_rotation=0)
@@ -437,14 +436,22 @@ def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_sca
                    read_by=identify.BY_HAND if i != 1 else "model")
         if i:
             row.update(duplicate="rescan", same_as=rows[0]["card_id"])
+    keys = sorted(linked_key(library, rows[i]) for i in indices)
+    assert all(keys)
+    for i, row in enumerate(rows):
+        row[scan_backing.MEASURE_MEDIA] = "|".join(keys) if misplaced or i in indices else ""
+    capture.write_catalogue(path, columns, rows)
+    return library
+
+
+@pytest.mark.parametrize("approved", ["remaining", "all", "other", "unreviewed"])
+def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_scans(tmp_path, monkeypatch, approved):
+    from card_grading import app
+
     # A prior approval for the two remaining scans can survive a disputed
     # third link. A different or pending group has to go back through Review.
     indices = {"remaining": (0, 2), "all": (0, 1, 2), "other": (0, 1), "unreviewed": ()}[approved]
-    keys = sorted(linked_key(library, rows[i]) for i in indices)
-    assert all(keys)
-    for row in rows:
-        row[scan_backing.MEASURE_MEDIA] = "|".join(keys)
-    capture.write_catalogue(path, columns, rows)
+    library = _reader_group(tmp_path, monkeypatch, indices)
 
     def measure(library, row, others=()):
         return {"corners_seen": str(len(others) + 1)}
@@ -461,6 +468,13 @@ def test_reading_a_different_card_splits_its_measurements_from_the_confirmed_sca
     else:
         assert original["corners_seen"] == linked["corners_seen"] == "1"
     assert original["own_grade"] == linked["own_grade"] == held["own_grade"] == "7"
+
+
+def test_reader_does_not_reassign_a_scan_with_another_pairs_receipt(tmp_path, monkeypatch):
+    library = _reader_group(tmp_path, monkeypatch, (0, 2), misplaced=True)
+    before = read_catalogue(library)
+    identify.identify_library(library, redo=True, turn_images=False)
+    assert read_catalogue(library) == before
 
 
 def test_a_rescan_finds_its_first_scan_when_the_back_names_the_maker_by_its_initials(tmp_path, monkeypatch):

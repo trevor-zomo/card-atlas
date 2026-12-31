@@ -61,6 +61,14 @@ def test_single_card_edits_keep_the_ownership_notice_from_the_full_library(tmp_p
         assert initial["shared_image"]
         assert initial.get("shared_faces") if shared else initial.get("page_dispute")
         for fields in (dict(note="Check ownership"), dict(protection="manual")):
+            if shared and fields.get("protection"):
+                before = app.read_catalogue(tmp_path)
+                with pytest.raises(app.ApiError) as err:
+                    api.update_card(SUBJECT, fields)
+                assert err.value.status == 409 and "Restore the saved scan" in str(err.value)
+                assert app.read_catalogue(tmp_path) == before
+                assert current()["shared_image"]
+                continue
             saved = api.update_card(SUBJECT, fields)
             expected = current()
             assert expected["shared_image"]

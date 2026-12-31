@@ -249,6 +249,21 @@ def missing_contributor(library, row: dict, group: list[dict]) -> bool:
     return not receipts_within_group(library, row, prior, check_individual=True)
 
 
+def _intact_linked_input(library, member: dict, token: str) -> bool:
+    """A single remaining linked stamp can verify its own images, never the shared grade."""
+    from card_grading import app_cards, grader, scan_backing
+
+    if not app_cards.intact_sources(library, member):
+        return False
+    if member.get(grader.AI_MEDIA) and member[grader.AI_MEDIA] != grader.pair_digest(library, member):
+        return False
+    backing = member.get(scan_backing.ASSESSMENT)
+    if backing and backing != scan_backing.assessment_key(member, member):
+        return False
+    source = grader.measurement_source(library, member)
+    return bool(source and token == grader.measurement_seal(source, member, member, linked=True))
+
+
 def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
                           surviving: list[dict], blocked_ids: set[str], *,
                           preserve_tampered_own: bool = False) -> bool:
@@ -296,7 +311,10 @@ def _derived_from_blocked(library, member: dict, blocked_prior: list[dict],
     # The source and history checks above still retire a proven contributor.
     if (preserve_tampered_own and not valid and media
             and max(len(media), len(backing)) <= len(surviving)):
-        return False
+        # A linked stamp with a missing contributor cannot serve as a solo
+        # receipt. Retire the merged findings only if this input still matches.
+        combined = member.get(scan_backing.MERGED_TIPS) or member.get(scan_backing.UNVERIFIED_TIPS)
+        return bool(len(media) == 1 and combined and _intact_linked_input(library, member, media[0]))
 
     # An unresolved history entry cannot disambiguate a shared receipt.
     if rev and not rev_excludes_blocked and any(

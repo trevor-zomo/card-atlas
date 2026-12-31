@@ -90,6 +90,7 @@ FRAME_MM = 7.0
 LOWEST_GRADE = 4
 # the back may be further off centre than the front: PSA allows 75/25 for a 10 and 90/10 for a 9
 BACK_CENTRING_LIMITS = {10: 75.0, 9: 90.0}
+BACK_CENTERING_GRADE = "back_centering_grade"
 # what a scan of less than this resolution cannot tell: a 10 from a 9
 FINE_DPI = 500
 
@@ -146,15 +147,20 @@ class Condition:
     # Warnings are not measurements. The catalogue adds these after all sensitivity trials.
     reviews: dict[str, str] = field(default_factory=dict, compare=False, repr=False)
     landmark_conflicts: frozenset[str] = field(default_factory=frozenset, compare=False, repr=False)
+    # Keep the independent limit even when wear sets the same or a lower overall grade.
+    back_centering_grade: int | None = None
 
     def columns(self) -> dict:
         """The catalogue columns of the condition."""
         def number(value: float | None, digits: int) -> str:
             return "" if value is None else f"{value:.{digits}f}"
-        return {"condition_grade": "" if self.grade is None else str(self.grade),
-                "condition_note": "; ".join(self.notes), "corner_wear": number(self.corner_wear, 2),
-                "border_marks": number(self.marks, 2), "corners_seen": str(self.corners_seen),
-                "back_corners_seen": "" if self.back_corners_seen is None else str(self.back_corners_seen)}
+        columns = {"condition_grade": "" if self.grade is None else str(self.grade),
+                   "condition_note": "; ".join(self.notes), "corner_wear": number(self.corner_wear, 2),
+                   "border_marks": number(self.marks, 2), "corners_seen": str(self.corners_seen),
+                   "back_corners_seen": "" if self.back_corners_seen is None else str(self.back_corners_seen)}
+        if self.back_centering_grade is not None:
+            columns[BACK_CENTERING_GRADE] = str(self.back_centering_grade)
+        return columns
 
 
 def _allowed(value: float, limits: dict[int, float]) -> int:
@@ -1211,6 +1217,12 @@ def _together(looks: list[Look], support: list[set[str]] | None = None) -> Look:
                 provisional=provisional)
 
 
+def _back_limit(look: Look | None) -> int | None:
+    if look is None or look.centring is None:
+        return None
+    return _allowed(look.centring.worst, BACK_CENTRING_LIMITS)
+
+
 def measurement_caps(side: str, look: Look) -> dict[tuple[str, str], int]:
     """Caps by measurement and location, shared by grading and the read-only inspector."""
     caps = {}
@@ -1228,8 +1240,8 @@ def measurement_caps(side: str, look: Look) -> dict[tuple[str, str], int]:
         caps["marks", name] = _allowed(value, CORNER_MARK_LIMITS)
     for name, value in look.edge_marks.items():
         caps["edge", name] = _allowed(value, EDGE_MARK_LIMITS)
-    if side == "back" and look.centring is not None:
-        caps["centering", ""] = _allowed(look.centring.worst, BACK_CENTRING_LIMITS)
+    if side == "back" and (limit := _back_limit(look)) is not None:
+        caps["centering", ""] = limit
     return {key: max(grade, LOWEST_GRADE) for key, grade in caps.items()}
 
 
@@ -1579,6 +1591,11 @@ def assess_looks(looked: dict[str, Look | None], resolutions: list[float], cut_o
     observed = tuple(f"{side} {site} {kind}" for side, look in seen.items()
                      for kind, readings in (("corner", look.confirmed_corners), ("border", look.edge_marks))
                      for site in sorted(readings))
+    # Only a measured, limiting back border gets a receipt field. Display percentages
+    # are rounded and can be identical on opposite sides of a grade boundary.
+    back = seen.get("back")
+    limit = _back_limit(back) if back and back.centring and not back.centring.landmark_conflict else None
     return Condition(grade, tuple(notes), worst([look.wear for look in seen.values()]),
                      worst([look.corner_marks | {"edge " + name: value for name, value in look.edge_marks.items()}
-                            for look in seen.values()]), corners_seen, back_count, observed)
+                            for look in seen.values()]), corners_seen, back_count, observed,
+                     back_centering_grade=limit if limit and limit < 10 else None)

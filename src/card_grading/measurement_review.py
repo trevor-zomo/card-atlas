@@ -80,7 +80,8 @@ def _snapshot(row: dict) -> dict:
 
 def row_binding(row: dict) -> str:
     """Digest of one row's scan sources, orientation and saved measurement state, excluding owner/price fields."""
-    values = [str(row.get(k) or "") for k in _BINDING_FIELDS]
+    # Absent optional evidence must not invalidate a pending request from an older catalogue.
+    values = [str(row.get(k) or "") for k in _BINDING_FIELDS if k != condition.BACK_CENTERING_GRADE or row.get(k)]
     values.append("1" if capture.is_cut_off(row) else "0")
     return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
@@ -261,14 +262,41 @@ def _back_centring_worst(row: dict) -> int:
     return worst
 
 
-def _back_centring_grade(row: dict) -> int:
-    """Highest grade permitted by a recorded back-centering limit."""
+def _back_centring_grade(row: dict) -> int | None:
+    """Prefer the independently sealed limit. Older measurements only have a rounded note."""
+    if limit := row.get(condition.BACK_CENTERING_GRADE):
+        return int(limit) if limit in ("8", "9") else None
     worst = _back_centring_worst(row)
     if not worst:
         return 10
     # condition._limits only emits "back off centre" below grade 10, so a
     # rounded "75/25" note came from 75.0 < worst < 75.5 (grade 9, never 10).
     return min(condition._allowed(float(worst), condition.BACK_CENTRING_LIMITS), 9)
+
+
+def _ambiguous_back(row: dict) -> bool:
+    # A recorded 9 rules out a grade-8 back. A lower grade could come from unrelated wear.
+    return (not row.get(condition.BACK_CENTERING_GRADE) and _back_centring_worst(row) == 90
+            and prices.recorded_condition(row) != 9)
+
+
+def _comparison_prior(library: Path, scan: dict, after: dict) -> dict:
+    """Resolve a rounded 90/10 only by reproducing the complete original solo measurement."""
+    cap = condition.BACK_CENTERING_GRADE
+    if after.get(cap) != "9" or not _ambiguous_back(scan):
+        return scan
+    if (not prices.recorded_condition(scan) or not intact_sources(library, scan)
+            or not evidence_checks.joint_measurement(library, [scan])):
+        return scan
+    fresh = scan.copy()
+    measure_centering(library, [fresh], [fresh])
+    # Keep the old receipts and snapshots in history. Only the comparison may
+    # use the new field, and only if all other readings agree with the original.
+    changed = {key for key in MEASURE_COLUMNS if (scan.get(key) or "") != (fresh.get(key) or "")}
+    if (fresh.get(cap) == "9" and changed <= {cap, scan_backing.ASSESSMENT, scan_backing.MEASURE_MEDIA}
+            and evidence_checks.joint_measurement(library, [fresh])):
+        return fresh
+    return scan
 
 
 def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bool:
@@ -289,13 +317,13 @@ def _weaker_condition(old: dict, new: dict, *, include_grade: bool = True) -> bo
         elif current < earlier:
             return True
     old_bg, new_bg = _back_centring_grade(old), _back_centring_grade(new)
-    if old_bg < new_bg:
+    if old_bg is None or new_bg is None or old_bg < new_bg:
         return True
-    # Rounded "90/10" can represent 90.0 < worst < 90.5 (grade 8) rather than 9.
-    # Never let averaging raise an already-recorded grade-8 condition limit.
-    if _back_centring_worst(old) == 90:
-        old_cg, new_cg = prices.recorded_condition(old), prices.recorded_condition(new)
-        if old_cg is not None and old_cg < old_bg and (new_cg is None or new_cg > old_cg):
+    if new.get(condition.BACK_CENTERING_GRADE) == "9" and _ambiguous_back(old):
+        return True
+    if old_bg < 10 and (old_cg := prices.recorded_condition(old)) is not None:
+        new_cg = prices.recorded_condition(new)
+        if new_cg is None or new_cg > new_bg or (new_cg > old_cg and _ambiguous_back(old)):
             return True
     readings = _site_findings(new)
     return any(key not in readings or readings[key] < value for key, value in _site_findings(old).items())
@@ -458,6 +486,12 @@ def _changed_legacy_pair(library: Path, group: list[dict]) -> bool:
                and row[grader.AI_MEDIA] != grader.pair_digest(library, row) for row in group)
 
 
+def _has_input_receipt(scan: dict) -> bool:
+    return bool(scan.get(scan_backing.ASSESSMENT) or scan.get("source_digest") or scan.get("folder_originals")
+                or any(scan.get(side + suffix) for side in ("front", "back") for suffix in (
+                    "_input_sha256", "_crop_sha256", "_original")))
+
+
 def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) -> bool:
     """Check each contributor's previous evidence independently of the new corner count."""
     media = scan_backing.MEASURE_MEDIA
@@ -472,22 +506,21 @@ def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) ->
             # can change when the group supplies the missing corners. Never
             # raise a peer's stricter limit or average away an observed centering limit.
             peer_limit, owner_limit = _prior_limit(scan), _prior_limit(group[0])
+            new = scan | after
             competing = (
-                (prices.centring_grade(scan) or 10) < (prices.centring_grade(after) or 0)
+                (prices.centring_grade(scan) or 10) < (prices.centring_grade(new) or 0)
                 or (scan is not group[0] and peer_limit is not None
                     and (owner_limit is None or peer_limit < owner_limit))
             )
             return not (len(parts) == 1 and grader.measurement_binding(library, scan) == (receipt, False)
                         and not _lost_corners(scan, after) and _lost_corners(after, scan)
-                        and not _weaker_condition(scan, after, include_grade=False)
+                        and not _weaker_condition(scan, new, include_grade=False)
                         and not (competing and _loses_prior_evidence([scan], after)))
         return len(group) != 1 or not _unchanged_direct_replay(library, scan, after)
     # An input receipt authenticates an upload, not a prior limit. Preserve
     # its existing site protections. Only a verified scanner archive may
     # correct the over-count on such a record without supplying new images.
-    if (scan.get(scan_backing.ASSESSMENT) or scan.get("source_digest") or scan.get("folder_originals")
-            or any(scan.get(side + suffix) for side in ("front", "back") for suffix in (
-                "_input_sha256", "_crop_sha256", "_original"))):
+    if _has_input_receipt(scan):
         if _lost_corners(scan, after):
             if scan is not group[0]:
                 return True
@@ -501,6 +534,13 @@ def _unbound_prior(library: Path, scan: dict, group: list[dict], after: dict) ->
                                                "centering_worst", "measured_sites")))
 
 
+def _joint_proposal(library: Path, group: list[dict], after: dict) -> bool:
+    """The joint stamp binds side checksums. Each underlying side record must match them too."""
+    members = [scan | after for scan in group]
+    return (not any(scan_backing.issue(member) for member in members)
+            and evidence_checks.joint_measurement(library, members))
+
+
 def _corrective_measurement(library: Path, group: list[dict], after: dict) -> bool:
     """Require review of an unverified prior even when coverage and the overall grade look unchanged."""
     row = group[0]
@@ -508,7 +548,7 @@ def _corrective_measurement(library: Path, group: list[dict], after: dict) -> bo
     if not any(_unbound_prior(library, scan, group, after) for scan in group):
         return False
     if len(group) > 1:
-        return evidence_checks.joint_measurement(library, [scan | after for scan in group])
+        return _joint_proposal(library, group, after)
     new = row | after
     if updated:
         return grader.measurement_binding(library, new) == (updated, False)
@@ -531,13 +571,39 @@ def _verified_archive(library: Path, scans: list[dict], after: dict) -> bool:
 def _loses_prior_evidence(group: list[dict], after: dict, *, withdrawn: str = "") -> bool:
     """A shared change replaces the findings on every contributing scan."""
     for scan in group:
+        # The preview stores only measurement fields. Validate them against
+        # this participant's backing, image receipts and capture flags.
+        new = scan | after
         if old := _prior_limit(scan):
-            current = _limit(scan | after)
+            current = _limit(new)
             if not current or current > old:
                 return True
-        if (not withdrawn and _weaker_condition(scan, after)) or backing_issue(scan, after):
+        if (not withdrawn and _weaker_condition(scan, new)) or backing_issue(scan, new):
             return True
     return False
+
+
+def _loses_linked_corners(library: Path, group: list[dict], after: dict, *, corrective: bool) -> bool:
+    """Allow manual correction of an unsupported legacy count only on a verified joint reading."""
+    if len(group) < 2:
+        return False
+    # A dispute on one pass cannot invalidate an authenticated count on another.
+    lost = [scan for scan in group if _lost_corners(scan, after)]
+    if not lost:
+        return False
+    if not corrective:
+        return True
+    for scan in lost:
+        if (_replayed_receipt(scan, after)
+                or (scan.get(scan_backing.MEASURE_MEDIA) and intact_measure_media(library, scan))
+                or (scan.get(scan_backing.ASSESSMENT) and evidence_checks.joint_measurement(library, [scan]))):
+            return True
+    if _verified_archive(library, group, after):
+        return False
+    # The grade and recorded damage on every contributor are checked separately.
+    # An unsupported count alone must not overrule the newly verified pair.
+    return any(_has_input_receipt(scan) or scan.get("measured_sites") or scan.get(scan_backing.COLUMN)
+               or not _prior_limit(scan) for scan in lost)
 
 
 _PRIOR_LIMIT = "Retained the earlier condition limit"
@@ -584,8 +650,7 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
         after.get(scan_backing.COLUMN) in ("scale", "print", "alignment", "pair", scan_backing.POSITIONS)
         and all(not value for key, value in after.items() if key != scan_backing.COLUMN)
     )
-    repair = (len(scans) > 1 and not hold_outcome
-              and not evidence_checks.joint_measurement(library, [s | after for s in scans]))
+    repair = len(scans) > 1 and not hold_outcome and not _joint_proposal(library, scans, after)
     if repair:
         after = dict.fromkeys(MEASURE_COLUMNS, "") | {scan_backing.COLUMN: "missing"}
         new = new | after
@@ -624,12 +689,14 @@ def _change(library: Path, scans: list[dict], dpi: float, guided: dict | None = 
     verified_archive = (unverified_prior and review["action"] == "rescan"
                         and _verified_archive(library, scans, after))
     withdrawn = _withdrawn_signals(library, scans, after, rows) if unverified_prior else ""
-    blocked, lost = _protect(row, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior,
+    prior, *peers = [_comparison_prior(library, scan, after) for scan in scans]
+    blocked, lost = _protect(prior, new, review, receipt_only=bool(receipt_only), unverified_prior=unverified_prior,
                              verified_archive=verified_archive, withdrawn=withdrawn)
-    if not blocked and ((unverified_prior and _loses_prior_evidence(scans[1:], after))
-                        or any(_weaker_condition(s, after, include_grade=_limit(s) is None) for s in scans[1:])
-                        or (not verified_archive and any(_lost_corners(s, after) for s in scans[1:]))):
+    if not blocked and ((unverified_prior and _loses_prior_evidence(peers, after))
+                        or any(_weaker_condition(s, s | after, include_grade=_limit(s) is None) for s in peers)):
         blocked = "Another pass recorded a stricter limit or more damage. Keep its earlier measurement."
+    if not blocked and _loses_linked_corners(library, scans, after, corrective=unverified_prior):
+        blocked = "Fewer corners are visible than before. Keep the earlier measurement."
     sites = lost or missing_sites(new)
     hold = (after.get(scan_backing.COLUMN) in _UNSEALED_PROTECTED_HOLDS
             and all(not value for key, value in after.items() if key != scan_backing.COLUMN)
@@ -734,14 +801,19 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
     # Older previews may predate the correction flag. Check the saved
     # evidence and all participating rows again before display and apply.
     if change.get("state") == "pending":
-        if change.get("unverified_prior") or _corrective_measurement(library, group, proposed):
+        if not proposed[condition.BACK_CENTERING_GRADE] and (
+                _back_centring_worst(proposed) == 90
+                or (_back_centring_grade(proposed) == 9 and any(_ambiguous_back(s) for s in group))):
+            return True  # Remeasure old proposals before accepting an ambiguous rounded limit.
+        corrective = _corrective_measurement(library, group, proposed)
+        priors = [_comparison_prior(library, scan, proposed) for scan in group]
+        if change.get("unverified_prior") or corrective:
             withdrawn = _withdrawn_signals(library, group, proposed)
-            if _loses_prior_evidence(group, proposed, withdrawn=withdrawn):
+            if _loses_prior_evidence(priors, proposed, withdrawn=withdrawn):
                 return True
-        elif any(_weaker_condition(s, proposed, include_grade=_limit(s) is None) for s in group):
+        elif any(_weaker_condition(s, s | proposed, include_grade=_limit(s) is None) for s in priors):
             return True
-        if (any(_lost_corners(s, proposed) for s in group[1:])
-                and not _verified_archive(library, group, proposed)):
+        if _loses_linked_corners(library, group, proposed, corrective=corrective):
             return True
     if len(group) == 1 and _replayed_receipt(group[0], proposed) and _lost_corners(group[0], proposed):
         return True
@@ -783,7 +855,7 @@ def _cut_preview_outdated(library: Path, change: dict, group: list[dict]) -> boo
                     or any((current.get(key) or "") != proposed[key] for key in MEASURE_COLUMNS
                            if key != scan_backing.MEASURE_MEDIA))
         return not token or "|" in token or grader.measurement_binding(library, row) != (token, False)
-    return not evidence_checks.joint_measurement(library, [row | proposed for row in group])
+    return not _joint_proposal(library, group, proposed)
 
 
 def _withheld_increase(library: Path, change: dict, group: list[dict]) -> bool:

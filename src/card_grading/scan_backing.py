@@ -46,7 +46,7 @@ MEASURE_MEDIA = "measurement_media_sha256"
 MERGED_TIPS = "merged_corner_sites"
 UNVERIFIED_TIPS = "corner_sites_unverified"
 OPTIONAL_READINGS = ("centering_inferred", "centering_cropped", *REVIEW_SIGNALS, MEASURE_MEDIA, MERGED_TIPS,
-                     UNVERIFIED_TIPS)
+                     UNVERIFIED_TIPS, condition.BACK_CENTERING_GRADE)
 RECHECK = "measurement_hold"  # Projection only. Never write this over the saved measurements.
 PROTECTED_PEER = "protected_peer_recheck"
 REPEATED_MARGIN = "repeated_margin_review"  # Projection only, like RECHECK.

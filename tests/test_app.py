@@ -3850,7 +3850,8 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
 
     sites = "|".join(f"{side} {tip} corner" for side in ("front", "back") for tip in condition.CORNERS)
     # Replace only the image measurements. Preview and approve must bind the real pair to these readings.
-    monkeypatch.setattr(app_cards, "measure_images", lambda *a, **kw: dict(centering_worst="53", condition_grade="8",
+    monkeypatch.setattr(app_cards, "measure_images", lambda *a, **kw: dict(centering_worst="53", condition_grade="7",
+                        condition_note="back bottom-left corner worn back 0.24 mm", corner_wear="0.24",
                         corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]", measured_sites=sites))
     call(path + "/preview", {"scope": "card", "card_id": first["card_id"]})
     latest = wait_for_job(server)
@@ -3858,15 +3859,37 @@ def test_rescan_center_pulls_and_reversible_review_api(server, library, monkeypa
     pending = call(server + "/api/state")[1]["cards"][0]
     assert not pending["scan_grade"] and pending["grade_review"]["ai_paused"]
     decision = {"run_id": latest["run_id"], "card_ids": [first["card_id"]], "action": "apply"}
-    assert call(path + "/decide", decision)[1]["saved"] == 1
+    status, result = call(path + "/decide", decision)
+    assert status == 200, result
+    assert result["saved"] == 1
     approved = call(server + "/api/state")[1]
     assert app.read_catalogue(library)[1][0]["measurement_media_sha256"]
     assert approved["rescan_center"] == []
-    assert approved["cards"][0]["scan_grade"] == "8" and not approved["cards"][0]["grade_review"]["ai_paused"]
+    assert approved["cards"][0]["scan_grade"] == "7" and not approved["cards"][0]["grade_review"]["ai_paused"]
     assert call(path + "/decide", decision | {"action": "undo"})[1]["undone"] == 1
     restored = call(server + "/api/state")[1]
     assert restored["rescan_center"][0] == first
     assert not restored["cards"][0]["scan_grade"] and restored["cards"][0]["grade_review"]["ai_paused"]
+
+
+def test_review_cannot_approve_dropped_wear_and_a_higher_unverified_limit(server, library, monkeypatch):
+    from card_grading import app_cards, condition, measurement_review
+
+    columns, rows = app.read_catalogue(library)
+    rows[0].update(condition_grade="7", centering_worst="50", scan_grade="7", corners_seen="2",
+                   condition_note="back bottom-left corner worn back 0.24 mm")
+    app.write_catalogue(library, columns, rows)
+    before = app.read_catalogue(library)
+    sites = "|".join(f"{side} {tip} corner" for side in ("front", "back") for tip in condition.CORNERS)
+    monkeypatch.setattr(app_cards, "measure_images", lambda *a, **kw: dict(centering_worst="53", condition_grade="8",
+                        corners_seen="4", back_corners_seen="4", feed_edge_ceilings="[]", measured_sites=sites))
+    path = server + "/api/measurements"
+    cid = rows[0]["card_id"]
+    assert call(path + "/preview", {"scope": "card", "card_id": cid})[0] == 200
+    run = wait_for_job(server)
+    status, result = call(path + "/decide", {"run_id": run["run_id"], "card_ids": [cid], "action": "apply"})
+    assert status == 409 and result["error"] == measurement_review.KEEP_EARLIER
+    assert app.read_catalogue(library) == before
 
 
 def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_out_of_the_library(
