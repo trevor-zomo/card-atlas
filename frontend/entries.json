@@ -15,7 +15,7 @@
     "detail.js",
     "review.js",
     "tools.ts",
-    "intake.js",
+    "intake.ts",
     "copy-review.js",
     "rescans.js",
     "workspace.js",
@@ -23,7 +23,7 @@
     "activity.ts",
     "cleanup.ts",
     "inbox.js",
-    "jobs.js"
+    "jobs.ts"
   ],
   "styles": [
     "styles.css",

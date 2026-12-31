@@ -1,38 +1,87 @@
+type AddSource = typeof sources[number];
+interface ExistingUpload {
+  already_added: true; upload_id: string; card_ids: string[];
+}
+type ImportReceipt = WorkerJob | ExistingUpload;
+function existingUpload(receipt: ImportReceipt): receipt is ExistingUpload {
+  return receipt.already_added === true;
+}
+interface RescanFields {
+  rescan_target?: string; rescan_stamp?: string; rescan_code?: string; rescan_step?: string;
+}
+interface PhotoPair {front: File; back?: File}
+interface PhotoSelection {
+  batch: string; id: string; second: boolean; throughPlastic: boolean; target?: string; step?: string;
+}
+interface RescanTarget {
+  id: string; stamp: string; code: string; batch: string; library: string; image: string; version: string;
+  step?: string; source?: string; job?: number; request_id?: string;
+}
+interface PreparedRescan extends RescanTarget {source: AddSource; single: boolean; resolution: string}
+interface CaptureCapabilities {
+  saved_scan_routes_v1?: boolean; protected_retries?: boolean;
+  ok: boolean; app: string; library_key: string; library: string;
+  scanner?: boolean; feeder_confirmation?: boolean; feeder_routes_v1?: boolean; feeder_receipts?: boolean;
+  reviewed_rescans?: boolean; ff680w_pilot?: boolean; protected_cards?: boolean; protected_routes_v1?: boolean;
+  targeted_rescans?: boolean; guided_rescans?: boolean;
+}
+interface CaptureOptions {
+  pilot_cards?: number | null; protected?: boolean; rescan_target?: string; rescan_step?: string; second_look?: boolean;
+}
+interface FeedPlan {
+  purpose: string; path: string; count: number | null; title: string; detail: string; target?: string | false;
+  privateDriver?: boolean;
+  body: CaptureOptions & {device: string; batch?: string; resolution?: number};
+}
+type FeedBuilder = () => FeedPlan | undefined;
+interface FeedReview {
+  pass: NonNullable<ReturnType<typeof currentPass>>; build: FeedBuilder; expires: number; used: boolean; timer: number;
+}
+interface FeedMarker {
+  library: string; root: string; request_id: string; kind: "calibration" | "scan"; number?: number;
+}
+type FeedReminder = (FeedMarker | {unavailable: true; library?: never; root?: never; request_id?: never; kind?: never; number?: never})
+  & {evidence?: string | null; checking?: boolean; error?: string | null; unavailable?: boolean};
+type LooseSelection = {files: PhotoPair[] | string | null; root: string; key: string};
+const isSource = (value: string): value is AddSource => sources.some(source => source === value);
+
 // The three ways into the library share a box and the server's scan lane.
-const sources = /** @type {const} */ (["photos", "feeder", "folder"]);
-let addSource, submitting = false;
-let photos = [], backTarget = null, uploadKey = null, photoLibrary;
-let previewUrls = [];
-let preparedRescan = null;
-let photoApproval = null, checkingPhotos = false;
-let feedReview = null, feedPosting = false, feedPermit = null, feedWatch = null;
+const sources = ["photos", "feeder", "folder"] as const;
+let addSource: AddSource | undefined, submitting = false;
+let photos: PhotoPair[] = [], backTarget: PhotoPair | null = null;
+let uploadKey: PhotoSelection | null = null, photoLibrary: string | undefined;
+let previewUrls: string[] = [];
+let preparedRescan: PreparedRescan | null = null;
+let photoApproval: string | null = null, checkingPhotos = false;
+let feedReview: FeedReview | null = null, feedPosting = false;
+let feedPermit: {path: string; body: string} | null = null, feedWatch: FeedMarker | null = null;
 const feedKey = "cards.pendingFeeder";
 let feedRecovery = readFeedMarker();
 
 // Never infer loose paper from a missing or unchecked protection flag.
 // A loose choice is temporary and belongs to one selection only.
 const protection = {photos:false, folder:remember("folderProtected", "") === "1"};
-const looseSelection = {photos:null, folder:null};
+const looseSelection: Partial<Record<AddSource, LooseSelection | null>> = {photos:null, folder:null};
 const paperChoice = "Choose loose paper only if every card is uncovered. Otherwise choose Protected or unsure.";
-function fileSelection(source) {
+function fileSelection(source?: AddSource) {
   return source === "photos" ? (photos.length ? photos : null) :
     source === "folder" ? $("folder").value.trim() : null;
 }
-function clearLoose(source) {
+function clearLoose(source: AddSource) {
   looseSelection[source] = null;
   if (source === addSource) $("loose-input").checked = false;
 }
-function loosePaper(source) {
+function loosePaper(source: AddSource) {
   const draft = looseSelection[source];
   return !!draft && draft.files === fileSelection(source) && draft.root === state.library &&
     draft.key === state.home?.source?.key;
 }
-const protectedImport = (source = addSource) => (source === "photos" || source === "folder") &&
+const protectedImport = (source: string | undefined = addSource) => (source === "photos" || source === "folder") &&
   (source === addSource ? $("protected-input").checked : protection[source]);
 const protectedDraft = () => protectedImport("photos") ? "photos" : protectedImport("folder") ? "folder" : "";
 const incompatibleImport = () => protectedImport() &&
   (!!preparedRescan || $(addSource === "photos" ? "photo-second" : "second").checked);
-function chooseProtection(loose) {
+function chooseProtection(loose: boolean) {
   if (addSource !== "photos" && addSource !== "folder") return;
   clearLoose(addSource);
   if (loose && fileSelection(addSource)) {
@@ -77,13 +126,13 @@ function clearPreparedRescan() {
   }
 }
 
-function chooseSource(source) {
-  if (!sources.includes(source) || submitting || feedPosting || preparedRescan?.job) return;
+function chooseSource(source: string) {
+  if (!isSource(source) || submitting || feedPosting || preparedRescan?.job) return;
   if (preparedRescan && source !== preparedRescan.source) clearPreparedRescan();
   if (addSource !== source) {
     cancelFeedReview();
     if (addSource && addSource !== "feeder") protection[addSource] = protectedImport();
-    $("protected-input").checked = !!protection[source];
+    $("protected-input").checked = source !== "feeder" && !!protection[source];
     $("loose-input").checked = loosePaper(source);
   }
   addSource = source;
@@ -107,13 +156,13 @@ function renderIntake() {
   $("welcome").hidden = !first;
   if (!addSource) {
     const last = remember("source", "");
-    chooseSource(sources.includes(last) && (last !== "feeder" || state.scanner) ? last : "photos");
+    chooseSource(isSource(last) && (last !== "feeder" || state.scanner) ? last : "photos");
   }
   updateScanMode();
   renderProcessing();
 }
 
-function openModelSettings(field) {
+function openModelSettings(field: string) {
   if (state.mac_reader_only) return;
   showTab("tools");
   $("servers").scrollIntoView({block: "start"});
@@ -164,27 +213,27 @@ function gateIntake() {
   $("closerscan").disabled = scanBlocked || !!preparedRescan || !$("closer").open || !closerAllowed();
   $("closerscan").textContent = pilotMode ? "Review pilot · 1 card" : "Review 600 dpi rescan";
   $("feed-blocked").hidden = addSource !== "feeder" || !reason;
-  if (!$("feed-blocked").hidden) $("feed-blocked").replaceChildren(reason,
+  if (!$("feed-blocked").hidden) $("feed-blocked").replaceChildren(reason || "",
     blocked ? h("button", {type:"button", className:"small", onclick:() => chooseSource(blocked)},
       blocked === "photos" ? "Review photos" : "Review folder") : "");
   $("protection-conflict").hidden = !conflict;
   $("import").disabled = busyNow || conflict;
-  const needsPair = preparedRescan?.source === "photos" && (photos.length !== 1 || !photos[0].back);
+  const needsPair = preparedRescan?.source === "photos" && (photos.length !== 1 || !photos[0]?.back);
   $("upload").disabled = busyNow || conflict || !photos.length || needsPair;
   $("upload").textContent = checkingPhotos ? "Checking photos…" : submitting && addSource === "photos" ?
     "Uploading…" : photoApproval ? "Add anyway" : "Add " + cardsOf(photos.length);
   // A draft belongs to its upload until the server finishes cropping it.
-  const locked = submitting || feedPosting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan.upload_id === uploadKey.id);
+  const locked = submitting || feedPosting || !!preparedRescan?.job || (busy("scan") && uploadKey && lanes.scan?.upload_id === uploadKey.id);
   $("batch").disabled = $("prepared-cancel").disabled = !!locked;
   $("photo-actions").hidden = addSource !== "photos" || !photos.length;
-  for (const source of ["photos", "folder"]) if (!loosePaper(source)) clearLoose(source);
+  for (const source of ["photos", "folder"] as const) if (!loosePaper(source)) clearLoose(source);
   $("more-photos").disabled = !!locked;
   $("protected-choice").hidden = addSource === "feeder" || (!fileSelection(addSource) && !protectedImport());
   $("loose-input").disabled = !!locked || !fileSelection(addSource);
   $("clear-folder").hidden = !protectedImport("folder");
   $("protected-input").disabled = $("folder").disabled = $("clear-folder").disabled = !!locked;
   for (const source of sources) $(`source-${source}`).disabled = !!locked;
-  for (const id of /** @type {const} */ (["second", "photo-second"])) $(id).disabled = !!locked || (protectedImport() && !$(id).checked);
+  for (const id of ["second", "photo-second"] as const) $(id).disabled = !!locked || (protectedImport() && !$(id).checked);
   $("second-hint").textContent = addSource !== "feeder" ? "Use loose-card images with all four edges visible." :
     !$("second").checked ? "Select this only for a known copy that needs another pass." :
     pilotMode ? "One eligible card only. Keep the same face up and rotate the card 180°." :
@@ -192,8 +241,8 @@ function gateIntake() {
   $("single-choice").hidden = !!preparedRescan || (pilotMode && addSource === "feeder");
   $("single").disabled = !!locked || !!preparedRescan || (pilotMode && addSource === "feeder");
   $("resolution").disabled = !!locked || preparedRescan?.source === "feeder";
-  for (const id of /** @type {const} */ (["feed-standard", "flip", "fullarea"])) $(id).disabled = !!locked;
-  for (const id of /** @type {const} */ (["device", "pilot-device"])) $(id).disabled = !!locked || !scannersLoaded || $("refreshscanners").disabled;
+  for (const id of ["feed-standard", "flip", "fullarea"] as const) $(id).disabled = !!locked;
+  for (const id of ["device", "pilot-device"] as const) $(id).disabled = !!locked || !scannersLoaded || $("refreshscanners").disabled;
   $("feed-pilot").disabled = !!locked || !pilotAvailable;
   $("pilot-cards").disabled = !!locked || $("second").checked;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
@@ -201,18 +250,18 @@ function gateIntake() {
     : submitting || feedPosting ? "Sending to your library…"
     : disconnected() ? "Reconnect to add cards. Keep this page open to keep your selection."
     : busy("scan") ? "You can add more cards when the current job finishes."
-    : busy("work") && lanes.work.kind === "pipeline" ? "You can add more cards while the last ones are being graded." : "";
+    : busy("work") && lanes.work?.kind === "pipeline" ? "You can add more cards while the last ones are being graded." : "";
   $("scanhint").hidden = !hint;
   $("scanhint").textContent = hint;
 }
 
-function addError(message) {
+function addError(message: string) {
   $("add-error").textContent = message;
   $("add-error").hidden = !message;
   $("folder").setAttribute("aria-invalid", "false");
 }
 
-function boxError(name) {
+function boxError(name: string) {
   if (!name) return "Enter a box name to keep these cards together.";
   if (name.length > 120) return "Use at most 120 characters for the box name.";
   if (name.includes("..")) return "Use single dots in the box name.";
@@ -242,24 +291,24 @@ function validateBox() {
 }
 
 // A quote can be a reason to protect a physical card even when it cannot support a payout.
-function handlingAmount(value) {
+function handlingAmount(value: unknown) {
   if (value == null || value === "") return 0;
   if (typeof value === "number" && value >= 0) return value;
   if (typeof value === "string" && /^(?:\d+\.?\d*|\.\d+)$/.test(value.trim())) return Number(value);
   return Infinity; // Treat a malformed amount as a handling warning.
 }
-function handlingPriceHold(card) {
+function handlingPriceHold(card: CardView) {
   if (priceUnconfirmed(card)) return true;
   const {keep_value = 5, fee = 25, min_gain = 50} = state.settings || {};
   const raw = handlingAmount(card.price_ungraded), threshold = handlingAmount(keep_value) || 5;
   if (!Number.isFinite(threshold) || [raw, card.value, card.worth, card.price_dearest]
       .some(value => handlingAmount(value) >= threshold)) return true;
   const cost = handlingAmount(fee), minimum = handlingAmount(min_gain);
-  const cents = value => Math.round(value * 100);
-  const high = quote => quote > 0 && (!Number.isFinite(cost + minimum) ||
+  const cents = (value: number) => Math.round(value * 100);
+  const high = (quote: number) => quote > 0 && (!Number.isFinite(cost + minimum) ||
     cents(quote) - cents(raw) - cents(cost) >= cents(minimum));
   if (high(handlingAmount(card.judged_price))) return true;
-  const price = grade => handlingAmount(card["price_psa" + grade]);
+  const price = (grade: number) => handlingAmount(card[`price_psa${grade}`]);
   if (card.own_grade || card.ai_grade)
     return [card.own_grade, card.ai_grade].some(grade => grade && high(price(Number(grade))));
   // Retain the old ceiling scenario for handling only. A higher, unselected quote is not a pull.
@@ -273,8 +322,8 @@ function handlingPriceHold(card) {
   return false;
 }
 // Pulls are replaced with each library snapshot. Do not rescan the full list per selected card.
-let handlingList, handlingIds = new Set();
-function mandatoryPull(card) {
+let handlingList: StoragePull[] | undefined, handlingIds = new Set<string>();
+function mandatoryPull(card: CardView) {
   const list = state.home?.storage?.pulls;
   if (list !== handlingList) {
     handlingList = list;
@@ -283,7 +332,7 @@ function mandatoryPull(card) {
   }
   return handlingIds.has(card.card_id);
 }
-function requiresNonFeeder(card) {
+function requiresNonFeeder(card: CardView) {
   const current = state.rescan_session?.current;
   // A pending or failed safety edit still describes the copy in the collector’s hands.
   const edits = cardEdits.get(card.card_id);
@@ -297,7 +346,7 @@ function requiresNonFeeder(card) {
 }
 const fileAdvice = "Keep this card out of the feeder. Use Photos or Folder for existing images.";
 // Replace only handling instructions. Keep counts, margins and advice about the saved originals.
-function captureAdvice(text) {
+function captureAdvice(text: string) {
   if (!text) return text;
   const hint = text.replace(/Move the light to one side or tilt the sleeve away from it\./i,
     "For photos, move the light to one side. Keep sleeves and holders out of the feeder.");
@@ -307,18 +356,18 @@ function captureAdvice(text) {
   if (/600 dpi/i.test(hint)) findings.push("Look for 600 dpi images with backing around all four edges.");
   return [...findings, "Check both saved originals for clear edges. Use photos or files for protected, damaged or valuable cards or unknown stock."].join(" ");
 }
-const protectedDraftNote = source => "Your " + (source === "photos" ? "photos are" : "folder is") +
+const protectedDraftNote = (source: string) => "Your " + (source === "photos" ? "photos are" : "folder is") +
   " marked as protected. Finish or clear that selection before using the feeder.";
 const closerCards = () => state.cards.filter(card => !isRescan(card) && closerLook(card));
 function closerAllowed() {
   const cards = closerCards();
   return !!cards.length && !cards.some(requiresNonFeeder);
 }
-function rescanTarget(card, step) {
+function rescanTarget(card: CardView, step?: string): RescanTarget {
   return {id:card.card_id, stamp:card.scanned_at, code:card.card_code, batch:card.batch,
     library:state.home?.source?.key, image:card.image_revision, version:card.edit_version, step};
 }
-function targetProblem(target) {
+function targetProblem(target: RescanTarget) {
   const card = centerCards().get(target.id), session = state.rescan_session;
   if (!card || isRescan(card) || !target.library || target.library !== state.home?.source?.key ||
       target.stamp !== card.scanned_at || target.code !== card.card_code || target.batch !== card.batch ||
@@ -336,14 +385,14 @@ function targetProblem(target) {
 // Only rely on capabilities advertised by this library.
 async function captureCapabilities() {
   const key = state.home?.source?.key, root = state.library;
-  const info = await requestJSON("/api/ping", {cache:"no-store", redirect:"error"});
+  const info: CaptureCapabilities = await requestJSON("/api/ping", {cache:"no-store", redirect:"error"});
   if (info?.ok !== true || info.app !== "card-grading")
     throw new Error("Couldn’t verify the CardAtlas server. Check the address and update the server if needed.");
   if (!key || key !== state.home?.source?.key || info.library_key !== key || !root || root !== state.library || info.library !== root)
     throw new Error("Couldn’t verify the original library. Reconnect to the same library before continuing.");
   return info;
 }
-async function checkCaptureSupport(body, feeder = false, privateDriver = false) {
+async function checkCaptureSupport(body: CaptureOptions, feeder = false, privateDriver = false) {
   if (!feeder && !body.pilot_cards && !body.protected && !body.rescan_target) return;
   const info = await captureCapabilities();
   if (feeder && info.scanner !== true)
@@ -370,7 +419,7 @@ function guidedScannerReady() {
 }
 // Keep a description of the exact pass being reviewed. Rebuild it from live
 // controls and library data again after any asynchronous preflight work.
-function scannerPass(purpose, target) {
+function scannerPass(purpose: "stack" | "closer" | "guided", target: RescanTarget | null) {
   const guided = purpose === "guided", closer = purpose === "closer";
   if (guided) {
     if (!target?.step || !centerDialog.open || centerState.page !== "session" || centerState.busy || preparedRescan) return;
@@ -380,14 +429,14 @@ function scannerPass(purpose, target) {
       (!guided && (!$("second").checked || $("single").checked)))) return;
   const scanner = selectedScanner();
   if (!scanner) return;
-  const batch = guided ? target.batch : $("batch").value.trim();
+  const batch = guided && target ? target.batch : $("batch").value.trim();
   if (boxError(batch) || (target && target.batch !== batch)) return;
   const directed = !!target || closer, second = directed || $("second").checked;
   const revision = second && state.jobs?.revision;
   if (second && (typeof revision !== "string" || !revision.trim())) return;
   const list = closer && closerCards().map(card => rescanTarget(card));
   const count = pilotMode ? (second ? 1 : Number($("pilot-cards").value)) : target ? 1 : null;
-  if (pilotMode && !pilotCounts.includes(count)) return;
+  if (pilotMode && (count === null || !pilotCounts.includes(count))) return;
   const scanSettings = directed ? {resolution: 600, single_sided: false, second_look: true} : {
     resolution: pilotMode ? 600 : Number($("resolution").value),
     single_sided: !pilotMode && $("single").checked, second_look: second
@@ -397,21 +446,23 @@ function scannerPass(purpose, target) {
     device: scanner.device,
     full_area: !pilotMode && $("fullarea").checked, flip: $("flip").checked,
     check_before_add: state.scan_repairs ? true : undefined,
-    ...(second && {rescan_revision:revision}), ...(closer && {closer_ids:list.map(item => item.id)}),
+    ...(second && {rescan_revision:revision}), ...(list && {closer_ids:list.map(item => item.id)}),
     ...(pilotMode && {pilot_cards:count}), ...rescanFields(second, target)
   };
   if (![300, 600].includes(body.resolution)) return;
+  const selectedCard = target && centerCards().get(target.id);
+  if (target && !selectedCard) return;
   return {purpose, body, count, path:pilotMode ? "/api/scan/ff680w/v1" : "/api/scan/v1",
     title:pilotMode ? "FF-680W pilot" : directed ? "Standard rescan" : "Standard feeder pass",
     detail:[body.resolution + " dpi", body.single_sided ? "Fronts only" : "Duplex",
       pilotMode ? "JPEG 100 · Overscan + paper end" : body.full_area ? "Full area" : "Standard area",
       body.flip && "Flip fronts", second && "Second look"].filter(Boolean).join(" · "),
-    target:target ? centerCardLabel(centerCards().get(target.id)) : closer && "Closer look",
-    session:target?.step && state.rescan_session.version,
+    target:selectedCard ? centerCardLabel(selectedCard) : closer && "Closer look",
+    session:target?.step && state.rescan_session?.version,
     list, revision};
 }
-const scanStamp = job => job ? [job.number, job.started_at, job.kind, job.state, job.request_id] : null;
-function currentPass(build) {
+const scanStamp = (job: WorkerJob | null) => job ? [job.number, job.started_at, job.kind, job.state, job.request_id] : null;
+function currentPass(build: FeedBuilder) {
   const library = state.home?.source?.key, revision = state.jobs?.revision;
   const feederRevision = state.jobs?.feeder_revision;
   if (typeof feederRevision !== "string" || !feederRevision.trim()) return;
@@ -426,18 +477,18 @@ function currentPass(build) {
 }
 
 function requestUUID() {
-  if (window.crypto?.randomUUID) return crypto.randomUUID();
+  if (typeof window.crypto?.randomUUID === "function") return crypto.randomUUID();
   // Web Crypto exposes getRandomValues even over a local HTTP connection.
   if (!window.crypto?.getRandomValues) throw new Error("Secure request IDs are unavailable. No pass was sent.");
   const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 15) | 64;
-  bytes[8] = (bytes[8] & 63) | 128;
+  bytes[6] = (bytes[6]! & 15) | 64;
+  bytes[8] = (bytes[8]! & 63) | 128;
   return Array.from(bytes, (n,i) => ([4,6,8,10].includes(i) ? "-" : "") + n.toString(16).padStart(2, "0")).join("");
 }
 
 // Write before sending, including the interval when navigation can lose the
 // entire response. Never store a payload, scanner address or operator consent.
-function readFeedMarker() {
+function readFeedMarker(): FeedReminder | null {
   try {
     const raw = localStorage.getItem(feedKey);
     if (raw === null) return null;
@@ -447,22 +498,22 @@ function readFeedMarker() {
   } catch {}
   return {unavailable:true};
 }
-const sameFeedLibrary = pass => !!pass?.library && pass.library === state.home?.source?.key && pass.root === state.library;
-const validEnvelope = value => !!value && typeof value === "object" && !Array.isArray(value) &&
+const sameFeedLibrary = (pass: FeedReminder | null): pass is FeedMarker => !!pass?.library && pass.library === state.home?.source?.key && pass.root === state.library;
+const validEnvelope = (value: unknown) => !!value && typeof value === "object" && !Array.isArray(value) &&
   !("error" in value) && (!("ok" in value) || value.ok === true);
-const validScanJob = job => job?.lane === "scan" && Number.isSafeInteger(job.number) && job.number > 0 &&
+const validScanJob = (job: WorkerJob | null): job is WorkerJob & {lane: "scan"} => job?.lane === "scan" && Number.isSafeInteger(job.number) && job.number > 0 &&
   typeof job.kind === "string" && !!job.kind && ["running","done","failed"].includes(job.state) && Array.isArray(job.log) &&
   validEnvelope(job) && (!["scan", "calibration"].includes(job.kind) ||
     (!("upload_id" in job) && (!("automatic" in job) || job.automatic === false)));
-const isFeedReceipt = (job, pass) => !!pass?.request_id && validScanJob(job) && job.kind === pass.kind &&
+const isFeedReceipt = (job: WorkerJob | null, pass: FeedReminder | null): job is WorkerJob & {lane: "scan"; request_id: string} => !!pass?.request_id && validScanJob(job) && job.kind === pass.kind &&
   job.request_id === pass.request_id && (!pass.number || pass.number === job.number);
-function sameScanLane(jobs, revision, stamp) {
+function sameScanLane(jobs: JobReport, revision: string, stamp: ReturnType<typeof scanStamp>) {
   return typeof revision === "string" && !!revision.trim() && jobs?.revision === revision && validEnvelope(jobs) &&
     (jobs.scan === null || validScanJob(jobs.scan)) && JSON.stringify(scanStamp(jobs.scan)) === JSON.stringify(stamp);
 }
 
-function beginFeed({library, root, purpose}, request_id) {
-  const marker = {library, root, request_id, kind:purpose === "calibration" ? "calibration" : "scan"};
+function beginFeed({library, root, purpose}: FeedReview["pass"], request_id: string) {
+  const marker: FeedMarker = {library, root, request_id, kind:purpose === "calibration" ? "calibration" : "scan"};
   const pending = readFeedMarker();
   if (pending) {
     feedRecovery = pending;
@@ -478,7 +529,7 @@ function beginFeed({library, root, purpose}, request_id) {
   feedRecovery = readFeedMarker();
   throw new Error("Allow browser storage to save a feeder reminder, or use Photos or Folder.");
 }
-function clearFeedMarker(pass) {
+function clearFeedMarker(pass: FeedReminder) {
   if (!sameFeedLibrary(pass) || readFeedMarker()?.request_id !== pass.request_id) return false;
   try {
     localStorage.removeItem(feedKey);
@@ -494,7 +545,7 @@ function interruptFeed() {
   renderActivity(true);
   $("feed-recovery").scrollIntoView({block:"center"});
 }
-function observeFeed(job, receipt = false) {
+function observeFeed(job: WorkerJob | null, receipt = false) {
   if (!feedWatch || (feedPosting && !receipt)) return;
   if (sameFeedLibrary(feedWatch) && isFeedReceipt(job, feedWatch)) {
     if (job.state === "running") return;
@@ -520,7 +571,7 @@ window.addEventListener("pageshow", syncFeedMarker);
 
 const feedDialog = $("feed-dialog");
 const changedPass = "The library, scanner or load changed. No pass was sent. Check the current selection.";
-function cancelFeedReview(message) {
+function cancelFeedReview(message?: string) {
   if (!feedReview) return;
   clearTimeout(feedReview.timer);
   feedReview = null;
@@ -534,7 +585,7 @@ function cancelFeedReview(message) {
     else toast(message);
   }
 }
-function reviewFeed(build) {
+function reviewFeed(build: FeedBuilder) {
   if (secondClick || feedReview || feedPosting || feedRecovery) return;
   const pass = currentPass(build);
   if (!pass) return centerDialog.open ? centerMessage(changedPass) : toast(changedPass);
@@ -542,7 +593,7 @@ function reviewFeed(build) {
   const {body, count, title, detail, target} = pass;
   $("feed-title").textContent = title;
   $("feed-settings").replaceChildren(
-    h("strong", {}, [body.pilot_cards && cardsOf(count) + " this pass", state.home.source.name || state.library,
+    h("strong", {}, [body.pilot_cards && cardsOf(body.pilot_cards) + " this pass", state.home.source.name || state.library,
       body.batch && "Box " + body.batch, target].filter(Boolean).join(" · ")),
     h("span", {}, detail), h("small", {}, "Scanner · " + body.device),
     body.second_look ? h("small", {}, "Keep the same face up. Rotate the same copy 180° so the opposite edge goes first.") : "");
@@ -575,7 +626,7 @@ feedDialog.onclose = () => { if (!feedDialog.open) cancelFeedReview(); };
 window.addEventListener("pagehide", () => cancelFeedReview());
 document.addEventListener("visibilitychange", () => { if (document.hidden) cancelFeedReview(); });
 
-async function submitFeed(review) {
+async function submitFeed(review: FeedReview) {
   if (secondClick || review !== feedReview || review.used || !feedDialog.open ||
       !$("feed-check").checked || $("feed-start").disabled) return;
   review.used = true;
@@ -591,7 +642,7 @@ async function submitFeed(review) {
     if (feedReview !== review) return;
     if (!current()) return cancelFeedReview(changedPass);
     verified = true;
-    const jobs = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
+    const jobs: JobReport = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
     if (feedReview !== review) return;
     if (!current() || !sameScanLane(jobs, pass.revision, pass.last) ||
         jobs.feeder_revision !== pass.feederRevision) {
@@ -605,7 +656,7 @@ async function submitFeed(review) {
     posted = true;
     workspaceProgress();
     feedPermit = {path, body:JSON.stringify(payload)};
-    let job = await requestJSON(path, {method:"POST", redirect:"error", headers:{"Content-Type":"application/json"},
+    let job: WorkerJob = await requestJSON(path, {method:"POST", redirect:"error", headers:{"Content-Type":"application/json"},
       body:feedPermit.body});
     if (!isFeedReceipt(job, feedWatch) || !sameFeedLibrary(feedWatch)) throw new Error("Missing scan receipt.");
     feedWatch.number = job.number;
@@ -617,7 +668,7 @@ async function submitFeed(review) {
     }
     if (purpose === "stack") {
       if (!preparedRescan && !body.pilot_cards) store("resolution", String(body.resolution));
-      store("batch", body.batch);
+      if (body.batch !== undefined) store("batch", body.batch);
       store("source", "feeder");
       finishSecondLook(job, body);
     }
@@ -631,8 +682,8 @@ async function submitFeed(review) {
     if (posted) {
       interruptFeed();
     } else if (feedReview === review) {
-      const reason = error.status || error instanceof TypeError ?
-        "Couldn’t verify the server. Check the connection and the CardAtlas version." : error.message;
+      const reason = errorStatus(error) || error instanceof TypeError ?
+        "Couldn’t verify the server. Check the connection and the CardAtlas version." : errorMessage(error);
       if (!verified) {
         resetScanners(reason);
         updateScanMode();
@@ -688,7 +739,7 @@ $("feed-inspect").onclick = async () => {
       await loadCalibration();
       if (calLoading || !$("cal-error").hidden) throw new Error();
     }
-    const jobs = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
+    const jobs: JobReport = await requestJSON("/api/jobs", {cache:"no-store", redirect:"error"});
     if (pass !== feedRecovery || !sameFeedLibrary(pass) || disconnected() || !Array.isArray(state.failed_scans) ||
         !sameScanLane(jobs, state.jobs?.revision, scanStamp(lanes.scan)) ||
         jobs.feeder_revision !== state.jobs?.feeder_revision ||
@@ -732,7 +783,7 @@ $("feed-ack").onclick = () => {
     renderFeedRecovery();
     return;
   }
-  if (preparedRescan?.request_id === pass.request_id) delete preparedRescan.job;
+  if (preparedRescan && preparedRescan.request_id === pass.request_id) delete preparedRescan.job;
   if (guidedJob?.request_id === pass.request_id) guidedJob = null;
   feedRecovery = null;
   updateScanMode();
@@ -742,7 +793,7 @@ $("feed-ack").onclick = () => {
 };
 
 // A front always starts a card. Never infer that the second file is the back of the first.
-function setPhotos(next) {
+function setPhotos(next: PhotoPair[]) {
   const files = next.flatMap(item => item.back ? [item.front, item.back] : [item.front]);
   const bad = files.find(file => !file.size || !(file.type ? /^image\/(jpeg|png)$/i.test(file.type) : /\.(jpe?g|png)$/i.test(file.name)));
   if (bad) return addError("Choose a JPG or PNG file. “" + bad.name + "” could not be added.");
@@ -774,9 +825,9 @@ function setPhotos(next) {
   $("pair-photos").textContent = paired ? "Separate photos" : "Pair fronts and backs";
   $("more-photos").hidden = count >= 40;
 
-  function side(file, index, label) {
+  function side(file: File | undefined, index: number, label: string) {
     if (!file) return h("button", {type: "button", className: "add-back", ariaLabel: "Add back for card " + (index + 1),
-      onclick: () => { backTarget = photos[index]; $("back-file").click(); }}, "+ Add back");
+      onclick: () => { backTarget = photos[index] ?? null; $("back-file").click(); }}, "+ Add back");
     const src = URL.createObjectURL(file);
     previewUrls.push(src);
     return h("div", {className: "photo-side"},
@@ -798,14 +849,14 @@ function setPhotos(next) {
   gateIntake();
 }
 
-function addFronts(files) {
-  if (files.length && !$("choose-photos").disabled) setPhotos(photos.concat(Array.from(files, front => ({front}))));
+function addFronts(files: FileList | null | undefined) {
+  if (files?.length && !$("choose-photos").disabled) setPhotos(photos.concat(Array.from(files, front => ({front}))));
 }
 
-function readPhoto(file) {
+function readPhoto(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
+    reader.onload = () => typeof reader.result === "string" ? resolve(reader.result) : reject(new Error("Could not read the photo."));
     reader.onerror = () => reject(new Error("Could not read “" + file.name + "”. Choose the file again."));
     reader.readAsDataURL(file);
   });
@@ -813,10 +864,10 @@ function readPhoto(file) {
 
 $("prepared-cancel").onclick = clearPreparedRescan;
 $("photo-second").addEventListener("change", () => { clearPhotoCheck(); gateIntake(); });
-for (const toggle of /** @type {const} */ (["photo-second", "second"])) $(toggle).addEventListener("change", () => {
+for (const toggle of ["photo-second", "second"] as const) $(toggle).addEventListener("change", () => {
   if (preparedRescan && !$(toggle).checked) clearPreparedRescan();
 });
-function rescanFields(second, target = preparedRescan) {
+function rescanFields(second: boolean, target: RescanTarget | null = preparedRescan): RescanFields {
   if (!second || !target) return {};
   const {id, stamp, code, step} = target;
   return {rescan_target: id, rescan_stamp: stamp, rescan_code: code, ...(step && {rescan_step:step})};
@@ -824,12 +875,16 @@ function rescanFields(second, target = preparedRescan) {
 
 // Keep protected files and their declaration together on the verified server.
 // After sign-in, only a new user action can check the destination and submit again.
-const sendImport = (path, body) => requestJSON(path, {method:"POST", redirect:"error",
-  headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+function sendImport(path: "/api/capture/check", body: object): Promise<{items: CaptureItem[]}>;
+function sendImport(path: string, body: object): Promise<ImportReceipt>;
+function sendImport(path: string, body: object) {
+  return requestJSON(path, {method:"POST", redirect:"error",
+    headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+}
 
 // A photo upload may already have a box before the library fills in the
 // controls. Keep that destination and reject changes while files are read.
-function guardImport(source, batch, second, protectedImages) {
+function guardImport(source: AddSource, batch: string, second: boolean, protectedImages: boolean) {
   const displayedBox = $("batch").value.trim(), target = preparedRescan, library = state.home?.source?.key;
   const files = fileSelection(source);
   const root = state.library, single = $("single").checked;
@@ -859,7 +914,7 @@ function guardImport(source, batch, second, protectedImages) {
   return check;
 }
 
-async function uploadPhotos(batch) {
+async function uploadPhotos(batch: string) {
   // Chosen while the page was still opening its library: they are for that one
   photoLibrary ??= state.home?.source?.key;
   if (photoLibrary !== state.home?.source?.key)
@@ -881,8 +936,7 @@ async function uploadPhotos(batch) {
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
   const upload = {batch, cards, upload_id: uploadKey.id, library_key: photoLibrary, preserve_sides: true, second_look: second, ...target};
-  /** @type {typeof upload & {protected?: true, check_before_add?: true}} */
-  const body = upload;
+  const body: typeof upload & {protected?: true; check_before_add?: true} = upload;
   if (throughPlastic) body.protected = true;
   await checkCaptureSupport(body);
   check();
@@ -900,10 +954,10 @@ async function uploadPhotos(batch) {
           return null;
         }
       } catch (error) {
-        if (error.status === 401 || disconnected()) throw error;
+        if (errorStatus(error) === 401 || disconnected()) throw error;
         // A failed advisory check must leave the selection and the ordinary upload path available.
         photoApproval = body.upload_id;
-        addError("Couldn’t check these photos. " + error.message + " You can still try adding them.");
+        addError("Couldn’t check these photos. " + errorMessage(error) + " You can still try adding them.");
         return null;
       } finally {
         checkingPhotos = false;
@@ -916,14 +970,14 @@ async function uploadPhotos(batch) {
   return sendImport(throughPlastic ? "/api/upload/v1" : "/api/upload", body);
 }
 
-function finishPhotos(job) {
+function finishPhotos(job: ImportReceipt | null) {
   if (uploadKey && job?.upload_id === uploadKey.id &&
-      (job.already_added || (job.state === "done" && job.step !== "stopped"))) setPhotos([]);
+      (existingUpload(job) || (job.state === "done" && job.step !== "stopped"))) setPhotos([]);
 }
 
 // An accepted request can still fail before the feeder picks up the first page.
 // Keep the chosen copy and 600 dpi until this job adds it or transfers it to saved scans.
-function finishPreparedScan(job) {
+function finishPreparedScan(job: WorkerJob | null) {
   if (!preparedRescan?.job || !job) return;
   if (preparedRescan.request_id && job.request_id !== preparedRescan.request_id) return;
   if (job.number !== preparedRescan.job) {
@@ -939,9 +993,9 @@ function finishPreparedScan(job) {
   }
 }
 
-function finishSecondLook(job, options) {
+function finishSecondLook(job: ImportReceipt, options: CaptureOptions) {
   if (!options.second_look) return;
-  if (preparedRescan && !job.already_added && job.number) {
+  if (preparedRescan && !existingUpload(job) && job.number) {
     preparedRescan.job = job.number;
     preparedRescan.request_id = job.request_id;
     finishPreparedScan(job);
@@ -949,7 +1003,7 @@ function finishSecondLook(job, options) {
   else { $("second").checked = false; updateScanMode(); }
 }
 
-async function addCards(source) {
+async function addCards(source: AddSource) {
   if (source !== addSource || disconnected() || busy("scan") || submitting || feedPosting || feedReview ||
       preparedRescan?.job || (source === "photos" && !photos.length)) return;
   const target = preparedRescan;
@@ -968,12 +1022,12 @@ async function addCards(source) {
   gateIntake();
   try {
     const guidedStep = preparedRescan?.step;
-    let job;
+    let job: ImportReceipt | null;
     if (source === "photos") {
       job = await uploadPhotos(batch);
       if (!job) return;
       finishPhotos(job);
-    } else if (source === "folder") {
+    } else {
       const second = $("second").checked, throughPlastic = protectedImport("folder");
       const check = guardImport("folder", batch, second, throughPlastic);
       const options = {batch, folder, single_sided: $("single").checked, second_look:second,
@@ -991,7 +1045,7 @@ async function addCards(source) {
     }
     store("batch", batch);
     store("source", source);
-    if (job.already_added) {
+    if (existingUpload(job)) {
       toast("These photos are already in your library.");
       if (!guidedStep && job.card_ids?.length) await openAdded(job.card_ids);
       else await refresh();
@@ -1004,16 +1058,16 @@ async function addCards(source) {
       followGuidedJob(job);
     }
   } catch (error) {
-    if (error.status === 401) {
+    if (errorStatus(error) === 401) {
       addError("Sign in, then review and submit the same selection. Your images are still selected.");
       tick(true);
-    } else if (source === "folder" && error.message.startsWith("Not a folder")) {
+    } else if (source === "folder" && errorMessage(error).startsWith("Not a folder")) {
       addError("Folder not found on the library computer. Check the path or choose Photos for files on this device.");
       $("folder").setAttribute("aria-invalid", "true");
       $("folder").focus();
     } else {
       addError(error instanceof TypeError && source === "photos"
-        ? "Couldn’t confirm the upload. Try again with the same selection to avoid adding it twice." : error.message);
+        ? "Couldn’t confirm the upload. Try again with the same selection to avoid adding it twice." : errorMessage(error));
     }
   } finally {
     submitting = false;
@@ -1059,25 +1113,28 @@ $("front-files").onchange = () => {
   input.value = "";
 };
 $("back-file").onchange = () => {
-  const input = $("back-file"), back = input.files[0];
-  if (back && photos.includes(backTarget)) setPhotos(photos.map(item => item === backTarget ? {...item, back} : item));
+  const input = $("back-file"), back = input.files?.[0];
+  if (back && backTarget && photos.includes(backTarget)) setPhotos(photos.map(item => item === backTarget ? {...item, back} : item));
   input.value = "";
 };
-$("pair-photos").onclick = () => setPhotos(photos.every(item => item.back)
-  ? photos.flatMap(item => [{front: item.front}, {front: item.back}])
-  : photos.filter((_, i) => i % 2 === 0).map((item, i) => ({front: item.front, back: photos[i * 2 + 1].front})));
+$("pair-photos").onclick = () => {
+  if (photos.every((item): item is Required<PhotoPair> => !!item.back))
+    return setPhotos(photos.flatMap(item => [{front: item.front}, {front: item.back}]));
+  if (photos.length % 2 || photos.some(item => item.back)) return;
+  setPhotos(photos.filter((_, i) => i % 2 === 0).map((item, i) => ({front: item.front, back: photos[i * 2 + 1]?.front})));
+};
 $("clear-photos").onclick = () => { setPhotos([]); $("choose-photos").focus(); };
 $("from-photos").ondragover = event => {
   event.preventDefault();
   $("from-photos").classList.add("dragging");
 };
 $("from-photos").ondragleave = event => {
-  if (!$("from-photos").contains(/** @type {Node | null} */ (event.relatedTarget))) $("from-photos").classList.remove("dragging");
+  if (!(event.relatedTarget instanceof Node && $("from-photos").contains(event.relatedTarget))) $("from-photos").classList.remove("dragging");
 };
 $("from-photos").ondrop = event => {
   event.preventDefault();
   $("from-photos").classList.remove("dragging");
-  addFronts(event.dataTransfer.files);
+  addFronts(event.dataTransfer?.files);
 };
 $("upload").onclick = () => addCards("photos");
 $("scan").onclick = () => addCards("feeder");

@@ -1,6 +1,11 @@
-const busy = lane => !!lanes[lane] && lanes[lane].state === "running";
+interface JobOptions {
+  batch?: string; card_ids?: string[]; lane?: JobLane; number?: number; request_id?: string; redo?: boolean; folder?: string;
+  source?: string; year?: string; brand?: string; sport?: string; token?: string; only_missing?: boolean;
+}
+
+const busy = (lane: JobLane) => lanes[lane]?.state === "running";
 // Older servers can attach handling instructions to a job. Preserve the diagnosis and any saved page counts.
-function jobMessage(job, text = job.message) {
+function jobMessage(job: WorkerJob, text = job.message) {
   if (!["scan","calibration"].includes(job.kind)) return text;
   const original = text || "";
   const retry = /^(?:please )?(?:try (?:scanning )?again|(?:press )?scan (?:feeder )?again|retry the scan(?! from files)|reload (?:the )?feeder|re[- ]?feed (?:this card|the cards)|feed the cards again)\b/i;
@@ -18,11 +23,11 @@ function jobMessage(job, text = job.message) {
     return detail;
   return (detail + " " + stop).trim();
 }
-const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
-const WORK_BUTTONS = /** @type {const} */ (["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
-  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"]);
+const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]] as const;
+const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
+  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"] as const;
 
-function waitingNote() {
+function waitingNote(): {text: string; tone?: string; action?: string} | null {
   const q = queue;
   if (!q || !q.cards || busy("work")) return null;
   const count = cardsOf(q.cards);
@@ -33,33 +38,33 @@ function waitingNote() {
     const reason = held.length ? " for the " + held.join(" and ") : "";
     return {tone: "warned", text: `${count} waiting${reason}.${again}`, action: "Try now"};
   }
-  const steps = [["measure", "measurement"], ["read", "identification"], ["grade", "AI grading"]]
+  const steps = ([["measure", "measurement"], ["read", "identification"], ["grade", "AI grading"]] as const)
     .filter(([step]) => q.waiting?.[step]);
-  const detail = steps.length === 1 && q.waiting[steps[0][0]] === q.cards ? " for " + steps[0][1]
-    : steps.length ? " · " + steps.map(([step, label]) => q.waiting[step].toLocaleString() + " for " + label).join(", ") : "";
+  const detail = steps.length === 1 && steps[0] && q.waiting[steps[0][0]] === q.cards ? " for " + steps[0][1]
+    : steps.length ? " · " + steps.map(([step, label]) => (q.waiting[step] || 0).toLocaleString() + " for " + label).join(", ") : "";
   const waiting = count + " waiting" + detail + ".";
   if (q.state === "paused") return {text: waiting};
   if (q.state === "queued") return {tone: "", text: waiting, action: "Run now"};
   return null;
 }
 
-function laneRow(lane) {
+function laneRow(lane: JobLane) {
   const job = lanes[lane], running = busy(lane);
   // A deliberately paused queue belongs with its controls in Tools. Keep active jobs and problems visible.
   const note = lane === "work" && queue?.state !== "paused" ? waitingNote() : null;
   // A go that ended by leaving cards unread has said no more than the line of the cards that wait says, and
   // what it said of the reader may no longer be so: that line stands for it
   const stoodFor = !!note && !!job && job.kind === "pipeline" && job.state === "done" && !!job.problem;
-  const stamp = job?.request_id ? job.number + " " + job.request_id : job?.number;
+  const stamp = job?.request_id ? job.number + " " + job.request_id : job?.number ?? 0;
   const show = !!job && !stoodFor && (running || stamp !== dismissedJobs[lane]);
   if (!show && !note) return null;
   const failed = show && job.state === "failed", warned = show && job.state === "done" && !!job.problem;
   const stopped = show && job.state === "done" && job.step === "stopped";
-  const tone = failed ? "failed" : warned || stopped || (!show && note.tone) ? "warned" : running ? "running" : "quiet";
+  const tone = failed ? "failed" : warned || stopped || (!show && note?.tone) ? "warned" : running ? "running" : "quiet";
   const pipeline = show && job.kind === "pipeline";
   const other = feedRecovery && !isFeedReceipt(job, feedRecovery);
   const importLabel = job?.load_id ? "Saved scans" : "Folder import";
-  const kicker = lane === "scan" ? (other ? "Other job · " : "") + ({upload:"Photo upload", import:importLabel}[job.kind] || "Scanner")
+  const kicker = lane === "scan" ? (other ? "Other job · " : "") + (job?.kind === "upload" ? "Photo upload" : job?.kind === "import" ? importLabel : "Scanner")
     : !show || pipeline ? "Label & score" : job.name;
   const row = h("div", { className: "lane " + tone },
     running ? h("div", { className: "spinner" }) : h("span", { className: "dot " + (failed ? "crimson" : tone === "warned" ? "amber" : "emerald") }));
@@ -75,14 +80,15 @@ function laneRow(lane) {
     const text = running ? lost || (lane === "scan" ? `${job.name}: ${stepLine(job)}` : stepLine(job))
       : failed ? "Failed: " + jobMessage(job) : (jobMessage(job) || job.name).replaceAll("; ", " · ");
     const line = h("div", { className: "lane-text" }, text);
-    if (job.quality_review)
-      line.append(centerButton("Review scans", () => showLoadCheck(job.quality_review), "primary"));
-    if (job.state === "done" && job.card_ids?.length) {
-      line.append(h("button", {type: "button", className: "small primary", onclick: () => openAdded(job.card_ids)},
-        state.home?.inbox ? "Review import" : job.card_ids.length === 1 ? "View card" : "View added cards"));
+    const {quality_review, card_ids, run_id} = job;
+    if (quality_review)
+      line.append(centerButton("Review scans", () => showLoadCheck(quality_review), "primary"));
+    if (job.state === "done" && card_ids?.length) {
+      line.append(h("button", {type: "button", className: "small primary", onclick: () => openAdded(card_ids)},
+        state.home?.inbox ? "Review import" : card_ids.length === 1 ? "View card" : "View added cards"));
     }
-    if (job.state === "done" && job.run_id)
-      line.append(h("button", {type: "button", className: "small", onclick: () => openRun(job.run_id)}, "Review results"));
+    if (job.state === "done" && run_id)
+      line.append(h("button", {type: "button", className: "small", onclick: () => openRun(run_id)}, "Review results"));
     body.append(line);
     if (running && pipeline) {
       // the steps of the go, with the one that it is at
@@ -131,20 +137,22 @@ function laneRow(lane) {
 }
 
 // The strip is only drawn anew when what it shows has changed: an open log stays open, a selection stays
-function renderActivity(force) {
+function renderActivity(force?: boolean) {
   const shown = JSON.stringify([lanes, queue, dismissedJobs, pollErrors >= 3, feedRecovery?.request_id]);
   if (!force && shown === activityShown) return;
   // (a running job moves on every second, also while its Stop is being pressed)
   if (!force && held) return unlessHeld(renderActivity);
   activityShown = shown;
-  const strip = $("activity"), rows = ["scan", "work"].map(laneRow).filter(Boolean);
-  const kept = strip.matches(":focus-within") === true && document.activeElement.closest(".lane");
+  const strip = $("activity"), rows = (["scan", "work"] as const).map(laneRow).filter(row => !!row);
+  const kept = strip.matches(":focus-within") === true && document.activeElement?.closest(".lane");
   const row = kept && rows.find(other => other.dataset.job === kept.dataset.job);
   // A button that has the keyboard, as Stop may, keeps it: the rest of the strip is renewed around it
-  if (row && kept.lastChild.contains(document.activeElement) && kept.lastChild.textContent === row.lastChild.textContent) {
+  const body = row && row.querySelector(".lane-body");
+  if (kept && row && body && row.children[0] && kept.children[0] && kept.children[1] &&
+      kept.lastChild?.contains(document.activeElement) && kept.lastChild.textContent === row.lastChild?.textContent) {
     kept.className = row.className;
     kept.replaceChild(row.children[0], kept.children[0]);
-    kept.replaceChild(row.querySelector(".lane-body"), kept.children[1]);
+    kept.replaceChild(body, kept.children[1]);
     for (const other of [...strip.children]) if (other !== kept) other.remove();
     strip.prepend(...rows.slice(0, rows.indexOf(row)));
     strip.append(...rows.slice(rows.indexOf(row) + 1));
@@ -157,14 +165,14 @@ function gate() {
   gateCalibration();
   gateIntake();
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
-  for (const id of /** @type {const} */ (["auto", "auto2", "notify"])) $(id).disabled = disconnected();
+  for (const id of ["auto", "auto2", "notify"] as const) $(id).disabled = disconnected();
   renderPipeline();
 }
 
 // Take in what the server says of its jobs and of the cards that wait. Returns whether the cards have to
 // be fetched anew: a job has ended or begun, or another number of cards waits
-let workLibrary = null;
-function adopt(jobs) {
+let workLibrary: string | null = null;
+function adopt(jobs: JobReport) {
   if (!validEnvelope(jobs)) {
     cancelFeedReview(changedPass);
     interruptFeed();
@@ -182,8 +190,8 @@ function adopt(jobs) {
   // Require updated cards on its terminal poll or replacement without claiming the receipt.
   const work = lanes.work, shown = state.jobs?.work;
   const terminalRead = work?.kind === "identities" && work.state !== "running" &&
-    (!sameWorkJob(work, prior) || prior.state !== work.state) &&
-    (!sameWorkJob(work, shown) || shown.state !== work.state);
+    (!sameWorkJob(work, prior) || prior?.state !== work.state) &&
+    (!sameWorkJob(work, shown) || shown?.state !== work.state);
   const replacedRead =
     (prior?.kind === "identities" && prior.state === "running" && !sameWorkJob(work, prior)) ||
     (shown?.kind === "identities" && shown.state === "running" && !sameWorkJob(work, shown));
@@ -238,8 +246,8 @@ function renderConnection() {
 }
 
 // A successful jobs poll alone cannot recover the library if the previous state request failed.
-const passRunning = job => job?.state === "running" && ["scan", "calibration"].includes(job.kind);
-let refreshPending = false, polling = null;
+const passRunning = (job: WorkerJob | null) => job?.state === "running" && ["scan", "calibration"].includes(job.kind);
+let refreshPending = false, polling: object | null = null;
 function deferPassRefresh() {
   // A pending snapshot from another action may still show the previous job.
   if (stateRequest > appliedRequest) appliedRequest = ++stateRequest;
@@ -258,8 +266,8 @@ async function tick(retry = false) {
     let read = retry || disconnected() || (refreshPending && !passRunning(lanes.scan));
     if (!read) {
       const session = macSession;
-      const jobs = await api("/api/jobs");
-      await new Promise(unlessHeld);   // (it moves on what is said in the dialogs, next to their buttons)
+      const jobs: JobReport = await api("/api/jobs");
+      await new Promise<void>(unlessHeld);   // (it moves on what is said in the dialogs, next to their buttons)
       if (polling !== poll || session !== macSession) return;
       const wasRunning = passRunning(lanes.scan);
       const changed = adopt(jobs);
@@ -297,7 +305,7 @@ $("reconnect").onclick = async () => {
   $("reconnect").disabled = true;
   try { await tick(true); } finally { $("reconnect").disabled = false; }
 };
-function trackJob(job) {
+function trackJob(job: WorkerJob) {
   if (job?.lane === "scan" && passRunning(job)) {
     // A receipt supersedes any idle poll or library response already in flight.
     // Let the next jobs poll start even if the old read has not returned.
@@ -325,13 +333,13 @@ function trackJob(job) {
   if (job?.state === "done") refresh().catch(() => { refreshPending = true; });
   pollTimer = setTimeout(tick, 500);
 }
-async function run(path, options) {
+async function run(path: string, options: JobOptions) {
   try {
     const stopping = path === "/api/cancel" && options?.lane === "work";
     const shown = lanes.work;
-    if (stopping && (!busy("work") || shown.number !== options.number || shown.request_id !== options.request_id))
+    if (stopping && (!busy("work") || !shown || shown.number !== options.number || shown.request_id !== options.request_id))
       return false;
-    const receipt = await api(path, options);
+    const receipt: WorkerJob = await api(path, options);
     if (stopping) {
       // A poll can publish newer progress, finish this run or replace it while
       // Stop is pending. Acknowledging Stop must never undo that update.
@@ -341,14 +349,14 @@ async function run(path, options) {
     trackJob(receipt);
     return true;
   } catch (error) {
-    toast(error.message);
+    toast(errorMessage(error));
     return false;
   }
 }
 // A second click must confirm the same box in the same library, even after a background refresh.
-function confirmed(button, action) {
+function confirmed(button: HTMLButtonElement, action: (batch: string) => void) {
   const label = button.textContent;
-  let pending, timer;
+  let pending: string | undefined, timer: number | undefined;
   const reset = () => {
     clearTimeout(timer);
     pending = undefined;
@@ -398,7 +406,7 @@ function renderPipeline() {
   $("staletext").textContent = stale ? cardsOf(stale) + (stale === 1 ? " has" : " have") + " older measurements." : "";
   const cards = (state.cards || []).filter(card => !scope || card.batch === scope);
   const kept = cards.filter(card => !isRescan(card));
-  const count = number => number.toLocaleString();
+  const count = (number: number) => number.toLocaleString();
   const fronts = cards.filter(card => card.front_file && !card.protection);
   const eligible = kept.filter(canBatchAIGrade);
   const waits = {
@@ -418,7 +426,7 @@ function renderPipeline() {
     grade: `${count(kept.filter(hasAIGrade).length)} graded`
   };
   const reader = state.reader || {}, graderNow = state.grader || {};
-  const servers = {
+  const servers: Partial<Record<typeof PIPE_STEPS[number][0], [string, string] | null>> = {
     read: local || reader.reachable == null ? null : reader.reachable ? ["emerald", "card reader ready"] : ["crimson", "card reader offline"],
     grade: graderNow.reachable == null ? null : graderNow.reachable ? ["emerald", "AI grader ready"] : ["crimson", "AI grader offline"]
   };
@@ -427,7 +435,7 @@ function renderPipeline() {
     const now = !!job && job.step === step;
     $("pstep-" + step).className = "pstep" + (now ? " now" : "");
     const parts = [h("span", { className: "pdone" }, done[step])];
-    if (step in waits) parts.push(waits[step]
+    if (step !== "price") parts.push(waits[step]
       ? h("span", { className: "pill warn" }, h("b", {}, count(waits[step])), " waiting")
       : h("span", { className: "pill good" }, "none waiting"));
     if (servers[step]) parts.push(h("span", { className: "pserver" }, h("span", { className: "dot " + servers[step][0] }), servers[step][1]));
@@ -463,23 +471,23 @@ confirmed($("identifyall"), batch => run("/api/identify", { redo: true, batch })
 $("tbatch").addEventListener("change", renderPipeline);
 $("reader-check").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
-for (const [id, name] of /** @type {const} */ ([["readerurl", "reader_url"], ["readermodel", "reader_model"]]))
+for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]] as const)
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
 $("grader-check").onclick = () => checkGrader(true);
 $("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
 $("assess").onclick = () => previewMeasurements("waiting", {batch: $("tbatch").value});
 $("assessall").onclick = () => previewMeasurements("all", {batch: $("tbatch").value});
-function needsAIGrade(card) {
+function needsAIGrade(card: CardView) {
   return !card.ai_grade || !Object.keys(card.ai_prob_map || {}).length;
 }
-function gradeBatch(batch, redo = false) {
+function gradeBatch(batch: string, redo = false) {
   if (!state.cards.some(card => (!batch || card.batch === batch) && canBatchAIGrade(card) && (redo || needsAIGrade(card)))) return;
   return run("/api/ai_grade", redo ? { batch, redo } : { batch });
 }
 $("aigrade").onclick = () => gradeBatch($("tbatch").value);
 confirmed($("aigradeall"), batch => gradeBatch(batch, true));
 $("remeasureall").onclick = () => previewMeasurements("stale", {batch: $("tbatch").value || undefined});
-function lookUpPrices(batch, redo) {
+function lookUpPrices(batch: string, redo: boolean) {
   return run(batch ? "/api/prices/box" : "/api/prices", { batch, redo });
 }
 $("prices").onclick = () => lookUpPrices($("tbatch").value, false);
@@ -487,9 +495,9 @@ confirmed($("pricesall"), batch => lookUpPrices(batch, true));
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });
 $("fetchapi").onclick = () => run("/api/prices/api", { token: $("pctoken").value, only_missing: $("pconlymissing").checked, redo: false, batch: $("tbatch").value });
 $("backup").onclick = () => { store("backupto", $("backupto").value.trim()); run("/api/backup", { folder: $("backupto").value }); };
-for (const [id, name] of /** @type {const} */ ([["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]]))
+for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]] as const)
   $(id).addEventListener("change", () => setting(name, Number($(id).value) || 0));
-for (const id of /** @type {const} */ (["auto", "notify"])) $(id).addEventListener("change", () => setting(id, $(id).checked));
+for (const id of ["auto", "notify"] as const) $(id).addEventListener("change", () => setting(id, $(id).checked));
 $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked));
 $("aside").ontoggle = renderAside;
 $("closer").ontoggle = renderCloser;
@@ -500,6 +508,7 @@ for (const [button, icon] of Object.entries({
 const tabButtons = Array.from(document.querySelectorAll("#tabs button"));
 tabButtons.forEach((button, index) => {
   const name = button.dataset.tab;
+  if (!name) return;
   button.id = "tab-" + name;
   button.setAttribute("aria-controls", "view-" + name);
   $("view-" + name).setAttribute("role", "tabpanel");
@@ -507,11 +516,12 @@ tabButtons.forEach((button, index) => {
   button.onclick = () => showTab(name);
   button.onkeydown = event => {
     const end = tabButtons.length;
-    const next = {ArrowLeft: (index + end - 1) % end, ArrowRight: (index + 1) % end, Home: 0, End: end - 1}[event.key];
+    const keys: Record<string, number> = {ArrowLeft: (index + end - 1) % end, ArrowRight: (index + 1) % end, Home: 0, End: end - 1};
+    const next = keys[event.key];
     if (next === undefined || event.metaKey || event.ctrlKey || event.altKey) return;
     event.preventDefault();
-    tabButtons[next].click();
-    tabButtons[next].focus();
+    tabButtons[next]?.click();
+    tabButtons[next]?.focus();
   };
 });
 $("lightboxclose").onclick = () => $("lightbox").close();
@@ -552,7 +562,7 @@ $("lightboxstage").addEventListener("pointerup", event => {
 $("remeasure").onclick = remeasureCard;
 
 for (const btn of document.querySelectorAll("#viewmode button"))
-  btn.onclick = () => setDisplayMode(btn.dataset.mode);
+  btn.onclick = () => { if (btn.dataset.mode) setDisplayMode(btn.dataset.mode); };
 $("selecttoggle").onclick = () => toggleSelectMode();
 $("filter-toggle").onclick = () => {
   const open = $("filter-toggle").getAttribute("aria-expanded") !== "true";
@@ -585,8 +595,8 @@ document.addEventListener("keydown", event => {
   }
   if ($("missing").open) return;
   if (!selected || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-  const active = /** @type {FormField | null} */ (document.activeElement);
-  const typing = active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName);
+  const active = document.activeElement;
+  const typing = isFormField(active);
   if (event.key === "Escape") typing ? active.blur() : closeDetail();
   // (a box that was ticked with the mouse keeps the keyboard, but nothing is typed in it)
   else if (typing && active.type !== "checkbox") return;

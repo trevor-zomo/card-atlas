@@ -23,6 +23,9 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   ai_probs: string; condition_note: string; corners_seen: string; back_corners_seen: string;
   worth_grading: boolean; long_shot: boolean; closer_look: string; set_aside: string;
   judged_grade: string; judged_price: string; grading_note: string; submission_eligible: boolean;
+  value: string; centring_grade: string; grading_status: string; feeder_hold?: string;
+  [price: `price_psa${number}`]: string;
+  ai_prob_map: Record<string, number>;
   review_summary?: {reason: string};
 }
 interface ActivityEntry {
@@ -87,17 +90,36 @@ interface LibraryHome {
   grading_center: {count: number};
 }
 interface ScannerDevice {device: string; preferred: boolean; label?: string}
-interface WorkerJob extends JobProgress { state: string; kind: string; load_id?: string; quality_review?: CaptureReview }
-interface ServiceStatus { reachable: boolean | null }
+type JobLane = "scan" | "work";
+interface WorkerJob extends JobProgress {
+  lane: JobLane; state: string; kind: string; name: string; started_at: string;
+  number: number; request_id?: string; message: string; problem: string; cancellable: boolean;
+  load_id?: string; run_id?: string; card_ids?: string[]; quality_review?: CaptureReview;
+  library_key?: string; already_added?: false; upload_id?: string; automatic?: boolean; saved_scan?: string;
+}
+interface QueueStatus extends QueueProgress {
+  cards: number; state: string; waiting: Readonly<Record<string, number>>; retry_in?: number | null;
+}
+interface JobLanes {scan: WorkerJob | null; work: WorkerJob | null}
+interface JobReport extends JobLanes {queue?: QueueStatus; revision: string; feeder_revision: string}
+interface ServiceStatus {reachable: boolean | null; url: string; model: string; checked_at: string; detail: string}
 interface AtlasState {
   library: string; cards: CardView[]; sets: CollectionSet[]; home: LibraryHome;
   scanner: boolean; mac_reader_only: boolean; reader: ServiceStatus; grader: ServiceStatus;
   activity: {cursor: number; added: number; edits: number; items: ActivityEntry[]};
-  rescan_session: {version: string; current?: {card_id: string; message: string}} | null;
+  rescan_session: {version: string; step: string; current?: {card_id: string; message: string; phase: string; feeder_allowed: boolean}} | null;
   failed_scans: SavedScan[]; scan_repairs: {card_id: string; kind: string; reason: string}[];
-  queue: QueueProgress & {cards: number; state: string};
+  queue: QueueStatus; jobs: JobReport;
+  stale_measurements: number; stale_by_batch: Record<string, number>;
+  defaults: {resolution: number; url: string; model: string; grader_url: string; grader_model: string};
+  settings: {fee: number; min_gain: number; keep_value: number; auto: boolean; notify: boolean;
+    reader_url: string; reader_model: string; grader_url: string};
+  identity_queue: {local_reader?: boolean; confirmed: number; items: SharedScan[]};
+  set_aside_scans: SavedScan[];
 }
-interface SavedScan { name: string; review_load_id: string; protected?: boolean }
+interface SavedScan {
+  pages: number; incomplete: number; unassigned: number; missing: number; revision?: string; review_required?: boolean;
+  name: string; review_load_id: string; protected?: boolean }
 interface PilotEvidence {
   name: string; load_id: string; expected_positions: number; review_only: boolean; protected?: boolean;
   issue?: string; recovery_issue?: string; version?: number; library_key?: string; source_revision?: string;

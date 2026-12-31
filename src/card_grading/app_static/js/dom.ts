@@ -27,3 +27,10 @@ function h(tag: string, props: object | null = null, ...children: (PageChild | r
   }
   return node;
 }
+function errorStatus(error: unknown): number | undefined {
+  return error && typeof error === "object" && "status" in error && typeof error.status === "number"
+    ? error.status : undefined;
+}
+function isFormField(element: Element | null): element is FormField {
+  return !!element && /^(INPUT|TEXTAREA|SELECT)$/.test(element.tagName);
+}
