@@ -292,10 +292,14 @@ def _dark_border_fields(face: BorderAnalysis, border: np.ndarray,
     backing = _backing_colour(face.pixels, border, dpi, dark=True)
     if backing is None or np.abs(backing - border).max() < 2 * TOLERANCE:
         return None
+    return _dark_ink_fields(face, max(float(border.max()) + TOLERANCE, 60.0))
+
+
+def _dark_ink_fields(face: BorderAnalysis, mark_floor: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Map a verified dark border to stock and mark fields. The backing gate stays with the caller."""
     light, cool = _light_and_cool(face)
     uncoloured = np.clip((2.0 * COLOUR_MIN - face.spread.astype(np.float32)) / COLOUR_MIN, 0.0, 1.0)
     field = 2.0 * TOLERANCE * light * cool * uncoloured
-    mark_floor = max(float(border.max()) + TOLERANCE, 60.0)
     marked = (face.brightest >= mark_floor).astype(np.float32) * (2.0 * TOLERANCE)
     return field, marked, field
 

@@ -134,6 +134,24 @@ The JSON reports median milliseconds per batch. Compare `source_sha256`, pair co
 
 Replay uses the automatic flags produced by a fresh import. It cannot recover a manual review decision from a different library. A matching fingerprint confirms repeatability of the inputs to grading. It does not verify the model's accuracy.
 
+### Optional Apple and Bun comparisons
+
+Run the Apple checks on macOS with Xcode command-line tools and a Metal device. Keep saved pages, guide exports, image pairs and model inputs private. Nothing in the packaged app loads the experimental library or the compiled Bun tools.
+
+```bash
+python scripts/benchmark_apple.py "/path/to/saved/run" --repeats 3
+swift build --package-path apple --build-tests
+python scripts/benchmark_coreml.py "/path/to/private/pairs.json"
+python -m card_grading.offline --library /path/to/library-copy --output /tmp/guide.json
+bun frontend/benchmark-guide.mjs /tmp/guide.json 9
+```
+
+The pixel benchmark builds a temporary native library. It compares RGB conversion, grayscale, backing distances and the stock and mark fields used by corner assessment. Metal timings include copies and synchronization. The replay substitutes faster, matching kernels for the complete import and measurement run and checks the original output hashes. Check the call counts. A field that never runs in a batch has no effect on that timing. The command fails on any mismatch.
+
+The Core ML check additionally needs `coremltools` in an isolated Python environment. Give it a JSON array with one object per distinct physical card, for example `{"gallery":"a/front.jpg","probe":"a/rescan.jpg"}`. Use at least two cards, with a separately captured image for each probe. Paths must stay inside the sample folder. The tool compares a Core ML nearest-neighbor model against the app's Vision feature prints. It also compares the nine-logit ordinal decoder with the training code. Supply frozen predictions with `--logits predictions.npy --temperature 1.0` (a finite N × 9 array) or use the default test vectors. This measures retrieval and probability decoding. Image-grader accuracy requires the separate trained checkpoint and a labeled test set. Allowing all compute units does not identify which one handled a prediction.
+
+The Bun comparison runs the browser's checklist lookup as a standalone command. It checks complete result pages across source, compiled bytecode and experimental ahead-of-time builds. It rotates process order and reports median startup-inclusive time and executable sizes after warm-up. Browser worker timings must be measured separately.
+
 ### Timing the library and checklist
 
 Run the first command for a self-contained smoke test. Use the second on the same idle library before and after a change to measure a realistic workload.
