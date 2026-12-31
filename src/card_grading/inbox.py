@@ -53,12 +53,12 @@ def _task(row, identity, check, record):
     return None
 
 
-def _issues(library, rows, identities, checks, records, *, shared_keys=None):
+def _issues(library, rows, identities, checks, records, *, shared_keys=None, versions=None):
     deferred = dict(catalogue.review_data(library, "SELECT card_id, issue FROM inbox_later"))
     pending = {i["card_id"]: i for i in identities["items"]}
     problems = {i["card_id"]: i for i in checks}
     shared_keys = identity_review.review_notices(library, rows) if shared_keys is None else shared_keys
-    for row in rows:
+    for index, row in enumerate(rows):
         cid = row["card_id"]
         identity = pending.get(cid, {})
         task = _task(row, identity, problems.get(cid, {}), records.get(cid, {}))
@@ -77,7 +77,8 @@ def _issues(library, rows, identities, checks, records, *, shared_keys=None):
                          row.get("image_revision"), identity.get("version"), row.get("measurement_revision")])
         by_identity = identity.get("status") == "later" and not (notice and notice.direct)
         later = by_identity or deferred.get(cid) == issue
-        version = _digest([activity.version(row), issue, later])
+        saved = versions[index] if versions is not None else activity.version(row)
+        version = _digest([saved, issue, later])
         shown = {"card_id": cid, "kind": kind, "reason": reason, "target_id": target, "later": later,
                  "version": version}
         if notice:
@@ -113,8 +114,9 @@ def _resume(bookmark, loads, items):
     return scope, "", ""
 
 
-def view(library, rows, cards, identities, checks, records, loads, *, shared_keys=None):
-    items = [i for i, _, _ in _issues(library, rows, identities, checks, records, shared_keys=shared_keys)]
+def view(library, rows, cards, identities, checks, records, loads, *, shared_keys=None, versions=None):
+    items = [i for i, _, _ in _issues(library, rows, identities, checks, records,
+                                      shared_keys=shared_keys, versions=versions)]
     # Scan repair already puts contradictions in the checklist ahead of ambiguous readings.
     repair_order = {item["card_id"]: n for n, item in enumerate(checks)}
     items.sort(key=lambda i: (i["later"], ORDER.index(i["kind"]), repair_order.get(i["card_id"], 0)))

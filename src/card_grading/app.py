@@ -454,7 +454,36 @@ class CardApp(CardOpsMixin, PipelineMixin):
         for view in cards:
             if other := comparisons.get(view["card_id"]):
                 view["same_files_as"] = other
-        return cards, records, identities, rescans, checks, notices, holds, price_issues, shared
+        kept = [row for row in copies.rows if duplicates.original(row)]
+        inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
+                     for row in copies.rows]
+        try:
+            held = sets.inventory(inventory, sets.load_checklist(self.library))
+        except sets.SetError:
+            held = None  # Retry the next time, even if the library revision is unchanged.
+        away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
+        totals = {"cards": len(kept), "value": money(sum(worth(r) for r in inventory if duplicates.original(r)))}
+        outgoing = submission([prices.checked_quote(row, price_issues) for row in kept if row["card_id"] not in away],
+                              settings["fee"], holds, photos=photo_groups(rows),
+                              conflicts={v["card_id"] for v in cards if v.get("grading_conflict")})
+        stale_ids = measurement_review.review_ids(self.library, rows, records, holds)
+        stale = Counter(row.get("batch", "") for row in kept if row["card_id"] in stale_ids)
+        # Only remember eligibility, never a running queue or the contents of a worker's retry list.
+        candidates = self.waiting(rows, holds=holds, shared=shared, all_candidates=True)
+        indices = {id(row): i for i, row in enumerate(rows)}
+        eligible = {step: tuple(indices[id(row)] for row in group) for step, group in candidates.items()}
+        return cards, library_state.Review(records, identities, rescans, checks, notices, holds, price_issues, shared,
+                                           eligible, totals, outgoing, dict(stale), held)
+
+    def _display_waiting(self, rows: list[dict], eligible: dict[str, tuple[int, ...]]) -> dict[str, list[dict]]:
+        """Apply live worker decisions to the display only. The pipeline always reads its own candidates."""
+        pending = {}
+        for step, positions in eligible.items():
+            if step == STEP_PRICE and not self._price_retry.is_file():
+                continue
+            skipped = self._gave_up.get(step, ())
+            pending[step] = [rows[i] for i in positions if rows[i]["card_id"] not in skipped]
+        return pending
 
     def state(self, *, changes: library_state.CardChanges | None = None, base: str = "") -> dict:
         # Sample before reading. A concurrent edit can cause an extra refresh but can
@@ -469,7 +498,6 @@ class CardApp(CardOpsMixin, PipelineMixin):
         groups = load_history._groups(self.library, rows)
         settings, places = self.settings(), load_places(rows, self.library, groups=groups)
         copies = copy_positions.Inventory(self.library, rows)
-        kept = [row for row in copies.rows if duplicates.original(row)]
         key = library_state.display_key(self.library, revision, guide_version, settings, rows, files=files)
         cached = self._display.get(key)
         if cached is not None:
@@ -477,18 +505,13 @@ class CardApp(CardOpsMixin, PipelineMixin):
         else:
             fingerprints = None
             projection = self._display_cards(rows, settings, places, copies)
-            if key is not None:
+            if key is not None and projection[1].sets is not None:
                 current, files = self._library_snapshot()
                 if revision == current and key == library_state.display_key(
                         self.library, current, guide_version, settings, rows, files=files):
                     fingerprints = self._display.store(key, projection)
-        cards, records, identities, rescans, checks, notices, holds, price_issues, shared = projection
-        inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
-                     for row in copies.rows]
-        try:
-            held = sets.inventory(inventory, sets.load_checklist(self.library))
-        except sets.SetError:
-            held = []
+        cards, review = projection
+        identities, rescans, checks = review.identities, review.rescans, review.checks
         try:
             db_stats = pricedb.stats(self.library, cache=self._price_stats)
         except pricedb.PriceDbError:
@@ -498,20 +521,21 @@ class CardApp(CardOpsMixin, PipelineMixin):
             local_reader.annotate(self, identities, rows, settings)
             local_reader.offer_rescans(self.library, rows, rescans)
             identities["mac_reader_only"] = self.mac_reader_only
-        away = {view["card_id"] for view in cards if view["grading_status"] == "submitted"}
         session = guided.view(self.library, rows)
         home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=notices)
-        waiting = self.waiting(rows, holds=holds, shared=shared)
+        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=review.notices)
+        waiting = self._display_waiting(rows, review.eligible)
         home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
+        # The card views already carry the saved row versions in catalogue order.
+        # Copy plans can project a different position. Bind those directly to the stored rows.
+        versions = None if copies.plans or copies.blocked else [card["edit_version"] for card in cards]
         home["inbox"] = inbox.view(
-            self.library, rows, cards, identities, checks, requests, home["loads"], shared_keys=notices)
+            self.library, rows, cards, identities, checks, requests, home["loads"],
+            shared_keys=review.notices, versions=versions)
         home["quick_review"] = quick_review.summary(self.library)
         home["grading_center"] = grading_center.summary(self.library)
-        home["storage"] = storage.view(cards, home["inbox"], rescans, records)
-        stale_ids = measurement_review.review_ids(self.library, rows, records, holds)
-        stale = Counter(row.get("batch", "") for row in kept if row["card_id"] in stale_ids)
+        home["storage"] = storage.view(cards, home["inbox"], rescans, review.records)
         state = {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
@@ -528,16 +552,13 @@ class CardApp(CardOpsMixin, PipelineMixin):
             "reader": self.reader_state(),
             "grader": self.grader_state(),
             # what the library holds (a rescan is no further card), and what the cards to send in come to
-            "totals": {"cards": len(kept), "value": money(sum(worth(r) for r in inventory if duplicates.original(r)))},
-            "submission": submission([prices.checked_quote(row, price_issues) for row in kept
-                                      if row["card_id"] not in away], settings["fee"], holds,
-                                     photos=photo_groups(rows),
-                                     conflicts={v["card_id"] for v in cards if v.get("grading_conflict")}),
+            "totals": review.totals,
+            "submission": review.submission,
             # cards whose grade from the scan may rest on corners that no scan showed: measure them again
-            "stale_measurements": sum(stale.values()),
-            "stale_by_batch": dict(stale),
+            "stale_measurements": sum(review.stale.values()),
+            "stale_by_batch": review.stale,
             # what the library holds of every set that it has cards of, and what is missing
-            "sets": held,
+            "sets": review.sets or [],
             "price_db": db_stats,
             # which set lists and prices ``/api/guide`` has: the phone asks for them again when this changes
             "guide_version": guide_version,
@@ -572,17 +593,19 @@ class CardApp(CardOpsMixin, PipelineMixin):
             feeder_revision = "" if scan and scan["state"] == "running" else self._feed_revision()
         return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}, single
 
-    def waiting(self, rows: list[dict], *, holds=None, shared=None) -> dict[str, list[dict]]:
+    def waiting(self, rows: list[dict], *, holds=None, shared=None,
+                all_candidates: bool = False) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
 
         A card that a step could do nothing with (an image that cannot be opened, say) does not
         wait for it again until the app is started anew, or the step is run by hand.
         """
-        gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
+        gave_up_measuring = () if all_candidates else self._gave_up[STEP_MEASURE]
+        gave_up_grading = () if all_candidates else self._gave_up[STEP_GRADE]
         held = identity_drafts.held_ids(self.library, rows)
         held.update(activity.shared_images(self.library, rows) if shared is None else shared)
         pending = {}
-        if self._price_retry.is_file():
+        if all_candidates or self._price_retry.is_file():
             pricable = [r for r in rows if r["card_id"] not in held and r.get("card_code")
                         and r.get("price_product") != prices.BY_HAND and not miscut.held(r)]
             if pricable:

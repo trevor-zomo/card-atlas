@@ -4043,7 +4043,8 @@ def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(
         api._display = library_state.DisplayCache()
         cold = api.state()
         assert calls
-        for key in ("cards", "home", "identity_queue", "rescan_center", "scan_repairs"):
+        for key in ("cards", "home", "identity_queue", "rescan_center", "scan_repairs", "queue", "totals",
+                    "submission", "sets", "stale_measurements", "stale_by_batch"):
             assert fast[key] == cold[key], key
 
         calls.clear()
@@ -4060,6 +4061,33 @@ def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(
         calls.clear()
         api.update_card(cid, {"note": capture.MISSING_PAGE})
         assert calls and api.state()["cards"][0]["note"] == capture.MISSING_PAGE
+    finally:
+        api.close()
+
+
+def test_display_tracks_attempted_work_and_price_retries_without_a_catalogue_change(library, monkeypatch):
+    columns, rows = app.read_catalogue(library)
+    rows[0]["card_code"] = "1975 TOPPS 42"
+    app.write_catalogue(library, columns, rows)
+    api = app.CardApp(library)
+    try:
+        api.guide()
+        api.state()  # The first read can finish importing the edited catalogue.
+        first = api.state()
+        first["totals"]["cards"] = -1
+        first["submission"].clear()
+        monkeypatch.setattr(api, "_display_cards", lambda *args: pytest.fail("Unexpected catalogue change"))
+        cid = api.waiting(rows)[app.STEP_MEASURE][0]["card_id"]
+        api._gave_up[app.STEP_MEASURE].add(cid)
+        api._price_retry.touch()
+        current = api.state()
+        assert current["totals"]["cards"] == len(rows) and "cards" in current["submission"]
+        assert current["queue"]["waiting"][app.STEP_PRICE] == 1
+        assert current["queue"]["waiting"][app.STEP_MEASURE] == first["queue"]["waiting"][app.STEP_MEASURE] - 1
+        assert current["queue"] == api.queue_state()
+        api._price_retry.unlink()
+        api._gave_up[app.STEP_MEASURE].clear()
+        assert api.state()["queue"] == first["queue"] == api.queue_state()
     finally:
         api.close()
 

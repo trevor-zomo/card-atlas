@@ -162,10 +162,28 @@ class _View(NamedTuple):
         return cls(card, _nested(card), _card_hash(card))
 
 
+class Review(NamedTuple):
+    """Display values derived from the checked rows, media, settings, journal and price guide."""
+
+    records: dict
+    identities: dict
+    rescans: list
+    checks: list
+    notices: dict
+    holds: dict
+    issues: dict
+    shared: set
+    eligible: dict[str, tuple[int, ...]]
+    totals: dict
+    submission: dict
+    stale: dict
+    sets: list | None
+
+
 class _Display(NamedTuple):
     key: DisplayKey
     views: list[_View]
-    details: tuple
+    details: Review
 
 
 class DisplayCache:
@@ -183,11 +201,11 @@ class DisplayCache:
         if entry is None or entry.key != key:
             return None
         cards = [_detached(view.card, view.nested) for view in entry.views]
-        return (cards, *copy.deepcopy(entry.details)), [view.digest for view in entry.views]
+        return (cards, copy.deepcopy(entry.details)), [view.digest for view in entry.views]
 
     def store(self, key: DisplayKey, projection: tuple) -> list[bytes]:
-        cards, *details = copy.deepcopy(projection)
-        entry = _Display(key, [_View.create(card) for card in cards], tuple(details))
+        cards, details = copy.deepcopy(projection)
+        entry = _Display(key, [_View.create(card) for card in cards], details)
         with self._lock:
             self._entry = entry
         return [view.digest for view in entry.views]
@@ -203,9 +221,8 @@ class DisplayCache:
         changed = {name: row.get(name, "") for name in row.keys() | before.keys() if before.get(name) != row.get(name)}
         if not changed or changed.keys() - {"note", "category", "rarity"}:
             return None
-        records, _, _, _, notices, holds, issues, shared = details
-        if (cid in notices or cid in shared or cid in holds or cid in issues or cid in records
-                or cid in duplicates.copy_groups(rows) or duplicates.pending(row)):
+        if (cid in details.notices or cid in details.shared or cid in details.holds or cid in details.issues
+                or cid in details.records or cid in duplicates.copy_groups(rows) or duplicates.pending(row)):
             return None
         current = _plain_edit(app.library, event, before, row, key.committed)
         if not current:
