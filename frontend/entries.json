@@ -4,6 +4,7 @@
     "guide-search.ts",
     "guide-client.ts",
     "snapshot.ts",
+    "dom.ts",
     "core.js",
     "progress.ts",
     "home.js",

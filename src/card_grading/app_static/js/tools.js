@@ -1,6 +1,8 @@
 // The initial page owns all entry points, job guards and intake warnings.
 // A tool registers its view code only when the collector opens it.
-let calLoading = false, calSubmitting = false;
+let calLoading = false;
+/** @type {false | "inspection"} */
+let calSubmitting = false;
 function gateCalibration() {
   if (loadedFeatures.has("calibration")) return updateCalibrationGate();
   $("cal-start").disabled = $("cal-inspect").disabled = $("cal-refresh").disabled = true;

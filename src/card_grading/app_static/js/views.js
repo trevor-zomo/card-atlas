@@ -235,7 +235,7 @@ function matchesPositions(report, item) {
     Number.isInteger(incomplete) && partial <= incomplete && incomplete <= item.pages - 2 * verified.length;
 }
 async function checkPositions(item, key) {
-  const check = {item:{...item}, key, stamp:positionStamp(), pending:"inspect"};
+  const check = {item:{...item}, key, stamp:positionStamp(), pending:/** @type {"inspect" | "recover" | false} */ ("inspect")};
   if (secondClick || positionCheck?.pending || positionCheck?.dialog || !currentPositionCheck(check) ||
       pilotAdditions.get(pilotLoadKey(item))?.published) return;
   positionCheck = check;
@@ -927,6 +927,7 @@ function renderTable(slice, viewIds) {
 }
 
 // A tile of the gallery: the card on a clean stage, its grade at the top right, and at most two badges
+/** @param {ScanFace} [face] */
 function tile(card, listIds, selectable = true, face = "front") {
   const paused = aiGradingPaused(card);
   const review = card.grade_review;

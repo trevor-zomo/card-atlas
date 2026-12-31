@@ -106,6 +106,7 @@ function renderScannerCheck() {
     } }, "Download readings")));
 }
 
+/** @param {string} [speed] @param {{detail?: boolean, double_feed?: string}} [options] */
 function updateCalibrationSettings(speed = $("cal-speed").value, options = calOptions()) {
   const offered = calCheck()?.speeds || [];
   const saved = calibrationData.runs.map(r => calProfile(r.profile).speed);

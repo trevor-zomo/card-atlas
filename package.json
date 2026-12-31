@@ -5,7 +5,7 @@
   "scripts": {
     "build": "bun frontend/build.mjs",
     "dev": "bun frontend/dev.mjs",
-    "typecheck": "bun check --no-script -p frontend/tsconfig.json",
+    "typecheck": "bun frontend/build.mjs --types",
     "test": "bun frontend/build.mjs --check && bun tests/page_harness.js",
     "test:node": "node tests/page_harness.js"
   }

@@ -19,8 +19,8 @@ function jobMessage(job, text = job.message) {
   return (detail + " " + stop).trim();
 }
 const PIPE_STEPS = [["measure", "Measure"], ["read", "Read"], ["price", "Price"], ["grade", "AI grade"]];
-const WORK_BUTTONS = ["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
-  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"];
+const WORK_BUTTONS = /** @type {const} */ (["process", "identify", "identifyall", "assess", "assessall", "aigrade", "aigradeall", "prices",
+  "pricesall", "importcsv", "fetchapi", "backup", "remeasureall"]);
 
 function waitingNote() {
   const q = queue;
@@ -157,7 +157,7 @@ function gate() {
   gateCalibration();
   gateIntake();
   for (const id of WORK_BUTTONS) $(id).disabled = workBusy;
-  for (const id of ["auto", "auto2", "notify"]) $(id).disabled = disconnected();
+  for (const id of /** @type {const} */ (["auto", "auto2", "notify"])) $(id).disabled = disconnected();
   renderPipeline();
 }
 
@@ -463,7 +463,7 @@ confirmed($("identifyall"), batch => run("/api/identify", { redo: true, batch })
 $("tbatch").addEventListener("change", renderPipeline);
 $("reader-check").onclick = () => checkReader(true);
 // the reader's address and model are the library's: saved as they are changed, and the reader is asked at once
-for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"]])
+for (const [id, name] of /** @type {const} */ ([["readerurl", "reader_url"], ["readermodel", "reader_model"]]))
   $(id).addEventListener("change", async () => { if (await setting(name, $(id).value.trim())) checkReader(true); });
 $("grader-check").onclick = () => checkGrader(true);
 $("graderurl").addEventListener("change", async () => { if (await setting("grader_url", $("graderurl").value.trim())) checkGrader(true); });
@@ -487,9 +487,9 @@ confirmed($("pricesall"), batch => lookUpPrices(batch, true));
 $("importcsv").onclick = () => run("/api/prices/import", { source: $("pricecsv").value, year: $("priceyear").value, brand: $("pricebrand").value, sport: $("pricesport").value });
 $("fetchapi").onclick = () => run("/api/prices/api", { token: $("pctoken").value, only_missing: $("pconlymissing").checked, redo: false, batch: $("tbatch").value });
 $("backup").onclick = () => { store("backupto", $("backupto").value.trim()); run("/api/backup", { folder: $("backupto").value }); };
-for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
+for (const [id, name] of /** @type {const} */ ([["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]]))
   $(id).addEventListener("change", () => setting(name, Number($(id).value) || 0));
-for (const id of ["auto", "notify"]) $(id).addEventListener("change", () => setting(id, $(id).checked));
+for (const id of /** @type {const} */ (["auto", "notify"])) $(id).addEventListener("change", () => setting(id, $(id).checked));
 $("auto2").addEventListener("change", () => setting("auto", $("auto2").checked));
 $("aside").ontoggle = renderAside;
 $("closer").ontoggle = renderCloser;
@@ -585,10 +585,11 @@ document.addEventListener("keydown", event => {
   }
   if ($("missing").open) return;
   if (!selected || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
-  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
-  if (event.key === "Escape") typing ? document.activeElement.blur() : closeDetail();
+  const active = /** @type {FormField | null} */ (document.activeElement);
+  const typing = active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName);
+  if (event.key === "Escape") typing ? active.blur() : closeDetail();
   // (a box that was ticked with the mouse keeps the keyboard, but nothing is typed in it)
-  else if (typing && document.activeElement.type !== "checkbox") return;
+  else if (typing && active.type !== "checkbox") return;
   else if (event.key === "ArrowLeft" || event.key === "k") step(-1);
   else if (event.key === "ArrowRight" || event.key === "j") step(1);
   // Navigation may repeat. A held key must not record a decision on the

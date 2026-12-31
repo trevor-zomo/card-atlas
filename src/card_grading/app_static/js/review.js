@@ -3,8 +3,8 @@
 function resetCardReview() {
   resetEvidence();
   if (!selected) stageMode = "card";
-  for (const id of ["grade-details", "owner-panel", "centering-details"]) $(id).open = false;
-  for (const id of ["compare-dialog", "rescan-dialog"]) if ($(id).open) $(id).close();
+  for (const id of /** @type {const} */ (["grade-details", "owner-panel", "centering-details"])) $(id).open = false;
+  for (const id of /** @type {const} */ (["compare-dialog", "rescan-dialog"])) if ($(id).open) $(id).close();
 }
 
 function borderShare(card) {
@@ -93,6 +93,7 @@ function revealReview(id) {
   if (focus) focus.focus({preventScroll:true});
   else $("panel-" + panel).focus({preventScroll:true});
 }
+/** @param {ScanFace | ""} [preferredSide] */
 function inspectArea(mode, category = "all", preferredSide = "") {
   const card = current();
   if (!card || (preferredSide && !card[preferredSide + "_file"])) return;
@@ -142,7 +143,7 @@ function gradeFactor(card, factor) {
     h("span", {className: "grade-evidence"}, detail),
     !paused && binding && h("span", {className: "grade-binding"}, "Sets the scan limit"));
   if (canOpen) {
-    row.type = "button";
+    row.setAttribute("type", "button");
     row.onclick = () => inspectCondition(area, scanTarget(card, area, side || loupeSide).side);
     row.append(h("span", {className: "grade-arrow", ariaHidden: "true"}, "›"));
   }
@@ -198,12 +199,12 @@ function renderReviewPrices(card, summary, held) {
 function openSavedTip(tip) {
   setLoupeSide(tip.side);
   if (stageMode !== "boundary") setStageMode("boundary");
-  const cell = $("loupe-grid").querySelector(`[data-corner="${tip.code}"]`);
+  const cell = /** @type {HTMLButtonElement | null} */ ($("loupe-grid").querySelector(`[data-corner="${tip.code}"]`));
   if (cell && !cell.disabled) cell.click();
 }
 
 function originalButtons(card, evidence = null) {
-  return ["front", "back"].filter(side => card[side + "_original"]).map(side => {
+  return SCAN_FACES.filter(side => card[side + "_original"]).map(side => {
     const page = card.protection ? null : evidence ? evidence[side] : incomingPage(card, side);
     const extra = extraRows(page);
     const button = reviewButton("Original " + side, () => openOriginal(card, side, page));
@@ -244,7 +245,7 @@ function linkedReviewPages(card, evidence, includeCurrent = false) {
     if (!saved) continue;
     const ids = [...new Set([primary, card.card_id, scan.card_id])], selection = freezeCards(ids);
     if (!sameSelection(selection, ids)) continue;
-    for (const face of ["front","back"]) {
+    for (const face of SCAN_FACES) {
       if (!scan[face + "_original"] || !evidence.review.some(site => site.startsWith(face + " "))) continue;
       const page = saved[face], extra = extraRows(page);
       if (!extra || !paperGuides(page, page.retained + extra)) continue;
@@ -332,7 +333,7 @@ function scanBacking(card, includeRescan = false) {
   const {supported, unsupported, held} = evidence;
   const primary = primaryScanId(card);
   const linked = primary !== card.card_id || state.cards.some(c => c.duplicate === "rescan" && c.same_as === primary);
-  const counts = ["front", "back"].map(side => {
+  const counts = SCAN_FACES.map(side => {
     const n = savedTips(card, side) ?? card[side === "front" ? "corners_seen" : "back_corners_seen"];
     return (typeof n === "number" || typeof n === "string") && /^[0-4]$/.test(String(n)) ? Number(n) : null;
   });
@@ -470,7 +471,7 @@ function compareDisplay(preferred = $("compare-back").getAttribute("aria-pressed
   const fronts = pair.some(c => !!c.front_file), backs = pair.some(c => !!c.back_file);
   const face = !fronts || preferred === "back" && backs ? "back" : "front";
   $("compare-side").hidden = !fronts || !backs;
-  for (const side of ["front", "back"]) $("compare-" + side).setAttribute("aria-pressed", String(side === face));
+  for (const side of SCAN_FACES) $("compare-" + side).setAttribute("aria-pressed", String(side === face));
   const picture = c => {
     const label = compareName(c) + " · " + face;
     return h("div", {className: "comparison-art"},
@@ -532,7 +533,7 @@ function showRescanSetup(card) {
     protectedSource && "Import protected images separately. Your selection is still in Add cards."].filter(Boolean).join(" ");
   $("rescan-blocked").hidden = !note;
   $("rescan-blocked").textContent = note;
-  for (const kind of sources) $("rescan-" + kind).disabled = draft || !!blocked || protectedImport(kind) ||
+  for (const kind of sources) $(`rescan-${kind}`).disabled = draft || !!blocked || protectedImport(kind) ||
     (kind === "feeder" && (!!protectedSource || filesOnly || !!feedRecovery));
   $("rescan-dialog").showModal();
 }

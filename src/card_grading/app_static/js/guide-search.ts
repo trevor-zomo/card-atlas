@@ -113,7 +113,7 @@ class GuideSearch {
     const result = previous?.query === query && previous.selected === selected
       ? previous.result : browseGuide(this.sets, query, scope);
     this.last = {query, selected, result};
-    if (result.index) {
+    if (result.index === true) {
       const rows = result.rows.map(set => ({
         id:this.positions.get(set)!, year:set.year, brand:set.brand, count:set.cards.length
       }));

@@ -39,6 +39,7 @@ function faceComparison(data, photos, names, titles, pick, order) {
   const counterpart = (option, k) => side === "front" ? option.pairs[k].back : match(option, k);
   const mm = n => n.toFixed(3) + " mm";
 
+  /** @param {[number, number, number, number]} [matrix] */
   function crop(face, code, matrix) {
     const info = pair.faces[face], tip = info.corners[code];
     const tile = h("div", { className: "wb-pair-tile" }, h("strong", {}, label(face) + " · " + names[code]));

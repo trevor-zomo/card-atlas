@@ -2,6 +2,7 @@ const current = () => centerCards().get(selected);
 
 let returnTarget = null;
 // Each stack keeps its preferred face even while a single-sided card is open.
+/** @type {ScanFace} */
 let detailFace = "front";
 let showBoth = false;
 let reviewPanel = "review";
@@ -69,6 +70,7 @@ function renderFilmstrip(list, index) {
   strip.replaceChildren(...tiles.filter(Boolean));
 }
 
+/** @param {string[]} [listIds] @param {ScanFace} [face] */
 function openDetail(cardId, listIds, face = "front", pending = false) {
   reviewVisit++;
   pendingReview = pending;
@@ -176,7 +178,7 @@ function applyLightboxTransform() {
     const clamp = (offset, size) => Math.sign(offset) * Math.min(Math.abs(offset), Math.max(0, size / 2));
     lbX = clamp(lbX, width * lbZoom - frame.width);
     lbY = clamp(lbY, height * lbZoom - frame.height);
-    img.style.setProperty("--line-scale", 1 / lbZoom);
+    img.style.setProperty("--line-scale", String(1 / lbZoom));
   }
   img.style.transform = `translate(${lbX}px, ${lbY}px) scale(${lbZoom})`;
   stage.classList.toggle("zoomed", lbZoom > 1);
@@ -201,7 +203,7 @@ function mountLightboxGuides(data, corner) {
   media.classList.toggle("guided", !!data);
   $("lb-guides").hidden = !data;
   if (data) {
-    media.style.setProperty("--scan-ratio", corner ? 1 : data.width / data.height);
+    media.style.setProperty("--scan-ratio", String(corner ? 1 : data.width / data.height));
     media.append(boundaryGuide(data, corner));
     setLightboxGuides(true);
   }
@@ -294,7 +296,7 @@ async function openOriginal(card, side, page) {
   const caption = (nice(card.player) || card.card_id) + " · Uncropped " + side;
   openLightbox(url, caption);
   if (!page) return;
-  const view = incomingView = {};
+  const view = incomingView = {width:0, height:0, frame:null, scale:0, observer:null};
   const dialog = $("lightbox"), panel = $("original-data"), image = $("lightboximg");
   dialog.classList.add("original-view", "original-loading");
   panel.hidden = false;
@@ -310,7 +312,7 @@ async function openOriginal(card, side, page) {
   }
   if (view !== incomingView || !dialog.open) return;
   const media = $("lightbox-media");
-  media.style.setProperty("--scan-ratio", image.naturalWidth / image.naturalHeight);
+  media.style.setProperty("--scan-ratio", String(image.naturalWidth / image.naturalHeight));
   media.classList.add("guided");
   const paired = page.paired === true;
   const header = h("div", {className:"paper-heading"}, h("strong", {}, (paired ? "Incoming " : "Original ") + side),
@@ -355,7 +357,7 @@ function originalPicker(card, side) {
   const primary = primaryScanId(card);
   for (const scan of state.cards) {
     if (primaryScanId(scan) !== primary || scan.protection || scan.grade_review?.action === "verify") continue;
-    for (const face of ["front", "back"]) {
+    for (const face of SCAN_FACES) {
       const record = incomingPage(scan, face);
       if (record && scan[face + "_original"]) pages.push({scan, face, record});
     }
@@ -704,7 +706,7 @@ function renderStage(card) {
     // Selecting the other face keeps both decoded images and their focus targets.
     if (paired && sides.dataset.active !== side) {
       sides.dataset.active = side;
-      for (const face of sides.children) {
+      for (const face of /** @type {HTMLCollectionOf<HTMLElement>} */ (sides.children)) {
         const active = face.dataset.face === side;
         face.classList.toggle("current-side", active);
         $("face-" + face.dataset.face).setAttribute("aria-pressed", String(active));
@@ -1642,7 +1644,7 @@ function partialEvidence(card) {
   for (const field of [card.backing_sites, card.backing_review]) {
     if (field && field !== "none" && new Set(field.split("|")).size !== field.split("|").length) return null;
   }
-  for (const side of ["front","back"]) {
+  for (const side of SCAN_FACES) {
     const count = r[side + "_corners"];
     if (!Number.isInteger(count) || count < 1 || count > 4 ||
         supported.filter(site => site.startsWith(side + " ")).length > count) return null;

@@ -50,7 +50,7 @@ async function saveFlow(flow, write, success) {
   if (flow.busy || secondClick) return;
   if (disconnected()) return flowNote(flow,"Reconnect to save changes.");
   flow.busy = true;
-  const dialog = $(flow.name + "-dialog");
+  const dialog = (flow === storageFlow ? storageDialog : inboxDialog);
   const controls = [...dialog.querySelectorAll("button, input, select")].filter(c => !c.disabled);
   controls.forEach(c => { c.disabled = true; });
   flowNote(flow, "Saving…");
@@ -291,13 +291,13 @@ function loadGroups(load,items) {
     groups.inspect = {title:"Check originals", cards:selectedCards(coverage.inspect),
       note:"Inspect the original pages before deciding whether another capture would help."};
   }
-  for (const side of ["front","back"]) {
+  for (const side of SCAN_FACES) {
     const measured = c => savedTips(c,side);
-    for (const [name,label,test] of [
+    for (const [name,label,test] of /** @type {const} */ ([
       ["all","All four corners", n => n === 4],
       ["missing","Missing corners", n => n !== null && n < 4],
       ["unknown","Unknown coverage", n => n === null]
-    ]) groups[side + "-" + name] = {title:nice(side) + " · " + label, side, cards:loose.filter(c => test(measured(c)))};
+    ])) groups[side + "-" + name] = {title:nice(side) + " · " + label, side, cards:loose.filter(c => test(measured(c)))};
   }
   return groups;
 }
@@ -387,7 +387,7 @@ function drawLoadCards(body,actions,load,items,filter) {
     const cid = card.card_id, check = checks.get(cid), review = card.grade_review;
     const flags = load.artifact_reviews?.[cid] || {};
     const corners = filter === "incomplete" || filter === "unknown";
-    const affected = corners && ["front","back"].find(name => {
+    const affected = corners && SCAN_FACES.find(name => {
       const n = savedTips(card,name);
       return filter === "unknown" ? n === null : n !== null && n < 4;
     });
@@ -413,7 +413,7 @@ function drawLoadCards(body,actions,load,items,filter) {
           h("small", {}, [copyName(card), label !== cid && cid,
             Number.isInteger(supported) && supported + "/8 supported", reason].filter(Boolean).join(" · ")))));
     const links = h("div", {className:"load-faces"});
-    for (const name of ["front","back"]) {
+    for (const name of SCAN_FACES) {
       const available = !!card[name + "_file"], tips = savedTips(card,name);
       const text = nice(name) + (available ? card.protection ? " image" : tips === null ? " unknown" : " " + tips + "/4" : " missing");
       const button = centerButton(text, available ? () => inspect(card,name,card.protection ? "" : "boundary") : repair);
@@ -422,7 +422,7 @@ function drawLoadCards(body,actions,load,items,filter) {
       button.setAttribute("aria-label", (available ? "Inspect " : "Repair ") + label + " · " + text);
       links.append(button);
     }
-    for (const name of ["front","back"]) {
+    for (const name of SCAN_FACES) {
       if (!flags[name]) continue;
       const button = centerButton(nice(name) + " artifact", () => inspect(card,name,"findings"));
       button.id = "load-flag-" + name + "-" + cid;
@@ -583,6 +583,7 @@ function fileComparison(card) {
       "The design points to a different record. Check all three before linking."));
 }
 
+/** @param {typeof reviewFlow | typeof storageFlow} [flow] */
 function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   if (!other) return body.append(centerText("The earlier copy is no longer available. Reload to check this card."));
   if (positionConflict(card) || positionConflict(other)) {
@@ -593,7 +594,7 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   }
   const sideBySide = h("div", {className:"copy-pair"});
   const placement = h("div",{hidden:true});
-  const serial = flow.serial, dialog = $(flow.name + "-dialog");
+  const serial = flow.serial, dialog = (flow === storageFlow ? storageDialog : inboxDialog);
   const visible = () => dialog.open && flow.serial === serial && sideBySide.isConnected !== false;
   const review = reviewCopy(card,other,visible);
   const turns = {front:[0,0],back:[0,0]};
@@ -624,7 +625,7 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
     });
   }
   const sides = h("div", {className:"change-tabs"});
-  for (const side of ["front","back"]) {
+  for (const side of SCAN_FACES) {
     const button = centerButton(nice(side), () => {
       draw(side);
       for (const b of sides.children) b.setAttribute("aria-pressed",String(b === button));

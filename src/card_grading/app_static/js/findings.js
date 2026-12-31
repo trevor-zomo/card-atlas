@@ -37,7 +37,8 @@ function drawFindings(session) {
       const button = reviewButton(label, () => {
         session.category = key;
         drawFindings(session);
-        $("findings-panel").querySelector('[data-kind="' + key + '"]').focus({preventScroll: true});
+        const active = $("findings-panel").querySelector(`[data-kind="${key}"]`);
+        if (active instanceof HTMLButtonElement) active.focus({preventScroll: true});
       });
       button.dataset.kind = key;
       button.setAttribute("aria-pressed", String(key === category));
@@ -176,6 +177,7 @@ function drawCrop() {
   const scale = w / span;
   const sx = Math.max(-span * .08, Math.min(x - span / 2, report.width - .92 * span));
   const sy = Math.max(-hgt * .08 / scale, Math.min(y - hgt / (2 * scale), report.height - .92 * hgt / scale));
+  /** @returns {[number, number]} */
   const screen = p => [(p[0]-sx)*scale, (p[1]-sy)*scale];
   ctx.imageSmoothingEnabled = !magnified;
   ctx.drawImage(image, -sx * scale, -sy * scale, report.width * scale, report.height * scale);
@@ -243,5 +245,5 @@ $("finding-prev").onclick = () => openFinding(activeEvidence, activeEvidence.ind
 $("finding-next").onclick = () => openFinding(activeEvidence, activeEvidence.index + 1);
 $("finding-zoom").onclick = () => { activeEvidence.magnified = !activeEvidence.magnified; drawCrop(); };
 $("finding-guide").onclick = () => { activeEvidence.guide = !activeEvidence.guide; drawCrop(); };
-$("finding-decision").onchange = event => saveFinding(activeEvidence, event.target.value);
+$("finding-decision").onchange = () => saveFinding(activeEvidence, $("finding-decision").value);
 window.addEventListener("resize", drawCrop);

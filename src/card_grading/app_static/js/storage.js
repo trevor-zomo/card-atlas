@@ -203,7 +203,7 @@ function reloadMove() {
   const mode = $("storage-body").querySelector("select");
   if (!mode) return;
   mode.value = draft.mode;
-  mode.onchange();
+  mode.onchange(new Event("change"));
   for (const field of $("storage-body").querySelectorAll("input")) field.value = draft[field.id] || "";
   flowNote(storageFlow,"Check the current locations, then save your move again.");
 }

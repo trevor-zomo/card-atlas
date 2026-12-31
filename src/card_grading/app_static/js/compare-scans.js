@@ -27,7 +27,7 @@ function labelCornerSources(sources, cards, face, turned, columns) {
     list.every(code => ["tl","tr","bl","br"].includes(code));
   const labels = [], seen = new Set(), supported = new Set();
   for (const [index, owner] of ["target","scan"].entries()) {
-    for (const side of ["front","back"]) {
+    for (const side of SCAN_FACES) {
       const facts = sources[owner]?.[side], page = incomingPage(cards[index], side);
       if (!facts || !valid(facts.measured) || !valid(facts.backed) || !valid(facts.review) ||
           !pixelCount(facts.extra_rows) || facts.extra_rows !== page?.extra ||

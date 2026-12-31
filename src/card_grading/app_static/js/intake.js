@@ -1,5 +1,5 @@
 // The three ways into the library share a box and the server's scan lane.
-const sources = ["photos", "feeder", "folder"];
+const sources = /** @type {const} */ (["photos", "feeder", "folder"]);
 let addSource, submitting = false;
 let photos = [], backTarget = null, uploadKey = null, photoLibrary;
 let previewUrls = [];
@@ -183,8 +183,8 @@ function gateIntake() {
   $("loose-input").disabled = !!locked || !fileSelection(addSource);
   $("clear-folder").hidden = !protectedImport("folder");
   $("protected-input").disabled = $("folder").disabled = $("clear-folder").disabled = !!locked;
-  for (const source of sources) $("source-" + source).disabled = !!locked;
-  for (const id of ["second", "photo-second"]) $(id).disabled = !!locked || (protectedImport() && !$(id).checked);
+  for (const source of sources) $(`source-${source}`).disabled = !!locked;
+  for (const id of /** @type {const} */ (["second", "photo-second"])) $(id).disabled = !!locked || (protectedImport() && !$(id).checked);
   $("second-hint").textContent = addSource !== "feeder" ? "Use loose-card images with all four edges visible." :
     !$("second").checked ? "Select this only for a known copy that needs another pass." :
     pilotMode ? "One eligible card only. Keep the same face up and rotate the card 180°." :
@@ -192,8 +192,8 @@ function gateIntake() {
   $("single-choice").hidden = !!preparedRescan || (pilotMode && addSource === "feeder");
   $("single").disabled = !!locked || !!preparedRescan || (pilotMode && addSource === "feeder");
   $("resolution").disabled = !!locked || preparedRescan?.source === "feeder";
-  for (const id of ["feed-standard", "flip", "fullarea"]) $(id).disabled = !!locked;
-  for (const id of ["device", "pilot-device"]) $(id).disabled = !!locked || !scannersLoaded || $("refreshscanners").disabled;
+  for (const id of /** @type {const} */ (["feed-standard", "flip", "fullarea"])) $(id).disabled = !!locked;
+  for (const id of /** @type {const} */ (["device", "pilot-device"])) $(id).disabled = !!locked || !scannersLoaded || $("refreshscanners").disabled;
   $("feed-pilot").disabled = !!locked || !pilotAvailable;
   $("pilot-cards").disabled = !!locked || $("second").checked;
   for (const button of document.querySelectorAll("#from-photos button:not(#upload)")) button.disabled = !!locked;
@@ -538,7 +538,7 @@ function reviewFeed(build) {
   if (secondClick || feedReview || feedPosting || feedRecovery) return;
   const pass = currentPass(build);
   if (!pass) return centerDialog.open ? centerMessage(changedPass) : toast(changedPass);
-  const review = feedReview = {pass, build, expires:Date.now() + 120000};
+  const review = feedReview = {pass, build, expires:Date.now() + 120000, used:false, timer:0};
   const {body, count, title, detail, target} = pass;
   $("feed-title").textContent = title;
   $("feed-settings").replaceChildren(
@@ -813,7 +813,7 @@ function readPhoto(file) {
 
 $("prepared-cancel").onclick = clearPreparedRescan;
 $("photo-second").addEventListener("change", () => { clearPhotoCheck(); gateIntake(); });
-for (const toggle of ["photo-second", "second"]) $(toggle).addEventListener("change", () => {
+for (const toggle of /** @type {const} */ (["photo-second", "second"])) $(toggle).addEventListener("change", () => {
   if (preparedRescan && !$(toggle).checked) clearPreparedRescan();
 });
 function rescanFields(second, target = preparedRescan) {
@@ -880,7 +880,9 @@ async function uploadPhotos(batch) {
   const cards = await Promise.all(photos.map(async item => ({
     front: await readPhoto(item.front), back: item.back ? await readPhoto(item.back) : undefined
   })));
-  const body = {batch, cards, upload_id: uploadKey.id, library_key: photoLibrary, preserve_sides: true, second_look: second, ...target};
+  const upload = {batch, cards, upload_id: uploadKey.id, library_key: photoLibrary, preserve_sides: true, second_look: second, ...target};
+  /** @type {typeof upload & {protected?: true, check_before_add?: true}} */
+  const body = upload;
   if (throughPlastic) body.protected = true;
   await checkCaptureSupport(body);
   check();
@@ -1051,11 +1053,15 @@ $("clear-folder").onclick = () => {
   $("folder").focus();
 };
 $("choose-photos").onclick = $("more-photos").onclick = () => $("front-files").click();
-$("front-files").onchange = event => { addFronts(event.target.files); event.target.value = ""; };
-$("back-file").onchange = event => {
-  const back = event.target.files[0];
+$("front-files").onchange = () => {
+  const input = $("front-files");
+  addFronts(input.files);
+  input.value = "";
+};
+$("back-file").onchange = () => {
+  const input = $("back-file"), back = input.files[0];
   if (back && photos.includes(backTarget)) setPhotos(photos.map(item => item === backTarget ? {...item, back} : item));
-  event.target.value = "";
+  input.value = "";
 };
 $("pair-photos").onclick = () => setPhotos(photos.every(item => item.back)
   ? photos.flatMap(item => [{front: item.front}, {front: item.back}])
@@ -1066,7 +1072,7 @@ $("from-photos").ondragover = event => {
   $("from-photos").classList.add("dragging");
 };
 $("from-photos").ondragleave = event => {
-  if (!$("from-photos").contains(event.relatedTarget)) $("from-photos").classList.remove("dragging");
+  if (!$("from-photos").contains(/** @type {Node | null} */ (event.relatedTarget))) $("from-photos").classList.remove("dragging");
 };
 $("from-photos").ondrop = event => {
   event.preventDefault();

@@ -230,7 +230,8 @@ function identityProgress() {
   if (!box.children.length)
     box.append(h("span"), h("progress"), centerButton("Stop", null));
   box.hidden = !!idReview.only && !running;
-  const [words, bar, stop] = box.children;
+  const [words, bar, stop] = /** @type {[HTMLSpanElement, HTMLProgressElement, HTMLButtonElement]} */ (
+    Array.from(box.children));
   words.textContent = progress.text;
   Object.assign(bar, {max:progress.total || 1, value:progress.value, ariaLabel:progress.label});
   const library = identityKey();
@@ -735,7 +736,7 @@ async function readIdentities(scope) {
 
 identityDialog.onkeydown = event => {
   if (idReview.writing || event.altKey || event.ctrlKey || event.metaKey || event.repeat || event.isComposing ||
-      $("lightbox").open || /^(INPUT|SELECT|TEXTAREA)$/.test(event.target.tagName) || !idReview.data || idReview.editing) return;
+      $("lightbox").open || /^(INPUT|SELECT|TEXTAREA)$/.test((/** @type {HTMLElement} */ (event.target)).tagName) || !idReview.data || idReview.editing) return;
   const key = event.key.toLowerCase();
   if (sharedScan(idReview.data) && key !== "arrowright" && key !== "arrowleft") return;
   if (/^[1-4]$/.test(key) && idReview.choices[Number(key) - 1])

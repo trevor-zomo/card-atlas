@@ -221,7 +221,7 @@ function quickReceipt() {
 }
 quickDialog.onkeydown = e => {
   if (quick.page !== "card" || e.altKey || e.ctrlKey || e.metaKey || e.repeat || $("lightbox").open ||
-      e.target.matches?.("input,select,textarea,[contenteditable=true]")) return;
+      (/** @type {Element} */ (e.target)).matches?.("input,select,textarea,[contenteditable=true]")) return;
   const key = e.key.toLowerCase();
   const actions = {m:() => quickChoose("confirm"), l:() => quickChoose("later"),
     arrowleft:() => quickCard(quick.index-1), arrowright:() => quickCard(quick.index+1)};

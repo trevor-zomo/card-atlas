@@ -100,6 +100,20 @@ def test_bun_rebuild_is_reproducible_and_type_errors_preserve_last_build(tmp_pat
     saved = files()
     result = build("--check")
     assert result.returncode == 0, result.stdout + result.stderr
+    core = web_copy / "js/core.js"
+    original_js = core.read_text()
+    core.write_text(original_js + '\n$("guide-grade").showModal();\n')
+    result = build()
+    assert result.returncode and "TS2339" in result.stdout + result.stderr
+    assert files() == saved
+    core.write_text(original_js)
+    html = web_copy / "index.html"
+    original_html = html.read_text()
+    html.write_text(original_html.replace('<select id="guide-grade"', '<div id="guide-grade"'))
+    result = build()
+    assert result.returncode and "TS2339" in result.stdout + result.stderr
+    assert files() == saved
+    html.write_text(original_html)
     progress = web_copy / "js/progress.ts"
     original = progress.read_text()
     progress.write_text(original + '\nconst invalidCount: number = "one";\n')

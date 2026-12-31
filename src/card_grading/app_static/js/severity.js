@@ -104,7 +104,7 @@ function severityPanel(root, data, inspect) {
         button(title, () => inspect(kind, index, i)) : h("strong", {}, title));
       if (!site.repeat && baseline != null) {
         const cap = h("select", {onchange: update}, h("option", {value: ""}, "No trial cap"),
-          ...Array.from({length: 10}, (_, k) => h("option", {value: 10 - k}, "Test cap " + (10 - k))));
+          ...Array.from({length: 10}, (_, k) => h("option", {value: String(10 - k)}, "Test cap " + (10 - k))));
         cap.setAttribute("aria-label", "Hypothetical cap for " + parts.map(p => p[2]).join(" and "));
         caps.push(cap);
         head.append(cap);

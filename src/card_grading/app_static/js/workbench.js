@@ -34,7 +34,7 @@ async function showWorkbench(card, key, snapshot, inspect = false) {
   const anchor = code => [code[1] === "r" ? w : 0, code[0] === "b" ? hgt : 0];
   const inCorner = (code, x, y) => (code[1] === "r" ? w - x : x) < w / 2 &&
     (code[0] === "b" ? hgt - y : y) < hgt / 2 && x >= 0 && x <= w && y >= 0 && y <= hgt;
-  input.value = auto ?? 0;
+  input.value = String(auto ?? 0);
   $("wb-card").textContent = [nice(card.player) || id, side, w + " × " + hgt + " px", data.dpi + " dpi"].join(" · ");
   $("wb-angle-note").textContent = auto == null ? "No reliable tilt detected" :
     (data.deskewed ? "Auto correction " : "Preview only ") + auto + "°";
@@ -59,7 +59,7 @@ async function showWorkbench(card, key, snapshot, inspect = false) {
   // With two adjacent reviewed points, the user can level a scan even if a third edge was clipped.
   function angleFromMarks() {
     const values = [];
-    for (const [a, b, vertical] of [["tl","tr",false], ["bl","br",false], ["tl","bl",true], ["tr","br",true]]) {
+    for (const [a, b, vertical] of /** @type {const} */ ([["tl","tr",false], ["bl","br",false], ["tl","bl",true], ["tr","br",true]])) {
       if (!labels[a] || !labels[b]) continue;
       const dx = labels[b][0] - labels[a][0], dy = labels[b][1] - labels[a][1];
       const angle = Math.atan2(vertical ? dx : -dy, vertical ? dy : dx) * 180 / Math.PI;

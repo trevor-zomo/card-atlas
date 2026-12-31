@@ -122,6 +122,7 @@ function defectInspector(data, refresh, photos = {}, card = {}) {
   const selected = () => ({ line: lines, surface, texture: spots }[active] || patches(active))[markIndex];
   const comparison = faceComparison(data, photos, names, titles, pick, corners.slice().sort((i, j) => priority(j) - priority(i)));
   const buttons = new Map();
+  /** @type {Record<string, [string, string, boolean]>} */
   const layers = {
     wear: ["Wear", "#ff82da", data.corners_seen > 0 || !!data.provisional_corners?.length],
     contour: ["Contour", "#4cd5ff", Object.values(analyses).some(v => v.contour?.length)],
@@ -729,10 +730,11 @@ function inkPanel(ink, active, index, names, pick) {
       names[k] + " · Check line"));
   }
   if (surface.findings.length) {
-    controls.append(h("button", { type: "button",
-      onclick: () => pick("surface") }, "Surface · " + surface.findings.length));
-    controls.lastChild.dataset.region = "surface";
-    controls.lastChild.setAttribute("aria-pressed", String(isSurface));
+    const button = h("button", { type: "button",
+      onclick: () => pick("surface") }, "Surface · " + surface.findings.length);
+    button.dataset.region = "surface";
+    button.setAttribute("aria-pressed", String(isSurface));
+    controls.append(button);
   }
   if (controls.childElementCount) panel.append(controls);
   if (!isSurface && !edge) {

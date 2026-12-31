@@ -120,7 +120,7 @@ async function openGuide() {
   }
   try {
     const cache: {entry: Revalidated<Blob> | null} = {entry:recentGuide};
-    const data = await requestJSON<Blob>("/api/guide", {cache:"no-store"}, cache, response => response.blob());
+    const data: Blob = await requestJSON("/api/guide", {cache:"no-store"}, cache, response => response.blob());
     if (!current()) return;
     clearTimeout(releaseGuideTimer);
     if (guideClient?.data !== data) {
@@ -167,7 +167,7 @@ async function openGuide() {
             cardsOf(total) : cardsOf(total) + " · USD";
           if (!rows.length) list.append(h("p", {className:"muted"}, "No matches. Try a name or an exact number like #18."));
         }
-        if (index) {
+        if (index === true) {
           for (const set of rows) list.append(h("button", {className:"guide-row", onclick:() => choose(set)},
             h("span", {}, guideTitle(set)), h("span", {className:"muted"}, cardsOf(set.count) + " ›")));
           list.scrollTop = top;

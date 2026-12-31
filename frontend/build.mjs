@@ -13,6 +13,51 @@ export const source = join(root, "src/card_grading/app_static");
 const sha = data => createHash("sha256").update(data).digest("hex");
 const read = path => readFileSync(join(root, path));
 const sorted = names => JSON.stringify([...names].sort());
+const controlsPath = join(root, "frontend/controls.d.ts");
+const projects = ["frontend/tsconfig.json", "frontend/tsconfig.js.json"];
+
+// All static controls in this template have literal, double-quoted ids.
+function pageControls(html) {
+  const byTag = new Map(), ids = new Set();
+  for (const [, tag, id] of html.matchAll(/<([a-z][a-z0-9-]*)\b[^>]*?\s+id="([\w-]+)"/g)) {
+    if (ids.has(id)) throw Error("Duplicate control id " + id);
+    ids.add(id);
+    if (!byTag.has(tag)) byTag.set(tag, []);
+    byTag.get(tag).push(id);
+  }
+  const svg = new Set(["svg", "circle", "g", "line", "path", "polygon", "rect", "stop", "symbol", "text"]);
+  const groups = [...byTag.keys()].sort().map(tag => {
+    const keys = byTag.get(tag).sort().map(id => JSON.stringify(id)).join(" | ");
+    const map = svg.has(tag) ? "SVGElementTagNameMap" : "HTMLElementTagNameMap";
+    return "Record<" + keys + ", " + map + "[" + JSON.stringify(tag) + "]>";
+  });
+  return "// Generated from index.html by bun run build.\ntype PageControls =\n  " + groups.join(" &\n  ") + ";\n";
+}
+
+// The strict project sees the public JS contracts. The mixed project sees their
+// implementations, including lazily loaded scripts. Check new HTML in isolation
+// so development, --check and failed builds never overwrite working declarations.
+function typecheck(html, check) {
+  const declaration = pageControls(html);
+  const current = existsSync(controlsPath) && readFileSync(controlsPath, "utf8") === declaration;
+  const dir = current ? null : mkdtempSync(join(tmpdir(), "cardatlas-types-"));
+  try {
+    for (const project of projects) {
+      let config = join(root, project);
+      if (dir) {
+        writeFileSync(join(dir, "controls.d.ts"), declaration);
+        const path = join(dir, "tsconfig.json");
+        writeFileSync(path, JSON.stringify({extends:config, files:["controls.d.ts"]}));
+        config = path;
+      }
+      execFileSync(process.execPath, ["check", "--no-script", "-p", config], { cwd:root, stdio:"inherit" });
+    }
+    if (!current && check) throw Error("Outdated frontend/controls.d.ts. Run bun run build.");
+    return current ? null : declaration;
+  } finally {
+    if (dir) rmSync(dir, {recursive:true, force:true});
+  }
+}
 
 function inputs() {
   const hash = createHash("sha256");
@@ -23,8 +68,9 @@ function inputs() {
   }
   include("frontend/build.mjs");
   const { scripts, styles, features, workers } = JSON.parse(include("frontend/entries.json"));
-  include("frontend/tsconfig.json");
+  for (const project of projects) include(project);
   include("frontend/browser.d.ts");
+  include("frontend/selectors.d.ts");
   include("src/card_grading/app_static/index.html");
   const js = readdirSync(join(source, "js")).filter(name => /\.(?:js|ts)$/.test(name));
   const css = readdirSync(source).filter(name => name.endsWith(".css"));
@@ -47,6 +93,8 @@ function inputs() {
 // The Node harness in CI can reject a stale build without installing a second runtime.
 export function checkSources() {
   const manifest = JSON.parse(readFileSync(join(source, "compiled/manifest.json"), "utf8"));
+  if (read("frontend/controls.d.ts").toString("utf8") !== pageControls(template()))
+    throw Error("Outdated frontend/controls.d.ts. Run bun run build.");
   if (inputs().digest !== manifest.source) throw Error("Outdated frontend. Run bun run build and commit the outputs.");
 }
 
@@ -93,7 +141,7 @@ export function build(directory = source, check = false) {
   if (!Bun.version.startsWith("1.5.")) throw Error("Use Bun 1.5 to build the CardAtlas web app.");
   let html = template();
   const files = inputs();
-  execFileSync(process.execPath, ["check", "--no-script", "-p", "frontend/tsconfig.json"], { cwd: root, stdio: "inherit" });
+  const controls = typecheck(html, check);
   const outputs = compile(files);
   const manifest = { source: files.digest, assets: {}, brotli: {} };
   const pending = new Map();
@@ -119,6 +167,7 @@ export function build(directory = source, check = false) {
   pending.set("manifest.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n"));
   const output = join(directory, "compiled");
   if (!check) mkdirSync(output, { recursive: true });
+  if (controls && directory === source && !check) writeFileSync(controlsPath, controls);
   for (const [name, bytes] of pending) {
     const dest = join(output, name);
     if (existsSync(dest) && bytes.equals(readFileSync(dest))) continue;
@@ -130,4 +179,7 @@ export function build(directory = source, check = false) {
   return manifest.assets;
 }
 
-if (import.meta.main) build(source, process.argv.includes("--check"));
+if (import.meta.main) {
+  if (process.argv.includes("--types")) typecheck(template(), false);
+  else build(source, process.argv.includes("--check"));
+}

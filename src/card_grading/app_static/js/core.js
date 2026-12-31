@@ -1,9 +1,3 @@
-const $ = id => document.getElementById(id);
-function h(tag, props, ...children) {
-  const node = Object.assign(document.createElement(tag), props || {});
-  for (const child of children.flat()) if (child != null && child !== false) node.append(child);
-  return node;
-}
 function svgEl(tag, attrs) {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs || {})) node.setAttribute(k, String(v));
@@ -32,6 +26,7 @@ const FILTER_CHIPS = [
   { key: "review", label: "Needs review", tone: "amber" },
   { key: "undecided", label: "Duplicates", tone: "amber" }
 ];
+/** @type {[ScanCorner, string, string][]} */
 const CORNERS = [
   ["tl", "TL", "Top Left"],
   ["tr", "TR", "Top Right"],
@@ -68,6 +63,7 @@ let autoNext = advancePreference === null ? null : advancePreference === "1";
 let searchTimer = null;
 let lastSidesKey = "";
 let lastLoupeKey = "";
+/** @type {ScanFace} */
 let loupeSide = "front";
 let stageMode = "card";
 let overlayOn = false;
@@ -142,13 +138,13 @@ function signIn() {
   if (signingIn) return signingIn;
   const dialog = $("sign-in"), form = $("sign-in-form"), input = $("server-token");
   signingIn = new Promise((resolve, reject) => {
-    dialog.oncancel = () => {
+    const cancel = dialog.oncancel = () => {
       form.reset();
       signInPaused = true;
       renderConnection();
       reject(new Error("Sign in to open the library."));
     };
-    $("later").onclick = () => { dialog.close(); dialog.oncancel(); };
+    $("later").onclick = () => { dialog.close(); cancel(); };
     form.onsubmit = async event => {
       event.preventDefault();
       const token = input.value.trim();
@@ -159,7 +155,7 @@ function signIn() {
         });
         if (!response.ok) throw new Error("Check the server token and try again.");
         dialog.close();
-        resolve();
+        resolve(undefined);
       } catch (error) {
         $("sign-in-error").textContent = error.message;
         input.focus();
@@ -173,6 +169,7 @@ function signIn() {
 }
 
 async function api(path, body, method) {
+  /** @type {RequestInit & {headers?: Record<string, string>}} */
   const opts = method ? { method } : body === undefined ? {} :
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   if (method && body !== undefined) {
@@ -259,7 +256,8 @@ function toast(text) {
 // dialogs the step itself looks at secondClick.)
 let secondClick = false, lastClick = {at: -Infinity};
 document.addEventListener("click", event => {
-  const {target, detail, pointerType, timeStamp: at, clientX: x, clientY: y} = event;
+  const target = /** @type {Element} */ (event.target);
+  const {detail, pointerType, timeStamp: at, clientX: x, clientY: y} = event;
   if (!detail) return;   // by the keyboard, or by a script
   // (a click on a label comes a second time, for its box)
   const control = target.closest("label")?.control || target.closest("a, button, input, select, summary, textarea") || target;
@@ -294,7 +292,7 @@ function hold(time) {
   }, time);
 }
 document.addEventListener("pointerdown", event => { if (!event.button) hold(2000); }, true);
-for (const [type, time] of [["pointerup", 100], ["pointercancel", 0], ["click", 0]])
+for (const [type, time] of /** @type {const} */ ([["pointerup", 100], ["pointercancel", 0], ["click", 0]]))
   document.addEventListener(type, () => { if (held) hold(time); }, true);
 // The button that was pressed is disabled or gone when the next card is shown, and the keyboard's place with it.
 // The dialog takes that place, so that its shortcuts go on working.
@@ -605,7 +603,7 @@ function quotedGrade(card, higher = false) {
   if (Object.hasOwn(card, "submission_eligible") ? card.submission_eligible !== true :
       (card.front_file || card.back_file) && card.grade_review?.ai_paused !== false) return null;
   const selected = card.own_grade || card.ai_grade;
-  if ((typeof selected !== "number" && typeof selected !== "string") || !/^(?:[1-9]|10)$/.test(selected)) return null;
+  if ((typeof selected !== "number" && typeof selected !== "string") || !/^(?:[1-9]|10)$/.test(String(selected))) return null;
   const target = Number(selected) + Number(higher);
   if ([card.scan_grade, card.grade_review?.ceiling].some(limit =>
     limit != null && limit !== "" && !/^(?:[1-9]|10)$/.test(limit))) return null;
@@ -919,9 +917,9 @@ async function refresh(retry = false) {
   awaitingState = opening = false;
   renderConnection();
   const settings = state.settings || {};
-  for (const [id, name] of [["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]])
+  for (const [id, name] of /** @type {const} */ ([["fee", "fee"], ["mingain", "min_gain"], ["keepvalue", "keep_value"]]))
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
-  for (const [id, name] of [["readerurl", "reader_url"], ["readermodel", "reader_model"], ["graderurl", "grader_url"]])
+  for (const [id, name] of /** @type {const} */ ([["readerurl", "reader_url"], ["readermodel", "reader_model"], ["graderurl", "grader_url"]]))
     if (document.activeElement !== $(id) && settings[name] !== undefined) $(id).value = settings[name];
   $("auto").checked = $("auto2").checked = !!settings.auto;
   $("notify").checked = !!settings.notify;
@@ -950,6 +948,7 @@ async function checkGrader(notifyUser) {
     renderGrader();
   }
 }
+/** @param {"reader" | "grader"} service */
 function renderModelStatus(service, name, checking) {
   const info = state[service] || {};
   const unknown = checking || info.reachable == null, down = !unknown && !info.reachable;
@@ -957,7 +956,7 @@ function renderModelStatus(service, name, checking) {
   $(service + "-line").className = "readerline" + (down ? " down" : "");
   $(service + "-dot").className = "dot" + (unknown ? "" : down ? " crimson" : " emerald");
   $(service + "-text").textContent = status;
-  $(service + "-check").disabled = checking;
+  $(`${service}-check`).disabled = checking;
   const detail = [
     info.detail, info.model, info.checked_at && "Checked " + info.checked_at.replace("T", " "),
     info.best_val_mae != null && "off by " + Number(info.best_val_mae).toFixed(2) + " of a grade on average, on cards it was not trained on"
@@ -1002,7 +1001,7 @@ function resetScanners(message = "") {
 }
 function clearScannerList() {
   detectedScanners = [];
-  for (const id of ["device", "pilot-device", "cal-device"]) {
+  for (const id of /** @type {const} */ (["device", "pilot-device", "cal-device"])) {
     $(id).replaceChildren(h("option", {value:""}, id === "cal-device" ? "Select Refresh to find scanners" : "Choose a scanner"));
     $(id).value = "";
   }
