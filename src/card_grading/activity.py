@@ -571,7 +571,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
 
     def save(db):
         nonlocal result
-        old = {cid: json.loads(raw) for cid, raw in db.execute("SELECT card_id,data_json FROM cards ORDER BY seq")}
+        old = {cid: catalogue.decode_card(raw)
+               for cid, raw in db.execute("SELECT card_id,data_json FROM cards ORDER BY seq")}
         new = {r["card_id"]: r for r in rows} if update is not None else old
         ids = set(subjects)
         deltas = {}
@@ -580,6 +581,8 @@ def commit(library: Path, title: str, update=None, *, review=None, subjects=(), 
                 raise catalogue.CatalogueChanged("Check cards.csv for missing or repeated card IDs. "
                                                  "The saved catalogue is unchanged.")
             for cid in old.keys() | new.keys():
+                if old.get(cid) == new.get(cid):
+                    continue
                 a, b = _sparse(old.get(cid, {})), _sparse(new.get(cid, {}))
                 if a != b:
                     deltas[cid] = {k: [a.get(k, ""), b.get(k, "")] for k in sorted(a.keys() | b.keys())

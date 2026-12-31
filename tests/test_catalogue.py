@@ -43,6 +43,25 @@ def test_write_and_read_use_sqlite_and_mirror_csv(tmp_path: Path) -> None:
     assert catalogue.count_cards(tmp_path) == 2
     assert catalogue.get_card(tmp_path, "box01-0002")["player"] == "Reggie Jackson"
     assert catalogue.get_card(tmp_path, "missing") is None
+    got_rows[0]["player"] = "not saved"
+    assert catalogue.get_card(tmp_path, "box01-0001") == rows[0]
+    nested = '{"fields":["first"]}'
+    catalogue.decode_card(nested)["fields"].clear()
+    assert catalogue.decode_card(nested) == {"fields": ["first"]}
+
+
+def test_fast_mirror_preserves_column_order_missing_fields_and_csv_quoting(tmp_path):
+    cols, rows = _sample_rows()
+    rows[0]["player"] = 'María, "Mimi"\r\nGómez'
+    rows.append(dict(reversed(list(rows[0].items()))))
+    rows.append({"year": "1981", "player": None, "other": "omitted", "card_number": 0})
+    expected = io.StringIO(newline="")
+    writer = csv.DictWriter(expected, fieldnames=cols, restval="", extrasaction="ignore")
+    writer.writeheader()
+    writer.writerows(rows)
+    path = tmp_path / "cards.csv"
+    catalogue._write_csv_atomic(path, cols, rows)
+    assert path.read_bytes() == expected.getvalue().encode()
 
 
 def test_catalogue_overwrite_only_writes_changed_slots_and_preserves_order(tmp_path):

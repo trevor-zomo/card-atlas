@@ -527,7 +527,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
                  "ON c.capture_id=s.capture_id WHERE s.voided_at IS NULL"))
     query = "SELECT data_json FROM cards"
     for (data,) in catalogue.review_data(library, query):
-        row = json.loads(data)
+        row = catalogue.decode_card(data)
         recorded = (row["card_id"], row.get("scanned_at") or "") in submitted
         files, manifests = _card_paths(
             library, row.get("load_id") or "", bool(row.get("recovery_position")),
@@ -536,7 +536,7 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
             tuple((row.get(side + "_file") or "", row.get(side + "_original") or "") for side in ("front", "back")))
         names.update(files)
         archives.update(manifests)
-    return tuple(sorted(names)), tuple(sorted(archives))
+    return tuple(sorted(names, key=str)), tuple(sorted(archives, key=str))
 
 
 @lru_cache(maxsize=16384)

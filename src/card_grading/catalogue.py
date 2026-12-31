@@ -48,6 +48,7 @@ import sqlite3
 import tempfile
 import time
 from collections.abc import Callable
+from functools import lru_cache
 from pathlib import Path
 
 from card_grading import backup_publication
@@ -402,9 +403,12 @@ def _write_csv_atomic(csv_path: Path, columns: list[str], rows: list[dict],
     """Write ``cards.csv``. Returns its signature and the hash of its contents."""
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     text = io.StringIO(newline="")
-    writer = csv.DictWriter(text, fieldnames=columns, restval="", extrasaction="ignore")
-    writer.writeheader()
-    writer.writerows(rows)
+    writer = csv.writer(text)
+    writer.writerow(columns)
+    # Database rows already have the mirror's column order. Preserve DictWriter's
+    # exact missing/extra-field semantics for partial and externally edited rows.
+    writer.writerows(row.values() if type(row) is dict and list(row) == columns else
+                     (row.get(name, "") for name in columns) for row in rows)
     data = text.getvalue().encode()
     with tempfile.NamedTemporaryFile(dir=csv_path.parent, prefix=".cards-", suffix=".tmp", delete=False) as f:
         temporary = Path(f.name)
@@ -553,9 +557,25 @@ def _db_matches_csv(meta: dict[str, str], csv_sig: tuple[int, int] | None) -> bo
     return meta.get("csv_mtime_ns") == str(csv_sig[0]) and meta.get("csv_size") == str(csv_sig[1])
 
 
+@lru_cache(maxsize=2048)
+def _flat_card(raw: str) -> dict[str, str] | None:
+    row = json.loads(raw)
+    if type(row) is dict and all(type(value) is str for value in row.values()):
+        return row
+    return None
+
+
+def decode_card(raw: str) -> dict[str, str]:
+    """Reuse parsing by exact SQLite value only. Every read still observes the current transaction."""
+    if isinstance(raw, str) and len(raw) <= 4096 and (card := _flat_card(raw)) is not None:
+        return card.copy()
+    # Never retain large fields or share a nested value from a nonstandard catalogue.
+    return json.loads(raw)
+
+
 def _read_db_rows(conn: sqlite3.Connection, meta: dict[str, str]) -> tuple[list[str], list[dict[str, str]]]:
     columns = json.loads(meta.get("columns_json") or "[]")
-    rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+    rows = [decode_card(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
     return columns, rows
 
 
@@ -963,7 +983,7 @@ def get_card(
         try:
             with contextlib.closing(_connect(db_path)) as conn:
                 hit = conn.execute("SELECT data_json FROM cards WHERE card_id = ? LIMIT 1", (card_id,)).fetchone()
-                return json.loads(hit[0]) if hit else None
+                return decode_card(hit[0]) if hit else None
         except sqlite3.Error:
             pass
     for row in read_catalogue(csv_path, lock_fn=lock_fn)[1]:
@@ -1012,7 +1032,7 @@ def upsert_card(
                     others = conn.execute("SELECT seq, data_json FROM cards").fetchall()
                     conn.executemany(
                         "UPDATE cards SET data_json=? WHERE seq=?",
-                        [(json.dumps(_normalize_row(json.loads(raw), new_cols), separators=(",", ":"),
+                        [(json.dumps(_normalize_row(decode_card(raw), new_cols), separators=(",", ":"),
                                      ensure_ascii=False), seq)
                          for seq, raw in others],
                     )
@@ -1050,7 +1070,7 @@ def upsert_card(
                 raise
 
             if do_csv:
-                all_rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+                all_rows = [decode_card(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
                 written = _write_csv_atomic(csv_path, new_cols, all_rows)
                 conn.execute("BEGIN IMMEDIATE")
                 _note_csv(conn, *written)
@@ -1089,7 +1109,7 @@ def delete_card(
             if deleted and do_csv:
                 meta = _get_meta(conn)
                 cols = json.loads(meta.get("columns_json") or "[]")
-                all_rows = [json.loads(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+                all_rows = [decode_card(raw) for (raw,) in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
                 written = _write_csv_atomic(csv_path, cols, all_rows)
                 conn.execute("BEGIN IMMEDIATE")
                 _note_csv(conn, *written)
