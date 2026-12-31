@@ -32,8 +32,7 @@ def load(library: Path, signature: tuple) -> tuple[bytes, str]:
     if cached:
         data, version = cached
     else:
-        export = offline.guide_export(library, sync=False)
-        data, version = json.dumps(export, separators=(",", ":")).encode(), export["version"]
+        data, version = offline.guide_export(library, sync=False, encoded=True)
         if location_key and offline.signature(library) == signature:
             write(*location_key, version, data)
     if location_key:

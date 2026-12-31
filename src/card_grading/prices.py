@@ -316,7 +316,7 @@ def _dearest(variants: list[dict], entry: dict) -> dict | None:
 def _quote(guide: PriceGuide | pricedb.SqliteGuide, set_key: tuple[str, str], listed: list[dict]) -> GuideQuote:
     """Use one printing and the same outlier rule for the catalogue and the phone."""
     # A lower price on a parallel is not evidence of that printing.
-    entry = _cheapest([line for line in listed if _base(line)] or listed)
+    entry = listed[0] if len(listed) == 1 else _cheapest([line for line in listed if _base(line)] or listed)
     amounts = {column: amount for column in PRICE_FIELDS
                if (value := entry.get(column)) and (amount := _amount(value)) and float(amount) > 0}
     dearest = _dearest(listed, entry) if amounts and len(listed) > 1 else None

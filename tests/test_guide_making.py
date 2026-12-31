@@ -1,5 +1,6 @@
 """The library opens without waiting for its complete set lists and prices, and tells of them when they are there."""
 
+import json
 import subprocess
 import threading
 
@@ -200,6 +201,20 @@ def test_large_lists_are_made_by_a_process_of_their_own_and_without_it_here(libr
         patch.setattr(offline, "_export", lambda _: pytest.fail("made in the app's own process"))
         apart = offline.guide_export(folder)
     assert len(results) == 1 and apart | {"made_at": ""} == expected | {"made_at": ""}
+    with monkeypatch.context() as patch:
+        # The HTTP response can reuse the worker's compact JSON. A truncated
+        # transfer must fall back to a local export before the cache sees it.
+        patch.setattr(offline, "_export", lambda _: pytest.fail("decoded in the app's own process"))
+        data, version = offline.guide_export(folder, encoded=True)
+        assert version == expected["version"]
+        decoded = json.loads(data)
+        assert decoded | {"made_at": ""} == expected | {"made_at": ""}
+        assert data == json.dumps(decoded, separators=(",", ":")).encode()
+    with monkeypatch.context() as patch:
+        cut = subprocess.CompletedProcess([], 0, stdout=results[-1].stdout[:-1])
+        patch.setattr(offline.subprocess, "run", lambda *a, **kw: cut)
+        data, version = offline.guide_export(folder, encoded=True)
+        assert version == expected["version"] and json.loads(data)["sets"] == expected["sets"]
     # no other process can be started, or it fails
     for program in ("/nowhere/python", "/usr/bin/false"):
         monkeypatch.setattr(offline.sys, "executable", program)
@@ -208,6 +223,15 @@ def test_large_lists_are_made_by_a_process_of_their_own_and_without_it_here(libr
     monkeypatch.setattr(offline, "APART_BYTES", 10**9)
     monkeypatch.setattr(offline.subprocess, "run", lambda *a, **kw: pytest.fail("a process for two cards"))
     assert offline.guide_export(folder)["version"] == expected["version"]
+
+
+def test_repeated_printing_labels_keep_the_full_qualification_and_do_not_share_mutable_names():
+    entry = {"player": "José Pérez #88 [Blue /25]", "card_number": "88"}
+    words, qualification = pricedb.guide_label(entry)
+    assert (words, qualification) == (["JOSE", "PEREZ"], "(BLUE /25)")
+    words.clear()
+    assert pricedb.guide_label(entry) == (["JOSE", "PEREZ"], "(BLUE /25)")
+    assert pricedb.printing_label("José Pérez [Blue /50]") == (["JOSE", "PEREZ"], "(BLUE /50)")
 
 
 def test_large_guide_cache_survives_restart_but_never_masks_source_edits(library, monkeypatch, tmp_path):
