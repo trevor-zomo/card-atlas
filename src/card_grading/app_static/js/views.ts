@@ -6,15 +6,17 @@ function drawPage() {
   const kept = cards.filter(card => !isRescan(card));
   renderSummary(kept);
 
-  const batches = [...new Set(cards.map(card => card.batch).filter(Boolean))];
+  const counts = new Map<string, number>();
+  for (const {batch} of cards) if (batch) counts.set(batch, (counts.get(batch) ?? 0) + 1);
+  const batches = [...counts.keys()];
   $("batches").replaceChildren(...batches.map(batch => h("option", { value: batch })));
   if (!boxInitialized && !$("batch").value) {
     const saved = remember("batch", "").trim();
     $("batch").value = boxError(saved) ? batches.findLast(name => !boxError(name)) || "box01" : saved;
   }
   boxInitialized = true;
-  fillBatchSelect("fbatch", batches, cards);
-  fillBatchSelect("tbatch", batches, cards);
+  fillBatchSelect("fbatch", counts);
+  fillBatchSelect("tbatch", counts);
   const options = (field: "rarity" | "category", starters: string[]) => [...new Set([...starters, ...cards.map(card => card[field]).filter(Boolean)])]
     .map(value => h("option", { value }));
   $("rarities").replaceChildren(...options("rarity", RARITIES));

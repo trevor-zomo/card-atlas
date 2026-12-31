@@ -30,6 +30,7 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   value: string; centring_grade: string; grading_status: string; feeder_hold?: string;
   [price: `price_psa${number}`]: string;
   ai_prob_map: Record<string, number>;
+  ladder?: {grade: string; mark: string; price: string}[];
   long_grade: string; ai_model: string; ai_ev: {expected_net: number; p_covered: number; fully_quoted?: boolean} | null;
   centering_worst: string; centering_left_right: string; centering_top_bottom: string; receipt_order?: number;
   review_summary?: ReviewSummary;
@@ -121,10 +122,10 @@ interface QueueStatus extends QueueProgress {
 }
 interface JobLanes {scan: WorkerJob | null; work: WorkerJob | null}
 interface JobReport extends JobLanes {queue?: QueueStatus; revision: string; feeder_revision: string}
-interface ServiceStatus {reachable: boolean | null; url: string; model: string; checked_at: string; detail: string}
+interface ServiceStatus {best_val_mae?: number; reachable: boolean | null; url: string; model: string; checked_at: string; detail: string}
 interface AtlasState {
   library: string; cards: CardView[]; sets: CollectionSet[]; home: LibraryHome;
-  scanner: boolean; mac_reader_only: boolean; reader: ServiceStatus; grader: ServiceStatus;
+  scanner: boolean; can_notify: boolean; mac_reader_only: boolean; reader: ServiceStatus; grader: ServiceStatus;
   activity: {cursor: number; added: number; edits: number; items: ActivityEntry[]};
   rescan_session: GuidedSession | null; rescan_center: RescanItem[]; guided_rescans: boolean;
   failed_scans: SavedScan[]; scan_repairs: {card_id: string; kind: string; reason: string}[];
@@ -133,7 +134,7 @@ interface AtlasState {
   defaults: {resolution: number; url: string; model: string; grader_url: string; grader_model: string};
   settings: {fee: number; min_gain: number; keep_value: number; auto: boolean; notify: boolean;
     reader_url: string; reader_model: string; grader_url: string};
-  identity_queue: {local_reader?: boolean; external_reader?: boolean; confirmed: number; items: IdentityItem[]};
+  identity_queue: {mac_reader_only?: boolean; local_reader?: boolean; external_reader?: boolean; confirmed: number; items: IdentityItem[]};
   set_aside_scans: (SavedScan & {id: string; revision: string})[];
   price_db: {guide_rows: number; checklist_rows: number; sets: number; psa8_rows: number; last_import: string; has_token: boolean};
   submission: {cards: number; fees: string; raw_value: string; graded_value: string; net: string};

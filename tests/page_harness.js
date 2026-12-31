@@ -3019,6 +3019,7 @@ function checkGuideTitles(run) {
     assert.throws(()=>expand({...delta,library:"B"},baseline));
     assert.throws(()=>expand({...delta,home:{source:{key:"two"}}},baseline));
     assert.equal(expand({cards:[]},baseline),null);
+    for (const cards of [undefined, null, {}]) assert.throws(() => expand({cards},baseline), /incomplete/);
   }
   const report = { scripts, shown: shown(), toast: getElementById("toast").textContent, cards: null };
   if (flags.includes("--progress") && !errors.length) {
