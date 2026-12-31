@@ -15,7 +15,7 @@ function drawPage() {
   boxInitialized = true;
   fillBatchSelect("fbatch", batches, cards);
   fillBatchSelect("tbatch", batches, cards);
-  const options = (field, starters) => [...new Set([...starters, ...cards.map(card => card[field]).filter(Boolean)])]
+  const options = (field: "rarity" | "category", starters: string[]) => [...new Set([...starters, ...cards.map(card => card[field]).filter(Boolean)])]
     .map(value => h("option", { value }));
   $("rarities").replaceChildren(...options("rarity", RARITIES));
   $("categories").replaceChildren(...options("category", CATEGORIES));
@@ -49,7 +49,7 @@ function drawPage() {
   if (selected) cards.some(card => card.card_id === selected) ? fillDetail(false) : closeDetail();
 }
 
-function renderSummary(kept) {
+function renderSummary(kept: CardView[]) {
   const totals = confirmedTotals(kept);
   const priced = kept.filter(valued).length;
   $("summary").textContent = totals.cards ? cardsOf(totals.cards) + (priced ? " · " + money(totals.value) : "") : "No cards yet";
@@ -60,7 +60,7 @@ function renderSummary(kept) {
       ...(state.submission?.cards ? [centerButton(state.submission.cards + " in PSA queue", () => showCards("submit"))] : []));
     return;
   }
-  const pills = [
+  const pills: [number, (count: number) => string, string, () => void][] = [
     [kept.filter(toSetAside).length, () => "set aside", "alert", () => { showTab("scan"); $("aside").open = true; $("aside").scrollIntoView({ block: "start" }); }],
     [kept.filter(c => c.triage === "submit").length, () => "PSA queue", "good", () => showCards("submit", "", "", "psa10")],
     [kept.filter(needsLook).length, count => count === 1 ? "needs review" : "need review", "warn", () => showCards("review")],
@@ -74,11 +74,11 @@ function renderSummary(kept) {
 // ---- Scan tab lists ----
 // An incomplete numbered page is already in the page total. An unassigned
 // fragment may be the only data saved and must never count as another page.
-const hasSavedRevision = scan => typeof scan.revision === "string" && /^[0-9a-f]{64}$/.test(scan.revision);
-const interruptedTransfer = scan => !scan.pages || scan.incomplete > 0 || scan.unassigned > 0 || scan.missing > 0 ||
+const hasSavedRevision = (scan: SavedScan) => typeof scan.revision === "string" && /^[0-9a-f]{64}$/.test(scan.revision);
+const interruptedTransfer = (scan: SavedScan) => !scan.pages || scan.incomplete > 0 || scan.unassigned > 0 || scan.missing > 0 ||
   (scan.review_required !== undefined && scan.review_required !== false);
-const savedNeedsReview = scan => interruptedTransfer(scan) || !hasSavedRevision(scan);
-function savedScanCounts({pages, incomplete, unassigned, missing}) {
+const savedNeedsReview = (scan: SavedScan) => interruptedTransfer(scan) || !hasSavedRevision(scan);
+function savedScanCounts({pages, incomplete, unassigned, missing}: Pick<SavedScan, "pages" | "incomplete" | "unassigned" | "missing">) {
   const count = pages + (pages === 1 ? " page" : " pages");
   return count + (incomplete ? " (" + incomplete + " incomplete)" : "") +
     (missing ? " · " + missing + " missing " + (missing === 1 ? "page" : "pages") : "") +
@@ -87,10 +87,10 @@ function savedScanCounts({pages, incomplete, unassigned, missing}) {
 
 // A saved load has its own declaration. Keep it through refreshes and failed
 // imports, without transferring a photo or folder draft to unrelated pages.
-const protectedRetries = new Set();
-const looseRetries = new Set();
-function savedPaperChoice(item, key, index) {
-  const option = (title, selected, other) => h("label", {className:"check"},
+const protectedRetries = new Set<string>();
+const looseRetries = new Set<string>();
+function savedPaperChoice(item: SavedScan, key: string, index: number) {
+  const option = (title: string, selected: Set<string>, other: Set<string>) => h("label", {className:"check"},
     h("input", {type:"radio", name:"saved-stock-" + index, autocomplete:"off", checked:selected.has(key),
       onchange:event => {
         if (!event.currentTarget.checked || savedLoadKey(item) !== key ||
@@ -102,14 +102,14 @@ function savedPaperChoice(item, key, index) {
     option("Loose paper only", looseRetries, protectedRetries),
     option("Protected or unsure", protectedRetries, looseRetries));
 }
-const savedLoadKey = item => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
+const savedLoadKey = (item: SavedScan) => JSON.stringify([state.home?.source?.key, state.library, item.name, item.pages,
   item.batch, item.dpi, typeof item.protected, item.protected, item.revision, item.review_load_id, item.rescan_target,
   item.incomplete, item.unassigned, item.missing, item.review_required]);
-const savedLoadAvailable = (item, key) => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
+const savedLoadAvailable = (item: SavedScan, key: string) => !busy("scan") && !disconnected() && !feedPosting && !feedReview &&
   !positionCheck?.pending && !positionCheck?.dialog &&
   savedLoadKey(item) === key && state.failed_scans?.filter(scan => scan.name === item.name).length === 1 &&
   state.failed_scans.some(scan => savedLoadKey(scan) === key && !savedNeedsReview(scan));
-async function checkSavedSelection(item, key, throughPlastic = false) {
+async function checkSavedSelection(item: SavedScan, key: string, throughPlastic = false) {
   const info = await captureCapabilities();
   if (info.saved_scan_routes_v1 !== true)
     throw new Error("Update CardAtlas on the library computer and refresh Saved scans. Keep the original pages together.");
@@ -118,10 +118,14 @@ async function checkSavedSelection(item, key, throughPlastic = false) {
   if (!savedLoadAvailable(item, key))
     throw new Error("The saved load changed. Check its pages before continuing.");
 }
-const savedLoadAction = (action, body) => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
+interface SavedActions {
+  "retry/v1": WorkerJob; "delete/v1": {deleted: string}; restore: {restored: string};
+  inspect: PositionReport; compare: PilotComparison; recover: WorkerJob;
+}
+const savedLoadAction = <K extends keyof SavedActions>(action: K, body: object): Promise<SavedActions[K]> => requestJSON("/api/failed_scans/" + action, {method:"POST", redirect:"error",
   ...(action === "recover" && window.AbortSignal?.timeout && {signal:AbortSignal.timeout(30000)}),
   headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
-async function retrySavedScan(item, key) {
+async function retrySavedScan(item: SavedScan, key: string) {
   if (submitting || !savedLoadAvailable(item, key)) return;
   if (item.protected !== undefined && typeof item.protected !== "boolean")
     return toast("Check the protection setting on the library computer before importing these files.");
@@ -145,13 +149,13 @@ async function retrySavedScan(item, key) {
     }
     trackJob(await savedLoadAction("retry/v1", body));
   } catch (error) {
-    toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : error.message);
+    toast(error instanceof TypeError ? "Couldn’t confirm this import. Check jobs and saved pages." : errorMessage(error));
   } finally {
     submitting = false;
     gate();
   }
 }
-async function setAsideSavedScan(item, key) {
+async function setAsideSavedScan(item: SavedScan, key: string) {
   submitting = true;
   gate();
   try {
@@ -162,25 +166,25 @@ async function setAsideSavedScan(item, key) {
     toast("Saved pages moved to originals");
     await refresh();
   } catch (error) {
-    toast(error instanceof TypeError ? "Couldn’t confirm the move. Check Saved scans and retained pages." : error.message);
+    toast(error instanceof TypeError ? "Couldn’t confirm the move. Check Saved scans and retained pages." : errorMessage(error));
   } finally {
     submitting = false;
     gate();
   }
 }
-let positionCheck;
-const canCheckPositions = item => interruptedTransfer(item) && item.revision === undefined &&
+let positionCheck: SavedInspection | undefined;
+const canCheckPositions = (item: SavedScan) => interruptedTransfer(item) && item.revision === undefined &&
   typeof state.home?.source?.key === "string" && !!state.home.source.key.trim() &&
   typeof item.name === "string" && !!item.name.trim() &&
   typeof item.review_load_id === "string" && /^[a-f0-9]{32}$/.test(item.review_load_id);
 const positionStamp = () => JSON.stringify([state.jobs?.revision, state.jobs?.feeder_revision, scanStamp(lanes.scan), addSource]);
-function currentPositionCheck(check) {
+function currentPositionCheck(check: SavedInspection) {
   if (document.hidden || $("view-scan").hidden || selected || busy("scan") || disconnected() || signingIn ||
       feedPosting || feedReview || feedWatch || feedRecovery?.checking || calSubmitting ||
       (submitting && check.pending !== "recover") || positionStamp() !== check.stamp ||
       (!check.dialog && document.querySelector("dialog[open]"))) return false;
   const matches = state.failed_scans?.filter(s => s.name === check.item.name || s.review_load_id === check.item.review_load_id);
-  return matches?.length === 1 && canCheckPositions(matches[0]) && savedLoadKey(matches[0]) === check.key;
+  return matches?.length === 1 && !!matches[0] && canCheckPositions(matches[0]) && savedLoadKey(matches[0]) === check.key;
 }
 function clearPositionCheck(redraw = true) {
   if (!positionCheck) return;
@@ -193,7 +197,7 @@ window.addEventListener("pagehide", () => clearPositionCheck());
 document.addEventListener("visibilitychange", () => { if (document.hidden) clearPositionCheck(); });
 
 // A pair names two scanner channels in transport order, never the card identity or artwork side.
-function matchesSavedPage(page, number) {
+function matchesSavedPage(page: SavedPage, number: number) {
   if (page?.page !== number || !Array.isArray(page.files)) return false;
   const stem = "page_" + String(number).padStart(4, "0");
   const files = new Set(page.files), parts = [stem + ".part", stem + ".tif.part"];
@@ -208,7 +212,7 @@ function matchesSavedPage(page, number) {
   if (page.status === "failed") return files.size > 0 && page.files.every(path => originals.includes(path));
   return page.status === "blocked" && both;
 }
-function matchesPositions(report, item) {
+function matchesPositions(report: PositionReport, item: SavedScan) {
   if (!canCheckPositions(item) || !validEnvelope(report) || report.review_only !== true || report.name !== item.name ||
       report.load_id !== item.review_load_id || !pilotCounts.includes(report.expected_positions) ||
       !Array.isArray(report.positions) || report.positions.length !== report.expected_positions ||
@@ -234,8 +238,8 @@ function matchesPositions(report, item) {
     missing === (item.missing ?? 0) && 2 * report.positions.length - missing === item.pages &&
     Number.isInteger(incomplete) && partial <= incomplete && incomplete <= item.pages - 2 * verified.length;
 }
-async function checkPositions(item, key) {
-  const check = {item:{...item}, key, stamp:positionStamp(), pending:/** @type {"inspect" | "recover" | false} */ ("inspect")};
+async function checkPositions(item: SavedScan, key: string) {
+  const check: SavedInspection = {item:{...item}, key, stamp:positionStamp(), pending:"inspect"};
   if (secondClick || positionCheck?.pending || positionCheck?.dialog || !currentPositionCheck(check) ||
       pilotAdditions.get(pilotLoadKey(item))?.published) return;
   positionCheck = check;
@@ -245,17 +249,20 @@ async function checkPositions(item, key) {
     if (!matchesPositions(report, check.item)) throw new Error("The file counts or receipt changed. Refresh the saved loads.");
     check.report = report;
   } catch (error) {
-    check.error = error.message || "The saved files could not be checked.";
+    check.error = errorMessage(error) || "The saved files could not be checked.";
   } finally {
     check.pending = false;
     if (check === positionCheck) renderFailedScans();
   }
 }
-function positionSummary(check) {
+function hasPositionReport(check: SavedInspection): check is PositionCheck {
+  return !!check.report;
+}
+function positionSummary(check: SavedInspection) {
   if (check.error) return h("p", {className:"transfer-note", role:"alert"}, check.error);
+  if (!hasPositionReport(check)) return null;
   const report = check.report;
-  if (!report) return null;
-  const labels = {partial:"Incomplete", blocked:"Unverified", failed:"Check files", missing:"Missing"};
+  const labels: Record<string, string> = {partial:"Incomplete", blocked:"Unverified", failed:"Check files", missing:"Missing"};
   return h("div", {className:"position-check", role:"status"},
     h("b", {}, report.verified_positions.length + " of " + report.expected_positions + " file pairs verified"),
     h("p", {}, report.recovery_issue
@@ -280,7 +287,7 @@ function renderFailedScans() {
       /^[a-f0-9]{32}$/.test(item.id) && /^[a-f0-9]{64}$/.test(item.revision) &&
       Number.isInteger(item.pages) && item.pages > 0;
     const originalSource = state.home?.source?.key;
-    const restore = async event => {
+    const restore = async (event: PointerEvent & {currentTarget: HTMLButtonElement}) => {
       if (!ready || submitting || busy("scan") || disconnected() || feedPosting || feedReview ||
           originalSource !== state.home?.source?.key || event.currentTarget.disabled ||
           !state.set_aside_scans?.some(s => s.id === item.id && s.revision === item.revision &&
@@ -293,7 +300,7 @@ function renderFailedScans() {
         await refresh();
         toast("Load returned to Saved scans");
       } catch (error) {
-        toast(error instanceof TypeError ? "Couldn’t confirm the restore. Check Saved scans." : error.message);
+        toast(error instanceof TypeError ? "Couldn’t confirm the restore. Check Saved scans." : errorMessage(error));
         if (!(error instanceof TypeError)) button.disabled = false;
       }
     };
@@ -313,9 +320,9 @@ function renderFailedScans() {
   $("failedlist").replaceChildren(...items.map((item, index) => {
     const key = savedLoadKey(item), interrupted = savedNeedsReview(item);
     const checked = positionCheck?.key === key && positionCheck;
-    const addition = canCheckPositions(item) && pilotAdditions.get(pilotLoadKey(item));
+    const addition = canCheckPositions(item) ? pilotAdditions.get(pilotLoadKey(item)) : undefined;
     const missingReceipt = !interruptedTransfer(item) && !hasSavedRevision(item);
-    let moveTimer;
+    let moveTimer: number | undefined;
     const protection = interrupted ? h("p", {className:"transfer-note"},
       h("strong", {}, missingReceipt ? "Update CardAtlas and refresh Saved scans. " :
         item.review_required ? "Check the pages and receipt. " : "Transfer interrupted. "),
@@ -355,21 +362,21 @@ function renderFailedScans() {
 }
 
 const STACK_PREVIEW = 6;
-function stackList(key, cards, rows) {
+function stackList(key: string, cards: CardView[], rows: HTMLElement[]) {
   if (cards.length > STACK_PREVIEW) rows.push(h("button", {type:"button", onclick:() => showCards(key)},
     "View all " + cardsOf(cards.length)));
   $(key + "list").replaceChildren(...rows);
 }
 
-const stackOrder = card => card.load_place || card.receipt_order || 0;
-const stackPlace = card => h("div", {className:"place"}, h("b", {}, String(card.load_place || "?")),
+const stackOrder = (card: CardView) => card.load_place || card.receipt_order || 0;
+const stackPlace = (card: CardView) => h("div", {className:"place"}, h("b", {}, String(card.load_place || "?")),
   card.load_size && h("small", {}, "of " + card.load_size));
-const stackHint = card => !card.load_size ? unverifiedStack :
+const stackHint = (card: CardView) => !card.load_size ? unverifiedStack :
   card.load_size > 1 && `${card.load_size - card.load_place + 1} from the last`;
 
 function renderAside() {
-  const receipts = new Map((state.home?.loads || []).map(load => [load.id, load]));
-  const source = card => receipts.get(card.load_id) || (card.load_size ? card : {});
+  const receipts = new Map<string, IntakeLoad>((state.home?.loads || []).map(load => [load.id, load]));
+  const source = (card: CardView) => receipts.get(card.load_id) || (card.load_size ? card : {scanned_at:""});
   const cards = (state.cards || []).filter(toSetAside).sort((a, b) =>
     (source(b).scanned_at || "").localeCompare(source(a).scanned_at || "") || stackOrder(a) - stackOrder(b));
   if (asideBefore !== null && cards.length > asideBefore) beep();
@@ -386,9 +393,10 @@ function renderAside() {
   $("asidedone").hidden = preview.length < 2;
   $("asidedone").onclick = () => keptApart(preview, "yes");
   const asideIds = cards.map(card => card.card_id);
-  const rows = [];
+  const rows: HTMLElement[] = [];
   preview.forEach((card, index) => {
-    if (!index || loadOf(card) !== loadOf(cards[index - 1]))
+    const previous = cards[index - 1];
+    if (!previous || loadOf(card) !== loadOf(previous))
       rows.push(h("div", {className:"asideload"}, [card.batch,
         source(card).scanned_at && "scanned " + scannedAt(source(card)),
         card.load_size && "Original load of " + cardsOf(card.load_size)].filter(Boolean).join(" · ")));
@@ -423,7 +431,7 @@ function renderCloser() {
     h("div", { className: "mini-wrap" }, card.front_file ? h("img", { className: "mini", loading: "lazy", alt: "", src: imageUrl(card, "front", 120) }) : null),
     h("div", {},
       h("a", { href: "#", onclick: event => { event.preventDefault(); openDetail(card.card_id, ids); } }, (nice(card.player) || card.card_id) + (card.card_number ? " #" + card.card_number : "")),
-      h("div", { className: "why" }, card.closer_look[0].toUpperCase() + card.closer_look.slice(1)),
+      h("div", { className: "why" }, card.closer_look.charAt(0).toUpperCase() + card.closer_look.slice(1)),
       h("small", {}, [card.load_size ? `${card.batch}, stack scanned ${scannedAt(card)}` : card.batch,
         [card.year, nice(card.brand)].filter(Boolean).join(" "), stackHint(card)].filter(Boolean).join(" \u00b7 "))),
     aiGradingPaused(card) ? h("div", {className:"gain"}, "Review scans") :
@@ -434,10 +442,10 @@ function renderCloser() {
 }
 
 // An upload can share a box (and even a timestamp) with other imports. Use its own receipt.
-async function openAdded(ids, openSingle = true) {
+async function openAdded(ids: string[], openSingle = true) {
   const added = new Set(ids);
   if (state.cards.filter(card => added.has(card.card_id)).length !== added.size) {
-    try { await refresh(); } catch (error) { toast(error.message); return; }
+    try { await refresh(); } catch (error) { toast(errorMessage(error)); return; }
   }
   const cards = state.cards.filter(card => added.has(card.card_id));
   const load = state.home?.loads?.find(entry => entry.card_ids.some(id => added.has(id)) &&
@@ -447,7 +455,7 @@ async function openAdded(ids, openSingle = true) {
   const keptIds = new Set(cards.map(card => isRescan(card) && card.same_as ? card.same_as : card.card_id));
   const found = state.cards.filter(card => keptIds.has(card.card_id)).map(card => card.card_id);
   if (!found.length) { toast("These cards are no longer in the library."); return; }
-  if (openSingle && found.length === 1) openDetail(found[0], found);
+  if (openSingle && found.length === 1 && found[0]) openDetail(found[0], found);
   else showCards("", "", "", "scan", {ids: new Set(found), label: "Recently added", added: true});
 }
 
@@ -455,12 +463,12 @@ function renderLastLoad() {
   const latest = state.home?.loads?.find(item => item.card_ids.length);
   $("review-last").hidden = !latest;
   if (latest) $("review-last").onclick = () => openInbox("receipt", latest.id);
-  const newest = (latest && centerCards().get(latest.card_ids[0])) || (state.cards || []).reduce((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
+  const newest = (latest?.card_ids[0] && centerCards().get(latest.card_ids[0])) || (state.cards || []).reduce<CardView | null>((latest, card) => (card.scanned_at || "") > (latest ? latest.scanned_at || "" : "") ? card : latest, null);
   $("lastload").hidden = !newest;
   if (!newest) return;
   const cards = latest ? cardsFor(latest.card_ids) :
     state.cards.filter(card => loadOf(card) === loadOf(newest)).sort((a, b) => stackOrder(a) - stackOrder(b));
-  const count = test => cards.filter(test).length;
+  const count = (test: (card: CardView) => unknown) => cards.filter(test).length;
   const unread = count(isUnread), look = count(needsLook);
   $("lastinfo").textContent = latest ? [loadName(latest),receiptLine(latest)].join(" · ") : [`${newest.batch}`, `${cards.length} ${cards.length === 1 ? "card" : "cards"}`, `scanned ${scannedAt(newest)}`,
     unread ? `${unread} not read yet` : `${count(card => card.card_code)} identified`, look && `${look} to look at`].filter(Boolean).join(" \u00b7 ");
@@ -469,29 +477,29 @@ function renderLastLoad() {
   $("lastall").onclick = () => openAdded(lastIds, false);
 }
 
-async function keptApart(cards, value) {
+async function keptApart(cards: CardView[], value: string) {
   if (!cards.length || secondClick) return;
   $("asidedone").disabled = true;
   try {
-    if (cards.length === 1) {
-      const updated = await api("/api/card/" + encodeURIComponent(cards[0].card_id), { kept_apart: value });
+    if (cards.length === 1 && cards[0]) {
+      const updated: CardView = await api("/api/card/" + encodeURIComponent(cards[0].card_id), { kept_apart: value });
       replaceCard(updated);
     } else {
       await api("/api/kept_apart", { card_ids: cards.map(card => card.card_id), kept_apart: value });
       await refresh();
     }
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(errorMessage(error)); }
   finally { $("asidedone").disabled = false; }
 }
 
 // ---- Cards gallery, table view & multi-select ----
-function setDisplayMode(mode) {
+function setDisplayMode(mode: string) {
   displayMode = galleryMode(mode);
   store("viewmode", displayMode);
   renderGrid();
 }
 
-function toggleSelectMode(force) {
+function toggleSelectMode(force?: boolean) {
   selectMode = typeof force === "boolean" ? force : !selectMode;
   if (!selectMode) {
     selectedIds.clear();
@@ -502,13 +510,13 @@ function toggleSelectMode(force) {
   renderGrid();
 }
 
-function toggleCardSelection(cardId, shiftKey) {
+function toggleCardSelection(cardId: string, shiftKey?: boolean) {
   const ids = view.map(c => c.card_id);
   if (shiftKey && lastSelectedId && ids.includes(lastSelectedId) && ids.includes(cardId)) {
     const a = ids.indexOf(lastSelectedId), b = ids.indexOf(cardId);
     const [lo, hi] = a <= b ? [a, b] : [b, a];
     const targetOn = !selectedIds.has(cardId);
-    for (let i = lo; i <= hi; i++) targetOn ? selectedIds.add(ids[i]) : selectedIds.delete(ids[i]);
+    for (const id of ids.slice(lo, hi + 1)) targetOn ? selectedIds.add(id) : selectedIds.delete(id);
   } else {
     selectedIds.has(cardId) ? selectedIds.delete(cardId) : selectedIds.add(cardId);
   }
@@ -562,17 +570,17 @@ function renderSelectBar() {
       }, "Done")));
 }
 
-async function bulkTriage(ids, value) {
+async function bulkTriage(ids: string[], value: string) {
   if (!ids.length) return;
   try {
-    const res = await api("/api/triage", { card_ids: ids, triage: value });
+    const res: {changed: number; at_psa?: number} = await api("/api/triage", { card_ids: ids, triage: value });
     toast(`${res.changed} card${res.changed === 1 ? "" : "s"} updated${value ? ": " + triageLabel(value) : " (triage cleared)"}`
       + (res.at_psa ? `. ${res.at_psa} already at PSA` : ""));
     await refreshAfterSave();
-  } catch (error) { toast(error.message); }
+  } catch (error) { toast(errorMessage(error)); }
 }
 
-async function bulkAiGrade(ids) {
+async function bulkAiGrade(ids: string[]) {
   if (state.mac_reader_only) return;
   const eligible = ids.filter(id => canBatchAIGrade(centerCards().get(id)));
   if (!eligible.length) return;
@@ -580,8 +588,8 @@ async function bulkAiGrade(ids) {
   if (started) toast(`Queued AI grading for ${eligible.length} selected card${eligible.length === 1 ? "" : "s"}`);
 }
 
-const pendingDeletions = new WeakMap();
-async function bulkDelete(btn, ids) {
+const pendingDeletions = new WeakMap<HTMLButtonElement, FrozenCards>();
+async function bulkDelete(btn: HTMLButtonElement, ids: string[]) {
   const proposal = pendingDeletions.get(btn);
   if (!proposal) {
     pendingDeletions.set(btn, freezeCards(ids));
@@ -592,7 +600,7 @@ async function bulkDelete(btn, ids) {
   btn.disabled = true;
   pendingDeletions.delete(btn);
   try {
-    const answer = await confirmCards("/api/cards/delete", proposal, [...selectedIds]);
+    const answer: {deleted: number; activity_id: string} = await confirmCards("/api/cards/delete", proposal, [...selectedIds]);
     for (const id of proposal.card_ids) selectedIds.delete(id);
     if (selectedIds.size === 0) selectMode = false;
     $("selecttoggle").setAttribute("aria-pressed", String(selectMode));
@@ -603,11 +611,12 @@ async function bulkDelete(btn, ids) {
   } finally { btn.disabled = false; }
 }
 
-function renderFilterChips(pool) {
+function renderFilterChips(pool: CardView[]) {
   const active = $("filter").value;
   $("filterchips").replaceChildren(...FILTER_CHIPS.map(chip => {
     if (chip.key === "missingback" && displayMode !== "backs" && active !== chip.key) return null;
-    const cnt = chip.key ? pool.filter(FILTER_TESTS[chip.key]).length : pool.length;
+    const test = chip.key && FILTER_TESTS[chip.key];
+    const cnt = test ? pool.filter(test).length : pool.length;
     if (chip.key === "missingback" && !cnt && active !== chip.key) return null;
     const button = h("button", {
       type: "button",
@@ -620,7 +629,7 @@ function renderFilterChips(pool) {
     }, chip.label, cnt > 0 && h("span", { className: "fc-n" }, String(cnt)));
     button.setAttribute("aria-pressed", String(active === chip.key));
     return button;
-  }).filter(Boolean));
+  }).filter(button => !!button));
 }
 
 function renderGrid() {
@@ -632,15 +641,16 @@ function renderGrid() {
   const filtersOn = Boolean(batch || filter || activeSet);
   $("filter-toggle").classList.toggle("active", filtersOn);
   $("filter-toggle").textContent = filtersOn ? "Filtered" : "Filters";
-  const matchesSet = card => {
+  const matchesSet = (card: CardView) => {
     if (!activeSet) return true;
     if (activeSet.ids) return activeSet.ids.has(card.card_id);
+    if (activeSet.added) return false;
     const number = numberKey(card.card_number);
     if (!number || (card.year || "").trim() !== activeSet.year.trim() ||
         makerKey(card.brand) !== makerKey(activeSet.brand)) return false;
     return !activeSet.numbers || activeSet.numbers.has(number);
   };
-  const matchesWord = (card, word) => word.startsWith("#")
+  const matchesWord = (card: CardView, word: string) => word.startsWith("#")
     ? numberKey(card.card_number) === numberKey(word)
     : [card.card_id, card.card_code, card.card_number, card.player, card.player_position,
         card.team, card.brand, card.year, card.category, card.rarity, card.note, card.triage, card.location?.title]
@@ -656,17 +666,17 @@ function renderGrid() {
   if (selectedIds.size) {
     const listed = new Set(view.map(card => card.card_id));
     for (const id of [...selectedIds]) if (!listed.has(id)) selectedIds.delete(id);
-    if (!listed.has(lastSelectedId)) lastSelectedId = null;
+    if (lastSelectedId && !listed.has(lastSelectedId)) lastSelectedId = null;
   }
 
   // A held estimate cannot rank a card above a measured or personally graded copy.
-  const netOf = card => expectedNet(card) ?? -1e12;
-  const gradeSource = card => card.own_grade ? 3 : aiGradingPaused(card) ? 0 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
-  const expected = card => aiGradingPaused(card) ? 0 : Number(card.ai_expected || card.ai_grade || 0);
-  const gradeSub = card => card.own_grade || !card.ai_grade ? primaryGrade(card) : expected(card);
+  const netOf = (card: CardView) => expectedNet(card) ?? -1e12;
+  const gradeSource = (card: CardView) => card.own_grade ? 3 : aiGradingPaused(card) ? 0 : card.ai_grade ? 2 : card.scan_grade ? 1 : 0;
+  const expected = (card: CardView) => aiGradingPaused(card) ? 0 : Number(card.ai_expected || card.ai_grade || 0);
+  const gradeSub = (card: CardView) => card.own_grade || !card.ai_grade ? primaryGrade(card) : expected(card);
   const physicalOrder = $("sort").value === "storage" ? storageOrder() : null;
-  const sorts = {
-    storage: (a,b) => (physicalOrder.get(a.card_id) ?? Infinity) - (physicalOrder.get(b.card_id) ?? Infinity),
+  const sorts: Record<string, (a: CardView, b: CardView) => number> = {
+    storage: (a,b) => (physicalOrder?.get(a.card_id) ?? Infinity) - (physicalOrder?.get(b.card_id) ?? Infinity),
     newest: (a, b) => (b.scanned_at || "").localeCompare(a.scanned_at || "") || Number(a.position || 0) - Number(b.position || 0),
     value: (a, b) => worth(b) - worth(a),
     raw: (a, b) => (rawQuote(b) || 0) - (rawQuote(a) || 0),
@@ -700,7 +710,7 @@ function renderGrid() {
   }
   if (batch || filter || words.length) {
     if (batch) chips.push(h("span", {className: "pill mobile-filter"}, batch));
-    if (filter) chips.push(h("span", {className: "pill mobile-filter"}, $("filter").selectedOptions[0].textContent));
+    if (filter) chips.push(h("span", {className: "pill mobile-filter"}, $("filter").selectedOptions[0]?.textContent));
     chips.push(h("button", {className: "small", onclick: () => showCards("")}, "Clear filters"));
   }
   $("setchip").hidden = !chips.length;
@@ -736,11 +746,11 @@ function renderGrid() {
         continue;
       }
       comparable++;
-      increase += Math.round(amount(card.judged_price) * 100) - base;
+      increase += Math.round((amount(card.judged_price) ?? 0) * 100) - base;
     }
-    const fees = amount(sub.fees), net = increase - Math.round(fees * 100);
+    const fees = amount(sub.fees), net = increase - Math.round((fees ?? 0) * 100);
     const perCard = quoteCents(state.settings?.fee), sameQueue = queued.length === sub.cards;
-    const current = sameQueue && Number.isFinite(fees) && fees >= 0 &&
+    const current = sameQueue && fees !== null && Number.isFinite(fees) && fees >= 0 &&
       perCard != null && perCard >= 0 && quoteCents(fees) === perCard * queued.length;
     const excluded = current ? queued.length - comparable : 0;
     $("submitbar").replaceChildren(
@@ -749,7 +759,7 @@ function renderGrid() {
       h("b", {}, current && comparable
         ? `Change from raw at selected grades after fees ${gradeGain(net)}`
         : "No supported gain estimate"),
-      current && unsupported.length === 1
+      current && unsupported.length === 1 && unsupported[0]
         ? ` · Hypothetical at grade ${unsupported[0].grade} only ${gradeGain(unsupported[0].amount)}. Check the model and prices.`
         : current && unsupported.length ? ` · Review ${unsupported.length} model estimates.` : "",
       current && manual > 0 ? ` · Includes ${manual} hypothetical owner comparison${manual === 1 ? "" : "s"}` : "",
@@ -776,7 +786,8 @@ function renderGrid() {
     const stack = pending.length ? pending : viewIds;
     review.textContent = pending.length ? "Review " + pending.length.toLocaleString() : "Review again";
     review.title = pending.length ? "Review cards without a decision in this view" : "Review this stack again";
-    review.onclick = () => openDetail(stack[0], stack, displayMode === "backs" ? "back" : "front", pending.length > 0);
+    const first = stack[0];
+    review.onclick = () => first && openDetail(first, stack, displayMode === "backs" ? "back" : "front", pending.length > 0);
   }
 
   for (const btn of document.querySelectorAll("#viewmode button"))
@@ -802,7 +813,7 @@ function renderGrid() {
   if (more > 0) $("more").textContent = "Show " + Math.min(PAGE, more) + " more · " + more.toLocaleString() + " left";
   $("empty").hidden = view.length > 0;
   if (!view.length) {
-    const hints = {
+    const hints: Record<string, string> = {
       submit: "Your PSA queue is empty. Open a card and choose PSA queue to put it on your shortlist.",
       aside: "There are no cards to set aside right now.",
       attention: "All caught up. No scans or possible duplicates need your attention.",
@@ -819,11 +830,11 @@ function renderGrid() {
   }
 }
 
-function renderTable(slice, viewIds) {
+function renderTable(slice: CardView[], viewIds: string[]) {
   const wrap = $("tablewrap");
   if (!wrap) return;
   const curSort = $("sort").value;
-  const sortHdr = (label, key) => h("button", {
+  const sortHdr = (label: string, key: string) => h("button", {
     type: "button", className: "sort-hdr",
     onclick: () => { $("sort").value = key; renderGrid(); }
   }, label, curSort === key ? " \u25be" : "");
@@ -884,7 +895,7 @@ function renderTable(slice, viewIds) {
       : h("span", { className: "muted" }, "\u2014");
 
     const curTriage = card.triage || "";
-    const triageMini = (val, label) => {
+    const triageMini = (val: string, label: string) => {
       const b = h("button", {
         type: "button", className: "t-" + val,
         onclick: event => {
@@ -909,11 +920,11 @@ function renderTable(slice, viewIds) {
           h("div", { className: "tbl-sub" }, [card.year, nice(card.brand), card.card_number && "#" + card.card_number, card.batch].filter(Boolean).join(" \u00b7 "))))),
     h("td", {}, gradeCell, priceUnconfirmed(card) ? h("span", {className:"grade-hint low"}, "Check identity") :
       paused && card.own_grade ? h("span", {className:"grade-hint low"}, "Review scans") : review && !card.own_grade
-      ? h("span", { className: "grade-hint " + review.level, title: captureAdvice(review.advice) },
+      ? h("span", { className: "grade-hint " + review.level, title: captureAdvice(review.advice || "") },
           review.edge_status === "sensitive" ? "Check edges" : review.level === "unrated"
             ? "Unrated" : nice(review.level) + " confidence") : null),
     h("td", { className: "muted" }, centringText),
-    h("td", { className: "tbl-num" }, raw > 0 ? moneyShort(raw) : "\u2014"),
+    h("td", { className: "tbl-num" }, raw !== null && raw > 0 ? moneyShort(raw) : "\u2014"),
     h("td", { className: "tbl-num muted" }, psaText),
     h("td", { className: "tbl-num" }, netEl),
     h("td", { onclick: event => event.stopPropagation() },
@@ -928,7 +939,7 @@ function renderTable(slice, viewIds) {
 
 // A tile of the gallery: the card on a clean stage, its grade at the top right, and at most two badges
 /** @param {ScanFace} [face] */
-function tile(card, listIds, selectable = true, face = "front") {
+function tile(card: CardView, listIds: string[], selectable = true, face: ScanFace = "front") {
   const paused = aiGradingPaused(card);
   const review = card.grade_review;
   const floatGrade = card.own_grade
@@ -945,14 +956,14 @@ function tile(card, listIds, selectable = true, face = "front") {
 
   if (floatGrade && !card.own_grade && review) {
     floatGrade.classList.toggle("caution", review.level === "low");
-    floatGrade.title += " · " + nice(review.level) + " confidence. " + captureAdvice(review.advice);
+    floatGrade.title += " · " + nice(review.level) + " confidence. " + captureAdvice(review.advice || "");
   }
   let floatLeft = null;
   if (card.triage === "submit" && !hasRimChecks(card)) floatLeft = h("span", { className: "float-tag emerald", title: "PSA Submit Queue" }, "PSA");
   else if (card.protection) floatLeft = h("span", {className: "float-tag", title: "Automatic grading paused"}, "Protected");
   else if (paused) floatLeft = h("span", {className: "float-tag amber", title: "AI grading paused"}, "Review scans");
   else if (review?.edge_status === "sensitive" || review?.conflict)
-    floatLeft = h("span", { className: "float-tag amber", title: review.warnings.map(captureAdvice).join(" ") },
+    floatLeft = h("span", { className: "float-tag amber", title: (review.warnings || []).map(captureAdvice).join(" ") },
       review.edge_status === "sensitive" ? "Check edges" : "Check grade");
   else if (closerLook(card)) floatLeft = h("span", { className: "float-tag amber", title: "Closer look: " + card.closer_look }, "Look closer");
 
@@ -960,7 +971,7 @@ function tile(card, listIds, selectable = true, face = "front") {
   const badges = [];
   const net = expectedNet(card);
   if (toSetAside(card)) badges.push(h("span", { className: "badge alert", title: setAsideReason(card) }, "Set aside"));
-  else if (!card.own_grade && card.ai_ev && net > 0) badges.push(h("span", { className: "badge emerald", title: `AI estimate vs. raw after fees +${money(net)}` }, `+${moneyShort(net)} EV`));
+  else if (!card.own_grade && card.ai_ev && net !== null && net > 0) badges.push(h("span", { className: "badge emerald", title: `AI estimate vs. raw after fees +${money(net)}` }, `+${moneyShort(net)} EV`));
   else if (worthGrading(card)) badges.push(h("span", { className: "badge gold", title: `Judged PSA ${card.judged_grade} (${money(parseFloat(card.judged_price))})` }, `+${moneyShort(gain(card))} grade`));
   else if (card.triage === "evaluate") badges.push(h("span", { className: "badge gold" }, "Evaluate"));
   else if (undecided(card)) badges.push(h("span", { className: "badge warn", title: "Looks like " + card.same_as }, "Duplicate?"));
@@ -988,7 +999,7 @@ function tile(card, listIds, selectable = true, face = "front") {
     }
   },
   h("div", { className: "thumb-stage" },
-    card[face + "_file"]
+    card[`${face}_file`]
       ? h("img", { className: "thumb", loading: "lazy", alt: face === "back" ? "Back scan" : "Front scan", src: imageUrl(card, face, 380) })
       : h("span", { className: "no-art" }, collectionIcon("scan"), "No " + face + " scan"),
     floatLeft,

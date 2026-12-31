@@ -9,7 +9,7 @@
     "progress.ts",
     "home.ts",
     "sets.ts",
-    "views.js",
+    "views.ts",
     "saved-pilot.ts",
     "inspection.ts",
     "detail.js",
@@ -68,7 +68,7 @@
     ],
     "comparison": [
       "compare-scans.js",
-      "compare-load.js",
+      "compare-load.ts",
       "measurement-history.js"
     ]
   }

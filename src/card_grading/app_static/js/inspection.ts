@@ -27,6 +27,7 @@ interface InspectionCard extends RimChecks {
   grade_review?: {
     action: string;
     ceiling?: number | null;
+    level?: string; edge_status?: string; conflict?: boolean; warnings?: string[];
     ai_paused?: boolean;
     advice?: string;
     front_corners: number | null;

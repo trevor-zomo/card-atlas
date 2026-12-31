@@ -1,6 +1,16 @@
-const currentPilot = check => check === positionCheck && currentPositionCheck(check);
-const outsideCatalogue = count => cardsOf(count) + " will stay outside the catalogue.";
-async function comparePilot(check) {
+interface PilotFace {page: number; image: HTMLImageElement; rotation: number}
+interface PilotChoice {
+  position: number; status: string; pages: PilotFace[]; front?: PilotFace; found?: boolean; matched?: boolean;
+}
+
+const currentPilot = (check: PositionCheck) => check === positionCheck && currentPositionCheck(check);
+const outsideCatalogue = (count: number) => cardsOf(count) + " will stay outside the catalogue.";
+// A dialog can be attached by openPilotComparison after its images have decoded.
+function discardPilotDialog(check: PositionCheck) {
+  check.dialog?.remove();
+  check.dialog = null;
+}
+async function comparePilot(check: PositionCheck) {
   if (secondClick || !currentPilot(check) || check.pending || check.dialog || check.error) return;
   const statuses = comparablePositions(check);
   if (!statuses) return;
@@ -34,8 +44,7 @@ async function comparePilot(check) {
     })));
     if (currentPilot(check)) openPilotComparison(check, data.source_revision, choices);
   } catch {
-    check.dialog?.remove();
-    check.dialog = null;
+    discardPilotDialog(check);
     check.error = "Couldn’t verify this load and its images. Keep the cards in order. Check the library and saved files.";
   } finally {
     check.pending = false;
@@ -43,17 +52,18 @@ async function comparePilot(check) {
   }
 }
 
-function pilotDecision(choice) {
+function pilotDecision(choice: PilotChoice) {
   const {position, status, pages, front} = choice;
   if (!choice.found) return;
   const entry = {position, status, reconciled:true, loose_card:true, no_prior_association:true};
   if (status !== "pair") return entry;
-  if (!choice.matched || !pages.includes(front) || !pages.every(p => [0,90,180,270].includes(p.rotation))) return;
+  if (!choice.matched || !front || !pages.includes(front) || !pages.every(p => [0,90,180,270].includes(p.rotation))) return;
   const back = pages.find(p => p !== front);
+  if (!back) return;
   return {...entry, identity_matches:true, front_page:front.page, front_rotation:front.rotation, back_rotation:back.rotation};
 }
 
-function openPilotComparison(check, revision, choices) {
+function openPilotComparison(check: PositionCheck, revision: string, choices: PilotChoice[]) {
   const title = h("h2", {id:"pilot-compare-title", tabIndex:-1});
   const content = h("div", {className:"collection-scroll"});
   const footer = h("footer");
@@ -73,7 +83,7 @@ function openPilotComparison(check, revision, choices) {
   // Each step owns its handlers. A delayed click on a previous position
   // cannot confirm a different card or submit after Back or Stop.
   let step = 0;
-  function show(index) {
+  function show(index: number) {
     const serial = ++step, choice = choices[index];
     const here = () => serial === step && currentPilot(check) && check.dialog === dialog && dialog.open &&
       !$("lightbox").open && !check.pending && !secondClick;
@@ -130,8 +140,8 @@ function openPilotComparison(check, revision, choices) {
   dialog.showModal();
 }
 
-function pilotFaces(choice, here, update) {
-  const render = [];
+function pilotFaces(choice: PilotChoice, here: () => boolean, update: () => void) {
+  const render: (() => void)[] = [];
   function changed() {
     choice.matched = false;
     for (const paint of render) paint();
@@ -169,7 +179,7 @@ function pilotFaces(choice, here, update) {
   return h("div", {className:"repair-pair"}, ...figures);
 }
 
-async function addPilotPairs(check, revision, choices) {
+async function addPilotPairs(check: PositionCheck, revision: string, choices: PilotChoice[]) {
   if (!currentPilot(check) || !check.dialog?.open || check.pending) return;
   const key = pilotLoadKey(check.item);
   if (pilotAdditions.has(key)) return;

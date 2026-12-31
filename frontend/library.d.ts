@@ -1,4 +1,5 @@
 // Loaded /api/state and related read models. CSV fields are strings, including numeric grades and prices.
+interface FrozenCards {library_key: string; card_ids: string[]; _versions: Record<string, string | undefined>}
 interface Printing { year: string; brand: string; card_number: string; player: string }
 interface SharedScan {
   card_id: string;
@@ -26,7 +27,9 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   value: string; centring_grade: string; grading_status: string; feeder_hold?: string;
   [price: `price_psa${number}`]: string;
   ai_prob_map: Record<string, number>;
-  review_summary?: {reason: string};
+  long_grade: string; ai_model: string; ai_ev: {expected_net: number; p_covered: number; fully_quoted?: boolean} | null;
+  centering_worst: string; centering_left_right: string; centering_top_bottom: string; receipt_order?: number;
+  review_summary?: {reason: string; interval?: unknown};
 }
 interface ActivityEntry {
   seq: number; id: string; created: string; kind: string; title: string; card_id: string;
@@ -115,9 +118,12 @@ interface AtlasState {
   settings: {fee: number; min_gain: number; keep_value: number; auto: boolean; notify: boolean;
     reader_url: string; reader_model: string; grader_url: string};
   identity_queue: {local_reader?: boolean; confirmed: number; items: SharedScan[]};
-  set_aside_scans: SavedScan[];
+  set_aside_scans: (SavedScan & {id: string; revision: string})[];
+  price_db: {guide_rows: number; checklist_rows: number; sets: number; psa8_rows: number; last_import: string; has_token: boolean};
+  submission: {cards: number; fees: string; raw_value: string; graded_value: string; net: string};
 }
 interface SavedScan {
+  batch?: string; dpi?: number; rescan_target?: string;
   pages: number; incomplete: number; unassigned: number; missing: number; revision?: string; review_required?: boolean;
   name: string; review_load_id: string; protected?: boolean }
 interface PilotEvidence {
@@ -125,12 +131,20 @@ interface PilotEvidence {
   issue?: string; recovery_issue?: string; version?: number; library_key?: string; source_revision?: string;
   unassigned?: number;
 }
+interface SavedPage {
+  page: number; status: string; files: string[]; channel?: ScanFace; reason?: string;
+}
 interface PositionReport extends PilotEvidence {
-  verified_prefix: number; verified_positions: number[];
-  positions: {position: number; pages: {status: string}[]}[];
+  verified_prefix: number; unassigned: number; verified_positions: number[];
+  positions: {position: number; pages: [SavedPage, SavedPage]}[];
 }
-interface PilotComparison extends PilotEvidence {
-  published: boolean; complete_positions?: number; card_ids?: string[];
-  positions?: {position: number; status: string; pages: {page: number; preview: string}[]}[];
+type PilotComparison = PilotEvidence & (
+  | {published: true; complete_positions: number; card_ids: string[]; positions?: never}
+  | {published: false; complete_positions?: never; card_ids?: never; source_revision: string;
+    positions: {position: number; status: string; pages: {page: number; preview: string}[]}[]}
+);
+interface SavedInspection {
+  item: SavedScan; key: string; stamp: string; report?: PositionReport;
+  pending: false | "inspect" | "compare" | "recover"; dialog?: HTMLDialogElement | null; error?: string;
 }
-interface PositionCheck { item: SavedScan; report: PositionReport; pending: boolean | "compare" | "recover" }
+type PositionCheck = SavedInspection & {report: PositionReport};
