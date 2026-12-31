@@ -61,6 +61,8 @@ The server validates the files before serving the page. Script and stylesheet UR
 
 The guide makes the authenticated request on the page and passes the response blob to a dedicated worker. The worker parses the lists, searches them and returns up to 80 matching cards at a time. A browser that cannot start a worker uses the same search implementation on the page. Reopening revalidates the guide before reuse. Closing it schedules release of both the decoded guide and its worker after one minute.
 
+Calibration, scan repairs, comparisons, detailed inspection and collection management load when opened. Each entry is compiled separately. The main script pins their content hashes so an older tab cannot mix builds. Keep scanner interlocks, interrupted-pass recovery and review prompts on the initial page. Only a view may open after a deferred script arrives. The loader never replays a write or scan.
+
 The precision, recovery and severity report exporters also embed their own scripts and styles into standalone HTML. Keep those files in the Python package. The web server exposes only the compiled bundles, icon and page.
 
 ### Native Apple Apps (`apple/`)

@@ -31,3 +31,5 @@ declare function libraryPrompt(title: string, description: string, label?: strin
 type Revalidated<T> = {library: string; path: string; tag: string; data: T};
 declare function requestJSON<T>(path: string, init: RequestInit, cache: {entry: Revalidated<T> | null},
                                 decode: (response: Response) => Promise<T>): Promise<T>;
+declare let libraryChanged: boolean;
+declare function toast(message: string): void;

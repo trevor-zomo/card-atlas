@@ -1,5 +1,5 @@
 // Each pass is an explicit user action in the existing scanner lane. Never change stack preferences.
-let calibrationData = null, calSlot = "", calShown = "", calLoading = false, calSubmitting = false;
+let calibrationData = null, calSlot = "", calShown = "";
 let calLastJob = null, calRequest = 0, calPosition = 1;
 const calKey = (profile, edge) => profile + "/" + edge;
 const calFeed = () => $("cal-feed").value === "short" ? "short" : "long";
@@ -146,7 +146,7 @@ function showCalibrationDevices(preferSession = false) {
   gateCalibration();
 }
 
-function gateCalibration() {
+function updateCalibrationGate() {
   const job = lanes.scan, busyNow = job?.state === "running" || !!calSubmitting || feedPosting || submitting;
   const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
@@ -702,12 +702,6 @@ function renderCalibrationReport() {
   box.append(technical);
 }
 
-$("calibration").addEventListener("toggle", () => {
-  if ($("calibration").open) {
-    showCalibrationDevices();
-    loadCalibration();
-  }
-});
 $("cal-refresh").onclick = () => loadScanners(true);
 $("cal-device").onchange = () => updateCalibrationSettings("default", {});
 $("cal-driver").onchange = () => updateCalibrationSettings();
@@ -752,8 +746,3 @@ function calibrationPass() {
       " first · " + (body.flipped ? "Flipped" : "Original face up")};
 }
 $("cal-start").onclick = () => { if (!$("cal-start").disabled) reviewFeed(calibrationPass); };
-if (location.search === "?calibration=1") {
-  document.body.classList.add("cal-only");
-  document.title = "Scanner calibration · CardAtlas";
-  $("calibration").open = true;
-}

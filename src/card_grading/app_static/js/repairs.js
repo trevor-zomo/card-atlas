@@ -1,95 +1,3 @@
-// Quality warnings are advisory. A capture stays outside the library until the user decides.
-function captureIssues(issues) {
-  return h("ul", {className:"capture-issues"}, issues.map(issue =>
-    h("li", {}, collectionIcon("warning"), h("div", {},
-      h("strong", {}, [nice(issue.side), issue.title].filter(Boolean).join(" · ")),
-      h("p", {}, captureAdvice(issue.advice))))));
-}
-
-function chooseRepairPhoto(onFile, camera = false) {
-  const picker = h("input", {type:"file", accept:"image/jpeg,image/png"});
-  if (camera) picker.setAttribute("capture", "environment");
-  picker.onchange = () => {
-    if (picker.files?.length) onFile(picker.files[0]);
-  };
-  picker.click();
-}
-
-function showPhotoCheck(items) {
-  const host = $("photo-checks"), selection = photos;
-  host.hidden = false;
-  host.replaceChildren(h("h3", {}, "Check before adding"),
-    centerText("You can replace a photo or keep the selection as it is."));
-  for (const item of items) {
-    const index = item.index - 1, controls = h("div", {className:"repair-controls"});
-    const duplicate = item.issues.find(issue => issue.card_id && centerCards().has(issue.card_id));
-    if (duplicate) controls.append(centerButton("View " + duplicate.card_id, () =>
-      openDetail(duplicate.card_id, [duplicate.card_id])));
-    for (const side of ["front", "back"]) {
-      if (!selection[index]?.[side]) continue;
-      controls.append(centerButton("Replace " + side, () => chooseRepairPhoto(file => {
-        if (!submitting && selection === photos)
-          setPhotos(photos.map((card, i) => index === i ? {...card, [side]:file} : card));
-      })));
-    }
-    host.append(h("section", {className:"flagged-card"}, h("strong", {}, "Card " + item.index),
-      captureIssues(item.issues), controls));
-  }
-  host.scrollIntoView({block:"nearest"});
-}
-
-const loadDialog = $("load-review");
-let reviewedLoad = "", decidingLoad = false;
-function watchLoadCheck(job) {
-  const review = job?.quality_review;
-  if (!review) {
-    if (loadDialog.open) loadDialog.close();
-    reviewedLoad = "";
-  } else if (review.token !== reviewedLoad && !decidingLoad) {
-    reviewedLoad = review.token;
-    showLoadCheck(review);
-  }
-}
-
-function showLoadCheck(review) {
-  if (!review || decidingLoad || lanes.scan?.quality_review?.token !== review.token) return;
-  const body = $("load-body"), actions = $("load-actions");
-  const tip = lanes.scan.kind === "scan" || lanes.scan.load_id ?
-    "If you stop, check Saved scans for any pages. Use those files only. Do not reload." :
-    "If you stop, your original files stay in place.";
-  const status = h("p", {className:"center-note", role:"status"});
-  const target = review.rescan_target ? "Second look for " + review.rescan_target + ". " : "";
-  body.replaceChildren(h("h3", {}, review.items.length + " of " + cardsOf(review.total) + " flagged"),
-    centerText(target + "This load is paused. Check the positions below against your stack. " + tip),
-    ...review.items.map(item => h("section", {className:"flagged-card"}, h("strong", {}, "Card " + item.index),
-      captureIssues(item.issues))), status);
-  const decide = async action => {
-    if (decidingLoad) return;
-    decidingLoad = true;
-    keep.disabled = stop.disabled = $("load-close").disabled = true;
-    try {
-      await api("/api/capture/decision", {token:review.token, action});
-      loadDialog.close();
-    } catch (error) {
-      status.textContent = error.message;
-      status.scrollIntoView({block:"nearest"});
-    } finally {
-      keep.disabled = stop.disabled = $("load-close").disabled = decidingLoad = false;
-    }
-  };
-  const save = review.total === 1 ? "Save rescan" : "Save " + review.total + " rescans";
-  const keep = centerButton(review.second_look ? save : "Add " + cardsOf(review.total), () => decide("keep"), "primary");
-  const stop = centerButton("Stop before adding", () => decide("stop"));
-  actions.replaceChildren(stop, keep);
-  if (!loadDialog.open) loadDialog.showModal();
-  body.scrollTop = 0;
-}
-$("load-close").onclick = () => loadDialog.close();
-loadDialog.oncancel = e => { if (decidingLoad) e.preventDefault(); };
-
-// Show original reads as evidence, never as permission to move a scan.
-const repairDialog = $("repair-dialog"), repairBody = $("repair-body");
-const repairState = {version:0, kind:"", writing:false, selection:[]};
 let repairPhotoUrl = "";
 function releaseRepairPhoto() {
   if (repairPhotoUrl) URL.revokeObjectURL(repairPhotoUrl);
@@ -100,7 +8,7 @@ function repairQueue(kind) {
   return (state.scan_repairs || []).filter(item => !kind ||
     (kind === "pair" ? item.kind === "pair" && !later.has(item.card_id) : item.kind !== "pair"));
 }
-function openRepairs(cardId = "", kind = "") {
+function showRepairDialog(cardId = "", kind = "") {
   if (repairState.writing) return;
   repairState.kind = kind;
   repairState.selection = (cleanupDialog.open || inboxDialog.open || storageFlow.page === "hand" && storageDialog.open) && cardId ? [cardId] : repairQueue(kind).map(i => i.card_id);
@@ -153,12 +61,6 @@ function repairList() {
   list();
 }
 
-// A current repair version must always be displayed with the faces that produced it.
-function repairImages(entry) {
-  if (entry.front_file === undefined) return centerCards().get(entry.card_id); // Older servers.
-  return {...entry, image_revision: entry.image_revision || entry.version};
-}
-
 // The protected flag comes from the exact row in the versioned repair
 // response. An inherited warning in the main card list is not sufficient.
 function reviewReplacement(entry, target, side, file, preview) {
@@ -204,34 +106,6 @@ function reviewReplacement(entry, target, side, file, preview) {
   back.focus();
 }
 
-function repairFace(entry, side, options = {}) {
-  const {source = entry, replacement = "", compact = false, proposed = false} = options;
-  const card = repairImages(source), angle = replacement ? 0 : source[side + "_rotation"] || 0;
-  const label = nice(side), title = label + " · " + entry.card_id;
-  const name = replacement ? "New photo" : nice(source[side + "_name"]);
-  const src = replacement || (card?.[side + "_file"] && imageUrl(card,side,compact ? 260 : 960));
-  const changed = !!replacement || source !== entry;
-  const face = src ? h("button", {type:"button", className:"repair-face", ariaLabel:"Enlarge " + title,
-    onclick:() => openLightbox(replacement || imageUrl(card,side), title, "", "", angle)},
-    h("img", {alt:title, className:angle % 180 ? "sideways" : "", style:"rotate:" + angle + "deg", src})) :
-    h("div", {className:"repair-face"}, "No " + side);
-  const figure = h("figure", {className:changed ? "changed-face" : ""}, face,
-    h("figcaption", {}, h("b", {}, label), name && h("span", {}, !replacement && !compact ? "Read as " + name : name),
-      proposed && h("small", {}, changed ? replacement ? "Replacement" : "From " + source.card_id : "Unchanged")));
-  if (!compact && !proposed && !options.readOnly &&
-      (!sharedScan(entry) || (entry.shared_image === true && entry.shared_retake === side))) {
-    const serial = repairState.version;
-    const replace = camera => chooseRepairPhoto(file => {
-      if (serial !== repairState.version || !repairDialog.open) return;
-      reviewReplacement(entry, entry, side, file, photo => previewRepair(entry, side, null, photo));
-    }, camera);
-    const mobile = window.matchMedia?.("(pointer: coarse)")?.matches;
-    figure.append(h("div", {className:"repair-controls"},
-      mobile && centerButton("Retake " + side, () => replace(true)),
-      centerButton(mobile ? "Choose photo" : (src ? "Replace " : "Add ") + side, () => replace(false))));
-  }
-  return figure;
-}
 function repairNav(cardId) {
   if (inboxDialog.open) return centerButton("Back to review", () => repairDialog.close());
   if (cleanupDialog.open) return centerButton("Back to cleanup", () => repairDialog.close());
@@ -489,8 +363,6 @@ async function applyRepair(change, preview, dismiss = false) {
     }));
   } finally { repairState.writing = $("repair-close").disabled = false; }
 }
-$("tool-repairs").onclick = () => openRepairs();
-$("repair-card").onclick = () => openRepairs(selected);
 $("repair-close").onclick = () => repairDialog.close();
 repairDialog.oncancel = event => { if (repairState.writing) event.preventDefault(); };
 repairDialog.onclose = () => { ++repairState.version; releaseRepairPhoto(); repairBody.replaceChildren(); };

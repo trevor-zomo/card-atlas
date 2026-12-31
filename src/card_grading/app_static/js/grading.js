@@ -1,10 +1,7 @@
 // Grading estimates use integer cents from the library. A draft is separate from the PSA queue and submission records.
-const gradingDialog = $("grading-dialog"), gradingBody = $("grading-body");
 const grading = {busy:false, dirty:false, data:null, page:"list", group:"focus", search:"", id:""};
 const gradeGroups = {focus:"Opportunities",ready:"Ready to consider",inspect:"Inspect in hand",rescan:"Rescan first",
   price:"Price needed",raw:"Keep raw",hold:"Check details",recorded:"At PSA or returned",all:"All copies"};
-const gradeCash = value => value == null ? "—" : (value < 0 ? "−" : "") + money(Math.abs(value)/100);
-const gradeGain = value => (value > 0 ? "+" : "") + gradeCash(value);
 // A draft and the card library arrive separately. Withhold stale offers as
 // a whole, leaving ranking, inspection and copy selection to the server.
 function gradeDecision(item, cards) {
@@ -75,7 +72,7 @@ async function gradingRequest(action, fields = {}, after, message = "") {
   } catch (error) { gradeWarning(error); }
   finally { grading.busy = false; controls.forEach(c => c.disabled = false); }
 }
-function openGradingCenter(id = "") {
+function showGradingCenter(id = "") {
   if (grading.busy) return;
   Object.assign(grading,{page:id ? "card" : "list",back:"list",library:state.home.source.key,id,dirty:false,
     search:"",group:"focus",limit:24,data:null});
@@ -398,4 +395,3 @@ function gradeOutcomes() {
 }
 gradingDialog.oncancel = e => { e.preventDefault(); gradeNavigate(() => gradingDialog.close()); };
 $("grading-close").onclick = () => gradeNavigate(() => gradingDialog.close());
-$("tool-grading").onclick = () => openGradingCenter();

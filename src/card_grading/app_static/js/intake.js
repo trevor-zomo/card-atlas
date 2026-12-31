@@ -683,6 +683,8 @@ $("feed-inspect").onclick = async () => {
     await refresh();
     const calibration = pass.kind === "calibration";
     if (calibration) {
+      await ensureFeature("calibration");
+      if (pass !== feedRecovery || !sameFeedLibrary(pass)) throw new Error();
       await loadCalibration();
       if (calLoading || !$("cal-error").hidden) throw new Error();
     }

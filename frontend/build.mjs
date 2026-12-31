@@ -76,7 +76,10 @@ function compile({ script, chunks, style }) {
       outputs[name + ".js"] = bytes;
       return "/static/" + name + "." + sha(bytes).slice(0,16) + ".js";
     }
-    for (const chunk of chunks) urls[chunk.name] = javascript(chunk.name, chunk.script, chunk.worker);
+    for (const chunk of chunks) {
+      const registration = chunk.worker ? "" : "\n;featureLoaded(" + JSON.stringify(chunk.name) + ");";
+      urls[chunk.name] = javascript(chunk.name, chunk.script + registration, chunk.worker);
+    }
     javascript("app", "const featureFiles = Object.freeze(" + JSON.stringify(urls) + ");\n" + script);
     writeFileSync(join(dir, "app.css"), style);
     outputs["app.css"] = bun(["build", "app.css", "--target=browser", "--minify", "--css-target=esnext"], dir);

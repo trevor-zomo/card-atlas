@@ -1067,7 +1067,7 @@ async function loadScanners(notifyUser) {
     if (!stale()) {
       $("refreshscanners").disabled = false;
       updateScanMode();
-      showCalibrationDevices();
+      if (loadedFeatures.has("calibration")) showCalibrationDevices();
     }
   }
 }

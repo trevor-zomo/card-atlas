@@ -13,25 +13,15 @@
     "inspection.ts",
     "detail.js",
     "review.js",
-    "duplex.js",
-    "precision.js",
-    "recovery.js",
-    "severity.js",
-    "defects.js",
-    "workbench.js",
-    "calibration.js",
+    "tools.js",
     "intake.js",
     "copy-review.js",
     "rescans.js",
     "workspace.js",
     "identities.js",
     "activity.js",
-    "repairs.js",
     "cleanup.js",
     "inbox.js",
-    "storage.js",
-    "quick.js",
-    "grading.js",
     "jobs.js"
   ],
   "styles": [
@@ -54,5 +44,31 @@
       "guide-worker.ts"
     ]
   },
-  "features": {}
+  "features": {
+    "calibration": [
+      "calibration.js"
+    ],
+    "repair": [
+      "repairs.js"
+    ],
+    "inspection": [
+      "duplex.js",
+      "precision.js",
+      "recovery.js",
+      "severity.js",
+      "defects.js",
+      "workbench.js",
+      "findings.js"
+    ],
+    "organize": [
+      "storage.js",
+      "quick.js",
+      "grading.js"
+    ],
+    "comparison": [
+      "compare-scans.js",
+      "compare-load.js",
+      "measurement-history.js"
+    ]
+  }
 }

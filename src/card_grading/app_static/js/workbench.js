@@ -1,6 +1,6 @@
 // All detections and labels stay in the unrotated, full-resolution scan. The canvas
 // uses the same matrix for the picture and overlays, inverted for pointer input.
-async function openWorkbench(card, key, snapshot, inspect = false) {
+async function showWorkbench(card, key, snapshot, inspect = false) {
   const dialog = $("boundary-workbench"), canvas = $("wb-canvas"), ctx = canvas.getContext("2d");
   const id = card.card_id, side = snapshot.side, path = "/api/card/" + encodeURIComponent(id) + "/boundary";
   const status = $("wb-status"), input = $("wb-angle");

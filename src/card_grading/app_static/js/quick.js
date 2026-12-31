@@ -3,13 +3,6 @@ const quickDialog = $("quick-dialog");
 const quick = {data:null, page:"", index:0, busy:false, ready:false, serial:0, cache:new Map()};
 const quickMarked = () => quick.data.items.filter(i => i.choice);
 const quickLabel = item => [item.year, nice(item.brand), "#" + item.card_number].join(" · ");
-function quickLink(load, items) {
-  const session = state.home?.quick_review;
-  if (!session || (load && session.count && session.load_id !== load.id)) return null;
-  if (!session.count && !items.some(i => i.kind === "suggested" && !i.later)) return null;
-  const detail = session.count ? session.reviewed + " of " + session.count + " marked" : "Check clear matches in groups of 10, 25 or 50";
-  return homeLink("check", session.count ? "Resume Quick Review" : "Quick Review", detail, () => openQuick(load?.id));
-}
 function quickPage(page, ...content) {
   quick.page = page;
   quick.ready = false;
@@ -52,7 +45,7 @@ async function quickRequest(action, args = {}) {
     holdFocus(quickDialog);
   }
 }
-async function openQuick(scope = "") {
+async function showQuick(scope = "") {
   if (quick.busy) return;
   if (!quickDialog.open) quickDialog.showModal();
   quick.cache.clear();
@@ -241,4 +234,3 @@ quickDialog.onclose = () => {
   if (quick.data && quick.library === state.home?.source?.key) refresh().catch(() => { refreshPending = true; });
 };
 $("quick-close").onclick = () => { if (!quick.busy) quickDialog.close(); };
-$("tool-quick").onclick = () => openQuick();

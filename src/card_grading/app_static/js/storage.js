@@ -1,22 +1,4 @@
-// A card's assigned location and its scan history are different coordinates.
-const storageDialog = $("storage-dialog");
-const storageFlow = {name:"storage", busy:false, displayed:"", page:"", stack:[], serial:0, refresh:refreshStorage};
-const pullKinds = {review:"Review", aside:"Set aside", rescan:"Rescan", submit:"PSA queue", personal:"My picks"};
-const pullStates = {waiting:"To pull",pulled:"Pulled",returned:"Returned"};
-const storageOrder = () => new Map((state.home?.storage?.containers || []).flatMap(c => c.card_ids).map((id,i) => [id,i]));
-const containerName = place => (place.kind === "binder" ? "Binder " : "") + place.name;
-function cardLocation(card) {
-  const place = card?.location?.title || card?.batch || "";
-  if (!card || !disputedReturn(card)) return place;
-  // A previous server could prefix a stale result directly to the storage title.
-  const waiting = card.grading_status === "submitted";
-  const title = waiting ? place.replace(/^At PSA(?: · |$)/,"") : place;
-  const actual = title.replace(/^(?:PSA [0-9.]+|Check PSA history)(?: · |$)/, "");
-  return [waiting && "At PSA","Check PSA history",actual].filter(Boolean).join(" · ");
-}
-const pullReasons = item => item.kinds.map(k => pullKinds[k]).join(" · ") || "Return to storage";
-
-function openStorage(page = "boxes", options = {}) {
+function showStorage(page = "boxes", options = {}) {
   if (storageFlow.busy || !state.home?.storage) return;
   storageFlow.stack = [];
   storagePage(page,options);
@@ -37,9 +19,8 @@ function storageBack() {
   storagePage(entry[0],entry[1],true);
   $("storage-body").scrollTop = entry[2];
 }
-function refreshStorage() {
+function renderOpenStorage() {
   const data = state.home?.storage, flow = storageFlow;
-  $("storage-sort").hidden = $("tool-storage").hidden = $("tool-pulls").hidden = !data;
   if (!storageDialog.open || flow.busy) return;
   if (!data) return storageDialog.close();
   recoveredReceipt(flow);
@@ -276,10 +257,6 @@ function storageMove(body,actions,data,{ids}) {
   actions.append(storageCommand(single ? "Save location" : "Move selected cards", () => move(false),"primary"));
 }
 
-function savePull(card,pull,action) {
-  return api("/api/storage/pull",{library_key:state.home.source.key,_versions:{[card.card_id]:card.edit_version},
-    card_id:card.card_id,action,version:pull?.version || "",kinds:pull?.kinds || []});
-}
 function changePull(card,pull,action,advance = false) {
   return saveFlow(storageFlow, () => savePull(card,pull,action), () => {
     if (advance) storageFlow.options.offset = 0;
@@ -442,8 +419,6 @@ function printPulls(pulls) {
     [h("table", {},header,h("tbody", {},rows))],"printed-pulls");
 }
 
-$("tool-storage").onclick = () => openStorage();
-$("tool-pulls").onclick = () => openStorage("pulls");
 $("storage-close").onclick = () => {
   if (storageFlow.page === "move") storageBack();
   else storageDialog.close();

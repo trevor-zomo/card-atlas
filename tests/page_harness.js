@@ -104,7 +104,7 @@ const answers = pathname => pathname === "/api/state" ? state
   : pathname === "/api/grader" ? state.grader || {}
   : {};
 const page = {
-  console,
+  console, Blob,
   crypto:require("node:crypto").webcrypto,
   document: {
     getElementById, body: element("body", { tagName: "BODY" }), activeElement: element("", { tagName: "BODY" }),
@@ -200,6 +200,7 @@ function acknowledgeFeed() {
 
 // These requests are made by image elements and download links, outside api().
 async function checkReaderAssets({run,$}, key) {
+  await run('ensureFeature("calibration")');
   const pin = key ? "mac_reader_only=1&library_key=" + encodeURIComponent(key) : "";
   const card = {card_id:"asset 1", front_file:"images/A & #.jpg", image_revision:"r?5&"};
   const crop = "/image/images/A%20%26%20%23.jpg?";
@@ -249,6 +250,26 @@ async function checkReaderAssets({run,$}, key) {
   return report;
 }
 
+// Exercise the actual on-demand script URLs in the VM. Secondary test tabs
+// start cold too and load only a tool they actually open.
+function installFeatures(tab, onRequest = () => true) {
+  const urls = vm.runInContext("featureFiles", tab);
+  tab.document.head = {append(script) {
+    const name = Object.keys(urls).find(key => urls[key] === script.src);
+    if (!name || name === "guide-worker") throw new Error("Unrecognized tool " + script.src);
+    const file = name + ".js";
+    const bytes = require("node:zlib").gunzipSync(fs.readFileSync(path.join(staticDir, "compiled", file + ".gz")));
+    const hash = require("node:crypto").createHash("sha256").update(bytes).digest("hex").slice(0,16);
+    assert.equal(script.src, "/static/" + name + "." + hash + ".js");
+    const accept = onRequest(name);
+    queueMicrotask(() => {
+      if (!accept) return script.onerror();
+      vm.runInContext(bytes.toString(), tab, {filename:file});
+      script.onload();
+    });
+  }};
+}
+
 // Reuse one address for several listeners. No route in this test leaves the stand-in.
 async function checkMacSession(initial, external) {
   const bundle = require("node:zlib").gunzipSync(fs.readFileSync(path.join(staticDir,"compiled/app.js.gz"))).toString("utf8");
@@ -263,6 +284,7 @@ async function checkMacSession(initial, external) {
     vm.createContext(tab);
     const run = script => vm.runInContext(script,tab);
     run(bundle);
+    installFeatures(tab);
     return {run,$};
   }
   const original = copy(initial), key = original.home.source.key;
@@ -446,6 +468,7 @@ async function reloadWithFeedReminder(wrongLibrary = false) {
   vm.createContext(tab);
   const packed = fs.readFileSync(path.join(staticDir, "compiled/app.js.gz"));
   vm.runInContext(require("node:zlib").gunzipSync(packed).toString("utf8"), tab);
+  installFeatures(tab);
   await settled();
   assert.equal(vm.runInContext("feedRecovery.request_id", tab), feedRequests.at(-1).body.request_id);
   assert.ok(!$("feed-recovery").hidden && $("scan").disabled && $("cal-start").disabled && $("feed-ack").hidden);
@@ -2919,6 +2942,30 @@ function checkGuideTitles(run) {
     }
   }
   await settled();
+  if (!errors.length) {
+    assert.equal(vm.runInContext("loadedFeatures.size", page), 0, "Boot should not request tools");
+    const requests = [];
+    installFeatures(page, name => requests.push(name) !== 1);
+    await assert.rejects(vm.runInContext('ensureFeature("inspection")',page), /Couldn’t open/);
+    const ensure = vm.runInContext("ensureFeature",page);
+    const first = ensure("inspection");
+    assert.equal(ensure("inspection"), first);
+    await first;
+    assert.deepEqual(requests, ["inspection", "inspection"]);
+    const previousHash = page.location.hash;
+    let opened = false;
+    const enter = vm.runInContext("enterFeature",page);
+    const opening = enter("repair", () => { opened = true; });
+    page.location.hash = "#another-view";
+    await opening;
+    assert.equal(opened,false,"Changing tabs cancels a delayed tool opening");
+    page.location.hash = previousHash;
+    // Direct low-level assertions below need all tool implementations.
+    const names = Object.keys(vm.runInContext("featureFiles",page)).filter(n => n !== "guide-worker");
+    for (const name of names) await ensure(name);
+    assert.equal(requests.length, names.length + 1);
+    vm.runInContext("gateCalibration()", page);
+  }
   if (sample && !errors.length) {
     const compiled = name => fs.readFileSync(path.join(staticDir, "compiled", name));
     const manifest = JSON.parse(compiled("manifest.json"));
@@ -3174,7 +3221,7 @@ function checkGuideTitles(run) {
           sent = opts.headers["If-None-Match"] || "";
           if (sent === tag) return {status:304, ok:false};
           return {status:200, ok:true, headers:{get:() => tag},
-            json:async () => ({sets:Array(count).fill({year:"1980", brand:"Topps", cards:[]})})};
+            blob:async () => new Blob([JSON.stringify({sets:Array(count).fill({year:"1980", brand:"Topps", cards:[]})})])};
         };
         $("guide").open = true;
         await openGuide();
