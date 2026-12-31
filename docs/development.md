@@ -121,9 +121,10 @@ Run this on one finished calibration folder containing consecutive duplex pages 
 
 ```bash
 python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3
+python scripts/benchmark_scans.py "/path/to/saved/run" --repeats 3 --serial
 ```
 
-Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats.
+Each repeat imports the TIFFs into a new temporary library and removes it on exit. The command never starts a scanner or contacts a model. It checks the source files before and after the run and fails on missing pages, mixed resolutions or different output between repeats. The second command measures cards one at a time with the same import settings. Compare both reports to check the ordering and measurements of parallel assessments.
 
 The JSON reports median milliseconds per batch. Compare `source_sha256`, pair counts and the four output fingerprints before comparing speed. Hashing and the initial file checks are outside the timings.
 

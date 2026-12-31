@@ -1,7 +1,10 @@
 """Small pixel operations shared by the scanner and grader."""
 
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from pathlib import Path
 from typing import TypeVar
 
 import cv2
@@ -12,12 +15,53 @@ from PIL import Image
 # two working sets of full-page scans or high-resolution phone photos at once.
 MAX_PARALLEL_PIXELS = 4_000_000
 T = TypeVar("T")
+_batch = ContextVar("measuring_cards", default=False)
+
+
+def fits_batch(paths: Iterable[Path | None], pixel_limit: int | None = None) -> bool:
+    """Budget concurrent decodes using headers only. The normal decoder still validates every file."""
+    if pixel_limit is None:
+        pixel_limit = MAX_PARALLEL_PIXELS
+    try:
+        for path in paths:
+            if not path or path.is_symlink() or not path.is_file():
+                return False
+            with Image.open(path) as image:
+                if image.width * image.height > pixel_limit:
+                    return False
+    except (OSError, ValueError, OverflowError, SyntaxError, Image.DecompressionBombError):
+        return False
+    return True
+
+
+def ordered_cards(rows: list[dict], process: Callable[[dict], T], workers: int, stop=None) -> Iterator[T]:
+    """Limit work in flight and publish only an ordered prefix on cancellation."""
+    if workers <= 1:
+        for row in rows:
+            if stop is not None and stop():
+                break
+            yield process(row)
+        return
+
+    # An outer worker owns both sides. Avoid a second pool per active card.
+    pending = deque()
+    with ThreadPoolExecutor(max_workers=workers, initializer=_batch.set, initargs=(True,)) as pool:
+        try:
+            for index in range(len(rows)):
+                if stop is not None and stop():
+                    break
+                while len(pending) < workers and index + len(pending) < len(rows):
+                    pending.append(pool.submit(process, rows[index + len(pending)]))
+                yield pending.popleft().result()
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def process_sides(front: Image.Image | None, back: Image.Image | None,
                   process: Callable[[str, Image.Image], T]) -> dict[str, T]:
     """Overlap independent face work on one card. Always return front before back."""
-    if (front is None or back is None or front is back
+    if (_batch.get() or front is None or back is None or front is back
             or max(front.width * front.height, back.width * back.height) > MAX_PARALLEL_PIXELS):
         return {side: process(side, image) for side, image in (("front", front), ("back", back))
                 if image is not None}

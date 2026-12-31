@@ -190,6 +190,18 @@ def test_offline_replay_is_repeatable_and_leaves_only_original_pages(tmp_path, m
     assert sorted(tmp_path.iterdir()) == pages and [p.read_bytes() for p in pages] == before
 
 
+def test_batch_replay_matches_one_at_a_time_including_page_order(tmp_path, replay, monkeypatch):
+    for i in range(1, 9):
+        page(tmp_path / f"page_{i:04d}.tif", seed=i)
+    monkeypatch.setattr(capture, "CROP_WORKERS", 2)
+    parallel = replay.benchmark(tmp_path, repeats=1)
+    monkeypatch.setattr(capture, "CROP_WORKERS", 1)
+    serial = replay.benchmark(tmp_path, repeats=1, serial=True)
+    assert parallel["pairs"] == serial["pairs"] == 4
+    assert parallel["source_sha256"] == serial["source_sha256"]
+    assert parallel["sha256"] == serial["sha256"]
+
+
 @pytest.mark.parametrize("change", [{"measurement_media_sha256": ""}, {"corner_wear": "9.99"}])
 def test_replay_checks_every_receipt_before_comparing_loads(tmp_path, replay, monkeypatch, change):
     for i in (1, 2):
