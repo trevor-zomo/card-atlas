@@ -106,13 +106,22 @@ def _names(library: Path, image: str, original: str):
                 if not name.is_relative_to(library):
                     continue
                 name = name.relative_to(library)
-            # Older imports also stored the working JPEG directly in the
-            # library or a named album. Only images/ has an implicit backup.
+            # Older imports can also store the working JPEG in a named album.
             if name.parts and ".." not in name.parts:
-                names.append((name, role))
+                names.append((name, role, None))
                 if role == "image" and name.parts[0].casefold() == "images":
-                    names.append((Path("originals", *name.parts[1:]), "kept"))
+                    # Only the implicit backup depends on which directory the spelling denotes.
+                    names.append((Path("originals", *name.parts[1:]), "kept", name.parts[0]))
     return tuple(names)
+
+
+def _images_alias(library: Path, folder: str) -> bool:
+    """A legacy Images/ album can be distinct from the managed images/ directory."""
+    try:
+        return (library / folder).samefile(library / "images")
+    except (OSError, ValueError):
+        # Reserve the backup until we can establish that the folders are distinct.
+        return True
 
 
 def _file_identity(library: Path, name: Path):
@@ -140,10 +149,16 @@ def _references(library: Path, rows: list[dict]):
     # Reuse only within one check. Look up each distinct spelling once,
     # including an absent pre-edit copy that could be created on the next edit.
     identities = {}
+    image_folders = {"images": True}
     for row in rows:
         for side in ("front", "back"):
             image, original = row.get(side + "_file"), row.get(side + "_original")
-            for name, role in _names(library, image or "", original or ""):
+            for name, role, folder in _names(library, image or "", original or ""):
+                if folder is not None:
+                    if folder not in image_folders:
+                        image_folders[folder] = _images_alias(library, folder)
+                    if not image_folders[folder]:
+                        continue
                 if name not in identities:
                     identities[name] = _file_identity(library, name)
                 yield identities[name], (row["card_id"], side, role), name
