@@ -206,10 +206,11 @@ def make_handler(app: CardApp, check_host: bool = True,
                 if self._unchanged(f'"guide-{version}"', headers):
                     return
             else:
-                state = app.state()
                 if base := self.headers.get("X-CardAtlas-Cards"):
-                    state = card_changes.encode(state, base)
+                    state = app.state(changes=card_changes, base=base)
                     headers.update({"Vary": "Accept-Encoding, X-CardAtlas-Cards", "Cache-Control": "private, no-store"})
+                else:
+                    state = app.state()
                 body = json.dumps(state, separators=(",", ":")).encode()
                 if compressed:
                     body = gzip.compress(body, compresslevel=1, mtime=0)

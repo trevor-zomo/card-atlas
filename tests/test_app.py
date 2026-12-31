@@ -1,4 +1,5 @@
 import base64
+import copy
 import gzip
 import hashlib
 import io
@@ -3992,8 +3993,9 @@ def test_display_reuse_isolated_from_clients_and_invalidated_by_media(library, m
     monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
     try:
         previous = api.state()
-        original = previous["cards"][0].copy()
+        original = copy.deepcopy(previous["cards"][0])
         previous["cards"][0]["player"] = "stale"
+        previous["cards"][0]["location"].clear()
         previous["identity_queue"]["items"].clear()
         calls.clear()
         same = api.state()
@@ -4023,7 +4025,9 @@ def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(
     cid = "box01-0001"
     try:
         api.update_card(cid, {"note": "first"})
-        original = api.state()["cards"][0]
+        changes = library_state.CardChanges()
+        initial = api.state(changes=changes, base="v1")
+        original = initial["cards"][0]
         calls = []
         review = page_identity.review
         monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
@@ -4032,6 +4036,10 @@ def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(
         fast = api.state()
         assert not calls
         assert reply == fast["cards"][0] and reply["edit_version"] != original["edit_version"]
+        # Incremental transport must agree with hashing the entire detached snapshot.
+        delta = api.state(changes=changes, base=initial["cards_token"])
+        assert delta["cards_delta"]["changed"] == [reply]
+        assert delta["cards_token"] == library_state.CardChanges().encode(fast, "v1")["cards_token"]
         api._display = library_state.DisplayCache()
         cold = api.state()
         assert calls
@@ -4054,3 +4062,41 @@ def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(
         assert calls and api.state()["cards"][0]["note"] == capture.MISSING_PAGE
     finally:
         api.close()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin bulk directory metadata")
+def test_mac_snapshot_covers_new_files_and_cannot_reuse_links_or_archives(tmp_path, monkeypatch):
+    from card_grading import evidence_checks, library_state, mac_media
+
+    (tmp_path / "originals").mkdir()
+    folder = tmp_path / "images" / "Boîte 1"
+    folder.mkdir(parents=True)
+    paths = [folder / f"{n:04d}.jpg" for n in range(256)]
+    for path in paths:
+        path.write_bytes(b"a")
+    archives = []
+    monkeypatch.setattr(evidence_checks, "_media_paths", lambda *_: (paths, archives))
+
+    def snapshot():
+        return library_state.media_snapshot(tmp_path, "same revision")
+
+    before = snapshot()
+    assert before[1] and before == snapshot() and mac_media.tree(tmp_path, 128) is None
+    saved = paths[-1].stat()
+    paths[-1].write_bytes(b"b")
+    os.utime(paths[-1], ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    changed = snapshot()
+    assert before[0] != changed[0] and before[1] != changed[1]
+    extra = tmp_path / "originals" / "added.jpg"
+    extra.write_bytes(b"new")
+    assert snapshot() != changed
+    extra.unlink()
+    extra.hardlink_to(paths[0])
+    assert snapshot()[1] is None
+    extra.unlink()
+    extra.symlink_to(folder)
+    assert snapshot()[1] is None
+    extra.unlink()
+    assert snapshot()[1]
+    archives.append(tmp_path / "manifest.json")
+    assert snapshot()[1] is None

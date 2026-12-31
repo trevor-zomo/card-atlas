@@ -399,15 +399,18 @@ class CardApp(CardOpsMixin, PipelineMixin):
     # ---- what the app shows
 
     def library_revision(self) -> str:
+        return self._library_snapshot()[0]
+
+    def _library_snapshot(self) -> tuple[str, bytes | None]:
         # The CSV may also be edited outside this process. Include its signature even
         # before read_catalogue has imported a new version into SQLite.
         revision = catalogue.revision(self.library)
-        inputs = (dashboard.source(self.library)["key"], revision,
-                  evidence_checks.media_revision(self.library, revision),
+        media, files = library_state.media_snapshot(self.library, revision)
+        inputs = (dashboard.source(self.library)["key"], revision, media,
                   catalogue._csv_signature(self.library / CATALOGUE_FILE),
                   catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library),
                   self._late_guides)
-        return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]
+        return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24], files
 
     def review_cards(self, rows, settings, places, *, holds=None, price_issues=None, copies=None, shared=None,
                      notices=None, retained=None):
@@ -453,10 +456,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
                 view["same_files_as"] = other
         return cards, records, identities, rescans, checks, notices, holds, price_issues, shared
 
-    def state(self) -> dict:
+    def state(self, *, changes: library_state.CardChanges | None = None, base: str = "") -> dict:
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
-        revision = self.library_revision()
+        revision, files = self._library_snapshot()
         # A terminal job unlocks actions on the returned cards. Take both job
         # views before the catalogue so a commit during view assembly can only
         # leave the reader looking busy until the next poll, never the reverse.
@@ -467,13 +470,18 @@ class CardApp(CardOpsMixin, PipelineMixin):
         settings, places = self.settings(), load_places(rows, self.library, groups=groups)
         copies = copy_positions.Inventory(self.library, rows)
         kept = [row for row in copies.rows if duplicates.original(row)]
-        key = library_state.display_key(self.library, revision, guide_version, settings, rows)
-        projection = self._display.get(key)
-        if projection is None:
+        key = library_state.display_key(self.library, revision, guide_version, settings, rows, files=files)
+        cached = self._display.get(key)
+        if cached is not None:
+            projection, fingerprints = cached
+        else:
+            fingerprints = None
             projection = self._display_cards(rows, settings, places, copies)
-            if (key is not None and revision == self.library_revision()
-                    and key == library_state.display_key(self.library, revision, guide_version, settings, rows)):
-                self._display.store(key, projection)
+            if key is not None:
+                current, files = self._library_snapshot()
+                if revision == current and key == library_state.display_key(
+                        self.library, current, guide_version, settings, rows, files=files):
+                    fingerprints = self._display.store(key, projection)
         cards, records, identities, rescans, checks, notices, holds, price_issues, shared = projection
         inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
                      for row in copies.rows]
@@ -504,7 +512,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         home["storage"] = storage.view(cards, home["inbox"], rescans, records)
         stale_ids = measurement_review.review_ids(self.library, rows, records, holds)
         stale = Counter(row.get("batch", "") for row in kept if row["card_id"] in stale_ids)
-        return {
+        state = {
             "library": str(self.library.resolve()),
             "activity": activity.recent(self.library),
             "mac_reader_only": self.mac_reader_only,
@@ -548,6 +556,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
                          "model": identify.DEFAULT_MODEL, "grader_url": self.grader_url,
                          "grader_model": grader.DEFAULT_GRADER_MODEL},
         }
+        return changes.encode(state, base, fingerprints=fingerprints) if changes is not None else state
 
     def jobs_view(self, revision: str | None = None) -> dict:
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""

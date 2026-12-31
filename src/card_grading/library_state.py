@@ -8,11 +8,12 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import threading
 from pathlib import Path
 from typing import NamedTuple
 
-from card_grading import activity, capture, catalogue, confidence, dashboard, duplicates, offline
+from card_grading import activity, capture, catalogue, confidence, dashboard, duplicates, evidence_checks, offline
 
 
 class DisplayKey(NamedTuple):
@@ -63,7 +64,22 @@ def _contents(settings: dict, rows: list[dict]) -> bytes:
     return hashlib.sha256(json.dumps((settings, rows), separators=(",", ":")).encode()).digest()
 
 
-def display_key(library: Path, revision: str, guide: str, settings: dict, rows: list[dict]) -> DisplayKey | None:
+def media_snapshot(library: Path, committed: str) -> tuple[str, bytes | None]:
+    """Reuse one live walk for job invalidation and display verification when it covers all the files."""
+    if committed and sys.platform == "darwin":
+        from card_grading import mac_media
+
+        paths, archives = evidence_checks._media_paths(library.resolve(), committed)
+        # Ordinary images and originals are covered in their entirety. Archives
+        # have extra recovery guards, receipts and companion rules of their own.
+        if len(paths) >= 256 and not archives:
+            if files := mac_media.tree(library, 5 * len(paths)):
+                return files.hex(), files
+    return evidence_checks.media_revision(library, committed), None
+
+
+def display_key(library: Path, revision: str, guide: str, settings: dict, rows: list[dict],
+                *, files: bytes | None = None) -> DisplayKey | None:
     """Cache only regular libraries at a committed revision. Legacy paths get a fresh review."""
     if not rows or not guide or not (committed := catalogue.revision(library)):
         return None
@@ -77,7 +93,8 @@ def display_key(library: Path, revision: str, guide: str, settings: dict, rows: 
     # Include actual rows too. An external CSV import can occur between reading
     # the revision for the jobs poll and assembling the display.
     contents = _contents(settings, rows)
-    files = _tree(library, max(256, 20 * len(rows)))
+    if files is None:
+        files = _tree(library, max(256, 20 * len(rows)))
     if files is None:
         return None
     return DisplayKey(revision, committed, dashboard.source(library)["key"], guide,
@@ -114,6 +131,43 @@ def _plain_edit(library: Path, event: str, before: dict, row: dict, committed: s
     return current
 
 
+def _card_hash(card: dict) -> bytes:
+    return hashlib.sha256(json.dumps(card, separators=(",", ":")).encode()).digest()
+
+
+def _nested(value):
+    """Record just the mutable fields once. A typical card has over a hundred scalar fields."""
+    if type(value) not in (list, dict):
+        return None
+    pairs = value.items() if type(value) is dict else enumerate(value)
+    return tuple((k, _nested(v)) for k, v in pairs if type(v) not in (str, bool, int, float, type(None)))
+
+
+def _detached(value, nested):
+    if nested is None:
+        return copy.deepcopy(value)
+    result = value.copy()
+    for key, children in nested:
+        result[key] = _detached(value[key], children)
+    return result
+
+
+class _View(NamedTuple):
+    card: dict
+    nested: tuple
+    digest: bytes
+
+    @classmethod
+    def create(cls, card):
+        return cls(card, _nested(card), _card_hash(card))
+
+
+class _Display(NamedTuple):
+    key: DisplayKey
+    views: list[_View]
+    details: tuple
+
+
 class DisplayCache:
     """One immutable-by-ownership entry per app. No file, database or reader calls under this lock."""
 
@@ -126,14 +180,17 @@ class DisplayCache:
             return None
         with self._lock:
             entry = self._entry
-        if entry is not None and entry[0] == key:
-            return copy.deepcopy(entry[1])
-        return None
+        if entry is None or entry.key != key:
+            return None
+        cards = [_detached(view.card, view.nested) for view in entry.views]
+        return (cards, *copy.deepcopy(entry.details)), [view.digest for view in entry.views]
 
-    def store(self, key: tuple, projection: tuple) -> None:
-        entry = key, copy.deepcopy(projection)
+    def store(self, key: DisplayKey, projection: tuple) -> list[bytes]:
+        cards, *details = copy.deepcopy(projection)
+        entry = _Display(key, [_View.create(card) for card in cards], tuple(details))
         with self._lock:
             self._entry = entry
+        return [view.digest for view in entry.views]
 
     def edited(self, app, rows: list[dict], before: dict, row: dict, event: str) -> dict | None:
         """Advance a verified display after a committed annotation. Never authorize a write from a cached card."""
@@ -141,12 +198,12 @@ class DisplayCache:
             entry = self._entry
         if not entry or not event:
             return None
-        key, projection = entry
+        key, views, details = entry
         cid = row["card_id"]
         changed = {name: row.get(name, "") for name in row.keys() | before.keys() if before.get(name) != row.get(name)}
         if not changed or changed.keys() - {"note", "category", "rarity"}:
             return None
-        cards, records, _, _, _, notices, holds, issues, shared = projection
+        records, _, _, _, notices, holds, issues, shared = details
         if (cid in notices or cid in shared or cid in holds or cid in issues or cid in records
                 or cid in duplicates.copy_groups(rows) or duplicates.pending(row)):
             return None
@@ -154,26 +211,27 @@ class DisplayCache:
         if not current:
             return None
         positions = [i for i, item in enumerate(rows) if item["card_id"] == cid]
-        if len(positions) != 1 or len(cards) != len(rows):
+        if len(positions) != 1 or len(views) != len(rows):
             return None
         i = positions[0]
-        view = cards[i]
+        view = views[i].card
         if (view["card_id"] != cid or view.get("edit_version") != activity.version(before)
                 or view.get("grading_status") or view.get("position_conflict")):
             return None
         settings = app.settings()
         if _contents(settings, [*rows[:i], before, *rows[i+1:]]) != key.contents:
             return None
-        fresh = display_key(app.library, app.library_revision(), app.guide_version(), settings, rows)
+        revision, files = app._library_snapshot()
+        fresh = display_key(app.library, revision, app.guide_version(), settings, rows, files=files)
         if (not fresh or fresh.committed != current or fresh != key._replace(
                 committed=current, revision=fresh.revision, contents=fresh.contents)):
             return None
         updated = view | changed | {"edit_version": activity.version(row)}
-        revised = [*cards[:i], updated, *cards[i+1:]]
+        revised = [*views[:i], _View.create(updated), *views[i+1:]]
         with self._lock:
             if self._entry is not entry:
                 return None
-            self._entry = fresh, (revised, *projection[1:])
+            self._entry = _Display(fresh, revised, details)
         return copy.deepcopy(updated)
 
 
@@ -184,18 +242,18 @@ class CardChanges:
         self._lock = threading.Lock()
         self._last: tuple[str, str, dict[str, bytes]] | None = None
 
-    def encode(self, state: dict, base: str) -> dict:
+    def encode(self, state: dict, base: str, *, fingerprints: list[bytes] | None = None) -> dict:
         source = state["home"]["source"]["key"]
         cards = state["cards"]
         if not source or not (base == "v1" or base.startswith("v1-")):
             return state
         hashes: dict[str, bytes] = {}
         digest = hashlib.sha256(json.dumps((source, state["library"])).encode())
-        for card in cards:
+        for i, card in enumerate(cards):
             cid = card.get("card_id")
             if not cid or cid in hashes:
                 return state
-            hashes[cid] = hashlib.sha256(json.dumps(card, separators=(",", ":")).encode()).digest()
+            hashes[cid] = fingerprints[i] if fingerprints is not None else _card_hash(card)
             digest.update(hashes[cid])
         token = "v1-" + digest.hexdigest()
         with self._lock:
