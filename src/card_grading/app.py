@@ -235,6 +235,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self._guide_lock = threading.Lock()
         self._price_stats = pricedb.StatsCache()
         self._display = library_state.DisplayCache()
+        self._queue_preview: library_state.QueuePreview | None = None
+        self._poll_lock = threading.Lock()
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
@@ -470,10 +472,23 @@ class CardApp(CardOpsMixin, PipelineMixin):
         stale = Counter(row.get("batch", "") for row in kept if row["card_id"] in stale_ids)
         # Only remember eligibility, never a running queue or the contents of a worker's retry list.
         candidates = self.waiting(rows, holds=holds, shared=shared, all_candidates=True)
-        indices = {id(row): i for i, row in enumerate(rows)}
-        eligible = {step: tuple(indices[id(row)] for row in group) for step, group in candidates.items()}
+        eligible = self._candidate_positions(rows, candidates)
         return cards, library_state.Review(records, identities, rescans, checks, notices, holds, price_issues, shared,
                                            eligible, totals, outgoing, dict(stale), held)
+
+    @staticmethod
+    def _candidate_positions(rows, candidates):
+        indices = {id(row): i for i, row in enumerate(rows)}
+        return {step: tuple(indices[id(row)] for row in group) for step, group in candidates.items()}
+
+    def _remember_queue(self, revision, files, stamp, rows, eligible):
+        if files is None or stamp is None or stamp != library_state.queue_stamp(self.library):
+            return
+        preview = self._queue_preview
+        if preview and preview.matches(self.library, revision, files, stamp):
+            return
+        ids = [{"card_id": row["card_id"]} for row in rows]
+        self._queue_preview = library_state.QueuePreview(revision, files, stamp, ids, eligible)
 
     def _display_waiting(self, rows: list[dict], eligible: dict[str, tuple[int, ...]]) -> dict[str, list[dict]]:
         """Apply live worker decisions to the display only. The pipeline always reads its own candidates."""
@@ -494,6 +509,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         # leave the reader looking busy until the next poll, never the reverse.
         jobs, last_job = self._job_snapshot(revision)
         guide_version = self.guide_version()
+        stamp = library_state.queue_stamp(self.library)
         _, rows = read_catalogue(self.library)
         groups = load_history._groups(self.library, rows)
         settings, places = self.settings(), load_places(rows, self.library, groups=groups)
@@ -514,6 +530,8 @@ class CardApp(CardOpsMixin, PipelineMixin):
                         self.library, current, guide_version, settings, rows, files=files):
                     fingerprints = self._display.store(key, projection)
         cards, review = projection
+        if key is not None and fingerprints is not None:
+            self._remember_queue(revision, key.files, stamp, rows, review.eligible)
         identities, rescans, checks = review.identities, review.rescans, review.checks
         try:
             db_stats = pricedb.stats(self.library, cache=self._price_stats)
@@ -587,6 +605,35 @@ class CardApp(CardOpsMixin, PipelineMixin):
     def jobs_view(self, revision: str | None = None) -> dict:
         """The job of each lane as the apps get it: the one that is running there, or the last that did."""
         return self._job_snapshot(revision)[0]
+
+    def _poll_candidates(self, revision, files, stamp):
+        """Bracket the review with matching file and catalogue checks, even before the first display."""
+        _, rows = read_catalogue(self.library)
+        before = None
+        if rows and stamp and catalogue.revision(self.library):
+            before = library_state.projection_files(self.library, rows, files)
+        eligible = self._candidate_positions(rows, self.waiting(rows, all_candidates=True))
+        if before is not None and not copy_positions.Inventory(self.library, rows).blocked:
+            current, files = self._library_snapshot()
+            if revision == current and before == library_state.projection_files(self.library, rows, files):
+                self._remember_queue(revision, before, stamp, rows, eligible)
+        return rows, eligible
+
+    def job_progress(self) -> dict:
+        """The complete /api/jobs reply, including the live queue that the browser displays."""
+        # A phone can start polling before the first state arrives. Let a burst of
+        # cold polls share one evidence review, independently of the pipeline lock.
+        with self._poll_lock:
+            revision, files = self._library_snapshot()
+            jobs = self.jobs_view(revision)
+            stamp = library_state.queue_stamp(self.library)
+            preview = self._queue_preview
+            if preview and preview.matches(self.library, revision, files, stamp):
+                rows, eligible = preview.rows, preview.eligible
+            else:
+                rows, eligible = self._poll_candidates(revision, files, stamp)
+        waiting = self._display_waiting(rows, eligible)
+        return jobs | {"queue": self.queue_state(rows, waiting=waiting)}
 
     def _job_snapshot(self, revision: str | None) -> tuple[dict, dict | None]:
         with self.lock:

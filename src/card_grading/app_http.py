@@ -375,7 +375,7 @@ def make_handler(app: CardApp, check_host: bool = True,
                     self._json(app.job.as_dict() if app.job else None)
                 elif url.path == "/api/jobs":
                     # the job of each lane, and how the cards that wait stand
-                    jobs = app.jobs_view() | {"queue": app.queue_state()}
+                    jobs = app.job_progress()
                     if app.mac_reader_only:
                         jobs.update(mac_reader_only=True, library_key=dashboard.source(app.library)["key"],
                                     library=str(app.library.resolve()))

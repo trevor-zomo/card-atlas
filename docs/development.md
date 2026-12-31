@@ -165,7 +165,8 @@ python scripts/pretend_server.py --benchmark --benchmark-edit --library ./my_car
 The benchmark copies the library into a temporary directory, stubs the scanner and model services, and exits without starting an HTTP server. Allow space for a copy on filesystems without cloning. The JSON includes counts and a guide version so you can check that two runs used the same data.
 
 - `first_state` measures the first call to `CardApp.state()` in a new app instance. A large guide can still be loading when the app opens. `initial_guide_ready` reports whether that response included a version. `guide_ready` measures total time since the same start until the guide is available. A later state must confirm its version when the first one was empty.
-- `repeat_state`, `repeat_jobs` and the three searches report median milliseconds over seven calls. `index` measures the first explicit index lookup, which can already be warm. Searches use a loaded index and exercise an exact number, a maker and a single letter.
+- `repeat_state`, `repeat_jobs` and the three searches report median milliseconds over seven calls. `repeat_jobs` includes the work queue returned by `/api/jobs`. Earlier measurements timed only the job lanes. These timings exclude HTTP transport and browser rendering.
+- `index` measures the first explicit index lookup, which can already be warm. Searches use a loaded index and exercise an exact number, a maker and a single letter.
 - A fresh app opens the same copy for the `reopened_guide` measurement. Its version and payload length must match the first app. Temporary copies use their own disposable cache.
 - The optional edit test needs at least two cards, including one unannotated card. It writes a warmup note on the copy, then measures seven saves and the following incremental refreshes separately. Each response must reconstruct the same card list as a complete read. The report includes uncompressed byte counts and excludes the verification reads from the timings.
 - Copying the library, encoding the state for HTTP and drawing the UI are outside the timings. Compare several fresh runs on the same machine. Keep machine-specific time thresholds out of unit tests.
@@ -178,7 +179,9 @@ Large price databases can reuse a private guide and normalized checklist across 
 
 During Home assembly the server can reuse one SQLite connection for consecutive review queries on the same request thread. Each query completes independently. A changed database or an active write-ahead log releases the connection, and the scope ends with the response.
 
-The server reuses a display snapshot only while its catalogue, settings, guide and media stamps agree. Mutations still check the original records. Job and device state stays live. A browser can opt into incremental card lists by sending `X-CardAtlas-Cards: v1` on `GET /api/state`, then echoing the last `cards_token`. A delta contains the base token, complete ordered IDs and changed cards. A missing or outdated baseline gets a full list. Clients without this header keep the full response format.
+The server reuses a display snapshot only while its catalogue, settings, guide and media stamps agree. Progress polls can reuse the list of eligible card IDs after the same checks, including the database, its write-ahead log and the CSV mirror. Job status, service availability, retries and step progress stay live. Workers select their own candidates and mutations still check original records.
+
+A browser can opt into incremental card lists by sending `X-CardAtlas-Cards: v1` on `GET /api/state`, then echoing the last `cards_token`. A delta contains the base token, complete ordered IDs and changed cards. A missing or outdated baseline gets a full list. Clients without this header keep the full response format.
 
 ---
 

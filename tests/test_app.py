@@ -4033,6 +4033,9 @@ def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(
         monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
         reply = api.update_card(cid, {"note": "moved to the shelf", "_version": original["edit_version"]})
         reply.pop("activity_id")
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "waiting", lambda *a, **kw: pytest.fail("Reviewed media again after a note edit"))
+            assert api.job_progress()["queue"] == initial["queue"]
         fast = api.state()
         assert not calls
         assert reply == fast["cards"][0] and reply["edit_version"] != original["edit_version"]
@@ -4085,9 +4088,65 @@ def test_display_tracks_attempted_work_and_price_retries_without_a_catalogue_cha
         assert current["queue"]["waiting"][app.STEP_PRICE] == 1
         assert current["queue"]["waiting"][app.STEP_MEASURE] == first["queue"]["waiting"][app.STEP_MEASURE] - 1
         assert current["queue"] == api.queue_state()
-        api._price_retry.unlink()
-        api._gave_up[app.STEP_MEASURE].clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(api, "waiting", lambda *a, **kw: pytest.fail("Repeated evidence review during a poll"))
+            assert api.job_progress()["queue"] == current["queue"]
+            api._price_retry.unlink()
+            api._gave_up[app.STEP_MEASURE].clear()
+            assert api.job_progress()["queue"] == first["queue"]
         assert api.state()["queue"] == first["queue"] == api.queue_state()
+    finally:
+        api.close()
+
+
+def test_progress_before_opening_the_library_checks_media_and_coalesces_pollers(library, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    api = app.CardApp(library)
+    try:
+        api.guide()
+        _, rows = app.read_catalogue(library)
+        expected = api.queue_state()
+        calls, waiting = [], api.waiting
+        monkeypatch.setattr(api, "waiting", lambda *a, **kw: calls.append(1) or waiting(*a, **kw))
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = [future.result(timeout=10) for future in [pool.submit(api.job_progress) for _ in range(3)]]
+        assert all(result["queue"] == expected for result in results) and len(calls) == 1
+        # A byte change can preserve both file length and mtime.
+        page = library / rows[0]["front_file"]
+        raw, old = page.read_bytes(), page.stat()
+        page.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        os.utime(page, ns=(old.st_atime_ns, old.st_mtime_ns))
+        changed = api.job_progress()
+        assert len(calls) == 2 and changed["queue"] == api.queue_state()
+        page.write_bytes(raw)
+        assert api.job_progress()["queue"] == expected
+        # Queue display data cannot select work for an actual worker.
+        calls.clear()
+        api.queue_state()
+        assert calls
+    finally:
+        api.close()
+
+
+def test_progress_does_not_reuse_a_review_if_the_media_tree_changed_during_it(library, monkeypatch):
+    api = app.CardApp(library)
+    try:
+        api.guide()
+        app.read_catalogue(library)
+        calls, waiting = [], api.waiting
+
+        def review(*args, **kwargs):
+            result = waiting(*args, **kwargs)
+            if not calls:
+                (library / "images" / "companion.jpg").write_bytes(b"new companion")
+            calls.append(1)
+            return result
+
+        monkeypatch.setattr(api, "waiting", review)
+        for _ in range(3):
+            api.job_progress()
+        assert len(calls) == 2  # the third request can reuse the stable second result
     finally:
         api.close()
 

@@ -78,11 +78,8 @@ def media_snapshot(library: Path, committed: str) -> tuple[str, bytes | None]:
     return evidence_checks.media_revision(library, committed), None
 
 
-def display_key(library: Path, revision: str, guide: str, settings: dict, rows: list[dict],
-                *, files: bytes | None = None) -> DisplayKey | None:
-    """Cache only regular libraries at a committed revision. Legacy paths get a fresh review."""
-    if not rows or not guide or not (committed := catalogue.revision(library)):
-        return None
+def projection_files(library: Path, rows: list[dict], files: bytes | None) -> bytes | None:
+    """Require coverage of every stored path before reusing any evidence decision."""
     for row in rows:
         if row.get("recovery_position"):
             return None
@@ -90,15 +87,59 @@ def display_key(library: Path, revision: str, guide: str, settings: dict, rows: 
             rel = row.get(name)
             if rel and (not rel.startswith(("images/", "originals/")) or ".." in rel.split("/")):
                 return None
+    return files if files is not None else _tree(library, max(256, 20 * len(rows)))
+
+
+def display_key(library: Path, revision: str, guide: str, settings: dict, rows: list[dict],
+                *, files: bytes | None = None) -> DisplayKey | None:
+    """Cache only regular libraries at a committed revision. Legacy paths get a fresh review."""
+    if not rows or not guide or not (committed := catalogue.revision(library)):
+        return None
+    files = projection_files(library, rows, files)
+    if files is None:
+        return None
     # Include actual rows too. An external CSV import can occur between reading
     # the revision for the jobs poll and assembling the display.
     contents = _contents(settings, rows)
-    if files is None:
-        files = _tree(library, max(256, 20 * len(rows)))
-    if files is None:
-        return None
     return DisplayKey(revision, committed, dashboard.source(library)["key"], guide,
                       offline.signature(library), contents, files)
+
+
+def queue_stamp(library: Path) -> tuple | None:
+    """Polls skip reading rows only while both the database and its mirror are unchanged."""
+    stamps = []
+    for name in (catalogue.CATALOGUE_DB_FILE, catalogue.CATALOGUE_FILE, catalogue.CATALOGUE_DB_FILE + "-wal"):
+        try:
+            info = (library / name).lstat()
+        except FileNotFoundError:
+            if name == catalogue.CATALOGUE_DB_FILE:
+                return None
+            continue
+        except OSError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        if name.endswith("-wal") and not info.st_size:
+            continue  # an idle SQLite reader may create an empty journal
+        stamps.append((name, info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns))
+    return tuple(stamps)
+
+
+class QueuePreview(NamedTuple):
+    """Only IDs and candidate positions for the progress display. Workers always select from real rows."""
+
+    revision: str
+    files: bytes
+    stamp: tuple
+    rows: list[dict]
+    eligible: dict[str, tuple[int, ...]]
+
+    def matches(self, library: Path, revision: str, files: bytes | None, stamp: tuple | None) -> bool:
+        if self.revision != revision or stamp != self.stamp:
+            return False
+        if files is None:
+            files = _tree(library, max(256, 20 * len(self.rows)))
+        return files == self.files
 
 
 def _plain_edit(library: Path, event: str, before: dict, row: dict, committed: str) -> str:
@@ -224,6 +265,7 @@ class DisplayCache:
         if (cid in details.notices or cid in details.shared or cid in details.holds or cid in details.issues
                 or cid in details.records or cid in duplicates.copy_groups(rows) or duplicates.pending(row)):
             return None
+        stamp = queue_stamp(app.library)
         current = _plain_edit(app.library, event, before, row, key.committed)
         if not current:
             return None
@@ -249,6 +291,7 @@ class DisplayCache:
             if self._entry is not entry:
                 return None
             self._entry = _Display(fresh, revised, details)
+        app._remember_queue(fresh.revision, fresh.files, stamp, rows, details.eligible)
         return copy.deepcopy(updated)
 
 

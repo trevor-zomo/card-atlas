@@ -79,7 +79,7 @@ def test_benchmark_waits_for_late_guide_and_rejects_inconsistent_versions(monkey
 
     for first, ready in (("", "one"), ("wrong", "one"), ("", "wrong"), ("", "")):
         states = iter([snapshot(first), snapshot(ready), snapshot(ready)])
-        api = SimpleNamespace(state=states.__next__, jobs_view=dict, guide=lambda: (b'{"sets":[]}', "one"))
+        api = SimpleNamespace(state=states.__next__, job_progress=dict, guide=lambda: (b'{"sets":[]}', "one"))
         if first or ready != "one":
             with pytest.raises(RuntimeError, match="guide"):
                 benchmark_library.measure_library(api, repeats=1)

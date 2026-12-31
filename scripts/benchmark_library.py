@@ -30,7 +30,7 @@ def measure_library(api, repeats: int = 7) -> dict:
     if not version or version != state["guide_version"]:
         raise RuntimeError("The guide did not load consistently. Check the source files.")
     times = {"first_state": first_ms, "guide_ready": guide_ms, "repeat_state": _median_ms(api.state, repeats),
-             "repeat_jobs": _median_ms(api.jobs_view, repeats)}
+             "repeat_jobs": _median_ms(api.job_progress, repeats)}
     # A pair conflict can already have loaded the index in the first state.
     start = perf_counter()
     index = checklist_search.index(payload)
