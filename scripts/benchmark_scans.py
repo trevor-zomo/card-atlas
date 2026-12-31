@@ -55,6 +55,22 @@ def _pages(folder: Path) -> tuple[list[Path], int]:
     return pages, resolutions.pop()
 
 
+def _comparable(library: Path, row: dict, measured: dict) -> dict:
+    """Verify the real receipts, then normalize the load ID and its dependent page checksums in a copy."""
+    current = row | measured
+    normalized = current | {"load_id": ""}
+    for side in ("front", "back"):
+        key = side + "_backing_sha256"
+        if current.get(side + "_backing") or current.get(key):
+            if not current.get(side + "_backing") or current.get(key) != scan_backing.page_checksum(current, side):
+                raise ValueError("A backing receipt does not match the imported page")
+            normalized[key] = scan_backing.page_checksum(normalized, side)
+    receipt = measured.get(scan_backing.MEASURE_MEDIA)
+    if not receipt or receipt != grader.measurement_key(library, current):
+        raise ValueError("A measurement receipt does not match the imported pair")
+    return measured | {scan_backing.MEASURE_MEDIA: grader.measurement_key(library, normalized)}
+
+
 def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
     start = perf_counter()
     rows = capture.import_cards(capture.pair_scans(pages), library, "replay", dpi=dpi)
@@ -71,17 +87,7 @@ def _run(pages: list[Path], dpi: int, library: Path) -> tuple[dict, dict]:
     times["assess"] = perf_counter() - start
     if not all(measurements):
         raise ValueError("An imported scan could not be measured")
-    # Check each real receipt before comparing repeats. Only the temporary
-    # library's random load identifier changes between otherwise identical runs.
-    comparable = []
-    for row, measured in zip(rows, measurements, strict=True):
-        current = row | measured
-        receipt = measured.get(scan_backing.MEASURE_MEDIA)
-        if not receipt or receipt != grader.measurement_key(library, current):
-            raise ValueError("A measurement receipt does not match the imported pair")
-        stable = grader.measurement_key(library, current | {"load_id": ""})
-        comparable.append(measured | {scan_backing.MEASURE_MEDIA: stable})
-    hashes["assess"] = _digest(comparable)
+    hashes["assess"] = _digest(_comparable(library, r, m) for r, m in zip(rows, measurements, strict=True))
 
     # The benchmark measures in memory. Apply the same eligibility test to
     # those results that the queue applies after measurements have been saved.
