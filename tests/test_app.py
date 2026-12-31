@@ -4002,3 +4002,44 @@ def test_display_reuse_isolated_from_clients_and_invalidated_by_media(library, m
         assert api.state()["cards"][0]["note"] == "updated"
     finally:
         api.close()
+
+
+def test_annotation_refresh_matches_a_fresh_review_and_rejects_changed_evidence(library, monkeypatch):
+    from card_grading import catalogue, library_state, page_identity
+
+    api = app.CardApp(library)
+    api.guide()
+    cid = "box01-0001"
+    try:
+        api.update_card(cid, {"note": "first"})
+        original = api.state()["cards"][0]
+        calls = []
+        review = page_identity.review
+        monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
+        reply = api.update_card(cid, {"note": "moved to the shelf", "_version": original["edit_version"]})
+        reply.pop("activity_id")
+        fast = api.state()
+        assert not calls
+        assert reply == fast["cards"][0] and reply["edit_version"] != original["edit_version"]
+        api._display = library_state.DisplayCache()
+        cold = api.state()
+        assert calls
+        for key in ("cards", "home", "identity_queue", "rescan_center", "scan_repairs"):
+            assert fast[key] == cold[key], key
+
+        calls.clear()
+        catalogue.commit_review(library, lambda db: db.execute("INSERT INTO meta VALUES ('extra', '1')"))
+        api.update_card(cid, {"note": "a new revision"})
+        assert calls
+        api.state()
+        calls.clear()
+        other = library / cold["cards"][1]["front_file"]
+        other.write_bytes(other.read_bytes() + b"changed")
+        api.update_card(cid, {"note": "another card was changed"})
+        assert calls
+        api.state()
+        calls.clear()
+        api.update_card(cid, {"note": capture.MISSING_PAGE})
+        assert calls and api.state()["cards"][0]["note"] == capture.MISSING_PAGE
+    finally:
+        api.close()

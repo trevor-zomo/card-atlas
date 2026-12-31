@@ -719,14 +719,17 @@ class CardOpsMixin:
         cid = row["card_id"]
         direct = activity.shared_issues(self.library, rows)
         shared = set(direct)
-        notices = identity_review.review_notices(self.library, rows, direct=direct)
+        pages = evidence_checks.review_pages(self.library, rows)
+        unique = len({r["card_id"] for r in rows}) == len(rows)
+        disputed = duplicates.linked_owners(rows, pages[0]) if unique else None
+        notices = identity_review.review_notices(self.library, rows, direct=direct, disputed=disputed)
         # A repeated-file hint needs the first matching scan and every exclusion
         # in catalogue order. Ordinary edits only need grades for the edited card.
         compare = row.get("same_as") and not row.get("duplicate") and not duplicates.pending(row)
         retained = set()
         owners = duplicates.linked_owners(rows, {cid})
         holds = evidence_checks.holds(self.library, rows, None if compare else owners, grading=True,
-                                     shared_images=shared, retained=retained)
+                                     shared_images=shared, retained=retained, pages=pages)
         hold = holds.get(cid, "")
         copies = copy_positions.Inventory(self.library, rows, {cid})
         current = next((r for r in copies.rows if r["card_id"] == cid), row) if copies.plans else row
@@ -931,7 +934,8 @@ class CardOpsMixin:
                                         subjects=sorted(stale_subjects),
                                         review=review_cb,
                                         before_commit=verify)
-            return self._card_result(row, rows) | {"activity_id": change_id}
+            updated = self._display.edited(self, rows, row_before, row, change_id)
+            return (updated or self._card_result(row, rows)) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:
         changes = dict(changes)

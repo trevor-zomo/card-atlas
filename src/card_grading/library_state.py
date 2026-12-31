@@ -6,11 +6,23 @@ import copy
 import hashlib
 import json
 import os
+import sqlite3
 import stat
 import threading
 from pathlib import Path
+from typing import NamedTuple
 
-from card_grading import catalogue
+from card_grading import activity, capture, catalogue, confidence, dashboard, duplicates, offline
+
+
+class DisplayKey(NamedTuple):
+    revision: str
+    committed: str
+    source: str
+    guide: str
+    prices: tuple
+    contents: bytes
+    files: bytes
 
 
 def _tree(root: Path, limit: int) -> bytes | None:
@@ -47,7 +59,11 @@ def _tree(root: Path, limit: int) -> bytes | None:
     return digest.digest()
 
 
-def display_key(library: Path, revision: str, guide: str, settings: dict, rows: list[dict]) -> tuple | None:
+def _contents(settings: dict, rows: list[dict]) -> bytes:
+    return hashlib.sha256(json.dumps((settings, rows), separators=(",", ":")).encode()).digest()
+
+
+def display_key(library: Path, revision: str, guide: str, settings: dict, rows: list[dict]) -> DisplayKey | None:
     """Cache only regular libraries at a committed revision. Legacy paths get a fresh review."""
     if not rows or not guide or not (committed := catalogue.revision(library)):
         return None
@@ -60,11 +76,42 @@ def display_key(library: Path, revision: str, guide: str, settings: dict, rows: 
                 return None
     # Include actual rows too. An external CSV import can occur between reading
     # the revision for the jobs poll and assembling the display.
-    contents = hashlib.sha256(json.dumps((settings, rows), separators=(",", ":")).encode()).digest()
+    contents = _contents(settings, rows)
     files = _tree(library, max(256, 20 * len(rows)))
     if files is None:
         return None
-    return revision, committed, guide, contents, files
+    return DisplayKey(revision, committed, dashboard.source(library)["key"], guide,
+                      offline.signature(library), contents, files)
+
+
+def _plain_edit(library: Path, event: str, before: dict, row: dict, committed: str) -> str:
+    """Require the exact next transaction to be a single edit without secondary review or file changes."""
+    cid = row["card_id"]
+    try:
+        found = catalogue.review_data(library, """
+            SELECT (SELECT value FROM meta WHERE key='previous_revision'),
+                   (SELECT value FROM meta WHERE key='revision'), id, payload
+            FROM activity ORDER BY seq DESC LIMIT 1""")
+        if not found:
+            return ""
+        parent, current, last, raw = found[0]
+        if parent != committed or last != event:
+            return ""
+        payload = json.loads(raw)
+        if payload["originals"] or payload["images"] or set(payload["cards"]) != {cid}:
+            return ""
+        change = payload["cards"][cid]
+        if set(change) != {"values", "expected"} or not set(change["values"]) <= {"note", "category", "rarity"}:
+            return ""
+    except (sqlite3.Error, KeyError, TypeError, ValueError):
+        return ""
+    # Old intakes can encode evidence in editable notes. An ordinary note must
+    # leave pairing, page ownership, capture warnings and the feed edge alone.
+    for item in (before, row):
+        if (capture.pair_flagged(item) or capture.REUSED_PAGE in (item.get("note") or "")
+                or capture.reported_cut(item) or confidence.capture_issue(item)):
+            return ""
+    return current
 
 
 class DisplayCache:
@@ -87,6 +134,47 @@ class DisplayCache:
         entry = key, copy.deepcopy(projection)
         with self._lock:
             self._entry = entry
+
+    def edited(self, app, rows: list[dict], before: dict, row: dict, event: str) -> dict | None:
+        """Advance a verified display after a committed annotation. Never authorize a write from a cached card."""
+        with self._lock:
+            entry = self._entry
+        if not entry or not event:
+            return None
+        key, projection = entry
+        cid = row["card_id"]
+        changed = {name: row.get(name, "") for name in row.keys() | before.keys() if before.get(name) != row.get(name)}
+        if not changed or changed.keys() - {"note", "category", "rarity"}:
+            return None
+        cards, records, _, _, _, notices, holds, issues, shared = projection
+        if (cid in notices or cid in shared or cid in holds or cid in issues or cid in records
+                or cid in duplicates.copy_groups(rows) or duplicates.pending(row)):
+            return None
+        current = _plain_edit(app.library, event, before, row, key.committed)
+        if not current:
+            return None
+        positions = [i for i, item in enumerate(rows) if item["card_id"] == cid]
+        if len(positions) != 1 or len(cards) != len(rows):
+            return None
+        i = positions[0]
+        view = cards[i]
+        if (view["card_id"] != cid or view.get("edit_version") != activity.version(before)
+                or view.get("grading_status") or view.get("position_conflict")):
+            return None
+        settings = app.settings()
+        if _contents(settings, [*rows[:i], before, *rows[i+1:]]) != key.contents:
+            return None
+        fresh = display_key(app.library, app.library_revision(), app.guide_version(), settings, rows)
+        if (not fresh or fresh.committed != current or fresh != key._replace(
+                committed=current, revision=fresh.revision, contents=fresh.contents)):
+            return None
+        updated = view | changed | {"edit_version": activity.version(row)}
+        revised = [*cards[:i], updated, *cards[i+1:]]
+        with self._lock:
+            if self._entry is not entry:
+                return None
+            self._entry = fresh, (revised, *projection[1:])
+        return copy.deepcopy(updated)
 
 
 class CardChanges:

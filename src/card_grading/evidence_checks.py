@@ -529,28 +529,43 @@ def _media_paths(library: Path, revision: str) -> tuple[tuple[Path, ...], tuple[
     for (data,) in catalogue.review_data(library, query):
         row = json.loads(data)
         recorded = (row["card_id"], row.get("scanned_at") or "") in submitted
-        if (not row.get("source_digest") and not row.get("read_media_sha256") and not capture.keeps_uploads(row)
-                and row.get("capture_source") == "photo" and not recorded):
-            continue
-        # The published position still depends on the archive after two retakes.
-        if row.get("recovery_position") and re.fullmatch("[0-9a-f]{32}", row.get("load_id") or ""):
-            archives.add(library / recovery_archive.RECOVERIES / row["load_id"] / "recovery.json")
-        for side in ("front", "back"):
-            crop = Path(row.get(side + "_file") or "")
-            if crop.is_relative_to("images") and ".." not in crop.parts:
-                names.add(library / crop)
-                if row.get("read_media_sha256"):
-                    names.add(library / capture.ORIGINALS_DIR / crop.relative_to("images"))
-            page = Path(row.get(side + "_original") or "")
-            if scanner_evidence.recovered_page(page, row.get("load_id") or ""):
-                archives.add(library / page.parent / "recovery.json")
-            elif scanner_evidence.archived_page(page, row.get("load_id") or ""):
-                archives.add(library / page.parent / "manifest.json")
-                names.add(library / page)
-            elif ((recorded or capture.keeps_uploads(row) or row.get("recovery_position"))
-                  and page.is_relative_to(capture.ORIGINALS_DIR) and ".." not in page.parts):
-                names.add(library / page)
+        files, manifests = _card_paths(
+            library, row.get("load_id") or "", bool(row.get("recovery_position")),
+            bool(row.get("read_media_sha256")), capture.keeps_uploads(row), recorded,
+            bool(row.get("source_digest")), row.get("capture_source") == "photo",
+            tuple((row.get(side + "_file") or "", row.get(side + "_original") or "") for side in ("front", "back")))
+        names.update(files)
+        archives.update(manifests)
     return tuple(sorted(names)), tuple(sorted(archives))
+
+
+@lru_cache(maxsize=16384)
+def _card_paths(
+    library: Path, load: str, recovery: bool, read: bool, uploads: bool, recorded: bool,
+    sealed: bool, photo: bool, sides: tuple[tuple[str, str], ...],
+) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+    """Reuse path construction across revisions. File existence, contents and metadata are always checked live."""
+    if photo and not (sealed or read or uploads or recorded):
+        return (), ()
+    names, archives = [], []
+    if recovery and re.fullmatch("[0-9a-f]{32}", load):
+        archives.append(library / recovery_archive.RECOVERIES / load / "recovery.json")
+    for working, original in sides:
+        crop = Path(working)
+        if crop.is_relative_to("images") and ".." not in crop.parts:
+            names.append(library / crop)
+            if read:
+                names.append(library / capture.ORIGINALS_DIR / crop.relative_to("images"))
+        page = Path(original)
+        if scanner_evidence.recovered_page(page, load):
+            archives.append(library / page.parent / "recovery.json")
+        elif scanner_evidence.archived_page(page, load):
+            archives.append(library / page.parent / "manifest.json")
+            names.append(library / page)
+        elif ((recorded or uploads or recovery) and page.is_relative_to(capture.ORIGINALS_DIR)
+              and ".." not in page.parts):
+            names.append(library / page)
+    return tuple(names), tuple(archives)
 
 
 @lru_cache(maxsize=4096)

@@ -476,6 +476,7 @@ def _note_csv(conn: sqlite3.Connection, csv_sig: tuple[int, int] | None, digest:
 
 def _mark_changed(conn: sqlite3.Connection) -> None:
     # This token must commit (or roll back) in the same transaction as the change.
+    conn.execute("INSERT OR REPLACE INTO meta SELECT 'previous_revision', value FROM meta WHERE key='revision'")
     conn.execute("INSERT OR REPLACE INTO meta VALUES ('revision', lower(hex(randomblob(16))))")
 
 
