@@ -270,6 +270,21 @@ def test_shared_colour_measurements_keep_signed_cast_and_backing_threshold():
     assert field[0, 0] == field[0, 1] == 0 and field[0, -1] == 255
 
 
+def test_colour_lookup_preserves_float32_fields_and_does_not_write_through_a_rotated_view():
+    red, blue = np.indices((256, 256), dtype=np.uint8)
+    pixels = np.rot90(np.stack((red, np.minimum(red, blue), blue), axis=-1))
+    initial = pixels.copy()
+    fast = centering.BorderAnalysis(pixels)
+    # Wide samples go through the independent per-pixel arithmetic.
+    direct = centering.BorderAnalysis(pixels.astype(np.int16))
+    for calculate in (condition._colour_fields, lambda face: condition._dark_ink_fields(face, 63.5)):
+        for actual, expected in zip(calculate(fast), calculate(direct), strict=True):
+            assert actual.dtype == expected.dtype == np.float32
+            assert actual.shape == pixels.shape[:2]
+            assert actual.tobytes() == expected.tobytes()
+    np.testing.assert_array_equal(pixels, initial)
+
+
 def test_measure_each_face_once_even_when_the_front_has_no_measurable_border(monkeypatch):
     from card_grading import app_cards, boundary, centering
 
