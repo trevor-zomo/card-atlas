@@ -17,7 +17,7 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   load_id: string; load_place: number; load_size: number; location: StoredLocation;
   status: string; duplicate: string; same_as: string; triage: string; kept_apart: string;
   rarity: string; category: string; note: string; capture_source: string; card_size: string;
-  read_by: string; identify_note: string; unread: boolean; needs_look: boolean; alert: string;
+  read_by: string; read_source?: string; identify_note: string; unread: boolean; needs_look: boolean; alert: string;
   worth: string; price_ungraded: string; grading_gain: string; long_gain: string;
   price_product: string; price_note: string; price_dearest: string; price_unconfirmed: boolean;
   scan_grade: string; own_grade: string; condition_grade: string; ai_grade: string; ai_expected: string;
@@ -53,7 +53,10 @@ interface GradingHistory {
   card_id: string; version: string; capture_id: string; specimen_id: string; original_card_id: string;
   blocked: string; today: string; records: SubmissionRecord[]; captures: {card_id: string; capture_id: string}[];
 }
-interface IdentityItem extends SharedScan {status: string; version: string; check_pair?: boolean; read?: boolean; can_read?: boolean}
+interface IdentityItem extends SharedScan {
+  status: string; version: string; check_pair?: boolean; pair_hint?: string; warning?: string;
+  read?: boolean; can_read?: boolean; can_read_local?: boolean;
+}
 interface InboxEntry extends SharedScan {
   kind: string; reason: string; target_id: string; later: boolean; version: string;
 }

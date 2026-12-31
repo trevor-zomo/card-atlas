@@ -186,7 +186,7 @@ function localRescanButton(scan: CardView, guided = false) {
     button.dataset.spent = "1";
     centerMessage("Reading the two saved faces on the library Mac. Confirm the copy separately.");
     try {
-      const receipt = await requestJSON("/api/rescans/local/v1", {method:"POST", redirect:"error",
+      const receipt: WorkerJob = await requestJSON("/api/rescans/local/v1", {method:"POST", redirect:"error",
         headers:{"Content-Type":"application/json"}, body:JSON.stringify(plan),
         signal:window.AbortSignal?.timeout?.(30000)});
       if (selected.library_key !== state.home?.source?.key || libraryChanged) throw new Error(copyChanged);
