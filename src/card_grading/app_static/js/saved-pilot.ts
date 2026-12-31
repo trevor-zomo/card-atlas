@@ -1,21 +1,21 @@
 // Recovery is a file import. Keep a submitted load read-only here, even if
 // the reply is lost. Never persist previews, selections or operator consent.
-const pilotAdditions = new Map();
-const pilotLoadKey = item => JSON.stringify([state.home.source.key, state.library, item.review_load_id]);
-const pilotRevision = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const loosePilot = data => data.protected === undefined || data.protected === false;
-const pilotEvidence = data => validEnvelope(data) && data.review_only === true && loosePilot(data) &&
+const pilotAdditions = new Map<string, {note: string; published?: boolean}>();
+const pilotLoadKey = (item: SavedScan) => JSON.stringify([state.home.source.key, state.library, item.review_load_id]);
+const pilotRevision = (value: unknown): value is string => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const loosePilot = (data: {protected?: boolean}) => data.protected === undefined || data.protected === false;
+const pilotEvidence = (data: PilotEvidence) => validEnvelope(data) && data.review_only === true && loosePilot(data) &&
   data.issue === undefined && data.recovery_issue === undefined && (data.version === undefined || data.version === 1) &&
   (data.library_key === undefined || data.library_key === state.home?.source?.key);
 
 // Only the first interrupted position may have a fragment or a single
 // surviving channel. A later page must never slide into an earlier gap.
-function comparablePositions({item, report}) {
+function comparablePositions({item, report}: PositionCheck) {
   if (!loosePilot(item) || !pilotEvidence(report) || !matchesPositions(report, item) || report.unassigned ||
       report.verified_prefix < 1 || report.verified_prefix >= report.expected_positions ||
       report.verified_positions.length !== report.verified_prefix ||
       (report.source_revision !== undefined && !pilotRevision(report.source_revision))) return;
-  const statuses = [];
+  const statuses: ("pair" | "missing" | "partial")[] = [];
   for (const {position, pages} of report.positions) {
     if (position <= report.verified_prefix) statuses.push("pair");
     else if (pages.every(p => p.status === "missing")) statuses.push("missing");
@@ -26,7 +26,7 @@ function comparablePositions({item, report}) {
   return statuses;
 }
 
-function matchesComparison(data, report, statuses) {
+function matchesComparison(data: PilotComparison, report: PositionReport, statuses: string[]) {
   if (!pilotEvidence(data) || data.name !== report.name || data.load_id !== report.load_id ||
       data.expected_positions !== statuses.length || (data.unassigned !== undefined && data.unassigned !== 0)) return false;
   if (data.published === true) {
@@ -44,7 +44,7 @@ function matchesComparison(data, report, statuses) {
         /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(side.preview)));
 }
 
-function comparisonAction(check) {
+function comparisonAction(check: PositionCheck) {
   if (!comparablePositions(check) || check.pending === "recover") return;
   return h("button", {type:"button", className:"pilot-compare", disabled:!!check.pending,
     onclick:() => enterFeature("comparison", () => comparePilot(check))}, check.pending ? "Checking saved images…" :

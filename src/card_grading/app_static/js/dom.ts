@@ -5,6 +5,11 @@ function $(id: string): HTMLElement;
 function $(id: string): Element {return document.getElementById(id)!;}
 type Revalidated<T> = {library: string; path: string; tag: string; data: T};
 type PageChild = Node | string | number | boolean | null | undefined;
+function errorMessage(error: unknown): string {
+  if (error && typeof error === "object" && "message" in error && typeof error.message === "string")
+    return error.message;
+  return String(error);
+}
 type ElementProps<T> = Omit<Partial<T>, "style" | "oninput" | "onchange" | "onclick"> & {
   style?: string;
   onclick?: (event: PointerEvent & {currentTarget: T}) => void;

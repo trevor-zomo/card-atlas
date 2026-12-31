@@ -13,5 +13,5 @@
     "types": []
   },
   "files": ["controls.d.ts"],
-  "include": ["selectors.d.ts", "../src/card_grading/app_static/js/**/*"]
+  "include": ["library.d.ts", "selectors.d.ts", "../src/card_grading/app_static/js/**/*"]
 }

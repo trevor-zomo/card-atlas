@@ -2,7 +2,7 @@
 const cleanupDialog = $("cleanup-dialog");
 const cleanupState = {busy:false, displayed:""};
 
-function cleanupCounts(pass) {
+function cleanupCounts(pass: CleanupPass) {
   const {pair, identity, rescan} = pass.counts;
   return [pair && (pair === 1 ? "1 flagged pair" : pair + " flagged pairs"),
     identity && (identity === 1 ? "1 uncertain identity" : identity + " uncertain identities"),
@@ -17,7 +17,7 @@ function openCleanup() {
   refreshCleanup();
 }
 
-function cleanupReceipt(message, activityID) {
+function cleanupReceipt(message: string, activityID?: string) {
   collectionNote("cleanup-note", message);
   if (activityID) $("cleanup-note").append(centerButton("Undo", async () => {
     if (cleanupState.busy) return;
@@ -25,12 +25,12 @@ function cleanupReceipt(message, activityID) {
     try {
       await reverseChange(activityID);
       collectionNote("cleanup-note", "Undone. The previous details are restored.");
-    } catch (error) { collectionNote("cleanup-note", error.message); }
+    } catch (error) { collectionNote("cleanup-note", errorMessage(error)); }
     finally { cleanupState.busy = false; refreshCleanup(); }
   }));
 }
 
-async function changeCleanup(pass, action) {
+async function changeCleanup(pass: CleanupPass, action: "start" | "finish" | "skip" | "revisit") {
   if (cleanupState.busy || secondClick || !cleanupDialog.open) return;
   cleanupState.busy = true;
   const version = pass.version;
@@ -47,10 +47,10 @@ async function changeCleanup(pass, action) {
     if (action === "skip") collectionNote("cleanup-note", "Skipped for now. The card hasn’t changed.");
   } catch (error) {
     refreshPending = true;
-    collectionNote("cleanup-note", saved ? "Progress saved. Reload to see the next card." : error.message);
+    collectionNote("cleanup-note", saved ? "Progress saved. Reload to see the next card." : errorMessage(error));
     $("cleanup-note").append(centerButton("Reload", async () => {
       try { await refresh(); collectionNote("cleanup-note"); }
-      catch (e) { collectionNote("cleanup-note", e.message); }
+      catch (e) { collectionNote("cleanup-note", errorMessage(e)); }
     }));
   } finally {
     cleanupState.busy = $("cleanup-close").disabled = false;
@@ -59,8 +59,10 @@ async function changeCleanup(pass, action) {
   }
 }
 
-function cleanupCard(pass, body, actions) {
-  const step = pass.current, card = centerCards().get(step.card_id);
+function cleanupCard(pass: CleanupPass, body: HTMLElement, actions: HTMLElement) {
+  const step = pass.current;
+  if (!step) return;
+  const card = centerCards().get(step.card_id);
   if (!card) {
     body.append(centerText("This card changed. Reload the library to continue."));
     actions.append(centerButton("Reload", () => tick(true)));

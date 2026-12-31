@@ -1,5 +1,5 @@
 // ---- Collection home ----
-function libraryPrompt(title, description, label = "Add cards", action = () => showTab("scan")) {
+function libraryPrompt(title: string, description: string, label = "Add cards", action = () => showTab("scan")) {
   return h("section", {className: "panel library-prompt"},
     h("img", {src: "/static/cards.svg", alt: "", width: 44, height: 44}),
     h("h2", {}, title), h("p", {}, description),
@@ -53,16 +53,17 @@ function topSets() {
 }
 
 // Changes since the last visit are frozen for this page, even when the jobs poll refreshes it.
-const visits = new Map();
+const visits = new Map<string, string>();
 function rememberVisit() {
   const source = state.home?.source, log = state.activity;
   if (!source || !log) return;
   const key = "last-visit." + source.key;
-  let previous;
+  let previous: Pick<AtlasState["activity"], "cursor" | "added" | "edits"> | null = null;
   try { previous = JSON.parse(remember(key, "null")); } catch {}
   if (!visits.has(key)) {
-    const valid = previous && log.cursor >= previous.cursor && log.added >= previous.added && log.edits >= previous.edits;
-    const added = valid && log.added - previous.added, edits = valid && log.edits - previous.edits;
+    const valid = previous !== null && log.cursor >= previous.cursor && log.added >= previous.added && log.edits >= previous.edits;
+    const added = previous && valid ? log.added - previous.added : 0;
+    const edits = previous && valid ? log.edits - previous.edits : 0;
     // Activity counts every saved capture, including repeat scans of the same card.
     const changes = [added && added + (added === 1 ? " capture saved" : " captures saved"),
       edits && edits + (edits === 1 ? " change" : " changes")].filter(Boolean);
@@ -84,7 +85,7 @@ function homeSource() {
       h("span", {}, collectionIcon("history"), "Activity")));
 }
 
-function recentPhotos(cards, ids) {
+function recentPhotos(cards: CardView[], ids: string[]) {
   return cards.slice(0, 6).map(card => h("button", {type:"button",
     title:cardTitle(card), ariaLabel:"Open " + cardTitle(card), onclick:() => {
       if (inboxDialog.open) inboxDialog.close();
@@ -94,12 +95,12 @@ function recentPhotos(cards, ids) {
 }
 
 // Home puts a decision and a way to find the physical copy ahead of the processing tools.
-function homeLink(icon, title, subtitle, action) {
+function homeLink(icon: string, title: string, subtitle: string, action: () => void) {
   return h("button", {type:"button", className:"organize-link", onclick:action},
     collectionIcon(icon), h("span", {}, h("strong", {}, title), subtitle && h("small", {}, subtitle)), collectionIcon("next"));
 }
 
-function startIntake(source) {
+function startIntake(source: "photos" | "feeder" | "folder") {
   chooseSource(source);
   showTab("scan");
 }
@@ -121,7 +122,7 @@ function firstBox() {
 // A status refresh may redraw Home while the collector is inspecting a back.
 // Keep that choice only for this exact scan in this library.
 let shownBack = "";
-function featuredScan(card) {
+function featuredScan(card: CardView) {
   const name = cardTitle(card);
   const version = JSON.stringify([state.home.source.key, card.card_id, scanVersion(card), card.front_file, card.back_file]);
   if (shownBack !== version) shownBack = "";
@@ -133,7 +134,7 @@ function featuredScan(card) {
   const label = h("span");
   const flip = h("button", {type:"button", className:"flip-scan"},
     image, h("span", {className:"flip-label"}, collectionIcon("flip"), label));
-  function show(back) {
+  function show(back: boolean) {
     shownBack = back ? version : "";
     image.src = imageUrl(card, back ? "back" : "front", 480);
     image.alt = (back ? "Back of " : "Front of ") + name;
@@ -145,7 +146,7 @@ function featuredScan(card) {
   return flip;
 }
 
-function cardFan(cards) {
+function cardFan(cards: CardView[]) {
   const hand = h("div", {className:"cover-hand"});
   if (!cards.length) {
     shownBack = "";
@@ -158,11 +159,11 @@ function cardFan(cards) {
   for (const card of cards.slice(1, 3)) {
     hand.append(h("img", {className:"side-scan", alt:"", loading:"lazy", src:imageUrl(card, "front", 320)}));
   }
-  hand.append(featuredScan(cards[0]));
+  hand.append(featuredScan(cards[0]!));
   return hand;
 }
 
-function reviewHome(inbox, resume, recent) {
+function reviewHome(inbox: ReviewInbox, resume: IntakeLoad | undefined, recent: CardView[]) {
   const current = state.rescan_session?.current;
   const available = inbox.items.filter(i => !i.later);
   const next = inbox.items.find(item => item.card_id === inbox.resume_card) ||
@@ -174,11 +175,11 @@ function reviewHome(inbox, resume, recent) {
   const card = first && byId.get(first.card_id);
   const title = current ? "Rescan in progress" : !inbox.items.length ? "You’re caught up" :
     available.length ? cardsOf(inbox.items.length) + " to review" : cardsOf(inbox.items.length) + " saved for later";
-  const text = current ? current.message : next ? reviewName(next.kind) + " · " + (cardLocation(card) || first.card_id)
+  const text = current ? current.message : next ? reviewName(next.kind) + " · " + (cardLocation(card) || next.card_id)
     : "No open inbox checks. Import summaries show corner coverage and backing separately.";
   const primary = current ? () => openCenter("session") : first ?
     () => openInbox("review", resume?.id, group, inbox.resume_card || "") : () => showTab("scan");
-  const stack = [];
+  const stack: CardView[] = [];
   if (card?.front_file || card?.back_file) stack.push(card);
   // Don't substitute an unrelated copy when the next item has no photo.
   if (!first || stack.length) {
@@ -201,9 +202,9 @@ function reviewHome(inbox, resume, recent) {
       !!inbox.items.length && h("button", {type:"button", onclick:() => openInbox("groups")}, "See list")));
 }
 
-function collectionTotals(kept, priced, totals, identified, graded) {
+function collectionTotals(kept: CardView[], priced: number, totals: LibraryTotals, identified: number, graded: number) {
   const count = kept.length;
-  const stat = (label, value, detail) => h("div", {},
+  const stat = (label: string, value: string, detail?: PageChild) => h("div", {},
     h("dt", {}, label), h("dd", {}, value), detail && h("dd", {className:"stat-detail"}, detail));
   return h("section", {className:"collection-totals", ariaLabel:"Your collection"},
     h("dl", {},
@@ -216,7 +217,7 @@ function collectionTotals(kept, priced, totals, identified, graded) {
     h("button", {type:"button", onclick:() => showCards("")}, "Browse cards", collectionIcon("arrow")));
 }
 
-function collectionOverview(host, kept, priced, totals) {
+function collectionOverview(host: HTMLElement, kept: CardView[], priced: number, totals: LibraryTotals) {
   const {inbox, loads, storage} = state.home;
   const active = loads.find(load => load.id === inbox.resume);
   const load = loads.find(load => load.card_ids.length), count = kept.length;
@@ -262,7 +263,7 @@ function collectionOverview(host, kept, priced, totals) {
     edits.length ? h("div", {className:"latest-edits"}, edits.slice(0,4).map(item => activityRow(item, () => openActivity("",item.id)))) :
       centerText("Your next edits will appear here. Use Activity to undo changes or recover deleted cards."));
   children.push(h("div", {className:"home-cols"}, topSets(), activity));
-  const button = (name, info, field) => centerButton(name + " · " +
+  const button = (name: string, info: ServiceStatus, field: string) => centerButton(name + " · " +
     (info?.reachable == null ? "checking" : info.reachable ? "online" : "offline"), () => openModelSettings(field));
   children.push(h("section", {className:"panel home-processing"},
     h("div", {className:"home-section-head"}, h("h2", {}, "Processing"), centerButton("Tools", () => showTab("tools"))),

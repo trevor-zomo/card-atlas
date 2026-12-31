@@ -1,0 +1,112 @@
+// Loaded /api/state and related read models. CSV fields are strings, including numeric grades and prices.
+interface Printing { year: string; brand: string; card_number: string; player: string }
+interface SharedScan {
+  card_id: string;
+  shared_faces?: string;
+  shared_image?: boolean;
+  shared_retake?: ScanFace;
+}
+interface StoredLocation {
+  box: string; row: string; divider: string; binder: string; page: string; slot: string;
+  custom: boolean; container: string; title: string;
+}
+interface CardView extends InspectionCard, SharedScan, Printing {
+  batch: string; position: string; image_revision: string; edit_version: string;
+  card_code: string; team: string; player_position?: string; scanned_at: string; sides: string;
+  load_id: string; load_place: number; load_size: number; location: StoredLocation;
+  status: string; duplicate: string; same_as: string; triage: string; kept_apart: string;
+  rarity: string; category: string; note: string; capture_source: string; card_size: string;
+  read_by: string; identify_note: string; unread: boolean; alert: string;
+  worth: string; price_ungraded: string; grading_gain: string; long_gain: string;
+  price_product: string; price_note: string; price_dearest: string; price_unconfirmed: boolean;
+  scan_grade: string; own_grade: string; condition_grade: string; ai_grade: string; ai_expected: string;
+  ai_probs: string; condition_note: string; corners_seen: string; back_corners_seen: string;
+  worth_grading: boolean; long_shot: boolean; closer_look: string; set_aside: string;
+  judged_grade: string; judged_price: string; grading_note: string; submission_eligible: boolean;
+  review_summary?: {reason: string};
+}
+interface ActivityEntry {
+  seq: number; id: string; created: string; kind: string; title: string; card_id: string;
+  player: string; count: number; run_id: string; can_undo: boolean; status: string;
+}
+interface ActivityPage { items: ActivityEntry[]; more: boolean }
+interface FieldChange { before: string; after: string; field: string; label: string }
+interface ChangeDetail extends ActivityEntry { cards: {card_id: string; changes: FieldChange[]}[] }
+interface SubmissionRecord extends Printing {
+  card_id: string; id: string; status: "submitted" | "returned" | "voided"; submitted: string;
+  reference: string; ai_grade: string; grade: string; difference: string; certificate: string;
+  evidence: string; verified_date: string;
+}
+interface GradingHistory {
+  card_id: string; version: string; capture_id: string; specimen_id: string; original_card_id: string;
+  blocked: string; today: string; records: SubmissionRecord[]; captures: {card_id: string; capture_id: string}[];
+}
+interface InboxEntry extends SharedScan {
+  kind: string; reason: string; target_id: string; later: boolean; version: string;
+}
+interface ReviewInbox {
+  items: InboxEntry[]; identified: number; opportunities: string[];
+  resume: string; resume_version: string; resume_group: string; resume_card: string;
+}
+interface IntakeLoad {
+  id: string; batch: string; scanned_at: string; first_card_id: string; card_ids: string[];
+  captured: number; added: number; removed: number; linked: number; matches: number; identified: number;
+  measured: number; graded: number; priced: number; value: string; aside: number; waiting: Record<string, number>;
+}
+interface CaptureIssue { side: string; title: string; advice: string; card_id?: string }
+interface CaptureItem { index: number; issues: CaptureIssue[] }
+interface CaptureReview {
+  token: string; total: number; items: CaptureItem[]; second_look?: boolean; rescan_target?: string;
+}
+interface RepairScan extends SharedScan {
+  front_file?: string; back_file?: string; front_rotation?: number; back_rotation?: number;
+  front_name?: string; back_name?: string; image_revision?: string; version?: string;
+}
+interface CleanupStep {
+  card_id: string; kind: "pair" | "identity" | "rescan"; scan?: RepairScan; clue?: Printing; reason: string;
+}
+interface CleanupPass {
+  active: boolean; total: number; remaining: number; skipped: number; added: number; version: string;
+  counts: {pair: number; identity: number; rescan: number}; current: CleanupStep | null;
+}
+interface StorageContainer { id: string; name: string; kind: "box" | "binder"; card_ids: string[] }
+interface StoragePull {
+  card_id: string; version: string; kinds: ("review" | "aside" | "rescan" | "submit" | "personal")[];
+  state: "waiting" | "pulled" | "returned";
+}
+interface StorageOptions {
+  offset?: number; ids?: string[]; cid?: string; scope?: string; query?: string; container?: string; kind?: string; status?: string;
+}
+interface LibraryTotals { cards: number; value: string | number }
+interface LibraryHome {
+  source: {key: string; host: string; label: string; name: string};
+  storage: {containers: StorageContainer[]; pulls: StoragePull[]};
+  cleanup: CleanupPass; inbox: ReviewInbox; loads: IntakeLoad[];
+  quick_review: {count: number; reviewed: number; load_id: string; version: string};
+  grading_center: {count: number};
+}
+interface WorkerJob extends JobProgress { kind: string; load_id?: string; quality_review?: CaptureReview }
+interface ServiceStatus { reachable: boolean | null }
+interface AtlasState {
+  library: string; cards: CardView[]; sets: CollectionSet[]; home: LibraryHome;
+  scanner: boolean; mac_reader_only: boolean; reader: ServiceStatus; grader: ServiceStatus;
+  activity: {cursor: number; added: number; edits: number; items: ActivityEntry[]};
+  rescan_session: {version: string; current?: {card_id: string; message: string}} | null;
+  failed_scans: SavedScan[];
+  queue: QueueProgress & {cards: number; state: string};
+}
+interface SavedScan { name: string; review_load_id: string; protected?: boolean }
+interface PilotEvidence {
+  name: string; load_id: string; expected_positions: number; review_only: boolean; protected?: boolean;
+  issue?: string; recovery_issue?: string; version?: number; library_key?: string; source_revision?: string;
+  unassigned?: number;
+}
+interface PositionReport extends PilotEvidence {
+  verified_prefix: number; verified_positions: number[];
+  positions: {position: number; pages: {status: string}[]}[];
+}
+interface PilotComparison extends PilotEvidence {
+  published: boolean; complete_positions?: number; card_ids?: string[];
+  positions?: {position: number; status: string; pages: {page: number; preview: string}[]}[];
+}
+interface PositionCheck { item: SavedScan; report: PositionReport; pending: boolean | "compare" | "recover" }

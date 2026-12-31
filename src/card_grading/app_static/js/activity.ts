@@ -1,6 +1,6 @@
 // Activity belongs to the connected library. Clients send only a receipt, never old values.
-function collectionIcon(name) {
-  const paths = {
+function collectionIcon(name: string) {
+  const paths: Record<string, string> = {
     measure:"M3 6h18v12H3zM7 6v4m5-4v6m5-6v4",
     adjust:"M3 6h3m4 0h11M3 18h9m4 0h5M6 4h4v4H6zM12 16h4v4h-4z",
     history:"M3 11a9 9 0 1 1 2.5 7.2M3 5v6h6M12 7v5l3.5 2",
@@ -23,16 +23,17 @@ function collectionIcon(name) {
   };
   const icon = svgEl("svg", {viewBox:"0 0 24 24", stroke:"currentColor", fill:"none", "stroke-width":"1.8",
     "stroke-linecap":"round", "stroke-linejoin":"round", width:20, height:20, "aria-hidden":"true"});
-  icon.append(svgEl("path", {d:paths[name] || paths.edit}));
+  icon.append(svgEl("path", {d:paths[name] || paths.edit!}));
   return icon;
 }
 
-function activityRow(entry, open) {
+function activityRow(entry: ActivityEntry, open: () => void) {
   const person = nice(entry.player) || entry.card_id;
   const subject = entry.count === 1 ? person :
     entry.kind === "delete" || entry.title === "Restored card" ?
       person + " and " + (entry.count - 1) + " related" : cardsOf(entry.count);
-  const icon = {repair:"scan", undo:"undo", delete:"undo", add:"library", identity:"check", link:"compare"}[entry.kind];
+  const icons: Record<string, string> = {repair:"scan", undo:"undo", delete:"undo", add:"library", identity:"check", link:"compare"};
+  const icon = icons[entry.kind];
   return h("button", {type:"button", className:"change-row", onclick:open},
     h("span", {className:"change-symbol"}, collectionIcon(icon || "edit")),
     h("span", {className:"change-copy"}, h("strong", {}, entry.title),
@@ -42,8 +43,8 @@ function activityRow(entry, open) {
 }
 
 const activityDialog = $("activity-history"), activityBody = $("activity-body");
-const historyState = {version:0, card:"", deleted:false, writing:false, scroll:0, panel:null};
-function collectionNote(id, message = "") {
+const historyState = {version:0, card:"", deleted:false, writing:false, scroll:0, panel:null as {host: HTMLElement; key: string} | null};
+function collectionNote(id: string, message = "") {
   $(id).hidden = !message;
   $(id).textContent = message;
 }
@@ -56,7 +57,7 @@ function openActivity(card = "", id = "", deleted = false) {
 async function activityList(before = 0) {
   const version = ++historyState.version, {card, deleted} = historyState;
   const tabs = h("div", {className:"change-tabs"});
-  const add = (title, chosen, go) => {
+  const add = (title: string, chosen: boolean, go: () => void) => {
     const b = centerButton(title, go);
     b.setAttribute("aria-pressed", String(chosen));
     tabs.append(b);
@@ -73,7 +74,7 @@ async function activityList(before = 0) {
   else {
     historyState.panel = null;
     activityBody.replaceChildren(tabs);
-    const row = card && centerCards().get(card);
+    const row = card ? centerCards().get(card) : undefined;
     if (row?.specimen_id) {
       const host = h("section", {className:"change-group psa-panel"}, centerText("Loading grading history…"));
       activityBody.append(host);
@@ -82,7 +83,7 @@ async function activityList(before = 0) {
     activityBody.append(loading);
   }
   try {
-    const page = await api("/api/activity" + (params && "?" + params));
+    const page: ActivityPage = await api("/api/activity" + (params && "?" + params));
     if (version !== historyState.version || !activityDialog.open) return;
     loading.remove();
     if (!page.items.length) {
@@ -95,20 +96,21 @@ async function activityList(before = 0) {
         historyState.scroll = activityBody.scrollTop;
         showChange(entry.id);
       }));
-    if (page.more) {
+    const last = page.items.at(-1);
+    if (page.more && last) {
       const more = centerButton("Show older changes", () => {
         more.remove();
-        activityList(page.items.at(-1).seq);
+        activityList(last.seq);
       });
       activityBody.append(more);
     }
     if (!before) activityBody.scrollTop = historyState.scroll;
   } catch (error) {
-    loading.replaceChildren(error.message, centerButton("Retry", () => activityList(before)));
+    loading.replaceChildren(errorMessage(error), centerButton("Retry", () => activityList(before)));
   }
 }
 
-function changeValue(item, key) {
+function changeValue(item: Omit<FieldChange, "label">, key: "before" | "after") {
   const value = item[key];
   if (!value) return "—";
   if (/^(player|brand|team|front_reading|back_reading)$/.test(item.field)) return nice(value);
@@ -116,7 +118,7 @@ function changeValue(item, key) {
   return value;
 }
 
-async function showChange(id) {
+async function showChange(id: string) {
   historyState.panel = null;
   const version = ++historyState.version;
   collectionNote("history-note");
@@ -124,7 +126,7 @@ async function showChange(id) {
   activityBody.replaceChildren(back, centerText("Loading details…"));
   activityBody.scrollTop = 0;
   try {
-    const event = await api("/api/activity?id=" + encodeURIComponent(id));
+    const event: ChangeDetail = await api("/api/activity?id=" + encodeURIComponent(id));
     if (version !== historyState.version || !activityDialog.open) return;
     const undo = event.kind === "delete" ? (event.count === 1 ? "Restore card" : "Restore cards") : "Undo change";
     const action = event.can_undo ? centerButton(undo, () => undoChange(event), "primary") :
@@ -161,12 +163,12 @@ async function showChange(id) {
       activityBody.append(block);
     }
   } catch (error) {
-    if (version === historyState.version) activityBody.replaceChildren(back, centerText(error.message));
+    if (version === historyState.version) activityBody.replaceChildren(back, centerText(errorMessage(error)));
   }
 }
 
-async function reverseChange(id) {
-  const result = await api("/api/activity/undo", {id});
+async function reverseChange(id: string) {
+  const result: {restored: boolean} = await api("/api/activity/undo", {id});
   lastSidesKey = lastLoupeKey = "";
   inspectCache = {};
   await refreshAfterSave("Change undone");
@@ -174,7 +176,7 @@ async function reverseChange(id) {
   return result;
 }
 
-async function undoChange(event) {
+async function undoChange(event: ChangeDetail) {
   if (historyState.writing) return;
   historyState.writing = true;
   $("activity-close").disabled = true;
@@ -186,7 +188,7 @@ async function undoChange(event) {
     await activityList();
     collectionNote("history-note", result.restored ? "Deleted cards and scans restored." : "Change undone.");
   } catch (error) {
-    collectionNote("history-note", error.message);
+    collectionNote("history-note", errorMessage(error));
     for (const button of controls) button.disabled = false;
     $("history-note").append(centerButton("Reload", () => activityList()));
   } finally {
@@ -194,7 +196,7 @@ async function undoChange(event) {
   }
 }
 
-function offerUndo(text, id) {
+function offerUndo(text: string, id?: string): void {
   // (the Undo of the change before may be what is just being pressed)
   if (held) return unlessHeld(() => offerUndo(text, id));
   toast(text);
@@ -204,7 +206,7 @@ function offerUndo(text, id) {
     try {
       const result = await reverseChange(id);
       toast(result.restored ? "Scans restored." : "Change undone.");
-    } catch (error) { toast(error.message); }
+    } catch (error) { toast(errorMessage(error)); }
   });
   $("toast").append(button);
   clearTimeout(toastTimer);
@@ -217,7 +219,7 @@ $("activity-close").onclick = () => activityDialog.close();
 activityDialog.oncancel = event => { if (historyState.writing) event.preventDefault(); };
 activityDialog.onclose = () => { ++historyState.version; historyState.panel = null; };
 
-function historyKey(card) {
+function historyKey(card?: CardView) {
   if (!card) return "";
   return JSON.stringify([state.home?.source?.key,card.card_id,card.edit_version,card.image_revision,
     card.specimen_id,card.capture_id,card.grading_status,card.grading_conflict,card.review_summary?.reason]);
@@ -234,14 +236,14 @@ function refreshGradingHistory() {
   }
 }
 
-function submittedCopy(item) {
+function submittedCopy(item: SubmissionRecord) {
   const title = [nice(item.player),item.year,nice(item.brand),item.card_number && "#" + item.card_number]
     .filter(Boolean).join(" ");
   return [title || "Identity unavailable",item.card_id].filter(Boolean).join(" · ");
 }
 
 // This copy's confirmed submissions are separate from its shortlist and editable personal grade.
-function matchingGradingHistory(info,card) {
+function matchingGradingHistory(info: GradingHistory, card: CardView) {
   if (!info || !info.version || !info.capture_id || info.capture_id !== card.capture_id ||
       !info.specimen_id || !info.card_id || info.card_id !== card.card_id ||
       !Array.isArray(info.captures) || !Array.isArray(info.records)) return false;
@@ -256,16 +258,16 @@ function matchingGradingHistory(info,card) {
     return !!info.blocked && !info.captures.length && info.records.length > 0 &&
       info.records.every(r => r.card_id === card.card_id);
   const matches = info.captures.filter(c => c?.card_id === card.card_id || c?.capture_id === info.capture_id);
-  return matches.length === 1 && matches[0].card_id === card.card_id && matches[0].capture_id === info.capture_id;
+  return matches.length === 1 && matches[0]!.card_id === card.card_id && matches[0]!.capture_id === info.capture_id;
 }
 
-async function gradingPanel(host, card) {
+async function gradingPanel(host: HTMLElement, card: CardView) {
   const panel = {host, key:historyKey(card)};
   historyState.panel = panel;
   const fresh = () => activityDialog.open && historyState.panel === panel && historyState.card === card.card_id;
-  const retry = error => host.replaceChildren(centerText(error.message),
+  const retry = (error: unknown) => host.replaceChildren(centerText(errorMessage(error)),
     centerButton("Reload grading history", () => activityList()));
-  let info;
+  let info: GradingHistory;
   try { info = await api("/api/grading?card_id=" + encodeURIComponent(card.card_id)); }
   catch (error) { if (fresh()) retry(error); return; }
   if (!fresh()) return;
@@ -322,22 +324,23 @@ async function gradingPanel(host, card) {
     if (latest?.card_id === card.card_id && (!stale || conflict))
       actions.append(centerButton(blocked ? "Review voiding this submission" : "Void record", () => edit("void")));
   }
-  function edit(action) {
+  function edit(action: "submit" | "return" | "void") {
+    if (action !== "submit" && !latest) return;
     const form = h("form", {className:"psa-form"});
-    const fields = {};
-    function add(key, title, input) {
+    const fields: Record<string, HTMLInputElement | HTMLSelectElement> = {};
+    function add(key: string, title: string, input: HTMLInputElement | HTMLSelectElement) {
       fields[key] = input;
       form.append(h("label", {}, h("span", {}, title), input));
     }
     const date = h("input", {type:"date", value:info.today, max:info.today, required:true});
-    const choices = labels => h("select", {required:true},
+    const choices = (labels: string[]) => h("select", {required:true},
       ...labels.map(label => h("option", {value:label}, label || "Choose grade")));
     if (action === "submit") {
       form.append(centerText("Record a card you already sent and keep its current estimate. This does not contact PSA."));
       add("submitted", "Submitted on", date);
       add("reference", "Order reference (optional)", h("input", {type:"text", maxLength:80}));
     } else if (action === "return") {
-      date.min = latest.submitted;
+      date.min = latest!.submitted;
       add("verified_date", "Checked on", date);
       add("certificate", "PSA certificate", h("input", {type:"text", inputMode:"numeric", required:true,
         maxLength:10, pattern:"[0-9]{7,10}", placeholder:"7–10 digits"}));
@@ -349,7 +352,7 @@ async function gradingPanel(host, card) {
       if (action === "void" && blocked) {
         const advice = info.specimen_id !== card.specimen_id ? "Check the rescan link first." :
           "Correct a scan mix-up in Scan repair.";
-        form.append(centerText("Check the submission for " + submittedCopy(latest) +
+        form.append(centerText("Check the submission for " + submittedCopy(latest!) +
           ". Only void a record entered in error. " + advice));
       }
       fields.confirmed = h("input", {type:"checkbox", required:true});
@@ -364,9 +367,9 @@ async function gradingPanel(host, card) {
       event.preventDefault();
       refreshGradingHistory();
       if (!fresh() || historyState.writing) return;
-      const body = {card_id:info.card_id, version:info.version, action, submission_id:latest?.id};
+      const body: Record<string, string | boolean | undefined> = {card_id:info.card_id, version:info.version, action, submission_id:latest?.id};
       for (const [key, element] of Object.entries(fields))
-        body[key] = element.type === "checkbox" ? element.checked : element.value;
+        body[key] = element.type === "checkbox" && "checked" in element ? element.checked : element.value;
       historyState.writing = true;
       $("activity-close").disabled = true;
       activityBody.inert = true;
@@ -376,7 +379,7 @@ async function gradingPanel(host, card) {
         await refresh();
         if (fresh()) await activityList();
       } catch (error) {
-        collectionNote("history-note", error.message);
+        collectionNote("history-note", errorMessage(error));
       } finally {
         historyState.writing = false;
         $("activity-close").disabled = false;

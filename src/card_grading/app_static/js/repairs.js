@@ -285,7 +285,7 @@ async function previewRepair(entry, side, other, photo) {
     for (const target of [entry,other].filter(Boolean)) {
       const source = target === entry ? other : entry;
       const section = h("section", {}, h("h3", {}, target.card_id),
-        h("div", {className:"repair-pair"}, ["front","back"].map(face =>
+        h("div", {className:"repair-pair"}, SCAN_FACES.map(face =>
           repairFace(target,face,{proposed:true, ...(face === side ? (source ? {source} :
             {replacement:"data:image/jpeg;base64," + result.thumbnail}) : {})}))));
       const issues = result.checks.find(i => i.card_id === target.card_id).issues;
