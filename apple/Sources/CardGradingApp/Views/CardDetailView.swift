@@ -115,29 +115,39 @@ struct CardDetailView: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let card {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            Group {
-                                if let issue = store.activePositionConflictIssue(for: card) {
-                                    positionContent(card, issue: issue)
-                                } else {
-                                    reviewContent(card, proxy: proxy)
-                                }
+        NavigationStack { inspector }
+        #if os(macOS)
+        .frame(minWidth: 780, idealWidth: 980, minHeight: 690, idealHeight: 880)
+        #endif
+    }
+
+    private var cardContent: some View {
+        Group {
+            if let card {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        Group {
+                            if let issue = store.activePositionConflictIssue(for: card) {
+                                positionContent(card, issue: issue)
+                            } else {
+                                reviewContent(card, proxy: proxy)
                             }
-                            .frame(maxWidth: 980)
-                            .frame(maxWidth: .infinity)
-                            .padding(16)
                         }
-                        .onChange(of: currentId) { _, _ in proxy.scrollTo("identity", anchor: .top) }
+                        .frame(maxWidth: 980)
+                        .frame(maxWidth: .infinity)
+                        .padding(16)
                     }
-                    .background(AppColors.pageBackground)
-                } else {
-                    ContentUnavailableView("Card not found", systemImage: "rectangle.slash")
+                    .onChange(of: currentId) { _, _ in proxy.scrollTo("identity", anchor: .top) }
                 }
+                .background(AppColors.pageBackground)
+            } else {
+                ContentUnavailableView("Card not found", systemImage: "rectangle.slash")
             }
+        }
+    }
+
+    private var cardWithToolbar: some View {
+        cardContent
             .navigationTitle(card.map(CardLogic.displayTitle) ?? "Card")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -274,41 +284,21 @@ struct CardDetailView: View {
                         .keyboardShortcut(.escape, modifiers: [])
                 }
             }
+    }
+
+    private var observedCard: some View {
+        cardWithToolbar
             .task(id: geometryTaskKey) {
                 await loadGeometry()
             }
-            .onChange(of: geometryKey) { _, nextKey in
-                overlaySession.invalidate(for: nextKey)
-                if (card?.currentCentering == nil || sharedIssue != nil) && stageMode == .centering {
-                    stageMode = .card
-                }
-            }
+            .onChange(of: geometryKey) { _, nextKey in geometryDidChange(nextKey) }
             .onChange(of: store.collectionSource) { _, _ in dismiss() }
-            .onChange(of: currentId) { _, _ in
-                overlaySession.invalidate()
-                pendingDeletion = nil
-                activeStageSide = "front"
-                stageMode = .card
-                loupeSide = "front"
-                saveLabel = ""
-                expandedGrade = false
-                expandedPrices = false
-                expandedCentering = false
-                findingTarget = nil
-                preparingRescan = nil
-            }
-            .onChange(of: store.state.cards) { _, _ in
-                if store.card(withId: currentId) == nil {
-                    dismiss()
-                } else if store.positionConflictIssue(for: currentId) != nil {
-                    pendingDeletion = nil
-                    preparingRescan = nil
-                    showEditSheet = false
-                    showComparison = false
-                } else if let target = preparingRescan, !store.canPrepareRescan(target) {
-                    preparingRescan = nil
-                }
-            }
+            .onChange(of: currentId) { _, _ in resetInspector() }
+            .onChange(of: store.state.cards) { _, _ in cardsDidChange() }
+    }
+
+    private var inspector: some View {
+        observedCard
             .overlay(alignment: .bottom) { LibraryToast().padding(.bottom, 12) }
             .sheet(item: $collectionPage, onDismiss: reloadGeometry) { $0 }
             .sheet(isPresented: $showEditSheet) {
@@ -383,10 +373,41 @@ struct CardDetailView: View {
             } message: { choice in
                 Text("\(CardLogic.displayTitle(choice.card)) · \(choice.card.cardId)")
             }
+    }
+
+    private func geometryDidChange(_ nextKey: [String]) {
+        overlaySession.invalidate(for: nextKey)
+        guard stageMode == .centering else { return }
+        if card?.currentCentering == nil || sharedIssue != nil {
+            stageMode = .card
         }
-        #if os(macOS)
-        .frame(minWidth: 780, idealWidth: 980, minHeight: 690, idealHeight: 880)
-        #endif
+    }
+
+    private func resetInspector() {
+        overlaySession.invalidate()
+        pendingDeletion = nil
+        activeStageSide = "front"
+        stageMode = .card
+        loupeSide = "front"
+        saveLabel = ""
+        expandedGrade = false
+        expandedPrices = false
+        expandedCentering = false
+        findingTarget = nil
+        preparingRescan = nil
+    }
+
+    private func cardsDidChange() {
+        if store.card(withId: currentId) == nil {
+            dismiss()
+        } else if store.positionConflictIssue(for: currentId) != nil {
+            pendingDeletion = nil
+            preparingRescan = nil
+            showEditSheet = false
+            showComparison = false
+        } else if let target = preparingRescan, !store.canPrepareRescan(target) {
+            preparingRescan = nil
+        }
     }
 
     private enum Destination: Hashable { case image, explanation, prices, centering, owner }
