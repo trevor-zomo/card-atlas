@@ -498,7 +498,10 @@ class CardApp(CardOpsMixin, PipelineMixin):
         groups = load_history._groups(self.library, rows)
         settings, places = self.settings(), load_places(rows, self.library, groups=groups)
         copies = copy_positions.Inventory(self.library, rows)
-        key = library_state.display_key(self.library, revision, guide_version, settings, rows, files=files)
+        # A missing receipt and a verified conflict can share the same stored rows.
+        # Resolve held copies on every read, including whether separation is available.
+        key = None if copies.blocked else library_state.display_key(
+            self.library, revision, guide_version, settings, rows, files=files)
         cached = self._display.get(key)
         if cached is not None:
             projection, fingerprints = cached
