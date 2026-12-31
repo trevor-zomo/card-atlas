@@ -47,10 +47,10 @@
   },
   "features": {
     "calibration": [
-      "calibration.js"
+      "calibration.ts"
     ],
     "repair": [
-      "repairs.js"
+      "repairs.ts"
     ],
     "inspection": [
       "duplex.js",

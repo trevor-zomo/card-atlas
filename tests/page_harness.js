@@ -2000,6 +2000,12 @@ async function verifyCalibrationCorners() {
     assert.match(render(), /Both leading gaps are short/);
     assert.match(render(), /9 px · Short/);
     assert.match(render(), /244 px · Texture/);
+    saved.pages[1].tight_mm = {leading:0};
+    assert.match(render(), /Smallest leading gap · 0\.00 mm on page 2/);
+    saved.pages[1].tight_mm = {leading:null};
+    assert.match(render(), /Leading gap unavailable/);
+    assert.doesNotMatch(render(), /Smallest leading gap|NaN/);
+    saved.pages[1].tight_mm = face.tight_mm;
     saved.pages[1].reasons = {bl:"outside"};
     surround.edges.leading = "textured";
     assert.match(render(), /Corner count incomplete/);
@@ -3554,6 +3560,7 @@ function checkGuideTitles(run) {
       front_file:"current.jpg",back_file:"new-back.jpg",image_revision:"v2"};
     result.currentFaces = run('repairImages(' + JSON.stringify(entry) + ').back_file === "new-back.jpg"');
     const neighbor = {...entry,card_id:second,version:"w",place:2};
+    let previewCards = [entry];
     page.fetch = async (url, options) => {
       const body = options?.body && JSON.parse(options.body);
       if (url.startsWith("/api/repairs?")) return reply({card:entry,neighbors:[neighbor],issues:[issue],can_dismiss:true});
@@ -3563,7 +3570,7 @@ function checkGuideTitles(run) {
       }
       if (url === "/api/repairs/preview") {
         result.preview = body.version === "v" && body.other_version === "w" && body.side === "back";
-        return reply({preview:"verified-preview", checks:[entry,neighbor].map(c => ({...c,issues:[]}))});
+        return reply({preview:"verified-preview", checks:previewCards.map(c => ({...c,issues:[]}))});
       }
       if (url === "/api/repairs/apply") {
         result.manualCheck &&= body.verified && body.preview === "verified-preview";
@@ -3584,6 +3591,11 @@ function checkGuideTitles(run) {
       return standard(url,options);
     };
     await run("openRepairs(state.cards[0].card_id)");
+    await control("repair-body","Exchange backs").onclick();
+    assert.match(words(getElementById("repair-body")), /scan check is missing/);
+    assert.equal(all(getElementById("repair-body")).some(n => n.type === "checkbox"), false);
+    previewCards = [entry, neighbor];
+    await control("repair-body","Back to scans").onclick();
     await control("repair-body","Exchange backs").onclick();
     const button = control("repair-body","Exchange backs");
     result.manualCheck = button.disabled;

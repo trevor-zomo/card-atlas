@@ -53,12 +53,13 @@ interface IntakeLoad {
   captured: number; added: number; removed: number; linked: number; matches: number; identified: number;
   measured: number; graded: number; priced: number; value: string; aside: number; waiting: Record<string, number>;
 }
-interface CaptureIssue { side: string; title: string; advice: string; card_id?: string }
+interface CaptureIssue { code?: string; side: string; title: string; advice: string; card_id?: string }
 interface CaptureItem { index: number; issues: CaptureIssue[] }
 interface CaptureReview {
   token: string; total: number; items: CaptureItem[]; second_look?: boolean; rescan_target?: string;
 }
 interface RepairScan extends SharedScan {
+  place?: number; total?: number; protected?: boolean; manual?: boolean;
   front_file?: string; back_file?: string; front_rotation?: number; back_rotation?: number;
   front_name?: string; back_name?: string; image_revision?: string; version?: string;
 }
@@ -85,14 +86,15 @@ interface LibraryHome {
   quick_review: {count: number; reviewed: number; load_id: string; version: string};
   grading_center: {count: number};
 }
-interface WorkerJob extends JobProgress { kind: string; load_id?: string; quality_review?: CaptureReview }
+interface ScannerDevice {device: string; preferred: boolean; label?: string}
+interface WorkerJob extends JobProgress { state: string; kind: string; load_id?: string; quality_review?: CaptureReview }
 interface ServiceStatus { reachable: boolean | null }
 interface AtlasState {
   library: string; cards: CardView[]; sets: CollectionSet[]; home: LibraryHome;
   scanner: boolean; mac_reader_only: boolean; reader: ServiceStatus; grader: ServiceStatus;
   activity: {cursor: number; added: number; edits: number; items: ActivityEntry[]};
   rescan_session: {version: string; current?: {card_id: string; message: string}} | null;
-  failed_scans: SavedScan[];
+  failed_scans: SavedScan[]; scan_repairs: {card_id: string; kind: string; reason: string}[];
   queue: QueueProgress & {cards: number; state: string};
 }
 interface SavedScan { name: string; review_load_id: string; protected?: boolean }

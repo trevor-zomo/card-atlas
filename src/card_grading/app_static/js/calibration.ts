@@ -1,63 +1,126 @@
+// Historical reports can predate edge diagnostics, source verification, or stack comparisons.
+interface CalOptions {detail?: boolean; double_feed?: string}
+interface CalProfile {id: string; dpi: number; area_mm: number[] | null; card_mode: string | null; speed: string}
+interface CalPosition {status: string; current: number | null; range?: number[]}
+interface CalInspection {
+  id: string; device: string; scanner_id?: string; checked_at: string;
+  duplex: boolean; overscan: boolean; crop_overscan?: boolean; auto_prefeed: boolean; paper_end: boolean;
+  speeds: string[]; card_modes?: string[]; formats?: string[]; double_feed?: string[];
+  warning?: string; overscan_size_mm?: number[]; jpeg_range?: [number, number];
+  positions: Record<"front" | "back" | "origin", CalPosition>;
+}
+interface CalSetup {feed?: string; flipped?: boolean; capture_options?: CalOptions}
+interface CalDriver {
+  backend: string; mode: string; speed?: string; verified_window_px?: [number, number, number, number];
+  overscan_requested?: boolean; overscan_advertised?: boolean; verified_dpi?: number; verified_color_bits?: number;
+  pages?: {transfer: string; jpeg_sampling?: string; jpeg_table_match?: number;
+    first_bytes_ms?: number; received_ms?: number}[];
+}
+interface CalSummary {
+  contact: number; clear: number; sides: number; corners: number; cut_reviews?: number[]; max_skew_deg?: number | null;
+}
+interface CalPair extends CalSetup, CalSummary {
+  profile: string; setting?: string; unique_corners?: number; complete_cards?: number; incomplete_cards?: number[];
+  artwork_projection?: {corner_positions: number; full_sets: number; partial_positions: number[]};
+  band_checks?: {result: string; offset_px: number; card?: number; edge: string}[];
+}
+interface CalComparison {
+  leaders: string[]; pairs: CalPair[]; complementary?: CalPair[]; flipped_projections?: CalPair[]; paused?: boolean;
+}
+interface CalChannelEdge {contacts: number; measured: number; shadow_checks: number; shadow_signs: number}
+interface CalChannel {
+  channel: number; leading: CalChannelEdge; trailing: CalChannelEdge;
+  both_clear: number; both_measured: number; target_mm: number;
+}
+interface CalReading {tight_mm?: number; mm: number}
+type CalMargins = Record<string, number | null>;
+interface CalPage {
+  number: number; card?: number; status: string; detail: string; corners?: number; reasons?: Record<string, string>;
+  miscut?: boolean; pair_issue?: string; protection?: string; feed?: string; side?: string; end?: string;
+  review_note?: string; pixels?: [number, number]; skew_deg?: number; skew_span_mm?: number;
+  tight_mm?: CalMargins; margins_mm?: CalMargins; saved_mm?: CalMargins; raw?: CalReading; saved?: CalReading;
+  flagged?: boolean; fit_overhang_px?: {leading: number; trailing: number};
+  bands?: Record<string, {width: number; mm: number}>;
+  shadows?: Record<string, {hits: number; sections: number; trough_mm: number}>;
+  surround?: {edges: Record<string, string>; available_px: Record<string, number>; target_px: number; target_mm: number};
+  corner_views?: {width: number; height: number; size: number; origins: Record<string, [number, number]>};
+}
+interface CalEdges {pages: CalPage[]; channels?: CalChannel[]}
+interface CalRun extends CalSetup, CalEdges {
+  session: string; id: string; captured: string; device: string; profile: string; edge: string; dpi: number;
+  issues: string[]; notice?: string; driver?: CalDriver; scan_seconds: number; card_count?: number; crop_margin_mm?: number;
+  usable: boolean; sourceFailed?: boolean; checkingEdges?: boolean; summary?: CalSummary; verified_pairs?: CalSummary;
+}
+interface CalibrationData {
+  session: string; sessions: {id: string; started: string; card_count?: number; device: string}[];
+  card_driver: boolean; profiles: CalProfile[]; runs: CalRun[]; comparison: CalComparison;
+  inspections: Record<string, {latest: CalInspection; baseline?: CalInspection}>;
+  unfinished?: {pages: number; incomplete: number; unassigned: number; problem?: string; folder: string}[];
+}
+
 // Each pass is an explicit user action in the existing scanner lane. Never change stack preferences.
-let calibrationData = null, calSlot = "", calShown = "";
-let calLastJob = null, calRequest = 0, calPosition = 1;
-const calKey = (profile, edge) => profile + "/" + edge;
+let calibrationData: CalibrationData | null = null, calSlot = "", calShown = "";
+let calLastJob: string | null = null, calRequest = 0, calPosition = 1;
+const calKey = (profile: string, edge: string) => profile + "/" + edge;
 const calFeed = () => $("cal-feed").value === "short" ? "short" : "long";
 const calFlipped = () => $("cal-face").value === "flipped";
 const calCount = () => $("cal-session").value === "new-stack" ? 10 :
-  calibrationData?.sessions.find(s => s.id === calibrationData.session)?.card_count || 1;
-const calDetection = { default: "Device default", low: "Low", "very-low": "Very low", high: "High" };
+  calibrationData?.sessions.find(s => s.id === calibrationData?.session)?.card_count || 1;
+const calDetection: Record<string, string> = { default: "Device default", low: "Low", "very-low": "Very low", high: "High" };
 const calOptions = () => ({ detail: calCardDriver() && $("cal-quality").value === "100",
   double_feed: (calCardDriver() && $("cal-double-feed").value) || "default" });
-const calExtra = opts => (opts?.detail ? " · JPEG 100" : "") +
+const calExtra = (opts: CalOptions | undefined) => (opts?.detail ? " · JPEG 100" : "") +
   (opts?.double_feed && opts.double_feed !== "default" ? " · " + calDetection[opts.double_feed] + " sensitivity" : "");
-const calCurrent = r => (r.feed || "long") === calFeed() && !!r.flipped === calFlipped() &&
+const calCurrent = (r: CalSetup) => (r.feed || "long") === calFeed() && !!r.flipped === calFlipped() &&
   !!r.capture_options?.detail === calOptions().detail && (r.capture_options?.double_feed || "default") === calOptions().double_feed;
-const calDirection = r => (r.feed === "short" ? "Vertical" : "Horizontal") + (r.flipped ? " · Flipped" : "");
-const calLabels = { clear: "Clear", contact: "At page start", thin: "Narrow margin", crop: "Tight crop", unknown: "Check scan" };
-const calClear = page => page.status === "clear" && page.corners === 4 && !page.pair_issue && !page.protection &&
+const calDirection = (r: CalSetup) => (r.feed === "short" ? "Vertical" : "Horizontal") + (r.flipped ? " · Flipped" : "");
+const calLabels: Record<string, string> = { clear: "Clear", contact: "At page start", thin: "Narrow margin", crop: "Tight crop", unknown: "Check scan" };
+const calClear = (page: CalPage) => page.status === "clear" && page.corners === 4 && !page.pair_issue && !page.protection &&
   (!page.reasons || Object.keys(page.reasons).length === 0);
-const calFaceLabel = page => page.pair_issue ? "Check pair" : page.protection ? "Protected" :
+const calFaceLabel = (page: CalPage) => page.pair_issue ? "Check pair" : page.protection ? "Protected" :
   page.status === "clear" && !calClear(page) ? "Check corners" : calLabels[page.status] || "Check scan";
-const calDate = iso => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
-const calProfile = id => calibrationData.profiles.find(p => p.id === id);
-const calSpeeds = { default: "Device default", fast: "Fast", slow: "Slow" };
-const calModes = { native: "Card native", overscan: "Card overscan", "software-overscan": "Extra border",
+const calDate = (iso: string) => new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
+const calProfile = (id: string) => calibrationData?.profiles.find(p => p.id === id);
+const calSpeeds: Record<string, string> = { default: "Device default", fast: "Fast", slow: "Slow" };
+const calModes: Record<string, string> = { native: "Card native", overscan: "Card overscan", "software-overscan": "Extra border",
   "overscan-end": "Overscan + paper end" };
-const calSetting = p => (calModes[p.card_mode] || (p.area_mm ? "Standard" : "Full area")) +
+const calSetting = (p: CalProfile) => (calModes[p.card_mode || ""] || (p.area_mm ? "Standard" : "Full area")) +
   (p.speed && p.speed !== "default" ? " · " + calSpeeds[p.speed] : "");
-const calName = id => {
+const calName = (id: string) => {
   const p = calProfile(id);
+  if (!p) return id;
   return p.dpi + " dpi · " + calSetting(p);
 };
-const calRunLabel = r => calName(r.profile) + calExtra(r.capture_options) + " · " + calDirection(r) + " · Edge " + r.edge;
+const calRunLabel = (r: CalRun) => calName(r.profile) + calExtra(r.capture_options) + " · " + calDirection(r) + " · Edge " + r.edge;
 const calCardDriver = () => $("cal-driver").value === "card";
 const calCheck = () => calibrationData?.inspections?.[$("cal-device").value]?.latest;
-function calSupports(mode) {
+function calSupports(mode: string | null | undefined) {
   if (!mode || mode === "native") return true;
   const check = calCheck();
   if (check?.card_modes) return check.card_modes.includes(mode);
   return mode === "overscan" && (check?.overscan ??
-    !calibrationData.runs.some(r => r.device === $("cal-device").value && r.driver?.overscan_advertised === false));
+    (!!calibrationData && !calibrationData.runs.some(r => r.device === $("cal-device").value && r.driver?.overscan_advertised === false)));
 }
-const calProfiles = () => calibrationData.profiles.filter(p => !!p.card_mode === calCardDriver() &&
+const calProfiles = () => (calibrationData?.profiles || []).filter(p => !!p.card_mode === calCardDriver() &&
   (!p.card_mode || p.speed === $("cal-speed").value) &&
-  (calSupports(p.card_mode) || calibrationData.runs.some(r => r.profile === p.id)));
+  (calSupports(p.card_mode) || calibrationData?.runs.some(r => r.profile === p.id)));
 const calSlots = () => calProfiles().flatMap(p => ["A", "B"].map(e => calKey(p.id, e)));
 
-const usableCalibration = run => !!run?.usable && !run.sourceFailed && !calibrationData?.comparison?.paused;
+const usableCalibration = (run: CalRun | undefined): run is CalRun => !!run?.usable && !run.sourceFailed && !calibrationData?.comparison?.paused;
 
 function nextCalibrationSlot() {
+  if (!calibrationData) { calSlot = ""; return; }
   const completed = new Map(calibrationData.runs.filter(calCurrent).map(r => [calKey(r.profile, r.edge), usableCalibration(r)]));
   calSlot = calSlots().find(key => !completed.get(key) &&
-    calSupports(calProfile(key.split("/")[0]).card_mode)) || "";
+    calSupports(calProfile(key.split("/")[0] || "")?.card_mode)) || "";
 }
 
 function renderScannerCheck() {
   const data = calibrationData, device = $("cal-device").value;
+  if (!data) return;
   const saved = Object.values(data.inspections);
   const session = data.sessions.find(s => s.id === data.session);
-  const check = data.inspections[device || session?.device] ||
+  const check = data.inspections[device || session?.device || ""] ||
     (!device && !session && saved.length === 1 ? saved[0] : null);
   $("cal-hardware").hidden = !data.card_driver && !check;
   $("cal-inspect").hidden = !data.card_driver;
@@ -83,7 +146,7 @@ function renderScannerCheck() {
   else if (!latest.overscan && !latest.crop_overscan) box.append(h("p", {}, "The scanner did not advertise overscan."));
   if (latest.warning) box.append(h("div", { className: "notice warn" }, latest.warning));
   const body = h("tbody");
-  for (const [key, label] of [["front", "Front start"], ["back", "Back start"], ["origin", "Origin"]]) {
+  for (const [key, label] of [["front", "Front start"], ["back", "Back start"], ["origin", "Origin"]] as const) {
     const pos = latest.positions[key];
     const value = pos.status === "invalid" ? "Invalid" : pos.current ?? "—";
     body.append(h("tr", {}, h("th", { scope: "row" }, label), h("td", {}, value),
@@ -106,10 +169,10 @@ function renderScannerCheck() {
     } }, "Download readings")));
 }
 
-/** @param {string} [speed] @param {{detail?: boolean, double_feed?: string}} [options] */
-function updateCalibrationSettings(speed = $("cal-speed").value, options = calOptions()) {
+function updateCalibrationSettings(speed = $("cal-speed").value, options: CalOptions = calOptions()) {
+  if (!calibrationData) return;
   const offered = calCheck()?.speeds || [];
-  const saved = calibrationData.runs.map(r => calProfile(r.profile).speed);
+  const saved = calibrationData.runs.map(r => calProfile(r.profile)?.speed);
   const choices = Object.keys(calSpeeds).filter(s => s === "default" || offered.includes(s) || saved.includes(s));
   $("cal-speed-row").hidden = !calCardDriver() || choices.length === 1;
   $("cal-speed").replaceChildren(...choices.map(s => h("option", { value: s },
@@ -130,7 +193,7 @@ function updateCalibrationSettings(speed = $("cal-speed").value, options = calOp
 
 function showCalibrationDevices(preferSession = false) {
   const picker = $("cal-device");
-  const session = calibrationData?.sessions.find(s => s.id === calibrationData.session);
+  const session = calibrationData?.sessions.find(s => s.id === calibrationData?.session);
   const previous = picker.value;
   const preferred = (preferSession && session?.device) || previous || session?.device || $("device").value;
   const devices = detectedScanners.filter(s => s.preferred === true);
@@ -138,7 +201,7 @@ function showCalibrationDevices(preferSession = false) {
     !scannersLoaded ? "Select Refresh to find scanners" : devices.length ? "Choose a scanner" : "No Epson scanner detected"),
     ...devices.map(s => h("option", { value: s.device }, scannerLabel(s))));
   picker.value = devices.some(s => s.device === preferred) ? preferred :
-    !preferred && devices.length === 1 ? devices[0].device : "";
+    !preferred && devices.length === 1 ? devices[0]?.device || "" : "";
   if (calibrationData && !calLoading && picker.value !== previous) {
     // Discovery can finish after the saved test loads. Reconnecting the same
     // scanner must not switch to a different speed and restart at edge A.
@@ -149,10 +212,10 @@ function showCalibrationDevices(preferSession = false) {
 
 function updateCalibrationGate() {
   const job = lanes.scan, busyNow = job?.state === "running" || !!calSubmitting || feedPosting || submitting;
-  const active = calibrationData?.sessions.find(s => s.id === calibrationData.session);
+  const active = calibrationData?.sessions.find(s => s.id === calibrationData?.session);
   const wrongDevice = active && active.device !== $("cal-device").value;
   const unavailable = calCardDriver() && (!calibrationData?.card_driver || (scannersLoaded && !pilotAvailable));
-  const mode = calSlot && calProfile(calSlot.split("/")[0])?.card_mode;
+  const mode = calSlot && calProfile(calSlot.split("/")[0] || "")?.card_mode;
   const unsupported = !calSupports(mode);
   const device = listedScanner($("cal-device").value);
   const needsEpson = (calCount() === 10 || calCardDriver()) && (!device || !pilotDevice(device));
@@ -166,7 +229,7 @@ function updateCalibrationGate() {
     !device || !pilotDevice(device) || !!feedRecovery;
   $("cal-inspect").textContent = checking ? "Checking…" : "Check scanner";
   $("cal-start").disabled = busyNow || disconnected() || !state.home?.source?.key || !!feedRecovery ||
-    !!protectedDraft() || calLoading || !calSlot || device?.preferred !== true || !!wrongDevice ||
+    !!protectedDraft() || calLoading || !calibrationData || !calSlot || device?.preferred !== true || !!wrongDevice ||
     unavailable || !!unsupported || noSpeed || needsEpson || !!noDetail || !!noDetection;
   $("cal-speed").disabled = busyNow || calLoading;
   $("cal-quality").disabled = busyNow || calLoading;
@@ -200,7 +263,7 @@ function updateCalibrationGate() {
     : calCardDriver() ? "Card native keeps the rows reported by the scanner. Use Check scanner with the feeder empty to find overscan options."
     : "Confirm each pass separately. Full area tests are optional and can use over " +
       (calCount() === 10 ? "2 GB" : "200 MB") + " at 600 dpi.";
-  if (["calibration", "inspection"].includes(job?.kind) && job.state !== "running" && JSON.stringify(scanStamp(job)) !== calLastJob) {
+  if (job && ["calibration", "inspection"].includes(job.kind) && job.state !== "running" && JSON.stringify(scanStamp(job)) !== calLastJob) {
     calLastJob = JSON.stringify(scanStamp(job));
     if ($("calibration").open && job.state === "done") {
       if (job.kind === "inspection" && calibrationData) loadCalibration($("cal-session").value, true);
@@ -216,7 +279,7 @@ async function loadCalibration(session = "", keepSelection = false) {
   gateCalibration();
   try {
     const selected = session === "new-stack" ? "new" : session;
-    const data = await api("/api/calibration" + (selected ? "?session=" + encodeURIComponent(selected) : ""));
+    const data: CalibrationData = await api("/api/calibration" + (selected ? "?session=" + encodeURIComponent(selected) : ""));
     if (request !== calRequest) return;
     calibrationData = data;
     $("cal-session").replaceChildren(h("option", { value: "new" }, "New test card"),
@@ -232,15 +295,15 @@ async function loadCalibration(session = "", keepSelection = false) {
       $("cal-face").value = latest?.flipped ? "flipped" : "original";
     }
     $("cal-driver-row").hidden = !data.profiles.some(p => p.card_mode);
-    if (!keepSelection) $("cal-driver").value = latest && calProfile(latest.profile).card_mode ? "card" : "standard";
+    if (!keepSelection) $("cal-driver").value = latest && calProfile(latest.profile)?.card_mode ? "card" : "standard";
     showCalibrationDevices(!keepSelection);
-    updateCalibrationSettings(keepSelection ? $("cal-speed").value : latest ? calProfile(latest.profile).speed : "default",
+    updateCalibrationSettings(keepSelection ? $("cal-speed").value : latest ? calProfile(latest.profile)?.speed : "default",
       keepSelection ? calOptions() : latest?.capture_options || {});
     $("cal-controls").hidden = false;
   } catch (error) {
     if (request !== calRequest) return;
     $("cal-error").hidden = false;
-    $("cal-error").textContent = "Could not load calibration. " + error.message;
+    $("cal-error").textContent = "Could not load calibration. " + errorMessage(error);
     $("cal-controls").hidden = true;
     calSlot = "";
   } finally {
@@ -248,16 +311,16 @@ async function loadCalibration(session = "", keepSelection = false) {
   }
 }
 
-const feedBandName = { top: "Leading", right: "Right", bottom: "Trailing", left: "Left" };
+const feedBandName: Record<string, string> = { top: "Leading", right: "Right", bottom: "Trailing", left: "Left" };
 
-function calibrationOverlap(pair) {
+function calibrationOverlap(pair: CalPair) {
   // Older servers sent artwork matches as if they were confirmed physical copies.
   const projection = pair.artwork_projection;
   const positions = projection?.corner_positions ?? pair.unique_corners;
   const sets = projection?.full_sets ?? pair.complete_cards;
   const partial = projection?.partial_positions ?? pair.incomplete_cards;
   const cards = pair.sides / 4;
-  if (!Number.isInteger(cards) || ![1,10].includes(cards) || !Number.isInteger(positions) ||
+  if (positions == null || sets == null || !Number.isInteger(cards) || ![1,10].includes(cards) || !Number.isInteger(positions) ||
       positions < 0 || positions > cards * 8 || !Number.isInteger(sets) || sets < 0 || sets > cards ||
       !Array.isArray(partial) || partial.length !== cards - sets || new Set(partial).size !== partial.length ||
       partial.some(n => !Number.isInteger(n) || n < 1 || n > cards) ||
@@ -270,11 +333,12 @@ function calibrationOverlap(pair) {
 }
 
 function renderCalibration() {
+  if (!calibrationData) return;
   const {runs} = calibrationData;
   // A failed file check can invalidate both a pair and the ranking of
   // every other setting. Never substitute an older attempt silently.
   const disputed = calibrationData.comparison?.paused || runs.some(r => r.sourceFailed);
-  const comparison = disputed ? {pairs:[], complementary:[], leaders:[]} : calibrationData.comparison;
+  const comparison: CalComparison = disputed ? {pairs:[], complementary:[], leaders:[]} : calibrationData.comparison;
   const unfinished = calibrationData.unfinished || [];
   $("cal-unfinished").hidden = !unfinished.length;
   $("cal-unfinished-title").textContent = unfinished.length === 1
@@ -301,15 +365,16 @@ function renderCalibration() {
           calSlot = slot;
           if (r) calShown = r.id;
           renderCalibration();
-          grid.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
-        } }, label, usableCalibration(r) && h("span", {}, r.pages.reduce((n, p) => n + p.corners, 0) + "/" + (8 * calCount())));
+          grid.querySelector<HTMLElement>('[aria-pressed="true"]')?.focus({ preventScroll: true });
+        } }, label, usableCalibration(r) && r.pages.every(p => Number.isInteger(p.corners)) &&
+          h("span", {}, r.pages.reduce((n, p) => n + Number(p.corners), 0) + "/" + (8 * calCount())));
       button.setAttribute("aria-pressed", String(calSlot === slot));
       grid.append(button);
     }
   }
   const completedSlots = slots.filter(key => usableCalibration(latest.get(key))).length;
   $("cal-progress").textContent = calCardDriver() ? "One pass at a time" : completedSlots + " of " + slots.length + " completed";
-  const [profile, edge] = calSlot.split("/");
+  const [profile = "", edge = ""] = calSlot.split("/");
   const stack = calCount() === 10, vertical = calFeed() === "short";
   const load = stack
     ? "Load exactly 10 separate, same-size cards. Use the same stack across settings. Choose varied sports, years and borders. Set the guides just against the edges."
@@ -341,6 +406,7 @@ function renderCalibration() {
       h("p", {}, "Each clear side needs backing on all four edges before and after cropping. Latest pass per setting."));
     for (const r of completed) {
       const s = r.verified_pairs || r.summary;
+      if (!s) continue;
       const inspect = h("button", { type: "button", className: "ghost small", onclick: () => {
         calShown = r.id;
         calPosition = 1;
@@ -368,7 +434,7 @@ function renderCalibration() {
   }
   if (comparison.pairs.length) {
     const best = comparison.leaders;
-    const pairName = p => calName(p.profile) + calExtra(p.capture_options) + " · " + calDirection(p);
+    const pairName = (p: CalPair) => calName(p.profile) + calExtra(p.capture_options) + " · " + calDirection(p);
     const winners = comparison.pairs.filter(p => best.includes(p.setting || p.profile)).map(pairName);
     verdict.append(h("h3", {}, best.length > 1 ? "Tied for observed coverage · " + winners.join(", ") :
       best.length ? "Best observed pass coverage · " + winners[0] :
@@ -395,11 +461,11 @@ function renderCalibration() {
   gateCalibration();
 }
 
-function renderChannelMargins(box, channels) {
-  if (!channels?.some(c => c.leading.measured || c.trailing.measured)) return;
+function renderChannelMargins(box: HTMLElement, channels?: CalChannel[]) {
+  if (!channels?.[0] || !channels.some(c => c.leading.measured || c.trailing.measured)) return;
   const table = h("table", { className: "cal-margins", ariaLabel: "Raw margins by duplex channel" });
   const body = h("tbody");
-  const count = (n, total) => total ? n + "/" + total : "—";
+  const count = (n: number, total: number) => total ? n + "/" + total : "—";
   for (const c of channels) {
     body.append(h("tr", {}, h("th", { scope: "row" }, c.channel === 1 ? "First" : "Second"),
       h("td", {}, count(c.leading.contacts, c.leading.measured)), h("td", {}, count(c.trailing.contacts, c.trailing.measured)),
@@ -411,7 +477,7 @@ function renderChannelMargins(box, channels) {
     h("p", { className: "hint" }, "First and second follow scanner order, even when the stack is flipped. " +
       "Both clear requires at least " + channels[0].target_mm + " mm of backing at each end. Counts use measured pages only."));
   const signs = [];
-  for (const c of channels) for (const edge of ["leading", "trailing"]) {
+  for (const c of channels) for (const edge of ["leading", "trailing"] as const) {
     const e = c[edge];
     if (e.shadow_signs) signs.push((c.channel === 1 ? "First" : "Second") + " image, " + edge + " edge · " +
       count(e.shadow_signs, e.shadow_checks));
@@ -422,24 +488,24 @@ function renderChannelMargins(box, channels) {
 
 const calibrationLabels = { tl: "Leading left", tr: "Leading right", bl: "Trailing left", br: "Trailing right" };
 
-function calibrationEvidence(page) {
-  return !page.pair_issue && !page.protection && Number.isInteger(page.corners) && page.reasons &&
-    typeof page.reasons === "object" && !Array.isArray(page.reasons) && ["short", "long"].includes(page.feed) &&
+function calibrationEvidence(page: CalPage): page is CalPage & {corners: number; reasons: Record<string, string>} {
+  return !page.pair_issue && !page.protection && page.corners != null && Number.isInteger(page.corners) && !!page.reasons &&
+    typeof page.reasons === "object" && !Array.isArray(page.reasons) && ["short", "long"].includes(page.feed || "") &&
     Object.keys(page.reasons).length + page.corners === 4 &&
     Object.entries(page.reasons).every(([key, reason]) => Object.hasOwn(calibrationLabels, key) &&
       typeof reason === "string" && reason.trim());
 }
 
-function calibrationStrip(page, side, dpi) {
+function calibrationStrip(page: CalPage, side: string, dpi: number) {
   const { edges, available_px: margins, target_px: target, target_mm: mm } = page.surround || {};
   const px = margins?.[side];
-  if (!Number.isInteger(px) || px < 0 || mm !== 10 || ![300, 600].includes(dpi) ||
+  if (px == null || !Number.isInteger(px) || px < 0 || mm !== 10 || ![300, 600].includes(dpi) ||
       target !== Math.ceil(mm * dpi / 25.4)) return "unknown";
   if (edges?.[side] === "short" && px < target) return "short";
   return edges?.[side] === "textured" && px >= target ? "textured" : "unknown";
 }
 
-function calibrationCorners(base, page) {
+function calibrationCorners(base: string, page: CalPage) {
   const grid = h("div", { className: "cal-corners" });
   const panel = h("details", { className: "more" }, h("summary", {}, "Inspect original corners"), grid);
   let loading = false;
@@ -452,10 +518,11 @@ function calibrationCorners(base, page) {
     try {
       await image.decode();
       if (!panel.isConnected) return;
+      if (!page.corner_views) throw Error("Corner data missing");
       const { width, height, size, origins } = page.corner_views;
       if (image.naturalWidth !== width || image.naturalHeight !== height ||
           !Number.isInteger(size) || size <= 0 || size > 512) throw Error("Source changed");
-      const turned = { tl: "tr", tr: "br", bl: "tl", br: "bl" };
+      const turned: Record<string, string> = { tl: "tr", tr: "br", bl: "tl", br: "bl" };
       const known = calibrationEvidence(page);
       grid.replaceChildren(...Object.entries(calibrationLabels).map(([key, label]) => {
         if (!Array.isArray(origins[key]) || origins[key].length !== 2) throw Error("Corner missing");
@@ -463,11 +530,13 @@ function calibrationCorners(base, page) {
         if (![x, y].every(Number.isInteger) || x < 0 || y < 0 || x + size > width || y + size > height)
           throw Error("Corner outside source");
         const canvas = h("canvas", { width: size, height: size, ariaHidden: "true" });
-        canvas.getContext("2d").drawImage(image, x, y, size, size, 0, 0, size, size);
-        const reason = known && page.reasons[page.feed === "long" ? turned[key] : key];
+        const context = canvas.getContext("2d");
+        if (!context) throw Error("Canvas unavailable");
+        context.drawImage(image, x, y, size, size, 0, 0, size, size);
+        const reason = known && page.reasons[page.feed === "long" ? turned[key] || key : key];
         const status = !known ? "Check manually" : !reason ? "Measured" :
           ({ leading_edge: "Feed edge excluded", no_backing: "Backing missing", outside: "Outside image",
-            unstable: "Uncertain edge", no_outline: "Outline unclear", no_fit: "Fit unclear" })[reason] || "Unmeasured";
+            unstable: "Uncertain edge", no_outline: "Outline unclear", no_fit: "Fit unclear" } as Record<string, string>)[reason] || "Unmeasured";
         const title = "Page " + page.number + " · " + label + " · " + status;
         return h("button", { type: "button", ariaLabel: title, onclick: () => openLightbox(canvas.toDataURL(), title) },
           canvas, label, h("small", {}, status));
@@ -481,12 +550,12 @@ function calibrationCorners(base, page) {
 }
 
 function renderCalibrationReport() {
-  const box = $("cal-report"), runs = calibrationData.runs;
+  const box = $("cal-report"), runs = calibrationData?.runs || [];
   const r = runs.find(run => run.id === calShown);
   box.replaceChildren();
   if (!r) return;
   const base = "/api/calibration/" + r.session + "/" + r.id + "/";
-  const asset = name => libraryAssetUrl(base + name);
+  const asset = (name: string) => libraryAssetUrl(base + name);
   const list = h("select", { ariaLabel: "Inspect a saved pass", onchange: event => {
     calShown = event.target.value;
     calPosition = 1;
@@ -499,8 +568,9 @@ function renderCalibrationReport() {
     const area = r.driver.verified_window_px;
     const confirmation = area ? "Epson confirmed " + calModes[r.driver.mode] + " and a " +
       area[2] + " × " + area[3] + " px window." : "Overscan was requested. This pass has no saved confirmation.";
-    const measured = r.pages.filter(p => Number.isFinite(p.tight_mm?.leading));
-    const tightest = measured.reduce((a, b) => a.tight_mm.leading <= b.tight_mm.leading ? a : b, measured[0]);
+    const measured = r.pages.filter((p): p is CalPage & {tight_mm: {leading: number}} =>
+      Number.isFinite(p.tight_mm?.leading));
+    const tightest = measured.length && measured.reduce((a, b) => a.tight_mm.leading <= b.tight_mm.leading ? a : b);
     const gap = tightest && measured.length === r.pages.length
       ? "Smallest leading gap · " + tightest.tight_mm.leading.toFixed(2) + " mm on page " + tightest.number
       : "Leading gap unavailable for one or more pages";
@@ -509,10 +579,10 @@ function renderCalibrationReport() {
   if (r.notice) box.append(h("div", { className: "notice" }, r.notice));
   for (const issue of r.issues) box.append(h("div", { className: "notice warn" }, issue));
   if (!r.sourceFailed && r.driver?.verified_dpi && r.capture_options) {
-    const d = r.capture_options.double_feed;
+    const d = r.capture_options.double_feed || "default";
     box.append(h("p", {}, "Epson confirmed " + r.driver.verified_dpi + " dpi on both axes, " +
       r.driver.verified_color_bits + "-bit color" + (r.capture_options.detail ? ", JPEG 100" : "") +
-      (d !== "default" ? " and " + calDetection[d].toLowerCase() + " double-feed sensitivity" : "") + "."));
+      (d !== "default" ? " and " + (calDetection[d] || d).toLowerCase() + " double-feed sensitivity" : "") + "."));
   }
   if (!r.sourceFailed) renderChannelMargins(box, r.channels);
   if (r.pages.some(p => p.tight_mm)) {
@@ -523,15 +593,15 @@ function renderCalibrationReport() {
         review.disabled = true;
         review.textContent = "Checking saved pages…";
         try {
-          const data = await api(base + "edges.json");
+          const data: CalEdges = await api(base + "edges.json");
           if (!Array.isArray(data.pages) || data.pages.length !== r.pages.length ||
-              data.pages.some((p, i) => p?.number !== r.pages[i].number)) throw Error("Check the saved pass.");
+              data.pages.some((p, i) => p?.number !== r.pages[i]?.number)) throw Error("Check the saved pass.");
           r.pages = data.pages;
           r.channels = data.channels;
           r.sourceFailed = false;
         } catch (error) {
           r.sourceFailed = true;
-          toast(error.message);
+          toast(errorMessage(error));
         } finally {
           r.checkingEdges = false;
           if (calibrationData?.runs.includes(r)) renderCalibration();
@@ -563,10 +633,10 @@ function renderCalibrationReport() {
   const faces = h("div", { className: "cal-faces" });
   const start = r.card_count === 10 ? 2 * (calPosition - 1) : 0;
   const cut = r.pages[start]?.miscut;
-  if (cut) box.append(h("div", { className: "notice warn" }, r.pages[start].review_note ||
+  if (cut) box.append(h("div", { className: "notice warn" }, r.pages[start]?.review_note ||
     "Possible miscut. Ink appears beyond the paper border on both sides. Check the physical card for adjacent artwork."));
   const pair = r.pages.slice(start, start + 2);
-  if (pair.length === 2 && pair.every(p => p.surround)) {
+  if (pair.length === 2 && pair[0] && pair[1] && pair.every(p => p.surround)) {
     const wide = pair.filter(p => ["leading", "trailing", "left", "right"]
       .every(side => calibrationStrip(p, side, r.dpi) === "textured")).length;
     const count = pair.every(calibrationEvidence) ?
@@ -587,7 +657,7 @@ function renderCalibrationReport() {
         h("img", { src, alt })));
     }
     if (p.raw) {
-      for (const [image, measurement, label] of [["raw", p.raw, "Incoming page"], ["saved", p.saved, "Saved crop"]]) {
+      for (const [image, measurement, label] of [["raw", p.raw, "Incoming page"], ["saved", p.saved, "Saved crop"]] as const) {
         if (image === "saved" && p.flagged === undefined) continue;
         const src = asset(image + "_" + p.number + ".png");
         const value = measurement ? (measurement.tight_mm ?? measurement.mm).toFixed(2) + " mm" : "Unclear";
@@ -611,11 +681,11 @@ function renderCalibrationReport() {
         ". Straightening can add black triangles there. View as scanned to check the original pixels."));
     }
     if (p.tight_mm) {
-      const mm = v => Number.isFinite(v) ? v.toFixed(2) : "—";
+      const mm = (v: number | null | undefined) => v != null && Number.isFinite(v) ? v.toFixed(2) : "—";
       const table = h("table", { className: "cal-margins", ariaLabel: "Backing in millimetres on page " + p.number });
       const body = h("tbody");
       for (const side of ["leading", "trailing", "left", "right"]) {
-        const row = h("tr", {}, h("th", { scope: "row" }, side[0].toUpperCase() + side.slice(1)),
+        const row = h("tr", {}, h("th", { scope: "row" }, side.charAt(0).toUpperCase() + side.slice(1)),
           h("td", {}, mm(p.tight_mm[side])), h("td", {}, mm(p.saved_mm?.[side])));
         if (p.surround) {
           const status = calibrationStrip(p, side, r.dpi), px = p.surround.available_px?.[side];
@@ -631,7 +701,7 @@ function renderCalibrationReport() {
       if (p.surround) face.append(h("p", { className: "hint" },
         "The 10 mm target needs " + Math.ceil(10 * r.dpi / 25.4) + " px per edge. We use the smaller gap at the paper edge or fitted corners. Texture means the strip resembles scanner backing. This check doesn’t change the 0.5 mm grading threshold."));
     } else if (p.margins_mm) {
-      const mm = value => value == null ? "—" : value.toFixed(2);
+      const mm = (value?: number | null) => value == null ? "—" : value.toFixed(2);
       const m = p.margins_mm;
       face.append(h("p", { className: "hint" }, "Incoming backing (mm)", h("br"),
         "Leading " + mm(m.leading) + " · Trailing " + mm(m.trailing), h("br"),
@@ -726,7 +796,7 @@ $("cal-inspect").onclick = async () => {
     trackJob(await requestJSON("/api/calibration/inspect/v1", {method:"POST", redirect:"error",
       headers:{"Content-Type":"application/json"}, body:JSON.stringify({device})}));
   } catch (error) {
-    toast(error.message);
+    toast(errorMessage(error));
   } finally {
     calSubmitting = false;
     gateCalibration();
@@ -734,9 +804,9 @@ $("cal-inspect").onclick = async () => {
 };
 function calibrationPass() {
   gateCalibration();
-  if ($("view-scan").hidden || $("calibration").hidden || !$("calibration").open ||
+  if (!calibrationData || $("view-scan").hidden || $("calibration").hidden || !$("calibration").open ||
       $("cal-start").disabled || !calSlot || ![1, 10].includes(calCount())) return;
-  const [profile, edge] = calSlot.split("/");
+  const [profile = "", edge = ""] = calSlot.split("/");
   const options = calOptions();
   const body = {session:calibrationData.session, profile, edge, device:$("cal-device").value,
     card_count:calCount(), feed:calFeed(), flipped:calFlipped(),
