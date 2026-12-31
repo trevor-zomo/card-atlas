@@ -3906,6 +3906,17 @@ function checkGuideTitles(run) {
     result.cleared = words(getElementById("findings-panel"));
     run('resetCardReview()');
     result.closed = getElementById("findings-panel").hidden && run('activeEvidence === null');
+    // A newer scan can have the same dimensions. Stop before decoding a changed image or the wrong face.
+    let inspected = 0, decoded = 0;
+    getElementById("wb-canvas").getContext = () => ({});
+    page.Image = class { async decode() { decoded++; } };
+    for (const changed of [{...scan,side:"back"}, {...scan,image_sha256:"a".repeat(64)}]) {
+      page.fetch = async () => { inspected++; return {ok:true, json:async () => changed}; };
+      await run("showWorkbench")(run("current()"),run('boundaryCacheKey(current(),"front")'),scan,true);
+      assert.equal(getElementById("open-workbench").disabled, false);
+      assert.equal(!!getElementById("boundary-workbench").open, false);
+    }
+    assert.deepEqual([inspected, decoded], [2, 0]);
     page.fetch = previousFetch;
     page.Image = previousImage;
   }

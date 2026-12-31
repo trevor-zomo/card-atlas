@@ -54,12 +54,12 @@
       "repairs.ts"
     ],
     "inspection": [
-      "duplex.js",
+      "duplex.ts",
       "precision.js",
       "recovery.js",
       "severity.js",
-      "defects.js",
-      "workbench.js",
+      "defects.ts",
+      "workbench.ts",
       "findings.ts"
     ],
     "organize": [

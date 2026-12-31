@@ -158,7 +158,7 @@ function openRepairs(cardId = "", kind = "") {
   return enterFeature("repair", () => showRepairDialog(cardId, kind));
 }
 
-function openWorkbench(card: CardView, key: string, snapshot: unknown, inspect = false) {
+function openWorkbench(card: CardView, key: string, snapshot: Pick<BoundaryReport, "side" | "image_sha256">, inspect = false) {
   return enterFeature("inspection", () => {
     if (selected !== card.card_id || current()?.edit_version !== card.edit_version ||
         !$("open-workbench") || boundaryCacheKey(card) !== key) return;
