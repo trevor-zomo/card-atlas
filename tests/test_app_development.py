@@ -48,7 +48,7 @@ def test_benchmark_uses_a_temporary_library_and_reports_only_measurements(tmp_pa
     result = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=40, check=True)
     stats = json.loads(result.stdout)
     assert stats["price_rows"] == 1 and stats["cards"] == 0 and stats["guide_version"]
-    assert {"first_state", "guide_ready", "repeat_state", "repeat_jobs", "index",
+    assert {"first_state", "guide_ready", "reopened_guide", "repeat_state", "repeat_jobs", "index",
             "search #130", "search Topps", "search a"} == stats["milliseconds"].keys()
     assert stats["milliseconds"]["guide_ready"] >= stats["milliseconds"]["first_state"]
     assert all(ms >= 0 for ms in stats["milliseconds"].values())
@@ -57,6 +57,17 @@ def test_benchmark_uses_a_temporary_library_and_reports_only_measurements(tmp_pa
     refused = subprocess.run([*command, "--clone", source], cwd=tmp_path, capture_output=True, text=True, timeout=10)
     assert refused.returncode and "temporary copy" in refused.stderr
     assert list(source.iterdir()) == [guide] and guide.read_text() == contents
+
+
+def test_edit_benchmark_only_runs_on_disposable_data_and_verifies_deltas(tmp_path):
+    command = [sys.executable, ROOT / "scripts/pretend_server.py", "--demo", "--benchmark-edit"]
+    destination = tmp_path / "persistent"
+    refused = subprocess.run([*command, "--clone", destination], capture_output=True, text=True, timeout=10)
+    assert refused.returncode and "temporary copy" in refused.stderr and not destination.exists()
+    run = subprocess.run([*command, "--benchmark"], capture_output=True, text=True, check=True, timeout=60)
+    stats = json.loads(run.stdout)["edit"]
+    assert stats["save_ms"] >= 0 and stats["refresh_ms"] >= 0 and stats["repeats"] == 7
+    assert 0 < stats["delta_bytes"] < stats["full_bytes"] and "Benchmark shelf" not in run.stdout
 
 
 def test_benchmark_waits_for_late_guide_and_rejects_inconsistent_versions(monkeypatch):

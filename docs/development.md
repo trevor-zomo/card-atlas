@@ -159,12 +159,15 @@ Run the first command for a self-contained smoke test. Use the second on the sam
 ```bash
 python scripts/pretend_server.py --benchmark
 python scripts/pretend_server.py --benchmark --library ./my_cards
+python scripts/pretend_server.py --benchmark --benchmark-edit --library ./my_cards
 ```
 
 The benchmark copies the library into a temporary directory, stubs the scanner and model services, and exits without starting an HTTP server. Allow space for a copy on filesystems without cloning. The JSON includes counts and a guide version so you can check that two runs used the same data.
 
 - `first_state` measures the first call to `CardApp.state()` in a new app instance. A large guide can still be loading when the app opens. `initial_guide_ready` reports whether that response included a version. `guide_ready` measures total time since the same start until the guide is available. A later state must confirm its version when the first one was empty.
 - `repeat_state`, `repeat_jobs` and the three searches report median milliseconds over seven calls. `index` measures the first explicit index lookup, which can already be warm. Searches use a loaded index and exercise an exact number, a maker and a single letter.
+- A fresh app opens the same copy for the `reopened_guide` measurement. Its version and payload length must match the first app. Temporary copies use their own disposable cache.
+- The optional edit test needs at least two cards, including one unannotated card. It writes a warmup note on the copy, then measures seven saves and the following incremental refreshes separately. Each response must reconstruct the same card list as a complete read. The report includes uncompressed byte counts and excludes the verification reads from the timings.
 - Copying the library, encoding the state for HTTP and drawing the UI are outside the timings. Compare several fresh runs on the same machine. Keep machine-specific time thresholds out of unit tests.
 
 When changing these paths, verify that checklist ranking and price selection agree with the saved scans. The database counts use a committed revision, so write price changes through `pricedb._price_transaction`. Build a new `prices.GradingOutlook` for every edited card or fee change. The collection ladder can show a lower quoted grade while the exact-grade comparison leaves a missing price blank.

@@ -32,6 +32,7 @@ Resampling a test page cannot recover details that the original scan did not cap
 import argparse
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import time
@@ -48,6 +49,8 @@ parser.add_argument("--clone", type=Path, help="where to keep the private test c
 output = parser.add_mutually_exclusive_group()
 output.add_argument("--state-out", type=Path, help="save the initial /api/state and exit")
 output.add_argument("--benchmark", action="store_true", help="time state and search on a temporary copy, then exit")
+parser.add_argument("--benchmark-edit", action="store_true",
+                    help="with --benchmark, also save notes on one card in the disposable copy and verify each delta")
 output.add_argument("--check-ui", type=Path, help="check all five tabs, save screenshots in a new folder and exit")
 parser.add_argument("--mac", action="store_true", help="include native Mac views with --check-ui")
 parser.add_argument("--port", type=int, default=8770)
@@ -61,6 +64,8 @@ if args.web_dev and (not args.demo or args.clone or args.lan or args.auto != "of
                      or args.state_out or args.benchmark or args.check_ui):
     parser.error("Web development requires a temporary local --demo with --auto off.")
 
+if args.benchmark_edit and not args.benchmark:
+    parser.error("--benchmark-edit requires --benchmark and its temporary copy.")
 if args.benchmark:
     if args.clone or args.fresh or args.lan or args.auto == "on":
         parser.error("The benchmark runs on a temporary copy with automatic jobs off. Use --library for its source.")
@@ -87,6 +92,9 @@ from pretend_library import ENDPOINT, prepare  # noqa: E402
 from card_grading import app, capture, grader, identify  # noqa: E402
 
 temporary = None if args.clone else tempfile.TemporaryDirectory(prefix="card-demo-")
+if temporary:
+    # Do not leave large guide files behind for paths that will never be opened again.
+    os.environ["CARD_ATLAS_CACHE"] = str(Path(temporary.name) / "cache")
 try:
     clone = prepare(args.clone or Path(temporary.name) / ("Sample cards" if args.demo else "First library"),
                     None if args.demo or args.empty else (args.library or REPO / "my_cards"),
@@ -233,9 +241,17 @@ try:
         api = app.CardApp(clone, ENDPOINT, grader_url=ENDPOINT)
         try:
             if args.benchmark:
-                from benchmark_library import measure_library
+                from benchmark_library import measure_edit, measure_library, measure_reopen
 
-                print(json.dumps(measure_library(api), indent=2))
+                report = measure_library(api)
+                if args.benchmark_edit:
+                    report["edit"] = measure_edit(api)
+                reopened = app.CardApp(clone, ENDPOINT, grader_url=ENDPOINT)
+                try:
+                    measure_reopen(reopened, report)
+                finally:
+                    reopened.close()
+                print(json.dumps(report, indent=2))
             else:
                 args.state_out.write_text(json.dumps(api.state(), ensure_ascii=False) + "\n")
         finally:
