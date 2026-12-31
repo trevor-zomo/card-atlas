@@ -10,6 +10,7 @@ function errorMessage(error: unknown): string {
     return error.message;
   return String(error);
 }
+type ButtonAction = (event: PointerEvent & {currentTarget: HTMLButtonElement}) => void;
 type ElementProps<T> = Omit<Partial<T>, "style" | "oninput" | "onchange" | "onclick"> & {
   style?: string;
   onclick?: (event: PointerEvent & {currentTarget: T}) => void;

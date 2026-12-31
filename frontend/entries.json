@@ -17,8 +17,9 @@
     "tools.ts",
     "intake.ts",
     "copy-review.js",
-    "rescans.js",
-    "workspace.js",
+    "copy-decisions.ts",
+    "rescans.ts",
+    "workspace.ts",
     "identities.js",
     "activity.ts",
     "cleanup.ts",
@@ -67,9 +68,9 @@
       "grading.js"
     ],
     "comparison": [
-      "compare-scans.js",
+      "compare-scans.ts",
       "compare-load.ts",
-      "measurement-history.js"
+      "measurement-history.ts"
     ]
   }
 }

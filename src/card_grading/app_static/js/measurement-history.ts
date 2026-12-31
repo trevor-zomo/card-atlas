@@ -1,10 +1,11 @@
-const runStatus = {pending:"To review", saved:"Saved", protected:"Protected", dismissed:"Kept", undone:"Undone"};
-function runDescription(run) {
-  return [...Object.keys(runStatus).filter(k => run[k]).map(k => run[k] + " " + runStatus[k].toLowerCase()),
+const runStatus: Record<MeasurementStatus, string> = {pending:"To review", saved:"Saved", protected:"Protected", dismissed:"Kept", undone:"Undone"};
+const reviewStatuses = Object.keys(runStatus) as MeasurementStatus[];
+function runDescription(run: MeasurementSummary) {
+  return [...reviewStatuses.filter(k => run[k]).map(k => run[k] + " " + runStatus[k].toLowerCase()),
     run.unchanged ? run.unchanged + " unchanged" : ""].filter(Boolean).join(" · ") || "No cards in this selection";
 }
 
-function measurementResult(c) {
+function measurementResult(c: MeasurementChange) {
   if (c.keep_only) return {limits:"Check earlier findings", reason:c.reason, facts:"Saved measurements unchanged", more:[]};
   if (c.remeasure) return {limits:"Measure again", reason:c.reason, facts:"Saved measurements unchanged", more:[]};
   const kept = ["undone", "dismissed", "protected"].includes(c.state);
@@ -13,14 +14,14 @@ function measurementResult(c) {
     c.state === "saved" ? "Saved " + after + " · Was " + before :
     c.state === "undone" ? "Restored " + before + " · Was " + after :
     (kept ? "Kept " : "Current ") + before + " · Proposed " + after;
-  const coverage = (front, back, level) => {
+  const coverage = (front: string | undefined, back: string | undefined, level: string) => {
     const confidence = !level ? "" : level === "unrated" ? "Unrated" : nice(level) + " confidence";
     return ["Front " + (front ? front + "/4" : "—"), "Back " + (back ? back + "/4" : "—"),
       confidence].filter(Boolean).join(" · ");
   };
   const previous = coverage(c.old_front, c.old_back, c.previous_level);
   const proposal = coverage(c.front, c.back, c.level);
-  const change = (from, to) => from !== to && to ? (from || "—") + " → " + to : to;
+  const change = (from: string | undefined, to: string | undefined) => from !== to && to ? (from || "—") + " → " + to : to;
   if (!kept) return {limits, reason:c.reason, label:"Previous finding",
     facts:coverage(change(c.old_front, c.front), change(c.old_back, c.back), c.level),
     more:c.old != null ? [c.previous_reason, previous].filter(Boolean) : []};
@@ -29,9 +30,9 @@ function measurementResult(c) {
   return {limits, reason:c.previous_reason, facts:previous, label:"Discarded measurement",
     more:[c.reason, proposal].filter(Boolean)};
 }
-function drawRun(data) {
+function drawRun(data: MeasurementRun) {
   const byId = centerCards();
-  const ids = status => data.changes.filter(c => c.state === status).map(c => c.card_id);
+  const ids = (status: MeasurementStatus) => data.changes.filter(c => c.state === status).map(c => c.card_id);
   const pending = ids("pending"), saved = ids("saved");
   const controls = h("div", {className:"center-actions"});
   if (pending.length > 1) {
@@ -42,7 +43,7 @@ function drawRun(data) {
   if (saved.length > 1) controls.append(centerButton("Undo " + saved.length + " saved", () => decide("undo", saved)));
   const list = h("div", {className:"run-items"});
   const status = h("select", {ariaLabel:"Review status"}, h("option", {value:""}, "All results"),
-    ...Object.keys(runStatus).filter(k => data[k]).map(k => h("option", {value:k}, runStatus[k] + " (" + data[k] + ")")));
+    ...reviewStatuses.filter(k => data[k]).map(k => h("option", {value:k}, runStatus[k] + " (" + data[k] + ")")));
   const search = h("input", {type:"search", placeholder:"Search this review", ariaLabel:"Search this review"});
   const renderItems = () => {
     const q = search.value.trim().toLowerCase();
@@ -84,7 +85,7 @@ function drawRun(data) {
     centerContent.append(list);
     renderItems();
   } else centerContent.append(centerText("No changes to save."));
-  async function decide(action, cardIds) {
+  async function decide(action: "apply" | "undo" | "dismiss", cardIds: string[]) {
     if (centerState.busy || secondClick) return;
     const version = centerState.version;
     const verb = {apply:"Apply changes to", undo:"Undo measurements for", dismiss:"Keep existing measurements for"}[action];
@@ -99,7 +100,7 @@ function drawRun(data) {
         await openRun(data.id, true);
         centerMessage(action === "apply" ? "Measurements saved." : action === "undo" ? "Earlier measurements restored." : "Earlier measurements kept.");
       }
-    } catch (e) { if (version === centerState.version) centerMessage(e.message); }
+    } catch (e) { if (version === centerState.version) centerMessage(errorMessage(e)); }
     finally { centerState.busy = false; }
   }
 }

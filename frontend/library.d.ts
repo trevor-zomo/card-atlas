@@ -24,6 +24,9 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   ai_probs: string; condition_note: string; corners_seen: string; back_corners_seen: string;
   worth_grading: boolean; long_shot: boolean; closer_look: string; set_aside: string;
   judged_grade: string; judged_price: string; grading_note: string; submission_eligible: boolean;
+  device_review_version?: string; second_look: string;
+  copy_count: number; copy_number: number; position_conflict?: boolean; position_review?: PositionPlan;
+  rescan_target?: string; rescan_blocked?: string; same_files_as?: string; corner_wear?: string;
   value: string; centring_grade: string; grading_status: string; feeder_hold?: string;
   [price: `price_psa${number}`]: string;
   ai_prob_map: Record<string, number>;
@@ -110,14 +113,14 @@ interface AtlasState {
   library: string; cards: CardView[]; sets: CollectionSet[]; home: LibraryHome;
   scanner: boolean; mac_reader_only: boolean; reader: ServiceStatus; grader: ServiceStatus;
   activity: {cursor: number; added: number; edits: number; items: ActivityEntry[]};
-  rescan_session: {version: string; step: string; current?: {card_id: string; message: string; phase: string; feeder_allowed: boolean}} | null;
+  rescan_session: GuidedSession | null; rescan_center: RescanItem[]; guided_rescans: boolean;
   failed_scans: SavedScan[]; scan_repairs: {card_id: string; kind: string; reason: string}[];
   queue: QueueStatus; jobs: JobReport;
   stale_measurements: number; stale_by_batch: Record<string, number>;
   defaults: {resolution: number; url: string; model: string; grader_url: string; grader_model: string};
   settings: {fee: number; min_gain: number; keep_value: number; auto: boolean; notify: boolean;
     reader_url: string; reader_model: string; grader_url: string};
-  identity_queue: {local_reader?: boolean; confirmed: number; items: SharedScan[]};
+  identity_queue: {local_reader?: boolean; external_reader?: boolean; confirmed: number; items: (SharedScan & {status: string})[]};
   set_aside_scans: (SavedScan & {id: string; revision: string})[];
   price_db: {guide_rows: number; checklist_rows: number; sets: number; psa8_rows: number; last_import: string; has_token: boolean};
   submission: {cards: number; fees: string; raw_value: string; graded_value: string; net: string};
@@ -148,3 +151,30 @@ interface SavedInspection {
   pending: false | "inspect" | "compare" | "recover"; dialog?: HTMLDialogElement | null; error?: string;
 }
 type PositionCheck = SavedInspection & {report: PositionReport};
+interface PositionPlan {members: string[]; counted: string[]; unassigned: string[]}
+interface RescanItem {
+  kind: "match" | "capture"; card_id: string; priority: number; pulled: boolean; requested: boolean;
+  locations: string[]; target_id: string; candidates: string[]; reason: string; facts?: string[];
+  local_read_version?: string; can_read?: boolean; read?: boolean;
+}
+interface MeasurementCounts {
+  old?: number | null; new?: number | null; old_front?: string; old_back?: string; front?: string; back?: string;
+}
+interface GuidedStep extends MeasurementCounts {
+  card_id: string; message: string; phase: string; feeder_allowed?: boolean; scan_id?: string;
+  reason: string; locations: string[]; missing?: string[]; ok?: boolean; backed?: number; jpeg_review?: string[];
+}
+interface GuidedSession {
+  version: string; step: string; current?: GuidedStep; total: number; done: number;
+  retries: number; accepted: number; skipped: number; aside: number;
+  outcomes: (MeasurementCounts & {action: string; card_id: string; scan_id?: string})[];
+}
+type MeasurementStatus = "pending" | "saved" | "protected" | "dismissed" | "undone";
+interface MeasurementChange extends MeasurementCounts {
+  state: MeasurementStatus; card_id: string; batch: string; player: string; reason: string;
+  previous_reason: string; previous_level: string; level: string; keep_only?: boolean; remeasure?: boolean;
+}
+interface MeasurementSummary extends Record<MeasurementStatus, number> {
+  id: string; created: string; label: string; total: number; unchanged: number;
+}
+interface MeasurementRun extends MeasurementSummary {changes: MeasurementChange[]}

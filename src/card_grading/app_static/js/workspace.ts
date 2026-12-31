@@ -1,10 +1,10 @@
 // The server owns every session and decision. Local state only remembers where to look.
-function comparisonImage(card, side, region, label, turned) {
-  const corner = region && region !== "detail", detail = region === "detail";
-  const code = corner && comparisonCorner(region, turned);
-  const source = corner ? cornerUrl(card, side, code) : imageUrl(card, side);
+type ComparisonRegion = ScanCorner | "detail" | "";
+function comparisonImage(card: CardView, side: ScanFace, region: ComparisonRegion, label: string, turned: boolean) {
+  const detail = region === "detail";
+  const source = region && !detail ? cornerUrl(card, side, comparisonCorner(region, turned)) : imageUrl(card, side);
   const caption = centerCardLabel(card) + " · " + side;
-  const image = h("img", {alt:label + " " + side, src:corner || detail ? source : imageUrl(card, side, 780)});
+  const image = h("img", {alt:label + " " + side, src:region ? source : imageUrl(card, side, 780)});
   const angle = turned ? 180 : 0;
   image.style.rotate = angle + "deg";
   const button = h("button", {type:"button", className:"match-art" + (detail ? " print-detail" : ""),
@@ -13,8 +13,8 @@ function comparisonImage(card, side, region, label, turned) {
   return button;
 }
 
-function comparisonMeasurements(card, side, turned) {
-  const ratio = value => turned ? value.split("/").reverse().join("/") : value;
+function comparisonMeasurements(card: CardView, side: ScanFace, turned: boolean) {
+  const ratio = (value: string) => turned ? value.split("/").reverse().join("/") : value;
   const details = [card.card_size && nice(card.card_size) + " size"];
   if (side === "front") {
     if (card.centering_left_right) details.push("Left/right " + ratio(card.centering_left_right));
@@ -25,9 +25,9 @@ function comparisonMeasurements(card, side, turned) {
   return h("div", {className:"match-measures"}, details.filter(Boolean).map(s => h("small", {}, s)));
 }
 
-function sessionLaunch(list) {
+function sessionLaunch(list: RescanItem[]) {
   const session = state.rescan_session, first = list.filter(c => c.priority === 0);
-  const start = rows => changeSession("start", rows.map(c => c.card_id));
+  const start = (rows: RescanItem[]) => changeSession("start", rows.map(c => c.card_id));
   const actions = h("div", {className:"center-actions"});
   if (session?.current) actions.append(centerButton("Resume session", () => openCenter("session"), "primary"));
   else {
@@ -42,22 +42,22 @@ function sessionLaunch(list) {
       "One card at a time. Your place is saved.")), actions) : "");
 }
 
-async function changeSession(action, cardIds, cleanupVersion) {
+async function changeSession(action: string, cardIds?: string[], cleanupVersion?: string) {
   if (centerState.busy || feedPosting || feedReview) return;
   centerState.busy = true;
   const before = state.rescan_session, version = centerState.version;
   try {
-    const data = await api("/api/rescans/session", {action, version:before?.version, card_ids:cardIds, cleanup_version:cleanupVersion});
+    const data: {session: GuidedSession | null} = await api("/api/rescans/session", {action, version:before?.version, card_ids:cardIds, cleanup_version:cleanupVersion});
     state.rescan_session = data.session;
     if (preparedRescan?.step && preparedRescan.step !== data.session?.step && !photos.length) clearPreparedRescan();
     await refresh();
     if (centerDialog.open && centerState.version === version) openCenter(data.session ? "session" : "pull");
   } catch (error) {
-    if (centerState.version === version) centerMessage(error.message);
+    if (centerState.version === version) centerMessage(errorMessage(error));
   } finally { centerState.busy = false; }
 }
 
-function localReadSummary(job) {
+function localReadSummary(job: WorkerJob) {
   if (job.state === "done" && job.message && job.problem)
     return [...new Set((jobMessage(job) + " " + jobMessage(job, job.problem)).split(/(?<=[.!?])\s+/))].join(" ");
   return job.problem ? jobMessage(job, job.problem) : jobMessage(job) ||
@@ -65,25 +65,25 @@ function localReadSummary(job) {
       job.state === "done" && !job.card_ids?.length ? "No match saved. Check the rescan manually in Matches." : "");
 }
 
-let guidedJob = null;
-function followGuidedJob(job, scanID = "", local = false) {
-  guidedJob = job?.number ? {lane:job.lane, kind:job.kind, number:job.number, request_id:job.request_id,
+let guidedJob: TrackedJob | null = null;
+function followGuidedJob(job: ImportReceipt, scanID = "", local = false) {
+  guidedJob = job && "number" in job && job.number ? {lane:job.lane, kind:job.kind, number:job.number, request_id:job.request_id,
     scanID, local, fenced:local && job.state !== "running", library:identityKey()} : null;
   workspaceProgress();
 }
 function workspaceProgress() {
-  const sameLibrary = tracked => !tracked?.library || tracked.library === identityKey();
+  const sameLibrary = (tracked: TrackedJob) => !tracked?.library || tracked.library === identityKey();
   if (centerState.readJob) {
     const tracked = centerState.readJob;
     if (!sameLibrary(tracked)) {
       centerState.readJob = null;
     } else {
       const live = lanes[tracked.lane];
-      const match = sameWorkJob(live, tracked);
+      const match = live && sameWorkJob(live, tracked);
       if (!match || live.state !== "running") {
         centerState.readJob = null;
         if (match && tracked.scanID) turns[tracked.scanID] = (turns[tracked.scanID] || 0) + 1;
-        if (tracked.local && (!match || !sameWorkJob(state.jobs?.work, live) || state.jobs.work.state !== live.state))
+        if (tracked.local && (!match || !sameWorkJob(state.jobs?.work, live) || state.jobs.work?.state !== live.state))
           waitForLocalCards();
         if (centerDialog.open && centerState.page === "matches" && centerState.matchesList) {
           if (match && tracked.scanID) drawMatches();
@@ -105,12 +105,12 @@ function workspaceProgress() {
   if (lostGuided) {
     guidedJob = null;
     waitForLocalCards();
-  } else if (job && job.state !== "running") {
+  } else if (guidedJob && job && job.state !== "running") {
     const finished = guidedJob;
     guidedJob = null;
     if (finished.scanID) turns[finished.scanID] = (turns[finished.scanID] || 0) + 1;
     if (finished.local && !finished.fenced &&
-        (!sameWorkJob(state.jobs?.work, job) || state.jobs.work.state !== job.state))
+        (!sameWorkJob(state.jobs?.work, job) || state.jobs.work?.state !== job.state))
       waitForLocalCards();
     if (onSession) {
       const read = finished.local || !!finished.scanID;
@@ -123,43 +123,44 @@ function workspaceProgress() {
     const working = busy("scan") ? lanes.scan : busy("work") ? lanes.work : null;
     if (working) {
       centerMessage(stepLine(working));
-      if (working.quality_review) $("center-message").append(
-        centerButton("Review scans", () => showLoadCheck(working.quality_review)));
+      const review = working.quality_review;
+      if (review) $("center-message").append(
+        centerButton("Review scans", () => showLoadCheck(review)));
     } else if (lostGuided) {
       centerMessage("The Mac read is no longer the current job. Check Jobs and refresh.");
     } else if (centerState.activity) {
       centerMessage();
     }
     centerState.activity = !!working;
-    for (const control of centerContent.querySelectorAll("[data-session-action]"))
+    for (const control of centerContent.querySelectorAll<HTMLButtonElement>("[data-session-action]"))
       control.disabled = !!working || disconnected() || feedPosting || centerState.busy ||
         (control.dataset.read === "rescan" && (control.dataset.spent === "1" || idReview.readAfter >= appliedRequest));
   } else if (centerDialog.open && centerState.page === "matches") {
-    for (const control of centerContent.querySelectorAll('[data-read="rescan"]'))
+    for (const control of centerContent.querySelectorAll<HTMLButtonElement>('[data-read="rescan"]'))
       control.disabled = control.dataset.spent === "1" || centerState.busy || busy("work") || busy("scan") ||
         disconnected() || feedPosting || idReview.readAfter >= appliedRequest;
   }
   if (identityDialog.open) identityProgress();
 }
 
-function scanSession(card, step) {
+function scanSession(card: CardView, step: string) {
   if (!card || !step || centerState.busy || busy("scan") || submitting) return;
-  const target = {...rescanTarget(card, step), source:"feeder"};
+  const target: RescanTarget = {...rescanTarget(card, step), source:"feeder"};
   const reason = targetProblem(target) || (requiresNonFeeder(card) && fileAdvice) ||
     (protectedDraft() && protectedDraftNote(protectedDraft()));
   if (reason) return centerMessage(reason);
   reviewFeed(() => scannerPass("guided", target));
 }
 
-function directedRead(scan, guided = false) {
-  if (!scan || identityQueue().local_reader !== true || !awaitingMatch(scan) || scan.card_code ||
+function directedRead(scan: CardView | undefined, guided = false) {
+  if (!scan?.rescan_target || identityQueue().local_reader !== true || !awaitingMatch(scan) || scan.card_code ||
       scan.protection || scan.rescan_blocked || hasSharedScan(scan)) return null;
   const id = scan.card_id, card = centerCards(), original = card.get(scan.rescan_target);
   if (!original || original.protection || !original.card_code || hasSharedScan(original) ||
       positionConflict(original) || positionConflict(scan)) return null;
   const rows = centerMatches().filter(m => m.card_id === id);
   const current = state.rescan_session?.current;
-  if (rows.length !== 1 || rows[0].target_id !== original.card_id ||
+  if (rows.length !== 1 || rows[0]?.target_id !== original.card_id ||
       (guided && (current?.phase !== "identify" || current.scan_id !== id || current.card_id !== original.card_id)))
     return null;
   const version = rows[0].local_read_version;
@@ -167,10 +168,10 @@ function directedRead(scan, guided = false) {
       typeof scan.batch !== "string") return null;
   return {batch:scan.batch, targets:[{card_id:id, version}]};
 }
-function localRescanButton(scan, guided = false) {
+function localRescanButton(scan: CardView, guided = false) {
   const plan = directedRead(scan, guided);
-  if (!plan) return null;
-  const ids = [scan.card_id, scan.rescan_target], selected = freezeCards(ids);
+  if (!plan || !scan.rescan_target) return null;
+  const ids: [string, string] = [scan.card_id, scan.rescan_target], selected = freezeCards(ids);
   const page = centerState.version;
   let sent = false;
   const button = centerButton("Read rescan on Mac", async () => {
@@ -226,26 +227,26 @@ function localRescanButton(scan, guided = false) {
   return button;
 }
 
-async function readSessionScan(scan) {
+async function readSessionScan(scan: CardView) {
   const current = state.rescan_session?.current;
   if (centerState.busy || busy("work") || identityQueue().external_reader === false ||
       current?.phase !== "identify" || current.scan_id !== scan.card_id) return;
   centerState.busy = true;
   workspaceProgress();
   try {
-    const job = await api("/api/identities/read", {card_id:scan.card_id});
+    const job: WorkerJob = await api("/api/identities/read", {card_id:scan.card_id});
     trackJob(job);
     followGuidedJob(job, scan.card_id);
-  } catch (error) { centerMessage(error.message); }
+  } catch (error) { centerMessage(errorMessage(error)); }
   finally {
     centerState.busy = false;
     workspaceProgress();
   }
 }
 
-const sessionLimit = value => value == null || value === "" ? "No limit measured" : "Scan limit " + value;
-function coverageBlock(title, limit, front, back) {
-  const count = v => v == null || v === "" ? "—" : v + "/4";
+const sessionLimit = (value: number | string | null | undefined) => value == null || value === "" ? "No limit measured" : "Scan limit " + value;
+function coverageBlock(title: string, limit: MeasurementCounts["old"], front?: string, back?: string) {
+  const count = (v?: string) => v == null || v === "" ? "—" : v + "/4";
   return h("div", {}, h("small", {}, title), h("strong", {}, sessionLimit(limit)),
     h("small", {}, "Corners · Front " + count(front) + " · Back " + count(back)));
 }
@@ -254,31 +255,31 @@ function drawSession() {
   const session = state.rescan_session;
   if (!session) return openCenter("pull");
   const cards = centerCards(), item = session.current;
-  const button = (title, handler, primary = false) => {
+  const button = (title: string, handler: ButtonAction, primary = false) => {
     const b = centerButton(title, handler, primary ? "primary" : "");
     b.dataset.sessionAction = "1";
     return b;
   };
-  const commit = (title, action, primary) => button(title, () => changeSession(action), primary);
+  const commit = (title: string, action: string, primary = false) => button(title, () => changeSession(action), primary);
   const totals = session.accepted + " accepted · " + session.aside + " set aside · " + session.skipped + " skipped";
   const heading = h("div", {className:"session-heading"},
     h("strong", {}, item ? "Card " + (session.done + 1) + " of " + session.total : "Session results"),
     h("small", {}, totals), h("progress", {value:session.done, max:session.total, ariaLabel:"Rescans reviewed"}));
   centerContent.replaceChildren(heading);
   if (!item) {
-    const labels = {accept:"Accepted", aside:"Set aside", skip:"Skipped"};
+    const labels: Record<string, string> = {accept:"Accepted", aside:"Set aside", skip:"Skipped"};
     const left = session.total - session.done;
     centerContent.append(centerText(cardsOf(session.done) + " reviewed · " + session.retries + " retries" +
       (left ? " · " + left + " unreviewed" : "")),
       h("div", {className:"center-actions session-results"}, commit("Back to pull list", "close", true),
         centerButton("Measurement history", () => openRun())),
       ...session.outcomes.map(o => h("div", {className:"session-outcome"},
-        h("span", {}, cards.get(o.card_id) ? centerCardLabel(cards.get(o.card_id)) : o.card_id),
+        h("span", {}, cards.get(o.card_id) ? centerCardLabel(cards.get(o.card_id)!) : o.card_id),
         h("strong", {}, labels[o.action]), o.action === "accept" && h("small", {}, sessionLimit(o.old) + " → " + sessionLimit(o.new)))));
     workspaceProgress();
     return;
   }
-  const card = cards.get(item.card_id), scan = cards.get(item.scan_id);
+  const card = cards.get(item.card_id), scan = item.scan_id ? cards.get(item.scan_id) : undefined;
   const result = item.phase === "result";
   const main = h("div", {className:"session-main"});
   const actions = h("div", {className:"center-actions session-options"});
@@ -295,7 +296,7 @@ function drawSession() {
     result:item.ok ? "Requested areas visible" : "Keep the saved measurements"}[item.phase];
   const instructions = h("section", {className:"session-instructions"}, h("strong", {}, title),
     h("p", {}, captureAdvice(item.message)));
-  if (result && Number.isInteger(item.backed) && item.backed >= 0 && item.backed <= 8)
+  if (result && typeof item.backed === "number" && Number.isInteger(item.backed) && item.backed >= 0 && item.backed <= 8)
     instructions.append(h("p", {}, item.backed + " of 8 corners have confirmed 0.5 mm backing across these scans."));
   if (result && !item.ok && item.missing?.length)
     instructions.append(h("small", {}, "Still unconfirmed · " + locationText(item.missing)));
@@ -315,7 +316,7 @@ function drawSession() {
       if (!photos.length) actions.append(button("Scanner settings", () => prepareRescan("feeder", card, session.step)));
     } else if (protectedDraft()) instructions.append(centerText(protectedDraftNote(protectedDraft())));
     if (submitting || photos.length) instructions.append(centerText("Finish or clear your current photo selection in Add cards."));
-    else if (!blocked) for (const [source, label] of [["photos","Choose photos"], ["folder","Import folder"]])
+    else if (!blocked) for (const [source, label] of [["photos","Choose photos"], ["folder","Import folder"]] as const)
       if (!protectedImport(source)) actions.append(button(label, () => prepareRescan(source, card, session.step), !scanner && source === "photos"));
   } else if (item.phase === "identify" && scan) {
     const model = identityQueue().external_reader !== false;

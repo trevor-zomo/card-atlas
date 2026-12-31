@@ -19,6 +19,7 @@ interface RescanTarget {
 }
 interface PreparedRescan extends RescanTarget {source: AddSource; single: boolean; resolution: string}
 interface CaptureCapabilities {
+  version: number;
   saved_scan_routes_v1?: boolean; protected_retries?: boolean;
   ok: boolean; app: string; library_key: string; library: string;
   scanner?: boolean; feeder_confirmation?: boolean; feeder_routes_v1?: boolean; feeder_receipts?: boolean;

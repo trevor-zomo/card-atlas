@@ -934,7 +934,9 @@ class CardOpsMixin:
                                         subjects=sorted(stale_subjects),
                                         review=review_cb,
                                         before_commit=verify)
-            updated = self._display.edited(self, rows, row_before, row, change_id)
+            # Offline review uses these edits without maintaining a web display.
+            display = getattr(self, "_display", None)
+            updated = display.edited(self, rows, row_before, row, change_id) if display is not None else None
             return (updated or self._card_result(row, rows)) | {"activity_id": change_id}
 
     def update_card(self, card_id: str, changes: dict) -> dict:
