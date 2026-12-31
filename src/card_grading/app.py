@@ -43,11 +43,13 @@ from card_grading import (
     evidence_checks,
     grader,
     grading_center,
+    guide_cache,
     guided,
     identify,
     identity_drafts,
     identity_review,
     inbox,
+    library_state,
     load_history,
     local_reader,
     measurement_review,
@@ -232,6 +234,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         self._guide_gzip: bytes | None = None
         self._guide_lock = threading.Lock()
         self._price_stats = pricedb.StatsCache()
+        self._display = library_state.DisplayCache()
 
     def settings(self) -> dict:
         """The library's settings (see ``load_settings``)."""
@@ -339,8 +342,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             made_from = offline.signature(self.library)
             with self._guide_lock:
                 if self._guide is None or self._guide[0] != made_from:
-                    export = offline.guide_export(self.library, sync=False)
-                    self._guide = (made_from, json.dumps(export, separators=(",", ":")).encode(), export["version"])
+                    self._guide = (made_from, *guide_cache.load(self.library, made_from))
                     self._guide_gzip = None
                 if compressed:
                     # Only a download needs gzip. Version checks and local searches use the original JSON.
@@ -426,6 +428,31 @@ class CardApp(CardOpsMixin, PipelineMixin):
             notices = identity_review.review_notices(self.library, rows)
         return self._review_details(rows, cards, copies, holds, shared, notices, retained=retained)
 
+    def _display_cards(self, rows, settings, places, copies):
+        """Create the read-only card projection. Keep job, device and queue state live."""
+        shared_keys = activity.shared_issues(self.library, rows)
+        shared = set(shared_keys)
+        pages = evidence_checks.review_pages(self.library, rows)
+        # A malformed catalogue with duplicate IDs needs the identity subsystem's
+        # synthetic IDs. The ordinary case can reuse the exact same page review.
+        ids = {row["card_id"] for row in rows}
+        disputed = duplicates.linked_owners(rows, pages[0]) if len(ids) == len(rows) else None
+        notices = identity_review.review_notices(self.library, rows, direct=shared_keys, disputed=disputed)
+        retained = set()
+        holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared, retained=retained,
+                                      pages=pages)
+        price_issues = prices.price_issues(self.library, rows, holds=holds)
+        cards, records, identities, rescans, checks = self.review_cards(
+            rows, settings, places, holds=holds, price_issues=price_issues, copies=copies, shared=shared,
+            notices=notices, retained=retained)
+        # A repeated file pair is a clue for inspection only. Keep it outside
+        # the catalogue, match candidates, action payloads and selection state.
+        comparisons = duplicates.file_comparisons(rows, holds=holds)
+        for view in cards:
+            if other := comparisons.get(view["card_id"]):
+                view["same_files_as"] = other
+        return cards, records, identities, rescans, checks, notices, holds, price_issues, shared
+
     def state(self) -> dict:
         # Sample before reading. A concurrent edit can cause an extra refresh but can
         # never make an outdated snapshot look as current as the subsequent poll.
@@ -440,12 +467,14 @@ class CardApp(CardOpsMixin, PipelineMixin):
         settings, places = self.settings(), load_places(rows, self.library, groups=groups)
         copies = copy_positions.Inventory(self.library, rows)
         kept = [row for row in copies.rows if duplicates.original(row)]
-        shared_keys = activity.shared_issues(self.library, rows)
-        shared = set(shared_keys)
-        notices = identity_review.review_notices(self.library, rows, direct=shared_keys)
-        retained = set()
-        holds = evidence_checks.holds(self.library, rows, grading=True, shared_images=shared, retained=retained)
-        price_issues = prices.price_issues(self.library, rows, holds=holds)
+        key = library_state.display_key(self.library, revision, guide_version, settings, rows)
+        projection = self._display.get(key)
+        if projection is None:
+            projection = self._display_cards(rows, settings, places, copies)
+            if (key is not None and revision == self.library_revision()
+                    and key == library_state.display_key(self.library, revision, guide_version, settings, rows)):
+                self._display.store(key, projection)
+        cards, records, identities, rescans, checks, notices, holds, price_issues, shared = projection
         inventory = [for_review(prices.checked_quote(row, price_issues), holds.get(row["card_id"], ""))
                      for row in copies.rows]
         try:
@@ -457,15 +486,6 @@ class CardApp(CardOpsMixin, PipelineMixin):
         except pricedb.PriceDbError:
             db_stats = {"sets": 0, "guide_rows": 0, "checklist_rows": 0, "psa8_rows": 0, "has_token": False,
                         "last_import": ""}
-        cards, records, identities, rescans, checks = self.review_cards(
-            rows, settings, places, holds=holds, price_issues=price_issues, copies=copies, shared=shared,
-            notices=notices, retained=retained)
-        # A repeated file pair is a clue for inspection only. Keep it outside
-        # the catalogue, match candidates, action payloads and selection state.
-        comparisons = duplicates.file_comparisons(rows, holds=holds)
-        for view in cards:
-            if other := comparisons.get(view["card_id"]):
-                view["same_files_as"] = other
         if self.mac_reader is not None:
             local_reader.annotate(self, identities, rows, settings)
             local_reader.offer_rescans(self.library, rows, rescans)
@@ -475,7 +495,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
         requests = measurement_review.requests(self.library, rows)
         home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=notices)
-        waiting = self.waiting(rows, holds=holds)
+        waiting = self.waiting(rows, holds=holds, shared=shared)
         home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
         home["inbox"] = inbox.view(
             self.library, rows, cards, identities, checks, requests, home["loads"], shared_keys=notices)
@@ -543,7 +563,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
             feeder_revision = "" if scan and scan["state"] == "running" else self._feed_revision()
         return jobs | {"revision": revision or self.library_revision(), "feeder_revision": feeder_revision}, single
 
-    def waiting(self, rows: list[dict], *, holds=None) -> dict[str, list[dict]]:
+    def waiting(self, rows: list[dict], *, holds=None, shared=None) -> dict[str, list[dict]]:
         """The cards that wait for each step that is done behind the scenes: to be measured, read and graded.
 
         A card that a step could do nothing with (an image that cannot be opened, say) does not
@@ -551,7 +571,7 @@ class CardApp(CardOpsMixin, PipelineMixin):
         """
         gave_up_measuring, gave_up_grading = self._gave_up[STEP_MEASURE], self._gave_up[STEP_GRADE]
         held = identity_drafts.held_ids(self.library, rows)
-        held.update(activity.shared_images(self.library, rows))
+        held.update(activity.shared_images(self.library, rows) if shared is None else shared)
         pending = {}
         if self._price_retry.is_file():
             pricable = [r for r in rows if r["card_id"] not in held and r.get("card_code")

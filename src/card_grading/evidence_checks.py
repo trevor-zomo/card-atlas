@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import struct
 from collections import Counter
 from functools import lru_cache
 from pathlib import Path
@@ -248,9 +249,20 @@ def reused_photos(library: Path, rows: list[dict]) -> set[tuple[str, str]]:
     return copied | historical_copies(library, pending, existing=True)
 
 
+def review_pages(library: Path, rows: list[dict]) -> tuple[set[str], dict[str, str]]:
+    """One read of the current pages for the two projections of the same catalogue snapshot."""
+    from card_grading import identify_media
+
+    disputed, shared = page_identity.review(library, rows)
+    copied = disputed | {cid for cid, _ in reused_photos(library, rows)}
+    copied.update(identify_media.repeated_pages(library, rows))
+    return copied, shared
+
+
 def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grading: bool = False,
           identity_only: bool = False,
-          shared_images: set[str] | None = None, retained: set[str] | None = None) -> dict[str, str]:
+          shared_images: set[str] | None = None, retained: set[str] | None = None,
+          pages: tuple[set[str], dict[str, str]] | None = None) -> dict[str, str]:
     """A disputed member cannot keep supplying grade evidence to another capture of the same card.
 
     The returned map is for this operation only. In particular, do not write its projection back
@@ -262,7 +274,6 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
         confidence,
         copy_positions,
         grader,
-        identify_media,
         identity_review,
         specimens,
     )
@@ -272,11 +283,9 @@ def holds(library: Path, rows: list[dict], only: set[str] | None = None, *, grad
     unresolved = [r["card_id"] for r in rows if not r.get("card_code")
                   and (roots is None or originals[r["card_id"]]["card_id"] in roots)]
     records = identity_drafts.records(library, ids=unresolved)
-    copied = {cid for cid, _ in reused_photos(library, rows)}
+    disputed, shared = pages if pages is not None else review_pages(library, rows)
+    copied = disputed.copy()
     copied.update(activity.shared_images(library, rows) if shared_images is None else shared_images)
-    disputed_pages, shared = page_identity.review(library, rows)
-    copied.update(disputed_pages)
-    copied.update(identify_media.repeated_pages(library, rows))
     # Suspending a link pauses the transfer. It cannot resolve which
     # physical copy owns a disputed page, even in a single-card query.
     copied = duplicates.linked_owners(rows, copied)
@@ -561,6 +570,20 @@ def _companions(manifest: Path, stamp: tuple) -> tuple[Path, ...]:
                  or scanner_evidence.DIAGNOSTIC.fullmatch(name))
 
 
+_STAMP = struct.Struct("<QQQqq")
+
+
+def _stamp_bytes(path: Path) -> bytes:
+    """Retain every timestamp and file identity bit without formatting thousands of tuples per poll."""
+    stamp = scanner_evidence.file_stamp(path)
+    if not stamp:
+        return b"\0"
+    try:
+        return b"\1" + _STAMP.pack(*stamp)
+    except struct.error:  # E.g. a filesystem with wider inode numbers.
+        return b"\2" + repr(stamp).encode()
+
+
 def media_revision(library: Path, revision: str) -> str:
     """A vanished or replaced file must invalidate an open card and submission draft."""
     if not revision:
@@ -568,7 +591,7 @@ def media_revision(library: Path, revision: str) -> str:
     digest = hashlib.sha256()
     paths, manifests = _media_paths(library.resolve(), revision)
     for path in paths:
-        digest.update(repr(scanner_evidence.file_stamp(path)).encode())
+        digest.update(_stamp_bytes(path))
     for manifest in manifests:
         if manifest.name == "recovery.json":
             # Include fragments, request, confirmation and original input bytes.

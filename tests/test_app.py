@@ -3944,3 +3944,61 @@ def test_stack_calibration_validates_the_selection_and_keeps_all_twenty_pages_ou
     assert call(base + "page_0021.tif")[0] == 404
     assert before == ((library / "cards.csv").read_bytes(), app.load_settings(library))
     assert call(server + "/api/jobs")[1]["work"] is None
+
+
+def test_card_changes_only_send_changed_views_and_recover_from_old_tabs(server):
+    def read(tag):
+        with urllib.request.urlopen(urllib.request.Request(
+                server + "/api/state", headers={"X-CardAtlas-Cards": tag})) as result:
+            assert "no-store" in result.headers["Cache-Control"] and "X-CardAtlas-Cards" in result.headers["Vary"]
+            return json.load(result)
+
+    # The first manual edit installs new catalogue columns on every card.
+    assert call(server + "/api/card/box01-0001", {"note": "before"})[0] == 200
+    base = read("v1")
+    token = base["cards_token"]
+    ids = [card["card_id"] for card in base["cards"]]
+    same = read(token)
+    assert "cards" not in same and same["cards_delta"] == {"base": token, "order": ids, "changed": []}
+    assert call(server + "/api/card/" + ids[0], {"note": "on the shelf"})[0] == 200
+    update = read(token)
+    assert update["cards_token"] != token and update["cards_delta"]["order"] == ids
+    changed, = update["cards_delta"]["changed"]
+    assert changed["note"] == "on the shelf" and changed["card_id"] == ids[0]
+    plain = call(server + "/api/state")[1]
+    assert "cards_delta" not in plain and "cards_token" not in plain
+    assert read(token)["cards"] == plain["cards"]
+
+
+def test_display_reuse_isolated_from_clients_and_invalidated_by_media(library, monkeypatch):
+    from card_grading import page_identity
+
+    api = app.CardApp(library)
+    api.guide()
+    api.state()
+    calls = []
+    review = page_identity.review
+    monkeypatch.setattr(page_identity, "review", lambda *a, **kw: calls.append(1) or review(*a, **kw))
+    try:
+        previous = api.state()
+        original = previous["cards"][0].copy()
+        previous["cards"][0]["player"] = "stale"
+        previous["identity_queue"]["items"].clear()
+        calls.clear()
+        same = api.state()
+        assert same["cards"][0] == original and same["identity_queue"]["items"] and not calls
+        front = library / original["front_file"]
+        saved = front.read_bytes()
+        stat = front.stat()
+        front.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        os.utime(front, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        api.state()
+        assert len(calls) == 1
+        front.write_bytes(saved)
+        assert api.state()["cards"][0] == original and len(calls) == 2
+        monkeypatch.setattr(capture, "scanner_installed", lambda: True)
+        assert api.state()["scanner"] and len(calls) == 2
+        api.update_card(original["card_id"], {"note": "updated"})
+        assert api.state()["cards"][0]["note"] == "updated"
+    finally:
+        api.close()

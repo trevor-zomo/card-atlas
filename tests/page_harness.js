@@ -2919,6 +2919,27 @@ function checkGuideTitles(run) {
     }
   }
   await settled();
+  if (sample && !errors.length) {
+    // Server responses can race optimistic edits, removals and a library change.
+    const expand = vm.runInContext("expandCards",page);
+    const first = {library:"A",home:{source:{key:"one"}},cards_token:"v1-"+"a".repeat(64),
+      cards:[{card_id:"a",detail:{name:"original"}},{card_id:"b"},{card_id:"gone"}]};
+    const baseline = expand(first,null);
+    first.cards[0].detail.name = "pending";
+    const delta = {library:first.library,home:first.home,cards_token:"v1-"+"b".repeat(64),
+      cards_delta:{base:first.cards_token,order:["b","a","new"],changed:[{card_id:"new"},{card_id:"b",note:"now"}]}};
+    const next = {...delta};
+    assert.equal(expand(next,baseline).rows.size,3);
+    assert.equal(JSON.stringify(next.cards),JSON.stringify([{card_id:"b",note:"now"},
+      {card_id:"a",detail:{name:"original"}},{card_id:"new"}]));
+    for (const fields of [{base:"wrong"}, {order:["a","a"]}, {order:["missing"]}, {order:["a"]},
+                          {changed:[{card_id:"a"},{card_id:"a"}]}]) {
+      assert.throws(()=>expand({...delta,cards_delta:{...delta.cards_delta,...fields}},baseline));
+    }
+    assert.throws(()=>expand({...delta,library:"B"},baseline));
+    assert.throws(()=>expand({...delta,home:{source:{key:"two"}}},baseline));
+    assert.equal(expand({cards:[]},baseline),null);
+  }
   const report = { scripts, shown: shown(), toast: getElementById("toast").textContent, cards: null };
   if (flags.includes("--progress") && !errors.length) {
     report.progress = vm.runInContext("state.progressSamples.map(job => [stepLine(job), progressOf(job)])", page);

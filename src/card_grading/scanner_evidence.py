@@ -56,7 +56,7 @@ def _map_files(operation, items):
 def file_stamp(path: Path) -> tuple:
     """Identity of the current regular file. Never follow a link at the file name."""
     try:
-        info = path.lstat()
+        info = os.lstat(path)
         if stat.S_ISREG(info.st_mode):
             return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
     except (OSError, ValueError):

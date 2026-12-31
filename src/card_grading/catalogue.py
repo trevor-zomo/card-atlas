@@ -509,15 +509,27 @@ def _replace_db_contents(
                          (upload_id, batch, json.dumps(ids), added_at))
         if review is not None:
             review(conn)
-        conn.execute("DELETE FROM cards")
+        # Keep ordering, duplicate IDs, the CSV mirror and review callbacks under
+        # one transaction. An edit need only dirty the affected rows and indexes.
+        conn.execute("DELETE FROM cards WHERE seq < 0 OR seq >= ?", (len(norm_rows),))
         conn.executemany(
             """
             INSERT INTO cards (
                 seq, card_id, batch, player, year, brand, card_number,
                 triage, kept_apart, ai_grade, data_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(seq) DO UPDATE SET
+                card_id=excluded.card_id, batch=excluded.batch, player=excluded.player,
+                year=excluded.year, brand=excluded.brand, card_number=excluded.card_number,
+                triage=excluded.triage, kept_apart=excluded.kept_apart,
+                ai_grade=excluded.ai_grade, data_json=excluded.data_json
+            WHERE (cards.card_id, cards.batch, cards.player, cards.year, cards.brand, cards.card_number,
+                   cards.triage, cards.kept_apart, cards.ai_grade, cards.data_json)
+               IS NOT (excluded.card_id, excluded.batch, excluded.player, excluded.year, excluded.brand,
+                       excluded.card_number, excluded.triage, excluded.kept_apart,
+                       excluded.ai_grade, excluded.data_json)
             """,
-            [_row_tuple(i, row) for i, row in enumerate(norm_rows)],
+            (_row_tuple(i, row) for i, row in enumerate(norm_rows)),
         )
         conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
                          [("schema_version", SCHEMA_VERSION),

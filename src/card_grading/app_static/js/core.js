@@ -179,6 +179,7 @@ async function api(path, body, method) {
     opts.headers = { "Content-Type": "application/json" };
     opts.body = JSON.stringify(body);
   }
+  if (path === "/api/state" && !opts.method) opts.headers = {"X-CardAtlas-Cards":cardBaseline?.token ?? "v1"};
   return requestJSON(path, opts);
 }
 async function requestJSON(path, opts, cache = null) {
@@ -860,6 +861,7 @@ function holdLibrary() {
 async function refresh(retry = false) {
   if (macSession && libraryChanged && !retry) throw new Error(macSessionNotice);
   const request = ++stateRequest;
+  const previousCards = cardBaseline;
   const snapshot = await api("/api/state");
   await new Promise(unlessHeld);
   if (request < appliedRequest) return;
@@ -908,6 +910,12 @@ async function refresh(retry = false) {
   if (local && !macSession) {
     macSession = {key, library:snapshot.library};
     if (previous) pinExistingAssets();
+  }
+  try {
+    cardBaseline = expandCards(snapshot, previousCards);
+  } catch (error) {
+    cardBaseline = null;
+    throw error;
   }
   libraryChanged = false;
   state = snapshot;

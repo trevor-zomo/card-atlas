@@ -38,6 +38,7 @@ from card_grading import (
     identify,
     identity_review,
     inbox,
+    library_state,
     local_reader,
     measurement_review,
     quick_review,
@@ -129,6 +130,7 @@ def make_handler(app: CardApp, check_host: bool = True,
              "/api/process": app.process, "/api/settings": app.change_settings}
     expected_token = (token or "").strip() or None
 
+    card_changes = library_state.CardChanges()
     session_key = secrets.token_bytes(32)
     session_seconds = 8 * 60 * 60
 
@@ -199,7 +201,11 @@ def make_handler(app: CardApp, check_host: bool = True,
                 if self._unchanged(f'"guide-{version}"', headers):
                     return
             else:
-                body = json.dumps(app.state(), separators=(",", ":")).encode()
+                state = app.state()
+                if base := self.headers.get("X-CardAtlas-Cards"):
+                    state = card_changes.encode(state, base)
+                    headers.update({"Vary": "Accept-Encoding, X-CardAtlas-Cards", "Cache-Control": "private, no-store"})
+                body = json.dumps(state, separators=(",", ":")).encode()
                 if compressed:
                     body = gzip.compress(body, compresslevel=1, mtime=0)
             if compressed:

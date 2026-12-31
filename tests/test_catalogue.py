@@ -45,6 +45,28 @@ def test_write_and_read_use_sqlite_and_mirror_csv(tmp_path: Path) -> None:
     assert catalogue.get_card(tmp_path, "missing") is None
 
 
+def test_catalogue_overwrite_only_writes_changed_slots_and_preserves_order(tmp_path):
+    path = tmp_path / "cards.csv"
+    cols, rows = _sample_rows()
+    capture.write_catalogue(path, cols, rows)
+    with contextlib.closing(sqlite3.connect(tmp_path / "cards.db")) as db:
+        db.executescript("""
+            CREATE TABLE changes (op TEXT, slot INTEGER);
+            CREATE TRIGGER track_edit AFTER UPDATE ON cards BEGIN INSERT INTO changes VALUES ('edit', new.seq); END;
+            CREATE TRIGGER track_add AFTER INSERT ON cards BEGIN INSERT INTO changes VALUES ('add', new.seq); END;
+            CREATE TRIGGER track_drop AFTER DELETE ON cards BEGIN INSERT INTO changes VALUES ('drop', old.seq); END;
+        """)
+        rows[1]["player"] = "Corrected"
+        capture.write_catalogue(path, cols, rows)
+        assert db.execute("SELECT * FROM changes").fetchall() == [("edit", 1)]
+        capture.write_catalogue(path, cols, rows[::-1] + rows[:1])
+        assert capture.read_catalogue(path) == (cols, rows[::-1] + rows[:1])
+        capture.write_catalogue(path, cols, rows[:1])
+        assert capture.read_catalogue(path) == (cols, rows[:1])
+        capture.write_catalogue(path, cols, [])
+        assert capture.read_catalogue(path) == (cols, [])
+
+
 def test_external_csv_edit_is_detected_and_reimported(tmp_path: Path) -> None:
     csv_path = tmp_path / "cards.csv"
     cols, rows = _sample_rows()

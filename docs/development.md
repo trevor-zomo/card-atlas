@@ -146,6 +146,10 @@ The benchmark copies the library into a temporary directory, stubs the scanner a
 
 When changing these paths, verify that checklist ranking and price selection agree with the saved scans. The database counts use a committed revision, so write price changes through `pricedb._price_transaction`. Build a new `prices.GradingOutlook` for every edited card or fee change. The collection ladder can show a lower quoted grade while the exact-grade comparison leaves a missing price blank.
 
+Large price databases can reuse a private guide and normalized checklist across launches. CardAtlas stores one replaceable pair per library under `~/Library/Caches/CardAtlas/guides` on macOS or `$XDG_CACHE_HOME/CardAtlas/guides` on other systems. Set `CARD_ATLAS_CACHE` to choose the parent of `guides`, including an empty temporary directory for a cold benchmark. You can delete these derived files while the app is closed. Missing, corrupt, incompatible or unwritable entries fall back to the source data. Increment `guide_cache.SCHEMA` when changing search normalization, price selection or the index format.
+
+The server reuses a display snapshot only while its catalogue, settings, guide and media stamps agree. Mutations still check the original records. Job and device state stays live. A browser can opt into incremental card lists by sending `X-CardAtlas-Cards: v1` on `GET /api/state`, then echoing the last `cards_token`. A delta contains the base token, complete ordered IDs and changed cards. A missing or outdated baseline gets a full list. Clients without this header keep the full response format.
+
 ---
 
 ## Browser Script & Visual UI Checks
