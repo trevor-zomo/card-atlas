@@ -76,13 +76,13 @@ _PROTECTED_POSTS = {"/api/upload/v1", "/api/upload/scans/v1", "/api/import/v1"}
 _SAVED_POSTS = {"/api/failed_scans/retry/v1", "/api/failed_scans/delete/v1"}
 
 
-def _accepts_gzip(header: str) -> bool:
-    """Use gzip only when the client explicitly accepts it with a positive weight."""
+def _encoding_quality(header: str, encoding: str) -> float:
+    """Use only an explicitly accepted encoding with a valid positive weight."""
     for item in header.split(","):
-        match = re.fullmatch(r"gzip(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I)
+        match = re.fullmatch(encoding + r"(?:\s*;\s*q\s*=\s*(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?", item.strip(), re.I)
         if match:
-            return float(match[1] or "1") > 0
-    return False
+            return float(match[1] or "1")
+    return 0.0
 
 
 def make_handler(app: CardApp, check_host: bool = True,
@@ -186,14 +186,19 @@ def make_handler(app: CardApp, check_host: bool = True,
             if self._unchanged(f'"{asset.digest}"', headers):
                 return
             body = asset.body
-            if asset.compressed is not None and _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", []))):
+            encodings = ",".join(self.headers.get_all("Accept-Encoding", []))
+            br, gz = _encoding_quality(encodings, "br"), _encoding_quality(encodings, "gzip")
+            if asset.brotli is not None and br > 0 and br >= gz:
+                body = asset.brotli
+                headers["Content-Encoding"] = "br"
+            elif asset.compressed is not None and gz > 0:
                 body = asset.compressed
                 headers["Content-Encoding"] = "gzip"
             self._send(body, asset.mime, headers=headers)
 
         def _snapshot(self, *, guide: bool) -> None:
             """Compress large library responses for the phone without caching mutable card state."""
-            compressed = _accepts_gzip(",".join(self.headers.get_all("Accept-Encoding", [])))
+            compressed = _encoding_quality(",".join(self.headers.get_all("Accept-Encoding", [])), "gzip") > 0
             headers = {"Vary": "Accept-Encoding", "Cache-Control": "private, no-cache"}
             if guide:
                 body, version = app.guide(compressed=compressed)

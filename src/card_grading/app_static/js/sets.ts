@@ -1,36 +1,39 @@
-// Use the inventory's canonical maker and number rules in Home, Sets and Cards.
-const makerKey = value => (value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
-const numberKey = value => String(value || "").trim().replace(/^#+/, "").toUpperCase();
-function setTitle(set) {
-  const label = nice(set.brand)
-    .replace(/\b(Nba|Nhl|Nfl|Mlb|Usfl|Ud|Sp|Spx\d+)\b/g, word => word.toUpperCase())
-    .replace(/\bSpx\b/g, "SPx").replace(/\bSkybox\b/g, "SkyBox").replace("Be A Player", "Be a Player");
-  return (set.year + " " + label).trim();
+interface MissingPrinting { card_number: string; player: string }
+interface CollectionSet extends GuideLabel {
+  cards: number;
+  have: number;
+  missing: MissingPrinting[];
+  doubles?: Record<string, number>;
+  unknown?: string[];
+  value?: string;
 }
-const setProgress = set => set.cards > 0 ? set.have / set.cards : -1;
-const setPercent = set => set.cards && set.have ? Math.min(100, Math.max(1, Math.floor(setProgress(set) * 100))) : 0;
+interface SetSubset { numbers?: Set<string>; ids?: Set<string>; label?: string }
 
-function browseSets(sets, search = "", order = "owned") {
+const setProgress = (set: CollectionSet) => set.cards > 0 ? set.have / set.cards : -1;
+const setPercent = (set: CollectionSet) => set.cards && set.have ? Math.min(100, Math.max(1, Math.floor(setProgress(set) * 100))) : 0;
+
+function browseSets(sets: CollectionSet[], search = "", order = "owned") {
   const words = search.toLowerCase().split(/\s+/).map(makerKey).filter(Boolean);
-  const byYear = (a, b) => setTitle(a).localeCompare(setTitle(b));
-  const compare = {
+  const byYear = (a: CollectionSet, b: CollectionSet) => setTitle(a).localeCompare(setTitle(b));
+  const choices: Record<string, (a: CollectionSet, b: CollectionSet) => number> = {
     year:byYear,
     progress:(a, b) => setProgress(b) - setProgress(a),
     value:(a, b) => Number(b.value || 0) - Number(a.value || 0)
-  }[order];
+  };
+  const compare = Object.hasOwn(choices, order) ? choices[order] : undefined;
   return sets.filter(set => {
     const key = makerKey(set.year + set.brand);
     return words.every(word => key.includes(word));
   }).sort((a, b) => (compare && compare(a, b)) || b.have - a.have || byYear(a, b));
 }
 
-function setPanel(set) {
+function setPanel(set: CollectionSet) {
   const name = setTitle(set), known = !!set.cards, percent = setPercent(set);
   const doubles = Object.entries(set.doubles || {});
   const extra = doubles.reduce((sum, [, count]) => sum + count - 1, 0);
   const unknown = set.unknown || [];
   const filter = {year:set.year, brand:set.brand, name};
-  const show = (label, subset) => h("button", {type:"button",
+  const show = (label: string, subset?: SetSubset) => h("button", {type:"button",
     onclick:() => showCards("", "", "", undefined, {...filter, ...subset})}, label);
   const actions = [show("Cards")];
   if (set.missing?.length) actions.push(h("button", {type:"button", className:"set-missing",
@@ -73,75 +76,14 @@ function renderSets() {
     "Clear search", () => { $("set-search").value = ""; renderSets(); $("set-search").focus(); }));
 }
 
-function missingCards(set, search) {
+function missingCards(set: CollectionSet, search: string) {
   const words = search.trim().toLowerCase().split(/\s+/).filter(word => word && word !== "#");
   return set.missing.filter(card => words.every(word => word.startsWith("#")
     ? numberKey(word) === numberKey(card.card_number)
     : (card.card_number + " " + card.player).toLowerCase().includes(word)));
 }
 
-// The guide includes sets with no holdings. Never add these to the collection totals.
-function guideTitle(set) {
-  const season = / (BASKETBALL|HOCKEY)$/i.test(set.brand) && /^\d{4}$/.test(set.year);
-  const year = season ? set.year + "–" + String(Number(set.year) + 1).slice(-2) : set.year;
-  const sport = / (BASEBALL|BASKETBALL|FOOTBALL|HOCKEY)$/i.test(set.brand) ? "" : " Baseball";
-  return setTitle({...set, year}) + sport;
-}
-
-function guideTerm(set, word) {
-  if (["fleerupdate", "collectorschoiceupdate"].includes(makerKey(set.brand)) && /^#?u-?\d{1,3}$/.test(word))
-    return word.replace(/^#?u-?/, "#u-");
-  if (set.year !== "1981" || !["toppsbasketball", "toppshockey"].includes(makerKey(set.brand))) return word;
-  const match = word.replaceAll("-", "").replace("mw", "m").match(/^#?(?:([emw])(\d{2,3})|(\d{2,3})([emw]))$/);
-  if (!match) return word;
-  const region = match[1] || match[4], number = Number(match[2] || match[3]);
-  return number >= 67 && number <= (region === "m" ? 110 : 132) ? "#" + region + number : word;
-}
-
-function guideNumbers(cards, number) {
-  // A checklist can file two printed #57s as 57A and 57B.
-  // Never make an exact number expand into an unrelated parallel or region.
-  const exact = [], shared = [];
-  const numeric = /^\d+$/.test(number);
-  const a = number + "A", b = number + "B", c = number + "C";
-  for (const card of cards) {
-    const key = numberKey(card.number);
-    if (key === number) exact.push(card);
-    else if (numeric && (key === a || key === b || key === c)) shared.push(card);
-  }
-  if (exact.length || shared.length < 2) return exact;
-  const keys = new Set(shared.map(card => numberKey(card.number)));
-  return keys.has(a) && keys.has(b) ? shared : [];
-}
-
-function browseGuide(sets, search, selected = null) {
-  const words = search.toLowerCase().split(/\s+/).filter(word => word && word !== "#");
-  if (!selected && !words.length && sets.length) return {index:true, rows:sets};
-  const needsTitle = !selected && words.some(word => !word.startsWith("#"));
-  const groups = (selected ? [selected] : sets).map(set => {
-    const key = needsTitle ? makerKey(guideTitle(set)) + (makerKey(set.brand).startsWith("opeechee") ? "opc" : "") : "";
-    const terms = words.filter(word => !needsTitle || word.startsWith("#") || !key.includes(makerKey(word)))
-      .map(word => guideTerm(set, word));
-    return {set, terms};
-  });
-  // A year, sport or maker opens the set index. A player or printed number searches across it.
-  const index = groups.filter(group => !group.terms.length);
-  if (!selected && index.length) return {index:true, rows:index.map(group => group.set)};
-  const rows = [];
-  for (const {set, terms} of groups) {
-    const numbers = new Set(terms.filter(word => word.startsWith("#")).map(numberKey));
-    if (numbers.size > 1) continue;
-    const names = terms.filter(word => !word.startsWith("#"));
-    const cards = numbers.size ? guideNumbers(set.cards, [...numbers][0]) : set.cards;
-    for (const card of cards) {
-      const title = names.length ? (card.number + " " + card.player).toLowerCase() : "";
-      if (names.every(word => title.includes(word))) rows.push({set, card});
-    }
-  }
-  return {index:false, rows};
-}
-
-function guidePrice(card, grade) {
+function guidePrice(card: GuideCard, grade: string) {
   const price = h("span", {className:"guide-price"}, card[grade] ? money(card[grade]) : "—");
   if (grade === "ungraded" && card.ungraded && card.ask_condition) {
     price.append(h("span", {className:"muted", title:"Sportlots asking price"}, card.ask_condition + " ask"));
@@ -150,10 +92,14 @@ function guidePrice(card, grade) {
 }
 
 // Revalidate on every open. Release the decoded lists shortly after leaving the guide.
-let guideRequest = 0, recentGuide = null, releaseGuideTimer;
+let guideRequest = 0, releaseGuideTimer: number | undefined;
+let recentGuide: Revalidated<Blob> | null = null;
+let guideClient: GuideClient | null = null;
 async function openGuide() {
   const dialog = $("guide"), search = $("guide-search"), grade = $("guide-grade");
   const list = $("guide-list"), count = $("guide-count"), request = ++guideRequest;
+  const library = state.home?.source?.key;
+  const current = () => dialog.open && request === guideRequest && library === state.home?.source?.key;
   search.value = "";
   search.placeholder = "Player, #number, year or sport";
   search.disabled = true;
@@ -162,73 +108,96 @@ async function openGuide() {
   count.textContent = "Loading checklists…";
   list.replaceChildren();
   if (!dialog.open) dialog.showModal();
-  let sets;
-  try {
-    const cache = {entry:recentGuide};
-    const guide = await requestJSON("/api/guide", {cache:"no-store"}, cache);
-    if (!dialog.open || request !== guideRequest) return;
-    if (!Array.isArray(guide?.sets)) throw new Error("Could not read the checklists.");
-    clearTimeout(releaseGuideTimer);
-    recentGuide = cache.entry;
-    sets = guide.sets;
-    if (!sets.length) {
-      count.textContent = "This library has no checklists yet.";
-      return;
-    }
-  } catch (error) {
-    if (!dialog.open || request !== guideRequest) return;
-    count.textContent = error.message;
+  function failed(error: unknown) {
+    if (!current()) return;
+    count.textContent = error instanceof Error ? error.message : "Could not read the checklists.";
+    search.disabled = true;
+    search.oninput = grade.onchange = $("guide-back").onclick = null;
     list.replaceChildren(h("button", {onclick:openGuide}, "Try again"));
+    recentGuide = null;
+    guideClient?.close();
+    guideClient = null;
+  }
+  try {
+    const cache: {entry: Revalidated<Blob> | null} = {entry:recentGuide};
+    const data = await requestJSON<Blob>("/api/guide", {cache:"no-store"}, cache, response => response.blob());
+    if (!current()) return;
+    clearTimeout(releaseGuideTimer);
+    if (guideClient?.data !== data) {
+      guideClient?.close();
+      guideClient = new GuideClient(data);
+    }
+    recentGuide = cache.entry;
+  } catch (error) {
+    failed(error);
     return;
   }
-  let selected = null, previous = "", previousTop = 0;
-  function choose(set) {
+  const client: GuideClient = guideClient;
+  let selected: GuideHeader | null = null, previous = "", previousTop = 0, serial = 0;
+  function choose(set: GuideHeader | null) {
     if (set) { previous = search.value; previousTop = list.scrollTop; }
     selected = set;
     $("guide-scope").hidden = !set;
     $("guide-set").textContent = set ? guideTitle(set) : "";
     search.value = set ? "" : previous;
     search.placeholder = set ? "Player or #number" : "Player, #number, year or sport";
-    render();
-    if (!set) list.scrollTop = previousTop;
+    render(set ? 0 : previousTop);
   }
-  function render() {
-    const {index, rows} = browseGuide(sets, search.value, selected);
-    grade.hidden = index || !rows.length;
-    count.textContent = index ? rows.length + (rows.length === 1 ? " set" : " sets") + " · " +
-      cardsOf(rows.reduce((sum, set) => sum + set.cards.length, 0)) : cardsOf(rows.length) + " · USD";
-    list.replaceChildren();
-    list.scrollTop = 0;
-    if (!rows.length) list.append(h("p", {className:"muted"}, "No matches. Try a name or an exact number like #18."));
-    if (index) {
-      for (const set of rows) list.append(h("button", {className:"guide-row", onclick:() => choose(set)},
-        h("span", {}, guideTitle(set)), h("span", {className:"muted"}, cardsOf(set.cards.length) + " ›")));
-      return;
-    }
-    let shown = 0;
-    const more = h("button", {className:"wide", onclick:appendRows}, "Show more");
-    function appendRows() {
-      more.remove();
-      for (const {set, card} of rows.slice(shown, shown + 80)) {
-        list.append(h("div", {className:"guide-row"},
-          h("div", {}, h("b", {}, "#" + card.number + "  " + nice(card.player)),
-            !selected && h("div", {className:"muted"}, guideTitle(set))),
-          guidePrice(card, grade.value)));
-        shown++;
+  async function render(top = 0) {
+    const ticket = ++serial, query = search.value, shown: GuideCard[] = [];
+    const active = () => current() && ticket === serial;
+    grade.onchange = null;
+    const more = h("button", {className:"wide", onclick:() => page(shown.length)}, "Show more");
+    async function page(offset: number) {
+      more.disabled = true;
+      try {
+        const result = await client.page({query, selected:selected?.id ?? null, offset});
+        if (!active()) return;
+        const {index, rows, total} = result;
+        if (!offset) {
+          list.replaceChildren();
+          list.scrollTop = 0;
+          grade.hidden = index || !total;
+          if (!rows.length && !selected && !query) {
+            count.textContent = "This library has no checklists yet.";
+            return;
+          }
+          search.disabled = false;
+          count.textContent = index ? rows.length + (rows.length === 1 ? " set" : " sets") + " · " +
+            cardsOf(total) : cardsOf(total) + " · USD";
+          if (!rows.length) list.append(h("p", {className:"muted"}, "No matches. Try a name or an exact number like #18."));
+        }
+        if (index) {
+          for (const set of rows) list.append(h("button", {className:"guide-row", onclick:() => choose(set)},
+            h("span", {}, guideTitle(set)), h("span", {className:"muted"}, cardsOf(set.count) + " ›")));
+          list.scrollTop = top;
+          return;
+        }
+        more.remove();
+        for (const {set, card} of rows) {
+          shown.push(card);
+          list.append(h("div", {className:"guide-row"},
+            h("div", {}, h("b", {}, "#" + card.number + "  " + nice(card.player)),
+              !selected && h("div", {className:"muted"}, guideTitle(set))),
+            guidePrice(card, grade.value)));
+        }
+        more.disabled = false;
+        if (shown.length < total) list.append(more);
+        grade.onchange = () => {
+          list.querySelectorAll(".guide-price").forEach((node, i) => {
+            const card = shown[i];
+            if (card) node.replaceWith(guidePrice(card, grade.value));
+          });
+        };
+      } catch (error) {
+        if (active()) failed(error);
       }
-      if (shown < rows.length) list.append(more);
     }
-    appendRows();
-    grade.onchange = () => {
-      list.querySelectorAll(".guide-price").forEach((node, i) => {
-        node.replaceWith(guidePrice(rows[i].card, grade.value));
-      });
-    };
+    await page(0);
   }
   $("guide-back").onclick = () => choose(null);
-  search.disabled = false;
-  search.oninput = render;
-  render();
+  search.oninput = () => render();
+  await render();
 }
 
 $("guide-open").onclick = openGuide;
@@ -236,17 +205,21 @@ $("guide-close").onclick = () => $("guide").close();
 $("guide").onclose = () => {
   guideRequest++;
   clearTimeout(releaseGuideTimer);
-  releaseGuideTimer = setTimeout(() => { recentGuide = null; }, 60_000);
+  releaseGuideTimer = setTimeout(() => {
+    recentGuide = null;
+    guideClient?.close();
+    guideClient = null;
+  }, 60_000);
   $("guide-search").oninput = $("guide-grade").onchange = $("guide-back").onclick = null;
   $("guide-list").replaceChildren();
 };
 
-function showMissing(set) {
+function showMissing(set: CollectionSet) {
   $("missingtitle").textContent = setTitle(set);
   const search = $("missing-search");
   search.value = "";
-  let matches;
-  search.oninput = () => {
+  let matches: MissingPrinting[] = [];
+  const filterMissing = () => {
     matches = missingCards(set, search.value);
     const filtered = matches.length !== set.missing.length;
     $("missing-count").textContent = (filtered ? matches.length + " of " : "") + cardsOf(set.missing.length) + " missing";
@@ -258,7 +231,8 @@ function showMissing(set) {
     $("missingcopy").textContent = filtered ? "Copy matches" : "Copy list";
     $("missingsave").textContent = filtered ? "Save matches" : "Save CSV";
   };
-  search.oninput();
+  search.oninput = filterMissing;
+  filterMissing();
   $("missingcopy").onclick = async () => {
     // Answer in the dialog: the page's own messages lie under it. A page that was opened from another device over plain
     // http has no clipboard. There the selected list can still be copied.
@@ -271,7 +245,7 @@ function showMissing(set) {
     $("missing-note").textContent = copied ? "Copied" : "List selected. Use Copy to copy it.";
   };
   $("missingsave").onclick = () => {
-    const cell = text => '"' + String(text ?? "").replaceAll('"', '""') + '"';
+    const cell = (text: string) => '"' + String(text ?? "").replaceAll('"', '""') + '"';
     const rows = matches.map(card => cell(card.card_number) + "," + cell(card.player));
     const file = new Blob(["card_number,player\n" + rows.join("\n") + "\n"], {type:"text/csv"});
     const slug = (set.year + "-" + set.brand).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");

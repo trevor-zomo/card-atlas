@@ -1,10 +1,13 @@
 {
   "scripts": [
+    "feature-files.ts",
+    "guide-search.ts",
+    "guide-client.ts",
     "snapshot.ts",
     "core.js",
     "progress.ts",
     "home.js",
-    "sets.js",
+    "sets.ts",
     "views.js",
     "saved-pilot.js",
     "inspection.ts",
@@ -44,5 +47,12 @@
     "organize.css",
     "cover.css",
     "decisions.css"
-  ]
+  ],
+  "workers": {
+    "guide-worker": [
+      "guide-search.ts",
+      "guide-worker.ts"
+    ]
+  },
+  "features": {}
 }

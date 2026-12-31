@@ -1518,7 +1518,10 @@ def test_static_assets_and_traversal_guard(server):
 def test_web_assets_revalidate_and_negotiate_compression(server):
     with urllib.request.urlopen(server + "/") as response:
         paths = re.findall(r'(?:src|href)="(/static/[^"]+)"', response.read().decode())
-    for path in ["/", *paths]:
+    with urllib.request.urlopen(server + next(p for p in paths if p.endswith(".js"))) as response:
+        lazy = re.findall(r"/static/[a-z-]+\.[a-f0-9]{16}\.js", response.read().decode())
+        assert any(path.startswith("/static/guide-worker.") for path in lazy)
+    for path in ["/", *paths, *lazy]:
         url = server + path
         immutable = path.endswith((".js", ".css"))
         cache = "public, max-age=31536000, immutable" if immutable else "no-cache"
@@ -1528,7 +1531,7 @@ def test_web_assets_revalidate_and_negotiate_compression(server):
             assert tag == f'W/"{hashlib.sha256(body).hexdigest()}"'
             assert plain.headers["Cache-Control"] == cache
             assert "Content-Encoding" not in plain.headers
-        headers = {"Accept-Encoding": "br, GZip; q=0.8"}
+        headers = {"Accept-Encoding": "br;q=0.4, GZip; q=0.8"}
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers)) as encoded:
             packed = encoded.read()
             assert int(encoded.headers["Content-Length"]) == len(packed)
@@ -1539,6 +1542,14 @@ def test_web_assets_revalidate_and_negotiate_compression(server):
                 assert encoded.headers["Content-Encoding"] == "gzip"
                 assert encoded.headers["Vary"] == "Accept-Encoding"
                 assert gzip.decompress(packed) == body and len(packed) < len(body)
+        if not path.endswith(".svg"):
+            filename = re.sub(r"\.[a-f0-9]{16}\.", ".", Path(path).name) if immutable else "index.html"
+            for offered in ("br", "gzip, br", "Br;q=1, gzip;q=0.2"):
+                req = urllib.request.Request(url, headers={"Accept-Encoding": offered})
+                with urllib.request.urlopen(req) as encoded:
+                    assert encoded.headers["Content-Encoding"] == "br" and encoded.headers["ETag"] == tag
+                    assert encoded.headers["Vary"] == "Accept-Encoding"
+                    assert encoded.read() == (app.STATIC_DIR / "compiled" / (filename + ".br")).read_bytes()
         headers["If-None-Match"] = f'"old", {tag.removeprefix("W/")}'
         with pytest.raises(urllib.error.HTTPError) as unchanged:
             urllib.request.urlopen(urllib.request.Request(url, headers=headers))

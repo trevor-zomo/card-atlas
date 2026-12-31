@@ -1,7 +1,15 @@
 {
-  "source": "62aefcce66b2cb19a9f90b776ec7cc6a3d789c3d14bbd6407dbbcdefaabd01ae",
+  "source": "79c800fee39cb695a2b8fc2ce97231da181418d534596f5a5fc87b0ccc6029d7",
   "assets": {
-    "app.js": "931559595efd9f29e6c7b7c787bc021c27780fee4c0e3abf950f151f67f2ee05",
+    "guide-worker.js": "3c51ae4c02394234f82a9d577a7f929f07929782889842690720e325de70e68d",
+    "app.js": "4e4c3f08789c6f141a0f29def2e189aa7c75bdc848c62e74cd58b1b71d142724",
     "app.css": "63c134b7d188c9db331b0ce51576f20346bdd4903d40c9794dbf148af5b0f7b9"
-  }
+  },
+  "brotli": {
+    "guide-worker.js": "3b8d8b8bd2b1c71ac452b5c8b9955ec57124f9edaa0cd25c66043abf71b6854c",
+    "app.js": "fe28f7315b4b03e51caf34bb4d797ed9f8627cb4607b99fcd55c4dd9c25d094d",
+    "app.css": "d0076a3a9acb15267052ccac6219147c027d58df91c2bb82e03700f23ec875cd",
+    "index.html": "7c31da10f2f9bb4a5837700dfd852c71aa0ed57d2d5f88764bd73403ce58093b"
+  },
+  "page": "8947b01e48b53152a9c768f409f006142067495ffe59362c1bc3f4d2df745b5c"
 }

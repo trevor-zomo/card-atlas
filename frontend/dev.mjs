@@ -50,7 +50,7 @@ const watchers = [];
 try {
   watchers.push(watch(source, (_, name) => changed(name, /^(index\.html|cards\.svg|.*\.css)$/)));
   watchers.push(watch(join(source, "js"), (_, name) => changed(name, /\.(js|ts)$/)));
-  watchers.push(watch(import.meta.dir, (_, name) => changed(name, /^(entries\.json|tsconfig\.json|reload\.js)$/)));
+  watchers.push(watch(import.meta.dir, (_, name) => changed(name, /^(entries\.json|tsconfig\.json|browser\.d\.ts|reload\.js)$/)));
   publish();
   const child = Bun.spawn([python, "scripts/pretend_server.py", "--demo", "--auto", "off",
     "--port", String(port), "--web-dev", work], { cwd: root, stdout: "inherit", stderr: "inherit" });

@@ -182,7 +182,7 @@ async function api(path, body, method) {
   if (path === "/api/state" && !opts.method) opts.headers = {"X-CardAtlas-Cards":cardBaseline?.token ?? "v1"};
   return requestJSON(path, opts);
 }
-async function requestJSON(path, opts, cache = null) {
+async function requestJSON(path, opts, cache = null, decode = null) {
   // Feeder passes use a one-shot request. Only the confirmation handler may
   // submit one. Never follow a redirect or replay a pass after signing in.
   const once = opts.redirect === "error";
@@ -226,7 +226,8 @@ async function requestJSON(path, opts, cache = null) {
     checkLibrary();
     return previous.data;
   }
-  const data = await response.json().catch(() => ({ error: response.statusText }));
+  const data = response.ok && decode ? await decode(response) :
+    await response.json().catch(() => ({ error: response.statusText }));
   checkLibrary();
   // Check the listener before publishing even a terminal job or accepting its capabilities.
   if (session && response.ok && (path === "/api/jobs" || path === "/api/ping") &&
@@ -742,12 +743,6 @@ function setAsideReason(card) {
 }
 const unverifiedStack = "Stack position unverified";
 const place = card => card.load_place ? `card ${card.load_place} of ${card.load_size}` : "";
-// A name as it is written: the catalogue keeps players, makers and teams in capitals ("JOHN O'DONOGHUE")
-const nice = text => String(text || "").toLowerCase()
-  .replace(/(^|[\s\-\/.(&'])([a-z])/g, (all, before, letter) => before + letter.toUpperCase())
-  .replace(/\bMc([a-z])/g, (all, letter) => "Mc" + letter.toUpperCase())
-  .replace(/'S\b/g, "'s")
-  .replace(/\b(Ii|Iii|Iv|Mvp|Rbi|Era|Tcg|Psa|Usa)\b/g, word => word.toUpperCase());
 const estimate = card => "≤" + card.scan_grade;
 // how many of the front's four corners a scan showed; nothing for a card that was not measured
 const cornersSeen = card => card.corners_seen === "" || card.corners_seen == null ? "" : `${card.corners_seen} of 4 front corners seen`;

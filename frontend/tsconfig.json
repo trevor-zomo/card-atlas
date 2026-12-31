@@ -8,5 +8,5 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["../src/card_grading/app_static/js/**/*.ts"]
+  "include": ["browser.d.ts", "../src/card_grading/app_static/js/**/*.ts"]
 }

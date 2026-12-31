@@ -46,18 +46,20 @@ CardAtlas is a **single-server, multi-client** local-first architecture:
 
 ### Web Frontend (`src/card_grading/app_static/`)
 
-The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled script, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
+The web app uses JavaScript, TypeScript and CSS. The Python package ships the HTML template, icon, compiled scripts, stylesheet and a manifest. The same package runs on desktops and in the NAS image without a JavaScript runtime.
 
 Install the Python development dependencies below and Bun 1.5. The build uses Bun's built-in tools and has no third-party JavaScript dependencies. From the repository root, run `bun run dev` and open `http://127.0.0.1:8770`. Choose another port with `bun run dev --port 8771`.
 
 The development command starts a loopback-only copy of the pretend server with fictional cards, simulated scanner and models, and automatic jobs off. Set `PYTHON` to select a different interpreter from the repository's virtual environment. CSS edits keep the current page and form inputs. Script, template and icon changes reload the page. A failed build prints diagnostics and keeps the last working build. Ctrl+C removes the temporary library and build files.
 
-1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each new script or stylesheet once in `frontend/entries.json`. Scripts share a browser scope and run in the listed order. The first typed helpers in `js/progress.ts` consume scan and work progress from Python.
+1. Edit the sources in `src/card_grading/app_static/`. Keep the neutral surfaces and indigo accent defined in `styles.css`. List each page script or stylesheet once in `frontend/entries.json`. Page scripts share a browser scope and run in the listed order. A worker runs in its own scope and can include shared pure functions. The browser contracts for the typed modules live in `frontend/browser.d.ts`.
 2. Run `bun run typecheck` for a quick TypeScript check. Run `bun run build` to type-check, minify and precompress both assets. The development server builds in a temporary folder, so this step is needed to update the shipped files.
 3. Run `bun run test` to reproduce the build in memory, compare the outputs and load the compiled page against the demo. Run `bun run test:node` for the independent Node check. The Python browser tests exercise both runtimes when available.
-4. Include the two `.gz` files and `manifest.json` in `app_static/compiled/` with any source changes that affect them. The Node harness checks the source fingerprint in CI. Restart an ordinary Python server to pick up a new build.
+4. Include the generated `.gz`, `.br` and `manifest.json` files in `app_static/compiled/` with source changes that affect them. The Node harness checks the source fingerprint and compression parity in CI. Restart an ordinary Python server to pick up a new build.
 
-The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. Gzip-capable clients receive compressed HTML, JavaScript and CSS. The Python server can also send the original bytes.
+The server validates the files before serving the page. Script and stylesheet URLs include content hashes and can be cached for a year. The HTML and icon revalidate on visits. The server negotiates Brotli or gzip for the built files and retains the original bytes for clients that decline compression.
+
+The guide makes the authenticated request on the page and passes the response blob to a dedicated worker. The worker parses the lists, searches them and returns up to 80 matching cards at a time. A browser that cannot start a worker uses the same search implementation on the page. Reopening revalidates the guide before reuse. Closing it schedules release of both the decoded guide and its worker after one minute.
 
 The precision, recovery and severity report exporters also embed their own scripts and styles into standalone HTML. Keep those files in the Python package. The web server exposes only the compiled bundles, icon and page.
 

@@ -2920,6 +2920,33 @@ function checkGuideTitles(run) {
   }
   await settled();
   if (sample && !errors.length) {
+    const compiled = name => fs.readFileSync(path.join(staticDir, "compiled", name));
+    const manifest = JSON.parse(compiled("manifest.json"));
+    for (const name of Object.keys(manifest.assets)) {
+      const zlib = require("node:zlib");
+      assert.ok(zlib.brotliDecompressSync(compiled(name + ".br")).equals(zlib.gunzipSync(compiled(name + ".gz"))));
+    }
+    const workerOutput = [];
+    const worker = vm.createContext({postMessage:message => workerOutput.push(message)});
+    const workerScript = require("node:zlib").gunzipSync(compiled("guide-worker.js.gz")).toString();
+    vm.runInContext(workerScript, worker);
+    const guideBlob = new Blob([JSON.stringify({sets:[{year:"1980",brand:"TOPPS",
+      cards:Array.from({length:90},(_,n)=>({number:String(n+1),player:"TEST ATHLETE",ungraded:"1.20"}))}]})]);
+    const client = new (vm.runInContext("GuideClient",page))(guideBlob);
+    let id=0;
+    for (const [query, selected, offset] of [["",null,0],["athlete",null,0],["athlete",null,80],["#80",0,0]]) {
+      const payload = {query,selected,offset,id:++id};
+      await worker.onmessage({data:id === 1 ? {...payload,data:guideBlob} : payload});
+      const actual = workerOutput.shift();
+      assert.equal(actual.id, id);
+      assert.equal(JSON.stringify(actual.page), JSON.stringify(await client.page(payload)));
+      assert.equal(actual.page.rows.length, [1,80,10,1][id-1]);
+      if (!actual.page.index) assert.equal("cards" in actual.page.rows[0].set, false);
+    }
+    client.close();
+    await assert.rejects(client.page({query:"",selected:null,offset:0}));
+    await worker.onmessage({data:{id:5,data:new Blob(["{"]),query:"",selected:null,offset:0}});
+    assert.equal(workerOutput.shift().error, "Could not read the checklists.");
     // Server responses can race optimistic edits, removals and a library change.
     const expand = vm.runInContext("expandCards",page);
     const first = {library:"A",home:{source:{key:"one"}},cards_token:"v1-"+"a".repeat(64),
