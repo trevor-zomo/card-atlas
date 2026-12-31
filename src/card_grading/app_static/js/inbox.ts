@@ -1,15 +1,43 @@
+interface FlowState {
+  name: "inbox" | "storage"; page: string; displayed: string; serial: number; busy: boolean;
+  receipt?: {id?: string; message: string} | null;
+  refresh(): void;
+}
+interface InboxFlow extends FlowState {
+  name: "inbox"; scope: string; filter: string; preferred?: string; focus?: string;
+}
+interface StorageFlow extends FlowState {
+  name: "storage"; options: StorageOptions; stack: [string, StorageOptions, number][];
+}
+interface ReviewReply {
+  activity_id?: string; changed?: number; price?: string | number; to_confirm?: number;
+}
+interface ReviewSource extends SharedScan {
+  version: string; quick?: Printing; clue?: Printing; check_pair?: boolean; warning?: string;
+  front_rotation?: number; back_rotation?: number;
+}
+interface ReviewEvidence {
+  card: CardView; pending: IdentityItem; kind: string; shared: boolean; serial: number;
+  evidence: HTMLElement; reason: HTMLElement; full: HTMLButtonElement; note: HTMLElement;
+}
+interface LoadGroup {
+  cards: CardView[]; title: string; count?: number | "—"; note?: string; side?: ScanFace;
+}
+type LoadGroups = Record<string, LoadGroup> & Record<"captured" | "added" | "identified" |
+  "priced" | "held" | "rescan" | "protected" | "artifacts", LoadGroup>;
+
 // Shared by Home, the import receipt, and the box walk. Only the server decides which checks remain.
-const cardsFor = ids => {
+const cardsFor = (ids: string[]) => {
   const cards = centerCards();
-  return ids.map(id => cards.get(id)).filter(Boolean);
+  return ids.map(id => cards.get(id)).filter(card => card !== undefined);
 };
-const loadName = load => [load.batch || "Import", load.scanned_at && centerTime(load.scanned_at),
+const loadName = (load: IntakeLoad) => [load.batch || "Import", load.scanned_at && centerTime(load.scanned_at),
   load.first_card_id || load.card_ids[0]].filter(Boolean).join(" · ");
-const itemsInLoad = load => {
+const itemsInLoad = (load?: IntakeLoad | null) => {
   const ids = load && new Set(load.card_ids);
   return (state.home?.inbox?.items || []).filter(item => !ids || ids.has(item.card_id));
 };
-const receiptLine = load => {
+const receiptLine = (load: IntakeLoad) => {
   const left = itemsInLoad(load).length;
   return [cardsOf(load.added) + " added", load.linked && load.linked + " linked", load.removed && load.removed + " removed",
     load.matches && load.matches + " to match", load.identified + " identified", load.priced + " priced", left && left + " to review",
@@ -17,44 +45,46 @@ const receiptLine = load => {
     load.coverage?.inspect.length && load.coverage.inspect.length + " to inspect",
     load.coverage?.rescan.length && load.coverage.rescan.length + " with rescan advice"].filter(Boolean).join(" · ");
 };
-const reviewNames = {pair:"Check scan pair", match:"Match rescan", quality:"Check scan quality", identity:"Check identity",
+const reviewNames: Record<string, string> = {pair:"Check scan pair", match:"Match rescan", quality:"Check scan quality", identity:"Check identity",
   duplicate:"Compare copies", rescan:"Rescan this copy", suggested:"Confirm suggestion", waiting:"Identify card",
   missing:"Add missing side", later:"Saved for later"};
-const reviewName = kind => reviewNames[kind] || "Review card";
-const groupNames = {pair:"Scan conflicts", match:"Rescan matches", quality:"Scan quality", identity:"Uncertain identities",
+const reviewName = (kind: string) => reviewNames[kind] || "Review card";
+const groupNames: Record<string, string> = {pair:"Scan conflicts", match:"Rescan matches", quality:"Scan quality", identity:"Uncertain identities",
   duplicate:"Possible duplicates", rescan:"Urgent rescans", suggested:"Suggested identities", waiting:"Unread cards",
   missing:"Missing sides", later:"Saved for later"};
 
-function showCardGroup(ids, label, sort = "scan") {
+function showCardGroup(ids: string[], label: string, sort = "scan") {
   if (inboxDialog.open) inboxDialog.close();
   if (storageDialog.open) storageDialog.close();
   if (selected) closeDetail();
   showCards("", "", "", sort, {ids:new Set(ids), label, added:true});
 }
 
-function scanPair(card, compact = false) {
+function scanPair(card: RepairScan, compact = false) {
   const options = {readOnly:true, compact};
   return h("div", {className:"repair-pair find-pair"}, repairFace(card,"front",options), repairFace(card,"back",options));
 }
 
 // Mutation acknowledgements and a following read have different failure modes.
 // Preserve the receipt if the server saved the change but the connection dropped on refresh.
-function flowNote(flow, text, id) {
+function flowNote(flow: FlowState, text: string, id?: string) {
   const key = flow.name + "-note";
   collectionNote(key, text);
-  if (id) $(key).append(centerButton("Undo", () => saveFlow(flow,
+  if (id) $(key).append(centerButton("Undo", () => saveFlow<ReviewReply>(flow,
     () => api("/api/activity/undo",{id}), () => "Undone. The previous details are restored.")));
 }
 
-async function saveFlow(flow, write, success) {
+async function saveFlow<T extends ReviewReply>(
+  flow: FlowState, write: () => Promise<T>, success: (reply: T) => string | void
+): Promise<void> {
   if (flow.busy || secondClick) return;
   if (disconnected()) return flowNote(flow,"Reconnect to save changes.");
   flow.busy = true;
   const dialog = (flow === storageFlow ? storageDialog : inboxDialog);
-  const controls = [...dialog.querySelectorAll("button, input, select")].filter(c => !c.disabled);
+  const controls = [...dialog.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>("button, input, select")].filter(c => !c.disabled);
   controls.forEach(c => { c.disabled = true; });
   flowNote(flow, "Saving…");
-  let saved = false, result, message;
+  let saved = false, result: T | undefined, message: string | void = undefined;
   try {
     result = await write();
     refreshPending = saved = true;
@@ -70,16 +100,16 @@ async function saveFlow(flow, write, success) {
     if (saved) {
       pollErrors = Math.max(pollErrors,3);
       renderConnection();
-      flow.receipt = {message:message || "Saved.",id:result.activity_id};
+      flow.receipt = {message:message || "Saved.",id:result?.activity_id};
     }
     if (!dialog.open) return;
-    flowNote(flow, saved ? "Saved. Reload to see the updated library." : error.message);
+    flowNote(flow, saved ? "Saved. Reload to see the updated library." : errorMessage(error));
     $(flow.name + "-note").append(centerButton("Reload", async () => {
       try {
         await refresh();
         if (!saved && flow.page === "move") return reloadMove();
         if (!saved) flowNote(flow,"");
-      } catch (e) { flowNote(flow,e.message); }
+      } catch (e) { flowNote(flow,errorMessage(e)); }
     }));
   } finally {
     controls.forEach(c => { c.disabled = false; });
@@ -89,7 +119,7 @@ async function saveFlow(flow, write, success) {
   }
 }
 
-function recoveredReceipt(flow) {
+function recoveredReceipt(flow: FlowState) {
   if (!flow.receipt || disconnected()) return;
   const {message,id} = flow.receipt;
   flow.receipt = null;
@@ -97,7 +127,7 @@ function recoveredReceipt(flow) {
 }
 
 const inboxDialog = $("inbox-dialog");
-const reviewFlow = {name:"inbox", page:"groups", scope:"", filter:"", busy:false, displayed:"", serial:0,
+const reviewFlow: InboxFlow = {name:"inbox", page:"groups", scope:"", filter:"", busy:false, displayed:"", serial:0,
   refresh:refreshInbox};
 
 function openInbox(page = "groups", scope = "", filter = "", preferred = "") {
@@ -116,7 +146,7 @@ function pauseInbox() {
   if (reviewFlow.page !== "review" || !focus || !inbox || disconnected() ||
       (scope === inbox.resume && filter === (inbox.resume_group || "") && card === (inbox.resume_card || "")))
     return inboxDialog.close();
-  return saveFlow(reviewFlow, () => api("/api/inbox", {action:"pause", library_key:state.home.source.key,
+  return saveFlow<ReviewReply>(reviewFlow, () => api("/api/inbox", {action:"pause", library_key:state.home.source.key,
     load_id:scope, group:filter, card_id:card, version:inbox.resume_version}), () => { inboxDialog.close(); toast("Review paused."); });
 }
 
@@ -129,7 +159,7 @@ function refreshInbox() {
   recoveredReceipt(reviewFlow);
   if (!inbox) return inboxDialog.close();
   const {scope, page, filter} = reviewFlow;
-  const load = scope && state.home.loads.find(item => item.id === scope);
+  const load = scope ? state.home.loads.find(item => item.id === scope) ?? null : null;
   const body = $("inbox-body"), actions = $("inbox-actions");
   const items = itemsInLoad(load);
   const list = items.filter(i => filter === "later" ? i.later : !i.later && (!filter || i.kind === filter));
@@ -154,7 +184,7 @@ function refreshInbox() {
   actions.replaceChildren();
   body.scrollTop = 0;
   $("inbox-title").textContent = {history:"Import history",receipt:"Import summary",evidence:"Import details",groups:"Review inbox",
-    review:filter ? groupNames[filter] : load ? "Review import" : "Review inbox"}[page];
+    review:filter ? groupNames[filter] : load ? "Review import" : "Review inbox"}[page] || "Review inbox";
   $("inbox-close").textContent = page === "review" && current && !disconnected() ? "Pause" : "Done";
   if (scope && !load) {
     body.append(centerText("This import is no longer available."), centerButton("Import history", () => openInbox("history")));
@@ -162,7 +192,7 @@ function refreshInbox() {
     savedLoads(body);
     const cards = centerCards();
     for (const entry of state.home.loads) {
-      const first = cards.get(entry.card_ids[0]);
+      const first = entry.card_ids.length ? cards.get(entry.card_ids[0]!) : undefined;
       body.append(h("button", {type:"button",className:"change-row import-row", onclick:() => openInbox("receipt",entry.id)},
         first?.front_file ? h("img", {alt:"",loading:"lazy",src:imageUrl(first,"front",140)}) : collectionIcon("history"),
         h("span", {className:"change-copy"}, h("strong", {}, loadName(entry)), h("small", {}, receiptLine(entry))),
@@ -193,7 +223,7 @@ function refreshInbox() {
   actions.hidden = !actions.children.length;
 }
 
-function reviewGroups(body,actions,load,items) {
+function reviewGroups(body: HTMLElement, actions: HTMLElement, load: IntakeLoad | null, items: InboxEntry[]) {
   const available = items.filter(i => !i.later);
   body.append(h("h3", {}, items.length ? cardsOf(items.length) + " to review" : "You’re caught up"),
     centerText(load ? loadName(load) : "Each card appears once. Resolving a check can reveal another step for the same copy."));
@@ -212,17 +242,17 @@ function reviewGroups(body,actions,load,items) {
 // and timestamps can repeat, so never attach a failed attempt to a nearby load.
 function interruptedImport() {
   const job = state.jobs?.scan;
-  return ["scan","upload","import"].includes(job?.kind) && (job.state === "failed" || job.step === "stopped") ? job : null;
+  return job && ["scan","upload","import"].includes(job.kind) && (job.state === "failed" || job.step === "stopped") ? job : null;
 }
 
-function savedLoads(body) {
+function savedLoads(body: HTMLElement) {
   const saved = state.failed_scans || [], stopped = interruptedImport();
   if (!saved.length && !stopped) return;
   const block = h("section", {className:"load-recovery"}, h("h3", {}, "Failed or interrupted imports"));
   if (stopped) block.append(centerText((stopped.step === "stopped" ? "Stopped" : "Failed") + " · " +
     (jobMessage(stopped) || stopped.name)));
   if (saved.length) {
-    const total = field => saved.reduce((sum, item) => sum + (item[field] || 0), 0);
+    const total = (field: "pages" | "incomplete" | "unassigned" | "missing") => saved.reduce((sum, item) => sum + (item[field] || 0), 0);
     const counts = savedScanCounts({pages:total("pages"), incomplete:total("incomplete"),
       unassigned:total("unassigned"), missing:total("missing")});
     block.append(centerText(saved.length + (saved.length === 1 ? " saved load" : " saved loads") + " · " +
@@ -243,14 +273,14 @@ function savedLoads(body) {
 
 // Keep the rows behind each count in receipt order. Only Captures includes
 // linked passes and unresolved matches. Unknown coverage is never 0 of 4.
-function loadGroups(load,items) {
+function loadGroups(load: IntakeLoad, items: InboxEntry[]) {
   const captures = cardsFor(load.card_ids), added = captures.filter(c => !isRescan(c));
   const pending = new Set((state.identity_queue?.items || []).map(i => i.card_id));
   const checks = new Map(items.map(i => [i.card_id,i]));
   const loose = added.filter(c => !c.protection);
   const reviewed = loose.filter(c => load.artifact_reviews?.[c.card_id]);
-  const flagged = reviewed.filter(c => Object.values(load.artifact_reviews[c.card_id]).some(Boolean));
-  const groups = {
+  const flagged = reviewed.filter(c => Object.values(load.artifact_reviews?.[c.card_id] || {}).some(Boolean));
+  const groups: LoadGroups = {
     captured:{title:"Captures", cards:captures, count:load.captured},
     added:{title:"Cards added", cards:added},
     identified:{title:"Identified", cards:added.filter(c => !pending.has(c.card_id))},
@@ -271,7 +301,7 @@ function loadGroups(load,items) {
   const coverage = load.coverage;
   if (coverage) {
     // Select only surviving copies from this receipt, in feeder order.
-    const selectedCards = ids => {
+    const selectedCards = (ids: string[]) => {
       const selected = new Set(ids);
       return added.filter(c => selected.has(c.card_id));
     };
@@ -283,7 +313,7 @@ function loadGroups(load,items) {
       note:"Each counts separately until linked. Resolve any scan or identity check before comparing copies."};
     groups.backing = {title:"Incomplete backing", cards:loose.filter(c => {
       const n = coverage.backing[c.card_id];
-      return Number.isInteger(n) && n >= 0 && n < 8;
+      return typeof n === "number" && Number.isInteger(n) && n >= 0 && n < 8;
     }),
       note:"Fewer than eight corners have 0.5 mm of confirmed backing and a clear crop. Check the original pages."};
     groups.unverified = {title:"Backing unknown", cards:selectedCards(coverage.unverified),
@@ -292,20 +322,20 @@ function loadGroups(load,items) {
       note:"Inspect the original pages before deciding whether another capture would help."};
   }
   for (const side of SCAN_FACES) {
-    const measured = c => savedTips(c,side);
-    for (const [name,label,test] of /** @type {const} */ ([
-      ["all","All four corners", n => n === 4],
-      ["missing","Missing corners", n => n !== null && n < 4],
-      ["unknown","Unknown coverage", n => n === null]
-    ])) groups[side + "-" + name] = {title:nice(side) + " · " + label, side, cards:loose.filter(c => test(measured(c)))};
+    const measured = (c: CardView) => savedTips(c,side);
+    for (const [name,label,test] of [
+      ["all","All four corners", (n: number | null) => n === 4],
+      ["missing","Missing corners", (n: number | null) => n !== null && n < 4],
+      ["unknown","Unknown coverage", (n: number | null) => n === null]
+    ] as const) groups[side + "-" + name] = {title:nice(side) + " · " + label, side, cards:loose.filter(c => test(measured(c)))};
   }
   return groups;
 }
 
-function drawLoadSummary(body,load,items,later) {
+function drawLoadSummary(body: HTMLElement, load: IntakeLoad, items: InboxEntry[], later: number) {
   const groups = loadGroups(load,items);
-  function metric(key, compact = false) {
-    const {title,cards,count = cards.length} = groups[key];
+  function metric(key: string, compact = false) {
+    const {title,cards,count = cards.length} = groups[key]!;
     const button = h("button", {type:"button", disabled:!cards.length,
       ariaLabel:title + ", " + (count === "—" ? "no findings reviewed" : count),
       onclick:() => openInbox("evidence",load.id,key)}, h("strong", {}, String(count)),
@@ -324,9 +354,9 @@ function drawLoadSummary(body,load,items,later) {
   if (load.coverage && load.added) {
     const keys = ["incomplete","copies"];
     if (Object.keys(load.coverage.backing).length) keys.push("backing","inspect");
-    else if (groups.inspect.cards.length) keys.push("inspect");
-    if (groups.unknown.cards.length) keys.push("unknown");
-    if (groups.unverified.cards.length) keys.push("unverified");
+    else if (groups.inspect?.cards.length) keys.push("inspect");
+    if (groups.unknown?.cards.length) keys.push("unknown");
+    if (groups.unverified?.cards.length) keys.push("unverified");
     body.append(h("div", {className:"load-metrics"}, keys.map(key => metric(key))),
       centerText("Captures include every pass. The other groups count added cards once each and can overlap. " +
         "Possible duplicates count separately until linked."));
@@ -348,7 +378,7 @@ function drawLoadSummary(body,load,items,later) {
   }
 }
 
-function drawLoadCards(body,actions,load,items,filter) {
+function drawLoadCards(body: HTMLElement, actions: HTMLElement, load: IntakeLoad, items: InboxEntry[], filter: string) {
   const group = loadGroups(load,items)[filter];
   const back = centerButton("Import summary", () => {
     openInbox("receipt",load.id);
@@ -365,7 +395,7 @@ function drawLoadCards(body,actions,load,items,filter) {
       "Select a face to inspect its corners. For Edge recovery, open Front and choose Inspect defects when available.")
   ].join(" · ")));
   if (filter === "captured" && load.removed) actions.append(centerButton("Recover cards", () => openActivity("","",true)));
-  function inspect(card,face,mode) {
+  function inspect(card: CardView, face: ScanFace, mode: string) {
     const scroll = body.scrollTop, focus = document.activeElement?.id;
     inboxDialog.close();
     centerState.returnTo = () => {
@@ -377,7 +407,7 @@ function drawLoadCards(body,actions,load,items,filter) {
     };
     openDetail(card.card_id,ids,face);
     if (mode === "prices") selectReviewPanel("prices");
-    else if (mode && !card.protection && card[face + "_file"]) {
+    else if (mode && !card.protection && card[face === "front" ? "front_file" : "back_file"]) {
       selectReviewPanel("inspect");
       inspectArea(mode,"all",face);
     }
@@ -392,7 +422,7 @@ function drawLoadCards(body,actions,load,items,filter) {
       return filter === "unknown" ? n === null : n !== null && n < 4;
     });
     const face = side || affected || (filter === "artifacts" && flags.back && !flags.front ? "back" : card.front_file ? "front" : "back");
-    const missing = !card[face + "_file"];
+    const missing = !card[face === "front" ? "front_file" : "back_file"];
     const repair = () => openRepairs(cid);
     const open = () => (side || affected) && missing ? repair() : inspect(card,face,
       side || affected ? "boundary" : filter === "artifacts" ? "findings" : filter === "priced" ? "prices" : "");
@@ -414,7 +444,7 @@ function drawLoadCards(body,actions,load,items,filter) {
             Number.isInteger(supported) && supported + "/8 supported", reason].filter(Boolean).join(" · ")))));
     const links = h("div", {className:"load-faces"});
     for (const name of SCAN_FACES) {
-      const available = !!card[name + "_file"], tips = savedTips(card,name);
+      const available = !!card[name === "front" ? "front_file" : "back_file"], tips = savedTips(card,name);
       const text = nice(name) + (available ? card.protection ? " image" : tips === null ? " unknown" : " " + tips + "/4" : " missing");
       const button = centerButton(text, available ? () => inspect(card,name,card.protection ? "" : "boundary") : repair);
       button.id = "load-" + name + "-" + cid;
@@ -437,7 +467,7 @@ function drawLoadCards(body,actions,load,items,filter) {
   body.append(list);
 }
 
-function drawReceipt(body,actions,load,items) {
+function drawReceipt(body: HTMLElement, actions: HTMLElement, load: IntakeLoad | null, items: InboxEntry[]) {
   const later = items.filter(i => i.later).length, left = items.length - later;
   if (!load) {
     body.append(h("div", {className:"receipt-title"}, collectionIcon("check"),
@@ -461,14 +491,14 @@ function drawReceipt(body,actions,load,items) {
   else if (load?.added) actions.append(centerButton("Review another import", () => openInbox("history")));
 }
 
-function reviewOne(body,actions,item,card,serial) {
+function reviewOne(body: HTMLElement, actions: HTMLElement, item: InboxEntry, card: CardView, serial: number) {
   const cid = item.card_id;
   const kind = item.kind;
   if (kind !== "duplicate") body.append(h("div", {className:"issue-heading"}, h("div", {},
     h("h3", {}, reviewName(kind)), centerText(card.card_code ? centerCardLabel(card) : cid)),
     card.location && !isRescan(card) && centerButton(cardLocation(card), () => openStorage("card",{cid}))));
   const defer = centerButton(item.later ? "Return to inbox" : "Review later", () =>
-    saveFlow(reviewFlow, () => api("/api/inbox", {library_key:state.home.source.key, action:item.later ? "resume" : "later",
+    saveFlow<ReviewReply>(reviewFlow, () => api("/api/inbox", {library_key:state.home.source.key, action:item.later ? "resume" : "later",
       card_id:cid, version:item.version}), () => item.later ? "Returned to the inbox." : "Saved for later."));
   if (kind === "duplicate") {
     compareDuplicate(body,actions,card,centerCards().get(item.target_id));
@@ -517,17 +547,17 @@ function reviewOne(body,actions,item,card,serial) {
   actions.append(defer);
 }
 
-function showSharedFaces(note, item) {
+function showSharedFaces(note: HTMLElement, item: Pick<SharedScan,"shared_faces" | "page_dispute">) {
   note.replaceChildren();
   if (item.shared_faces) note.append(h("strong", {}, item.shared_faces));
   note.append(centerText(item.page_dispute ? "Check both faces and restore the correct original pair." :
     "Restore separate images before checking the identity or grade."));
 }
 
-async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,shared,note}) {
+async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,shared,note}: ReviewEvidence) {
   const cid = card.card_id;
   try {
-    const data = await api("/api/identities?card_id=" + encodeURIComponent(cid));
+    const data: ReviewSource = await api("/api/identities?card_id=" + encodeURIComponent(cid));
     if (reviewFlow.serial !== serial || !inboxDialog.open || reviewFlow.busy) return;
     if (data.version !== pending.version || data.card_id !== cid ||
         sharedScan(data) !== sharedScan(pending) || !!shared !== sharedScan(data) ||
@@ -552,11 +582,12 @@ async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,sha
     if (kind !== "suggested" || !data.quick || data.check_pair || data.warning) return;
     reason.textContent = "The printed name and number match the local checklist.";
     full.className = "small";
-    const confirm = centerButton("Confirm " + nice(data.quick.player), () =>
-      saveFlow(reviewFlow, () => api("/api/identities/decide", {card_id:cid,version:data.version,action:"confirm",fields:data.quick}),
+    const suggestion = data.quick;
+    const confirm = centerButton("Confirm " + nice(suggestion.player), () =>
+      saveFlow<ReviewReply>(reviewFlow, () => api("/api/identities/decide", {card_id:cid,version:data.version,action:"confirm",fields:suggestion}),
         result => {
           clearIdentityDraft(cid);
-          return nice(data.quick.player) + " confirmed" + (result.price ? " · " + money(result.price) : " · No local price");
+          return nice(suggestion.player) + " confirmed" + (result.price ? " · " + money(result.price) : " · No local price");
         }),"primary");
     const images = [...evidence.querySelectorAll("img")];
     if (images.length !== 2) return;
@@ -570,11 +601,11 @@ async function reviewEvidence({serial,card,pending,evidence,reason,full,kind,sha
     availability();
     full.before(confirm);
   } catch (error) {
-    if (reviewFlow.serial === serial && inboxDialog.open) reason.textContent = error.message;
+    if (reviewFlow.serial === serial && inboxDialog.open) reason.textContent = errorMessage(error);
   }
 }
 
-function fileComparison(card) {
+function fileComparison(card: CardView) {
   const earlier = card.same_files_as;
   if (!earlier || earlier === card.card_id || !centerCards().has(earlier) || !undecided(card)) return null;
   return h("p", {className:"notice warn"},
@@ -583,12 +614,11 @@ function fileComparison(card) {
       "The design points to a different record. Check all three before linking."));
 }
 
-/** @param {typeof reviewFlow | typeof storageFlow} [flow] */
-function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
+function compareDuplicate(body: HTMLElement, actions: HTMLElement, card: CardView, other: CardView | undefined, flow: FlowState = reviewFlow) {
   if (!other) return body.append(centerText("The earlier copy is no longer available. Reload to check this card."));
   if (positionConflict(card) || positionConflict(other)) {
     const held = positionConflict(card) ? card : other;
-    body.append(centerText(held.rescan_blocked));
+    body.append(centerText(held.rescan_blocked || "Check feeder positions before matching these scans."));
     actions.append(centerButton("Check feeder positions",() => showPositions(held),"primary"));
     return;
   }
@@ -598,18 +628,18 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   const visible = () => dialog.open && flow.serial === serial && sideBySide.isConnected !== false;
   const review = reviewCopy(card,other,visible);
   const turns = {front:[0,0],back:[0,0]};
-  let rescan, confirm = false;
-  function draw(side) {
+  let rescan: HTMLButtonElement, confirm = false;
+  const draw = (side: ScanFace) => {
     sideBySide.replaceChildren(...[other,card].map((c,n) => {
       const source = {...c,[side + "_rotation"]:turns[side][n]};
       const turn = centerButton("Rotate view", () => {
-        turns[side][n] = (turns[side][n] + 90) % 360;
+        turns[side][n] = (turns[side][n]! + 90) % 360;
         draw(side);
       });
       turn.setAttribute("aria-label","Rotate view of " + c.card_id);
       return h("div", {}, h("strong", {}, n ? "New scan" : "Earlier card"),repairFace(source,side,{readOnly:true}),
         h("b", {}, c.card_id), centerText(cardLocation(c)),centerText(pairSummary(c,side,false)),
-        c[side + "_file"] && turn);
+        c[side === "front" ? "front_file" : "back_file"] && turn);
     }));
     if (!rescan) return;
     confirm = false;
@@ -623,7 +653,7 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
       hint.textContent = warning || (confirm ? verifyCopy(card,other) :
         "Check both faces for matching wear and print marks. Keep separate copies if unsure.");
     });
-  }
+  };
   const sides = h("div", {className:"change-tabs"});
   for (const side of SCAN_FACES) {
     const button = centerButton(nice(side), () => {
@@ -639,7 +669,7 @@ function compareDuplicate(body,actions,card,other,flow = reviewFlow) {
   if (files) body.append(files);
   body.append(sideBySide,placement,hint);
   const selected = freezeCards([card.card_id]), comparison = freezeCards([other.card_id])._versions;
-  const save = choice => saveFlow(flow,
+  const save = (choice: "copy" | "rescan") => saveFlow<ReviewReply>(flow,
     () => choice === "rescan" ? confirmReviewedCopy(card,other,review,() => confirm && rescan.isConnected !== false) :
       confirmCards("/api/duplicates/confirm",selected,[card.card_id],{duplicate:choice,comparison}),
     result => result.to_confirm ? "Choose the matching original to finish." :

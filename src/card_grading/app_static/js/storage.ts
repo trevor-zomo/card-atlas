@@ -1,9 +1,12 @@
-function showStorage(page = "boxes", options = {}) {
+type PullAction = "pull" | "return" | "add" | "remove" | "reset";
+type StorageRender = (body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, options: StorageOptions) => void;
+
+function showStorage(page = "boxes", options: StorageOptions = {}) {
   if (storageFlow.busy || !state.home?.storage) return;
   storageFlow.stack = [];
   storagePage(page,options);
 }
-function storagePage(page, options = {}, back = false) {
+function storagePage(page: string, options: StorageOptions = {}, back = false) {
   const flow = storageFlow;
   if (flow.busy) return;
   if (storageDialog.open && !back) flow.stack.push([flow.page,flow.options,$("storage-body").scrollTop]);
@@ -25,8 +28,8 @@ function renderOpenStorage() {
   if (!data) return storageDialog.close();
   recoveredReceipt(flow);
   const hand = (flow.page === "hand" || flow.page === "card") ? flow.options?.cid : "";
-  const handItem = hand && state.home?.inbox?.items?.find(i => i.card_id === hand);
-  const handIdentity = hand && identityQueue().items.find(i => i.card_id === hand);
+  const handItem = hand ? state.home?.inbox?.items?.find(i => i.card_id === hand) : undefined;
+  const handIdentity = hand ? identityQueue().items.find(i => i.card_id === hand) : undefined;
   const key = JSON.stringify([state.jobs?.revision, disconnected(),
     hand && [sharedScanEntries(hand), handItem?.kind, handItem?.version,
       handIdentity?.status, handIdentity?.version,
@@ -45,38 +48,39 @@ function renderOpenStorage() {
   ++flow.serial;
   body.replaceChildren();
   actions.replaceChildren();
-  $("storage-title").textContent = {boxes:"Boxes & binders",find:"Find a card",card:"Find this card",
-    move:"Move cards",pulls:"Pull list",hand:"Check in hand",walk:"Walk through box"}[flow.page];
+  const titles: Record<string, string> = {boxes:"Boxes & binders",find:"Find a card",card:"Find this card",
+    move:"Move cards",pulls:"Pull list",hand:"Check in hand",walk:"Walk through box"};
+  $("storage-title").textContent = titles[flow.page] || titles.boxes!;
   $("storage-close").textContent = flow.page === "walk" ? "Pause" : flow.page === "move" ? "Cancel" : "Done";
-  const renderers = {boxes:storageBoxes,find:storageFind,card:storageCard,move:storageMove,pulls:storagePulls,walk:storageWalk,hand:storageHand};
-  renderers[flow.page](body,actions,data,flow.options);
+  const renderers: Record<string, StorageRender> = {boxes:storageBoxes,find:storageFind,card:storageCard,move:storageMove,pulls:storagePulls,walk:storageWalk,hand:storageHand};
+  (renderers[flow.page] || storageBoxes)(body,actions,data,flow.options);
   if (flow.stack.length && !["move","hand"].includes(flow.page)) actions.append(centerButton("Back", storageBack));
   gateStorage();
   actions.hidden = !actions.children.length;
   body.scrollTop = fresh || flow.page === "walk" ? 0 : scroll;
   if (search && $("storage-search")) $("storage-search").focus();
 }
-function storageCommand(label, action, style = "") {
+function storageCommand(label: string, action: ButtonAction, style = "") {
   const button = centerButton(label,action,style);
   button.dataset.storageCommand = "true";
   return button;
 }
 function gateStorage() {
   const offline = disconnected();
-  for (const button of storageDialog.querySelectorAll("[data-storage-command]")) button.disabled = offline;
+  for (const button of storageDialog.querySelectorAll<HTMLButtonElement>("[data-storage-command]")) button.disabled = offline;
   const note = $("storage-note");
   if (offline && !note.textContent) {
     flowNote(storageFlow,"Reconnect to save changes.");
     note.append(centerButton("Retry", () => tick(true)));
   } else if (!offline && note.textContent.startsWith("Reconnect to save changes.")) flowNote(storageFlow,"");
 }
-function storageBoxes(body,actions,data) {
+function storageBoxes(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot) {
   body.append(h("div", {className:"continue-links"},
     centerButton("Find a card", () => storagePage("find")),centerButton("Pull list", () => storagePage("pulls"))),
     centerText("Cards start in scan order. Move them to record their current box, row, divider or binder page."));
   const cards = centerCards();
   for (const place of data.containers) {
-    const group = place.card_ids.map(id => cards.get(id)).filter(Boolean);
+    const group = place.card_ids.map(id => cards.get(id)).filter(card => card !== undefined);
     const count = group.filter(c => c.location.custom).length;
     body.append(h("div", {className:"storage-container"},
       homeLink("library",containerName(place),cardsOf(group.length) + (count ? " · " + count + " assigned" : " · Scan order"),
@@ -87,38 +91,38 @@ function storageBoxes(body,actions,data) {
   }
   if (data.containers.length) actions.append(centerButton("Print all labels", () => printLabels(data.containers)));
 }
-function storageChoice(label, options, current, changed) {
+function storageChoice(label: string, options: [string, string][], current: string | undefined, changed: (value: string) => void) {
   const field = h("select", {ariaLabel:label}, options.map(([value,title]) => h("option", {value},title)));
   field.value = current || "";
   field.onchange = () => changed(field.value);
   return field;
 }
-function storageContainerField(data,options,change) {
-  const places = data.containers.map(c => [c.id,containerName(c)]);
+function storageContainerField(data: StorageSnapshot, options: StorageOptions, change: () => void) {
+  const places = data.containers.map<[string, string]>(c => [c.id,containerName(c)]);
   if (options.container && !places.some(([id]) => id === options.container)) places.push([options.container,"Storage has changed"]);
   return storageChoice("Storage location",[["","All locations"],...places],options.container,value => {
     options.container = value; change();
   });
 }
-function physicalRow(card, subtitle = "", action = () => storagePage("card",{cid:card.card_id})) {
+function physicalRow(card: CardView, subtitle = "", action: ButtonAction = () => storagePage("card",{cid:card.card_id})) {
   return h("button", {className:"change-row physical-row",type:"button",onclick:action},
     card.front_file ? h("img", {loading:"lazy",alt:"",src:imageUrl(card,"front",144)}) : collectionIcon("scan"),
     h("span", {className:"change-copy"},h("strong", {}, cardTitle(card)),h("small", {},cardLocation(card)),
       subtitle && h("small", {},subtitle)), collectionIcon("next"));
 }
-function storageFind(body,actions,data,options) {
+function storageFind(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, options: StorageOptions) {
   const cards = centerCards(), list = h("div", {className:"storage-list"});
   const search = h("input", {type:"search",id:"storage-search",placeholder:"Player, #number, card ID or location",
     ariaLabel:"Find a card",value:options.query || ""});
   const matches = () => {
     const words = (options.query || "").trim().toLowerCase().split(/\s+/);
     const rows = data.containers.filter(c => !options.container || c.id === options.container)
-      .flatMap(c => c.card_ids).map(id => cards.get(id)).filter(c => c && words.every(word => word.startsWith("#") ?
+      .flatMap(c => c.card_ids).map(id => cards.get(id)).filter((c): c is CardView => !!c && words.every(word => word.startsWith("#") ?
         numberKey(c.card_number) === numberKey(word) :
         [c.player,c.card_code,c.card_id,c.team,c.year,c.brand,c.card_number,cardLocation(c)]
           .some(value => (value || "").toLowerCase().includes(word))));
     list.replaceChildren(centerText(rows.length ? cardsOf(rows.length) + " in storage order" : "No matching cards."));
-    const more = start => {
+    const more = (start: number) => {
       for (const c of rows.slice(start,start+36)) list.append(physicalRow(c,[nice(c.brand),c.year,copyName(c)].filter(Boolean).join(" · ")));
       if (rows.length > start+36) list.append(centerButton("Show more", e => { e.currentTarget.remove(); more(start+36); }));
     };
@@ -128,18 +132,18 @@ function storageFind(body,actions,data,options) {
   body.append(h("div", {className:"storage-fields"}, search, storageContainerField(data,options,matches)),list);
   matches();
 }
-function showPhysicalCard(card) {
+function showPhysicalCard(card: CardView) {
   if (inboxDialog.open) inboxDialog.close();
   storageDialog.close();
   openDetail(card.card_id,[card.card_id]);
 }
-function physicalHeading(card) {
+function physicalHeading(card: CardView) {
   const title = cardTitle(card);
   const details = [card.year,nice(card.brand),copyName(card),title !== card.card_id && card.card_id].filter(Boolean);
   return h("div", {className:"physical-heading"},h("h3", {},title),
     details.length > 0 && h("p", {className:"center-note"}, details.map(text => h("span", {}, text))));
 }
-function storageCard(body,actions,data,{cid}) {
+function storageCard(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, {cid = ""}: StorageOptions) {
   const card = centerCards().get(cid);
   const box = data.containers.find(c => c.card_ids.includes(cid));
   if (!card || !box) return body.append(centerText("This copy changed. Resolve its match or open the original."));
@@ -162,7 +166,7 @@ function storageCard(body,actions,data,{cid}) {
       storageCommand(pull?.kinds.includes("personal") ? "Remove my pick" : "Add to pull list",
         () => changePull(card,pull,pull?.kinds.includes("personal") ? "remove" : "add"))));
   if (pull) body.append(centerText([pullStates[pull.state],pullReasons(pull)].join(" · ")));
-  const neighbors = cardsFor([box.card_ids[index-1],box.card_ids[index+1]].filter(Boolean));
+  const neighbors = cardsFor([box.card_ids[index-1],box.card_ids[index+1]].filter((id): id is string => !!id));
   if (neighbors.length) body.append(h("h3", {}, "Nearby in storage"),
     ...neighbors.map(c => physicalRow(c,(c.card_id === box.card_ids[index-1] ? "Previous card" : "Next card") + " · " + c.card_id,
       () => storagePage("card",{cid:c.card_id},true))));
@@ -179,7 +183,7 @@ function storageCard(body,actions,data,{cid}) {
       const limit = c.grade_review?.ceiling;
       const compare = blocked.has(c.card_id) || aiGradingPaused(c) || c.grade_review?.conflict ? "Needs review before comparing" :
         limit == null ? "No measured limit" : [leaders.includes(c.card_id) && (lead ? "Highest" : "Tied"),
-          c.grade_review.limiter || "Limit " + limit].filter(Boolean).join(" · ");
+          c.grade_review?.limiter || "Limit " + limit].filter(Boolean).join(" · ");
       const note = [c.card_id === cid && "This copy",c.card_id,compare].filter(Boolean).join(" · ");
       body.append(physicalRow(c,note,() => storagePage("card",{cid:c.card_id},true)));
     }
@@ -189,34 +193,34 @@ function storageCard(body,actions,data,{cid}) {
     " in original load · " + scannedAt(card) : unverifiedStack;
   body.append(centerText("Original scan · " + card.batch + " · " + origin));
   if (pull) {
-    const next = {waiting:["Mark pulled","pull"],pulled:["Mark returned","return"],returned:["Pull again","reset"]}[pull.state];
+    const next = ({waiting:["Mark pulled","pull"],pulled:["Mark returned","return"],returned:["Pull again","reset"]} as const)[pull.state];
     actions.append(storageCommand(next[0], () => changePull(card,pull,next[1])));
   }
   actions.append(centerButton("Move card", () => storagePage("move",{ids:[cid]}),"primary"));
 }
 
 function reloadMove() {
-  const draft = {mode:$("storage-body").querySelector("select")?.value};
+  const draft: Record<string, string | undefined> = {mode:$("storage-body").querySelector("select")?.value};
   for (const field of $("storage-body").querySelectorAll("input")) draft[field.id] = field.value;
   storageFlow.displayed = "";
   refreshStorage();
   const mode = $("storage-body").querySelector("select");
   if (!mode) return;
-  mode.value = draft.mode;
-  mode.onchange(new Event("change"));
+  mode.value = draft.mode || "";
+  mode.onchange?.(new Event("change"));
   for (const field of $("storage-body").querySelectorAll("input")) field.value = draft[field.id] || "";
   flowNote(storageFlow,"Check the current locations, then save your move again.");
 }
-function storageMove(body,actions,data,{ids}) {
+function storageMove(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, {ids = []}: StorageOptions) {
   const cards = cardsFor(ids), selection = freezeCards(ids);
   if (!ids.length || cards.length !== ids.length || cards.some(isRescan))
     return body.append(centerText("This selection changed. Choose the physical cards again."));
   const single = cards.length === 1;
-  const current = single && cards[0].location;
-  const values = current || {};
+  const current = single ? cards[0]?.location : undefined;
+  const values: Partial<StoredLocation> = current || {};
   $("storage-title").textContent = single ? "Move card" : "Move " + cardsOf(cards.length);
-  const fields = {};
-  const field = (key,label,number = false) => {
+  const fields: Record<string, HTMLInputElement> = {};
+  const field = (key: "box" | "row" | "divider" | "binder" | "page" | "slot", label: string, number = false) => {
     const input = h("input", {type:"text", value:values[key] || "", maxLength:number ? 7 : 60,
       inputMode:number ? "numeric" : "text", autocomplete:"off", id:"location-" + key});
     fields[key] = input;
@@ -227,10 +231,10 @@ function storageMove(body,actions,data,{ids}) {
   };
   const box = h("div", {className:"storage-fields"},field("box","Box"),field("row","Row"),field("divider","Divider"));
   const binder = h("div", {className:"storage-fields"},field("binder","Binder"),field("page","Page",true));
-  const choose = value => {box.hidden = value !== "box"; binder.hidden = value !== "binder";};
+  const choose = (value: string) => {box.hidden = value !== "box"; binder.hidden = value !== "binder";};
   const mode = storageChoice("Storage type",[["box","Box"],["binder","Binder"]],current?.binder ? "binder" : "box",choose);
   choose(mode.value);
-  body.append(h("h3", {}, single ? centerCardLabel(cards[0]) : cardsOf(cards.length) + " selected"),
+  body.append(h("h3", {}, single ? centerCardLabel(cards[0]!) : cardsOf(cards.length) + " selected"),
     centerText(single ? "Currently in " + cardLocation(cards[0]) : "Moves in selection order. Enter a starting slot to number the cards consecutively."),
     h("div", {className:"location-form"},h("label", {}, "Store in",mode),box,binder,
       field("slot",single ? "Slot (optional)" : "First slot (optional)",true)),
@@ -240,11 +244,11 @@ function storageMove(body,actions,data,{ids}) {
     for (const c of cards) preview.append(centerText(centerCardLabel(c) + " · " + cardLocation(c)));
     body.append(preview);
   }
-  function move(reset) {
+  function move(reset: boolean) {
     const keys = mode.value === "binder" ? ["binder","page","slot"] : ["box","row","divider","slot"];
-    const location = Object.fromEntries(keys.map(key => [key,fields[key].value.trim()]));
+    const location = Object.fromEntries(keys.map(key => [key,fields[key]!.value.trim()]));
     if (!reset && !location[mode.value]) return flowNote(storageFlow,"Enter a " + mode.value + " name.");
-    return saveFlow(storageFlow, () => confirmCards("/api/storage/move",selection,ids,reset ? {reset:true} : {location}),
+    return saveFlow<ReviewReply>(storageFlow, () => confirmCards("/api/storage/move",selection,ids,reset ? {reset:true} : {location}),
       result => {
         const previous = storageFlow.stack.pop();
         storageFlow.page = previous?.[0] || "boxes";
@@ -257,28 +261,28 @@ function storageMove(body,actions,data,{ids}) {
   actions.append(storageCommand(single ? "Save location" : "Move selected cards", () => move(false),"primary"));
 }
 
-function changePull(card,pull,action,advance = false) {
-  return saveFlow(storageFlow, () => savePull(card,pull,action), () => {
+function changePull(card: CardView, pull: StoragePull | undefined, action: PullAction, advance = false) {
+  return saveFlow<ReviewReply>(storageFlow, () => savePull(card,pull,action), () => {
     if (advance) storageFlow.options.offset = 0;
     return ({pull:"Pulled",return:"Returned",add:"Added to my picks",remove:"Removed from my picks",reset:"Reopened"})[action] +
       " · " + cardTitle(card);
   });
 }
-function pullRows(data,options) {
-  let set;
+function pullRows(data: StorageSnapshot, options: StorageOptions) {
+  let set: Set<string> | undefined;
   if (options.container) set = new Set(data.containers.find(c => c.id === options.container)?.card_ids || []);
   if (options.scope) {
     const load = state.home.loads.find(l => l.id === options.scope);
     set = new Set((load?.card_ids || []).filter(id => !set || set.has(id)));
   }
-  return data.pulls.filter(p => (!set || set.has(p.card_id)) && (!options.kind || p.kinds.includes(options.kind)));
+  return data.pulls.filter(p => (!set || set.has(p.card_id)) && (!options.kind || p.kinds.some(kind => kind === options.kind)));
 }
-function pullSummary(list) {
+function pullSummary(list: StoragePull[]) {
   return Object.entries(pullStates).map(([key,label]) => list.filter(p => p.state === key).length + " " + label.toLowerCase()).join(" · ");
 }
-function storagePulls(body,actions,data,options) {
+function storagePulls(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, options: StorageOptions) {
   const redraw = () => { storageFlow.displayed = ""; refreshStorage(); };
-  const filter = (key,label,all,choices) => storageChoice(label,[["",all],...Object.entries(choices)],options[key],
+  const filter = (key: "kind" | "status", label: string, all: string, choices: Record<string, string>) => storageChoice(label,[["",all],...Object.entries(choices)],options[key],
     value => { options[key] = value; redraw(); });
   const load = state.home.loads.find(l => l.id === options.scope);
   if (options.scope) body.append(homeLink("history",load ? loadName(load) : "Import unavailable","Show all imports",() => {
@@ -291,7 +295,7 @@ function storagePulls(body,actions,data,options) {
   body.append(centerText(pullSummary(rows)), h("h3", {}, shown.length ? cardsOf(shown.length) + " in storage order" : "No pulls here"));
   const cards = centerCards();
   const list = h("div", {className:"storage-list"});
-  const more = start => {
+  const more = (start: number) => {
     for (const p of shown.slice(start,start+36)) {
       const card = cards.get(p.card_id);
       if (card) list.append(physicalRow(card,pullStates[p.state] + " · " + pullReasons(p)));
@@ -301,12 +305,12 @@ function storagePulls(body,actions,data,options) {
   more(0);
   body.append(list);
   if (!shown.length) body.append(centerText("Use Find this card to add a personal pick. Cards that need attention also appear automatically."));
-  const walk = mode => storagePage("walk",{...options,status:mode,offset:0});
+  const walk = (mode: string) => storagePage("walk",{...options,status:mode,offset:0});
   if (shown.some(p => p.state === "waiting")) actions.append(centerButton("Walk through box", () => walk("waiting"),"primary"));
   if (shown.some(p => p.state === "pulled")) actions.append(centerButton("Return cards", () => walk("pulled")));
   if (shown.length) actions.append(centerButton("Print pull sheet", () => printPulls(shown)));
 }
-function storageWalk(body,actions,data,options) {
+function storageWalk(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, options: StorageOptions) {
   const rows = pullRows(data,options), pending = rows.filter(p => p.state === options.status);
   const returning = options.status === "pulled";
   $("storage-title").textContent = returning ? "Return cards" : "Walk through box";
@@ -319,7 +323,7 @@ function storageWalk(body,actions,data,options) {
       actions.append(centerButton("Return cards", () => storagePage("walk",{...options,status:"pulled",offset:0},true),"primary"));
     return;
   }
-  const index = (options.offset || 0) % pending.length, pull = pending[index], card = centerCards().get(pull.card_id);
+  const index = (options.offset || 0) % pending.length, pull = pending[index]!, card = centerCards().get(pull.card_id);
   if (!card) return body.append(centerText("The list changed. Reload to continue."));
   const reason = state.home.inbox.items.find(i => i.card_id === pull.card_id);
   body.append(h("div", {className:"shelf-label"},cardLocation(card)),
@@ -339,7 +343,7 @@ function storageWalk(body,actions,data,options) {
     options.offset = index+1; flowNote(storageFlow,""); storageFlow.displayed = ""; refreshStorage();
   }));
 }
-function storageHand(body,actions,data,{cid,returning}) {
+function storageHand(body: HTMLElement, actions: HTMLElement, data: StorageSnapshot, {cid = "", returning}: StorageOptions) {
   const card = centerCards().get(cid), held = data.pulls.find(p => p.card_id === cid && p.state === "pulled");
   const item = state.home?.inbox?.items?.find(i => i.card_id === cid);
   const next = centerButton(returning ? "Back to returns" : "Next card", storageBack, "primary");
@@ -372,7 +376,7 @@ function storageHand(body,actions,data,{cid,returning}) {
   }
   if (item && !item.later) controls.append(storageCommand("Review later",async () => {
     let saved = false;
-    await saveFlow(storageFlow,() => api("/api/inbox",{library_key:state.home.source.key,card_id:cid,
+    await saveFlow<ReviewReply>(storageFlow,() => api("/api/inbox",{library_key:state.home.source.key,card_id:cid,
       action:"later",version:item.version}),() => {saved = true; return "Saved for later.";});
     if (saved && storageDialog.open) storageBack();
   }));
@@ -382,7 +386,7 @@ function storageHand(body,actions,data,{cid,returning}) {
     if (storageDialog.open && !state.home.storage.pulls.some(p => p.card_id === cid && p.state === "pulled")) storageBack();
   }),next);
 }
-function printStorage(text, nodes, classes) {
+function printStorage(text: string, nodes: HTMLElement[], classes: string) {
   const paper = $("storage-paper");
   paper.className = classes;
   paper.replaceChildren(h("h1", {},text),...nodes);
@@ -393,20 +397,21 @@ function printStorage(text, nodes, classes) {
   }, {once:true});
   window.print();
 }
-function printLabels(containers) {
+function printLabels(containers: StorageContainer[]) {
   const cards = centerCards();
   printStorage("Storage labels",containers.map(box => {
-    const contents = box.card_ids.map(id => cards.get(id)).filter(Boolean);
+    const contents = box.card_ids.map(id => cards.get(id)).filter(card => card !== undefined);
     const details = [...new Set(contents.map(c => c.location.divider || (c.card_code && c.year && c.brand && c.year + " " + nice(c.brand))).filter(Boolean))];
     return h("section", {},h("h2", {},containerName(box)),h("strong", {},cardsOf(contents.length)),
       h("p", {},details.slice(0,4).join(" · ") + (details.length > 4 ? " and more" : "")), h("small", {},state.home.source.name));
   }),"box-labels");
 }
-function printPulls(pulls) {
+function printPulls(pulls: StoragePull[]) {
   const cards = centerCards();
   const rows = pulls.map(p => {
     const card = cards.get(p.card_id);
-    const check = (label,on) => h("span", {}, h("i", {}, on ? "✓" : ""),label);
+    if (!card) return h("tr", {}, h("td", {colSpan:3}, p.card_id + " · Card unavailable"));
+    const check = (label: string, on: boolean) => h("span", {}, h("i", {}, on ? "✓" : ""),label);
     return h("tr", {},
       h("td", {},h("b", {},cardLocation(card)),h("small", {},card.card_id)),
       h("td", {},h("b", {},[nice(card.player) || "Unidentified",card.card_number && "#" + card.card_number].filter(Boolean).join(" ")),

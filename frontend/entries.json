@@ -23,7 +23,7 @@
     "identities.js",
     "activity.ts",
     "cleanup.ts",
-    "inbox.js",
+    "inbox.ts",
     "jobs.ts"
   ],
   "styles": [
@@ -63,9 +63,9 @@
       "findings.js"
     ],
     "organize": [
-      "storage.js",
-      "quick.js",
-      "grading.js"
+      "storage.ts",
+      "quick.ts",
+      "grading.ts"
     ],
     "comparison": [
       "compare-scans.ts",

@@ -168,8 +168,8 @@ function openWorkbench(card: CardView, key: string, snapshot: unknown, inspect =
 
 // A card's assigned location and its scan history are different coordinates.
 const storageDialog = $("storage-dialog");
-const storageFlow = {name:"storage", busy:false, displayed:"", page:"", options:{} as StorageOptions,
-  stack:[] as [string, StorageOptions, number][], serial:0, refresh:refreshStorage};
+const storageFlow: StorageFlow = {name:"storage", busy:false, displayed:"", page:"", options:{},
+  stack:[], serial:0, refresh:refreshStorage};
 const pullKinds = {review:"Review", aside:"Set aside", rescan:"Rescan", submit:"PSA queue", personal:"My picks"};
 const pullStates = {waiting:"To pull",pulled:"Pulled",returned:"Returned"};
 const storageOrder = () => new Map<string, number>((state.home?.storage?.containers || []).flatMap(c => c.card_ids).map((id,i) => [id,i]));
@@ -185,7 +185,7 @@ function cardLocation(card?: CardView) {
 }
 const pullReasons = (item: StoragePull) => item.kinds.map(k => pullKinds[k]).join(" · ") || "Return to storage";
 
-function savePull(card: CardView, pull: StoragePull | undefined, action: string) {
+function savePull(card: CardView, pull: StoragePull | undefined, action: string): Promise<ReviewReply> {
   return api("/api/storage/pull",{library_key:state.home.source.key,_versions:{[card.card_id]:card.edit_version},
     card_id:card.card_id,action,version:pull?.version || "",kinds:pull?.kinds || []});
 }

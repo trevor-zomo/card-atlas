@@ -1,37 +1,54 @@
+type QuickChoice = "" | "confirm" | "later";
+interface QuickItem extends Printing {
+  card_id: string; version: string; choice: QuickChoice; front_name: string; printed_number: string; ungraded: string;
+}
+interface QuickResult {
+  version: string; items: QuickItem[]; load_id: string; activity_id?: string;
+  confirmed?: string[]; priced?: number; later?: number; remaining?: number;
+}
+interface PrintedBox {x: number; y: number; width: number; height: number}
+type PrintedScans = Record<ScanFace, {jpeg: string; box?: PrintedBox | null}>;
+type QuickFace = {image: HTMLImageElement; box?: PrintedBox | null};
+type QuickFaces = Record<ScanFace, QuickFace>;
+interface QuickState {
+  data: QuickResult | null; page: string; scope: string; library: string; index: number;
+  busy: boolean; ready: boolean; serial: number; cache: Map<string, Promise<QuickFaces>>;
+}
+
 // A group belongs to the library. Only the review screen can apply the staged choices.
 const quickDialog = $("quick-dialog");
-const quick = {data:null, page:"", index:0, busy:false, ready:false, serial:0, cache:new Map()};
-const quickMarked = () => quick.data.items.filter(i => i.choice);
-const quickLabel = item => [item.year, nice(item.brand), "#" + item.card_number].join(" · ");
-function quickPage(page, ...content) {
+const quick: QuickState = {data:null, scope:"", library:"", page:"", index:0, busy:false, ready:false, serial:0, cache:new Map()};
+const quickMarked = () => (quick.data?.items || []).filter(i => i.choice);
+const quickLabel = (item: QuickItem) => [item.year, nice(item.brand), "#" + item.card_number].join(" · ");
+function quickPage(page: string, ...content: (HTMLElement | false | "")[]) {
   quick.page = page;
   quick.ready = false;
   quick.serial++;
   $("quick-close").textContent = quick.data?.items.length ? "Pause" : "Done";
   $("quick-actions").replaceChildren();
   $("quick-actions").hidden = true;
-  $("quick-body").replaceChildren(...content.filter(Boolean));
+  $("quick-body").replaceChildren(...content.filter((node): node is HTMLElement => !!node));
   $("quick-body").scrollTop = 0;
   collectionNote("quick-note");
   holdFocus(quickDialog);
 }
-function quickFooter(...items) {
-  $("quick-actions").replaceChildren(...items.filter(Boolean));
+function quickFooter(...items: (HTMLElement | false)[]) {
+  $("quick-actions").replaceChildren(...items.filter((node): node is HTMLElement => !!node));
   $("quick-actions").hidden = false;
 }
-function quickIssue(error) {
+function quickIssue(error: unknown) {
   if (!quickDialog.open) return;
-  collectionNote("quick-note", error.message);
+  collectionNote("quick-note", errorMessage(error));
   $("quick-note").append(centerButton("Reload", () => openQuick(quick.scope)));
 }
-async function quickRequest(action, args = {}) {
+async function quickRequest(action: string, args: object = {}) {
   if (quick.busy) return;
   quick.busy = true;
   $("quick-close").disabled = true;
-  const active = [...quickDialog.querySelectorAll("button:not(:disabled)")];
+  const active = [...quickDialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
   active.forEach(b => b.disabled = true);
   try {
-    const result = await api("/api/quick-review", {library_key:quick.library, version:quick.data?.version || "", action, ...args});
+    const result: QuickResult = await api("/api/quick-review", {library_key:quick.library, version:quick.data?.version || "", action, ...args});
     quick.data = result;
     return result;
   } catch (error) {
@@ -76,25 +93,26 @@ function quickStart() {
       quickDialog.close(); openInbox("groups",quick.scope);
     }));
 }
-function quickImages(item) {
+function quickImages(item: QuickItem): Promise<QuickFaces> {
   const cache = quick.cache;
-  if (cache.has(item.version)) return cache.get(item.version);
-  const work = api("/api/quick-review/scans", {library_key:quick.library,card_id:item.card_id,version:item.version})
-    .then(async result => {
-      const faces = {};
-      await Promise.all(["front","back"].map(async side => {
-        const image = h("img", {src:"data:image/jpeg;base64," + result[side].jpeg, alt:nice(side) + " of " + nice(item.player)});
-        await image.decode();
-        faces[side] = {image, box:result[side].box};
-      }));
-      return faces;
-    });
+  const cached = cache.get(item.version);
+  if (cached) return cached;
+  const request: Promise<PrintedScans> = api("/api/quick-review/scans", {library_key:quick.library,card_id:item.card_id,version:item.version});
+  const work = request.then(async result => {
+    const [front, back] = await Promise.all(SCAN_FACES.map(async side => {
+      const image = h("img", {src:"data:image/jpeg;base64," + result[side].jpeg, alt:nice(side) + " of " + nice(item.player)});
+      await image.decode();
+      return {image, box:result[side].box};
+    }));
+    if (!front || !back) throw new Error("Both sides are required.");
+    return {front, back};
+  });
   cache.set(item.version, work);
-  work.catch(() => cache.delete(item.version));
-  if (cache.size > 6) cache.delete(cache.keys().next().value);
+  work.catch(() => { if (cache.get(item.version) === work) cache.delete(item.version); });
+  if (cache.size > 6) cache.delete(cache.keys().next().value!);
   return work;
 }
-function quickFace(side, faces, item) {
+function quickFace(side: ScanFace, faces: QuickFaces, item: QuickItem) {
   const {image, box} = faces[side], name = nice(side);
   const clue = side === "front" ? nice(item.front_name) : "#" + item.printed_number.replace(/^#/,"");
   const highlight = box && h("span", {className:"printed-box",style:"left:" + box.x*100 + "%;top:" + box.y*100 +
@@ -109,14 +127,14 @@ function quickFace(side, faces, item) {
     const width = Math.min(w,Math.ceil(w * (box.x + box.width)) + pad) - x;
     const height = Math.min(h0,Math.ceil(h0 * (box.y + box.height)) + pad) - y;
     crop = h("canvas",{width,height,ariaLabel:"Enlarged " + (side === "front" ? "name" : "number")});
-    crop.getContext("2d").drawImage(image,x,y,width,height,0,0,width,height);
+    crop.getContext("2d")?.drawImage(image,x,y,width,height,0,0,width,height);
   }
   return h("button", {type:"button",className:"clue-face",ariaLabel:"Enlarge " + name + " · " + clue,
     onclick:() => openLightbox(image.src, name + " · " + clue)}, h("span", {className:"scan-tray"},mount),
     h("span", {className:"clue-label"}, crop, h("small", {}, name), h("strong", {}, clue)));
 }
-async function quickCard(index) {
-  if (quick.busy) return;
+async function quickCard(index: number) {
+  if (quick.busy || !quick.data) return;
   const items = quick.data.items, item = items[index];
   if (!item) return;
   quick.index = index;
@@ -141,11 +159,11 @@ async function quickCard(index) {
   quickFooter(centerButton("Review (" + n + ")", quickSummary), centerButton("Later", () => quickChoose("later")), mark);
   mark.disabled = true;
   const serial = quick.serial;
-  let point;
+  let point: Touch | undefined | null;
   tray.ontouchstart = e => { point = e.touches.length === 1 ? e.touches[0] : null; };
   tray.ontouchmove = e => { if (e.touches.length > 1) point = null; };
   tray.ontouchend = e => {
-    if (!point || !quick.ready || quick.serial !== serial) return;
+    if (!point || !e.changedTouches[0] || !quick.ready || quick.serial !== serial) return;
     const dx = e.changedTouches[0].clientX - point.clientX, dy = e.changedTouches[0].clientY - point.clientY;
     if (Math.abs(dx) > 76 && Math.abs(dx) > 1.7 * Math.abs(dy)) quickChoose(dx > 0 ? "confirm" : "later");
   };
@@ -157,13 +175,14 @@ async function quickCard(index) {
     quick.ready = true;
     for (const peek of items.slice(index+1,index+4)) quickImages(peek);
   } catch (error) {
-    if (quick.serial === serial) tray.replaceChildren(centerText("Couldn’t load both scans. " + error.message),
+    if (quick.serial === serial) tray.replaceChildren(centerText("Couldn’t load both scans. " + errorMessage(error)),
       centerButton("Retry scans", () => quickCard(index)));
   }
 }
-async function quickChoose(choice) {
+async function quickChoose(choice: QuickChoice) {
   if (quick.busy || secondClick || quick.page !== "card" || (choice === "confirm" && !quick.ready)) return;
-  const index = quick.index, item = quick.data.items[index];
+  const index = quick.index, item = quick.data?.items[index];
+  if (!item) return;
   const result = await quickRequest("mark", {card_id:item.card_id,choice});
   if (!result) return;
   if (!choice) return quickCard(index);
@@ -173,7 +192,7 @@ async function quickChoose(choice) {
   return next < 0 ? quickSummary() : quickCard(next);
 }
 function quickSummary() {
-  if (quick.busy) return;
+  if (quick.busy || !quick.data) return;
   const items = quick.data.items, chosen = quickMarked();
   const yes = chosen.filter(i => i.choice === "confirm").length;
   const untouched = items.length - chosen.length;
@@ -201,6 +220,7 @@ function quickDiscard() {
 }
 function quickReceipt() {
   const result = quick.data;
+  if (!result?.activity_id || !result.confirmed) return quickIssue(new Error("No saved choices returned. Reload the review."));
   quickPage("receipt",h("h3", {}, cardsOf(result.confirmed.length) + " confirmed"),
     centerText(result.priced + " priced · " + result.later + " saved for later · " + result.remaining + " left in this group"),
     centerText("These choices were saved together. You can undo the group in Activity."),
@@ -209,7 +229,7 @@ function quickReceipt() {
       quick.busy = true;
       try {
         await api("/api/activity/undo", {id:result.activity_id});
-        quick.data = {version:"",items:[]};
+        quick.data = {version:"",items:[],load_id:""};
         await refreshAfterSave("Group undone");
         quickStart();
         collectionNote("quick-note","Group undone. The previous suggestions are back.");
@@ -221,11 +241,11 @@ function quickReceipt() {
 }
 quickDialog.onkeydown = e => {
   if (quick.page !== "card" || e.altKey || e.ctrlKey || e.metaKey || e.repeat || $("lightbox").open ||
-      (/** @type {Element} */ (e.target)).matches?.("input,select,textarea,[contenteditable=true]")) return;
+      (e.target instanceof Element && e.target.matches?.("input,select,textarea,[contenteditable=true]"))) return;
   const key = e.key.toLowerCase();
-  const actions = {m:() => quickChoose("confirm"), l:() => quickChoose("later"),
+  const actions: Record<string, () => void> = {m:() => quickChoose("confirm"), l:() => quickChoose("later"),
     arrowleft:() => quickCard(quick.index-1), arrowright:() => quickCard(quick.index+1)};
-  if (Object.hasOwn(actions,key)) { e.preventDefault(); actions[key](); }
+  if (Object.hasOwn(actions,key)) { e.preventDefault(); actions[key]?.(); }
 };
 quickDialog.oncancel = event => { if (quick.busy) event.preventDefault(); };
 quickDialog.onclose = () => {

@@ -3,7 +3,7 @@ interface FrozenCards {library_key: string; card_ids: string[]; _versions: Recor
 interface Printing { year: string; brand: string; card_number: string; player: string }
 interface SharedScan {
   card_id: string;
-  shared_faces?: string;
+  shared_faces?: string; page_dispute?: boolean;
   shared_image?: boolean;
   shared_retake?: ScanFace;
 }
@@ -17,7 +17,7 @@ interface CardView extends InspectionCard, SharedScan, Printing {
   load_id: string; load_place: number; load_size: number; location: StoredLocation;
   status: string; duplicate: string; same_as: string; triage: string; kept_apart: string;
   rarity: string; category: string; note: string; capture_source: string; card_size: string;
-  read_by: string; identify_note: string; unread: boolean; alert: string;
+  read_by: string; identify_note: string; unread: boolean; needs_look: boolean; alert: string;
   worth: string; price_ungraded: string; grading_gain: string; long_gain: string;
   price_product: string; price_note: string; price_dearest: string; price_unconfirmed: boolean;
   scan_grade: string; own_grade: string; condition_grade: string; ai_grade: string; ai_expected: string;
@@ -50,6 +50,7 @@ interface GradingHistory {
   card_id: string; version: string; capture_id: string; specimen_id: string; original_card_id: string;
   blocked: string; today: string; records: SubmissionRecord[]; captures: {card_id: string; capture_id: string}[];
 }
+interface IdentityItem extends SharedScan {status: string; version: string; check_pair?: boolean; read?: boolean; can_read?: boolean}
 interface InboxEntry extends SharedScan {
   kind: string; reason: string; target_id: string; later: boolean; version: string;
 }
@@ -58,6 +59,9 @@ interface ReviewInbox {
   resume: string; resume_version: string; resume_group: string; resume_card: string;
 }
 interface IntakeLoad {
+  coverage?: {incomplete: string[]; inspect: string[]; rescan: string[]; backing: Record<string, number>;
+    copies: string[]; unverified: string[]; unknown: string[]};
+  artifact_reviews?: Record<string, Partial<Record<ScanFace, boolean>>>;
   id: string; batch: string; scanned_at: string; first_card_id: string; card_ids: string[];
   captured: number; added: number; removed: number; linked: number; matches: number; identified: number;
   measured: number; graded: number; priced: number; value: string; aside: number; waiting: Record<string, number>;
@@ -84,13 +88,16 @@ interface StoragePull {
   card_id: string; version: string; kinds: ("review" | "aside" | "rescan" | "submit" | "personal")[];
   state: "waiting" | "pulled" | "returned";
 }
+interface CopyGroup {card_ids: string[]; measured: number; leaders: string[]; limit: number | null}
+interface StorageSnapshot {containers: StorageContainer[]; pulls: StoragePull[]; copies: CopyGroup[]}
 interface StorageOptions {
+  returning?: boolean;
   offset?: number; ids?: string[]; cid?: string; scope?: string; query?: string; container?: string; kind?: string; status?: string;
 }
 interface LibraryTotals { cards: number; value: string | number }
 interface LibraryHome {
   source: {key: string; host: string; label: string; name: string};
-  storage: {containers: StorageContainer[]; pulls: StoragePull[]};
+  storage: StorageSnapshot;
   cleanup: CleanupPass; inbox: ReviewInbox; loads: IntakeLoad[];
   quick_review: {count: number; reviewed: number; load_id: string; version: string};
   grading_center: {count: number};
@@ -120,7 +127,7 @@ interface AtlasState {
   defaults: {resolution: number; url: string; model: string; grader_url: string; grader_model: string};
   settings: {fee: number; min_gain: number; keep_value: number; auto: boolean; notify: boolean;
     reader_url: string; reader_model: string; grader_url: string};
-  identity_queue: {local_reader?: boolean; external_reader?: boolean; confirmed: number; items: (SharedScan & {status: string})[]};
+  identity_queue: {local_reader?: boolean; external_reader?: boolean; confirmed: number; items: IdentityItem[]};
   set_aside_scans: (SavedScan & {id: string; revision: string})[];
   price_db: {guide_rows: number; checklist_rows: number; sets: number; psa8_rows: number; last_import: string; has_token: boolean};
   submission: {cards: number; fees: string; raw_value: string; graded_value: string; net: string};
