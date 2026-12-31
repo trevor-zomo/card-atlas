@@ -524,24 +524,26 @@ class CardApp(CardOpsMixin, PipelineMixin):
             local_reader.annotate(self, identities, rows, settings)
             local_reader.offer_rescans(self.library, rows, rescans)
             identities["mac_reader_only"] = self.mac_reader_only
-        session = guided.view(self.library, rows)
-        home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
-        requests = measurement_review.requests(self.library, rows)
-        home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=review.notices)
-        waiting = self._display_waiting(rows, review.eligible)
-        home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
-        # The card views already carry the saved row versions in catalogue order.
-        # Copy plans can project a different position. Bind those directly to the stored rows.
-        versions = None if copies.plans or copies.blocked else [card["edit_version"] for card in cards]
-        home["inbox"] = inbox.view(
-            self.library, rows, cards, identities, checks, requests, home["loads"],
-            shared_keys=review.notices, versions=versions)
-        home["quick_review"] = quick_review.summary(self.library)
-        home["grading_center"] = grading_center.summary(self.library)
+        with catalogue.review_reads(self.library):
+            session = guided.view(self.library, rows)
+            home = dashboard.summary(self.library, copies.rows, identities, rescans, session, checks)
+            requests = measurement_review.requests(self.library, rows)
+            home["cleanup"] = cleanup.view(self, rows, identities, checks, requests, places, shared_keys=review.notices)
+            waiting = self._display_waiting(rows, review.eligible)
+            home["loads"] = load_history.history(self.library, cards, identities, waiting, groups=groups)
+            # The card views already carry the saved row versions in catalogue order.
+            # Copy plans can project a different position. Bind those directly to the stored rows.
+            versions = None if copies.plans or copies.blocked else [card["edit_version"] for card in cards]
+            home["inbox"] = inbox.view(
+                self.library, rows, cards, identities, checks, requests, home["loads"],
+                shared_keys=review.notices, versions=versions)
+            home["quick_review"] = quick_review.summary(self.library)
+            home["grading_center"] = grading_center.summary(self.library)
+            recent = activity.recent(self.library)
         home["storage"] = storage.view(cards, home["inbox"], rescans, review.records)
         state = {
             "library": str(self.library.resolve()),
-            "activity": activity.recent(self.library),
+            "activity": recent,
             "mac_reader_only": self.mac_reader_only,
             "home": home,
             "cards": cards,

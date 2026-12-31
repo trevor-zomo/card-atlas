@@ -46,6 +46,7 @@ import logging
 import os
 import sqlite3
 import tempfile
+import threading
 import time
 from collections.abc import Callable
 from functools import lru_cache
@@ -209,6 +210,7 @@ class CatalogueChanged(CatalogueError):
 # The ``cards.csv`` files as this program itself last wrote or read them. The database notes the same, but it
 # falls behind while it cannot be written: this program's own save is not to be taken for one from outside then
 _own_csv: dict[str, tuple[int, int]] = {}
+_reviews = threading.local()
 
 
 def recover_backup(library: Path) -> None:
@@ -216,6 +218,9 @@ def recover_backup(library: Path) -> None:
     if backup_publication.pending(library):
         from card_grading.capture import catalogue_lock
 
+        reader = getattr(_reviews, "reader", None)
+        if reader is not None and reader.db.parent == library:
+            reader.close()
         with catalogue_lock(library):
             pass  # only the outer lock holder may settle an interrupted backup
 
@@ -875,14 +880,75 @@ def commit_review(library: Path, review: Callable[[sqlite3.Connection], None],
         export_csv(library, previous)
 
 
+class _ReviewReader:
+    """One connection for a sequence of autocommit reads on the current request thread."""
+
+    def __init__(self, db: Path):
+        self.db = db
+        self.wal = db.with_name(db.name + "-wal")
+        self.connection: sqlite3.Connection | None = None
+        self.stamp = None
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def fetch(self, query: str, args: tuple) -> list[tuple]:
+        # A restore can replace the file while the old handle is still readable.
+        # Also release the reader when another connection has written a WAL.
+        # Keeping the last reader open could otherwise retain the old journal
+        # across a restore. Busy libraries take the ordinary per-read path.
+        st = self.db.stat()
+        stamp = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        try:
+            busy = self.wal.stat().st_size > 0
+        except FileNotFoundError:
+            busy = False
+        except OSError:
+            busy = True
+        if busy:
+            self.close()
+            with contextlib.closing(_connect(self.db)) as conn:
+                return conn.execute(query, args).fetchall()
+        if self.connection is None or self.stamp != stamp:
+            self.close()
+            self.connection = _connect(self.db)
+            self.stamp = stamp
+        try:
+            return self.connection.execute(query, args).fetchall()
+        except sqlite3.Error:
+            self.close()  # recovery may need to set this database aside
+            raise
+
+
+@contextlib.contextmanager
+def review_reads(library: Path):
+    """Share only the connection, never results or a transaction, during view assembly."""
+    previous = getattr(_reviews, "reader", None)
+    reader = _reviews.reader = _ReviewReader(library / CATALOGUE_DB_FILE)
+    try:
+        yield
+    finally:
+        _reviews.reader = previous
+        reader.close()
+
+
 def review_data(library: Path, query: str, args: tuple = ()) -> list[tuple]:
     """Read a snapshot of the review tables, including libraries created before review history."""
-    recover_backup(library)
     db = library / CATALOGUE_DB_FILE
+    reader = getattr(_reviews, "reader", None)
+    if reader is not None and reader.db != db:
+        reader = None
+    recover_backup(library)
     if not db.is_file():
+        if reader is not None:
+            reader.close()
         return []
 
     def fetch() -> list[tuple]:
+        if reader is not None:
+            return reader.fetch(query, args)
         with contextlib.closing(_connect(db)) as conn:
             return conn.execute(query, args).fetchall()
 

@@ -50,6 +50,44 @@ def test_write_and_read_use_sqlite_and_mirror_csv(tmp_path: Path) -> None:
     assert catalogue.decode_card(nested) == {"fields": ["first"]}
 
 
+def test_review_reads_see_commits_and_reopen_after_a_database_replacement(tmp_path, monkeypatch):
+    other = tmp_path / "other"
+    other.mkdir()
+    cols, rows = _sample_rows()
+    for library in (tmp_path, other):
+        capture.write_catalogue(library / "cards.csv", cols, rows)
+    initial = catalogue.revision(tmp_path)
+    replacement = catalogue.revision(other)
+    assert initial and replacement and replacement != initial
+    connections = []
+    connect = catalogue._connect
+
+    def opened(path):
+        conn = connect(path)
+        connections.append(conn)
+        return conn
+
+    monkeypatch.setattr(catalogue, "_connect", opened)
+    db = tmp_path / "cards.db"
+    with catalogue.review_reads(tmp_path):
+        assert catalogue.revision(tmp_path) == initial
+        assert catalogue.revision(tmp_path) == initial
+        assert len(connections) == 1
+        # No transaction may hide a commit from another connection.
+        with contextlib.closing(connect(db)) as writer:
+            writer.execute("UPDATE meta SET value='next' WHERE key='revision'")
+        assert catalogue.revision(tmp_path) == "next"
+        assert catalogue.revision(other) == replacement
+        os.replace(other / "cards.db", db)
+        assert catalogue.revision(tmp_path) == replacement
+        with pytest.raises(sqlite3.OperationalError):
+            catalogue.review_data(tmp_path, "SELECT * FROM missing_table")
+        assert catalogue.revision(tmp_path) == replacement
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+
 def test_fast_mirror_preserves_column_order_missing_fields_and_csv_quoting(tmp_path):
     cols, rows = _sample_rows()
     rows[0]["player"] = 'María, "Mimi"\r\nGómez'
