@@ -90,6 +90,7 @@ card-grading-scan --library ./example_library --batch protected01 --from_folder 
 Use calibration to compare existing leading and trailing margins, both duplex channels and saved crops. Test reports are separate from catalogue imports. A good calibration result on one card cannot establish production reliability or authorize a new feed.
 
 - On macOS, [Calibrate Scanner.command](../scripts/Calibrate%20Scanner.command) opens a separate local web session after [Setup](../README.md#setup). Leave Terminal open for that session. Its calibration files are under `~/Pictures/Card Grading Tests/calibration/`.
+- For [offline identification on a Mac](grading-and-pricing.md#offline-identification-on-a-mac), build the reader and put a local checklist and price guide in the test library. Run `touch "$HOME/Pictures/Card Grading Tests/.mac-reader-only"` once to keep the Finder launcher in **Mac reader only** mode. It stops at startup if the reader is missing. Remove the empty file to restore the usual launch options. This choice leaves other libraries unchanged.
 - In an existing web library, open **Add cards → Scanner calibration**. The reports are under `<library>/calibration/`. Review a saved session without selecting any live discovery, inspection or scan action.
 
 Completed passes can include incoming TIFFs, scanner JPEGs, crops, edge strips and a JSON report. Calibration itself adds no cards and runs no identification, pricing or AI grading. Check interrupted folders separately. Missing data cannot qualify a pass for comparison.
