@@ -8,4 +8,9 @@ if [[ ! -x .venv/bin/python ]]; then
   print -u2 'Install the project in .venv first. See Setup in README.md.'
   exit 1
 fi
-exec .venv/bin/python -m card_grading.app --library "$HOME/Pictures/Card Grading Tests" --port 0 --open-calibration "$@"
+library="$HOME/Pictures/Card Grading Tests"
+# Keep an opted-in session local even if the reader needs to be rebuilt.
+if [[ -f "$library/.mac-reader-only" ]]; then
+  set -- --mac-reader-only "$@"
+fi
+exec .venv/bin/python -m card_grading.app --library "$library" --port 0 --open-calibration "$@"

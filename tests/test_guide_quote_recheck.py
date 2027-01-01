@@ -26,6 +26,7 @@ def edit_guide(folder, **changes):
     {"price_ungraded": "5.20", "price_psa8": "21.50"}, {"source": "List B (grade 8)"},
     {"price_psa3": "7.75"}, {"price_psa8": ""}, {"withdraw": True}, {"player": "ALEX SMITH (RED)"},
 ])
+@pytest.mark.usefixtures("csv_mirror")
 def test_old_listing_withheld_without_altering_the_saved_receipt(tmp_path, reader, change):
     with ready(tmp_path, read_by=reader) as api:
         before = catalogue(tmp_path)
@@ -41,6 +42,7 @@ def test_old_listing_withheld_without_altering_the_saved_receipt(tmp_path, reade
     {"price_ungraded": "5.20", "price_psa8": "21.50"}, {"source": "List B (grade 8)"},
     {"price_psa8": ""}, {"withdraw": True}, {"player": "ALEX SMITH (RED)"},
 ])
+@pytest.mark.usefixtures("csv_mirror")
 def test_undo_refreshes_only_an_exact_printing_and_preserves_the_previous_undo(tmp_path, change):
     with ready(tmp_path, read_by=identify.BY_HAND) as api:
         note = api.update_card("test", {"note": "keep this separately"})
@@ -71,6 +73,7 @@ def test_undo_refreshes_only_an_exact_printing_and_preserves_the_previous_undo(t
         assert all(earlier[k] == row[k] for k in prices.PRICE_COLUMNS)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_pending_refresh_cannot_issue_a_current_price(tmp_path, monkeypatch):
     with ready(tmp_path) as api:
         old = catalogue(tmp_path)
@@ -89,6 +92,7 @@ def test_pending_refresh_cannot_issue_a_current_price(tmp_path, monkeypatch):
         assert not api.state()["cards"][0]["grading_gain"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_other_set_prices_can_change_omission_without_changing_the_card_listing(tmp_path):
     def guide(ratio):
         with (tmp_path / pricedb.GUIDE_FILE).open("w", newline="") as stream:
@@ -129,6 +133,7 @@ def test_cached_provider_quote_is_rechecked_without_another_request(tmp_path):
     assert prices.price_issues(tmp_path, old) == {"test": prices.STALE_QUOTE}
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_price_guard_cannot_mask_a_new_edit_after_undo(tmp_path):
     with ready(tmp_path, read_by=identify.BY_HAND) as api:
         note = api.update_card("test", {"note": "earlier"})
@@ -143,6 +148,7 @@ def test_price_guard_cannot_mask_a_new_edit_after_undo(tmp_path):
         assert catalogue(tmp_path) == rows
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_withdrawn_csv_and_later_return_never_require_a_catalogue_write(tmp_path):
     with ready(tmp_path, read_by=identify.BY_HAND) as api:
         guide = tmp_path / pricedb.GUIDE_FILE
@@ -170,6 +176,7 @@ def test_adapter_outlier_keeps_only_the_verified_lower_prices(tmp_path):
 
 
 @pytest.mark.parametrize("credit", [True, False])
+@pytest.mark.usefixtures("csv_mirror")
 def test_legacy_raw_quote_never_inherits_the_rest_of_the_ladder(tmp_path, credit):
     with ready(tmp_path) as api:
         columns, rows = app.read_catalogue(tmp_path)
@@ -195,6 +202,7 @@ def test_legacy_raw_quote_never_inherits_the_rest_of_the_ladder(tmp_path, credit
         assert prices.price_issues(tmp_path, rows) == {"test": prices.STALE_QUOTE}
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_second_printing_requires_a_new_price_even_when_raw_matches(tmp_path):
     with ready(tmp_path):
         row, = catalogue(tmp_path)

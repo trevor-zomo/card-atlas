@@ -111,7 +111,8 @@ def pull_list(library, cases, out, digest):
         with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
             db.execute("BEGIN")
             meta = catalogue._get_meta(db)
-            if not catalogue._db_matches_csv(meta, catalogue._csv_signature(library / catalogue.CATALOGUE_FILE)):
+            if catalogue.csv_mirror() and not catalogue._db_matches_csv(
+                    meta, catalogue._csv_signature(library / catalogue.CATALOGUE_FILE)):
                 raise ValueError("The CSV has changed. Reconcile it with the library before selecting cards.")
             _, rows = catalogue._read_db_rows(db, meta)
         checked = list(match(cases, library, rows))

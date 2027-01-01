@@ -99,6 +99,7 @@ def test_new_declaration_does_not_rebind_prior_receipt_even_if_the_old_card_beco
 
 @pytest.mark.parametrize("named", [True, False])
 @pytest.mark.parametrize("cut", ["export", "response"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_reopened_reused_upload_replays_once_after_lost_response(tmp_path, monkeypatch, named, cut):
     source = request("source", pair(1), protected=True)
     incoming = request("again" if named else "", pair(1, wrapped=True))

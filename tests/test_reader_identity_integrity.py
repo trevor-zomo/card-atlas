@@ -120,6 +120,7 @@ def test_measured_twins_are_independent_of_a_device_twin_flag(local, monkeypatch
 
 @pytest.mark.parametrize("listed", [False, True])
 @pytest.mark.parametrize("printed", ["", "320", "321"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_duplicate_title_at_another_number_in_the_guide_alone(local, listed, printed):
     root = local.library
     sets.add_set(root, "1975", "Topps", ["Pete Rose #320|30|999", "Pete Rose #321|190|7000"], "fixture")
@@ -282,6 +283,7 @@ def replace_guide(root, brand, title):
 @pytest.mark.parametrize("brand,title", [
     ("TOPPS CHROME", "PETE ROSE"), ("TOPPS FOOTBALL", "PETE ROSE"), ("TOPPS CHROME", "PETE ROSE (RED)"),
 ])
+@pytest.mark.usefixtures("csv_mirror")
 def test_another_product_in_prices_alone_blocks_a_publisher_only_read(local, no_checklist, brand, title):
     root = local.library
     replace_guide(root, brand, title)
@@ -300,6 +302,7 @@ def test_another_product_in_prices_alone_blocks_a_publisher_only_read(local, no_
 
 
 @pytest.mark.parametrize("brand,title", [("FLEER", "PETE ROSE"), ("TOPPS CHROME", "RICK ROSE")])
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_distinct_publisher_or_name_does_not_block_a_unique_price_only_match(local, brand, title):
     root = local.library
     replace_guide(root, brand, title)
@@ -309,6 +312,7 @@ def test_a_distinct_publisher_or_name_does_not_block_a_unique_price_only_match(l
     assert prices.price_library(root, redo=True) == (1, 1)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_new_price_only_collision_disables_quick_and_bulk_pricing(local):
     root = local.library
     _, (blank,) = read_catalogue(root)
@@ -327,6 +331,7 @@ def test_a_new_price_only_collision_disables_quick_and_bulk_pricing(local):
 
 
 @pytest.mark.parametrize("disagrees", ["RICK ROSE", "PETE ROSE JR", "BILL BUTLER"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_checklist_disagreement_cannot_be_resolved_by_a_stale_price(local, disagrees):
     root = local.library
     _, (blank,) = read_catalogue(root)
@@ -385,6 +390,7 @@ def test_unpriced_review_does_not_write_an_empty_ladder_or_create_a_second_undo_
 
 @pytest.mark.parametrize("route", ["stage", "device", "reader", "review", "product"])
 @pytest.mark.parametrize("manual", [False, True])
+@pytest.mark.usefixtures("csv_mirror")
 def test_dispute_and_its_old_quote_change_together_in_one_undo(local, monkeypatch, route, manual):
     from card_grading.app_settings import Job
 
@@ -437,6 +443,7 @@ def test_dispute_and_its_old_quote_change_together_in_one_undo(local, monkeypatc
     ("TOPPS", "photo", ""), ("TOPPS", "mixed", ""), ("TOPPS", "mini", ""), ("TOPPS", "standard", "30.00"),
     ("TOPPS MINI", "standard", ""), ("TOPPS MINI", "mini", "700.00"), ("", "photo", ""), ("", "mini", ""),
 ])
+@pytest.mark.usefixtures("csv_mirror")
 def test_price_only_size_alternative_can_veto_but_not_confirm_a_printing(local, listed, size, expected):
     root = local.library
     replace_guide(root, "TOPPS MINI", "PETE ROSE")
@@ -468,6 +475,7 @@ def test_price_only_size_alternative_can_veto_but_not_confirm_a_printing(local, 
 
 @pytest.mark.parametrize("new_brand", ["TOPPS MINI", "TOPPS CHROME"])
 @pytest.mark.parametrize("evidence", [PROOF, PROOF | dict(number="", sure=False), {}])
+@pytest.mark.usefixtures("csv_mirror")
 def test_repeat_cannot_keep_an_old_quote_after_a_price_only_collision(local, new_brand, evidence):
     root = local.library
     assert local.device_read_card("A", CARD | dict(evidence=PROOF))["price_ungraded"] == "30.00"
@@ -523,6 +531,7 @@ def test_size_alternatives_for_a_different_player_do_not_block_the_right_sport(l
     ("TOPPS", "standard", "standard", True),
     ("TOPPS MINI", "mini", "mini", True),
 ])
+@pytest.mark.usefixtures("csv_mirror")
 def test_an_incomplete_guide_cannot_overrule_an_independently_measured_size(local, edition, measured, saved, expected):
     root = local.library
     card = CARD | dict(brand=edition)
@@ -561,6 +570,7 @@ def test_an_incomplete_guide_cannot_overrule_an_independently_measured_size(loca
 
 
 @pytest.mark.parametrize("method", ["device", "reader"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_measured_mini_can_use_its_own_checklist_without_a_standard_listing(local, monkeypatch, method):
     root = local.library
     (root / sets.CHECKLIST_FILE).write_text("year,brand,card_number,player\n1975,TOPPS MINI,320,PETE ROSE\n")

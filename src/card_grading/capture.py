@@ -3,7 +3,7 @@
 A library is a folder that holds one image of the front and one of the back of every card,
 and a catalogue with one row per card:
 
-    <library>/cards.csv
+    <library>/cards.db
     <library>/images/<batch>/<batch>-0001_front.jpg
     <library>/images/<batch>/<batch>-0001_back.jpg
 
@@ -1237,22 +1237,17 @@ def catalogue_lock(library: Path):
 
 
 def catalogue_exists(library: Path) -> bool:
-    """Whether a library has a catalogue yet: ``cards.csv``, or the database ``cards.db`` alone."""
+    """Whether a library has a database or a legacy catalogue to import."""
     return catalogue_store.catalogue_exists(library)
 
 
 def read_catalogue(path: Path) -> tuple[list[str], list[dict]]:
-    """The columns and rows of a catalogue; both empty when there is none yet.
-
-    Backed by SQLite ``cards.db`` (WAL mode) with transparent auto-migration and external-edit
-    detection against ``cards.csv``. Cells beyond the last column, which a spreadsheet may leave
-    behind, are dropped.
-    """
+    """Read the columns and rows from SQLite, importing a legacy CSV once on first access."""
     return catalogue_store.read_catalogue(path, lock_fn=catalogue_lock)
 
 
 def write_catalogue(path: Path, columns: list[str], rows: list[dict], publishing: bool = False) -> None:
-    """Replace a catalogue atomically in SQLite ``cards.db`` and ``cards.csv``.
+    """Save catalogue changes atomically in SQLite and refresh any enabled spreadsheet mirror.
 
     Columns that rows have and the catalogue does not yet are added to it.
     """
@@ -3007,7 +3002,7 @@ def main(argv: list[str] | None = None) -> None:
     if count := sum(map(protection.held, rows)):
         print(f"{count} protected. Original pages saved. {protection.PAUSED}")
     if to_review:
-        print(f"{len(to_review)} need a look (see the note column of {args.library / CATALOGUE_FILE}), "
+        print(f"{len(to_review)} need a look in the catalogue, "
               f"for example {to_review[0]['card_id']}: {to_review[0]['note']}")
 
 

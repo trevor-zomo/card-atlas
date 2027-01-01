@@ -19,8 +19,7 @@ def make_library(tmp_path, rows):
 
 
 def catalogue(library):
-    with open(library / "cards.csv", newline="") as f:
-        return list(csv.DictReader(f))
+    return capture.read_catalogue(library / "cards.csv")[1]
 
 
 def test_the_prices_come_from_the_price_guide(tmp_path):
@@ -48,7 +47,7 @@ def test_the_prices_come_from_the_price_guide(tmp_path):
     assert uncovered["price_note"] == prices.NOTE_NO_GUIDE
     assert variations["price_psa10"] == "175.00" and "2 variations" in variations["price_note"]
     assert own["price_psa10"] == "999.00"   # what was typed in is kept
-    assert said[-1] == "The price guide (price_guide.csv) does not cover: 1981 Topps"
+    assert said[-1] == "The price guide (prices.db) has no entries for 1981 Topps"
     assert prices.grading_gain(common, fee=25) is None
     # an older card is priced in the best grade that the guide knows
     older = {"price_psa8": "400.00", "price_ungraded": "30.00"}
@@ -101,6 +100,7 @@ def test_two_matching_faces_require_the_full_player_even_without_a_code(code):
         assert prices.guide_prices(row | stale | {"player": "RICK JACKSON"}, [wrong])["price_ungraded"] == "1.23"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_misread_card_number_does_not_get_another_cards_prices(tmp_path):
     frost = JACKSON | {"card_id": "box01-0002", "card_code": "1981-FLEER-574-FROST", "card_number": "574",
                        "player": "DAVE FROST"}
@@ -174,6 +174,7 @@ def test_backup_copies_what_is_new(tmp_path):
         backup.back_up(library, tmp_path / "nowhere")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_backup_bears_a_disk_that_keeps_times_less_precisely(tmp_path):
     library = make_library(tmp_path, [JACKSON])
     destination = tmp_path / "disk"

@@ -22,7 +22,7 @@ This guide covers how CardAtlas identifies cards with a local vision-language mo
   - [Recording a PSA Submission & Return](#recording-a-psa-submission--return)
 - [Pricing & Grading Decisions](#pricing--grading-decisions)
 - [Library Settings (`settings.json`)](#library-settings-settingsjson)
-- [Catalogue Schema (`cards.csv`)](#catalogue-schema-cardscsv)
+- [SQLite storage and spreadsheets](#sqlite-storage-and-spreadsheets)
 
 ---
 
@@ -42,7 +42,7 @@ Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
 Fernando Valenzuela #140 [RC]|3.28|61.00|668.81
 ```
 
-Import it into your library—this updates both `checklist.csv` and `price_guide.csv` for that set and re-checks existing cards:
+This command updates the set’s checklist and prices together in `prices.db` and rechecks existing cards.
 
 ```bash
 card-grading-sets --library ./my_cards --add 1981 Fleer --list fleer81.txt --source "my-price-list"
@@ -93,7 +93,7 @@ card-grading-prices --library ./my_cards --import_csv ~/Downloads/price-guide.cs
 card-grading-prices --library ./my_cards --db_stats
 ```
 
-An import or fetch replaces the prices of the cards it names and leaves the other cards of the set alone, so a partial file is safe. After a later edit of `price_guide.csv`, a card takes its prices from whichever source has the later `as_of` date (`price_guide.csv` on a tie), and PSA 6–8 prices that this one lacks from the other.
+A price import or fetch updates the cards it names and leaves other cards in the set alone. When two sources cover the same printing, the later `as_of` date wins and the local guide wins a tie. Missing PSA 6–8 quotes can come from the other source. The `import-sets` command described below replaces both complete local lists.
 
 ---
 
@@ -109,6 +109,12 @@ card-grading-app --library ./pilot_library --host 127.0.0.1 --port 0 --no_browse
 Open only the address printed by this successful start. Port zero lets macOS choose an available port. Verify **Mac reader only** and the active library before importing. If startup failed, leave other running services alone. This choice binds to this Mac and disables external reader and grader requests, background model work, price downloads and online price lookups for this session. It leaves saved server addresses and the usual auto setting alone. Local CSV files and manual review remain available. Scanner discovery and any confirmed feed are separate operations. The older `--mac-reader` switch offers the reader alongside configured services and can still run background model jobs.
 
 In **Tools**, pick a box or all cards. Use a fresh library with the matching local sports checklist and free guide. In **Tools → Identify cards**, choose **Read & price … unread on Mac** or **Read & price this card on Mac** for eligible saved pairs. The bulk button takes up to 500 eligible unread cards at a time. The control needs the opt-in server and a current view of the saved cards. Opening a library alone does not run this reader.
+
+For sets such as 1975 Topps and Topps Mini, CardAtlas checks the pixel dimensions and scan resolution of both faces. At 300 dpi, the card itself is about 750 pixels wide for a standard card and 675 for a Mini. Both scans must indicate the same size, and both checklist entries must agree on the player, year and number. A phone photo’s print resolution cannot establish the physical size.
+
+Size resolves only the edition. If the same player has a similar number in another year, the Mac reader checks the printed number in two close-ups. A missing back name, a competing printing or an inconsistent scan stays in review. Resolving the edition preserves the orientation and corner readings of already measured scans.
+
+For an earlier Mac suggestion that asked only about size, reopen **Identify cards** to see the measured edition. Check both images before confirming. An existing draft keeps its original reading until you decide.
 
 Compare the printed number, player or team, year, manufacturer and exact set on the two faces. Resolve conflicts and variants individually. Preserve separate copies even when the printing matches. A held or unread card can be reviewed from the files without another physical scan. This reader and local guide lookups do not require the optional model servers below.
 
@@ -128,7 +134,7 @@ card-grading-identify --library ./my_cards --url http://localhost:8001,http://lo
 ### How Identification Works
 
 - **Auto-orientation & extraction:** Detects upright fronts and backs (learning stack orientation from the first cards of a feeder load to cut VLM calls), extracts player, team, position, year, maker, and card number, and generates a canonical `card_code` (e.g., `1981-FLEER-371-NICOSIA`).
-- **Checklist cross-checking:** Reconciles OCR spellings against `checklist.csv` / `prices.db`, separates team/checklist cards, and routes `mini`-sized scans to `<MAKER> MINI` sets.
+- **Checklist matching** checks OCR spellings against `prices.db`, separates team and checklist cards, and routes `mini` scans to `<MAKER> MINI` sets.
 - Two sports can share a year, maker and number. When both faces agree on a full name and the printed number matches the reading, CardAtlas keeps that identity for review, unless the lists have that very player's card and only a detail was read differently: a letter of the name, the maker's initials (`T.C.G.` is Topps) or the year of a mini are put right, and a number or a year that is slightly off waits for you with a note that names the card. A feeder load of the same maker can settle the year. Automatic suggestions require the matching name and number; only in the set that was read may one digit of the number differ. An unrelated listing cannot supply a price or count toward that checklist. You can still search the full checklist by hand.
 - **Stack-context disambiguation:** Older cards often omit the year or abbreviate the maker (e.g., `T.C.G.`), and team/rookie/leader/checklist cards lack a single player name. When at least 4 in 5 identified cards in the same feeder load belong to one set, CardAtlas checks that set's checklist for the matching card number if it agrees with what was read.
 - **Watchlist & hand overrides:** Matches players listed in `watchlist.csv` (seeded on first run). Any manual edit in the app marks `read_by = hand` so future `--redo` runs never overwrite your corrections. A second reading that gives less than is known of a card, and nothing else, changes nothing.
@@ -216,6 +222,8 @@ These rule-based review labels indicate evidence quality (they are not calibrate
 
 ### Preview, Undo & Finding Reviews
 
+For a rounded printed frame such as 1981 Fleer, try **Tools → Preview** on the saved scans first. CardAtlas checks the ink around the photograph separately from the paper edge. If the paper edge is still unclear, look for at least 0.5 mm of real scanner backing on both sides of each corner. That is 6 pixels at 300 dpi or 12 at 600 dpi. Adding a digital border cannot recover missing edges.
+
 Two backs can both display **90/10** even when one falls just above the 90% limit. CardAtlas saves the back grade limit before rounding and checks it separately from corner wear. When an older result is ambiguous, CardAtlas tries to reproduce the original measurement from the saved images before allowing a grade 9 back. If it cannot verify the earlier limit, the change stays blocked.
 
 For linked scans, a fresh measurement can correct an unsupported corner count after manual review. A verified count, a stricter grade limit or a recorded defect on either pass still takes precedence. CardAtlas checks the contributing scans again when you apply the change.
@@ -279,7 +287,7 @@ card-grading-prices --library ./my_cards --api          # uses PRICECHARTING_TOK
 card-grading-prices --library ./my_cards --db_stats
 ```
 
-- **Local SQLite store:** `my_cards/prices.db` stays synced with `price_guide.csv` and `checklist.csv` while preserving imported SportsCardsPro / PriceCharting CSV records across edits. Everyday pricing is completely free and offline via local CSV/list imports; `--api` is strictly optional for users who already hold a personal `PRICECHARTING_TOKEN`.
+- **Offline prices** live in `my_cards/prices.db` alongside the checklists. The local guide and imported SportsCardsPro or PriceCharting records keep their own sources. You can populate and refresh the guide from free lists offline.
 - **Price overrides** work for raw and graded prices from 1 through 10. Prices entered manually in the UI are marked `entered by hand` and preserved across price refreshes unless you explicitly opt to replace them.
 - **Outlier protection:** If a card's PSA 9 price exceeds **10×** the set's typical PSA 9-to-raw multiple, neither the PSA 9 nor PSA 10 quote is applied to the card (preventing one freak sale from distorting grading advice; the price note explains the exclusion).
 - **Quote sources.** Check the exact printing, number and source. A price for the wrong series or a competing printing is unsafe even when the name and year match. An ungraded observation supports only the raw comparison. Keep missing or withdrawn amounts blank. A new blank is a reason to recheck the source before relying on an older quote.
@@ -309,9 +317,42 @@ Stored per library in `<library>/settings.json` and editable via **Add cards** a
 
 ---
 
-## Catalogue Schema (`cards.csv`)
+## SQLite storage and spreadsheets
 
-`cards.db` is the primary store and `cards.csv` is kept synchronized as a human-readable mirror:
+CardAtlas stores cards and their history in `cards.db`. It stores set checklists and prices in `prices.db`. **Back up the whole library with `card-grading-backup` before upgrading or importing edits.** Keep the databases with the images and the rest of the library. You can back up a reference database before scanning your first card. A spreadsheet export includes the current rows only.
+
+An existing database takes precedence over old spreadsheets. If a catalogue or local reference list has never been imported, CardAtlas can load it once from `cards.csv`, `checklist.csv` or `price_guide.csv` on first use. It leaves the files in place. Later edits to those files, or removing them, have no effect on the saved data in normal operation. The separate `watchlist.csv` still controls player alerts.
+
+### Inspect a card or export a snapshot
+
+```bash
+card-grading-storage --library ./my_cards history box01-0042
+card-grading-storage --library ./my_cards export ./sheets
+```
+
+`history` returns JSON with the recorded scans and each version of the measurements, identification and grades. The current scan is marked `current`. Older libraries start with a baseline of the values saved at upgrade time. Changes before the upgrade cannot be reconstructed from that baseline.
+
+Choose a **new folder** for each export. It includes `cards.csv` and, when a reference database is present, the local `checklist.csv` and `price_guide.csv`. Imported third-party quotes, images, review drafts and undo records stay in the library. From a source checkout you can use `python -m card_grading.interchange` in place of `card-grading-storage`.
+
+### Import spreadsheet edits
+
+Save the files as UTF-8. Choose the command for the data you edited.
+
+```bash
+card-grading-storage --library ./my_cards import-cards ./sheets/cards.csv
+card-grading-storage --library ./my_cards import-sets ./sheets
+```
+
+- **Card edits** match on a unique, nonempty `card_id`. Existing cards keep their order. New IDs append cards. Omitted cards and columns stay unchanged. An empty cell clears that field. To protect recent app edits, include only the rows and columns you intend to change. You can undo a card import in **Activity**.
+- **Set imports** replace **both complete local lists** in one transaction. Keep the full exported headers and every set you want to retain. A missing or malformed file cancels the import. For a single set, use `card-grading-sets --add`. For partial prices, use `--fill-prices` with the appropriate set list. Keep a backup to recover from an unintended replacement.
+
+### Legacy spreadsheet mirroring
+
+For a workflow that still edits files inside the library, set `CARD_GRADING_CSV_MIRROR=1` consistently for all processes using it. This re-enables automatic CSV updates and imports. In this mode an external edit can replace newer data and removing a reference file can remove the entries it supplied. `CARD_GRADING_NO_CSV_SYNC=1` disables only automatic card exports in this mode.
+
+If you have already edited the library in SQLite, leave mirroring off while you prepare a fresh export. Preserve old spreadsheets elsewhere. Move the old `cards.csv` out of the library so the next mirrored save creates a current copy. If you have local reference lists, copy the two fresh set files into the library and run `card-grading-storage --library ./my_cards import-sets ./my_cards` before switching on the mirror.
+
+### Catalogue export columns
 
 | Column(s) | Description |
 | --- | --- |

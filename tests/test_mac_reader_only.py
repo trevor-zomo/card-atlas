@@ -1,8 +1,11 @@
 """Explicit offline reading must stay local through health checks, retries, and old clients."""
 
 import json
+import shutil
 import socket
+import subprocess
 from http.client import HTTPConnection
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
@@ -16,6 +19,30 @@ from test_local_reader import service as service
 REMOTE = {"auto": True, "reader_url": "http://reader.invalid", "reader_model": "usual",
           "grader_url": "http://grader.invalid"}
 MASKED = {"auto": False, "reader_url": "", "reader_model": "", "grader_url": ""}
+
+
+@pytest.mark.skipif(not Path("/bin/zsh").is_file(), reason="The Finder launcher uses macOS zsh")
+def test_calibration_launcher_remembers_local_reader_only_for_opted_in_session(tmp_path):
+    # Exercise the real Finder entry point without starting a server or touching a device.
+    launcher = Path("scripts/Calibrate Scanner.command")
+    (tmp_path / launcher.parent).mkdir()
+    shutil.copy2(Path(__file__).resolve().parents[1] / launcher, tmp_path / launcher)
+    python = tmp_path / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    python.chmod(0o700)
+    library = tmp_path / "Pictures/Card Grading Tests"
+    library.mkdir(parents=True)
+
+    def launch(*args):
+        return subprocess.check_output([tmp_path / launcher, *args], env={"HOME": str(tmp_path)},
+                                       text=True).splitlines()
+
+    original = ["-m", "card_grading.app", "--library", str(library), "--port", "0", "--open-calibration"]
+    assert launch() == original
+    (library / ".mac-reader-only").touch()
+    assert launch() == [*original, "--mac-reader-only"]
+    assert launch("--port", "50576", "--url", "") == [*original, "--mac-reader-only", "--port", "50576", "--url", ""]
 
 
 def test_mac_only_per_session_no_probes_and_no_library_reconfiguration(tmp_path, monkeypatch, serve_library):

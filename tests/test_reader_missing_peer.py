@@ -3,7 +3,17 @@
 import pytest
 from PIL import Image
 
-from card_grading import activity, app, dashboard, duplicates, identity_drafts, identity_review, protection, reader_pipe
+from card_grading import (
+    activity,
+    app,
+    catalogue,
+    dashboard,
+    duplicates,
+    identity_drafts,
+    identity_review,
+    protection,
+    reader_pipe,
+)
 from test_device_review import api as fixture_api
 from test_device_review import payload, rows
 from test_local_reader import plan, post
@@ -18,7 +28,7 @@ prepared = fixture_prepared
 
 def snapshot(api):
     root = api.library
-    return (rows(api), identity_drafts.records(root), activity.recent(root), (root / "cards.csv").read_bytes(),
+    return (rows(api), identity_drafts.records(root), activity.recent(root), catalogue._mirror_hash(root / "cards.csv"),
             {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in (root / "images").rglob("*") if p.is_file()})
 
 
@@ -56,7 +66,7 @@ def test_broken_peer_before_request_is_not_an_acceptable_snapshot(prepared, monk
         path.unlink()
     else:
         path.write_bytes(b"" if issue == "empty" else b"not the reviewed scan")
-    old, csv = rows(api), (api.library / "cards.csv").read_bytes()
+    old, csv = rows(api), catalogue._mirror_hash(api.library / "cards.csv")
     monkeypatch.setattr(reader_pipe, "session", lambda *a, **kw: pytest.fail("A broken peer must stop a read"))
     if route == "device":
         proof = dict(front="HANK AARON", back="HANK AARON", number="1", warning="", sure=True, twin=False)
@@ -69,7 +79,7 @@ def test_broken_peer_before_request_is_not_an_acceptable_snapshot(prepared, monk
     else:
         assert not plan(api)["targets"]
         assert post(api, body=request)[0] == 409
-    assert rows(api) == old and (api.library / "cards.csv").read_bytes() == csv
+    assert rows(api) == old and catalogue._mirror_hash(api.library / "cards.csv") == csv
     path.write_bytes(original)
     if route == "pending":
         assert body(api)["targets"]

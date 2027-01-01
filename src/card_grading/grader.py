@@ -169,7 +169,7 @@ def measurement_source(library: Path, row: dict) -> str:
 # advances all three receipts together. Retain older readings for review.
 # A tied back may require the stricter reading, or show a different
 # print, even when all eight tips were measured under the earlier rules.
-_LINKED_GEOMETRY_VERSION = 11
+_LINKED_GEOMETRY_VERSION = 12
 
 
 def _measurement_receipts(source: str, row: dict, readings: dict, *,

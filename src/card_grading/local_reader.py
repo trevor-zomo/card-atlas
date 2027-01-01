@@ -279,12 +279,12 @@ def _wrong_sport(reading: dict) -> bool:
     return sport != "baseball" and position in set(identify.POSITIONS.values()) - {"Coach", "Manager"}
 
 
-def _supported(reading: dict, checklist) -> bool:
+def _supported(reading: dict, checklist, *, editions: tuple[str, ...] = ()) -> bool:
     """Require two independent name readings, a printed number and a single matching product."""
     proof = reading["evidence"]
     name = identify._words(reading["player"])
     key = pricedb.card_key(reading)
-    if (not proof["sure"] or proof["twin"] or proof["warning"] or reading["identify_note"]
+    if (not proof["sure"] or proof["twin"] != bool(editions) or proof["warning"] or reading["identify_note"]
             or not all(key) or not name or identify._words(proof["front"]) != name
             or identify._words(proof["back"]) != name or _wrong_sport(reading)
             or not proof["number"] or pricedb.card_key(reading | {"card_number": proof["number"]}) != key
@@ -293,11 +293,13 @@ def _supported(reading: dict, checklist) -> bool:
     entry = checklist.cards.get(key)
     if not entry or identify._words(entry["player"]) != name:
         return False
-    # Another year or publisher in the guide can disprove uniqueness, even without a separate checklist.
+    # Only the other verified physical size is excluded from the rival check.
+    # Another year or publisher can disprove uniqueness even without a checklist.
+    products = {key, *(pricedb.card_key(reading | {"brand": brand}) for brand in editions)}
     extras = checklist.price_only_products(None, key[2]) if isinstance(checklist, pricedb.SqliteChecklist) else ()
     for other in (*checklist.numbered.get(key[2], ()), *extras):
-        if pricedb.card_key(other) != key and any(identify._words(alias) == name
-                                                for alias in other["player"].split(sets.NAMES_SEPARATOR)):
+        if pricedb.card_key(other) not in products and any(
+                identify._words(alias) == name for alias in other["player"].split(sets.NAMES_SEPARATOR)):
             return False
     return True
 
@@ -374,6 +376,18 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         raise ApiError(reader_pipe.BAD_REPLY)
     conflict = match_evidence.review_conflict(reading)
     warning = ""
+    editions = ()
+    proof = reading["evidence"]
+    if (decision == "review" and not conflict and proof["twin"] and proof["sure"] and not proof["warning"]
+            and proof["number"] == reading["card_number"] and proof["number"]
+            and identify._words(proof["front"]) == identify._words(reading["player"])):
+        size = match_evidence.scan_size(app.library, row)
+        if pair := identity_review.mac_size_pair(app.library, reading, payload["suggestions"], size):
+            # The device write rechecks the calibrated pair against the bound
+            # files. All the usual name, number, sport and rival checks still run.
+            editions = tuple(pair.values())
+            reading = reading | {"brand": pair[size], "identify_note": ""}
+            decision = "identify"
     if not conflict:
         if decision == "dispute":
             warning = match_evidence.PAIR_DISPUTED
@@ -382,7 +396,8 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         elif decision == "identify" and verified is not None and verified != reading["evidence"]["number"]:
             warning = match_evidence.WRONG_NUMBER
         elif (decision == "identify" and not verified and reading["evidence"]["sure"]
-              and not reading["evidence"]["warning"] and _other_year(reading, guide)):
+              and not reading["evidence"]["warning"]
+              and any(_other_year(reading | {"brand": brand}, guide) for brand in editions or (reading["brand"],))):
             warning = (prices.NOTE_PRODUCT + " Another year lists this player one digit away. "
                        "Check the printed number and year.")
     if warning:
@@ -396,11 +411,16 @@ def _store(app, key: str, cid: str, version: str, row: dict, decision: str, payl
         app.device_read_card(cid, payload | {"review_only": True, "_version": stamp} | token,
                              library_key=key, observed=observed)
         return "review", False
-    if decision == "identify" and _supported(reading, sets.load_checklist(app.library)):
+    if decision == "identify" and _supported(reading, sets.load_checklist(app.library), editions=editions):
+        from card_grading.app_cards import MEASURE_COLUMNS
+
+        # Resolving the edition shouldn't re-encode measured JPEGs and
+        # replace corner readings. OCR already used the upright images.
+        preserve = editions and any(row.get(k) for k in MEASURE_COLUMNS)
+        turns = {key: 0 if preserve else payload[key] for key in ("front_rotation", "back_rotation")}
         try:
             result = app.device_read_card(
-                cid, reading | {"_version": stamp, "front_rotation": payload["front_rotation"],
-                                "back_rotation": payload["back_rotation"]}, library_key=key, observed=observed)
+                cid, reading | {"_version": stamp} | turns, library_key=key, observed=observed)
         except (prices.PriceError, pricedb.PriceDbError):
             if pending:
                 raise ApiError("Local prices are unavailable. Check the guide before reading this rescan.") from None

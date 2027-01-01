@@ -77,6 +77,7 @@ def test_explicit_set_remains_eligible_after_a_second_series_arrives(tmp_path):
 
 
 @pytest.mark.parametrize("fault", ["replacement", "intermittent", "bad_revision"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_unavailable_guide_cannot_hide_a_competing_product(tmp_path, monkeypatch, fault):
     with ready(tmp_path) as api:
         guide = tmp_path / pricedb.GUIDE_FILE

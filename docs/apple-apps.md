@@ -85,7 +85,7 @@ At a card show or whenever your Mac/NAS is unreachable, the iPhone app works com
 
 ### Set Lists & Recognition
 
-- **Syncing set lists:** When connected, the app fetches your library's set checklists and prices via `GET /api/guide` (every card in `checklist.csv` with its number, name, and local prices) and caches them on-device. Subsequent syncs only re-fetch when `/api/state` reports a new `guide_version`. Check **Tools → Set Lists for Card Shows** for card count and last sync timestamp.
+- **Syncing set lists:** When connected, the app fetches your library's set checklists and prices via `GET /api/guide` (the checklist from `prices.db` with card numbers, names and local prices) and caches them on-device. Subsequent syncs only re-fetch when `/api/state` reports a new `guide_version`. Check **Tools → Set Lists for Card Shows** for card count and last sync timestamp.
 - **On-device matching:** **Card Show Mode** runs Apple Vision OCR and optional visual-likeness matching against your saved set lists to show:
   - Player name, set, and card number
   - Ungraded and PSA 8 / 9 / 10 prices (plus the dearest variation when multiple exist)
@@ -118,11 +118,13 @@ You can benchmark Card Show Mode's exact Apple Vision + matcher pipeline on Mac 
 
 ```bash
 # 1. Export the same guide payload that /api/guide serves
-python -m card_grading.offline --library ./my_cards --output /tmp/guide.json
+scratch=$(mktemp -d)
+python -m card_grading.offline --library ./my_cards --output "$scratch/guide.json"
+python -m card_grading.interchange --library ./my_cards export "$scratch/catalogue"
 
 # 2. Run the offline matcher benchmark against your catalogue
 cd apple && swift run -c release CardGradingSelfTest \
-  --match /tmp/guide.json ../my_cards/cards.csv ../my_cards --cache /tmp/readings.json
+  --match "$scratch/guide.json" "$scratch/catalogue/cards.csv" ../my_cards --cache "$scratch/readings.json"
 ```
 
 ### Reference Results (1,047 Identified Cards)

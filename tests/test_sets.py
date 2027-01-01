@@ -5,7 +5,7 @@ import pytest
 
 pytest.importorskip("cv2")
 
-from card_grading import capture, identify, offline, prices, sets  # noqa: E402
+from card_grading import capture, identify, offline, pricedb, prices, sets  # noqa: E402
 
 LIST = """Reggie Jackson #650|1.86|31.00|166.71
 Graig Nettles [Craig on Back] #87|11.42|149.98|920.68
@@ -59,7 +59,7 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
                        "Second Player #2||||7|||Grade 8 guide\n")
     args = ["--library", str(library), "--sport", "football"]
     sets.main([*args, "--add", "1976", "Topps", "--list", str(listing), "--source", "football"])
-    guide = read(library / prices.GUIDE_FILE)
+    guide = prices.load_guide(library)
     assert len(guide) == 3
     baseball, first, second = guide
     assert baseball["brand"] == "TOPPS" and baseball["price_ungraded"] == "4.50"
@@ -72,7 +72,7 @@ def test_football_lists_and_lower_grades_stay_with_their_set_and_player(tmp_path
     assert [entry["card_number"] for entry in read(tmp_path / "missing.csv")] == ["2"]
     listing.write_text("Test Player #1|3|44|88\nOther Player #2|2||\n")
     sets.main([*args, "--add", "1976", "Topps Football", "--list", str(listing), "--source", "new"])
-    _, first, second = read(library / prices.GUIDE_FILE)
+    _, first, second = prices.load_guide(library)
     assert first["price_psa6"] == "6.00" and first["price_psa8"] == "15.00" and "graded guides" in first["source"]
     assert not second["price_psa8"] and second["source"] == "new"
 
@@ -88,19 +88,20 @@ def test_vintage_prices_round_trip_through_free_lists_sqlite_catalogue_and_offli
     library = make_library(tmp_path, [measured])
     sets.add_set(library, "1981", "Fleer", ["Test Player #1|2|90|100|80|70|60|Sales|50|40|30|20|10"])
     assert prices.price_library(library) == (1, 1)
-    row, = read(library / "cards.csv")
+    row, = capture.read_catalogue(library / "cards.csv")[1]
     assert prices.judged_grade(row) == (3, 30)
     assert prices.judged_grade(row | dict(front_file="", back_file="")) is None
     assert [row[f"price_psa{n}"] for n in range(1, 11)] == [f"{n}0.00" for n in range(1, 11)]
     exported = offline.guide_export(library)["sets"][0]["cards"][0]
     assert exported["psa1"] == "10.00" and exported["psa5"] == "50.00"
     sets.add_set(library, "1981", "Fleer", ["Test Player #1|3|99|111"], source="Refresh")
-    kept, = read(library / prices.GUIDE_FILE)
+    kept, = prices.load_guide(library)
     assert kept["price_psa3"] == "30.00" and "Sales" in kept["source"]
     sets.add_set(library, "1981", "Fleer", ["Other Player #1|4"])
-    assert not read(library / prices.GUIDE_FILE)[0]["price_psa3"]
+    assert not prices.load_guide(library)[0]["price_psa3"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_partial_list_only_fills_missing_prices_and_rejects_changed_printings_atomically(tmp_path):
     library = tmp_path / "library"
     sets.add_set(library, "1971", "Topps", ["Test Player #1|4|30|95", "Different Player #2|10"], "Original")
@@ -125,6 +126,7 @@ def test_partial_list_only_fills_missing_prices_and_rejects_changed_printings_at
     assert guide.read_bytes() == first and (library / sets.CHECKLIST_FILE).read_bytes() == checklist
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_several_lists_are_merged_once_with_separate_prices_and_sources(tmp_path, monkeypatch):
     library = tmp_path / "library"
     sets.add_set(library, "1990", "Upper Deck", ["Baseball Player #1|3"])
@@ -147,6 +149,7 @@ def test_several_lists_are_merged_once_with_separate_prices_and_sources(tmp_path
     assert not (library / "cards.csv").exists()
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_bad_batch_does_not_replace_any_existing_list(tmp_path):
     sets.add_set(tmp_path, "1991", "Upper Deck Basketball", ["Original Player #1|3"])
     before = {name: (tmp_path / name).read_bytes() for name in (sets.CHECKLIST_FILE, prices.GUIDE_FILE)}
@@ -171,6 +174,7 @@ def test_a_bad_batch_does_not_replace_any_existing_list(tmp_path):
 
 @pytest.mark.parametrize("existing", [False, True])
 @pytest.mark.parametrize("blocked", [sets.CHECKLIST_FILE, prices.GUIDE_FILE])
+@pytest.mark.usefixtures("csv_mirror")
 def test_batch_restores_both_files_if_replacement_fails(tmp_path, monkeypatch, existing, blocked):
     checklist = tmp_path / sets.CHECKLIST_FILE
     guide = tmp_path / prices.GUIDE_FILE
@@ -196,6 +200,7 @@ def test_batch_restores_both_files_if_replacement_fails(tmp_path, monkeypatch, e
     assert not any(p.is_dir() for p in tmp_path.iterdir())
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_updating_a_private_guide_keeps_it_private(tmp_path):
     sets.add_set(tmp_path, "1991", "Upper Deck", ["Original Player #1|3"])
     paths = [tmp_path / name for name in (sets.CHECKLIST_FILE, prices.GUIDE_FILE)]
@@ -217,7 +222,7 @@ def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
         sets.add_set(tmp_path, "1981", "Topps Basketball", ["East Player #67|4", "West Player #67|5"])
     listing.write_text("One Player / Two Player / Three Player #34-174-139|25\n")
     sets.main([*args, "--add", "1980", "Topps", "--list", str(listing)])
-    guide = read(tmp_path / prices.GUIDE_FILE)
+    guide = prices.load_guide(tmp_path)
     for year, number, expected in [("1981", "E67", "1.00"), ("1981", "67W", "2.00"), ("1981", "67", ""),
                                    ("1980", "34-174-139", "25.00"), ("1980", "34", ""), ("1980", "139-174-34", "")]:
         card = {"year": year, "brand": "TOPPS BASKETBALL", "card_number": number}
@@ -230,8 +235,8 @@ def test_regional_cards_and_intact_panels_can_be_listed_and_priced(tmp_path):
 
 def test_decimal_subset_numbers_keep_separate_prices(tmp_path):
     sets.add_set(tmp_path, "1996", "Pinnacle", ["Paul Molitor #305.3|1", "Jeff Bagwell #305.6|2"])
-    guide = read(tmp_path / prices.GUIDE_FILE)
-    assert {r["card_number"] for r in read(tmp_path / "checklist.csv")} == {"305.3", "305.6"}
+    guide = prices.load_guide(tmp_path)
+    assert {r["card_number"] for r in pricedb.all_lines(tmp_path)[0]} == {"305.3", "305.6"}
     for number, expected in [("305.3", "1.00"), ("305.6", "2.00"), ("305", ""), ("3053", "")]:
         card = {"year": "1996", "brand": "Pinnacle", "card_number": number}
         assert prices.guide_prices(card, guide)["price_ungraded"] == expected
@@ -250,6 +255,7 @@ def test_missing_football_can_be_exported_before_the_first_scan(tmp_path):
     assert not (tmp_path / "cards.csv").exists()
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_list_of_a_set_fills_the_checklist_and_the_price_guide(tmp_path):
     library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])
     (library / prices.GUIDE_FILE).write_text(
@@ -362,7 +368,7 @@ def test_a_checklist_correction_separates_the_measurements_of_mismatched_scans(t
     sets.add_set(library, "1981", "Fleer", LIST)
     monkeypatch.setattr(app, "measured_row", lambda lib, row: {"corners_seen": row["position"]})
     assert app.CardApp(library)._check_sets() == 1
-    first, second = read(library / "cards.csv")
+    first, second = capture.read_catalogue(library / "cards.csv")[1]
     assert (first["player"], second["player"]) == ("TOM SEAVR", "TOM SEAVER")
     assert second["second_look"] == "review" and second["rescan_target"] == first["card_id"]
     assert (first["corners_seen"], second["corners_seen"]) == ("1", "2")
@@ -452,7 +458,7 @@ def test_a_card_of_the_mini_size_is_of_the_mini_set(tmp_path):
     rows = [small | {"card_id": "box01-0001"}, card("650", "REGGIE JACKSON", card_id="box01-0002")]
     capture.write_catalogue(library / "cards.csv", list(dict.fromkeys(column for row in rows for column in row)), rows)
     prices.price_library(library)
-    assert [row["price_ungraded"] for row in read(library / "cards.csv")] == ["4.00", "1.86"]
+    assert [row["price_ungraded"] for row in capture.read_catalogue(library / "cards.csv")[1]] == ["4.00", "1.86"]
 
     # ... and a mini whose year was misread is of the mini set that has its player under its number
     sets.add_set(library, "1982", "Fleer", ["Rod Carew #200|1.00|9.00|", "Texas Rangers Team #650|1.00|9.00|"])
@@ -532,6 +538,7 @@ def test_a_card_that_names_no_one_player_is_of_the_set_of_its_stack(tmp_path):
     assert (mixed[-1]["card_code"], mixed[-1]["brand"]) == ("", "TCG")
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_the_lists_of_the_other_sets_stay_when_a_file_has_spaces_in_its_first_line(tmp_path):
     # typed by hand, or written by another tool: everything that reads these files takes "year, brand" as "year,brand"
     library = make_library(tmp_path, [card("650", "REGGIE JACKSON")])

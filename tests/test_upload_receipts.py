@@ -130,6 +130,7 @@ def test_cancelled_protected_upload_can_only_retry_as_accepted(tmp_path, payload
     assert row["protection"] == "manual" and row["front_original"] and row["back_original"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_commit_survives_missing_csv_history_and_deleted_rows(tmp_path, payload, monkeypatch):
     state = app.CardApp(tmp_path)
     body = payload | {"protected": True}
@@ -158,6 +159,7 @@ def test_commit_survives_missing_csv_history_and_deleted_rows(tmp_path, payload,
     refused(reopened, payload)
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_legacy_receipt_requires_review_and_new_history_survives_db_loss(tmp_path, payload):
     app.remember_upload(tmp_path, payload["upload_id"], payload["batch"], 1)
     state = app.CardApp(tmp_path)

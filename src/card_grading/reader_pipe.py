@@ -129,7 +129,11 @@ class Reader:
                 or not isinstance(reply["payload"], dict) or "verified_number" in reply["payload"]):
             raise ApiError(BAD_REPLY)
         if checked:
-            if (decision != "identify" or not isinstance(number, str) or not number.isascii()
+            reading = reply["payload"].get("reading")
+            proof = reading.get("evidence") if isinstance(reading, dict) else None
+            size_review = (decision == "review" and isinstance(proof, dict) and proof.get("twin") is True
+                           and proof.get("sure") is True and proof.get("warning") == "")
+            if ((decision != "identify" and not size_review) or not isinstance(number, str) or not number.isascii()
                     or not number.isdigit() or len(number) > 3):
                 raise ApiError(BAD_REPLY)
             # This evidence belongs to the local process only. It never comes from a device payload.

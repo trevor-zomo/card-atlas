@@ -397,12 +397,12 @@ class CardApp(CardOpsMixin, PipelineMixin):
     # ---- what the app shows
 
     def library_revision(self) -> str:
-        # The CSV may also be edited outside this process. Include its signature even
-        # before read_catalogue has imported a new version into SQLite.
+        # Until initial migration (or in mirror mode), a spreadsheet can still change the library.
         revision = catalogue.revision(self.library)
         inputs = (dashboard.source(self.library)["key"], revision,
                   evidence_checks.media_revision(self.library, revision),
-                  catalogue._csv_signature(self.library / CATALOGUE_FILE),
+                  catalogue._csv_signature(self.library / CATALOGUE_FILE) if catalogue.csv_mirror() or not revision
+                  else None,
                   catalogue._csv_signature(self.library / SETTINGS_FILE), offline.signature(self.library),
                   self._late_guides)
         return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()[:24]

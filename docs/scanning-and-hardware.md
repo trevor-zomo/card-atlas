@@ -42,9 +42,11 @@ For a folder of fronts only, add `--single_sided`. Keep paired files, original n
 
 ### Choose the right mode
 
+After you find scanners, the web and Apple apps default to **FF-680W pilot** when the driver is available and the selected scanner or all preferred scanners report that model. Choose the exact connection and review each load. A saved profile choice takes precedence. Choose **Standard** to return to the adjustable settings.
+
 | Mode | Behavior |
 | --- | --- |
-| **Standard** | The default scan requests 300 dpi duplex in a centered 110 × 100 mm window. Review the actual settings, including any saved resolution, **Fronts only**, **Full scan area** and **Flip**. An ordinary load can run until the feeder is empty. A prepared, targeted rescan requests one duplex pair. |
+| **Standard** | Standard starts at 300 dpi duplex in a centered 110 × 100 mm window. Review the actual settings, including any saved resolution, **Fronts only**, **Full scan area** and **Flip**. An ordinary load can run until the feeder is empty. A prepared, targeted rescan requests one duplex pair. |
 | **[FF-680W pilot](controlled-intake.md)** | Choose the exact Epson device and the count of eligible cards in this pass (1, 3, 4, 5 or 10). Every pilot second look takes one card. The fixed profile requests 600 dpi duplex, JPEG 100 and **Overscan + paper end**. It keeps device defaults for speed and double-feed detection. A page limit cannot prevent two cards moving together. |
 | **[Scanner calibration](#scanner-calibration)** | The web app compares test passes of 1 or 10 eligible cards outside the catalogue. Calibration never substitutes for a pilot import. |
 
@@ -90,7 +92,9 @@ card-grading-scan --library ./example_library --batch protected01 --from_folder 
 Use calibration to compare existing leading and trailing margins, both duplex channels and saved crops. Test reports are separate from catalogue imports. A good calibration result on one card cannot establish production reliability or authorize a new feed.
 
 - On macOS, [Calibrate Scanner.command](../scripts/Calibrate%20Scanner.command) opens a separate local web session after [Setup](../README.md#setup). Leave Terminal open for that session. Its calibration files are under `~/Pictures/Card Grading Tests/calibration/`.
+- For [offline identification on a Mac](grading-and-pricing.md#offline-identification-on-a-mac), build the reader and put a local checklist and price guide in the test library. Run `touch "$HOME/Pictures/Card Grading Tests/.mac-reader-only"` once to keep the Finder launcher in **Mac reader only** mode. It stops at startup if the reader is missing. Remove the empty file to restore the usual launch options. This choice leaves other libraries unchanged.
 - In an existing web library, open **Add cards → Scanner calibration**. The reports are under `<library>/calibration/`. Review a saved session without selecting any live discovery, inspection or scan action.
+- For a new FF-680W test, the app prefers **600 dpi · Overscan + paper end** when the saved hardware check supports it. Otherwise it uses **600 dpi · Card overscan** when available. Saved comparisons keep their existing settings and pass order.
 
 Completed passes can include incoming TIFFs, scanner JPEGs, crops, edge strips and a JSON report. Calibration itself adds no cards and runs no identification, pricing or AI grading. Check interrupted folders separately. Missing data cannot qualify a pass for comparison.
 

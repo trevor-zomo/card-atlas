@@ -326,10 +326,15 @@ public final class AppStore: ObservableObject {
     @Published public var selectedDevice: String {
         didSet { defaults.set(selectedDevice, forKey: Keys.selectedDevice) }
     }
-    // Remember the operator's profile even when the pilot becomes unavailable. A new connection
-    // still needs an explicit pilot device, and every pass needs a new confirmation.
-    @Published public var feederProfile: FeederProfile {
-        didSet { defaults.set(feederProfile.rawValue, forKey: Keys.feederProfile) }
+    // Discovery can suggest a profile for this library. Only the operator's choice persists.
+    @Published private var chosenFeederProfile: FeederProfile?
+    @Published var defaultFeederProfile: FeederProfile = .standard
+    public var feederProfile: FeederProfile {
+        get { chosenFeederProfile ?? defaultFeederProfile }
+        set {
+            chosenFeederProfile = newValue
+            defaults.set(newValue.rawValue, forKey: Keys.feederProfile)
+        }
     }
     @Published public var pilotDevice = ""
     @Published public var pilotCards = 1
@@ -512,7 +517,7 @@ public final class AppStore: ObservableObject {
         let storedRes = userDefaults.integer(forKey: Keys.scanResolution)
         self.scanResolution = storedRes > 0 ? storedRes : 300
         self.selectedDevice = userDefaults.string(forKey: Keys.selectedDevice) ?? ""
-        self.feederProfile = FeederProfile(rawValue: userDefaults.string(forKey: Keys.feederProfile) ?? "") ?? .standard
+        self.chosenFeederProfile = FeederProfile(rawValue: userDefaults.string(forKey: Keys.feederProfile) ?? "")
         self.pendingFeederChecks = Set(userDefaults.stringArray(forKey: Keys.pendingFeederChecks) ?? [])
         self.protectedFolder = userDefaults.bool(forKey: Keys.protectedFolder)
         self.importFolder = userDefaults.string(forKey: Keys.importFolder) ?? ""
@@ -634,6 +639,7 @@ public final class AppStore: ObservableObject {
 
     private func resetLibraryWork() {
         noteInterruptedFeeder()
+        defaultFeederProfile = .standard
         preparedRescan?.job = nil
         keptClient = nil
         aiGradingCardIds = []

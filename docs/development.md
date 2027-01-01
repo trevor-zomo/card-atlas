@@ -29,7 +29,7 @@ This guide covers CardAtlas's codebase architecture, fast local verification, br
 
 CardAtlas is a **single-server, multi-client** local-first architecture:
 
-- **One source of truth per library:** The Python HTTP server (`card-grading-app`) owns all condition calculations, pricing math, duplicate/rescan linking, background jobs, and SQLite + CSV persistence.
+- **One source of truth per library:** The Python HTTP server (`card-grading-app`) owns all condition calculations, pricing math, duplicate/rescan linking, background jobs, and SQLite persistence.
 - **Thin web UI & rich native clients:** Both the vanilla-JS browser SPA and the SwiftUI Mac/iOS apps render server state (`GET /api/state`), while the Apple apps add Bonjour discovery, guided camera capture, offline capture queues, and on-device Apple Vision Card Show Mode (`GET /api/guide`).
 - **Decoupled AI services:** Vision identification (`reader_url`) and AI ordinal grading (`grader_url`) are optional external HTTP services; CardAtlas remains fully functional offline without them.
 
@@ -73,9 +73,9 @@ Built with Swift 6 (`Package.swift`) + Xcode project (`CardGrading.xcodeproj`) t
 
 Inside each library directory (e.g., `./my_cards/`):
 
-- **`cards.db`** — Primary SQLite database storing the catalogue, permanent copy/capture UUIDs, activity & undo history, review/cleanup/rescan session state, storage moves, pull marks, and PSA submission history.
-- **`cards.csv`** — Synchronized CSV mirror protected by `cards.csv.lock` and atomic file replacement. An edit made outside the app (e.g. in a spreadsheet) is read in and listed in **Activity** with **Undo**; a file without cards, without a `card_id` column, or cut off in a card is refused and changes nothing. (Deleting `cards.csv` alone does not erase a library—it regenerates from `cards.db`.)
-- **`prices.db`**, **`price_guide.csv`**, **`checklist.csv`**, **`watchlist.csv`** — Local offline pricing, set checklists, and player alerts.
+- **`cards.db`** holds the ordered card catalogue, scan evidence, copy IDs, Activity, undo records, review sessions, storage moves, pull marks and PSA submissions.
+- **`prices.db`** holds indexed checklists, price guides, printing variations and sources. Updating a set changes its checklist and quotes in one transaction. The offline guide cache follows the committed database revision.
+- **`watchlist.csv`** is the separate list of player alerts. `cards.csv`, `checklist.csv` and `price_guide.csv` are optional [interchange files](grading-and-pricing.md#sqlite-storage-and-spreadsheets). The lock retains its original name of `cards.csv.lock`, even in a library without CSV files.
 - **`settings.json`** — Library-specific fees, thresholds, `auto` flag, and model URLs.
 - **`originals/`**, **`failed_scans/`**, **`calibration/`**, **`boundary-reviews/`**, **`finding-reviews/`** — Preserved pre-rotation scans, jam recovery queues, calibration artifacts, and per-image diagnostic reviews.
 
@@ -252,7 +252,13 @@ docker compose up -d --build
 | `PRICECHARTING_TOKEN` | *(empty)* | Optional PriceCharting API token for `card-grading-prices --api` |
 | `TZ` | `America/Los_Angeles` | Timezone used to stamp scan timestamps |
 
-Outside Docker, `CARD_GRADING_NO_CSV_SYNC=1` speeds up saving in a very large library: `cards.db` stays current, and the library's `cards.csv` falls behind it. A backup holds a current copy of both.
+### SQLite writes and upgrades
+
+`catalogue.py` owns the catalogue transaction. `card_store.py` compares a submitted snapshot with the saved rows and writes the changed rows only. Most edits reuse the snapshot Activity already reads. An indexed single-card update can bypass the full snapshot. `seq` is a sort key that can have gaps. An absent field in an older JSON row reads as blank after a column is added. The JSON preserves text formatting and extension fields.
+
+`card_history.py` upgrades the catalogue once inside an immediate transaction. It records each existing row as a baseline. The nullable `card_scans.card_seq` points to the current catalogue row. A replacement scan releases that link and keeps the old evidence. Undoing a deletion restores the earlier scan link if the recorded capture still matches. `card_measurements`, `card_identifications` and `card_grades` reference a stable `scan_id`. Only stages whose values change gain new versions, including an empty version when a result is cleared. History, review state, Activity and the catalogue revision commit or roll back together. Use `card-grading-storage --library ./my_cards history CARD_ID` to inspect this history.
+
+`pricedb.py` keeps local lists under their original `csv` origin for compatibility with quote selection. That label describes the local source even for sets written directly to SQLite. A previous import signature or a native edit makes the database authoritative for that list. `CARD_GRADING_CSV_MIRROR=1` opts into legacy spreadsheet synchronization. Only in that mode does `CARD_GRADING_NO_CSV_SYNC=1` suppress automatic card exports. The latter setting still allows spreadsheet imports.
 
 ### Authentication & Session Cookies
 

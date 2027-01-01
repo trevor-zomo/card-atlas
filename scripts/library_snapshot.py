@@ -61,18 +61,25 @@ def verify(root):
     files = json.loads((root / MANIFEST).read_text())
     if not files or files != revision(root):
         raise ValueError("Snapshot file inventory or checksums changed")
-    with (root / "cards.csv").open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
+    with (root / "cards.csv").open(newline="", encoding="utf-8-sig") as stream:
+        sheet = csv.DictReader(stream)
+        columns, rows = sheet.fieldnames or [], list(sheet)
     for name in ("cards.db", "prices.db"):
         path = root / name
         if name == "prices.db" and not path.exists():
             continue
         with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?immutable=1&mode=ro", uri=True)) as conn:
-            if conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            if (conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]
+                    or conn.execute("PRAGMA foreign_key_check").fetchone()):
                 raise ValueError(f"Failed to restore {name}")
             if name == "cards.db":
-                saved = [json.loads(r[0]) for r in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
-                if saved != rows:
+                # Untouched cards may predate later columns. Only a field present in the saved
+                # schema can default to blank. The receiving NAS has no CardAtlas installation.
+                schema, = conn.execute("SELECT value FROM meta WHERE key='columns_json'").fetchone()
+                fields = json.loads(schema)
+                defaults = dict.fromkeys(fields, "")
+                saved = [defaults | json.loads(r[0]) for r in conn.execute("SELECT data_json FROM cards ORDER BY seq")]
+                if fields != columns or saved != rows:
                     raise ValueError("Catalogue backup and CSV disagree")
     for row in rows:
         for side in ("front_file", "back_file"):
@@ -90,9 +97,8 @@ def prepare(library, destination):
     if target.exists():
         raise FileExistsError(target)
     back_up(library, destination)
-    # What the app would write by itself when it first opens the copy, which would then look edited: the
-    # identities of cards that are new to it, and price lists again once their CSV file has another time.
-    # (rsync may leave whole seconds only)
+    # Initialize specimen IDs and any pending first imports before recording the manifest.
+    # Keep legacy mirror timestamps reproducible across transfers rounded to whole seconds.
     for path in target.glob("*.csv"):
         os.utime(path, (int(path.stat().st_mtime),) * 2)
     specimens.registry(target, read_catalogue(target)[1])

@@ -105,6 +105,7 @@ def test_publication_survives_catalogue_loss_after_card_removal(tmp_path, source
 
 
 @pytest.mark.parametrize("cut", ["rollback", "mirror"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_failed_commit_and_failed_csv_export_have_distinct_outcomes(tmp_path, source, monkeypatch, cut):
     decision = _decision(source)
     package = reservations.reserve(tmp_path, source, decision)

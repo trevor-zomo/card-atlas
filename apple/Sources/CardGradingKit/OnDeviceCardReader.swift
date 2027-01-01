@@ -93,6 +93,13 @@ public struct DeviceCardReading: Sendable, Equatable {
             && !player.isEmpty
     }
 
+    /// Run the same conflict checks when only physical size is unresolved.
+    /// Photos still need review even when all printed fields agree.
+    fileprivate var checkPrintedMatch: Bool {
+        confidence == .sure || (confidence == .likely && evidence?.twin == true
+            && evidence?.sure == true && evidence?.warning.isEmpty == true)
+    }
+
     /// A generic OCR note, placeholder or proposed turn is not a review draft.
     private static func printed(_ text: String?) -> String {
         let value = (text ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -398,9 +405,22 @@ public enum OnDeviceCardReader {
     static func checkRivalNumber(_ reading: DeviceCardReading, back: SideOCRResult, matcher: GuideMatcher,
                                  confirm: ((String) -> Void)? = nil, native: ((CGRect) -> [String])? = nil,
                                  read: (CGRect) -> [String]) -> DeviceCardReading {
-        guard reading.confidence == .sure, reading.isIdentifiable, !reading.disputesPair,
-              let proof = reading.evidence, proof.sure, !proof.twin, proof.warning.isEmpty,
+        guard reading.checkPrintedMatch, reading.isIdentifiable, !reading.disputesPair,
+              let proof = reading.evidence, proof.sure, proof.warning.isEmpty,
               proof.number == reading.cardNumber, !proof.front.isEmpty else { return reading }
+        if proof.twin {
+            // A numbered name below a quiz needs different crops from a
+            // corner number. Only the local reader can use the confirmation.
+            guard let confirm, let native, !proof.back.isEmpty, let year = Int(reading.year),
+                  reading.suggestions.prefix(2).contains(where: {
+                      !matcher.rivalNumbers(player: reading.player, brand: $0.brand, number: proof.number,
+                                            excludingYear: year).isEmpty
+                  }), let box = numberedHeading(in: back.lines, number: proof.number, player: reading.player),
+                  read(box.insetBy(dx: -0.012, dy: -0.01)) == [proof.number],
+                  native(box.insetBy(dx: -0.023, dy: -0.02)) == [proof.number] else { return reading }
+            confirm(proof.number)
+            return reading
+        }
         let rivals = matcher.rivalNumbers(player: reading.player, brand: reading.brand, number: proof.number)
         guard !rivals.isEmpty, let row = backHeader(back.lines).first(where: {
             GuideMatcher.loneNumber($0.text) == proof.number || $0.text == proof.number
@@ -431,6 +451,23 @@ public enum OnDeviceCardReader {
         review.evidence?.sure = false
         review.evidence?.warning = review.identifyNote
         return review
+    }
+
+    /// Require a single literal number on the left of the player's name,
+    /// clear of the career table. Never zoom in on an isolated statistic.
+    private static func numberedHeading(in lines: [ReadLine], number: String, player: String) -> CGRect? {
+        let labels = lines.filter {
+            $0.text == number && $0.x < 0.2 && (0.25...0.45).contains($0.y)
+                && $0.width > 0 && $0.height > 0 && $0.y + $0.height < 0.48
+        }
+        guard labels.count == 1, let label = labels.first,
+              let surname = GuideMatcher.surname(of: GuideMatcher.words(player)),
+              lines.contains(where: { name in
+                  let gap = name.x - label.x - label.width
+                  return gap >= -0.02 && gap <= GuideMatcher.besideTheName && name.height > 0
+                      && GuideMatcher.inOneRow(label, name) && GuideMatcher.words(name.text).contains(surname)
+              }) else { return nil }
+        return CGRect(x: label.x, y: label.y, width: label.width, height: label.height)
     }
 
     /// Require a single literal number in each crop. A punctuation-only
@@ -703,7 +740,7 @@ public enum OnDeviceCardReader {
         }
         // Older designs can reappear. Only a later year beside the complete
         // set name on the front challenges an independently dated publisher.
-        let trustedNumber = reading.confidence == .sure && reading.isIdentifiable && !reading.disputesPair
+        let trustedNumber = reading.checkPrintedMatch && reading.isIdentifiable && !reading.disputesPair
             && reading.evidence?.number == reading.cardNumber && reading.evidence?.warning.isEmpty == true
         if trustedNumber, let issue = Int(reading.year),
            dates == [issue], publishers == [GuideMatcher.publisher(reading.brand)] {
@@ -724,7 +761,7 @@ public enum OnDeviceCardReader {
             reading.evidence?.warning = reading.identifyNote
             reading.evidence?.sure = false
         }
-        if let matcher, reading.confidence == .sure, reading.isIdentifiable, !reading.disputesPair,
+        if let matcher, reading.checkPrintedMatch, reading.isIdentifiable, !reading.disputesPair,
            !front.lines.isEmpty, !back.lines.isEmpty {
             let header = backHeader(back.lines)
             let left = trustedNumber ? positionCaptions(front.lines) : []
@@ -737,7 +774,7 @@ public enum OnDeviceCardReader {
                 reading.evidence?.sure = false
             } else {
                 checkSport(&reading, front: front, back: back)
-                if reading.confidence == .sure, let top = reading.suggestions.first,
+                if reading.checkPrintedMatch, let top = reading.suggestions.first,
                    matcher.conflictingPlayer(left + right, with: top) {
                     reading = reviewPair(reading)
                     reading.identifyNote = "Another player appears beside a position. Check both faces."
@@ -749,7 +786,7 @@ public enum OnDeviceCardReader {
     }
 
     private static func checkSport(_ reading: inout DeviceCardReading, front: SideOCRResult, back: SideOCRResult) {
-        guard reading.confidence == .sure else { return }
+        guard reading.checkPrintedMatch else { return }
         if GuideMatcher.conflictingSport(positions: positions(front: front, back: back), brand: reading.brand) {
             reading.identifyNote = "The printed position does not match the sport. Check the set and both faces."
         } else if reading.evidence?.number == reading.cardNumber, reading.evidence?.warning.isEmpty == true,

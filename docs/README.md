@@ -13,7 +13,7 @@ CardAtlas documentation is organized by audience and workflow so you can jump st
 | **[Collector's User Guide](user-guide.md)** | First-card walkthrough, web app views & keyboard shortcuts, two-lane background pipeline, Review inbox, Quick Review, storage & pull lists, Guided cleanup, scan repair, and undo/recovery |
 | **[Mac, iPhone & iPad Apps](apple-apps.md)** | Building `CardAtlas.app` (macOS) and the Xcode iOS app, guided camera capture, offline Card Show Mode with Apple Vision, offline upload queue, and on-device matching benchmarks |
 | **[Scanning & Hardware](scanning-and-hardware.md)** | Duplex feeder workflow (Epson FastFoto FF-680W), folder import, sleeve-aware extraction, scanner calibration (`Calibrate Scanner.command`), and building the experimental FF-680W card driver |
-| **[Grading, Identification & Pricing](grading-and-pricing.md)** | VLM card reader setup (vLLM / Qwen2.5-VL), condition & centring rules, grade confidence, Rescan Center, Grading Center & PSA submission tracking, `prices.db` / pricing logic, `settings.json`, and full `cards.csv` schema |
+| **[Grading, Identification & Pricing](grading-and-pricing.md)** | VLM card reader setup (vLLM / Qwen2.5-VL), condition & centring rules, grade confidence, Rescan Center, Grading Center & PSA submission tracking, `prices.db` / pricing logic, `settings.json`, and SQLite history and spreadsheet import/export |
 
 ## Inspection & Diagnostics
 
@@ -25,7 +25,7 @@ CardAtlas documentation is organized by audience and workflow so you can jump st
 
 | Guide | What you'll find |
 | --- | --- |
-| **[Development, Testing & Deployment](development.md)** | System architecture (Python backend, web UI, SwiftUI apps, SQLite + CSV storage), `scripts/check.py`, browser harness & UI screenshot checks, Swift contract verification, Docker deployment, auth cookies, and CI workflows |
+| **[Development, Testing & Deployment](development.md)** | System architecture (Python backend, web UI, SwiftUI apps, SQLite storage), `scripts/check.py`, browser harness & UI screenshot checks, Swift contract verification, Docker deployment, auth cookies, and CI workflows |
 | **[Agent & Contributor Policy](../AGENTS.md)** | Verification quality bar, real-scan proof rules, visual design tokens, pricing/dataset guardrails, and Apple build conventions |
 
 ## Author's Homelab & Private ML Research

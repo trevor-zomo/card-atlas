@@ -206,6 +206,7 @@ def test_manual_results_never_preview_a_price_that_requires_a_printing(studio):
     assert not result["price"] and "printing" in result["price_note"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_disagreeing_checklist_cannot_export_a_namesakes_quote(tmp_path):
     sets.add_set(tmp_path, "1996", "Topps", ["Alex Smith #138|2|20"])
     (tmp_path / pricedb.CHECKLIST_FILE).write_text("year,brand,card_number,player\n1996,TOPPS,138,RICK SMITH\n")

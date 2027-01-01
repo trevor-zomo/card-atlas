@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from card_grading import capture, defects, duplex
+from card_grading import capture, catalogue, defects, duplex
 
 INDEX = "duplex-orientations.json"
 MIN_VOTES = 5
@@ -129,11 +129,10 @@ def apply_hint(library: Path, row: dict, hashes: dict, report: dict) -> None:
 
 
 def build(library: Path, sample: Path, workers: int = 3) -> int:
-    """Index just the selected captures. Read the CSV mirror without triggering catalogue migration."""
+    """Index just the selected captures without triggering catalogue migration."""
     with sample.open(encoding="utf-8-sig", newline="") as f:
         selected = {r["card_id"] for r in csv.DictReader(f)}
-    with (library / "cards.csv").open(encoding="utf-8-sig", newline="") as f:
-        rows = [r for r in csv.DictReader(f) if r["card_id"] in selected]
+    rows = [r for r in catalogue.snapshot_rows(library) if r["card_id"] in selected]
     if not selected or len(rows) != len(selected) or {r["card_id"] for r in rows} != selected:
         raise ValueError("Selection must contain existing card IDs")
     with ThreadPoolExecutor(max_workers=workers) as pool:

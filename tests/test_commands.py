@@ -50,7 +50,7 @@ def test_a_disk_that_takes_no_copy_is_named(folder):
 
 @pytest.mark.parametrize("command", [capture, identify, prices, sets, backup])
 def test_a_library_that_cannot_be_read_is_named(folder, command):
-    (folder / "library" / "cards.csv").unlink()
+    assert not (folder / "library" / "cards.csv").exists()
     (folder / "library" / "cards.db").write_bytes(b"no database at all " * 100)
     (folder / "disk").mkdir()
     card(folder / "scans" / "a.png")

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from card_grading import (
     app,
@@ -82,6 +82,7 @@ def _rounded_window_card(
     ink: tuple[int, int, int] = (10, 191, 240),
     *,
     scale: float = 1.0,
+    ink_width: int = 9,
     single_black_rule: bool = False,
     worn: bool = False,
 ) -> Image.Image:
@@ -99,8 +100,8 @@ def _rounded_window_card(
         for inset, fill in (
             (0, (13, 14, 16)),
             (round(3 * scale), ink),
-            (round(12 * scale), (16, 16, 16)),
-            (round(15 * scale), (51, 66, 81)),
+            (round((3 + ink_width) * scale), (16, 16, 16)),
+            (round((6 + ink_width) * scale), (51, 66, 81)),
         ):
             draw.rounded_rectangle(
                 (x0 + inset, y0 + inset, x1 - inset, y1 - inset),
@@ -271,6 +272,39 @@ def test_vintage_rounded_photo_window_preserved_at_600dpi_and_mini_scale(scale, 
         assert res.get(scan_backing.PRINT_CONFLICT) is None
         assert res.get("corners_seen") == "4"
         assert res.get("centering_worst") == "55"
+
+
+@pytest.mark.parametrize("pad,width,blur", [(12, 15, 0), (36, 15, 0), (12, 12, 0.8), (36, 12, 1)])
+def test_fleer_printed_rule_is_not_a_second_card_edge(pad, width, blur):
+    # At 600 dpi the ink can fill the inner border probe. A softened black
+    # rule can also register as a grey shadow at the edge of the picture.
+    card = _rounded_window_card((240, 125, 10), scale=2, ink_width=width, worn=True)
+    scan = _graduated_window_scan(card, pad_x=pad, pad_top=pad, pad_bottom=pad)
+    if blur:
+        scan = scan.filter(ImageFilter.GaussianBlur(blur))
+    for face in (scan, _encode_jpeg(scan.rotate(90, expand=True), dpi=600)):
+        result = app_cards.measure_images([(face, None, False, 600)], 600)
+        assert not result.get(scan_backing.PRINT_CONFLICT)
+        # A softened crossing can move by a pixel on either side.
+        assert int(result["centering_worst"]) == pytest.approx(100 * 43 / 78, abs=1)
+        assert result["corners_seen"] == "4"
+        assert float(result["corner_wear"]) >= 0.8
+
+
+def test_inner_band_needs_separate_scanner_shadow_and_matching_narrow_ink():
+    card = _rounded_window_card(ink_width=15)
+    broad = _rounded_window_card(ink_width=20)
+    mismatched = card.copy()
+    # Remove the dark rule *inside* the top stripe, leaving the ink band intact.
+    mismatched.paste((220, 50, 50), (90, 59, 650, 80))
+    for face in (
+        ImageOps.expand(card, 18, COOL_BACKING),
+        _graduated_window_scan(broad),
+        _graduated_window_scan(mismatched),
+    ):
+        result = app_cards.measure_images([(face, None, False, 300)], 300)
+        assert result.get(scan_backing.PRINT_CONFLICT) == "front"
+        assert result["corners_seen"] == "0"
 
 
 @pytest.mark.parametrize("clipped", [True, False])

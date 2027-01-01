@@ -328,13 +328,13 @@ def test_guided_pending_update_is_atomic(library, monkeypatch):
     api = library
     add(api, start(api))
     shown = join(api)
-    before = (api.library / "cards.csv").read_bytes()
+    before = app.read_catalogue(api.library)
     with monkeypatch.context() as patch:
         patch.setattr(guided, "_store", lambda *a: (_ for _ in ()).throw(OSError("disk issue")))
         with pytest.raises(OSError, match="disk issue"):
             act(api, shown, "accept")
     assert current(api) == shown
-    assert (api.library / "cards.csv").read_bytes() == before
+    assert app.read_catalogue(api.library) == before
     front = api.library / "images/2.png"
     original = front.read_bytes()
     with front.open("ab") as file:
@@ -347,7 +347,7 @@ def test_guided_pending_update_is_atomic(library, monkeypatch):
     assert changed["version"] != shown["version"]
     assert changed["current"]["phase"] == "changed" and not changed["current"].get("ok")
     assert measurement_review.history(api.library, shown["current"]["run_id"])["pending"] == 1
-    assert (api.library / "cards.csv").read_bytes() == before
+    assert app.read_catalogue(api.library) == before
     # A changed source is never a retry authorization. Restore the exact fixture
     # before testing the original retry and dismissal path.
     front.write_bytes(original)

@@ -364,7 +364,8 @@ def _outlined_ink_stripe(ink: np.ndarray, span: int) -> np.ndarray | None:
 
 
 def _printed_photo_window(pixels: np.ndarray, paper_colour: np.ndarray,
-                          marks: dict[str, tuple[int, int]], span: int) -> bool:
+                          marks: dict[str, tuple[int, int]], span: int, *,
+                          inner: _InnerBorder | None = None, shadow: bool = False) -> bool:
     """Distinguish a rounded ink frame from a second physical perimeter.
 
     Look for a graduated scanner shadow *outside* the paper (paired with
@@ -374,6 +375,10 @@ def _printed_photo_window(pixels: np.ndarray, paper_colour: np.ndarray,
     A colour, a radius or a dark line alone is never sufficient.
     """
     short = min(pixels.shape[:2])
+    # A full inner band has a separate width estimate. Do not let a short
+    # slice from the middle of a broad coloured border pass as a pinstripe.
+    if inner is not None and max(inner.widths.values()) > round(0.02 * short):
+        return False
     tilt_pad = round(short * 0.03)
     depth = min(short // 2, max(end for _, end in marks.values()) + span * 6 + tilt_pad)
     if depth <= max(end for _, end in marks.values()) + span * 6:
@@ -402,7 +407,12 @@ def _printed_photo_window(pixels: np.ndarray, paper_colour: np.ndarray,
         for s in shadows
     ):
         return False
-    return any(sum(np.abs(s - ref).max() <= _COLOR_TOLERANCE for s in stripes) >= 3 for ref in stripes)
+    # Overruling a second perimeter or an apparent edge shadow requires
+    # the same outlined ink on all four sides, including the suspect band.
+    if inner is not None:
+        return len(stripes) == 4 and all(np.abs(s - inner.colour).max() <= _COLOR_TOLERANCE for s in stripes)
+    required = 4 if shadow else 3
+    return any(sum(np.abs(s - ref).max() <= _COLOR_TOLERANCE for s in stripes) >= required for ref in stripes)
 
 
 def _card_edge_shadow(pixels: np.ndarray, marks: dict[str, tuple[int, int]], colour: np.ndarray,
@@ -670,6 +680,13 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
                     return True
             if has_outer and oc is not None and not scanner_outer:
                 return True
+            # On some vintage cards (e.g. 1981 Fleer), the outlined ink is
+            # wide enough to fill the inner probe. Check it before interpreting
+            # the rules, small width differences or rounded picture as stock.
+            if (has_outer and _outer_hint is None and _paper_like(colour)
+                    and not _paper_like(inner_border.colour) and _rounded_inner_corners(pixels, marks, colour)
+                    and _printed_photo_window(pixels, colour, marks, span, inner=inner_border)):
+                return False
             if (near_centered_band and inner_border.shadow_sides >= 3
                     and _card_edge_shadow(pixels, marks, colour, bright_outer=scanner_outer or _bright_bed(colour))):
                 return True
@@ -736,31 +753,25 @@ def is_surround_border(pixels: np.ndarray, colour: np.ndarray, marks: dict[str, 
                 if ((outer_worst <= 60.0 and _rounded_inner_corners(pixels, marks, colour))
                         or _card_edge_shadow(pixels, marks, colour, bright_outer=False)):
                     return True
-            if outer_worst <= 60.0 and _rounded_inner_corners(
-                pixels, marks, colour, frac=0.008 if oc is not None else 0.015
-            ):
-                if not (oc is None and _outer_hint is None and _paper_like(colour)
-                        and _printed_photo_window(pixels, colour, marks, span)):
-                    return True
-            if near_centered_band and _card_edge_shadow(
-                pixels, marks, colour, bright_outer=_bright_bed(colour) or oc is None
-            ):
+            radius = 0.008 if oc is not None else 0.015
+            probe_shadow = near_centered_band
+            bright_outer = _bright_bed(colour) or oc is None
+        else:
+            # Preserve small rounded photo windows and black printed rules
+            # on ordinary narrow scanner backing.
+            neutral = _neutral_bed(colour) and min(width_values) >= round(0.025 * short)
+            if neutral and oc is not None and float(colour[2] - colour[0]) > float(oc[2] - oc[0]) + 4.0:
                 return True
-            return False
-
-        # Outer rim matches scanner backing: require stronger surround cues so
-        # genuine black/grey/white/cream/blue borders with small rounded photo
-        # windows or printed black rules survive on ordinary narrow backing.
-        bluer_neutral = (_neutral_bed(colour) and oc is not None
-                         and float(colour[2] - colour[0]) > float(oc[2] - oc[0]) + 4.0)
-        if bluer_neutral and min(width_values) >= round(0.025 * short):
-            return True
-        if outer_worst <= 60.0 and _rounded_inner_corners(pixels, marks, colour, frac=0.015):
-            if not (_outer_hint is None and _paper_like(colour) and _printed_photo_window(pixels, colour, marks, span)):
-                return True
-        if ((near_centered_band or (_neutral_bed(colour) and min(width_values) >= round(0.025 * short)))
-                and _card_edge_shadow(pixels, marks, colour, bright_outer=not _dark_bed(colour))):
-            return True
+            radius = 0.015
+            probe_shadow = near_centered_band or neutral
+            bright_outer = not _dark_bed(colour)
+        rounded = outer_worst <= 60.0 and _rounded_inner_corners(pixels, marks, colour, frac=radius)
+        shadow = probe_shadow and _card_edge_shadow(pixels, marks, colour, bright_outer=bright_outer)
+        if not rounded:
+            return shadow
+        # A softened black rule can itself look like an inner shadow.
+        return not ((scanner_outer or oc is None) and _outer_hint is None and _paper_like(colour)
+                    and _printed_photo_window(pixels, colour, marks, span, shadow=shadow))
 
     return False
 

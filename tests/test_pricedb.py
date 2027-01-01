@@ -29,8 +29,7 @@ def make_library(tmp_path, rows):
 
 
 def catalogue(library):
-    with open(library / "cards.csv", newline="") as f:
-        return list(csv.DictReader(f))
+    return capture.read_catalogue(library / "cards.csv")[1]
 
 
 def test_csv_grade_quotes_below_six_are_preserved_only_on_the_same_printing(tmp_path):
@@ -74,6 +73,174 @@ def test_parse_console_name_and_product_name():
     assert pricedb.parse_product_name("Complete Set #1-660") is None
     assert pricedb.parse_product_name("Wax Box") is None
     assert pricedb.parse_product_name("Wax Box #NNO") is None
+
+
+def test_sqlite_lists_survive_missing_or_edited_sources_and_round_trip(tmp_path):
+    from card_grading import interchange, offline
+
+    library = tmp_path / "lib"
+    library.mkdir()
+    cards, guide = library / pricedb.CHECKLIST_FILE, library / pricedb.GUIDE_FILE
+    cards.write_text("year,brand,card_number,player,source\n1981,Fleer,57,RYAN,list\n")
+    guide.write_text("year,brand,card_number,player,source,price_psa3\n1981,Fleer,57,RYAN,sales,3.00\n")
+    original = pricedb.all_lines(library)
+    seen = offline.signature(library)
+    cards.unlink()
+    guide.write_text("invalid data")
+    assert pricedb.all_lines(library) == original
+    assert offline.signature(library) == seen
+    sets.add_set(library, "1981", "Fleer", ["Ryan #57|4"], "new")
+    assert not cards.exists() and guide.read_text() == "invalid data"
+    line, = prices.load_guide(library)
+    assert (line["price_ungraded"], line["price_psa3"]) == ("4.00", "3.00")
+    assert "sales" in line["source"] and "new" in line["source"]
+    folder = tmp_path / "export"
+    interchange.export(library, folder)
+    target = tmp_path / "target"
+    args = ["--library", str(target), "import-sets", str(folder)]
+    interchange.main(args)
+    assert pricedb.all_lines(target) == pricedb.all_lines(library)
+    assert not list(target.glob("*.csv"))
+    sets.add_set(target, "1981", "Fleer", ["Replaced #12|6"])
+    updated = pricedb.all_lines(target)
+    token = pricedb.revision(target)
+    good = (folder / guide.name).read_bytes()
+    (folder / guide.name).write_text("no data")
+    with pytest.raises(SystemExit, match="no column"):
+        interchange.main(args)
+    assert pricedb.all_lines(target) == updated and pricedb.revision(target) == token
+    (folder / guide.name).write_bytes(good)
+    interchange.main(args)
+    assert pricedb.all_lines(target) == pricedb.all_lines(library)
+
+
+def test_stale_set_mirrors_cannot_replace_native_lists_on_mode_switch(tmp_path, monkeypatch):
+    from card_grading import interchange
+
+    library = tmp_path / "library"
+    sets.add_set(library, "1981", "Fleer", ["First #1|5"])
+    saved = pricedb.all_lines(library)
+    old = library / pricedb.GUIDE_FILE
+    old.write_text("year,brand,card_number,player\n1971,Topps,42,OTHER\n")
+    monkeypatch.setenv("CARD_GRADING_CSV_MIRROR", "1")
+    with pytest.raises(pricedb.PriceDbError, match="newer set lists"):
+        pricedb.ensure_synced(library)
+    with pytest.raises(sets.SetError, match="newer set lists"):
+        sets.add_set(library, "1975", "Topps Mini", ["Second #2|4"])
+    with pytest.raises(prices.PriceError, match="newer set lists"):
+        prices.load_guide(library)
+    assert "OTHER" in old.read_text()
+    monkeypatch.delenv("CARD_GRADING_CSV_MIRROR")
+    assert pricedb.all_lines(library) == saved
+    folder = tmp_path / "export"
+    interchange.export(library, folder)
+    for name in (pricedb.GUIDE_FILE, pricedb.CHECKLIST_FILE):
+        (library / name).write_bytes((folder / name).read_bytes())
+    pricedb.import_lists(library, library)
+    monkeypatch.setenv("CARD_GRADING_CSV_MIRROR", "1")
+    assert pricedb.all_lines(library) == saved
+    sets.add_set(library, "1975", "Topps Mini", ["Second #2|4"])
+    assert len(prices.load_guide(library)) == 2
+
+
+def test_one_price_edit_in_a_complete_export_only_updates_that_printing(tmp_path):
+    from card_grading import interchange
+
+    library = tmp_path / "library"
+    sets.add_set(library, "1981", "Fleer", ["First #1|5", "Other #2|2"], "source")
+    folder = tmp_path / "export"
+    interchange.export(library, folder)
+    guide = folder / pricedb.GUIDE_FILE
+    with guide.open(newline="") as f:
+        entries = list(csv.DictReader(f))
+    entries[1]["price_ungraded"] = "4.00"
+    with guide.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=pricedb.GUIDE_COLUMNS)
+        writer.writeheader()
+        writer.writerows(entries)
+    with contextlib.closing(sqlite3.connect(library / pricedb.DB_FILE)) as conn:
+        conn.execute("CREATE TABLE touched (kind TEXT, op TEXT, player TEXT)")
+        for kind in ("checklist", "guide"):
+            for op, side in (("INSERT", "new"), ("UPDATE", "new"), ("DELETE", "old")):
+                conn.execute(f"""CREATE TRIGGER track_{kind}_{op} AFTER {op} ON {kind} BEGIN
+                    INSERT INTO touched VALUES ('{kind}', '{op}', {side}.player); END""")
+        pricedb.import_lists(library, folder)
+        assert conn.execute("SELECT * FROM touched").fetchall() == [("guide", "UPDATE", "OTHER")]
+        assert prices.load_guide(library) == entries
+        before = pricedb.revision(library)
+        checklist = folder / pricedb.CHECKLIST_FILE
+        lines = checklist.read_text().splitlines()
+        checklist.write_text("\n".join([*lines, lines[-1]]) + "\n")
+        with pytest.raises(pricedb.PriceDbError, match="Repeated checklist"):
+            pricedb.import_lists(library, folder)
+        assert pricedb.revision(library) == before
+        assert conn.execute("SELECT COUNT(*) FROM touched").fetchone() == (1,)
+
+
+def test_edit_to_first_list_during_second_import_rolls_back_both(tmp_path, monkeypatch):
+    from card_grading import interchange
+
+    old, new = tmp_path / "old", tmp_path / "new"
+    sets.add_set(old, "1981", "Fleer", ["First #1|5"])
+    sets.add_set(new, "1975", "Topps Mini", ["Second #2|4"])
+    original = pricedb.all_lines(old)
+    version = pricedb.revision(old)
+    folder = tmp_path / "export"
+    interchange.export(new, folder)
+    sync = pricedb._sync_csv
+
+    def replace_first(*args, **kwargs):
+        sync(*args, **kwargs)
+        if kwargs["guide"]:
+            (folder / pricedb.CHECKLIST_FILE).write_text("part of the next edit")
+
+    monkeypatch.setattr(pricedb, "_sync_csv", replace_first)
+    with pytest.raises(pricedb.PriceDbError, match="changed during import"):
+        pricedb.import_lists(old, folder)
+    assert pricedb.revision(old) == version and pricedb.all_lines(old) == original
+
+
+def test_native_set_write_rolls_back_checklist_when_price_storage_fails(tmp_path):
+    sets.add_set(tmp_path, "1981", "Fleer", ["First #1|5"])
+    original = pricedb.all_lines(tmp_path)
+    version = pricedb.revision(tmp_path)
+    with contextlib.closing(sqlite3.connect(tmp_path / pricedb.DB_FILE)) as conn:
+        conn.execute("""CREATE TRIGGER price_failure BEFORE UPDATE ON guide
+                        BEGIN SELECT RAISE(ABORT, 'price rejected'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="price rejected"):
+        sets.add_set(tmp_path, "1981", "Fleer", ["Changed #1|6", "New #3|7"])
+    assert pricedb.revision(tmp_path) == version and pricedb.all_lines(tmp_path) == original
+
+
+def test_sqlite_set_edits_preserve_other_products_and_partial_quotes_are_atomic(tmp_path):
+    sets.add_sets(tmp_path, [("1981", "Fleer", ["First #1|5", "Other #2|2"], "source"),
+                             ("1975", "Topps Mini", ["Another #1|1"], "source")])
+
+    def identities():
+        with contextlib.closing(sqlite3.connect(tmp_path / "prices.db")) as db:
+            return dict(db.execute("SELECT player,id FROM guide"))
+
+    previous = identities()
+    sets.add_set(tmp_path, "1975", "Topps Mini", ["Updated #2|4"])
+    assert identities()["FIRST"] == previous["FIRST"]
+    sets.add_set(tmp_path, "1981", "Fleer", ["First #1|5", "Other #2|3"], "source")
+    assert identities()["FIRST"] == previous["FIRST"] and identities()["OTHER"] == previous["OTHER"]
+    before = pricedb.revision(tmp_path)
+    sets.add_set(tmp_path, "1981", "Fleer", ["First #1|5", "Other #2|3"], "source")
+    assert pricedb.revision(tmp_path) == before
+    extra = ["First #1|10|||12", "Other [Blue] #2||||20"]
+    with pytest.raises(sets.SetError, match="No exact guide entry"):
+        sets.fill_prices(tmp_path, [("1981", "Fleer", extra, "sales")])
+    assert pricedb.revision(tmp_path) == before
+    partial = [("1981", "Fleer", extra[:1], "sales")]
+    assert sets.fill_prices(tmp_path, partial) == 1
+    row = next(r for r in prices.load_guide(tmp_path) if r["player"] == "FIRST")
+    assert row["price_ungraded"] == "5.00" and row["price_psa8"] == "12.00"
+    assert "source" in row["source"] and "sales" in row["source"]
+    seen = pricedb.revision(tmp_path)
+    assert identities()["FIRST"] == previous["FIRST"]
+    assert sets.fill_prices(tmp_path, partial) == 0
+    assert pricedb.revision(tmp_path) == seen and not list(tmp_path.glob("*.csv"))
 
 
 def test_plain_numbers_preserve_padding_without_losing_set_specific_prefixes():
@@ -170,6 +337,7 @@ def test_football_export_never_replaces_baseball_in_the_same_year(tmp_path, cons
         assert guide.cards[("1976", "toppsfootball", "500")][0]["price_ungraded"] == "3.00"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_import_sportscardspro_csv_fills_psa8_checklist_and_preserves_across_csv_edits(tmp_path):
     brett = {
         "card_id": "box02-0001", "batch": "box02", "position": "1", "year": "1975", "brand": "TOPPS MINI",
@@ -325,6 +493,53 @@ def test_pricecharting_api_sync_maps_all_four_grades_and_redacts_token(tmp_path)
     )
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_backup_before_first_scan_protects_other_guides_and_independent_edits(tmp_path, legacy):
+    library = tmp_path / "source" / "collection"
+    other = tmp_path / "other" / "collection"
+    disk = tmp_path / "backups"
+    disk.mkdir()
+    target = disk / library.name
+    sets.add_set(library, "1981", "Fleer", ["Ryan #57|2"])
+    if legacy:
+        with contextlib.closing(sqlite3.connect(library / pricedb.DB_FILE)) as conn, conn:
+            conn.execute("DELETE FROM meta WHERE key='revision'")
+    backup.back_up(library, disk)
+    assert not (library / "cards.db").exists() and not list(library.glob("*.csv"))
+    assert pricedb.all_lines(target) == pricedb.all_lines(library)
+    sets.add_set(library, "1975", "Topps Mini", ["Another #3|4"])
+    backup.back_up(library, disk)
+    assert pricedb.all_lines(target) == pricedb.all_lines(library)
+    sets.add_set(other, "1971", "Topps", ["Different #2|1"])
+    with pytest.raises(backup.BackupError, match="reference"):
+        backup.back_up(other, disk)
+    assert pricedb.all_lines(target) == pricedb.all_lines(library)
+    sets.add_set(target, "1981", "Fleer", ["Changed #57|5"])
+    changed = pricedb.all_lines(target)
+    with pytest.raises(backup.BackupError, match="reference"):
+        backup.back_up(library, disk)
+    assert pricedb.all_lines(target) == changed
+
+    # Once the restored library gets its first card it can start its own chain of backups.
+    another = tmp_path / "another"
+    another.mkdir()
+    capture.write_catalogue(target / "cards.csv", ["card_id"], [{"card_id": "first"}])
+    backup.back_up(target, another)
+    backup.back_up(target, another)
+    saved = another / target.name
+    assert pricedb.all_lines(saved) == changed
+
+    # The cards still identify the library if the destination's prices have diverged.
+    sets.add_set(target, "1981", "Fleer", ["Source #57|7"])
+    backup.back_up(target, another)
+    assert pricedb.all_lines(saved) == pricedb.all_lines(target)
+    sets.add_set(saved, "1981", "Fleer", ["Destination #57|8"])
+    edited = pricedb.all_lines(saved)
+    with pytest.raises(backup.BackupError, match="reference"):
+        backup.back_up(target, another)
+    assert pricedb.all_lines(saved) == edited
+
+
 def test_backup_copies_sqlite_db_cleanly_without_wal_files(tmp_path):
     library = make_library(tmp_path, [
         {"card_id": "box01-0001", "batch": "box01", "position": "1", "year": "1981", "brand": "FLEER",
@@ -428,6 +643,7 @@ def test_app_endpoints_for_price_csv_import_and_api(tmp_path, monkeypatch, serve
         assert call("/api/state")[1]["cards"][0]["price_psa8"] == "1250.00"
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_editing_price_guide_csv_preserves_sportscardspro_rows_for_same_set(tmp_path):
     scp = tmp_path / "scp.csv"
     scp.write_text(
@@ -461,6 +677,7 @@ def write_lists(library, *lines):
         f"1971,TOPPS,{number},{player},list,{as_of}\n" for number, player, _, _, as_of in lines))
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_number_has_the_lines_of_the_newer_list_only(tmp_path):
     def munson():
         with pricedb.SqliteGuide(tmp_path) as guide:
@@ -510,6 +727,7 @@ def lines_of(library, number="5"):
     return found
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_newer_list_neither_loses_an_import_nor_its_lower_grades(tmp_path):
     import_1971(tmp_path, "2026-06-01", ("Thurman Munson #5 [RC]", 30, 150, 450))
     write_lists(tmp_path, (1, "CHAMPIONS", 5, "", "2026-06-01"), (5, "THURMAN MUNSON", 31, "", "2026-06-01"))
@@ -523,6 +741,7 @@ def test_a_newer_list_neither_loses_an_import_nor_its_lower_grades(tmp_path):
     assert lines_of(tmp_path) == [("THURMAN MUNSON (ROOKIE CARD)", 30, 150, 450)]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_newer_list_does_not_hide_another_printing_or_player(tmp_path):
     import_1971(tmp_path, "2026-06-01", ("Graig Nettles #87", 0.5, "", 8),
                 ("Graig Nettles [Craig on Back] #87", 10, "", 90))
@@ -548,6 +767,7 @@ def test_an_older_line_goes_to_its_own_printing_of_the_newer_list(tmp_path):
     assert lines_of(tmp_path, "87") == printings
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_card_that_two_lists_name_differently_is_one_card(tmp_path):
     library = make_library(tmp_path, [{"card_id": "box01-0001", "batch": "box01", "position": "1", "year": "1971",
                                        "brand": "TOPPS", "card_number": "201", "player": "1963 MVP'S",
@@ -572,6 +792,7 @@ def test_a_card_that_two_lists_name_differently_is_one_card(tmp_path):
 
 @pytest.mark.parametrize("old, new", [("2025-07-05", "2026-06-01"), ("7/5/2025", "6/1/2026"), ("7/5/25", "6/2/26"),
                                       ("25.7.2025", "13.6.2026"), ("", "2026/6/1"), ("summer", "06/01/2026")])
+@pytest.mark.usefixtures("csv_mirror")
 def test_the_dates_of_a_spreadsheet_are_understood(tmp_path, old, new):
     import_1971(tmp_path, "2026-06-01", ("Thurman Munson #5", 30, "", 450))
     write_lists(tmp_path, (5, "THURMAN MUNSON", 10, 150, old))
@@ -605,6 +826,7 @@ def test_what_is_usual_for_a_grade_9_is_of_the_newer_list_only(tmp_path):
         assert guide.grade9_multiple(("1971", "topps")) == 10
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_a_fetched_price_counts_with_two_lists_and_beside_a_later_one(tmp_path):
     library = make_library(tmp_path, [{"card_id": "box01-0001", "batch": "box01", "position": "1", "year": "1971",
                                        "brand": "TOPPS", "card_number": "5", "player": "THURMAN MUNSON",
@@ -824,6 +1046,7 @@ def test_many_threads_can_look_cards_up_at_once(tmp_path):
     assert not failures, failures[:3]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_csv_sync_preserves_variation_order_and_legacy_fields_across_interleaved_sets(tmp_path):
     guide = tmp_path / pricedb.GUIDE_FILE
     guide.write_text(
@@ -845,6 +1068,7 @@ def test_csv_sync_preserves_variation_order_and_legacy_fields_across_interleaved
 
 
 @pytest.mark.parametrize("filename", [pricedb.CHECKLIST_FILE, pricedb.GUIDE_FILE])
+@pytest.mark.usefixtures("csv_mirror")
 def test_csv_copy_keeps_database_revision_but_real_edit_with_same_size_and_date_refreshes(tmp_path, filename):
     sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
     original = pricedb.all_lines(tmp_path)
@@ -863,6 +1087,7 @@ def test_csv_copy_keeps_database_revision_but_real_edit_with_same_size_and_date_
         assert (pricedb.revision(tmp_path) != revision) is changed
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_number_lookup_indexes_upgrade_in_place_and_keep_unknown_seasons(tmp_path):
     sets.add_set(tmp_path, "1996", "Topps", ["Alex Smith #250|10|||150"], "base")
     (tmp_path / pricedb.GUIDE_FILE).write_text(
@@ -892,6 +1117,7 @@ def test_number_lookup_indexes_upgrade_in_place_and_keep_unknown_seasons(tmp_pat
         assert pricedb.revision(tmp_path) == version and pricedb.all_lines(tmp_path) == lines
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatch):
     sets.add_set(tmp_path, "1971", "Topps", ["First Player #1|2"])
     original = pricedb.all_lines(tmp_path)
@@ -916,6 +1142,7 @@ def test_csv_changed_while_importing_rolls_back_both_tables(tmp_path, monkeypatc
     assert [row["card_number"] for row in check] == [row["card_number"] for row in lines] == ["20", "30"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_database_counts_refresh_on_commits_and_do_not_cache_token_or_mutable_result(tmp_path, monkeypatch):
     cache = pricedb.StatsCache()
     count = pricedb._counts

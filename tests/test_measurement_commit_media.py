@@ -15,7 +15,7 @@ from test_set_page_review import _open_app
 
 
 def snapshot(library):
-    return (app.read_catalogue(library), (library / "cards.csv").read_bytes(),
+    return (app.read_catalogue(library), catalogue._mirror_hash(library / "cards.csv"),
             measurement_review.history(library), activity.history(library))
 
 

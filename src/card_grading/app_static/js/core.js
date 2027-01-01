@@ -74,9 +74,12 @@ let overlayOn = false;
 let inspectCache = {};
 let turns = {};
 let scannersLoaded = false, detectedScanners = [], scannerError = "";
-let scannerDiscovery = 0, pilotAvailable = false, pilotMode = remember("feedMode", "") === "pilot";
+let feedPreference = remember("feedMode", "");
+let scannerDiscovery = 0, pilotAvailable = false, pilotMode = feedPreference === "pilot";
 const pilotDevice = item => item.preferred === true && typeof item.device === "string" &&
   /^epsonds:(?:net|libusb):\S+$/.test(item.device);
+// The epsonds backend also lists other Epson models. Only default a known FF-680W.
+const fastFoto680 = item => pilotDevice(item) && typeof item.label === "string" && /\bFF[- ]?680W\b/i.test(item.label);
 const pilotCounts = [1, 3, 4, 5, 10];
 let pollTimer = null, pollErrors = 0, toastTimer = null;
 // the server did not answer when the page was opened: the page settles once it does (see tick in jobs.js)
@@ -903,6 +906,7 @@ async function refresh(retry = false) {
     }
     inspectCache = {};
     activeSet = null;
+    pilotMode = feedPreference === "pilot";
   }
   if (previous !== incoming || state.library !== snapshot.library || snapshot.scanner !== true) resetScanners();
   if (local && !macSession) {
@@ -1043,6 +1047,11 @@ async function loadScanners(notifyUser) {
     detectedScanners = found;
     scannersLoaded = true;
     pilotAvailable = !!epsons.length && capabilities.ff680w_pilot === true;
+    // A default is not a saved preference or permission to pick a pilot address.
+    // Keep a selected pilot blocked if a subsequent discovery loses support.
+    if (!feedPreference && pilotAvailable && (previous
+        ? found.some(item => item.device === previous && fastFoto680(item))
+        : preferred.every(fastFoto680))) pilotMode = true;
     // A sole preferred device may be preselected on first discovery. If a
     // previous selection vanished, never silently substitute another device.
     const candidate = previous || (preferred.length === 1 ? preferred[0].device : "");

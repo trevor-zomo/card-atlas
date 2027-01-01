@@ -164,6 +164,7 @@ def selection(service, *ids):
                 _versions={cid: cards[cid]["edit_version"] for cid in ids})
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_position_hold_survives_missing_receipt_between_display_and_save(tmp_path, monkeypatch):
     positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
     first, donor = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", storage_box="West")
@@ -203,6 +204,7 @@ def save_sheet(path, rows):
 
 @pytest.mark.parametrize("edit", ["drop", "unlink", "owner", "transfer", "new_link", "new_target", "remove_source",
                                   "hidden", "old_load", "dupe", "omit_loose"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_external_sheet_cannot_lose_feeder_cards_or_change_the_review_group(tmp_path, monkeypatch, edit):
     positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
     a, b = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", storage_box="West")
@@ -245,6 +247,7 @@ def test_external_sheet_cannot_lose_feeder_cards_or_change_the_review_group(tmp_
     assert not activity.history(tmp_path)["items"]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_an_unrelated_spreadsheet_edit_is_imported_during_a_position_review(tmp_path, monkeypatch):
     positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
     a, b = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", storage_box="West")
@@ -260,6 +263,7 @@ def test_an_unrelated_spreadsheet_edit_is_imported_during_a_position_review(tmp_
 
 @pytest.mark.parametrize("field", ["protection", "protected_input_sha256", "back_crop_sha256",
                                    "front_backing_sha256", "dpi", "capture_checks", "rescan_target"])
+@pytest.mark.usefixtures("csv_mirror")
 def test_external_sheet_cannot_strip_protection_or_replace_a_scan_receipt(tmp_path, field):
     before = _save(tmp_path, [_card(tmp_path, "A"), _card(
         tmp_path, "B", second_look="review", rescan_target="A", protection="manual",
@@ -274,6 +278,7 @@ def test_external_sheet_cannot_strip_protection_or_replace_a_scan_receipt(tmp_pa
     assert app.read_catalogue(tmp_path)[1] == before
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_external_sheet_can_correct_owner_value_on_a_verified_pair(tmp_path, monkeypatch):
     positions(monkeypatch, A=position(1, "one"), B=position(1, "two"))
     a, b = pair(tmp_path, duplicate="rescan")
@@ -281,6 +286,7 @@ def test_external_sheet_can_correct_owner_value_on_a_verified_pair(tmp_path, mon
     assert app.read_catalogue(tmp_path)[1] == [dict(a, value="3.75"), b]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_historical_group_restores_owners_and_withholds_measurements_before_one_explicit_repair(tmp_path, monkeypatch):
     positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
     first, donor = _card(tmp_path, "A", triage=""), _card(tmp_path, "B", value="4", storage_box="West")
@@ -393,6 +399,7 @@ def test_inconsistent_owner_data_is_never_applied(tmp_path, monkeypatch, transfe
     assert rows == app.read_catalogue(tmp_path)[1]
 
 
+@pytest.mark.usefixtures("csv_mirror")
 def test_position_recheck_rolls_back_catalogue_and_history_if_files_change(tmp_path, monkeypatch):
     positions(monkeypatch, A=position(1, "one"), B=position(2, "one"))
     rows = pair(tmp_path, duplicate="rescan", rescan_moved=json.dumps(["A", [{"value": "4"}]]))
